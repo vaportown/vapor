@@ -28,8 +28,8 @@ use vapor_home::view::{Code, Key, Which};
 use vapor_proto::home::{Client, Home, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|quiet|queue|first-run|sign-in|no-rex|summaries|key] [--type TEXT]
-     [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
+     [--state busy|many|rough|quiet|queue|first-run|sign-in|no-rex|summaries|key]
+     [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
 struct Shot {
@@ -121,11 +121,13 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("sessions", "busy", "", "ctrl+f", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("missions", "busy", "missions active", "down right", ""),
+        ("rough", "rough", "", "", ""),
     ];
     let large = [
         ("busy", "busy", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("many", "many", "", "", ""),
+        ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
@@ -228,6 +230,7 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
+            "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),

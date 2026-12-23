@@ -4,7 +4,7 @@ Vapor started this session. It wraps the client you run in, moves the session to
 
 ## Ask the person
 
-- `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer.
+- `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves something to read later and never interrupts. Add `--problem` when something went wrong. Write a long report as a Markdown file in the project, and name the file.
@@ -72,7 +72,7 @@ Vapor also answers the client's question about trusting the launch folder. With 
 ## This session
 
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
-- `vapor doctor` checks the daemon, Rex, the logins, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
+- `vapor doctor` checks the daemon, Rex, the logins, the last update of Antigravity, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - `vapor sessions resume` lists sessions lost to a crash or reboot, and `vapor sessions resume <id>` reopens one. Run it only when the person asks.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge.
 

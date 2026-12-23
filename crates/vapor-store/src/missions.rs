@@ -911,18 +911,6 @@ pub(crate) fn keeps_questions(conn: &SqliteConn, id: &str) -> Result<bool, Strin
     old::left_behind(conn, id)
 }
 
-/// What the daemon's `state.rs` still calls for the Missions before 0.8. None can run.
-impl VaporStore {
-    pub fn mission_claim_launch_with_task(
-        &self,
-        _host: &str,
-        _run: &str,
-        _task: &TaskRecord,
-    ) -> Result<bool, String> {
-        Ok(false)
-    }
-}
-
 mod old;
 #[cfg(test)]
 mod tests;

@@ -82,7 +82,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
         session: refs.session.clone(),
         mission,
         text: text(content),
-        detail: content.detail.clone(),
+        detail: None,
         reply: reply(content),
         since: row.life.opened.millis() / 1000,
         seen: row.life.updated.millis().to_string(),
@@ -136,13 +136,17 @@ fn from(
         .unwrap_or_else(|| "Vapor".into())
 }
 
+/// All of a record's words. The screen shows a [`Need::detail`] with less weight, so only what a
+/// client says about its own prompt goes there, and nothing that an agent wrote.
 fn text(content: &Content) -> String {
-    match (&content.body, content.origin.how) {
-        // The title only says what kind of prompt it is.
-        (Some(body), How::Detected) => body.clone(),
-        (Some(body), _) => format!("{}\n{body}", content.title),
-        (None, _) => content.title.clone(),
-    }
+    // The title of a prompt that Vapor saw only says what kind it is.
+    let seen = content.origin.how == How::Detected && content.body.is_some();
+    let title = (!seen).then_some(&content.title);
+    let words = title
+        .into_iter()
+        .chain(&content.body)
+        .chain(&content.detail);
+    words.map(String::as_str).collect::<Vec<_>>().join("\n")
 }
 
 fn say(id: &str, label: &str) -> Answer {

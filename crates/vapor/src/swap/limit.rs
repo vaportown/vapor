@@ -20,6 +20,8 @@ pub(super) struct CodexLimit {
 /// redraw can pass through screens that read as no state or even as a prompt.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct LimitLatch {
+    /// Only the next walk for this refusal and this input may use the reserve.
+    pub(super) reserve_at: Option<(u64, ScreenClassification)>,
     pub(super) checkpoint: Option<stage::SwitchCheckpoint>,
     pub(super) startup_retry: StartupRetry,
     /// A person who takes over a limit screen keeps the original editor.
@@ -35,6 +37,59 @@ pub(super) struct LimitLatch {
     pub(super) redeemed: bool,
     /// The Enters sent to the client when the latch was set.
     pub(super) enters_at: u64,
+}
+
+impl Park {
+    // Enter on a picker, including Claude's offer of paid usage, belongs to the client.
+    fn can_offer(view: &ScreenView, active: &LivePty) -> bool {
+        (matches!(
+            view.classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+                | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
+        ) || view.at_empty_prompt)
+            && view.dialog.is_none()
+            && view.approval.is_none()
+            && view.account_copy.is_none()
+            && view.folder_question.is_none()
+            && !view.model_change
+            && active.output_current()
+            && !offers_paid_usage(&active.screen)
+            && !shows_draft(to_vt_provider(active.provider), &active.screen)
+    }
+
+    pub(super) fn offer_reserve(
+        &mut self,
+        view: &ScreenView,
+        active: &LivePty,
+        input: MenuSelection<'_>,
+    ) -> bool {
+        if let Some(offered) = self.offered {
+            return view.classification == offered;
+        }
+        if self.generation != input.generation
+            || !input.current()
+            || input.router.has_draft()
+            || !Self::can_offer(view, active)
+        {
+            return false;
+        }
+        self.offered = Some(view.classification);
+        true
+    }
+
+    pub(super) fn reserve_enter(
+        &self,
+        view: &ScreenView,
+        active: &LivePty,
+        input: MenuSelection<'_>,
+    ) -> bool {
+        input.generation == self.generation.wrapping_add(1)
+            && self.offered == Some(view.classification)
+            && input.router.keys.lock().is_ok_and(|keys| keys.lone_enter)
+            && input.current()
+            && Self::can_offer(view, active)
+    }
 }
 
 /// What a read of the screen does to the hold that tells the person a walk found no

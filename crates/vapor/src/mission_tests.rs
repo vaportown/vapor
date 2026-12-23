@@ -3,7 +3,7 @@
 
 use super::*;
 use vapor_proto::home::MissionState;
-use vapor_proto::missions::{MissionRecord, Status, Worker};
+use vapor_proto::missions::{Author, MissionRecord, Status, Worker};
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
 const NOW: Secs = 1_797_962_400;

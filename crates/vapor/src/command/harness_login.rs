@@ -378,7 +378,7 @@ impl SignIn {
                 let same_address = expected.email.eq_ignore_ascii_case(&account.email);
                 Err(Failed::Because(if same_address {
                     format!(
-                        "You signed in to another organization of {}. Try again to choose the one you had.",
+                        "You signed in to another organization of {} than before, and Vapor uses it for this login.",
                         account.email
                     )
                 } else {

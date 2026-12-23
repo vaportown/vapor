@@ -937,6 +937,20 @@ fn an_open_list_has_the_screen_under_the_prompt() {
     assert_eq!(stage.parts[SESSIONS].heard(), ["Esc"]);
 }
 
+#[test]
+fn an_open_list_never_hides_the_highlight() {
+    let mut stage = Stage::new();
+    stage.parts[SETUP].show(&["Add a login"]);
+    stage.parts[SESSIONS].0.borrow_mut().open = true;
+    stage.screen.stale = true;
+    assert!(!stage.text().concat().contains("Add a login"));
+    // The prompt leads there, such as on Tab before there is a login.
+    let there = Did::And(Then::Focus(Which::Setup));
+    stage.parts[PROMPT].answer(there);
+    stage.press(Code::Tab, 1_000);
+    assert!(stage.text().contains(&" ▎ Add a login".to_owned()));
+}
+
 fn away(words: &str, stuck: bool) -> FromDaemon {
     FromDaemon::Offline {
         words: words.into(),

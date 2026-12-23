@@ -370,17 +370,18 @@ impl Screen {
     }
 
     /// The part that has the screen under the prompt. Of two open ones, that is the one with
-    /// the highlight, or else the one that had it before.
+    /// the highlight, or else the one that had it before. While a closed one has the highlight,
+    /// none may hide it.
     fn open_part(&self) -> Option<Which> {
-        let mut parts = [Some(self.focus), self.open]
-            .into_iter()
-            .flatten()
-            .chain(ALL);
-        parts.find(|which| {
+        let beside = |which| which == Which::Sessions && self.has_tiles();
+        let opens = |which: &Which| {
             let lists = *which != Which::Prompt && self.known;
-            let beside = *which == Which::Sessions && self.has_tiles();
-            lists && !beside && self.parts[*which as usize].open()
-        })
+            lists && !beside(*which) && self.parts[*which as usize].open()
+        };
+        if self.focus != Which::Prompt && !beside(self.focus) {
+            return Some(self.focus).filter(opens);
+        }
+        self.open.into_iter().chain(ALL).find(opens)
     }
 
     // ---- The frame ----

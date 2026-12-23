@@ -5,11 +5,12 @@ use super::*;
 use crate::keys::Input;
 use crate::layout::{Frame, What};
 use crate::link::FromDaemon;
+use crate::sample;
 use crate::screen::{self, Effect, Screen};
 use crate::view::Which;
 use proptest::prelude::*;
 use std::collections::HashSet;
-use vapor_proto::home::{Answer, Client, HomeEvent, NeedKind, Outlook, Refusal};
+use vapor_proto::home::{Answer, Client, HomeEvent, MomentKind, Outlook, Recent, Refusal};
 
 const NOW: Secs = 1_797_962_400;
 /// The space between the margins of a pane with 80 columns, and with 40.
@@ -26,6 +27,16 @@ fn cx(width: u16) -> Cx {
         room: None,
         tiles: false,
         beside: None,
+    }
+}
+
+/// The left column of a pane with a preview. The queue may take so many rows in it.
+fn column(room: u16) -> Cx {
+    Cx {
+        rows: 88,
+        room: Some(room),
+        beside: Some((62, 40)),
+        ..cx(56)
     }
 }
 
@@ -59,7 +70,10 @@ fn keys() -> Need {
     let reply = Reply::One {
         answers: answers(&[("allow_once", "Allow once"), ("reject_once", "Reject")]),
     };
-    need("keys", "Rotate the signing keys", text, reply)
+    Need {
+        kind: NeedKind::Permission,
+        ..need("keys", "Rotate the signing keys", text, reply)
+    }
 }
 
 fn store() -> Need {
@@ -93,9 +107,9 @@ fn entered(home: &Home) -> Queue {
     queue
 }
 
-/// `>` is the highlight, `_` the text cursor, `[ ]` the pill, and `|` stands before what is at
-/// the right end.
-fn draw(queue: &Queue, home: &Home, width: u16) -> String {
+/// `>` is the highlight, `_` the text cursor, `!` the ground of a request, `[ ]` the pill, and
+/// `|` stands before what is at the right end.
+fn drawn(lines: Vec<Line>) -> String {
     let words = |pieces: &[Piece]| -> String {
         let words = pieces.iter().map(|piece| match piece {
             Piece::Text {
@@ -108,18 +122,31 @@ fn draw(queue: &Queue, home: &Home, width: u16) -> String {
         });
         words.collect()
     };
-    let rows = queue.lines(home, &cx(width)).into_iter().map(|line| {
-        let mark = match (line.cursor, line.marked) {
-            (Some(_), _) => '_',
-            (None, true) => '>',
-            (None, false) => ' ',
+    let rows = lines.into_iter().map(|line| {
+        let mark = match (line.cursor, line.marked, line.ground) {
+            (Some(_), ..) => '_',
+            (None, true, _) => '>',
+            (None, false, Ground::Alarm) => '!',
+            (None, false, _) => ' ',
         };
+        let indent = " ".repeat(line.indent.into());
         let right = words(&line.right);
         let bar = if right.is_empty() { "" } else { " |" };
-        let row = format!("{mark}{}{bar}{right}", words(&line.left));
+        let row = format!("{mark}{indent}{}{bar}{right}", words(&line.left));
         row.trim_end().to_owned()
     });
     rows.collect::<Vec<_>>().join("\n")
+}
+
+fn draw(queue: &Queue, home: &Home, width: u16) -> String {
+    drawn(queue.lines(home, &cx(width)))
+}
+
+/// The row with the highlight.
+fn here(queue: &Queue, home: &Home, cx: &Cx) -> String {
+    let drawn = drawn(queue.lines(home, cx));
+    let row = drawn.lines().find(|row| row.starts_with('>'));
+    row.unwrap_or_default().to_owned()
 }
 
 fn first_row(queue: &Queue, home: &Home) -> String {
@@ -128,9 +155,13 @@ fn first_row(queue: &Queue, home: &Home) -> String {
 }
 
 fn press(queue: &mut Queue, home: &Home, codes: &[Code]) -> Did {
+    press_in(queue, home, codes, &cx(WIDE))
+}
+
+fn press_in(queue: &mut Queue, home: &Home, codes: &[Code], cx: &Cx) -> Did {
     let mut did = Did::Pass;
     for code in codes {
-        did = queue.key(Key::plain(*code), home, &cx(WIDE));
+        did = queue.key(Key::plain(*code), home, cx);
     }
     did
 }
@@ -138,6 +169,10 @@ fn press(queue: &mut Queue, home: &Home, codes: &[Code]) -> Did {
 /// Taps the first thing on screen that says this.
 fn tap(queue: &mut Queue, home: &Home, words: &str) -> Did {
     let lines = queue.lines(home, &cx(WIDE));
+    tap_in(queue, home, &lines, words, &cx(WIDE))
+}
+
+fn tap_in(queue: &mut Queue, home: &Home, lines: &[Line], words: &str, cx: &Cx) -> Did {
     let hit = lines.iter().find_map(|line| {
         let mut pieces = line.left.iter().chain(&line.right);
         pieces.find_map(|piece| match piece {
@@ -147,7 +182,7 @@ fn tap(queue: &mut Queue, home: &Home, words: &str) -> Did {
             _ => None,
         })
     });
-    queue.tap(hit.expect(words), home, &cx(WIDE))
+    queue.tap_at(hit.expect(words), 0, home, cx)
 }
 
 fn answer(id: &str, given: Given) -> Did {
@@ -344,6 +379,38 @@ fn several_answers_are_ticked_and_go_together() {
 }
 
 #[test]
+fn ticks_go_together_with_the_persons_own_words() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Unit tests"), ("1", "Lint"), ("other", "Other…")]),
+    };
+    let home = home([need("checks", "Merge", "What should run?", reply), keys()]);
+    let own = [Code::Enter, Code::Right, Code::Right, Code::Char('A')];
+    let both = answer("checks", Given::Text("Unit tests\nA".into()));
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &own);
+    assert!(draw(&queue, &home, WIDE).contains("✓ Unit tests    · Lint   [Other…]"));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
+
+    // "Send" is about everything on the screen too.
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &own);
+    press(&mut queue, &home, &[Code::Tab]);
+    let drawn = " ✓ Unit tests    · Lint    Other…   [Send]   Later  | Open\n A";
+    assert!(draw(&queue, &home, WIDE).contains(drawn));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
+
+    // Up leads from the field to the answers above it, and then away. Nothing gets lost.
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &own);
+    assert_eq!(press(&mut queue, &home, &[Code::Up]), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("[Other…]   Send    Later  | Open\n A"));
+    assert_eq!(press(&mut queue, &home, &[Code::Up]), Did::Pass);
+    queue.leave();
+    let drawn = "[✓ Unit tests]   · Lint    Other…    Send    Later  | Open\n A";
+    assert!(draw(&queue, &home, WIDE).contains(drawn));
+}
+
+#[test]
 fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     let mut long = keys();
     let lines: Vec<_> = (0..60).map(|n| format!("+ line {n}")).collect();
@@ -354,7 +421,7 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
 >Rotate the signing keys |Codex  waiting 4m
  Run ./scripts/rotate-keys.sh --env staging --dry-run
  + line 0
- + line 1…
+ 59 more lines
  [Show all]   Later  | Open
 
  1 more needs you";
@@ -377,6 +444,275 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     press(&mut queue, &home, &[Code::Down; 4]);
     assert!(draw(&queue, &home, WIDE).contains("[Allow once]"));
     assert!(draw(&queue, &home, PHONE).contains(">Run ./scripts"));
+}
+
+#[test]
+fn a_wide_pane_has_as_many_items_as_fit_with_their_answers() {
+    let mut home = home([keys(), store(), name(), login()]);
+    let queue = entered(&home);
+    let in_rows = |rows: u16, home: &Home| drawn(queue.lines(home, &column(rows)));
+    let all = "\
+>◆ Rotate the signing keys |Codex  waiting 4m
+   Run ./scripts/rotate-keys.sh --env staging --dry-run
+   [Allow once]   Reject    Later  | Open
+
+ ◆ Add rate limits |Codex  waiting 4m
+   Which store should hold the counters?
+    Redis    Postgres    Other…    Later  | Open
+
+ ◆ Name the new page |Codex  waiting 4m
+   What should the page be called?
+   Write an answer    Later  | Open
+
+ ◆ Compare two libraries |Codex  waiting 4m
+   Signed out. Sign in to continue.
+    Later  | Open";
+    assert_eq!(in_rows(15, &home), all);
+    let (three, _) = all.split_once("\n\n ◆ Compare").unwrap();
+    assert_eq!(in_rows(14, &home), format!("{three}\n\n 1 more needs you"));
+    let (one, _) = all.split_once("\n\n ◆ Add").unwrap();
+    assert_eq!(in_rows(2, &home), format!("{one}\n\n 3 more need you"));
+
+    // Beside a long title there is no room for the client, and then none of them has it.
+    home.needs[1].from = "Add rate limits to every route that has none so far".into();
+    let titles = in_rows(15, &home);
+    let titles = titles.lines().filter(|row| row.contains('◆'));
+    assert!(
+        titles.clone().all(|row| row.ends_with(" |4m")),
+        "{titles:?}"
+    );
+}
+
+#[test]
+fn the_highlight_goes_through_the_items_in_view_and_then_to_the_count() {
+    let mut home = home([keys(), store(), name(), login()]);
+    let cx = column(14);
+    let mut queue = entered(&home);
+    let mut to = |code, home: &Home| {
+        let did = press_in(&mut queue, home, &[code], &cx);
+        (did, here(&queue, home, &cx))
+    };
+    let count = ">1 more needs you";
+    let title = |words: &str| format!(">◆ {words} |Codex  waiting 4m");
+    let limits = title("Add rate limits");
+    assert_eq!(to(Code::Down, &home), (Did::Done, limits.clone()));
+    let page = title("Name the new page");
+    assert_eq!(to(Code::Down, &home), (Did::Done, page.clone()));
+    assert_eq!(to(Code::Down, &home), (Did::Done, count.into()));
+    assert_eq!(to(Code::Down, &home), (Did::Pass, count.into()));
+    assert_eq!(to(Code::Up, &home), (Did::Done, page.clone()));
+    assert_eq!(to(Code::Up, &home), (Did::Done, limits));
+    // What takes the place of an answered item has the highlight.
+    let redis = answer("store", Given::One("0".into()));
+    assert_eq!(to(Code::Enter, &home), (redis, page));
+
+    let mut queue = Queue::default();
+    queue.enter(From::Below, &home, &cx);
+    assert_eq!(here(&queue, &home, &cx), count);
+    press_in(&mut queue, &home, &[Code::Enter], &cx);
+    assert!(queue.open());
+    press_in(&mut queue, &home, &[Code::Esc], &cx);
+    assert!(!queue.open());
+
+    // Whatever comes before it, the item with the highlight stays in view.
+    queue.enter(From::Above, &home, &cx);
+    let new = (0..5).map(|n| need(&format!("n{n}"), "New", "May I?", Reply::Text));
+    home.needs.splice(0..0, new);
+    queue.changed(&home, &cx);
+    assert_eq!(here(&queue, &home, &cx), title("Rotate the signing keys"));
+    let drawn = drawn(queue.lines(&home, &cx));
+    assert!(drawn.ends_with("Open\n\n 6 more need you"), "{drawn}");
+}
+
+#[test]
+fn an_answer_in_a_column_is_written_where_its_item_is() {
+    let second = Need {
+        id: "second".into(),
+        ..name()
+    };
+    let home = home([name(), second]);
+    let cx = column(20);
+    let mut queue = entered(&home);
+    let empty = drawn(queue.lines(&home, &cx));
+    assert!(empty.contains("\n_  Write an answer    Later"), "{empty}");
+    assert!(empty.contains("\n   Write an answer    Later"), "{empty}");
+    press_in(
+        &mut queue,
+        &home,
+        &[Code::Char('A'), Code::Down, Code::Char('B')],
+        &cx,
+    );
+    let written = drawn(queue.lines(&home, &cx));
+    assert!(written.contains("\n   A\n    Later  | Open\n"), "{written}");
+    assert!(written.contains("\n_  B\n    Later  | Open"), "{written}");
+    // Each field has its own taps, whichever item has the highlight.
+    let lines = queue.lines(&home, &cx);
+    tap_in(&mut queue, &home, &lines, "A", &cx);
+    let sent = answer("name", Given::Text("CA".into()));
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Char('C'), Code::Enter], &cx),
+        sent
+    );
+}
+
+/// A script of twelve lines, with its reason and what led to it.
+fn script() -> Home {
+    let session = sample::busy().session("s0").unwrap().clone();
+    let steps = [
+        (MomentKind::Said, "I read how the keys are made."),
+        (MomentKind::Read, "docs/keys.md"),
+    ];
+    let moments = steps.map(|(kind, text)| Moment {
+        at: NOW,
+        kind,
+        text: text.into(),
+        lines: Vec::new(),
+        added: None,
+        removed: None,
+    });
+    let host = |n: usize| format!("  ./deploy.sh host-{n}");
+    let text: Vec<_> = (1..=11).map(host).collect();
+    let mut home = home([Need {
+        session: Some(session.id.clone()),
+        text: format!("set -eu\n{}", text.join("\n")),
+        detail: Some("Every host needs the new key.".into()),
+        ..keys()
+    }]);
+    home.recent = vec![Recent {
+        session: session.id.clone(),
+        seq: 1,
+        moments: moments.into(),
+    }];
+    home.sessions = vec![session];
+    home
+}
+
+#[test]
+fn a_long_request_stands_beside_its_answers() {
+    let home = script();
+    let need = &home.needs[0];
+    let queue = entered(&home);
+    let lines = queue.lines(&home, &column(40));
+    let short = "\
+>◆ Rotate the signing keys |Codex  waiting 4m
+   set -eu
+     ./deploy.sh host-1
+   11 more lines
+   [Allow once]   Reject    Later  | Open";
+    assert_eq!(drawn(lines.clone()), short);
+    // The loop holds back Enter and the answers until the preview has shown the rest.
+    let more: Vec<_> = lines.iter().map(|line| line.more).collect();
+    assert_eq!(more, [false, false, false, true, false]);
+    let row = lines[4].tap.as_ref();
+    assert_eq!(row, lines[1].tap.as_ref(), "a tap beside the answers");
+
+    let (width, rows) = column(40).beside.unwrap();
+    let small = |rows| Cx { rows, ..cx(width) };
+    let lines = queue.preview(&key(need), &home, &small(rows));
+    assert!(lines.iter().all(|line| line.key == key(need)));
+    let words = [need.from.as_str(), "Every", "set -eu", "host-1", "host-11"];
+    for words in words {
+        let line = lines.iter().find(|line| line.text().contains(words));
+        assert!(line.unwrap().asks, "{words}");
+    }
+    let whole = drawn(lines);
+    let mut blocks = whole.split("\n\n");
+    assert!(
+        blocks
+            .next()
+            .unwrap()
+            .starts_with(" ◆ Rotate the signing keys |4m")
+    );
+    assert_eq!(blocks.next(), Some("   Every host needs the new key."));
+    let hosts = (1..=11).map(|n| format!("!    ./deploy.sh host-{n}\n"));
+    let request = format!("!\n!  set -eu\n{}!", hosts.collect::<String>());
+    assert_eq!(blocks.next(), Some(request.as_str()));
+    let answers = "    Allow once    Reject    Later  | Open";
+    assert_eq!(blocks.next(), Some(answers));
+    let before = blocks.collect::<String>();
+    assert!(before.contains("I read how") && before.contains("docs/keys.md"));
+
+    // Without room for all of it at once, it is read page by page, and only then answered. The
+    // agent's words have no say in that, because they can arrive after the request.
+    let last = "\n\n   I read how the keys are made.\n\n!";
+    let mut home = home;
+    home.needs[0].detail = None;
+    let need = &home.needs[0];
+    let mut fits = 0;
+    for rows in 10..40 {
+        let low = Cx {
+            beside: Some((width, rows)),
+            ..column(40)
+        };
+        let list = drawn(queue.lines(&home, &low));
+        let whole = queue.preview(&key(need), &home, &small(rows));
+        let used = whole.len();
+        let whole = drawn(whole);
+        assert!(whole.contains("host-11"));
+        if whole.contains("Allow once") {
+            fits += 1;
+            assert!(used <= usize::from(rows), "{rows}: {whole}");
+            assert!(list.ends_with("10 more lines\n   [Allow once]   Reject    Later  | Open"));
+        } else {
+            assert_eq!(fits, 0);
+            assert!(whole.ends_with("\n    Later  | Open"));
+            assert!(list.ends_with("10 more lines\n   [Show all]   Later  | Open"));
+        }
+        assert_eq!(whole.contains(last), fits > 2, "{rows}: {whole}");
+    }
+    assert!(fits > 2);
+}
+
+#[test]
+fn the_preview_answers_the_item_that_it_shows() {
+    let home = home([keys(), store(), name()]);
+    let cx = column(40);
+    let mut queue = entered(&home);
+    let shows = |queue: &Queue, need: &Need| {
+        let (width, rows) = cx.beside.unwrap();
+        // The name of an older version still leads to the item.
+        queue.preview(
+            &format!("{} 0 2", need.id),
+            &home,
+            &Cx {
+                rows,
+                ..self::cx(width)
+            },
+        )
+    };
+    let lines = shows(&queue, &home.needs[1]);
+    let postgres = answer("store", Given::One("1".into()));
+    assert_eq!(tap_in(&mut queue, &home, &lines, "Postgres", &cx), postgres);
+    assert!(shows(&queue, &home.needs[1]).is_empty(), "it is answered");
+
+    let lines = shows(&queue, &home.needs[2]);
+    tap_in(&mut queue, &home, &lines, "Write an answer", &cx);
+    press_in(&mut queue, &home, &[Code::Char('A')], &cx);
+    let list = drawn(queue.lines(&home, &cx));
+    assert!(list.ends_with("\n_  A\n    Later  | Open"), "{list}");
+    // Nothing moves in the preview while the person types.
+    assert_eq!(shows(&queue, &home.needs[2]), lines);
+    assert!(queue.preview("rest", &home, &cx).is_empty());
+}
+
+#[test]
+fn a_long_command_breaks_before_what_runs_next() {
+    let check = "./scripts/check.sh --env staging";
+    let mut need = keys();
+    need.text = format!("  cargo test --workspace -- --nocapture && {check} | tee out.log");
+    let broken = [
+        "  cargo test --workspace --",
+        "      --nocapture",
+        "      && ./scripts/check.sh --env",
+        "          staging",
+        "      | tee out.log",
+    ];
+    assert_eq!(request(&need, 36), broken);
+    assert_eq!(request(&need, 200), [need.text.as_str()]);
+    // Somebody's words stay as they are.
+    need.kind = NeedKind::Question;
+    need.text = "Shall I run the tests && deploy?".into();
+    assert_eq!(request(&need, 26), ["Shall I run the tests &&", "deploy?"]);
 }
 
 #[test]
@@ -410,6 +746,21 @@ fn a_refusal_names_its_item_and_brings_it_back() {
     assert!(here.starts_with(">Add rate limits"), "the highlight stays");
     queue.leave();
     assert!(first_row(&queue, &home).contains("Rotate the signing keys"));
+}
+
+#[test]
+fn a_refused_answer_is_still_in_its_field() {
+    let home = home([name()]);
+    let mut queue = entered(&home);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Char('A'), Code::Enter]) else {
+        panic!("no answer went out");
+    };
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "Vapor couldn't save that. Try again.".into(),
+    };
+    queue.reply_to(&to, refused, &home, &cx(WIDE));
+    assert!(draw(&queue, &home, WIDE).contains("\n A\n"));
 }
 
 #[test]
@@ -541,7 +892,10 @@ enum Act {
     Key(Code, bool),
     /// On one of the places in the queue that take a tap.
     Tap(usize),
-    Wheel(i16),
+    /// Over the list, or over the preview.
+    Wheel(i16, u16),
+    /// The pointer comes to one of those places.
+    Point(usize),
     /// The items in the queue, and which version of each.
     Feed(Vec<(usize, usize)>),
     Resize(u16, u16),
@@ -563,9 +917,10 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         8 => (code, any::<bool>()).prop_map(|(code, shift)| Act::Key(code, shift)),
         4 => (0_usize..40).prop_map(Act::Tap),
-        1 => (-3_i16..4).prop_map(Act::Wheel),
+        1 => (-3_i16..4, 0_u16..230).prop_map(|(by, col)| Act::Wheel(by, col)),
         2 => items.prop_map(Act::Feed),
-        1 => (24_u16..100, 9_u16..40).prop_map(|(cols, rows)| Act::Resize(cols, rows)),
+        1 => (0_usize..40).prop_map(Act::Point),
+        1 => (24_u16..230, 9_u16..70).prop_map(|(cols, rows)| Act::Resize(cols, rows)),
         6 => (0_u64..900).prop_map(Act::Wait),
     ]
 }
@@ -588,7 +943,9 @@ fn unique(id: usize, version: usize) -> Need {
         3 => Reply::Text,
         _ => Reply::Pane,
     };
+    let kinds = [NeedKind::Question, NeedKind::Permission];
     Need {
+        kind: kinds[id % 2],
         seen: version.to_string(),
         detail: Some(detail.join(" ")),
         ..need(
@@ -637,7 +994,7 @@ fn follow(acts: &[Act]) -> Result<(), String> {
                 };
                 screen.input(Input::Key(key), ms);
             }
-            Act::Tap(n) => {
+            Act::Tap(n) | Act::Point(n) => {
                 let rows = screen.frame().rows.iter().enumerate();
                 let rows = rows.filter(|(_, row)| row.which == Which::Queue);
                 let spots = rows.flat_map(|(at, row)| {
@@ -646,10 +1003,14 @@ fn follow(acts: &[Act]) -> Result<(), String> {
                 });
                 let spots: Vec<_> = spots.collect();
                 if let Some(&(col, row)) = spots.get(n % spots.len().max(1)) {
-                    screen.input(Input::Tap { col, row }, ms);
+                    let input = match act {
+                        Act::Tap(_) => Input::Tap { col, row },
+                        _ => Input::Point { col, row },
+                    };
+                    screen.input(input, ms);
                 }
             }
-            Act::Wheel(by) => screen.input(Input::Wheel { by: *by, col: 0 }, ms),
+            Act::Wheel(by, col) => screen.input(Input::Wheel { by: *by, col: *col }, ms),
             Act::Feed(items) => {
                 let mut ids = HashSet::new();
                 let items = items.iter().filter(|(id, _)| ids.insert(*id));

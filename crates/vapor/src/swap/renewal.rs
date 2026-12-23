@@ -175,7 +175,7 @@ impl ReserveNotice {
                 .find(|(i, line)| *i != cursor && line.iter().all(|c| *c == ' '))
                 .map_or(usize::from(cursor == 0), |(i, _)| i);
             self.row = Some(row);
-            let line = "Mission reserve. Press Enter to use it.";
+            let line = "Press Enter to try the mission reserve.";
             (row, line[..line.len().min(screen.cols())].to_owned())
         } else {
             let row = self.row.take().unwrap();
@@ -295,6 +295,9 @@ fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
     assert_eq!(renew(202, kept), (None, 400));
     assert_eq!(renew(203, kept), (kept, 503));
     assert_eq!(renew(204, leave), (kept, 503));
+    assert_eq!(renew(303, leave), (leave, 603));
+    assert_eq!(renew(403, kept), (kept, 703));
+    assert_eq!(heartbeat.current().unwrap().token, LeaseToken(7));
 }
 
 #[test]
