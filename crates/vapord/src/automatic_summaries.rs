@@ -666,7 +666,7 @@ async fn advance(
         .summary_checks()
         .note(w, &wrapper, &report_session, result);
     if matches!(progress, Progress::Next | Progress::CaughtUp) {
-        crate::home::sessions::summarized(state, &w.record, &report_session).await;
+        crate::home::sessions::summarized(state, &w.record).await;
     }
     Some(progress)
 }
