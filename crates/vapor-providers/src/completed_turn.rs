@@ -441,6 +441,12 @@ impl TurnTail {
                 .any(crate::claude::BackgroundWork::is_agent)
     }
 
+    /// When Claude's newest answer began, by its own clock, and the model that gives it.
+    /// Nothing while a tool works for it.
+    pub fn answer_without_tool(&self) -> Option<(u64, String)> {
+        claude::answer_without_tool(&self.records).filter(|_| self.provider == ProviderKind::Claude)
+    }
+
     /// The messages that the client still holds back from the agent, oldest first. Only Claude
     /// Code writes them down.
     pub fn waiting(&self) -> Vec<crate::claude::Waiting> {
