@@ -1565,6 +1565,33 @@ mod tests {
         requests
     }
 
+    // [screen.letters]
+    #[test]
+    fn the_loop_waits_for_the_rest_of_a_sentence_after_a_letter_that_acts() {
+        let play = |reads: &[(u64, &str)], end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::bytes("\x1b[B")),
+            ];
+            events.extend(reads.iter().map(|&(ms, read)| (ms, Event::bytes(read))));
+            let mut played = play(events, end);
+            let later = |r: &HomeRequest| matches!(r, HomeRequest::Later { .. });
+            played.requests.retain(later);
+            (played.requests.len(), played.shown)
+        };
+        assert_eq!(play(&[(2_000, "l")], 2_599).0, 0);
+        assert_eq!(play(&[(2_000, "l")], 2_600).0, 1);
+        for reads in [
+            vec![(2_000, "look at this")],
+            vec![(2_000, "l"), (2_500, "ook at this")],
+        ] {
+            let (later, shown) = play(&reads, 9_000);
+            assert_eq!(later, 0);
+            assert!(shown.contains("look at this"), "{shown}");
+        }
+    }
+
     // After a stall, a slow line brings the rest in pieces, each a round trip after the last.
     // Nobody has pressed a key.
     // [screen.letters] [prompt.start]
