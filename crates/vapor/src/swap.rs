@@ -1259,6 +1259,8 @@ struct LivePty {
     choice_audit: crate::launch_choice::Tracker,
     /// How this child handles permission prompts, fixed at launch.
     review_route: ReviewRoute,
+    /// Show a missing primer only when this client takes the terminal.
+    launch_notice: Option<&'static str>,
 }
 
 /// Whether a person typed while the client's copy question was on screen: since `asked`,
@@ -1683,7 +1685,14 @@ impl LivePty {
             copy_asked_at: None,
             choice_audit: Default::default(),
             review_route: ReviewRoute::Terminal,
+            launch_notice: None,
         })
+    }
+
+    fn show_launch_notice(&mut self, out: &mut impl Write) {
+        if let Some(message) = self.launch_notice.take() {
+            let _ = write!(out, "[vapor] {message}\r\n");
+        }
     }
 
     fn approval_wait(&mut self, approver: &mut Approver, now: Instant) -> Duration {
@@ -3866,6 +3875,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<SessionOutcome, String> {
         self.keep_conversation_files();
 
+        active.show_launch_notice(&mut host_out);
         let mut recovery = self
             .rex_recovery
             .then(|| crate::rex::recovery::Recorder::start(&self.config, self.restore.as_deref()))
@@ -5360,17 +5370,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             selection.generation,
                             &before_lease,
                         );
-                        let retry_start = limit
-                            .startup_retry
-                            .schedule(&mut waiting, &self.switch_misses.borrow());
+                        let misses = self.switch_misses.borrow();
+                        let retry_start = limit.startup_retry.schedule(&mut waiting, &misses);
                         park = Some(waiting);
-                        let notice = if self.own_ready(Instant::now()) {
-                            String::new()
-                        } else if retry_start {
-                            "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned()
-                        } else {
-                            rotation_wait_notice(wait, &self.switch_misses.borrow())
-                        };
+                        let notice = rotation_wait_notice(
+                            wait,
+                            &misses,
+                            self.own_ready(Instant::now()),
+                            retry_start,
+                        );
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -5381,7 +5389,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 rotation_failed_headline(
                                     reason,
                                     claude_limited_model(&active.screen).as_ref(),
-                                    &self.switch_misses.borrow(),
+                                    &misses,
                                 ),
                             )));
                         }
@@ -6757,7 +6765,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let banner_line = self.continued_on(previous, &active.account);
         host_out
             .write_all(banner_line.as_bytes())
-            .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
+            .map_err(|e| format!("failed to write swap banner: {e}"))?;
+        active.show_launch_notice(host_out);
+        host_out
+            .write_all(&active.modes.restore_bytes())
             .and_then(|()| host_out.flush())
             .map_err(|e| format!("failed to write swap banner: {e}"))?;
         active
@@ -7072,7 +7083,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .map_or_else(|| lease.account_id.0.clone(), |a| a.label);
                             self.switch_misses
                                 .borrow_mut()
-                                .push((label, SwitchMiss::StartupFailed));
+                                .push((label, SwitchMiss::launch_failure(&reason)));
                             let (next, _) = rotation.step(RotationInput::ReplacementLimited {
                                 now_secs: now_secs(),
                                 reason,
@@ -7718,7 +7729,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         account: AccountRecord,
         initial: bool,
     ) -> Result<LivePty, String> {
-        let (mut spec, review_route) = self.build_spawn_spec_with_hook(&account, initial)?;
+        let (mut spec, review_route, launch_notice) =
+            self.build_spawn_spec_with_hook(&account, initial)?;
         mark_session_lines(&mut spec, self.inbox.is_some());
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
@@ -7836,6 +7848,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.resumed = resumed;
         pty.forks = forks;
         pty.review_route = review_route;
+        pty.launch_notice = launch_notice;
         let chosen = running::Kept::of(pty.provider, &spec.argv);
         // A record can say nothing about ultracode, so the launch is remembered.
         if chosen.has_ultracode() {
@@ -8078,7 +8091,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         account: &AccountRecord,
         include_initial_prompt: bool,
-    ) -> Result<(SpawnSpec, ReviewRoute), String> {
+    ) -> Result<(SpawnSpec, ReviewRoute, Option<&'static str>), String> {
         let adapter = adapter_for(account.provider);
         // The session's own options are for the client it was opened with. Another
         // provider's client takes the conversation from the handoff, not from them.
@@ -8292,15 +8305,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(customizer) => customizer(account, spec),
             None => spec,
         };
-        if account.provider == ProviderKind::Codex {
+        let launch_notice = if account.provider == ProviderKind::Codex {
             let review: &[&str] = if owned_auto_review {
                 &crate::approvals::CODEX_AUTO_REVIEW_ARGS
             } else {
                 &[]
             };
-            vapor_providers::codex_options::session(&mut spec, &extra, review)?;
-        }
-        Ok((spec, review_route))
+            vapor_providers::codex_options::session(&mut spec, &extra, review)?
+        } else {
+            None
+        };
+        Ok((spec, review_route, launch_notice))
     }
 }
 
@@ -10146,19 +10161,52 @@ fn at_work(cls: ScreenClassification) -> bool {
 }
 
 /// Why a harness that a rotation tried did not take over the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SwitchMiss {
     /// Its client showed a usage limit too.
     Limited,
     /// The client failed to launch or exited before reaching its prompt.
     StartupFailed,
+    /// Vapor refused to start Codex without a required setting.
+    CodexRefused(String),
     /// A prompt did not become available. The client may need the person.
     DidNotStart,
     /// Codex asked the person to change models.
     ModelChange,
 }
 
-fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> String {
+impl SwitchMiss {
+    fn launch_failure(reason: &str) -> Self {
+        if reason.starts_with(vapor_providers::codex_options::REFUSED) {
+            Self::CodexRefused(label(reason))
+        } else {
+            Self::StartupFailed
+        }
+    }
+}
+
+fn codex_refusal(misses: &[(String, SwitchMiss)]) -> Option<&str> {
+    misses.iter().find_map(|(_, miss)| match miss {
+        SwitchMiss::CodexRefused(reason) => Some(reason.as_str()),
+        _ => None,
+    })
+}
+
+fn rotation_wait_notice(
+    wait: Duration,
+    misses: &[(String, SwitchMiss)],
+    own_ready: bool,
+    retry_start: bool,
+) -> String {
+    if let Some(reason) = codex_refusal(misses) {
+        return format!("\r\n[vapor] {reason}\r\n");
+    }
+    if own_ready {
+        return String::new();
+    }
+    if retry_start {
+        return "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned();
+    }
     let why = if misses
         .iter()
         .any(|(_, miss)| *miss == SwitchMiss::ModelChange)
@@ -10178,6 +10226,9 @@ fn rotation_failed_headline(
     model: Option<&LimitedModel>,
     misses: &[(String, SwitchMiss)],
 ) -> String {
+    if let Some(reason) = codex_refusal(misses) {
+        return reason.to_owned();
+    }
     let mut text = match model {
         Some(LimitedModel::Named(name)) => format!("Claude {name} limit reached."),
         Some(LimitedModel::Unnamed) => "Claude model limit reached.".to_string(),
@@ -12715,6 +12766,7 @@ mod tests {
             copy_asked_at: None,
             choice_audit: Default::default(),
             review_route: ReviewRoute::Terminal,
+            launch_notice: None,
         };
         let tx = ScriptedReader { reads, tx };
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
@@ -15817,7 +15869,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             });
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             for first in [true, false] {
-                let (_, route) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
+                let (_, route, _) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
                 assert_eq!(route, expected);
             }
         }
@@ -16286,12 +16338,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
                 .with_session_approval(control.clone());
             for initial in [true, false] {
-                let (spec, route) = runner.build_spawn_spec_with_hook(account, initial).unwrap();
+                let (spec, route, _) = runner.build_spawn_spec_with_hook(account, initial).unwrap();
                 assert_eq!(route, ReviewRoute::Terminal);
                 assert_eq!(&spec.argv[..2], [mode, "auto"]);
             }
             control.offer_hook(0, true);
-            let (_, installed) = runner.build_spawn_spec_with_hook(account, false).unwrap();
+            let (_, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
             control.offer_hook(0, false);
             assert_eq!(installed, ReviewRoute::Native);
             assert_eq!(
@@ -16303,7 +16355,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     PtySessionRunner::new(runner.config.clone(), LocalPoolStore::in_memory())
                         .with_session_approval(SessionApproval::unavailable(enabled));
                 for initial in [true, false] {
-                    let (spec, route) =
+                    let (spec, route, _) =
                         runner.build_spawn_spec_with_hook(account, initial).unwrap();
                     assert_eq!(route, ReviewRoute::Person);
                     assert_eq!(&spec.argv[..2], [mode, "auto"]);
@@ -19017,13 +19069,31 @@ esac
         assert_eq!(argvs[0].1, options);
     }
 
+    #[test]
+    fn a_refused_codex_setting_explains_why_the_login_switch_failed() {
+        let reason = "Vapor can't set `sandbox_mode` with Codex 0.181.0, so run `vapor update` or install an older Codex.";
+        let misses = [("work".into(), SwitchMiss::launch_failure(reason))];
+        assert_eq!(
+            rotation_wait_notice(Duration::from_secs(120), &misses, false, true),
+            format!("\r\n[vapor] {reason}\r\n")
+        );
+        assert_eq!(rotation_failed_headline("Limit", None, &misses), reason);
+        assert_eq!(
+            SwitchMiss::launch_failure("unrelated failure"),
+            SwitchMiss::StartupFailed
+        );
+    }
+
     /// What a session that could not move off a limit says to the person: the limit, what
     /// became of each harness tried, and the way out a model limit leaves open.
     #[test]
     fn a_failed_rotation_says_what_each_harness_did_and_how_to_keep_working() {
         let fable = LimitedModel::Named("Fable".into());
         let tried = |pairs: &[(&str, SwitchMiss)]| -> Vec<(String, SwitchMiss)> {
-            pairs.iter().map(|(l, m)| ((*l).to_string(), *m)).collect()
+            pairs
+                .iter()
+                .map(|(l, m)| ((*l).to_string(), m.clone()))
+                .collect()
         };
         let mixed = tried(&[
             ("work", SwitchMiss::Limited),
@@ -19031,10 +19101,12 @@ esac
         ]);
         let wait = Duration::from_secs(120);
         assert_eq!(
-            rotation_wait_notice(wait, &mixed),
+            rotation_wait_notice(wait, &mixed, false, false),
             "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
         );
-        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No login has room"));
+        assert!(
+            rotation_wait_notice(wait, &mixed[..1], false, false).contains("No login has room")
+        );
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),
             "Codex usage limit reached. No other harness took over: work is at its limit too, \

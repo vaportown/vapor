@@ -19,12 +19,28 @@ use vapor_os::{command_output::capture, private_file, process::program_version};
 type Answers = BTreeMap<String, bool>;
 static CACHE: Mutex<BTreeMap<String, Answers>> = Mutex::new(BTreeMap::new());
 
+const NO_PRIMER: &str =
+    "This Codex doesn't take Vapor's instructions, so its agent doesn't know Vapor's commands.";
+
+fn is_primer(value: &str) -> bool {
+    value.starts_with("developer_instructions=") && value == crate::primer::codex_setting()
+}
+
+fn is_notice(value: &str) -> bool {
+    value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1]
+}
+
 /// The adapter and primer prepend their options. Among the remaining words,
 /// check only Vapor's review defaults and the effort a session can restore.
-pub fn session(spec: &mut SpawnSpec, extra: &[String], review: &[&str]) -> Result<(), String> {
+/// Return a notice for the terminal if the session has to run without the primer.
+pub fn session(
+    spec: &mut SpawnSpec,
+    extra: &[String],
+    review: &[&str],
+) -> Result<Option<&'static str>, String> {
     let program = Path::new(&spec.program);
     if !program.ends_with("codex") || !spec.argv.ends_with(extra) {
-        return Ok(());
+        return Ok(None);
     }
     let prefix = spec.argv.len() - extra.len();
     adapt(program, &mut spec.argv, |index, value| {
@@ -41,14 +57,14 @@ pub fn session(spec: &mut SpawnSpec, extra: &[String], review: &[&str]) -> Resul
 
 /// Vapor supplies the entire command line for a background helper.
 pub(crate) fn helper(program: &Path, args: &mut Vec<String>) -> Result<(), String> {
-    adapt(program, args, |_, _| true)
+    adapt(program, args, |_, _| true).map(|_| ())
 }
 
 fn adapt(
     program: &Path,
     args: &mut Vec<String>,
     ours: impl Fn(usize, &str) -> bool,
-) -> Result<(), String> {
+) -> Result<Option<&'static str>, String> {
     let options: Vec<_> = args
         .windows(2)
         .enumerate()
@@ -57,33 +73,34 @@ fn adapt(
         .map(|(i, pair)| (i, pair[1].as_str()))
         .collect();
     if options.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let settings: Vec<_> = options.iter().map(|&(_, value)| value).collect();
     let accepted = known(program, &settings);
     let mut omit = Vec::new();
+    let mut notice = None;
     for (index, value) in options {
         if accepted.contains(&value) {
             continue;
         }
-        // These only hide questions. Keep new settings required until reviewed.
-        if value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1] {
-            omit.push(index);
-            continue;
+        if is_primer(value) {
+            notice = Some(NO_PRIMER);
+        } else if !is_notice(value) {
+            let name = value.split_once('=').map_or(value, |(key, _)| key);
+            let release = version(program).unwrap_or_else(|| "(version unknown)".into());
+            return Err(format!(
+                "{REFUSED}{name}` with Codex {release}, so run `vapor update` or install an older Codex."
+            ));
         }
-        let name = value.split_once('=').map_or(value, |(key, _)| key);
-        let release = version(program).unwrap_or_else(|| "(version unknown)".into());
-        return Err(format!(
-            "{REFUSED}{name}` with Codex {release}, so run `vapor update` or install an older Codex."
-        ));
+        omit.push(index);
     }
     for i in omit.into_iter().rev() {
         args.drain(i..i + 2);
     }
-    Ok(())
+    Ok(notice)
 }
 
-pub(crate) const REFUSED: &str = "Vapor can't set `";
+pub const REFUSED: &str = "Vapor can't set `";
 
 fn version(program: &Path) -> Option<String> {
     let bin = executable(program.to_str()?)?;
@@ -167,12 +184,15 @@ fn checked<'a>(
             return None;
         }
         cache = CACHE.lock().ok()?;
-        let answers = cache.get_mut(&id)?;
-        answers.extend(found);
-        if let Some(file) = file {
-            let _ = stage_atomic_with(&file, |f| {
-                serde_json::to_writer(f, answers).map_err(std::io::Error::other)
-            });
+        // Keep earlier answers but never cache a guess about the remaining fields.
+        if let Probe::Complete(found) = found {
+            let answers = cache.get_mut(&id)?;
+            answers.extend(found);
+            if let Some(file) = file {
+                let _ = stage_atomic_with(&file, |f| {
+                    serde_json::to_writer(f, answers).map_err(std::io::Error::other)
+                });
+            }
         }
     }
     let answers = cache.get(&id)?;
@@ -180,16 +200,24 @@ fn checked<'a>(
         settings
             .iter()
             .copied()
-            .filter(|s| s.split_once('=').is_some_and(|(name, _)| answers[name]))
+            .filter(|s| {
+                s.split_once('=')
+                    .is_some_and(|(name, _)| answers.get(name) == Some(&true))
+            })
             .collect(),
     )
+}
+
+enum Probe {
+    Complete(Answers),
+    OmitOptional,
 }
 
 fn ask(
     bin: &Path,
     mut pending: BTreeMap<&str, &str>,
     mut expired: impl FnMut() -> bool,
-) -> Option<Answers> {
+) -> Option<Probe> {
     let dir = PrivateTempDir::create().ok()?;
     let mut answers = Answers::new();
     while !pending.is_empty() {
@@ -212,11 +240,23 @@ fn ask(
             .trim()
             .strip_prefix("Error: unknown configuration field `")?
             .split_once("` for -c/--config.")?;
-        // Each retry must remove a field from this very command.
-        pending.remove(name)?;
-        answers.insert(name.to_owned(), false);
+        // Codex names just the table when it no longer knows any of its fields.
+        let before = pending.len();
+        pending.retain(|&key, _| {
+            let gone = key == name || key.strip_prefix(name).is_some_and(|s| s.starts_with('.'));
+            if gone {
+                answers.insert(key.to_owned(), false);
+            }
+            !gone
+        });
+        if pending.len() == before {
+            return pending
+                .values()
+                .all(|value| is_notice(value) || is_primer(value))
+                .then_some(Probe::OmitOptional);
+        }
     }
-    Some(answers)
+    Some(Probe::Complete(answers))
 }
 
 fn identity(program: &Path) -> Option<String> {
@@ -290,9 +330,7 @@ exit 0
         );
     }
 
-    /// Starts a session with every option that a release may lose, as the adapter and the
-    /// primer put them in front.
-    fn starts(bin: &Path) -> Result<Vec<String>, String> {
+    fn starts(bin: &Path) -> (Vec<String>, Option<&'static str>) {
         let primer = crate::primer::codex_setting();
         let options = [["-c", &primer], NO_UPDATE_QUESTION, NO_MODEL_NUDGE];
         let mut spec = SpawnSpec {
@@ -302,8 +340,8 @@ exit 0
             cwd: "/".into(),
             initial_prompt_via_queue: true,
         };
-        session(&mut spec, &[], &[])?;
-        Ok(spec.argv)
+        let notice = session(&mut spec, &[], &[]).unwrap();
+        (spec.argv, notice)
     }
 
     /// The words of Codex 0.180.0 for a field, or a table, that it doesn't know.
@@ -311,7 +349,7 @@ exit 0
         let bin = home.join("codex");
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in\n    --version) echo codex-cli 0.190.0; exit 0 ;;\n    \
-             *'-c {name}'*)\n        echo 'Error: unknown configuration field `{name}` for \
+             *'-c {name}='*|*'-c {name}.'*)\n        echo 'Error: unknown configuration field `{name}` for \
              -c/--config. Use a dedicated flag or set the key in config.toml.' >&2\n        \
              exit 1 ;;\nesac\nexit 0\n"
         );
@@ -319,13 +357,12 @@ exit 0
         bin
     }
 
-    /// Second look at codex-options. When Codex loses a whole table, it names only the table,
-    /// so nothing is left out and every session ends at once.
     #[test]
-    fn second_look_a_session_starts_when_a_whole_table_is_gone() {
+    fn a_session_starts_when_a_whole_notice_table_is_gone() {
         let dir = tempfile::tempdir().unwrap();
         let bin = codex_without(dir.path(), "notice");
-        let argv = starts(&bin).unwrap();
+        let (argv, notice) = starts(&bin);
+        assert_eq!(notice, None);
         assert!(
             !argv.iter().any(|word| word == NO_MODEL_NUDGE[1]),
             "{argv:?}"
@@ -333,25 +370,41 @@ exit 0
         assert!(argv.iter().any(|word| word == NO_UPDATE_QUESTION[1]));
     }
 
-    /// The same for a table that protects the person: the start is refused with the sentence,
-    /// not with Codex's own error.
     #[test]
-    fn second_look_a_lost_table_that_protects_the_person_is_named() {
+    fn a_lost_table_that_protects_the_person_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let bin = codex_without(dir.path(), "otel");
-        let mut args = Vec::from(["-c", r#"otel.exporter="none""#].map(String::from));
+        let fields = [
+            "otel.exporter='none'",
+            "otel.log_user_prompt=false",
+            "otel_extra=true",
+        ];
+        assert_eq!(known(&bin, &fields), ["otel_extra=true"]);
+        let mut args = Vec::from(["-c", fields[0]].map(String::from));
         let refusal = helper(&bin, &mut args).unwrap_err();
-        assert!(refusal.contains("`otel"), "{refusal}");
+        assert!(refusal.contains("`otel.exporter`"), "{refusal}");
     }
 
-    /// The primer explains Vapor to the agent. A person's own `developer_instructions` replace
-    /// it without a word, so a release without the field is no reason to refuse every session.
     #[test]
-    fn second_look_a_session_starts_without_the_primer() {
+    fn a_session_starts_without_the_primer_and_explains_why() {
         let dir = tempfile::tempdir().unwrap();
         let bin = codex_without(dir.path(), "developer_instructions");
-        let argv = starts(&bin).unwrap();
+        let (argv, notice) = starts(&bin);
+        assert_eq!(notice, Some(NO_PRIMER));
         assert_eq!(argv, [NO_UPDATE_QUESTION, NO_MODEL_NUDGE].concat());
+    }
+
+    #[test]
+    fn an_unmatched_field_omits_only_optional_settings_without_caching_a_guess() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex(dir.path());
+        let flag = bin.with_extension("unrelated");
+        fs::write(&flag, "").unwrap();
+        assert_eq!(starts(&bin), (vec![], Some(NO_PRIMER)));
+        fs::remove_file(flag).unwrap();
+        let (argv, notice) = starts(&bin);
+        assert_eq!(notice, None);
+        assert!(argv.ends_with(&NO_MODEL_NUDGE.map(String::from)));
     }
 
     #[test]
