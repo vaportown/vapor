@@ -3128,6 +3128,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     limited: RefCell<BTreeMap<AccountId, u64>>,
     /// The model and effort that each client last ran with in this session.
     kept: RefCell<BTreeMap<ProviderKind, running::Kept>>,
+    follower: RefCell<Option<running::Follower>>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -3184,6 +3185,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             size_source: None,
             size: Cell::new(size),
             kept: RefCell::default(),
+            follower: RefCell::default(),
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -3611,13 +3613,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    /// Notes what a conversation runs with, for every later launch of its client.
-    fn remember(&self, login: &AccountRecord, id: &str) {
+    /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
+    /// with for every later launch of its client.
+    fn follow(&self, login: &AccountRecord, id: &str, budget: u64) {
         let Some(home) = vapor_os::paths::local_client_home() else {
             return;
         };
-        if let Some(kept) = running::read(login, &home, &self.config.cwd, id) {
-            self.kept.borrow_mut().insert(login.provider, kept);
+        let mut follower = self.follower.borrow_mut();
+        let follower = match &mut *follower {
+            Some(own) if own.follows(&login.id, id) => own,
+            other => other.insert(running::Follower::new(&login.id, id)),
+        };
+        if let Some(found) = follower.read(login, &home, &self.config.cwd, budget) {
+            let mut kept = self.kept.borrow_mut();
+            kept.entry(login.provider).or_default().take_in(found);
+        }
+    }
+
+    /// Keeps up with the record of the running client, so that a move never waits for it.
+    fn follow_running(&self, active: &LivePty, now: Instant) {
+        let due = self.follower.borrow().as_ref().is_none_or(|f| f.due(now));
+        if let Some(id) = active.native_id.as_deref()
+            && due
+        {
+            self.follow(&active.account, id, running::STEP);
         }
     }
 
@@ -3635,7 +3654,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some((account, id)) = resume
             && let Ok(login) = self.find_account(&account)
         {
-            self.remember(&login, &id);
+            self.follow(&login, &id, u64::MAX);
         }
     }
 
@@ -5226,6 +5245,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
+            self.follow_running(&active, now);
             let current_resets = router.conversation_resets(active.provider);
             if current_resets != seen_conversation_resets {
                 seen_conversation_resets = current_resets;
@@ -6455,7 +6475,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     if let Some(id) = active.native_id.as_deref() {
-                        self.remember(&active.account, id);
+                        self.follow(&active.account, id, u64::MAX);
                     }
                     let req = AcquireLeaseRequest {
                         session_id: self.config.session_id.clone(),
@@ -16824,7 +16844,7 @@ esac
         config.primer = false;
         config.extra_args = vec!["--model".into(), "opus".into()];
         let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-        runner.remember(&account, id);
+        runner.follow(&account, id, u64::MAX);
         for (initial, model) in [(true, "opus"), (false, "claude-fable-5-5")] {
             let argv = runner.build_spawn_spec(&account, initial).unwrap().argv;
             let named: Vec<_> = argv.windows(2).filter(|w| w[0] == "--model").collect();

@@ -340,7 +340,6 @@ mod tests {
             access_key: Some("secret-key".into()),
             limited: Default::default(),
             kept: Default::default(),
-            kept: Default::default(),
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);

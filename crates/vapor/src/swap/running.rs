@@ -6,38 +6,106 @@
 //! are, and each later launch of that client gets them as options.
 
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Effort, Family};
-use vapor_proto::{AccountRecord, ProviderKind};
-use vapor_providers::{claude_running, codex_running, manager_turn, model_cache};
+use vapor_proto::{AccountId, AccountRecord, ProviderKind};
+use vapor_providers::claude_running::Running;
+use vapor_providers::{codex_running, manager_turn, model_cache};
+
+/// How much of a record one look reads while the client runs. A record can be hundreds
+/// of megabytes, and the terminal must not wait for it.
+pub(super) const STEP: u64 = 4 << 20;
+/// How long between two looks.
+const PAUSE: Duration = Duration::from_millis(500);
 
 /// What a client last ran with.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Kept {
     model: Option<String>,
     effort: Option<String>,
+    ultracode: Option<bool>,
 }
 
-/// Reads conversation `id` that `login`'s client had in `cwd`.
-pub(super) fn read(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Option<Kept> {
-    let path = manager_turn::transcript(login, home, cwd, id)?;
-    let found = match login.provider {
-        ProviderKind::Claude => claude_running::running(&path),
-        ProviderKind::Codex => codex_running::running(&path),
-        // Antigravity names its level in the model, and its record names neither.
-        ProviderKind::Antigravity => None,
-    }?;
-    Some(Kept {
-        model: found.model,
-        effort: match found.ultracode {
-            true => Some("ultracode".into()),
-            false => found.effort,
-        },
-    })
+/// Reads one conversation's record as the client adds to it.
+pub(super) struct Follower {
+    login: AccountId,
+    id: String,
+    at: u64,
+    found: Running,
+    looked: Instant,
+}
+
+impl Follower {
+    pub(super) fn new(login: &AccountId, id: &str) -> Self {
+        Self {
+            login: login.clone(),
+            id: id.to_owned(),
+            at: 0,
+            found: Running::default(),
+            looked: Instant::now(),
+        }
+    }
+
+    pub(super) fn follows(&self, login: &AccountId, id: &str) -> bool {
+        &self.login == login && self.id == id
+    }
+
+    pub(super) fn due(&self, now: Instant) -> bool {
+        now.duration_since(self.looked) >= PAUSE
+    }
+
+    /// Reads about `budget` bytes of whole lines that are new. Answers once it has read
+    /// to the end, since an older part of the record would name older settings.
+    pub(super) fn read(
+        &mut self,
+        login: &AccountRecord,
+        home: &Path,
+        cwd: &str,
+        budget: u64,
+    ) -> Option<&Running> {
+        self.looked = Instant::now();
+        let note: fn(&mut Running, &str) = match login.provider {
+            ProviderKind::Claude => Running::note,
+            ProviderKind::Codex => codex_running::note,
+            // Antigravity names its level in the model, and its record names neither.
+            ProviderKind::Antigravity => return None,
+        };
+        let path = manager_turn::transcript(login, home, cwd, &self.id)?;
+        let mut file = vapor_os::private_file::open_regular(&path).ok()?;
+        if file.metadata().ok()?.len() < self.at {
+            self.at = 0;
+        }
+        file.seek(SeekFrom::Start(self.at)).ok()?;
+        let mut input = BufReader::with_capacity(1 << 16, file);
+        let mut line = Vec::new();
+        let end = self.at.saturating_add(budget);
+        while self.at < end {
+            line.clear();
+            let read = input.read_until(b'\n', &mut line).ok()?;
+            // The client is still writing its last line.
+            if line.last() != Some(&b'\n') {
+                return Some(&self.found);
+            }
+            self.at += read as u64;
+            if let Ok(text) = std::str::from_utf8(&line) {
+                note(&mut self.found, text);
+            }
+        }
+        None
+    }
 }
 
 impl Kept {
+    /// Takes what a record says over what was known. What it doesn't say stays.
+    pub(super) fn take_in(&mut self, found: &Running) {
+        self.model = found.model.clone().or(self.model.take());
+        self.effort = found.effort.clone().or(self.effort.take());
+        self.ultracode = found.ultracode.or(self.ultracode);
+    }
+
     /// The model and effort that a lease has to have room for, when the client is
     /// `provider` and its model is of a family that Vapor knows.
     pub(super) fn started(&self, provider: ProviderKind) -> Option<Started> {
@@ -60,7 +128,7 @@ impl Kept {
         for (_, _, is_model) in settings(kind, args) {
             match is_model {
                 true => self.model = None,
-                false => self.effort = None,
+                false => (self.effort, self.ultracode) = (None, None),
             }
         }
         self
@@ -89,6 +157,38 @@ impl Kept {
         }
         let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
         args.splice(end..end, new);
+        if kind == ProviderKind::Claude && self.ultracode == Some(true) {
+            ultracode(args);
+        }
+    }
+}
+
+/// Turns ultracode on by a setting, which stands beside the effort level.
+fn ultracode(args: &mut Vec<String>) {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let Some(at) = args[..end].iter().rposition(|a| a == "--settings") else {
+        let new = ["--settings".to_owned(), r#"{"ultracode":true}"#.to_owned()];
+        args.splice(end..end, new);
+        return;
+    };
+    let own = args.get(at + 1).and_then(|raw| {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+    });
+    match own {
+        Some(mut settings) => {
+            settings.insert("ultracode".into(), true.into());
+            args[at + 1] = serde_json::Value::Object(settings).to_string();
+        }
+        // The person's settings are a file, and Claude reads one `--settings` alone.
+        None => {
+            for (start, words, is_model) in settings(ProviderKind::Claude, args).into_iter().rev() {
+                if !is_model {
+                    args.drain(start..start + words);
+                }
+            }
+            let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            args.splice(end..end, ["--effort".to_owned(), "ultracode".to_owned()]);
+        }
     }
 }
 
@@ -127,6 +227,7 @@ mod tests {
         Kept {
             model: Some(model.into()),
             effort: Some(effort.into()),
+            ultracode: None,
         }
     }
 
@@ -142,6 +243,24 @@ mod tests {
             args,
             words("--verbose --model claude-fable-5-5 --effort ultracode -- --model x")
         );
+        let mut both = kept("claude-opus-5-6", "max");
+        both.ultracode = Some(true);
+        let mut args = words("--verbose");
+        both.apply(ProviderKind::Claude, &mut args);
+        assert_eq!(
+            args,
+            words("--verbose --model claude-opus-5-6 --effort max --settings {\"ultracode\":true}")
+        );
+        let mut args = words("--settings {\"a\":1}");
+        both.apply(ProviderKind::Claude, &mut args);
+        assert_eq!(args[1], "{\"a\":1,\"ultracode\":true}");
+        let mut args = words("--settings mine.json");
+        both.apply(ProviderKind::Claude, &mut args);
+        assert_eq!(
+            args,
+            words("--settings mine.json --model claude-opus-5-6 --effort ultracode")
+        );
+
         let mut args = words("-m old -c model_reasoning_effort=low -c other=1");
         kept("gpt-6-sol", "high").apply(ProviderKind::Codex, &mut args);
         assert_eq!(
@@ -153,7 +272,8 @@ mod tests {
                 .unless_set_by(ProviderKind::Claude, &words("--model opus")),
             Kept {
                 model: None,
-                effort: Some("high".into())
+                effort: Some("high".into()),
+                ultracode: None
             }
         );
         assert_eq!(
