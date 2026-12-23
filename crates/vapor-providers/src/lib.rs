@@ -29,6 +29,7 @@ pub mod links;
 pub mod manager_turn;
 pub mod mission_receipts;
 pub mod mission_routing;
+pub mod mode;
 pub mod model_cache;
 pub mod native_codex_display;
 mod native_output;
