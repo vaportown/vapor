@@ -557,21 +557,10 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
 }
 
-/// Whether `task` is a Claude session, launching or running, of conversation `id`: the
-/// one its client reported, or the one it was opened to resume.
-fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
-    let names = |facet: &str, field: &str| {
-        task.facets
-            .get(facet)
-            .and_then(|f| f.get(field))
-            .and_then(serde_json::Value::as_str)
-            == Some(id)
-    };
-    task.provider == ProviderKind::Claude
-        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-        && (names(vapor_proto::NATIVE_SESSION_FACET, "id")
-            || names(vapor_proto::RESUME_FACET, "id")
-            || names(vapor_proto::RESUME_FACET, "from"))
+/// Whether `id` is the conversation that `task` runs, or ran last.
+pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
+    let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+    known.is_some_and(|known| known["id"] == id)
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {

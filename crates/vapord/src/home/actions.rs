@@ -3,13 +3,16 @@
 
 //! Starts sessions and brings their panes forward.
 
+use super::sessions::is_here;
 use super::{No, Reply, models};
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
-use crate::state::DaemonState;
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
+use crate::state::{DaemonState, local_hostname, runs_conversation};
+use crate::untracked;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::{tidy_title, title_from_intent};
@@ -17,8 +20,10 @@ pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
-    LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskOrigin, TaskRecord, TaskState,
+    LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskOrigin, TaskRecord,
+    TaskState, is_conversation_id,
 };
+use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
 use vapor_search::history::scrub;
 
@@ -112,6 +117,7 @@ pub(crate) async fn start(
 /// shows Vapor's screen.
 pub(crate) async fn open(state: &DaemonState, session: String, from: Option<String>) -> Reply {
     let task = state.get_task(&session).ok_or_else(unknown)?;
+    let task = successor(state, &task).unwrap_or(task);
     rex_link::ready(state).await?;
     let block = if ended(&task).is_none() {
         let layout = rex_link::layout(state).unwrap_or_default();
@@ -124,7 +130,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             _ => return Err(outside()),
         }
     } else {
-        let id = reopen(state, &session, &rex_link::random(), None).await?;
+        let id = reopen(state, &task.id, &rex_link::random(), None).await?;
         let Some(block) = state.get_task(&id).and_then(|task| task.rex_block) else {
             return Ok(HomeReply::Done);
         };
@@ -135,9 +141,32 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
     Ok(HomeReply::Done)
 }
 
+/// The session that goes on with the conversation of one that ended. Two clients must never
+/// write to one conversation.
+fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
+    ended(task)?;
+    let conversation = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
+    holder(state, conversation).filter(|holder| ended(holder).is_none())
+}
+
+/// The session that runs a conversation, or else the one that ran it last.
+fn holder(state: &DaemonState, conversation: &str) -> Option<TaskRecord> {
+    let holds = |task: &&TaskRecord| is_here(state, task) && runs_conversation(task, conversation);
+    let last = state.with_tasks(|tasks| {
+        let held = tasks.records().filter(holds);
+        held.max_by_key(|task| (ended(task).is_none(), task.updated_at_secs))
+            .cloned()
+    });
+    last.flatten()
+}
+
 fn outside() -> No {
     let say = "This session runs outside Rex. Find it in the terminal where you started it.";
     No::new(Refusal::Failed, say)
+}
+
+fn unsaved() -> No {
+    No::new(Refusal::Failed, "Vapor couldn't save the new session.")
 }
 
 fn unknown() -> No {
@@ -157,7 +186,7 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
             return Ok(id);
         }
         let family = new.family;
-        let mut task = record(&state, id, new).await?;
+        let mut task = record(&state, id, new)?;
         if let Some(key) = known.as_ref().and_then(|known| known.facets.get(OPENING)) {
             task.facets.insert(OPENING.into(), key.clone());
         }
@@ -168,10 +197,8 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
             // Rex refused the first try. The person may have changed the prompt since.
             let again = |known: &mut TaskRecord| known.clone_from(&task);
             state.change_session(&task.id, again).await;
-        } else if let Err(error) = state.add_session(task.clone()).await {
-            eprintln!("vapord: could not write a session: {error}");
-            let say = "Vapor couldn't save the new session.";
-            return Err(No::new(Refusal::Failed, say));
+        } else if state.add_session(task.clone()).await.is_err() {
+            return Err(unsaved());
         }
         launch(&state, &task, None).await?;
         Ok(task.id)
@@ -197,50 +224,62 @@ fn session_id(key: &str) -> String {
     format!("task-{digits}")
 }
 
-async fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord, No> {
-    let folder = Path::new(&new.folder);
-    if !folder.is_absolute() || !folder.is_dir() {
-        let say = format!("There is no folder {}.", new.folder);
-        return Err(No::new(Refusal::Failed, say));
-    }
+fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord, No> {
     if new.prompt.trim().is_empty() {
         return Err(No::new(Refusal::Failed, "Type a prompt first."));
     }
     check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
-    let project = folder.file_name().unwrap_or(folder.as_os_str());
-    let project = project.to_string_lossy().into_owned();
-    // Rex shows the title, and a prompt may begin with a key or a password.
-    let words = scrub(new.title.as_ref().unwrap_or(&new.prompt));
-    let words = state.checked_name_text(words).await.unwrap_or_default();
-    let title = match new.title {
-        Some(_) => tidy_title(&words),
-        None => title_from_intent(&words),
-    }
-    .unwrap_or_else(|| project.clone());
     let started = Started {
         family: new.family,
         effort: new.effort,
     };
-    let mut facets = std::collections::BTreeMap::from([
-        (Started::FACET.to_owned(), json!(started)),
-        // The model belongs to one client, so the wrapper stays with it.
-        ("vapor.initial_provider".to_owned(), true.into()),
-    ]);
+    let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
     }
+    let provider = match new.family.client() {
+        // A record can't name OpenCode. Its family does.
+        Client::Claude | Client::OpenCode => ProviderKind::Claude,
+        Client::Codex => ProviderKind::Codex,
+        Client::Antigravity => ProviderKind::Antigravity,
+    };
+    blank(
+        state, id, provider, new.folder, new.prompt, new.title, facets,
+    )
+}
+
+fn blank(
+    state: &DaemonState,
+    id: String,
+    provider: ProviderKind,
+    folder: String,
+    prompt: String,
+    title: Option<String>,
+    mut facets: BTreeMap<String, Value>,
+) -> Result<TaskRecord, No> {
+    let path = Path::new(&folder);
+    if !path.is_absolute() || !path.is_dir() {
+        let say = format!("There is no folder {folder}.");
+        return Err(No::new(Refusal::Failed, say));
+    }
+    let project = path.file_name().unwrap_or(path.as_os_str());
+    let project = project.to_string_lossy().into_owned();
+    // Rex shows the title, and a prompt may begin with a key or a password.
+    let words = scrub(title.as_ref().unwrap_or(&prompt));
+    let title = match title {
+        Some(_) => tidy_title(&words),
+        None => title_from_intent(&words),
+    }
+    .unwrap_or_else(|| project.clone());
+    // The model or the conversation belongs to one client, so the wrapper stays with it.
+    facets.insert("vapor.initial_provider".into(), true.into());
     let now = DaemonState::now_secs();
     let mut task = TaskRecord {
         id,
         title,
-        prompt: new.prompt,
-        provider: match new.family.client() {
-            // A record can't name OpenCode. Its family does.
-            Client::Claude | Client::OpenCode => ProviderKind::Claude,
-            Client::Codex => ProviderKind::Codex,
-            Client::Antigravity => ProviderKind::Antigravity,
-        },
-        cwd: new.folder,
+        prompt,
+        provider,
+        cwd: folder,
         project,
         rex_session: String::new(),
         rex_window: None,
@@ -357,6 +396,9 @@ pub(crate) async fn reopen(
         if ended(&task).is_none() || (again && task.has_launch_evidence()) {
             return Ok(id);
         }
+        if let Some(other) = successor(&state, &task) {
+            return Ok(other.id);
+        }
         rex_link::ready(&state).await?;
         let (home, name) = (state.effective_home_dir(), id.clone());
         let allowed = crate::blocking::run(move || mission_receipts::allow(&home, &name)).await;
@@ -378,6 +420,85 @@ pub(crate) async fn reopen(
         ))
     };
     opened.await.unwrap_or_else(failed)
+}
+
+/// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
+/// outside Vapor. None: nobody knows it.
+pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
+    let known = state.get_task(id).filter(|task| is_here(state, task));
+    if let Some(task) = known.or_else(|| holder(state, id)) {
+        let opened = reopen(state, &task.id, &rex_link::random(), None).await;
+        return opened.map(Some);
+    }
+    if !is_conversation_id(id) {
+        return Ok(None);
+    }
+    let (state, id) = (state.clone(), id.to_owned());
+    // The files that this puts in place belong to the new pane, also when nobody waits for it.
+    let adopted = crate::spawn_background(async move { adopt(&state, &id).await });
+    let failed = |_| {
+        Err(No::new(
+            Refusal::Failed,
+            "Vapor couldn't open the conversation.",
+        ))
+    };
+    adopted.await.unwrap_or_else(failed)
+}
+
+/// Makes a session of a Claude conversation that ran outside Vapor.
+async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>, No> {
+    let _turn = state.session_turn().lock().await;
+    // The same request may have come twice.
+    if let Some(task) = holder(state, conversation) {
+        return Ok(Some(task.id));
+    }
+    rex_link::ready(state).await?;
+    let (host, name) = (state.host_id().clone(), local_hostname());
+    let mut logins = state.accounts().await;
+    logins.retain(|login| local_enrollment(login, Some(&host), &name));
+    let (home, id) = (state.effective_home_dir(), conversation.to_owned());
+    let find = move || untracked::locate(&home, &logins, &id, DaemonState::now_secs());
+    let found = crate::blocking::run(find).await;
+    let found = found.unwrap_or_else(|_| Err("Vapor couldn't look for it.".into()));
+    let Some(found) = found.map_err(|why| No::new(Refusal::Failed, why))? else {
+        return Ok(None);
+    };
+    let known = json!({"id": conversation, "account_id": found.account.0});
+    let mut native = known.clone();
+    native["provider"] = json!(ProviderKind::Claude);
+    let facets = BTreeMap::from([
+        (RESUME_FACET.to_owned(), known),
+        (NATIVE_SESSION_FACET.to_owned(), native),
+    ]);
+    let short = conversation.split('-').next().unwrap_or_default();
+    let prompt = format!("Resume Claude conversation {short}");
+    let id = rex_link::random();
+    let task = blank(
+        state,
+        id,
+        ProviderKind::Claude,
+        found.cwd,
+        prompt,
+        None,
+        facets,
+    )?;
+    let opened = match state.add_session(task.clone()).await {
+        Ok(()) => launch(state, &task, None).await,
+        Err(_) => Err(unsaved()),
+    };
+    if let Some(files) = found.adoption {
+        if opened.is_ok() {
+            files.keep();
+        } else {
+            let _ = crate::blocking::run(move || drop(files)).await;
+        }
+    }
+    if let Err(no) = opened {
+        // Without its files the session can't come back. The next try finds the conversation.
+        let _ = state.dismiss_task(&task.id).await;
+        return Err(no);
+    }
+    Ok(Some(task.id))
 }
 
 fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {

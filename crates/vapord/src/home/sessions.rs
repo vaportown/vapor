@@ -445,7 +445,7 @@ fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
 }
 
 /// The table may hold records of another machine.
-fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
+pub(super) fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
     task.host_id
         .as_ref()
         .is_none_or(|host| host == state.host_id())
