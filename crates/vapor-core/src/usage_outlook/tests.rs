@@ -3,6 +3,7 @@
 
 use super::*;
 use proptest::prelude::*;
+use std::slice::from_ref;
 use vapor_proto::home::Window;
 
 /// Thursday, 17 December 2026, 3pm UTC.
@@ -363,7 +364,7 @@ fn a_late_reading_goes_on_at_the_last_speed() {
     let stale = Outlook::Stale {
         read: NOW - 5 * HOUR - 30 * MINUTE,
     };
-    check("read before the work began", &[old.clone()], stale);
+    check("read before the work began", from_ref(&old), stale);
     let full = login("Claude B", 100.0, dec(23, 13), 0.0);
     check("next to a full login", &[old, full.clone()], stale);
     // Little depends on this one, so the line forecasts, and its work still counts.
