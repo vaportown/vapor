@@ -997,7 +997,9 @@ mod tests {
             Ok(command)
         };
         let (into, looks) = mpsc::channel();
-        let wake = move || drop(into.send(()));
+        let wake = move || {
+            let _ = into.send(());
+        };
         (Voice::with(Some(Box::new(program)), wake, limits), looks)
     }
 
@@ -1023,7 +1025,9 @@ mod tests {
             if seen(&now) {
                 return now;
             }
-            looks.recv_timeout(Duration::from_secs(20)).expect("a look");
+            if looks.recv_timeout(Duration::from_secs(20)).is_err() {
+                panic!("nothing new after {now:?}, {:?}", voice.heard());
+            }
         }
     }
 
@@ -1173,7 +1177,10 @@ mod tests {
         let didnt = "Voice didn't start. Press F2 to try again.";
         for (program, why) in [(nothing, didnt), (refused, "This Mac is too old.")] {
             let (into, looks) = mpsc::channel();
-            let voice = Voice::with(Some(program), move || drop(into.send(())), patient());
+            let wake = move || {
+                let _ = into.send(());
+            };
+            let voice = Voice::with(Some(program), wake, patient());
             voice.start();
             assert_eq!(all(&voice, &looks), [Heard::Failed(why.into())]);
         }
