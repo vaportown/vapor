@@ -520,7 +520,7 @@ proptest! {
                 prop_assert!(question.selected < question.choice_count);
                 prop_assert!(question.accept < question.choice_count);
                 let _ = question.next_step().key_bytes();
-                let _ = question.names_only(&lines);
+                let _ = question.names_only(&lines, &lines);
                 // Width only ever takes a reading away.
                 let wide = read_folder_question_lines(provider, &lines, usize::MAX);
                 prop_assert_eq!(wide.as_ref(), Some(&question));

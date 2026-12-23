@@ -100,6 +100,7 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
                 Duration::from_secs(1),
                 &SessionApproval::new(false),
                 FolderAnswerer::finished(Instant::now()),
+                || true,
             );
             assert_eq!(
                 matches!(result, AdmissionResult::Exited),
@@ -1223,6 +1224,55 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
     }
 }
 
+/// Claude queues a message that comes while it is busy, and the editor is empty again. Vapor would
+/// type the message a second time.
+#[test]
+fn a_message_in_the_clients_own_queue_counts_as_delivered() {
+    let text = "Read the saved answer.";
+    for (queued_at, delivered) in [
+        ("2100-01-01T00:00:00.000Z", true),
+        // The same words from before the paste belong to an earlier message.
+        ("2026-01-01T00:00:00.000Z", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let id = "11111111-2222-4333-8444-000000000005";
+        let project = dir
+            .path()
+            .join("projects")
+            .join(claude::slug_for_cwd(&pty.cwd));
+        fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"type":"queue-operation","operation":"enqueue",
+            "timestamp":queued_at,"sessionId":id,"content":text});
+        fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+        let mut reader = FailureReader::new(&pty, &pty.cwd);
+        reader.child_pid = None;
+        reader.native_id = Some(id.into());
+        reader.config_dir = Some(dir.path().to_owned());
+        let now = Instant::now();
+        let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
+        keep.wrote(Some(pty.last_change), true, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let result = pty
+            .keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        let accepted = result == keeper::Update::Accepted(keeper::Kind::Handoff);
+        assert_eq!(accepted, delivered);
+        assert_eq!(pty.keeper.is_none(), delivered);
+        assert!(written.text().is_empty());
+    }
+}
+
 #[test]
 fn a_logged_limit_must_wait_for_the_first_visible_frame() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
@@ -1561,6 +1611,27 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     pty.enters_written.set(1);
     assert!(limited(&pty));
     assert!(!pty.client_carry().only_opened);
+}
+
+/// Codex keeps the refusal with the turn that it ended, and shows it again when it opens the
+/// conversation. Each login would seem to be full.
+#[test]
+fn an_old_refusal_in_a_codex_conversation_is_history() {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    let state = |pty: &LivePty| {
+        let view = ScreenView::read(pty);
+        let limited = is_limit_state(view.classification).is_some();
+        (limited, view.at_empty_prompt)
+    };
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert_eq!(state(&pty), (true, false), "a client that opened nothing");
+    pty.opening_history = Some(0);
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert_eq!(state(&pty), (false, true));
+    pty.enters_written.set(1);
+    assert_eq!(state(&pty), (true, false));
 }
 
 #[test]
@@ -2493,6 +2564,7 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
+            || true,
         );
         assert!(matches!(
             result,
@@ -2501,6 +2573,49 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
         assert!(written.0.lock().unwrap().is_empty());
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
     }
+}
+
+/// A busy computer starts a client slowly, and an empty terminal doesn't tell a slow client
+/// from one that hangs.
+#[test]
+fn the_time_for_a_new_client_runs_from_its_first_words() {
+    let start = |first: &str, wanted: bool| {
+        let (mut pty, reader, ..) = idle_handoff_client();
+        pty.screen = VtScreen::new(24, 100, SCREEN_SCROLLBACK);
+        pty.draw(first.as_bytes());
+        reader
+            .send(PtyEvent::Output(vapor_vt::samples::CLAUDE_IDLE.into()))
+            .unwrap();
+        wait_for_replacement_admission(
+            &mut pty,
+            Duration::ZERO,
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            || wanted,
+        )
+    };
+    assert!(matches!(start("", true), AdmissionResult::Admitted));
+    assert!(matches!(start("Starting", true), AdmissionResult::TimedOut));
+    assert!(matches!(start("", false), AdmissionResult::Unwanted));
+}
+
+#[test]
+fn a_new_client_that_has_ended_is_given_up_at_once() {
+    let (mut pty, _reader, ..) = idle_handoff_client();
+    pty.screen = VtScreen::new(24, 100, SCREEN_SCROLLBACK);
+    let child = FakeChild::default();
+    child.exited.store(true, Ordering::Relaxed);
+    pty.child = Box::new(child);
+    let begun = Instant::now();
+    let result = wait_for_replacement_admission(
+        &mut pty,
+        Duration::from_secs(10),
+        &SessionApproval::new(true),
+        FolderAnswerer::finished(Instant::now()),
+        || true,
+    );
+    assert!(matches!(result, AdmissionResult::TimedOut));
+    assert!(begun.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -2520,6 +2635,7 @@ fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
+        || true,
     );
     assert!(matches!(result, AdmissionResult::Admitted));
     assert!(written.0.lock().unwrap().is_empty());
@@ -2545,6 +2661,7 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(written.text().is_empty());
         assert!(matches!(
@@ -2578,6 +2695,7 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(written.text().is_empty());
         let asked = match admission {

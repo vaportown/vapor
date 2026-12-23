@@ -1249,7 +1249,8 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
     false
 }
 
-/// First timestamp of an actual reply in the active writer. Exclude copied
+/// First timestamp of an actual reply in the active writer: its words, or a tool that it
+/// calls, because a long turn can work for an hour before it says anything. Exclude copied
 /// history, the wrapper's own prompt, and synthetic refusals.
 pub fn first_answer_ms(
     provider: vapor_proto::ProviderKind,
@@ -1276,25 +1277,35 @@ pub fn first_answer_ms(
                     && !claude_failed(&row)
                     && message["model"] != "<synthetic>"
                     && message["content"].as_array().is_some_and(|parts| {
-                        parts
-                            .iter()
-                            .any(|p| p["type"] == "text" && words(&p["text"]))
+                        parts.iter().any(|p| {
+                            p["type"] == "tool_use" || p["type"] == "text" && words(&p["text"])
+                        })
                     })
             }
             ProviderKind::Codex => match row["type"].as_str() {
-                Some("response_item") => {
-                    item["type"] == "message"
-                        && item["role"] == "assistant"
-                        && item["content"].as_array().is_some_and(|parts| {
-                            parts
-                                .iter()
-                                .any(|p| p["type"] == "output_text" && words(&p["text"]))
-                        })
-                }
+                Some("response_item") => match item["type"].as_str() {
+                    Some("message") => {
+                        item["role"] == "assistant"
+                            && item["content"].as_array().is_some_and(|parts| {
+                                parts
+                                    .iter()
+                                    .any(|p| p["type"] == "output_text" && words(&p["text"]))
+                            })
+                    }
+                    // Only the call. A tool of the turn that was cut off can report later.
+                    Some("function_call" | "custom_tool_call" | "web_search_call") => true,
+                    _ => false,
+                },
                 Some("event_msg") => item["type"] == "agent_message" && words(&item["message"]),
                 _ => false,
             },
-            ProviderKind::Antigravity => matches!(agy_handoff_step(&row), Some(AgyStep::Answer)),
+            ProviderKind::Antigravity => {
+                row["type"] == "PLANNER_RESPONSE"
+                    && matches!(
+                        agy_handoff_step(&row),
+                        Some(AgyStep::Tool | AgyStep::Answer)
+                    )
+            }
         };
         answered.then_some(at)
     })
@@ -1307,6 +1318,16 @@ pub enum HandoffProgress {
     Unknown,
     PromptOnly,
     Advanced,
+}
+
+/// Whether the client put `prompt` into its own queue since `started_ms`. Claude does that with
+/// a message that comes while it is busy, and sends it itself later.
+#[must_use]
+pub fn handoff_queued(row: &Value, prompt: &str, started_ms: u64) -> bool {
+    row["type"] == "queue-operation"
+        && row["operation"] == "enqueue"
+        && row["content"].as_str().map(str::trim) == Some(prompt.trim())
+        && record_ms(&row["timestamp"]).is_some_and(|at| at >= started_ms)
 }
 
 /// Inspect only the verified client's own transcript. An exact prompt

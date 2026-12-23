@@ -5,7 +5,7 @@
 
 mod rollout;
 mod turn_status;
-pub use rollout::{place_conversation, saved_rollout};
+pub use rollout::{only_opens, place_conversation, saved_rollout};
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
 
