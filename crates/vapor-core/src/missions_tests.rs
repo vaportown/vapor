@@ -1820,6 +1820,53 @@ fn together(beds: &mut [Bed]) {
 }
 
 #[test]
+fn a_group_answer_survives_an_interrupted_save() {
+    for (choice, status) in [(RESUME_ALL, Status::Active), (LEAVE_THEM, Status::Paused)] {
+        let mut beds = [Bed::checked(), Bed::checked(), Bed::checked()];
+        for (i, bed) in beds.iter_mut().enumerate() {
+            bed.mission.id = format!("m-{i}");
+        }
+        beds[1].does(CHAT, Doing::Closed(How::Group));
+        beds[1].look();
+        together(&mut beds);
+        assert_eq!(beds[0].asks[0].key, GROUP);
+        beds[0].choose(GROUP, choice);
+
+        // A concurrent write prevents the last mission's step from being saved.
+        let steps = group(&beds.iter().map(Bed::view).collect::<Vec<_>>());
+        beds[2].write(Author::Worker, EntryKind::Note, "Still working.");
+        for (id, step) in steps {
+            if id != beds[2].mission.id {
+                beds.iter_mut()
+                    .find(|b| b.mission.id == id)
+                    .unwrap()
+                    .store(step);
+            }
+        }
+        assert_eq!(beds[1].mission.status, status);
+        assert_eq!(beds[2].manager.group, Some(Group::Asked));
+        assert_eq!(beds[0].manager.heard, 0);
+
+        // The daemon restarts before it can retry the write.
+        beds.iter_mut().for_each(Bed::look);
+        together(&mut beds);
+        assert!(beds.iter().all(|b| b.mission.status == status));
+        assert!(beds.iter().all(|b| b.manager.group.is_none()));
+        assert_eq!(beds.iter().map(|b| b.asks.len()).sum::<usize>(), 1);
+        if status == Status::Active {
+            assert!(beds[1].manager.chat.opening.is_some());
+            for bed in &beds {
+                let notes = bed
+                    .log
+                    .iter()
+                    .filter(|e| e.author == Author::Person && e.kind == EntryKind::Note);
+                assert_eq!(notes.count(), 2, "one pause and one resume");
+            }
+        }
+    }
+}
+
+#[test]
 fn closing_the_group_pauses_every_mission_and_asks_once() {
     for (answer, status) in [
         ("Resume all", Status::Active),

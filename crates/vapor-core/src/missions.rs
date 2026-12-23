@@ -895,6 +895,9 @@ pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
             return steps;
         }
     }
+    // Each mission commits separately. Leave the answer available for a retry
+    // until a fresh read shows every other mission has acted on it.
+    let mut answered = Vec::new();
     let mut asked = before;
     for view in missions {
         let mut work = Work::new(*view);
@@ -904,15 +907,22 @@ pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
                 let answer = view
                     .answered(GROUP, RESUME_ALL)
                     .max(view.answered(GROUP, LEAVE_THEM));
-                work.step.manager.heard = answer.unwrap_or(view.manager.heard);
                 if go && view.mission.status == Status::Paused {
                     // The next look takes the flag away and brings the chat back.
                     work.step.status = Status::Active;
                     work.step.manager.look_at = Some(view.now);
                     let text = "The person resumed every mission.";
                     work.line(Author::Person, EntryKind::Note, text.into(), None);
+                } else if go && view.mission.status == Status::Active && answer.is_none() {
+                    // Already resumed. Leave the flag for Work::back.
+                    continue;
                 } else {
                     work.step.manager.group = None;
+                }
+                if let Some(seq) = answer {
+                    work.step.manager.heard = seq;
+                    answered.extend(finish(work));
+                    continue;
                 }
             }
             Some(_) => {
@@ -931,7 +941,7 @@ pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
         }
         steps.extend(finish(work));
     }
-    steps
+    if steps.is_empty() { answered } else { steps }
 }
 
 /// One step in the making.
