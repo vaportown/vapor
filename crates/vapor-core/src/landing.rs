@@ -270,6 +270,31 @@ impl NotifyKind {
     }
 }
 
+/// The line that reports pull requests as merged, each named by its label, such
+/// as `owner/name#84`.
+#[must_use]
+pub fn merged_line(labels: &[String]) -> String {
+    match labels {
+        [] => String::new(),
+        [one] => format!("Pull request {one} merged."),
+        [one, two] => format!("Pull requests {one} and {two} merged."),
+        [rest @ .., last] => format!("Pull requests {}, and {last} merged.", rest.join(", ")),
+    }
+}
+
+/// Whether `line` is one that [`merged_line`] writes, and says nothing else. It
+/// is written again from its labels, so a line that adds a failed check or a
+/// task to the merge never passes.
+#[must_use]
+pub fn is_merged_line(line: &str) -> bool {
+    let labels: Vec<String> = line
+        .split([' ', ','])
+        .filter(|word| word.contains('#'))
+        .map(str::to_owned)
+        .collect();
+    !labels.is_empty() && merged_line(&labels) == line
+}
+
 /// The first segment of the key a landing's message is stored under in the
 /// session inbox, which the inbox records as the message's source.
 pub const MESSAGE_SOURCE: &str = "landing";
