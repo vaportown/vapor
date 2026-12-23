@@ -566,3 +566,27 @@ async fn look_b_an_answer_counts_only_for_the_logins_in_the_question() {
     assert_eq!(bed.read("a/CLAUDE.md"), "First.");
     assert_eq!(bed.read("b/CLAUDE.md"), "B.", "nobody asked about it");
 }
+
+/// After a sleep of five minutes each lease is over, and a session takes a new one within
+/// seconds. Its process lives all the time.
+#[tokio::test(start_paused = true)]
+async fn look_b_files_stay_as_they_are_while_a_sessions_process_lives() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    let session = bed.session("claude:work", &["claude:first"]).await;
+    let mut task = crate::missions::bench::task("t-1");
+    task.account_id = Some(AccountId("claude:work".into()));
+    task.session_id = Some(vapor_proto::SessionId("claude:work".into()));
+    task.pid = Some(std::process::id());
+    task.host_id = Some(bed.state.host_id().clone());
+    bed.state.hold_tasks().upsert(task);
+    look(&bed.state).await;
+    bed.press("Use them").await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
+    // What the daemon does with a lease that is over.
+    bed.state.release_lease(session).await.unwrap();
+    look(&bed.state).await;
+    bed.settle().await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.", "the session runs");
+}

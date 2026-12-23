@@ -1594,3 +1594,30 @@ fn look_b_a_login_still_reads_the_list_of_its_own_notes() {
     let left = second.lines().count() - its;
     assert_eq!(left, 0, "it no longer sees {left} of its 150 notes");
 }
+
+/// Claude Code deletes conversations by the number in the settings, or after 30 days. This login
+/// named none, and the first one names fewer.
+#[test]
+fn look_b_a_login_without_a_number_keeps_its_conversations_for_30_days() {
+    let first = [("settings.json", r#"{"cleanupPeriodDays":7}"#)];
+    let two = Two::claude(&first, &[("settings.json", r#"{"model":"opus"}"#)]);
+    two.share().unwrap();
+    let start = two.start_in("app", &["--continue"]).argv;
+    assert!(
+        start.iter().any(|word| word.contains("cleanupPeriodDays")),
+        "it keeps them for 7 days now: {start:?}"
+    );
+}
+
+/// The person also starts this login without Vapor, with the folder's name in a variable.
+#[test]
+fn look_b_a_start_without_vapor_keeps_conversations_as_long_as_before() {
+    let own = r#"{"cleanupPeriodDays":3650}"#;
+    let two = Two::claude(&[("settings.json", "{}")], &[("settings.json", own)]);
+    two.share().unwrap();
+    let counts = read(&two.second, "settings.json");
+    assert!(
+        counts.contains("3650"),
+        "it says {counts}, which is 30 days"
+    );
+}
