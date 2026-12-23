@@ -1212,6 +1212,7 @@ fn has_keys(screen: &mut Screen) -> bool {
     text(screen).contains("KEYS")
 }
 
+// [screen.letters]
 #[test]
 fn a_question_mark_shows_the_keys_where_no_text_is() {
     for (down, cols, rows) in [(0, 54, 40), (1, 54, 24), (1, 156, 82), (5, 104, 39)] {
@@ -1282,6 +1283,7 @@ fn a_key_that_the_page_names_works_from_there() {
     assert!(text(&mut screen).contains("MODELS"));
 }
 
+// [screen.letters]
 #[test]
 fn a_slash_among_the_rows_searches_the_sessions() {
     for (cols, rows) in [(54, 40), (156, 82)] {

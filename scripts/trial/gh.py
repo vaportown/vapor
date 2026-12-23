@@ -24,7 +24,10 @@ def pulls(trial):
         for pr in prs.values():
             if pr["state"] == "OPEN" and pr.get("auto") and ready(pr):
                 pr.update(state="MERGED", auto=None)
-        file.write_text(json.dumps(prs))
+        # When the daemon starts again, its `gh` can be ended at any moment, and nobody may find half a file then.
+        new = file.with_suffix(".new")
+        new.write_text(json.dumps(prs))
+        new.replace(file)
 
 
 def option(name):
