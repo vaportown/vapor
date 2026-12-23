@@ -657,48 +657,58 @@ pub fn place_conversation(
     if !is_conversation_id(id) {
         return Err(format!("`{id}` is not a Claude conversation id"));
     }
-    let from = conversation_path(source, cwd, id);
-    let to = conversation_path(target, cwd, id);
+    place_file(
+        &conversation_path(source, cwd, id),
+        &conversation_path(target, cwd, id),
+        id,
+        now_secs,
+    )
+}
+
+/// Copies the file of conversation `id` from `from` to `to`, as [`place_conversation`] says.
+pub(crate) fn place_file(
+    from: &Path,
+    to: &Path,
+    id: &str,
+    now_secs: u64,
+) -> Result<Placement, String> {
     let modified = |path: &Path| {
         fs::symlink_metadata(path)
             .ok()
             .filter(|m| m.file_type().is_file())
             .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
     };
-    let (have, want) = (modified(&to), modified(&from));
-    let untouched = |path: PathBuf| Placement {
-        path,
+    let (have, want) = (modified(to), modified(from));
+    let mut placement = Placement {
+        path: to.to_owned(),
         wrote: None,
         moved_aside: None,
-        source: from.clone(),
+        source: from.to_owned(),
     };
     if from == to || want.is_none() {
         return have
-            .map(|_| untouched(to))
-            .ok_or_else(|| format!("conversation {id} was not found under {}", source.display()));
+            .map(|_| placement)
+            .ok_or_else(|| format!("conversation {id} was not found at {}", from.display()));
     }
-    let mut moved_aside = None;
-    if let (Some(have), Some(want)) = (have, want) {
-        if have >= want {
-            return Ok(untouched(to));
-        }
-        let kept = to.with_file_name(format!("{id}.jsonl.before-resume-{now_secs}"));
-        fs::rename(&to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
-        moved_aside = Some(kept);
+    if have >= want {
+        return Ok(placement);
     }
-    if let Err(err) = stage_file_atomic(&from, &to) {
+    if have.is_some() {
+        let mut kept = to.as_os_str().to_owned();
+        kept.push(format!(".before-resume-{now_secs}"));
+        let kept = PathBuf::from(kept);
+        fs::rename(to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
+        placement.moved_aside = Some(kept);
+    }
+    if let Err(err) = stage_file_atomic(from, to) {
         // The older copy goes back where it was.
-        if let Some(kept) = &moved_aside {
-            let _ = put_back(kept, &to);
+        if let Some(kept) = &placement.moved_aside {
+            let _ = put_back(kept, to);
         }
         return Err(format!("could not copy conversation {id}: {err}"));
     }
-    Ok(Placement {
-        wrote: FileStamp::of(&to),
-        path: to,
-        moved_aside,
-        source: from,
-    })
+    placement.wrote = FileStamp::of(to);
+    Ok(placement)
 }
 
 /// Kind of background work a Claude client started.
