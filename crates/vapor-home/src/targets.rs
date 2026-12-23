@@ -736,6 +736,43 @@ mod tests {
         assert!(!*confirm && to[&Setting::SummarizeWithClaudeCodexAntigravity]);
     }
 
+    // [screen.guard] [settings.now]
+    #[test]
+    fn second_look_a_tap_on_a_half_hidden_summary_switch_shows_its_sentence() {
+        let mut home = sample::quiet();
+        for row in &mut home.settings.rows {
+            row.on &= row.setting != Setting::SummarizeSessions;
+        }
+        for cols in [40, 80] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(80, 40);
+            screen.daemon(all(home.clone()), 0);
+            let settings = on(screen.frame(), "Settings").unwrap();
+            screen.input(settings, 500);
+            screen.resize(cols, 14);
+            // The wheel stops where the switch comes into view. Its sentence ends below the edge.
+            let tap = (0..60).find_map(|_| {
+                screen.input(Input::Wheel { by: 1, col: 4 }, 600);
+                on(screen.frame(), "[ ] Summarize sessions")
+            });
+            assert!(on(screen.frame(), "day.").is_none(), "{cols}");
+            screen.effects();
+            screen.input(tap.unwrap(), 1_100);
+            assert!(screen.effects().is_empty(), "nobody has read all of it");
+            let shown = on(screen.frame(), "day.").is_some();
+            assert!(shown, "at {cols} columns the tap does nothing");
+
+            let tap = on(screen.frame(), "[ ] Summarize sessions").unwrap();
+            screen.input(tap, 1_600);
+            let effects = screen.effects();
+            let [Effect::Ask(_, HomeRequest::Set { to, .. })] = effects.as_slice() else {
+                panic!("{effects:?}");
+            };
+            assert!(to[&Setting::SummarizeWithClaudeCodexAntigravity]);
+        }
+    }
+
     // [screen.guard]
     #[test]
     fn a_switch_counts_while_the_button_is_out_of_view() {
