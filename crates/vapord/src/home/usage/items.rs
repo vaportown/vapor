@@ -91,10 +91,15 @@ fn held(
     if !read || least(usage.weekly.as_ref(), usage.five_hour.as_ref(), now) < Some(ROOM) {
         return Ok(None);
     }
-    let then = since + LATE;
-    let before = db.usage_reading_at(&login.id, then)?;
-    let left = before.and_then(|read| least(Some(&read.weekly), read.five_hour.as_ref(), then));
-    if left.is_none_or(|left| left > NOTHING) {
+    // A reset can arrive before the ten minutes are up. Check the hold first,
+    // then each delayed reading at the time it arrived.
+    let until = now.min(since.saturating_add(LATE));
+    let readings = db.usage_readings_from(&login.id, since, until)?;
+    let full = readings.iter().any(|read| {
+        let at = since.max(read.from_secs);
+        least(Some(&read.weekly), read.five_hour.as_ref(), at).is_some_and(|left| left <= NOTHING)
+    });
+    if !full {
         return Ok(None);
     }
     let mut body = "It was used up when it was put on hold, and it has reset since.".to_owned();
@@ -122,32 +127,48 @@ fn least(week: Option<&QuotaWindow>, five_hour: Option<&QuotaWindow>, at: Secs) 
     Some(left(week?).min(five_hour.map_or(10_000, left)))
 }
 
-/// Every session and mission waits for the same reset, so one item speaks for all of them. Once
-/// it is `told`, it stays until a login has room.
+/// One item covers all the work that waits. It stays until a manager can run.
 fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -> Option<Item> {
-    if !crate::missions::any_active(state) && !sessions::any_waits(state) {
+    let active = crate::missions::any_active(state);
+    if !active && !sessions::any_waits(state) {
         return None;
     }
     let Outlook::Empty { resets, to_claim } = read(state).outlook else {
         return None;
     };
     // A manager can also run on a ready login whose first reading hasn't arrived.
-    if !matches!(
-        super::room_for_manager(logins, state.host_id(), &[], now),
-        super::ManagerRoom::Empty { .. }
-    ) {
+    let super::ManagerRoom::Empty { until: managers } =
+        super::room_for_manager(logins, state.host_id(), &[], now)
+    else {
+        return None;
+    };
+    let sessions = resets?;
+    let until = managers
+        .filter(|at| active && *at < sessions)
+        .unwrap_or(sessions);
+    if !told && until < now + LONG {
         return None;
     }
-    let until = resets.filter(|at| told || *at >= now + LONG)?;
     let sooner = match to_claim {
         0 => "add a login",
         _ => "claim a free reset",
     };
-    let title = format!("No login has room until {}", moment(until, now));
-    let body = format!(
-        "Sessions and missions wait, and go on by themselves then. To go on sooner, {sooner} on \
-         the usage page."
-    );
+    let (title, wait) = if until < sessions {
+        (
+            "No login has room".to_owned(),
+            format!(
+                "Missions resume {} and sessions resume {}.",
+                moment(until, now),
+                moment(sessions, now)
+            ),
+        )
+    } else {
+        (
+            format!("No login has room until {}", moment(until, now)),
+            "Sessions and missions wait, and go on by themselves then.".to_owned(),
+        )
+    };
+    let body = format!("{wait} To go on sooner, {sooner} on the usage page.");
     let mut content = item(None, title, body, None);
     if let Some(request) = &mut content.request {
         request.expires = Some(Timestamp::from_secs(until));
@@ -343,6 +364,44 @@ mod tests {
         assert!(asks(&three, room(), hold("used up")).is_some());
     }
 
+    // Finding 6. [usage.actions]
+    #[test]
+    fn a_quick_reset_cannot_hide_a_limit_at_the_hold() {
+        let at = 1_800_000_000;
+        let now = at + 15 * 60;
+        let reading = |time, used, reset| {
+            let mut usage = week(time, 40, at + 3 * DAY);
+            usage.five_hour = Some(QuotaWindow {
+                used: BasisPoints::from_percent(used),
+                resets_at_secs: Some(reset),
+                window_secs: 5 * HOUR,
+            });
+            usage
+        };
+        let asks = |first, reset, delayed: Option<Secs>| {
+            let db = VaporStore::open_in_memory("test-host").unwrap();
+            let room = reading(at + 14 * 60, 0, at + 5 * HOUR);
+            let mut row = with(room.clone());
+            row.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), None);
+            let save = |usage| db.keep_usage_reading(&row.id, &usage, now).unwrap();
+            save(reading(at - 60, first, reset));
+            if let Some(time) = delayed {
+                save(reading(time, 100, reset));
+            }
+            save(room);
+            held(&db, &row, Some(&change(at)), now).unwrap().is_some()
+        };
+        let reset = at + 5 * 60;
+        assert!(asks(100, reset, None));
+        assert!(asks(95, reset, Some(at + 3 * 60)));
+        assert!(!asks(100, at, None), "already reset at the hold");
+        assert!(!asks(95, reset, None), "no reading showed a limit");
+
+        let reset = at + 12 * 60;
+        assert!(asks(95, reset, Some(at + 10 * 60)));
+        assert!(!asks(95, reset, Some(at + 10 * 60 + 1)));
+    }
+
     // Finding 4. [missions.wait] [missions.reserve]
     #[tokio::test]
     async fn a_manager_can_work_while_sessions_wait_for_the_last_hour() {
@@ -381,6 +440,36 @@ mod tests {
         state.upsert_account(unread).await.unwrap();
         look(&state, now).unwrap();
         assert!(texts(&state).is_empty(), "a manager can use the new login");
+    }
+
+    // Finding 4. [missions.wait] [missions.reserve]
+    #[tokio::test]
+    async fn a_reset_can_let_managers_resume_before_sessions() {
+        let state = DaemonState::new(Default::default(), None, None);
+        state.vapor_store().unwrap();
+        state.mission_memory().note(true, 0);
+        let now = DaemonState::now_secs();
+        let managers = now + 4 * HOUR;
+        let sessions = now + 8 * HOUR;
+        let mut usage = week(now, 92, sessions + HOUR);
+        usage.five_hour = Some(QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(managers),
+            window_secs: 5 * HOUR,
+        });
+        state.upsert_account(with(usage)).await.unwrap();
+        look(&state, now).unwrap();
+        assert_eq!(
+            read(&state).outlook,
+            Outlook::Empty {
+                resets: Some(sessions),
+                to_claim: 0,
+            }
+        );
+        let queue = texts(&state);
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].contains(&format!("Missions resume {}", moment(managers, now))));
+        assert!(queue[0].contains(&format!("sessions resume {}", moment(sessions, now))));
     }
 
     // [missions.wait]
