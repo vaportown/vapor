@@ -11027,23 +11027,34 @@ perl -0777 -e '
     }
 
     /// Another session uses up the login while this one stands at its empty prompt with a
-    /// finished answer. It moves before the person types, runs what it ran before, and gets
-    /// no text: there is nothing to go on with.
-    fn real_pty_claude_idle_session_leaves_a_login_that_another_session_filled() {
+    /// finished answer. Nothing moves before the person types. Their next message brings the
+    /// session over: the login refuses it, or Vapor holds it back because it knows that the
+    /// login is full. The same conversation goes on with the next login as it ran before, and
+    /// the message is sent once there.
+    fn real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message() {
+        const MESSAGE: &str = "Also cover the timeout.";
         let dir = unique_temp_dir("idle-on-full-login");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
-        fs::create_dir_all(cfg_a.join("projects").join(&slug)).unwrap();
-        fs::create_dir_all(cfg_a.join("sessions")).unwrap();
-        fs::create_dir_all(&cfg_b).unwrap();
+        for profile in [&cfg_a, &cfg_b] {
+            fs::create_dir_all(profile.join("projects").join(&slug)).unwrap();
+            fs::create_dir_all(profile.join("sessions")).unwrap();
+        }
         fs::write(
             dir.join("history"),
             finished_ultracode_turn("SESSION", &cwd),
         )
         .unwrap();
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let asked = serde_json::json!({"type":"user","sessionId":"SESSION","cwd":cwd,
+            "message":{"role":"user","content":MESSAGE}});
+        fs::write(dir.join("asked"), format!("{asked}\n")).unwrap();
+        let refused = samples::CLAUDE_LIMIT_HISTORY.replace("Ship the patch.", MESSAGE);
+        let frame = |name: &str, screen: &str| frame_file(&dir, name, screen);
+        let idle = frame("idle", samples::CLAUDE_IDLE);
+        let refused = frame("refused", &refused);
         let (first, second) = (dir.join("first"), dir.join("second"));
+        // It stands at its prompt for a second. Then the person comes.
         write_executable_script(
             &first,
             &format!(
@@ -11052,22 +11063,56 @@ perl -0777 -e '
 [ "$1" = "--session-id" ] || exit 7
 id=$2
 printf '%s' "$id" > id
-sed "s/SESSION/$id/" history > "$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+sed "s/SESSION/$id/" history > "$log"
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 stty raw -echo min 0 time 80
 cat '{idle}'
 : > full
-dd bs=1 count=1 of=typed-first 2>/dev/null
+sleep 1
+[ -e starts ] && : > early
+cat '{came}'
+dd bs=64 count=1 of=draft 2>/dev/null
+cat '{typed}'
+[ "$(dd bs=1 count=1 2>/dev/null)" = "$(printf '\r')" ] || exit 9
+now=$({STAMP})
+sed "s/SESSION/$id/" asked >> "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+cat '{refused}'
+dd bs=1 count=1 of=after 2>/dev/null
 exit 8
-"#
+"#,
+                came = frame(
+                    "came",
+                    &samples::CLAUDE_IDLE.replace("Done.", "Done. Nothing runs.")
+                ),
+                typed = frame(
+                    "typed",
+                    &samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {MESSAGE}"))
+                ),
             ),
         );
-        // Two quiet seconds at its prompt show that Vapor types nothing here.
         write_executable_script(
             &second,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > options\nstty raw -echo min 0 time 20\n\
-                 cat '{idle}'\ndd bs=65536 count=1 of=typed 2>/dev/null\nexit 0\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+printf x >> starts
+printf '%s\n' "$@" > options
+for arg; do
+  case $last in --resume | --session-id) id=$arg ;; esac
+  last=$arg
+done
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+stty raw -echo
+if grep -q isApiErrorMessage "$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl" 2>/dev/null
+then cat '{refused}'
+else cat '{idle}'
+fi
+perl -e 'local $/ = "\r"; print scalar <STDIN>' > received
+cat '{working}'
+"#,
+                working = frame("working", samples::CLAUDE_WORKING),
             ),
         );
         let store = LocalPoolStore::in_memory();
@@ -11081,9 +11126,21 @@ exit 8
         store.upsert_account(b).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_millis(200);
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
         let screen = SharedBuf::default();
+        let (tx, keys) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [
+                ("Nothing runs.", MESSAGE.as_bytes()),
+                ("❯ Also cover the timeout.", b"\r".as_slice()),
+            ]
+            .into(),
+            tx,
+            signal: None,
+        };
         let pool = ChangingPool::new(store, dir.join("full"), a);
         let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |account, mut spec| {
@@ -11095,21 +11152,37 @@ exit 8
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            .run_with_writer(screen.clone(), None)
+            .run_with_writer(host, Some(keys))
             .unwrap();
         let screen = screen.as_string();
+        assert!(
+            !dir.join("early").exists(),
+            "it moved in advance:\n{screen}"
+        );
         assert_eq!(
             outcome.active_account_id,
             AccountId("claude:b".to_string()),
-            "the idle session stayed on the login that is used up:\n{screen}"
+            "the session stayed on the login that is used up:\n{screen}"
         );
-        assert_eq!(fs::read_to_string(dir.join("typed")).unwrap(), "");
-        let options = fs::read_to_string(dir.join("options")).unwrap();
-        assert!(missing_from(&options).is_empty(), "{options}");
+        assert_eq!(fs::read(dir.join("starts")).unwrap(), b"x");
         let id = fs::read_to_string(dir.join("id")).unwrap();
+        let options = fs::read_to_string(dir.join("options")).unwrap();
         assert!(
             options.contains(&id),
             "the conversation stayed behind: {options}"
+        );
+        assert!(missing_from(&options).is_empty(), "{options}");
+        // A refused message is in the conversation. Then any words that go on with it do.
+        let received = fs::read_to_string(dir.join("received")).unwrap();
+        let copy = cfg_b
+            .join("projects")
+            .join(&slug)
+            .join(format!("{id}.jsonl"));
+        let refused = fs::read_to_string(copy).is_ok_and(|rows| rows.contains(MESSAGE));
+        let sent = received.matches(MESSAGE).count();
+        assert!(
+            sent == 1 || (sent == 0 && refused && !received.is_empty()),
+            "sent {sent} times: {received:?}"
         );
     }
 
@@ -11380,18 +11453,15 @@ sleep 0.5
         ["options-away", "options-back"].map(|name| fs::read_to_string(dir.join(name)).unwrap())
     }
 
-    /// What of a session on the best model at `max` the options of a Codex start leave out.
-    /// `ultra` is `max` that hands work to helpers by itself, as ultracode does.
-    fn missing_in_codex(options: &str, levels: &[&str]) -> Vec<&'static str> {
+    /// What of a session on the best model with ultracode the options of a Codex start leave
+    /// out. Codex has one word for the level and that switch together: `ultra`.
+    fn missing_in_codex(options: &str) -> Vec<&'static str> {
         let mut missing = Vec::new();
         if !options.contains("gpt-6.3-astra") {
             missing.push("model");
         }
-        if !levels
-            .iter()
-            .any(|level| options.contains(&format!("model_reasoning_effort=\"{level}\"")))
-        {
-            missing.push("effort");
+        if !options.contains("model_reasoning_effort=\"ultra\"") {
+            missing.push("ultra");
         }
         missing
     }
@@ -11430,10 +11500,7 @@ exit 8
         );
         let config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         let [away, back] = there_and_back(&dir, config, &first, ProviderKind::Codex);
-        let lost = (
-            missing_in_codex(&away, &["max", "ultra"]),
-            missing_from(&back),
-        );
+        let lost = (missing_in_codex(&away), missing_from(&back));
         assert_eq!(
             lost,
             (vec![], vec![]),
@@ -11464,7 +11531,7 @@ exit 8
         .map(str::to_owned)
         .to_vec();
         let [away, back] = there_and_back(&dir, config, &first, ProviderKind::Claude);
-        let lost = (missing_from(&away), missing_in_codex(&back, &["ultra"]));
+        let lost = (missing_from(&away), missing_in_codex(&back));
         assert_eq!(
             lost,
             (vec![], vec![]),
@@ -11802,7 +11869,7 @@ exit 8
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
-        real_pty_claude_idle_session_leaves_a_login_that_another_session_filled,
+        real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,

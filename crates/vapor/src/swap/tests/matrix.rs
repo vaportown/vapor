@@ -280,3 +280,164 @@ fn a_session_that_opens_again_without_room_waits_for_some() {
         "{ended:?}\n{screen}"
     );
 }
+
+/// Whether a client that starts with `argv` leaves the files alone: its options say so, or
+/// they name no mode and it opens its own conversation again, which brings the mode back.
+fn only_plans(argv: &[String], same_client: bool) -> bool {
+    let mut mode = None;
+    for (index, arg) in argv.iter().enumerate() {
+        let (name, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+        if [
+            "--permission-mode",
+            "--sandbox",
+            "-s",
+            "sandbox_mode",
+            "default_permissions",
+        ]
+        .contains(&name)
+        {
+            mode = value.or(argv.get(index + 1).map(String::as_str));
+        }
+    }
+    match mode {
+        Some(mode) => ["plan", "read-only"].contains(&mode.trim_matches(['"', ':'])),
+        None => same_client && argv.iter().any(|arg| arg == CONVERSATION),
+    }
+}
+
+// [sessions.options] [limit.switch] [limit.other-client]
+/// The person lets a session only plan or read: with an option at the start, or inside the
+/// client. No process that Vapor starts for it later may change files. Claude Code opens a
+/// conversation again in plan mode, and Codex with the permissions of its last turn, unless
+/// an option names others. Vapor's own `auto` is such an option.
+#[test]
+fn a_session_that_only_plans_never_gets_a_client_that_edits() {
+    let dir = unique_temp_dir("only-plans");
+    let cwd = dir.to_string_lossy().into_owned();
+    let claude_rows = [
+        serde_json::json!({"type":"permission-mode","permissionMode":"plan",
+            "sessionId":CONVERSATION}),
+        serde_json::json!({"type":"user","sessionId":CONVERSATION,"cwd":cwd,
+            "permissionMode":"plan","message":{"role":"user","content":"Plan the change."}}),
+        serde_json::json!({"type":"assistant","sessionId":CONVERSATION,"cwd":cwd,"effort":"max",
+            "message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-6",
+                "stop_reason":"end_turn","content":[{"type":"text","text":"The plan."}]}}),
+    ];
+    let codex_rows = [
+        serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":CONVERSATION,"cwd":cwd,"source":"cli","model_provider":"openai"}}),
+        serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
+            "payload":{"cwd":cwd,"approval_policy":"on-request",
+                "permission_profile":{"type":"managed","network":"restricted",
+                    "file_system":{"type":"restricted","entries":[{"access":"read",
+                        "path":{"type":"special","value":{"kind":"root"}}}]}},
+                "active_permission_profile":{"id":":read-only"},
+                "model":"gpt-6.3-astra","effort":"max"}}),
+    ];
+    let mut edits = Vec::new();
+    for (client, other, option, rows) in [
+        (
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ["--permission-mode", "plan"],
+            &claude_rows[..],
+        ),
+        (
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ["--sandbox", "read-only"],
+            &codex_rows[..],
+        ),
+    ] {
+        let login = |name: &str, provider| {
+            let name = format!("{client:?}-{name}");
+            let mut login = codex_account(&name, &name, &dir.join(&name), false);
+            login.provider = provider;
+            login
+        };
+        let logins = [
+            ("opened again", login("own", client), true),
+            ("on the next login", login("next", client), false),
+            ("in another client", login("other", other), false),
+        ];
+        let home = PathBuf::from(logins[0].1.config_dir.as_deref().unwrap());
+        let record = match client {
+            ProviderKind::Claude => {
+                vapor_providers::claude::conversation_path(&home, &cwd, CONVERSATION)
+            }
+            _ => home.join(format!(
+                "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
+            )),
+        };
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&record, rows).unwrap();
+        for (said, typed) in [
+            ("with an option", &option[..]),
+            ("inside the client", &option[..0]),
+        ] {
+            let store = LocalPoolStore::in_memory();
+            for (_, login, _) in &logins {
+                store.upsert_account(login.clone()).unwrap();
+            }
+            let mut config = RunnerConfig::new(client, cwd.as_str());
+            config.primer = false;
+            config.native_auto_review = true;
+            config.approvals.mode = ApprovalMode::Auto;
+            config.extra_args = typed.iter().map(|arg| (*arg).to_owned()).collect();
+            config.resume = Some(ResumeConversation {
+                id: CONVERSATION.into(),
+                account: logins[0].1.id.clone(),
+            });
+            let runner = PtySessionRunner::new(config, store);
+            runner.remember_what_it_resumes();
+            for (what, login, first) in &logins {
+                let argv = runner.build_spawn_spec(login, *first).unwrap().argv;
+                if !only_plans(&argv, login.provider == client) {
+                    edits.push(format!("{client:?}, said {said}, {what}: {argv:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        edits.is_empty(),
+        "these clients may change files:\n{}",
+        edits.join("\n")
+    );
+}
+
+// [sessions.reopen] [limit.other-client]
+/// A Codex session that was opened again goes on in Claude Code when no Codex login has room.
+/// Claude Code doesn't have its conversation, and ends at once when an option asks for it.
+#[test]
+fn claude_is_never_asked_to_resume_a_codex_conversation() {
+    let dir = unique_temp_dir("codex-id-in-claude");
+    let cwd = dir.to_string_lossy().into_owned();
+    let [codex, claude] = [ProviderKind::Codex, ProviderKind::Claude].map(|client| {
+        let name = format!("{client:?}");
+        let mut login = codex_account(&name, &name, &dir.join(&name), false);
+        login.provider = client;
+        login
+    });
+    let store = LocalPoolStore::in_memory();
+    for login in [&codex, &claude] {
+        store.upsert_account(login.clone()).unwrap();
+    }
+    let mut config = RunnerConfig::new(ProviderKind::Codex, cwd);
+    config.primer = false;
+    config.resume = Some(ResumeConversation {
+        id: CONVERSATION.into(),
+        account: codex.id,
+    });
+    let runner = PtySessionRunner::new(config, store);
+    let argv = runner
+        .build_spawn_spec(&claude, false)
+        .map(|spec| spec.argv);
+    assert!(
+        argv.as_ref()
+            .is_ok_and(|argv| argv.iter().all(|arg| arg != CONVERSATION)),
+        "{argv:?}"
+    );
+}
