@@ -9924,6 +9924,12 @@ perl -0777 -e '
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
+        real_pty_a_session_moves_with_only_what_it_was_handed,
+        real_pty_a_moved_session_looks_for_its_login_again,
+        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
+        real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
+        real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_a_model_limit_never_moves_to_a_harness_whose_meter_for_that_model_is_full,
         real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter,
         real_pty_a_model_limit_moves_to_a_harness_with_room_on_that_model,
@@ -9956,12 +9962,6 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
-        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
-        real_pty_a_session_moves_with_only_what_it_was_handed,
-        real_pty_a_moved_session_looks_for_its_login_again,
-        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
-        real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
-        real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
