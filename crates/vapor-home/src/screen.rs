@@ -558,7 +558,7 @@ impl Screen {
             let head = Head::of(which);
             match which {
                 // Before there is a model to choose, Vapor says its name here.
-                Which::Prompt => self.first_run().then(|| Head {
+                Which::Prompt => self.first_run().then_some(Head {
                     name: "Vapor",
                     ..head
                 }),
