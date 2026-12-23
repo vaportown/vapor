@@ -4,6 +4,7 @@
 
 """Package a pull request's Trail pin under a different workflow revision, offline."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,12 @@ TARGET = "x86_64-unknown-linux-gnu"
 TAG = "v0.8.0"
 PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
+
+# Every size budget needs a build, and every build needs limits.
+build = WORKFLOW.split("\n  build:\n", 1)[1].split("\n    steps:", 1)[0]
+targets = re.findall(r"^ +- target: (\S+)$", build, re.M)
+limits = json.loads((ROOT / "budgets.json").read_text())["releaseTargets"]
+assert sorted(targets) == sorted(limits), (targets, sorted(limits))
 
 # A manual CI run can reach the reusable build, but must never reach the signer.
 release = (ROOT / ".github/workflows/release.yml").read_text()

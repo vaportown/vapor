@@ -103,6 +103,7 @@ pub(crate) fn local_person_refusal(
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
     }
+    let peer = peer.map(|peer| peer.named_by(headers));
     crate::connections::not_from_a_session(state, peer)
         .err()
         .map(IntoResponse::into_response)
@@ -153,17 +154,6 @@ fn scoped_router(
         Router::new()
     } else {
         crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
-            .merge(crate::workspace_http::person_dispatch_actions(
-                state.clone(),
-                rule,
-                auth_token.clone(),
-            ))
-            .merge(crate::events_v2::guarded_read(
-                crate::workspace_http::forum_post_reader(),
-                state.clone(),
-                rule,
-                auth_token.clone(),
-            ))
     };
     let mut protected = Router::new()
         .route("/v1/snapshot", snapshot_route.clone())
@@ -205,7 +195,6 @@ fn scoped_router(
         )
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
-        .merge(crate::workspace_http::routes())
         .merge(person_actions)
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -236,9 +225,7 @@ fn scoped_router(
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
                     .merge(crate::routing_preview::review_routes())
-                    .merge(crate::state::rex_panes::routes())
-                    .merge(crate::forum_quotes::routes(state.clone()))
-                    .merge(crate::forum_claims::routes(state.clone())),
+                    .merge(crate::state::rex_panes::routes()),
                 state.clone(),
                 rule,
                 auth_token.clone(),
@@ -390,10 +377,27 @@ pub(crate) enum Peer {
         server: std::net::SocketAddr,
         client: std::net::SocketAddr,
     },
-    /// The process on the other end of a Unix socket.
+    /// The process on the other end of a Unix socket, or one that a request named and that
+    /// holds its connection.
     Process(u32),
     /// Not known.
     Unknown,
+}
+
+impl Peer {
+    /// Looks first at the process that a request names. Without a name, the daemon has to
+    /// search every process for the one behind a TCP connection, which takes long on a busy
+    /// computer. Anyone can write a name, so it counts only for the holder of this connection.
+    pub(crate) fn named_by(self, headers: &axum::http::HeaderMap) -> Self {
+        let Self::Tcp { server, client } = self else {
+            return self;
+        };
+        headers
+            .get(vapor_proto::home::PROCESS)
+            .and_then(|id| id.to_str().ok()?.parse().ok())
+            .filter(|id| vapor_os::peer::owns_loopback_connection(*id, client, server))
+            .map_or(self, Self::Process)
+    }
 }
 
 // Where the API listener is a plain TCP listener, the accepted stream gives both

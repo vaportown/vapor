@@ -460,7 +460,7 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     book.talk(&mut worker, 4);
 
     let find = |words: &str| -> Vec<_> {
-        let (sessions, _) = closed(&book.state, words);
+        let (sessions, _) = matching(&book.state, words, false);
         sessions.into_iter().map(|session| session.id).collect()
     };
     assert_eq!(find(""), ["pager", "uploads"]);
@@ -469,9 +469,20 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     assert_eq!(find("full uploads"), [""; 0]);
     // The first letters of two words find a title too.
     assert_eq!(find("tp"), ["pager"]);
-    let (sessions, chapters) = closed(&book.state, "pager");
+    let (sessions, chapters) = matching(&book.state, "pager", false);
     assert_eq!(sessions[0].place, Place::Nowhere);
     assert_eq!(chapters[0].title, "Locking");
+
+    // The command line searches the open ones too, also before they have a conversation.
+    let mut new = task("new");
+    new.title = "Rename the pager".into();
+    put(&book.state, &new);
+    let all = |words: &str| -> Vec<_> {
+        let (sessions, _) = search(&book.state, words);
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    assert_eq!(all("page"), ["new", "moved here", "pager"]);
+    assert_eq!(all("resum"), ["uploads"]);
 }
 
 #[test]
@@ -489,7 +500,7 @@ fn a_search_returns_the_best_fifty() {
         book.talk(&mut task, number);
     }
     let find = |words| -> Vec<_> {
-        let (sessions, _) = closed(&book.state, words);
+        let (sessions, _) = matching(&book.state, words, false);
         sessions
             .into_iter()
             .map(|session| session.updated)

@@ -1,60 +1,30 @@
 # Run OpenCode with Ollama or OpenRouter
 
-Use [Vapor 0.7.79](https://github.com/vaportown/vapor/releases/tag/v0.7.79) or later on macOS or Linux. In a separate terminal, open your project and run `vapor opencode`. You approve tools in OpenCode. Vapor leaves these sessions out of automatic follow-ups and subscription rotation.
+Check setup from your project folder. This command reads the installation and saved sign-in status without starting a model.
 
-At **Choose a source**, type `l` for local Ollama, `o` for paid OpenRouter Auto, or `m` for OpenRouter models, usage and credits. Press **Enter** to confirm your choice. Type `q` to cancel. Older versions can open paid setup on a blank line.
+```sh
+vapor opencode status --json
+```
 
-When you see **Enter cancels**, a blank answer cancels the choice. If Ollama lists only one model and it passes Vapor’s checks, you can review it right away. OpenRouter Auto also goes straight to review when your connection is ready. Check the model, tools and folder. Type `y` to start.
+OpenCode runs outside the subscription pool. Vapor leaves tool approvals to you and keeps the session on the model you select.
 
-In Vapor’s terminal, press `o` when you see **OpenCode** during setup or on the Pool screen. Starting OpenCode closes that workspace. In 0.7.79, opening the chooser already closes the workspace, so copy any draft elsewhere first.
+## Use a local model
 
-## Choose a model source
+Run `vapor opencode --local` and select an installed Ollama model. Check the folder before starting. To name the model yourself, pass its ID after `--local`. If the prompt is too long, run `ollama ps` and check the loaded context size.
 
-| To use | Run | Before you start |
-| --- | --- | --- |
-| Local Ollama model | `vapor opencode --local` | Start Ollama and install a text model with tool support. Vapor checks that the weights advertise at least 16,384 context tokens. |
-| OpenRouter Auto | `vapor opencode --auto` | Choose a weekly allowance on first connection and approve the sign-in in your browser. Auto picks an eligible open-weight model for each request. |
-| One OpenRouter model | `vapor opencode --model <organization/model>` | Replace `<organization/model>` with an eligible ID. After sign-in, `vapor opencode models` lists available Auto defaults. |
+An agent can run `vapor opencode setup local` to request a separate terminal. Choose the model and approve the start there. A terminal opening confirms only the handoff.
 
-For other IDs, check `vapor opencode --help`. If it shows `models --all`, run `vapor opencode models --all` in a personal terminal after sign-in. The list shows tool permissions, step limits, and the maximum hold per request. Listing models sends no prompt and reserves no funds. Vapor checks your funds before you start.
+## Choose a paid model
 
-Local inference uses the Ollama server on this computer. Vapor never switches a local session to OpenRouter. Commands and web tools you approve can use the network. If your model changes on disk, run `vapor opencode --local` again and select the installed weights.
+OpenRouter bills per request. Prompts and code can reach OpenRouter and the model host. Set a weekly allowance and complete sign-in yourself before choosing a model.
 
-If a model lacks tool support and you have others installed, press `y` when prompted to choose again. On 0.7.79 and 0.7.80, run `vapor opencode --local` again. A pin such as `vapor opencode --local <ID>` stops if the model is unavailable or incompatible.
+```sh
+vapor opencode login
+vapor opencode models
+vapor opencode models --all
+```
 
-With OpenRouter, prompts and code can reach OpenRouter and its model hosts. OpenRouter bills per request. Linked providers may also bill you directly.
-
-Check the folder, model choices, and tool permissions before confirming. Vapor 0.7.79 offers to install its own verified copy of OpenCode 2.6.4. Local models with fewer than 32 billion parameters or an unknown count get read-only tools and up to two steps per prompt. The same limits apply to OpenRouter models outside the Auto list. Other models get up to eight steps. Each OpenRouter step can cost money.
-
-## If a local model rejects a long prompt
-
-Ollama can load a model with less context than its weights support. Run `ollama ps` while the model is loaded and check **CONTEXT**. [Ollama’s OpenCode guide](https://docs.ollama.com/integrations/opencode) calls for at least 64K. Start a shorter conversation or [increase the context in Ollama](https://docs.ollama.com/context-length) if you have enough memory. Run `ollama ps` again to verify the new size.
-
-## Automatic summaries
-
-Vapor excludes OpenCode sessions from automatic summaries, even with `--source all`. If you [allow `opencode` as a backup](prompt-history.md#decide-who-can-summarize-when-sonnet-is-busy), Vapor can send eligible Claude Code, Codex and Antigravity turns to a small Ollama model on this computer without starting OpenCode or spending OpenRouter credit.
-
-## Have an agent prepare OpenCode
-
-Ask your agent to run `vapor opencode setup local` in your project folder. In the separate terminal, choose a model if asked and review it before starting. You can do this while an OpenRouter charge needs review.
-
-An agent can run `vapor opencode status --json` offline to check Vapor’s copy of OpenCode and the saved OpenRouter sign-in. A saved sign-in can expire. Vapor checks for Ollama models when you start local setup.
-
-To prepare OpenRouter, ask your agent to run `vapor opencode setup`. Choose the allowance in the terminal and approve sign-in in your browser. Keep API keys out of the chat. If a separate terminal can’t open, run the suggested command yourself.
-
-## Check a terminal request from a local app
-
-On macOS or Linux, read `vapor opencode --help` first. If it lists the exact command below, run that command once from the project folder. Vapor 0.7.81 lacks these options. A person can use `vapor opencode` directly instead.
-
-Use `vapor opencode setup --json` to let the person choose in Terminal. This opens the source chooser without checking the OpenRouter profile. If the person chose a source in the app, use `vapor opencode setup local --json` for Ollama or `vapor opencode setup auto --json` for paid OpenRouter Auto. Only a local app or personal terminal can request this reply. An agent can use the setup commands above.
-
-An app can pass `VAPOR_OPENCODE_PROJECT_ID` to that command alone. Use the chosen folder’s device and inode as unsigned decimal numbers in the form `device:inode`, without leading zeros. An invalid or mismatched value returns `blocked` before any request. The value grants no access. The terminal checks the folder again before acknowledging it.
-
-Exit 0 means Vapor returned one line of JSON. Check version 1, the exact source you requested (`choose`, `ollama` or `openrouter`), and the status. For example, during OpenRouter sign-in on this computer, Auto returns `{"version":1,"source":"openrouter","status":"busy"}`.
-
-`busy` means wait for sign-in, checkout, or the current request to finish. `review_required` means check the pending charge. Both apply only to `openrouter`. `blocked` means Vapor could not send the terminal request.
-
-`requested` means the terminal reached the project folder. The person must continue there. It leaves the model choice, tool approvals, charges, and session start unconfirmed. With `unconfirmed`, a terminal may have opened. Check for it before trying again. Do the same for missing or unexpected output. Never retry automatically.
+The first list shows suggested IDs. The second includes eligible IDs, tool limits, and maximum holds. Run `vapor opencode --model ID` with an ID from the list. Review the model and folder before confirming. A hold reserves room for a request. The final charge can exceed the hold.
 
 ## Disconnect OpenRouter or revoke a key
 

@@ -72,7 +72,7 @@ def main():
     known = commands(HELP.read_text())
     if len(known) < 5:
         sys.exit(f"{HELP} lists too few commands to check anything")
-    files = subprocess.check_output(["git", "ls-files", "*.md"], cwd=ROOT, text=True).split()
+    files = subprocess.check_output(["git", "ls-files", "-z", "*.md"], cwd=ROOT, text=True).split("\0")[:-1]
     problems = [f"{name}: {problem}" for name in files
                 if name not in SYNCED and (ROOT / name).exists()
                 for problem in dict.fromkeys(check(ROOT / name, known))]
