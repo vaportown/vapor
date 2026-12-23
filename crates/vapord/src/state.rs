@@ -254,6 +254,7 @@ struct RuntimeNotes {
     browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
     tokens: crate::tokens::TokenNotes,
+    wrappers: crate::connections::Wrappers,
     notifications: crate::notifications_v2::NotificationNotes,
     browser: browser_needs::BrowserNeeds,
     /// Held while one wrapper report is checked and applied.
@@ -321,6 +322,7 @@ impl Default for RuntimeNotes {
             browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
+            wrappers: crate::connections::Wrappers::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
             browser: browser_needs::BrowserNeeds::default(),
             reports: StdMutex::default(),
@@ -519,6 +521,14 @@ impl DaemonState {
         crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
+    }
+
+    /// This daemon after a restart: the same database, and nothing in memory.
+    #[cfg(test)]
+    pub(crate) fn restarted(&self) -> Self {
+        let next = Self::new(RoutingPolicy::default(), None, None);
+        *next.inner.runtime.database.lock().unwrap() = Some(self.vapor_store().unwrap());
+        next
     }
 
     /// Reads the session table from the database, as a daemon does when it starts.
@@ -797,6 +807,11 @@ impl DaemonState {
         &self.inner.runtime.tokens
     }
 
+    /// The wrappers that registered a session here.
+    pub(crate) fn wrappers(&self) -> &crate::connections::Wrappers {
+        &self.inner.runtime.wrappers
+    }
+
     /// Each local Claude harness's sign-in expiry, and its renewals.
     pub(crate) fn claude_logins(&self) -> &crate::claude_login::LoginNotes {
         &self.inner.runtime.claude_logins
@@ -943,11 +958,7 @@ impl DaemonState {
                 {
                     self.approval_controls().interrupt_prompt(&session_id.0);
                 }
-                let task = store.apply_pool_event(&event, Self::now_secs())?;
-                if matches!(event, PoolEvent::HandoffCommitted(_)) {
-                    self.inner.runtime.browser.switching(&task);
-                }
-                Some(task)
+                store.apply_pool_event(&event, Self::now_secs())
             })
         } else {
             None
@@ -1408,6 +1419,8 @@ impl DaemonState {
         let route = self
             .registration_route(&req.session_id, &req.account_id, now)
             .await;
+        self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
+            .await?;
         let state = self.clone();
         let id = id.to_owned();
         let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
@@ -1468,6 +1481,8 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
+        self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
+            .await?;
         let now = Self::now_secs();
         let active_tier = self
             .registration_route(&req.session_id, &req.account_id, now)

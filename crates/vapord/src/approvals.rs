@@ -469,7 +469,7 @@ fn format_effective_request(
     }
 }
 
-fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
+pub(crate) fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
     let dot_git = folder
         .ancestors()
         .map(|dir| dir.join(".git"))

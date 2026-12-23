@@ -78,8 +78,8 @@ pub(crate) async fn claimer(
 ) -> Result<ClaimRequester, Refusal> {
     let state = state.clone();
     off_thread(move || {
-        let writer = guard.authenticated_writer(&headers).ok();
         let named = peer.map(|peer| peer.named_by(&headers));
+        let writer = guard.authenticated_writer(&headers, named).ok();
         match writer {
             Some(Writer::Person) if not_from_a_session(&state, named).is_ok() => {
                 Ok(ClaimRequester::Person)
