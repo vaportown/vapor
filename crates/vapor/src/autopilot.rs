@@ -2080,6 +2080,13 @@ impl Inbox {
         self.typing.is_some()
     }
 
+    /// The text that has just gone in, before its first Enter.
+    pub(crate) fn needs_enter(&self) -> Option<&str> {
+        (self.typing.as_ref())
+            .filter(|typing| typing.enters == 0)
+            .map(|typing| typing.message.text.as_str())
+    }
+
     fn earliest_enter_secs(&self, now_ms: u64) -> u64 {
         let delay = u64::try_from(self.pace.enter_delay.as_millis()).unwrap_or(u64::MAX);
         now_ms.saturating_add(delay) / 1000
@@ -3909,10 +3916,12 @@ mod tests {
 
     #[test]
     fn continuation_enter_needs_a_successful_write_and_a_matching_echo_in_time() {
-        for (written, delay, enter) in [
-            (false, Duration::ZERO, false),
-            (true, Duration::ZERO, true),
-            (true, Pace::default().answer_grace, false),
+        let late = Pace::default().answer_grace;
+        for (written, delay, shown, enter) in [
+            (false, Duration::ZERO, CONTINUE_PROMPT, false),
+            (true, Duration::ZERO, CONTINUE_PROMPT, true),
+            (true, late, CONTINUE_PROMPT, true),
+            (true, late, "Another draft", false),
         ] {
             let (mut c, at, ms) = typed_and_awaiting_enter();
             let seen = Observed {
@@ -3937,7 +3946,7 @@ mod tests {
                 now: seen.now + delay,
                 ..seen
             };
-            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == CONTINUE_PROMPT);
+            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == shown);
             assert_eq!(
                 action,
                 if enter {

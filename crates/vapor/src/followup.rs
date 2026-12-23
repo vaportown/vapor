@@ -185,6 +185,8 @@ struct Typed {
     /// The person has pressed a key since when this isn't the newest number.
     selection_generation: u64,
     since: Option<Instant>,
+    /// Whether the client has drawn them at all.
+    drawn: bool,
 }
 
 struct PendingPaste {
@@ -227,12 +229,13 @@ pub(crate) struct AutoFollowup {
 }
 
 impl AutoFollowup {
-    /// Vapor typed `line`, a retry or a follow-up, and it still needs its Enter.
+    /// Vapor typed `line`, and it still needs its Enter.
     pub(crate) fn watch(&mut self, line: &str, selection_generation: u64) {
         self.typed = Some(Typed {
             line: line.to_owned(),
             selection_generation,
             since: None,
+            drawn: false,
         });
     }
 
@@ -533,8 +536,8 @@ impl AutoFollowup {
             screen_epoch,
         } = frame;
 
-        // The screen says whether the client has taken the words, whatever became of the retry
-        // or the follow-up. A person who types has seen them.
+        // The screen says whether the client has taken the words, whoever typed them and whatever
+        // became of that. A person who types has seen them.
         self.typed
             .take_if(|typed| typed.selection_generation != selection_generation);
         if let Some(typed) = &mut self.typed {
@@ -542,9 +545,10 @@ impl AutoFollowup {
                 typed.since = None;
             } else if screen_settled && draft_shown(&typed.line) {
                 typed.since.get_or_insert(seen.now);
+                typed.drawn = true;
             } else if screen_settled {
                 typed.since = None;
-                if seen.at_empty_prompt && self.pending_paste.is_none() {
+                if seen.at_empty_prompt && typed.drawn {
                     self.typed = None;
                 }
             }
