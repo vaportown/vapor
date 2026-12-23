@@ -269,7 +269,7 @@ mod tests {
         let shown = |width| line(foot().left, foot().right, width).text();
         assert_eq!(shown(52), "Any letter goes to the prompt  Esc close");
         assert_eq!(shown(34), "Any letter: the prompt  Esc close");
-        assert_eq!(shown(28), "Esc close");
+        assert_eq!(shown(28).trim_start(), "Esc close");
     }
 
     #[test]

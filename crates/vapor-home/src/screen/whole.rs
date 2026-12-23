@@ -1370,7 +1370,30 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     let words = text(&mut screen);
     assert!(words.ends_with(" ◆ 4 need you\n"), "{words}");
     screen.input(Input::Tap { col: 50, row: 7 }, 9_000);
+    screen.frame();
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
+}
+
+// [screen.wide]
+#[test]
+fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
+    for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
+        let ends = |home: Home| {
+            let mut screen = opened(home, true, cols, rows);
+            let text = text(&mut screen);
+            let (side, main) = (screen.columns.side.unwrap(), screen.columns.main);
+            let end = text.lines().last().unwrap().chars().count();
+            (
+                end,
+                usize::from(side.left + side.width),
+                usize::from(main.left + main.width),
+            )
+        };
+        let (busy, side, _) = ends(sample::busy());
+        assert_eq!(busy, side, "{cols}x{rows}");
+        let (quiet, _, main) = ends(sample::quiet());
+        assert_eq!(quiet, main, "{cols}x{rows}");
+    }
 }
 
 /// A screen with the parts that ship, after the daemon's first answer.

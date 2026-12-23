@@ -776,10 +776,11 @@ impl Screen {
         }
         self.frame = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
         self.frame.cols = self.cols;
-        // The highlight may move on to another tile here, and the foot is about where it stands.
+        // The highlight may move on to another tile here, and the others are about where it
+        // stands. The foot ends where the preview does.
         self.wall();
-        self.foot();
         self.beside();
+        self.foot();
         self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         self.want();
@@ -981,7 +982,7 @@ impl Screen {
                 right = about.right;
             }
         }
-        let margins = self.columns.foot();
+        let margins = self.columns.foot(self.side.shown.is_some());
         let width = margins.across().len().saturating_sub(2) as u16;
         let mut line = Line {
             form: Form::Foot,

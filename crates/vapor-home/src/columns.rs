@@ -103,11 +103,12 @@ impl Columns {
         }
     }
 
-    /// Where the words of the last row stand: under the lists, and under the preview, which is
-    /// about the same item.
-    pub fn foot(&self) -> Margins {
+    /// Where the words of the last row stand: under the lists, and under the preview when there
+    /// is one, because it is about the same item.
+    pub fn foot(&self, preview: bool) -> Margins {
         let main = self.main;
-        self.side.map_or(main, |side| Margins {
+        let side = self.side.filter(|_| preview);
+        side.map_or(main, |side| Margins {
             cols: side.end(),
             width: side.left + side.width - main.left,
             ..main
@@ -517,12 +518,13 @@ mod tests {
     // [screen.rows]
     #[test]
     fn the_last_row_ends_where_the_preview_does() {
-        let words = |cols| {
-            let foot = Columns::of(cols).foot();
+        let words = |cols, preview| {
+            let foot = Columns::of(cols).foot(preview);
             foot.left..foot.left + foot.width
         };
-        let all = [54, 104, 219].map(words);
+        let all = [54, 104, 219].map(|cols| words(cols, true));
         assert_eq!(all, [3..53, 3..103, 3..113]);
+        assert_eq!(words(219, false), 3..53, "nothing stands beside the lists");
     }
 
     #[test]
