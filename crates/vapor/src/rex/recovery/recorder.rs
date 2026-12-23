@@ -8,6 +8,7 @@ use super::{
     uuid,
 };
 use crate::swap::RunnerConfig;
+use crate::swap::running::Kept;
 use crate::trail::NativeSource;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
@@ -149,7 +150,7 @@ impl Recorder {
         &mut self,
         config: &RunnerConfig,
         account: &AccountRecord,
-        route: Option<&vapor_providers::mission_routing::ModelRoute>,
+        used: Option<&Kept>,
         child: Option<u32>,
         native: Option<&str>,
         out: &mut impl Write,
@@ -160,7 +161,7 @@ impl Recorder {
                 account: account.id.clone(),
                 provider: account.provider,
                 profile: profile(account)?,
-                options: options::capture(config, account.provider, route)?,
+                options: options::capture(config, account.provider, &account.id, used)?,
                 claude: native.map(str::to_owned),
             }))
         })();
