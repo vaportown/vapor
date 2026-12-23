@@ -418,6 +418,26 @@ fn a_report_that_is_the_status_shows_once() {
 }
 
 #[test]
+fn what_agents_write_shows_without_the_signs_of_markdown() {
+    let mut home = home();
+    let ship = &mut home.missions[3];
+    ship.brief = "## Ship it\n\nTake **care**, and read [the plan](docs/plan.md).".into();
+    ship.status = "---\n**Merged.** `w1` fixes two tests.".into();
+    ship.log[0].text = "Started `w1`.".into();
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Right]);
+    let list = text(&part.lines(&home, &cx(76)));
+    let preview = text(&part.preview("ship", &home, &beside(72, 60)));
+    for words in ["   Merged. w1 fixes two tests.", "  Started w1."] {
+        assert!(list.contains(words), "{list}");
+        assert!(preview.contains(words), "{preview}");
+    }
+    for words in ["   Ship it\n", "   Take care, and read the plan.\n"] {
+        assert!(preview.contains(words), "{preview}");
+    }
+}
+
+#[test]
 fn the_list_has_the_newest_entries_of_a_log_and_the_preview_has_all() {
     let mut home = home();
     let entry = |n| LogLine {

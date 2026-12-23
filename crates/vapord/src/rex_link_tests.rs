@@ -28,7 +28,8 @@ impl FakeRex {
         let rex = Self { home };
         let made = Command::new("mkfifo").arg(rex.out()).status().unwrap();
         assert!(made.success());
-        let program = format!("#!/bin/sh\nexec cat '{}'\n", rex.out().display());
+        let folder = rex.home.path().display();
+        let program = format!("#!/bin/sh\ncat > '{folder}/script'\nexec cat '{folder}/out'\n");
         vapor_test_support::write_executable(rex.home.path().join("rex"), program, 0o755);
         rex
     }
@@ -221,6 +222,8 @@ async fn the_layout_is_in_memory_in_the_order_that_the_person_sees() {
         willing,
     );
     until(&state, Rex::Connected).await;
+    let script = fs::read_to_string(fake.home.path().join("script"));
+    assert_eq!(script.unwrap(), SCRIPT);
     let layout = layout(&state).unwrap();
     let names: Vec<_> = layout.groups.iter().map(|g| (&*g.name, g.ours)).collect();
     assert_eq!(names, [("Work", false), ("Empty", false)]);

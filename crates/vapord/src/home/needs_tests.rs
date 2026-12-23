@@ -240,6 +240,7 @@ async fn an_answer_that_nobody_confirms_may_have_arrived() {
     assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
 }
 
+// [screen.person-only]
 #[tokio::test]
 async fn no_session_answers_or_offers_a_menu_for_another() {
     let state = state();
@@ -335,6 +336,7 @@ async fn the_persons_token_is_the_persons_only_outside_every_session() {
     }
 }
 
+// [queue.changed]
 #[tokio::test]
 async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     let state = state();
