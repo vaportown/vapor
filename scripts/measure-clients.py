@@ -56,21 +56,22 @@ MARK = re.compile(r"^(\s*)([❯›>]\s)?(\s*)")
 
 def says(row, folders):
     """A row of a made-up folder as it is, a row of a sentence above as it is, and the shape of anything else."""
-    text = row.replace("’", "'").strip()
+    text = row.replace("\u2019", "'").strip()
     if not text:
         return None
-    if not set(text) - {"─", " "}:
-        return f"a rule of {len(text)}"
-    bare = squeeze(MARK.sub("", row))
-    ours = [squeeze(sentence) for sentence in KNOWN] + [squeeze(str(folder)) for folder in folders] + [squeeze(f"Opened from {folder}") for folder in folders]
-    if len(bare) > 2 and any(bare in one for one in ours):
-        return repr(row.rstrip())
+    if not set(text) - {"\u2500", " "}:
+        return f"a rule of {len(text)} from column {len(row) - len(row.lstrip())}"
+    bare = squeeze(re.sub(r"^[\s\u2502]*(Opened from)?", "", MARK.sub("", row)))
+    ours = [squeeze(sentence) for sentence in KNOWN] + [squeeze(str(folder)) for folder in folders]
+    if any(bare in one for one in ours):
+        return f"{len(row.rstrip()):3} {row.rstrip()!r}"
+    start = len(row) - len(row.lstrip())
     for sentence in sorted(KNOWN, key=len, reverse=True):
         at = text.find(sentence)
         if at >= 0:
             shape = lambda part: re.sub(r"[0-9]", "0", re.sub(r"[^\W\d_]", "a", part))
-            return f"{shape(text[:at])!r} + {sentence!r} + {shape(text[at + len(sentence):])!r}"
-    return "the shape " + repr(re.sub(r"[0-9]", "0", re.sub(r"[^\W\d_]", "a", text)))
+            return f"{len(row.rstrip()):3} from {start}: {shape(text[:at])!r} + {sentence!r} + {shape(text[at + len(sentence):])!r}"
+    return f"{len(row.rstrip()):3} from {start}: the shape " + repr(re.sub(r"[0-9]", "0", re.sub(r"[^\W\d_]", "a", text)))
 
 
 def start(home, client, folder, environment, columns, options=(), answer=(), limit=25):
@@ -92,7 +93,7 @@ def start(home, client, folder, environment, columns, options=(), answer=(), lim
                 shown.feed(text.decode(data))
                 quiet = time.monotonic()
                 continue
-            waits = any(word in squeeze("".join(map(str, shown.lines()))) for word in ("Esctocancel", "escquit", "Entertoconfirm", "forshortcuts"))
+            waits = any(word in squeeze("".join(shown.lines())) for word in ("Esctocancel", "escquit", "Entertoconfirm", "forshortcuts"))
             if time.monotonic() - quiet > (1.5 if waits else 6):
                 first = first or list(shown.lines())
                 if not answer:
@@ -167,6 +168,33 @@ def places(work):
     return all
 
 
+def more_places(work, home):
+    """What the first measurement left open."""
+    all = places(work)
+    all["long plain"] = work / "a plain folder that has a rather long name with spaces and no repository/above-it-or-inside-it-anywhere"
+    all["one long word"] = work / ("one-word-that-is-longer-than-a-narrow-pane-and-has-no-space-" * 2)[:-1]
+    all["subfolder of a submodule"] = all["submodule"] / "sub/folder"
+    all["project at home"] = home / "project"
+    all["subfolder at home"] = home / "project/sub"
+    for name in ("long plain", "one long word", "subfolder of a submodule", "subfolder at home"):
+        all[name].mkdir(parents=True, exist_ok=True)
+    git(home / "project", "init", "-q")
+    git(home / "project", "commit", "-q", "--allow-empty", "-m", "x")
+    (work / "tree-link").symlink_to(all["worktree"])
+    all["worktree through a link"] = work / "tree-link"
+    all["subfolder of a worktree through a link"] = work / "tree-link/sub/folder"
+    all["worktree at home"] = home / "tree"
+    git(home / "project", "worktree", "add", "-q", str(all["worktree at home"]))
+    all["edge"] = work / "edges"
+    all["edge"].mkdir()
+    for size in range(32, 44):
+        name = f"edge {size}"
+        one = all["edge"] / ("e" * 3)
+        all[name] = pathlib.Path(str(one) + "x" * (size - len(str(one)) - 5) + " tail")
+        all[name].mkdir(exist_ok=True)
+    return all
+
+
 root = pathlib.Path(sys.argv[1]).resolve()
 root.mkdir(parents=True, exist_ok=True)
 what = sys.argv[2]
@@ -209,6 +237,29 @@ if what == "claude":
                                      ("the folder above all is trusted", "plain", [work]), ("another worktree is trusted", "worktree", [folders["worktree inside"]]),
                                      ("the folder of a hidden bare one is trusted", "of a hidden bare one", [work / "hidden"])):
             ask(title, name, projects=trusted)
+elif what == "claude-more":
+    version = sys.argv[3]
+    home = root / version / "home"
+    got = check.install(home, "claude", check.CLIENTS["claude"].given.format(version=version))
+    print(f"\n######## Claude Code {got or 'none'}", flush=True)
+    work = root / version / "w"
+    folders = more_places(work, home)
+    names = [*folders.values(), work, home, *(folder.parent for folder in folders.values()), work / "bare.git", work / "hidden", work / "hidden/.bare", work / "outer"]
+    calm = {"hasCompletedOnboarding": True, "theme": "dark", "numStartups": 5, "lastOnboardingVersion": got}
+    quiet = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
+    def ask(name, columns=100):
+        (home / ".claude.json").write_text(json.dumps(calm))
+        show(f"{name}, {columns} columns", start(home, "claude", folders[name], quiet, columns), names)
+
+    for name in ("subfolder of a submodule", "project at home", "subfolder at home", "worktree at home", "worktree through a link", "subfolder of a worktree through a link"):
+        ask(name)
+    for columns in (120, 100, 80, 60, 40, 30, 20):
+        for name in ("long plain", "one long word", "long subfolder", "long worktree"):
+            ask(name, columns)
+    # Around the width at which a row begins to wrap.
+    for size in range(32, 44):
+        ask(f"edge {size}", 40)
 elif what == "codex":
     home = root / "home"
     got = check.install(home, "codex", check.CLIENTS["codex"].newest)
