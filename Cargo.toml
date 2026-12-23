@@ -121,7 +121,7 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.sha2]
-opt-level = 2
+opt-level = "z"
 
 [profile.dev.package.sha3]
 opt-level = 2
@@ -130,7 +130,7 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-providers]
-opt-level = 2
+opt-level = "z"
 
 [profile.dev.package.vapor-search]
 opt-level = 2

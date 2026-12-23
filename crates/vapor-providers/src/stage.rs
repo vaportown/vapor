@@ -1518,6 +1518,28 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Fails on purpose, so that the log shows the times.
+    #[test]
+    fn measure_the_seal() {
+        let dir = unique_temp_dir("seal-speed");
+        let path = dir.join("log.jsonl");
+        fs::write(&path, vec![b'x'; 100 << 20]).unwrap();
+        let revision = TranscriptRevision::read(&path).unwrap();
+        let mut said = String::new();
+        for megabytes in [4u64, 4, 4, 100, 100, 100] {
+            let begun = std::time::Instant::now();
+            assert!(revision.digest_prefix(megabytes << 20).is_some());
+            let took = begun.elapsed().as_micros();
+            said.push_str(&format!("{megabytes} MB in {took} us, "));
+        }
+        fs::remove_dir_all(dir).unwrap();
+        panic!(
+            "SEAL {} {}: {said}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+
     #[test]
     fn quoted_recap_text_cannot_change_the_handoff_action() {
         let fake =
