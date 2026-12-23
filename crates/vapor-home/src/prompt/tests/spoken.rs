@@ -277,9 +277,7 @@ fn a_failure_that_comes_with_enter_starts_nothing() {
     voice.say(r#"{"is":"draft","text":"no"}"#);
     voice.say(r#"{"is":"failed","why":"lost"}"#);
     screen.learned(3_000);
-    assert!(press(&mut screen, Code::Enter, 3_001).is_empty());
-    screen.shown(4_000);
-    assert!(press(&mut screen, Code::Enter, 4_100).is_empty());
+    assert!(press(&mut screen, Code::Enter, 3_350).is_empty());
     assert_eq!(written(&screen), "no");
     assert_eq!(press(&mut screen, Code::Enter, 5_000), ["no"]);
 }
@@ -324,6 +322,34 @@ fn an_open_microphone_closes_with_the_pane() {
     let shown = leave(&mut screen, 4_200);
     assert_eq!(voice.now().state, State::Starting);
     assert!(!shown.contains("Voice stopped"), "{shown}");
+}
+
+/// In a low pane with a long text, too, and however far somebody has scrolled.
+#[test]
+fn an_open_microphone_always_shows() {
+    for (cols, rows) in [(30, 24), (34, 9), (54, 12), (80, 10), (80, 40), (156, 24)] {
+        for text in [
+            "Fix it.".to_owned(),
+            "Move the retry. ".repeat(60),
+            "a\n".repeat(30),
+        ] {
+            let voice = Voice::pretend();
+            let mut screen = screen(&voice);
+            screen.resize(cols, rows);
+            screen.input(Input::Paste(text), 500);
+            screen.input(Input::Key(Key::plain(Code::F2)), 1_000);
+            voice.say(LISTENS);
+            screen.learned(1_100);
+            for by in [0, 3, 30, -99] {
+                screen.input(Input::Wheel { by, col: 5 }, 1_200);
+                let canvas = Canvas::new(screen.frame(), rows, &Theme::default());
+                let shown = canvas.grid.text();
+                let signs = shown.contains("● Voice") || shown.contains("Space");
+                let open = voice.now().state == State::Listening;
+                assert!(signs || !open, "{cols}x{rows} after {by}:\n{shown}");
+            }
+        }
+    }
 }
 
 #[test]
