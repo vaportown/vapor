@@ -1969,7 +1969,16 @@ impl<'a> Work<'a> {
         if answer.actions.len() > MAX_ACTIONS {
             return Err(format!("More than {MAX_ACTIONS} actions."));
         }
-        for act in &answer.actions {
+        for (i, act) in answer.actions.iter().enumerate() {
+            // Storage withdraws old questions before opening new ones. A
+            // later withdrawal cancels this ask, including its log entry.
+            if let Act::Ask { key, .. } = act
+                && answer.actions[i + 1..]
+                    .iter()
+                    .any(|later| matches!(later, Act::Withdraw { key: other } if other == key))
+            {
+                continue;
+            }
             self.act(&Author::Manager, act)?;
         }
         if status != mission.status_line {
@@ -2162,7 +2171,9 @@ impl<'a> Work<'a> {
             self.step.manager.turn = None;
             self.step.manager.empty = None;
         }
-        if self.step.status == Status::Archived && !self.step.manager.archived {
+        // The chat can reopen and be archived again between looks while
+        // an earlier close is still waiting for a worker.
+        if self.step.status == Status::Archived {
             self.step.manager.archived = true;
             for i in 0..self.step.manager.workers.len() {
                 let worker = &mut self.step.manager.workers[i];
