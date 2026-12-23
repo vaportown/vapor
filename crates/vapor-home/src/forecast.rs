@@ -325,9 +325,18 @@ mod tests {
         assert_eq!(word(&fast, NOW + 8 * 60).as_deref(), Some("~1h35"));
         assert_eq!(word(&fast, NOW + LATE + 1), None, "the reading is old");
 
-        let soon = Some(NOW + 2 * HOUR);
-        let saved = login(&[210, 90, 1_000], soon);
-        assert_eq!(word(&saved, NOW).as_deref(), Some("lasts"));
+        // It would be empty after an hour and three quarters.
+        let refilled = |minutes| login(&[210, 90, 1_000], Some(NOW + minutes * 60));
+        assert_eq!(word(&refilled(105), NOW).as_deref(), Some("lasts"));
+        assert_eq!(word(&refilled(115), NOW).as_deref(), Some("~1h45"));
+        // It resets before the first point of its forecast.
+        let mut last = login(&[20, 1_000], Some(NOW + 55 * 60));
+        last.week.as_mut().unwrap().past = vec![140, 80, 20];
+        assert_eq!(word(&last, NOW).as_deref(), Some("~20m"));
+        last.windows[0].resets = Some(NOW + 15 * 60);
+        assert_eq!(word(&last, NOW).as_deref(), Some("lasts"));
+        let full = login(&[1_000, 1_000, 1_000], resets);
+        assert_eq!(word(&full, NOW).as_deref(), Some("lasts"));
         let unused = login(&[640; 105], resets);
         assert_eq!(word(&unused, NOW).as_deref(), Some("lasts"));
         assert_eq!(word(&login(&[640], resets), NOW), None, "it is on hold");

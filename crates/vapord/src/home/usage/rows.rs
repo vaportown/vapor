@@ -632,10 +632,48 @@ mod tests {
         assert_ne!(usage.outlook, empty);
     }
 
+    /// One of Antigravity's logins, of which one is signed in at a time.
+    fn slot(id: &str, left: u16, state: ExclusiveSlotState) -> AccountRecord {
+        let mut row = row(id, ProviderKind::Antigravity, left, DAY);
+        let meta = ExclusiveSlotMeta {
+            state,
+            email: Some(format!("{id}@example.com")),
+            browser_profile: None,
+            last_active_at_secs: None,
+            last_switch_error: None,
+        };
+        meta.apply_to_record(&mut row);
+        row
+    }
+
+    // [usage.forecast]
+    #[test]
+    fn a_parked_login_counts_only_if_vapor_may_switch_to_it() {
+        let rows = vec![
+            slot("active", 0, ExclusiveSlotState::Active),
+            slot("parked", 9_000, ExclusiveSlotState::Parked),
+        ];
+        let read = |switches| {
+            let facts = Facts {
+                rows: rows.clone(),
+                switches,
+                ..Default::default()
+            };
+            let usage = facts.read(&History::new(), NOW);
+            (usage.outlook, usage.clients[0].left)
+        };
+        assert_eq!(read(true), (Outlook::TooSoon { left: 45 }, Some(45)));
+        let empty = Outlook::Empty {
+            resets: Some(NOW + DAY),
+            to_claim: 0,
+        };
+        assert_eq!(read(false), (empty, Some(0)));
+    }
+
     // [usage.order]
     #[test]
     fn next_is_the_login_that_takes_over() {
-        use ProviderKind::{Antigravity, Claude};
+        use ProviderKind::Claude;
         let next = |rows: &[AccountRecord], switches| {
             let facts = Facts {
                 rows: rows.to_vec(),
@@ -657,18 +695,6 @@ mod tests {
         assert_eq!(next(&rows, true), None);
 
         // Antigravity allows one sign-in at a time, and Vapor changes it if it may.
-        let slot = |id: &str, left, state| {
-            let mut row = row(id, Antigravity, left, DAY);
-            let meta = ExclusiveSlotMeta {
-                state,
-                email: Some(format!("{id}@example.com")),
-                browser_profile: None,
-                last_active_at_secs: None,
-                last_switch_error: None,
-            };
-            meta.apply_to_record(&mut row);
-            row
-        };
         let mut rows = [
             slot("active", 500, ExclusiveSlotState::Active),
             slot("parked", 9_000, ExclusiveSlotState::Parked),
@@ -889,11 +915,163 @@ mod tests {
             row("b", ProviderKind::Codex, 2_000, DAY),
         ];
         assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 40 });
-        for (row, other) in rows.iter_mut().zip(["b", "a"]) {
+        same_login(&mut rows);
+        assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 60 });
+    }
+
+    /// Two entries for one account.
+    fn same_login(rows: &mut [AccountRecord; 2]) {
+        let ids = rows.each_ref().map(|row| row.id.clone());
+        for (row, other) in rows.iter_mut().zip(ids.iter().rev()) {
             let login = serde_json::json!({"email": "a@example.test", "same_login_as": [other]});
             row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), login);
         }
-        assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 60 });
+    }
+
+    fn was(left: u16, ago: Secs, resets_in: Secs) -> UsageReading {
+        UsageReading {
+            from_secs: NOW - ago,
+            to_secs: NOW - ago,
+            weekly: window(left, resets_in),
+            five_hour: None,
+        }
+    }
+
+    // [usage.forecast]
+    #[test]
+    fn two_entries_of_one_login_spend_its_week_once() {
+        let mut rows = ["a", "b"].map(|id| row(id, ProviderKind::Claude, 2_000, 3 * DAY));
+        same_login(&mut rows);
+        let used = vec![was(5_000, 3 * HOUR, 3 * DAY)];
+        let history = History::from(rows.each_ref().map(|row| (row.id.clone(), used.clone())));
+        let read = |rows: &[AccountRecord]| {
+            let facts = Facts {
+                rows: rows.to_vec(),
+                ..Default::default()
+            };
+            facts.read(&history, NOW)
+        };
+        // 30% went in three hours, so the 20% that are left go in two.
+        let end = NOW + 2 * HOUR;
+        let out = Outlook::Depleted {
+            at: end,
+            resets: Some(NOW + 3 * DAY),
+            to_claim: 0,
+        };
+        let usage = read(&rows);
+        assert_eq!(usage.outlook, out);
+        // The row of each entry says it, too.
+        for login in &usage.logins {
+            assert_eq!(login.speed, Some(100), "{}", login.id);
+            let empty = login.week.as_ref().and_then(curves::empty_at);
+            assert_eq!(empty, Some(end), "{}", login.id);
+        }
+        // One of them is on hold. The other one goes on with the same login.
+        for n in 0..2 {
+            let mut rows = rows.clone();
+            rows[n].readiness = hold_readiness(String::new(), None);
+            assert_eq!(read(&rows).outlook, out, "{n}");
+        }
+    }
+
+    // [usage.forecast] [usage.login]
+    #[test]
+    fn a_reading_of_the_five_hours_alone_keeps_the_week_from_before() {
+        let mut row = row("a", ProviderKind::Codex, 5_000, 3 * DAY);
+        let five = |left, resets_in| QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(left, resets_in)
+        };
+        let before = UsageReading {
+            five_hour: Some(five(8_000, HOUR)),
+            ..was(5_000, HOUR, 3 * DAY)
+        };
+        let history = History::from([(row.id.clone(), vec![before])]);
+        let usage = row.usage.as_mut().unwrap();
+        (usage.weekly, usage.five_hour) = (None, Some(five(0, 4 * HOUR)));
+        let facts = Facts {
+            rows: vec![row],
+            ..Default::default()
+        };
+        let usage = facts.read(&history, NOW);
+        let empty = Outlook::Empty {
+            resets: Some(NOW + 4 * HOUR),
+            to_claim: 0,
+        };
+        assert_eq!(usage.outlook, empty);
+        let windows = usage.logins[0].windows.iter();
+        let windows: Vec<_> = windows.map(|w| (w.name.as_str(), w.left)).collect();
+        assert_eq!(windows, [("Week", 50), (FIVE_HOURS, 0)]);
+    }
+
+    // [usage.forecast] [usage.login]
+    #[test]
+    fn a_plan_with_one_limit_for_the_month_counts_like_the_others() {
+        let mut row = row("a", ProviderKind::Codex, 0, DAY);
+        let usage = row.usage.as_mut().unwrap();
+        usage.weekly = None;
+        usage.five_hour = Some(QuotaWindow {
+            window_secs: 30 * DAY,
+            ..window(4_000, 20 * DAY)
+        });
+        let usage = read(&[row], false);
+        assert_eq!(usage.outlook, Outlook::TooSoon { left: 40 });
+        let windows = usage.logins[0].windows.iter();
+        let windows: Vec<_> = windows.map(|w| (w.name.as_str(), w.left)).collect();
+        assert_eq!(windows, [("Month", 40)]);
+    }
+
+    // [usage.forecast] [usage.line]
+    #[test]
+    fn codex_goes_on_while_every_login_of_claude_is_empty() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let monday = 4 * DAY + 20 * HOUR;
+        // What is left, what was left three hours ago, and when the week resets.
+        let logins = [
+            ("one", Claude, 0, 1_500, monday),
+            ("two", Claude, 0, 900, monday),
+            ("three", Claude, 0, 0, monday),
+            ("work", Codex, 2_300, 2_600, 3 * DAY),
+            ("home", Codex, 3_000, 3_000, 5 * DAY),
+            ("spare", Codex, 1_700, 2_300, 6 * DAY),
+            ("agy", Antigravity, 9_400, 9_400, 6 * DAY),
+        ];
+        let rows = logins.map(|(id, client, left, _, resets)| row(id, client, left, resets));
+        let history = logins.map(|(id, _, _, before, resets)| {
+            (AccountId(id.into()), vec![was(before, 3 * HOUR, resets)])
+        });
+        let facts = Facts {
+            rows: rows.to_vec(),
+            ..Default::default()
+        };
+        let usage = facts.read(&History::from(history), NOW);
+        let clients = usage
+            .clients
+            .iter()
+            .map(|of| (of.client, of.left, of.outlook));
+        let depleted = |quarters| Outlook::Depleted {
+            at: NOW + quarters * HOUR / 4,
+            resets: Some(NOW + 3 * DAY),
+            to_claim: 0,
+        };
+        let expires = Outlook::Spare {
+            percent: 94,
+            expires: NOW + 6 * DAY,
+            several: false,
+        };
+        let back = Outlook::Empty {
+            resets: Some(NOW + monday),
+            to_claim: 0,
+        };
+        // Codex has 70% together, and spends 3% an hour.
+        let expected = [
+            (Client::Codex, Some(23), depleted(93)),
+            (Client::Antigravity, Some(94), expires),
+            (Client::Claude, Some(0), back),
+        ];
+        assert_eq!(clients.collect::<Vec<_>>(), expected);
+        // The two do the work of the empty ones as well, which is 11% an hour of 164%.
+        assert_eq!(usage.outlook, depleted(59));
     }
 
     #[test]
