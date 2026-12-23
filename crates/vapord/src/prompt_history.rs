@@ -44,6 +44,37 @@ pub(crate) fn routes() -> Router<DaemonState> {
 
 pub(crate) type Origin = Option<Extension<ConnectInfo<Peer>>>;
 
+#[derive(Deserialize)]
+pub(crate) struct Words {
+    q: String,
+    #[serde(default)]
+    project: String,
+}
+
+/// What `vapor search` prints: the sessions whose title or summaries match, open and
+/// closed, best first. A project is the name of the session's folder.
+pub(crate) async fn search(
+    State(state): State<DaemonState>,
+    Query(Words { q, project }): Query<Words>,
+) -> Response {
+    if q.trim().is_empty() || q.len() > 512 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let found = crate::blocking::run(move || {
+        let (mut sessions, mut chapters) = crate::home::sessions::search(&state, &q);
+        if !project.is_empty() {
+            sessions.retain(|s| std::path::Path::new(&s.folder).ends_with(&project));
+            chapters.retain(|c| sessions.iter().any(|s| s.id == c.session));
+        }
+        json!({"sessions": sessions, "chapters": chapters})
+    })
+    .await;
+    match found {
+        Ok(found) => ([(header::CACHE_CONTROL, "no-store")], Json(found)).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 /// Do not trust a caller-supplied PID, including when a remote registration
 /// is permitted. Only the wrapper that owns this local socket can contribute.
 pub(crate) async fn registration(
@@ -134,43 +165,13 @@ async fn read(
         Ok(true) => {}
     }
     let host = state.host_id().0.clone();
-    query.q = match state.checked_name_text(history::scrub(&query.q)).await {
-        Ok(q) => q,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    query.q = history::scrub(&query.q);
     let page = crate::blocking::run(move || {
         SearchIndex::open_history(&path, false)?.history_page(&host, &query)
     })
     .await;
     match page {
-        Ok(Ok(mut page)) => {
-            // A protected value may have been registered after these rows were written.
-            if state.connections_on() {
-                for item in &mut page.items {
-                    let Ok(checked) = state
-                        .checked_name_text(std::mem::take(&mut item.excerpt))
-                        .await
-                    else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    };
-                    item.excerpt = checked;
-                    if let Some(project) = &mut item.project {
-                        let Ok(checked) = state.checked_name_text(std::mem::take(project)).await
-                        else {
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        };
-                        *project = checked;
-                    }
-                }
-                for project in &mut page.projects {
-                    let Ok(checked) = state.checked_name_text(std::mem::take(project)).await else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    };
-                    *project = checked;
-                }
-            }
-            ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response()
-        }
+        Ok(Ok(page)) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
         Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -202,26 +203,20 @@ async fn plan(
     process(&state, batch, false).await
 }
 
-async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) -> Response {
+async fn process(state: &DaemonState, batch: history::Batch, persist: bool) -> Response {
     if !history::valid_session(&batch.session_id) || batch.changes.len() > history::MAX_DOCS {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let texts = batch
+    let mut texts = batch
         .changes
-        .iter_mut()
+        .iter()
         .filter_map(|c| match c {
             history::Change::Upsert { text, .. } => Some(text),
             _ => None,
         })
-        .chain(batch.project.iter_mut());
-    for text in texts {
-        if text.len() > history::MAX_TEXT {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        *text = match state.checked_name_text(std::mem::take(text)).await {
-            Ok(value) => value,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        .chain(&batch.project);
+    if texts.any(|text| text.len() > history::MAX_TEXT) {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let path = state.database_path().map(|p| history::path(&p));
     let host = state.host_id().0.clone();
@@ -741,6 +736,35 @@ mod tests {
             if status == StatusCode::OK {
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_finds_a_session_by_its_title_within_its_project() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+            "id": "task-pager", "project": "books", "cwd": "/src/books", "prompt": "",
+            "rex_session": "", "headline": "",
+            "title": "Tune the pager", "provider": "claude", "state": "exited",
+            "host_id": state.host_id(), "created_at_secs": 1, "updated_at_secs": 2,
+            "facets": {"vapor.native_session": {"provider": "claude", "id": "11111111-1111-1111-1111-111111111111"}},
+        }))
+        .unwrap();
+        state.hold_tasks().upsert(task);
+        let app = crate::http::router(state);
+        for (uri, found) in [
+            ("/v1/search?q=pager&project=books", 1),
+            ("/v1/search?q=pager&project=other", 0),
+            ("/v1/search?q=submarine", 0),
+        ] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let reply = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK, "{uri}");
+            let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["sessions"].as_array().unwrap().len(), found, "{uri}");
         }
     }
 }

@@ -36,7 +36,7 @@ pack() {
 report() { # name, exit code, log
   if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
     echo "$1: FAILED" >> "$out"
-    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:' "$3" |
+    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:|^[A-Za-z.]+(Error|Expired):' "$3" |
       grep -v '^error: aborting' | awk '!seen[$0]++' | cut -c1-300 | head -160 >> "$out" || true
   fi
 }
@@ -48,6 +48,13 @@ step() { # name, command...
   tail -n 400 "$log"
   report "$name" "$code" "$log"
   return "$code"
+}
+
+# The times of the new screen, which say nothing in a debug build.
+speed() {
+  [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
+  step speed cargo test --release -p vapor-home -- --ignored --nocapture
+  grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out"
 }
 
 case "$1" in
@@ -62,7 +69,9 @@ case "$1" in
     : > "$out"
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
     step tests-mac cargo test --workspace --no-fail-fast
-    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor ;;
+    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor
+    step restart python3 scripts/test-daemon-restart.py target/debug
+    speed ;;
   test-daemon)
     : > "$out"; which=("${daemon[@]/#/--package=}")
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
@@ -73,11 +82,7 @@ case "$1" in
     step tests-client cargo test "${which[@]}" --no-fail-fast
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look"
-    # The times of the new screen, which say nothing in a debug build.
-    if [[ "${MESSAGE:-}" == *"[speed]"* ]]; then
-      step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
-      grep -o 'PERF_METRIC .*' "$RUNNER_TEMP/speed.log" >> "$out"
-    fi ;;
+    speed ;;
   lean)
     : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none

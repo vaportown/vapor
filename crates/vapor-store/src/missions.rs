@@ -291,7 +291,7 @@ fn note(conn: &SqliteConn, id: &str, text: &str, now: Secs) -> Result<(), String
 /// Writes a message into the log of another mission, or says in the sender's own log that
 /// nobody is there to read it.
 fn send(conn: &SqliteConn, from: &str, to: &str, text: &str, now: Secs) -> Result<(), String> {
-    let open = to != from && is_open(conn, to)?;
+    let open = find(conn, to)?.is_some_and(|m| m.status != Status::Archived) && to != from;
     let (id, author, kind, text) = if open {
         let from = Author::Mission(from.into());
         (to, from, EntryKind::Message, text.into())
@@ -903,21 +903,18 @@ pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<Stri
     Ok(rows.first().and_then(|row| row.get_opt_string(0)))
 }
 
-/// Whether the mission is there and not archived.
-pub(crate) fn is_open(conn: &SqliteConn, id: &str) -> Result<bool, String> {
-    Ok(find(conn, id)?.is_some_and(|m| m.status != Status::Archived))
+/// Whether a question of this mission stays open when the session that asked it is gone.
+pub(crate) fn keeps_questions(conn: &SqliteConn, id: &str) -> Result<bool, String> {
+    if let Some(mission) = find(conn, id)? {
+        return Ok(mission.status != Status::Archived);
+    }
+    // One from before 0.8 that couldn't be moved yet. The next start tries again.
+    let old = "SELECT 1 FROM mission_records WHERE id=?1";
+    Ok(!conn.query_cached(old, &[id.into()])?.is_empty())
 }
 
 /// What the daemon's `state.rs` still calls for the Missions before 0.8. None can run.
 impl VaporStore {
-    pub fn mission_retry_launches(&self, _host: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn mission_retry_run(&self, _host: &str, _run: &str) -> Result<(), String> {
-        Ok(())
-    }
-
     pub fn mission_claim_launch_with_task(
         &self,
         _host: &str,

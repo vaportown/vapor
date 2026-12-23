@@ -11,7 +11,7 @@ mod menus;
 
 pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
 
-use super::{No, Reply, touch};
+use super::{No, Reply, sessions, touch};
 use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::Shown;
@@ -22,9 +22,9 @@ use vapor_notify::{
     AnswerPath, Content, How, Need as Asks, Reason, Refusal as Refused, Request, Resolution,
     pause_key, record,
 };
-use vapor_proto::home::{self as wire, Answer, Client, Given, HomeReply, Need, NeedKind, Refusal};
+use vapor_proto::TaskRecord;
+use vapor_proto::home::{self as wire, Answer, Given, HomeReply, Need, NeedKind, Refusal};
 use vapor_proto::missions::mission_of;
-use vapor_proto::{ProviderKind, TaskRecord};
 use vapor_store::VaporStore;
 use vapor_store::notifications::{ListQuery, NotificationRow, Step};
 
@@ -77,7 +77,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
         id: row.id.clone(),
         kind: kind(content.need),
         from: from(state, db, content, task.as_ref(), mission.as_deref()),
-        client: task.as_ref().map(client),
+        client: task.as_ref().map(sessions::client),
         session: refs.session.clone(),
         mission,
         text: text(content),
@@ -129,18 +129,10 @@ fn from(
         let id = content.refs.harness.as_deref()?;
         Some(id.split_once(':').map_or(id, |(_, name)| name).to_owned())
     };
-    task.map(|task| super::sessions::title(state, task))
+    task.map(|task| sessions::title(state, task))
         .or_else(mission)
         .or_else(login)
         .unwrap_or_else(|| "Vapor".into())
-}
-
-fn client(task: &TaskRecord) -> Client {
-    match task.provider {
-        ProviderKind::Claude => Client::Claude,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    }
 }
 
 fn text(content: &Content) -> String {

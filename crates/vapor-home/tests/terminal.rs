@@ -24,6 +24,15 @@ use vapor_vt::VtScreen;
 /// Says what the stand-in for the daemon does. Only the program in the terminal has it.
 const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
 const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
+/// Ends each frame, and nothing else.
+const FRAME: &str = "\x1b[?2026l";
+/// Reads a line the way a shell does, and saves other words.
+const EDITOR: &str = r#"sh -c '
+    trap "" INT
+    printf "The editor is open."
+    IFS= read -r line
+    printf "%s, saved" "$line" > "$1"
+' editor"#;
 
 /// The other tests start this one again, inside a terminal.
 #[test]
@@ -113,6 +122,7 @@ impl Window {
         command.args(["--exact", "the_program_in_the_terminal", "--nocapture"]);
         command.cwd(env!("CARGO_MANIFEST_DIR"));
         command.env(ROLE, role);
+        command.env("VISUAL", EDITOR);
         if let Some(saved) = saved {
             command.env(SAVED, saved);
         }
@@ -174,7 +184,7 @@ impl Window {
     }
 
     fn frames(&self) -> usize {
-        self.count("\x1b[?2026l")
+        self.count(FRAME)
     }
 
     /// Waits for the program to end by itself, and reads what it wrote last.
@@ -275,6 +285,21 @@ fn a_new_size_draws_the_whole_screen_once() {
     window.end().is_as_before("Ok(Quit)");
 }
 
+#[test]
+fn the_editor_has_the_terminal_and_the_keys_until_it_closes() {
+    let mut window = Window::open("silent", 80, 24, None);
+    window.until("a frame", |w| w.frames() > 0);
+    window.press(b"Before\x07");
+    window.until_shown("The editor is open.");
+    // Ctrl+C there is about the editor, and doesn't end the screen.
+    window.press(b"\x03From the editor\n");
+    window.until_shown("From the editor, saved");
+    window.press(b"!");
+    window.until_shown("From the editor, saved!");
+    window.signal("-TERM");
+    window.end().is_as_before("");
+}
+
 // [screen.restart]
 #[test]
 fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
@@ -341,13 +366,16 @@ fn time_the_first_frame_and_each_key() {
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
-    let (mut first, mut keys) = (Vec::new(), Vec::new());
+    let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
         let start = Instant::now();
         let mut window = Window::open("silent", 80, 30, Some(&saved));
+        window.until("the program", |w| w.count("running 1 test") == 1);
+        program.push(start.elapsed());
         window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
+        let before = window.frames();
         // Letters change one row. Ctrl+F and Esc show and hide the sessions, which changes
         // every row.
         let list = [&b"\x06"[..], b"\x1b[27u"].repeat(5);
@@ -358,13 +386,15 @@ fn time_the_first_frame_and_each_key() {
             keys.push(start.elapsed());
         }
         window.signal("-TERM");
-        window.end();
+        // A second frame for one key would have ended the wait for the next one too early.
+        assert_eq!(window.end().seen.matches(FRAME).count(), before + 20);
     }
     let p95 = |mut times: Vec<Duration>| {
         times.sort_unstable();
         times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
     };
-    let (first, keys) = (p95(first), p95(keys));
+    let (program, first, keys) = (p95(program), p95(first), p95(keys));
+    println!("The system needed {program:.2} ms to start the program.");
     println!("PERF_METRIC home_first_frame_ms_p95={first:.2}");
     println!("PERF_METRIC home_key_to_frame_ms_p95={keys:.2}");
 }
