@@ -1065,6 +1065,16 @@ impl VaporStore {
         })
     }
 
+    /// A correlation id identifies a message, but only the session it was
+    /// addressed to can send a reply.
+    pub fn inbox_recipient(&self, id: &str, session: &str, wrapper: &str) -> Result<bool, String> {
+        let rows = self.lock().conn.query(
+            "SELECT 1 FROM session_inbox WHERE id = ?1 AND session = ?2 AND wrapper_session = ?3",
+            &[id.into(), session.into(), wrapper.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// Queues a message. Returns `false`, storing nothing, when a message was
     /// already stored under `put.id`, whatever became of it. Also deletes messages
     /// older than [`INBOX_KEEP_SECS`].
