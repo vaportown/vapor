@@ -39,6 +39,8 @@ const AUTO_SWITCH_RETRY_SECS: u64 = 15 * 60;
 #[derive(Default)]
 pub(crate) struct SlotSwitchNotes {
     switching: StdMutex<BTreeSet<ProviderKind>>,
+    // A failed read or a cache invalidation cannot authorize a sign-out.
+    unmatched: StdMutex<Option<String>>,
     failed: StdMutex<BTreeMap<AccountId, (u64, String)>>,
 }
 
@@ -199,6 +201,14 @@ fn default_browser_client() -> Box<dyn BrowserTransport> {
 }
 
 impl DaemonState {
+    pub(crate) fn note_unmatched_login(&self, address: Option<&str>) {
+        *lock(&self.slot_switches().unmatched) = address.map(str::to_owned);
+    }
+
+    pub(crate) fn has_unmatched_login(&self) -> bool {
+        lock(&self.slot_switches().unmatched).is_some()
+    }
+
     pub(crate) fn switching_antigravity(&self) -> bool {
         lock(&self.slot_switches().switching).contains(&ProviderKind::Antigravity)
     }
@@ -473,18 +483,18 @@ impl DaemonState {
             return Ok(self.switched(target, previous_id, expected_email, rows));
         }
 
+        if let Some(address) = found.as_deref() {
+            let changed = previous
+                .and_then(crate::agy_login::registered)
+                .is_none_or(|email| !email.eq_ignore_ascii_case(address));
+            self.note_unmatched_login(changed.then_some(address));
+        }
         // Only a change at the client needs permission to sign out.
         if operator_hold(&target_row.readiness) {
             return refused("Unhold this harness before switching to it.");
         }
 
-        if !interactive
-            && found.as_ref().is_some_and(|address| {
-                previous
-                    .and_then(crate::agy_login::registered)
-                    .is_none_or(|email| !email.eq_ignore_ascii_case(address))
-            })
-        {
+        if !interactive && self.has_unmatched_login() {
             return Ok(SwitchSlotResponse {
                 account_id: target.id,
                 provider: target.provider,
@@ -773,6 +783,7 @@ impl DaemonState {
         email: String,
         rows: Vec<AccountRecord>,
     ) -> SwitchSlotResponse {
+        self.note_unmatched_login(None);
         lock(&self.slot_switches().failed).remove(&target.id);
         clear_switch_notification(self, &target.id);
         for row in rows {
@@ -1066,7 +1077,7 @@ mod tests {
         assert_eq!(replacement.email.as_deref(), Some("sam@example.com"));
     }
 
-    fn signed_in_to_second(home: &std::path::Path) -> std::path::PathBuf {
+    fn signed_in_as(home: &std::path::Path, email: &str) -> std::path::PathBuf {
         // Only the status line names the login. The meter reports an empty week.
         let agy = home.join("agy");
         vapor_test_support::write_executable(
@@ -1078,12 +1089,81 @@ if sys.argv[1:] == ["usage", "--json"]:
 else:
     assert sys.argv[1] == "--settings"
     command = json.loads(sys.argv[2])["statusLine"]["command"]
-    frame = dict(email="TWO@example.com", plan_tier="Pro", quota={"week": {}})
+    frame = dict(email=ADDRESS, plan_tier="Pro", quota={"week": {}})
     subprocess.run(shlex.split(command), input=json.dumps(frame), text=True, check=True)
-"#,
+"#
+            .replace("ADDRESS", &serde_json::to_string(email).unwrap()),
             0o700,
         );
         agy
+    }
+
+    #[tokio::test]
+    async fn an_unknown_account_gives_its_usage_to_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, second) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let parked = state.account(&second).await.unwrap();
+        let mut expected = state.account(&first).await.unwrap();
+        expected.usage = None;
+        let mut events = state.subscribe();
+        let agy = signed_in_as(home, "sam@example.com");
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        assert_eq!(state.account(&first).await.unwrap(), expected);
+        assert_eq!(state.account(&second).await.unwrap(), parked);
+        let trouble = state.usage_trouble().all();
+        assert!(trouble[&first].contains("Add it"));
+        assert!(!trouble.contains_key(&second));
+        let saved = std::fs::read_to_string(home.join("pool.json")).unwrap();
+        assert!(!saved.contains("sam@example.com"));
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, PoolEvent::UsageObserved { .. }));
+        }
+
+        // A failed status check on a later lease release cannot give
+        // permission to sign the unknown account out.
+        for _ in 0..2 {
+            let result = state
+                .switch_exclusive_slot_with(
+                    &second,
+                    false,
+                    Arc::new(NoSignIn),
+                    || panic!("the person must decide first"),
+                    Arc::new(|| Box::pin(async { None }) as Email),
+                )
+                .await
+                .unwrap();
+            assert!(!result.switched);
+            assert!(result.reason.unwrap().contains("account changed"));
+        }
+
+        let agy = signed_in_as(home, "one@example.com");
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        assert!(!state.has_unmatched_login());
+        assert!(!state.usage_trouble().all().contains_key(&first));
+        assert!(state.account(&first).await.unwrap().usage.is_some());
+    }
+
+    #[tokio::test]
+    async fn nothing_moves_without_an_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, _, _) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let before = state.snapshot().await.accounts;
+        let agy = signed_in_as(home, "");
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        assert_eq!(state.local_snapshot().await.accounts, before);
     }
 
     #[tokio::test]
@@ -1092,7 +1172,7 @@ else:
         let home = dir.path();
         let (state, first, second) = switch_fixture(home).await;
         let state = state.with_home_dir(home.to_owned());
-        let agy = signed_in_to_second(home);
+        let agy = signed_in_as(home, "TWO@example.com");
         state
             .hold_account(&second, "pause".into())
             .await
@@ -1153,7 +1233,7 @@ else:
         let home = dir.path();
         let (state, _, _) = switch_fixture(home).await;
         let state = state.with_home_dir(home.to_owned());
-        let agy = signed_in_to_second(home);
+        let agy = signed_in_as(home, "TWO@example.com");
         let before = state.snapshot().await;
         let revisions = state.ledger().read().await.account_revisions();
         let mut events = state.subscribe();
@@ -1183,7 +1263,7 @@ else:
         original.config_dir = Some(folder.to_string_lossy().into_owned());
         state.ledger().write().await.upsert_account(original);
 
-        let agy = signed_in_to_second(home);
+        let agy = signed_in_as(home, "TWO@example.com");
         let mut events = state.subscribe();
         let pool = state
             .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")

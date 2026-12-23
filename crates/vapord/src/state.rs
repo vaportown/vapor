@@ -3008,13 +3008,7 @@ impl DaemonState {
                 }
             },
         );
-        if let Some(active) = active
-            && let Some(why) = pass.trouble.remove(&active.id)
-            && let Some(check) = &check
-        {
-            pass.trouble.insert(check.owner.clone(), why);
-        }
-        self.usage_trouble().note(pass.trouble, rotation);
+        let native_trouble = active.and_then(|row| pass.trouble.remove(&row.id));
         let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
@@ -3022,12 +3016,12 @@ impl DaemonState {
         let mut local_logins = BTreeMap::new();
         let mut needs_seat_comparison = false;
         let mut quota_marks = Vec::new();
-        let moving = check.as_ref().is_some_and(crate::agy_login::Check::moved);
+        let staging = check.as_ref().is_some_and(crate::agy_login::Check::changed);
         if !updated.is_empty() || check.is_some() {
             let mut saved = false;
             let mut may_switch = false;
             let stored_accounts = {
-                let (writing, mut live) = self.lock_native_login(moving).await;
+                let (writing, mut live) = self.lock_native_login(staging).await;
                 let mut cache = self.inner.runtime.native_login.write().await;
                 let check = check.filter(|c| {
                     !self.switching_antigravity()
@@ -3037,11 +3031,22 @@ impl DaemonState {
                 let mut next = writing.as_ref().map(|_| live.clone());
                 let ledger = next.as_mut().unwrap_or(&mut live);
                 let mut stored = Vec::with_capacity(updated.len());
-                if let Some(c) = &check
-                    && (c.moved() || updated.iter().any(|r| r.native && r.account.id == c.owner))
-                {
-                    c.apply(ledger, &cache, now);
-                    revisions.insert(c.owner.clone(), ledger.account_revision(&c.owner).unwrap());
+                if let Some(c) = &check {
+                    if let (Some(owner), Some(why)) = (&c.owner, native_trouble) {
+                        pass.trouble.insert(owner.clone(), why);
+                    }
+                    if c.changed()
+                        || updated
+                            .iter()
+                            .any(|r| r.native && r.account.id == c.previous)
+                    {
+                        c.apply(ledger, &cache, now);
+                        if let Some(owner) = &c.owner {
+                            revisions
+                                .insert(owner.clone(), ledger.account_revision(owner).unwrap());
+                        }
+                    }
+                    self.note_unmatched_login(c.unmatched_address());
                 }
                 crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
                 for crate::probe::Observation {
@@ -3208,8 +3213,11 @@ impl DaemonState {
                     }
                 }
                 if let Some(c) = check {
-                    if c.moved() {
-                        for id in [&c.previous, &c.owner] {
+                    if c.changed()
+                        && ledger.account_revision(&c.previous)
+                            != revisions.get(&c.previous).copied()
+                    {
+                        for id in std::iter::once(&c.previous).chain(&c.owner) {
                             if !stored.iter().any(|(row, ..)| &row.id == id) {
                                 let row = ledger.get_account(id).unwrap().clone();
                                 let version = ledger.account_revision(id).unwrap();
@@ -3219,14 +3227,16 @@ impl DaemonState {
                     }
                     may_switch = stored.iter().any(|(row, _, fresh, ..)| {
                         *fresh
-                            && row.id == c.owner
+                            && Some(&row.id) == c.owner.as_ref()
                             && !vapor_core::ranking::operator_hold(&row.readiness)
                     });
-                    if let (Some(writer), Some(next)) = (writing, next) {
+                    if !stored.is_empty()
+                        && let (Some(writer), Some(next)) = (writing, next)
+                    {
                         self.save_native_login(writer, live, next).await?;
                         saved = true;
                     }
-                    cache.reading = Some(c.reading);
+                    cache.reading = c.owner.map(|_| c.reading);
                 }
                 stored
             };
@@ -3264,6 +3274,13 @@ impl DaemonState {
                 self.maybe_auto_switch_exclusive_slot(now).await;
             }
         }
+        if let Some(active) = active
+            && self.has_unmatched_login()
+        {
+            // Trouble::note logs its messages. Keep the address private.
+            pass.trouble.insert(active.id.clone(), "Antigravity is signed in to another account. Add it, or sign in to this login again.".into());
+        }
+        self.usage_trouble().note(pass.trouble, rotation);
         crate::home::touch(self);
 
         crate::signins::replace(

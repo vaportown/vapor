@@ -159,7 +159,7 @@ fn matching_login<'a>(
 pub(crate) struct Check {
     pub generation: u64,
     pub previous: AccountId,
-    pub owner: AccountId,
+    pub owner: Option<AccountId>,
     pub reading: CachedLogin,
 }
 
@@ -171,20 +171,37 @@ impl Check {
         generation: u64,
         mut reading: CachedLogin,
     ) -> Option<Self> {
-        let owner = matching_login(rows.iter(), host, active, reading.login.as_ref())?;
-        reading.account_id.clone_from(&owner.id);
-        reading.pin.clone_from(&owner.pinned_host);
-        reading.host.clone_from(&owner.host_id);
+        if registered(active).is_some()
+            && reading
+                .login
+                .as_ref()
+                .is_none_or(|login| login.email().trim().is_empty())
+        {
+            return None;
+        }
+        let owner = matching_login(rows.iter(), host, active, reading.login.as_ref());
+        if let Some(row) = owner {
+            reading.account_id.clone_from(&row.id);
+            reading.pin.clone_from(&row.pinned_host);
+            reading.host.clone_from(&row.host_id);
+        }
         Some(Self {
             generation,
             previous: active.id.clone(),
-            owner: owner.id.clone(),
+            owner: owner.map(|row| row.id.clone()),
             reading,
         })
     }
 
-    pub fn moved(&self) -> bool {
-        self.previous != self.owner
+    /// A different or unregistered account can invalidate the old meter.
+    pub fn changed(&self) -> bool {
+        self.owner.as_ref() != Some(&self.previous)
+    }
+
+    pub fn unmatched_address(&self) -> Option<&str> {
+        self.owner
+            .is_none()
+            .then_some(self.reading.login.as_ref()?.email())
     }
 
     pub fn current(
@@ -195,8 +212,8 @@ impl Check {
         cache: &LoginCache,
     ) -> bool {
         self.generation == cache.generation
-            && [&self.previous, &self.owner]
-                .into_iter()
+            && std::iter::once(&self.previous)
+                .chain(&self.owner)
                 .all(|id| revisions.get(id).copied() == ledger.account_revision(id))
             && vapor_providers::antigravity::local_owner(
                 ledger.accounts(),
@@ -204,23 +221,31 @@ impl Check {
                 &crate::state::local_hostname(),
             )
             .filter(|active| active.id == self.previous)
-            .and_then(|active| {
+            .is_some_and(|active| {
                 matching_login(ledger.accounts(), host, active, self.reading.login.as_ref())
+                    .map(|row| &row.id)
+                    == self.owner.as_ref()
             })
-            .is_some_and(|row| row.id == self.owner)
     }
 
     pub fn apply(&self, ledger: &mut PoolLedger, cache: &LoginCache, now: u64) {
-        if self.moved() {
+        let Some(owner) = &self.owner else {
+            if discard_unconfirmed(ledger, &self.previous, cache, now) {
+                // Clearing a meter alone does not bump the enrollment revision.
+                ledger.upsert_account(ledger.get_account(&self.previous).unwrap().clone());
+            }
+            return;
+        };
+        if self.changed() {
             activate(
                 ledger,
-                &self.owner,
+                owner,
                 std::slice::from_ref(&self.previous),
                 cache,
                 self.reading.observed_at,
                 now,
             );
-        } else if let Some(mut row) = ledger.get_account(&self.owner).cloned()
+        } else if let Some(mut row) = ledger.get_account(owner).cloned()
             && let Some(mut active) = registration(&row)
         {
             // Remember confirmation with the meter so it survives a restart.
@@ -265,33 +290,47 @@ fn park_previous(
     cache: &LoginCache,
     now: u64,
 ) -> Option<String> {
+    discard_unconfirmed(ledger, id, cache, now);
+    let mut previous = ledger.get_account(id).unwrap().clone();
+    let mut parked = crate::slot_switch::slot_meta(&previous);
+    let directory = previous.config_dir.take();
+    parked.state = ExclusiveSlotState::Parked;
+    parked.apply_to_record(&mut previous);
+    ledger.upsert_account(previous);
+    directory
+}
+
+fn discard_unconfirmed(
+    ledger: &mut PoolLedger,
+    id: &AccountId,
+    cache: &LoginCache,
+    now: u64,
+) -> bool {
     let old = ledger.get_account(id).unwrap();
-    let mut parked = crate::slot_switch::slot_meta(old);
+    let slot = crate::slot_switch::slot_meta(old);
     let confirmed = cache
         .reading
         .as_ref()
         .filter(|c| c.login.is_some() && c.matches(old))
         .map(|c| c.observed_at)
-        .or(parked.last_active_at_secs.filter(|at| *at <= now));
+        .or(slot.last_active_at_secs.filter(|at| *at <= now));
     let discard_usage = old
         .usage
         .as_ref()
         .is_some_and(|u| confirmed.is_none_or(|at| at < u.observed_at_secs));
-    if let Some(noted) = vapor_core::lease::session_limit_noted_at(old, now)
-        && !matches!((noted, confirmed), (Some(start), Some(at)) if start <= at)
-    {
+    let discard_limit = vapor_core::lease::session_limit_noted_at(old, now)
+        .is_some_and(|noted| !matches!((noted, confirmed), (Some(start), Some(at)) if start <= at));
+    if !discard_usage && !discard_limit {
+        return false;
+    }
+    if discard_limit {
         ledger.confirm_account_quota_reset(id);
     }
     if discard_usage {
         ledger.clear_account_usage(id);
     }
     ledger.sync_meter_readiness(id, now);
-    let mut previous = ledger.get_account(id).unwrap().clone();
-    let directory = previous.config_dir.take();
-    parked.state = ExclusiveSlotState::Parked;
-    parked.apply_to_record(&mut previous);
-    ledger.upsert_account(previous);
-    directory
+    true
 }
 
 /// A native reading describes the shared slot. A fallback file describes
@@ -305,13 +344,15 @@ pub(crate) fn assign_meter(
         if reading.account.provider != ProviderKind::Antigravity {
             return true;
         }
-        let Some(check) = check else { return false };
+        let Some(owner) = check.and_then(|c| c.owner.as_ref()) else {
+            return false;
+        };
         if !reading.native {
             return registered(&reading.account).is_none();
         }
-        if check.moved() {
+        if *owner != reading.account.id {
             let usage = reading.account.usage.take();
-            reading.account = ledger.get_account(&check.owner).unwrap().clone();
+            reading.account = ledger.get_account(owner).unwrap().clone();
             reading.account.usage = usage;
         }
         true
