@@ -3910,10 +3910,12 @@ mod tests {
 
     #[test]
     fn continuation_enter_needs_a_successful_write_and_a_matching_echo_in_time() {
-        for (written, delay, enter) in [
-            (false, Duration::ZERO, false),
-            (true, Duration::ZERO, true),
-            (true, Pace::default().answer_grace, false),
+        let late = Pace::default().answer_grace;
+        for (written, delay, shown, enter) in [
+            (false, Duration::ZERO, CONTINUE_PROMPT, false),
+            (true, Duration::ZERO, CONTINUE_PROMPT, true),
+            (true, late, CONTINUE_PROMPT, true),
+            (true, late, "Another draft", false),
         ] {
             let (mut c, at, ms) = typed_and_awaiting_enter();
             let seen = Observed {
@@ -3938,7 +3940,7 @@ mod tests {
                 now: seen.now + delay,
                 ..seen
             };
-            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == CONTINUE_PROMPT);
+            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == shown);
             assert_eq!(
                 action,
                 if enter {

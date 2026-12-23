@@ -185,6 +185,8 @@ struct Typed {
     /// The person has pressed a key since when this isn't the newest number.
     selection_generation: u64,
     since: Option<Instant>,
+    /// Whether the client has drawn them at all.
+    drawn: bool,
 }
 
 struct PendingPaste {
@@ -233,6 +235,7 @@ impl AutoFollowup {
             line: line.to_owned(),
             selection_generation,
             since: None,
+            drawn: false,
         });
     }
 
@@ -542,9 +545,10 @@ impl AutoFollowup {
                 typed.since = None;
             } else if screen_settled && draft_shown(&typed.line) {
                 typed.since.get_or_insert(seen.now);
+                typed.drawn = true;
             } else if screen_settled {
                 typed.since = None;
-                if seen.at_empty_prompt && self.pending_paste.is_none() {
+                if seen.at_empty_prompt && typed.drawn {
                     self.typed = None;
                 }
             }
