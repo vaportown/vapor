@@ -1056,6 +1056,8 @@ mod tests {
             summary: String::new(),
             mission: None,
             role: None,
+            login: None,
+            branch: None,
         }
     }
 
