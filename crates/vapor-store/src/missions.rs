@@ -23,10 +23,9 @@ pub const FIRST_CHECK_SECS: u64 = 120;
 /// How many workers a mission may have open at the same time, until somebody changes it.
 pub const MAX_WORKERS: u32 = 4;
 /// What the list says about a mission that came back from the archive.
-const OPENED: &str =
-    "It was archived, so it is paused. Resume it, and it goes on: vapor mission resume";
+const OPENED: &str = "It was archived, so it is paused until you resume it.";
 /// A line that ends with this says why a mission is paused, so it goes when that is over.
-const RESUME: &str = "vapor mission resume";
+const RESUME: &str = "until you resume it.";
 /// Read this many entries at a time, plus any later decisions.
 const UNREAD: i64 = 200;
 const MAX_TEXT: usize = 64 * 1024;

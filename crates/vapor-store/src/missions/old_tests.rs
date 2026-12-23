@@ -203,6 +203,36 @@ fn each_old_mission_comes_over_in_its_state() {
 }
 
 #[test]
+fn the_mission_list_explains_a_pause_without_a_shell_command() {
+    let db = before();
+    mission(&db, "archive", "ended", "Keep the notes.", manual());
+    mission(&db, "parked", "active", "Tidy up.", manual());
+    mission(&db, "forum", "active", "Post it to Forum.", daily());
+    let wake = json!({"kind": "question", "question_id": "q-1"});
+    mission(&db, "db", "active", "Choose a database.", wake);
+    let asker = pass(&db, "db", 1, Some("Asked."));
+    forum_question(&db, "q-1", "owner", &asker, Some("SQLite."));
+    other_answer(&db, "q-1");
+    moved(&db);
+    db.set_mission(HOST, "archive", MissionAct::Pause, NOW)
+        .unwrap();
+
+    let listed = db.list_missions(None, 0).unwrap();
+    assert_eq!(listed.len(), 4);
+    for row in listed {
+        let mission = row.mission;
+        assert_eq!((mission.status, mission.check_at), (Status::Paused, None));
+        let line = mission.status_line;
+        assert!(!line.contains("vapor "), "{line}");
+        assert!(line.ends_with("paused until you resume it."), "{line}");
+        let resumed = db
+            .set_mission(HOST, &mission.id, MissionAct::Resume, NOW)
+            .unwrap();
+        assert_eq!(resumed.status_line, "");
+    }
+}
+
+#[test]
 fn past_results_come_over_as_read() {
     let db = before();
     mission(&db, "news", "active", "Write the news.", daily());

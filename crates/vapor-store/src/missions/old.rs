@@ -17,12 +17,11 @@ use vapor_proto::home::Family;
 const DAY: u64 = 86_400;
 /// The manager may rest this long. It takes a later check for the mistake of a wrong clock.
 const LATEST: u64 = 7 * DAY;
-const NO_DATE: &str =
-    "It had no next date, so it waits for you. Resume it, and it goes on: vapor mission resume";
-const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat, \
-                     then resume it: vapor mission resume";
-const DISPUTED: &str = "Your devices have different answers to its question. Answer it again, \
-                        then resume it: vapor mission resume";
+const NO_DATE: &str = "It had no next date, so it is paused until you resume it.";
+const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat. \
+                     It is paused until you resume it.";
+const DISPUTED: &str = "Your devices have different answers to its question. Answer it again. \
+                        It is paused until you resume it.";
 
 #[derive(Deserialize)]
 struct Ledger {
