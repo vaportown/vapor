@@ -14200,6 +14200,18 @@ printf '%s' "$line" > received
             "Login expired · Please run /login",
             vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED,
             AccountReadiness::SignedOut,
+            None,
+        );
+    }
+
+    /// In a terminal that reads the reports of its programs, Claude Code 2.1.357 says there that
+    /// it waits for the person to sign in.
+    fn real_pty_claude_moves_a_turn_although_it_asks_for_a_sign_in() {
+        claude_login_refusal(
+            "Please run /login · API Error: 401 OAuth token has been revoked.",
+            vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED,
+            AccountReadiness::SignedOut,
+            Some("state=blocked:app=claude-code:kind=auth:msg=UGxlYXNlIHJ1biAvbG9naW4="),
         );
     }
 
@@ -14212,6 +14224,7 @@ printf '%s' "$line" > received
                 resets_at_secs: None,
                 reason: CLAUDE_ACCOUNT_HELD.into(),
             },
+            None,
         );
     }
 
@@ -14220,10 +14233,17 @@ printf '%s' "$line" > received
             "Request rejected. password=sample-value",
             "Request rejected. password=[redacted]",
             AccountReadiness::Ready,
+            None,
         );
     }
 
-    fn claude_login_refusal(words: &str, expected: &str, readiness: AccountReadiness) {
+    /// `report` is what the client says about itself after the error, if its terminal reads that.
+    fn claude_login_refusal(
+        words: &str,
+        expected: &str,
+        readiness: AccountReadiness,
+        report: Option<&str>,
+    ) {
         let quoted = words.replace('\'', "'\"'\"'");
         let dir = unique_temp_dir("lost-sign-in");
         let unknown = matches!(readiness, AccountReadiness::Ready);
@@ -14251,6 +14271,14 @@ printf '%s' "$line" > received
         );
         assert!(shown.contains(words));
         let shown = frame_file(&dir, "lost", &shown);
+        // Vapor has read that a turn runs before that turn fails.
+        let works = report.map_or("", |_| {
+            "printf '\\033]7501;state=idle:app=claude-code\\007'\n\
+             while [ ! -e said-idle ]; do sleep 0.01; done\n\
+             printf '\\033]7501;state=working:app=claude-code\\007'\n\
+             while [ ! -e said-working ]; do sleep 0.01; done"
+        });
+        let report = report.map_or(String::new(), |r| format!("printf '\\033]7501;{r}\\007'"));
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
             &first,
@@ -14261,11 +14289,13 @@ printf '%s' "$line" > received
 id=$2
 log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 cat history > "$log"
+{works}
 now=$({STAMP})
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"{kind}","apiErrorStatus":{status},"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{quoted}"}}]}}}}' >> "$log"
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 stty raw -echo min 0 time 60
 cat '{shown}'
+{report}
 : > lost
 if [ -p reported.fifo ]; then
     IFS= read -r ack < reported.fifo || exit 4
@@ -14301,6 +14331,10 @@ exit 8
         let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let pool = ChangingPool::new(store, dir.join("lost"), a);
+        let said = [
+            (SessionActivity::Idle, dir.join("said-idle")),
+            (SessionActivity::Working, dir.join("said-working")),
+        ];
         let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |account, mut spec| {
                 let script = if account.id.0 == "claude:a" {
@@ -14317,6 +14351,14 @@ exit 8
                         if a.kind == AttentionKind::Error)
                 {
                     file.write_all(b"reported\n").unwrap();
+                }
+                if let PoolEvent::SessionStatus { activity, .. } = &event {
+                    let [idle, working] = &said;
+                    if *activity == idle.0 {
+                        fs::write(&idle.1, "").unwrap();
+                    } else if *activity == working.0 && idle.1.exists() {
+                        fs::write(&working.1, "").unwrap();
+                    }
                 }
                 sink(event);
             })
@@ -15522,6 +15564,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
+        real_pty_claude_moves_a_turn_although_it_asks_for_a_sign_in,
         real_pty_claude_moves_a_turn_off_a_held_account,
         real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,

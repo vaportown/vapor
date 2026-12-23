@@ -91,7 +91,9 @@ impl LivePty {
         let says = self.reported.as_ref().and_then(ReportedStatuses::activity);
         let state = self.reported.as_ref().map_or(0, |reports| reports.changes);
         match says {
-            Some(SessionActivity::NeedsYou) if !asks => return Some((ScreenDoubt::Dialog, state)),
+            Some(SessionActivity::NeedsYou) if !asks && !self.turn_over() => {
+                return Some((ScreenDoubt::Dialog, state));
+            }
             Some(SessionActivity::Idle) if works => return Some((ScreenDoubt::Ended, state)),
             Some(SessionActivity::Working) => return None,
             _ if asks || works || view.at_empty_prompt => return None,

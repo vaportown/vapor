@@ -1620,7 +1620,11 @@ impl LivePty {
                     } else if matches!(
                         report.state,
                         ProgramStatus::Working | ProgramStatus::Blocked
-                    ) {
+                    )
+                        // A turn that lost its sign-in is over, and its record says so first.
+                        && !(self.native_progress.is_some()
+                            && program_status::is_sign_in_report(&report))
+                    {
                         self.progress_seq = self.progress_seq.wrapping_add(1);
                         self.native_progress = Some(NativeProgress {
                             screen_epoch: self.screen.screen_epoch(),
@@ -1963,6 +1967,12 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
+    /// Whether the client reports that nothing runs and no question waits. One that lost its
+    /// sign-in says that it waits for the person, but another login can go on.
+    fn turn_over(&self) -> bool {
+        (self.reported.as_ref()).is_none_or(ReportedStatuses::turn_over)
+    }
+
     /// What the client reports about its turn. Background agents, shells, and workflows
     /// report work too. Once the client refused a turn, only its screen shows that another
     /// one runs.
@@ -2061,7 +2071,7 @@ impl LivePty {
     // refusal may fall between erase and repaint. Wait for visible text
     // because the next rows may ask the person a question.
     fn transcript_limit_frame(&self) -> bool {
-        self.native_activity() == SessionActivity::Idle && self.has_text()
+        self.turn_over() && self.has_text()
     }
 
     fn has_text(&self) -> bool {
@@ -4350,7 +4360,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let transcript_failure = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
-                && active.native_activity() == SessionActivity::Idle
+                && active.turn_over()
                 && rotation.phase() == RotationPhase::Running
                 && !limit.redeemed
                 && !limit.walked
