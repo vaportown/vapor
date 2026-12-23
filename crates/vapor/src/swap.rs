@@ -5779,7 +5779,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     _ => {}
                 }
             }
-            let verifying_handoff = active.keeper.is_some();
+            let verifying_handoff = active
+                .keeper
+                .as_ref()
+                .is_some_and(|keep| !keep.unsent() || !router.has_draft());
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
             }
@@ -7256,16 +7259,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 submission,
                             };
                         }
-                        if (stopped || limited)
-                            && let Some(mut blocked) = delivery.blocked(&active.account.label, paid)
-                        {
-                            if stopped {
-                                blocked.note_skipped_prompts(keep.rest.make_contiguous(), 2);
+                        if stopped {
+                            if keep.stopped(delivery, active, Instant::now())
+                                == keeper::Update::Notice
+                            {
+                                active.reported = None;
                             }
-                            active.reported = None;
-                            active.blocked_handoff = Some(blocked);
-                        }
-                        if !stopped {
+                        } else {
+                            if limited
+                                && let Some(blocked) = delivery.blocked(&active.account.label, paid)
+                            {
+                                active.reported = None;
+                                active.blocked_handoff = Some(blocked);
+                            }
                             active.keeper = Some(Box::new(keep));
                         }
                         if stopped && let Some(bundle) = &staged {
