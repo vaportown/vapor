@@ -86,6 +86,27 @@ struct Seen {
     unread: Option<Problem>,
 }
 
+impl Seen {
+    fn blocked_end(self) -> Option<u64> {
+        match self.unread {
+            Some(Problem::Blocked(end)) => end,
+            _ => None,
+        }
+    }
+
+    /// The button may lose its date when Claude disables it, even between a look and a press.
+    fn retry_page(self, problem: Problem, ends: Option<u64>, now: u64) -> (u64, Option<Problem>) {
+        match problem {
+            Problem::Blocked(at) => {
+                let end = at.or(self.blocked_end().filter(|end| *end > now)).or(ends);
+                (retry_at(now, end, TRY_AGAIN), Some(Problem::Blocked(end)))
+            }
+            Problem::OtherWords => (check_words_again(now, ends), Some(problem)),
+            _ => (retry_at(now, ends, TRY_AGAIN), Some(problem)),
+        }
+    }
+}
+
 fn lock<T>(notes: &StdMutex<T>) -> MutexGuard<'_, T> {
     notes.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -289,6 +310,12 @@ fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
             format!("{why}."),
             Some("Claim it"),
         ),
+        Stop::Page(Problem::Blocked(_)) => item(
+            Some(&row.id),
+            title,
+            format!("{why}. Check {USAGE_PAGE}."),
+            None,
+        ),
         _ => {
             let body = format!("{why}. You can claim it on {USAGE_PAGE}.");
             item(Some(&row.id), title, body, None)
@@ -374,22 +401,17 @@ impl DaemonState {
             let found = self.look(&row, bin).await;
             let (look, unread) = match &found {
                 Ok(offers) => match offers.first() {
-                    Some(offer) if !offer.known => (
-                        check_words_again(now, offer.ends),
-                        Some(Problem::OtherWords),
-                    ),
+                    Some(offer) if !offer.known => {
+                        seen.retry_page(Problem::OtherWords, offer.ends, now)
+                    }
                     _ => (now + LOOK_EVERY, None),
                 },
                 Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
                     (retry_at(now, ends, HOUR), None)
                 }
                 Err(Stop::Page(problem)) => {
-                    let end = match problem {
-                        Problem::Blocked(at) => at.or(ends),
-                        _ => ends,
-                    };
                     self.usage_notes().leave(id);
-                    (retry_at(now, end, TRY_AGAIN), Some(*problem))
+                    seen.retry_page(*problem, ends, now)
                 }
                 Err(_) => (retry_at(now, ends, TRY_AGAIN), seen.unread),
             };
@@ -402,9 +424,8 @@ impl DaemonState {
             }
         }
         let seen = notes.seen(id);
-        // A disabled button gives the person nothing to do either.
         if matches!(seen.unread, Some(Problem::Blocked(_))) {
-            return settle(self, &key(ASK, id));
+            return self.remind_blocked(&row, now);
         }
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
             if has_week && week.0.0 < 5_000 {
@@ -433,10 +454,11 @@ impl DaemonState {
             return;
         } else {
             match self.claim(&row, ClaimRequester::Unattended, bin).await {
-                Ok(()) | Err(Stop::NotDue | Stop::Page(Problem::NoOffer | Problem::Tried)) => {
-                    return;
-                }
-                Err(Stop::Page(Problem::Blocked(_))) => return settle(self, &key(ASK, id)),
+                Ok(())
+                | Err(
+                    Stop::NotDue
+                    | Stop::Page(Problem::NoOffer | Problem::Tried | Problem::Blocked(_)),
+                ) => return,
                 Err(why) => {
                     if !matches!(why, Stop::Page(_)) {
                         notes.note(id, |seen| seen.claim = retry_at(now, ends, TRY_AGAIN));
@@ -447,6 +469,23 @@ impl DaemonState {
         };
         if seen.answered != Some(ends) {
             tell(self, &key(ASK, id), ask(&row, ends, why, now));
+        }
+    }
+
+    /// A disabled reset may never have appeared among the offers Vapor can claim.
+    fn remind_blocked(&self, row: &AccountRecord, now: u64) {
+        let id = &row.id;
+        let seen = self.resets().seen(id);
+        let key = key(ASK, id);
+        let Some(end) = seen.blocked_end() else {
+            return settle(self, &key);
+        };
+        if now < last_call(end, utc_offset) || now >= end || self.has_tried(id, Some(end), now) {
+            return settle(self, &key);
+        }
+        if seen.answered != Some(Some(end)) {
+            let why = Stop::Page(Problem::Blocked(Some(end)));
+            tell(self, &key, ask(row, Some(end), why, now));
         }
     }
 
@@ -603,13 +642,12 @@ impl DaemonState {
                 } else if !person && problem != Problem::Tried {
                     self.usage_notes().leave(id);
                     self.resets().note(id, |seen| {
-                        seen.unread = Some(problem);
-                        seen.look = if problem == Problem::OtherWords {
-                            check_words_again(pressed_at, ends.flatten())
-                        } else {
-                            retry_at(pressed_at, ends.flatten(), TRY_AGAIN)
-                        };
+                        (seen.look, seen.unread) =
+                            seen.retry_page(problem, ends.flatten(), pressed_at);
                     });
+                    if matches!(problem, Problem::Blocked(_)) {
+                        self.remind_blocked(row, pressed_at);
+                    }
                 }
                 return Err(Stop::Page(problem));
             }
@@ -819,7 +857,9 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     let id = AccountId(id.into());
     let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
     let ends = offer.and_then(|(ends, _)| ends);
-    state.resets().note(&id, |seen| seen.answered = Some(ends));
+    state.resets().note(&id, |seen| {
+        seen.answered = Some(seen.blocked_end().or(ends));
+    });
     if action != YES {
         return;
     }

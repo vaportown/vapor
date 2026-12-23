@@ -75,12 +75,18 @@ impl BrowserTransport for Browser {
             return Ok(Value::Bool(true));
         }
         let usage = url == USAGE_PAGE && !account.changed;
-        let none = usage && account.offers.is_empty();
-        let none = if none { "No resets right now" } else { "" };
+        // A disabled button still has a visible row, but no row Vapor can press.
+        let list = if !usage {
+            String::new()
+        } else if account.offers.is_empty() {
+            "No resets right now".to_owned()
+        } else {
+            account.offers.join(" ")
+        };
         let page = serde_json::json!({
             "url": "https://claude.ai/new",
             "title": "New session - Claude",
-            "text": format!("Settings Organization ID {ORG} {none}"),
+            "text": format!("Settings Organization ID {ORG} {list}"),
             "disabled": usage && account.disabled,
             "rows": if usage && !account.disabled { account.offers.clone() } else { Vec::new() },
             "dialogs": if account.confirms && account.presses > 0 {
@@ -519,6 +525,90 @@ fn the_last_call_can_come_before_the_next_retry() {
     let last = last_call(end, utc_offset);
     assert_eq!(retry_at(last - 30, Some(end), TRY_AGAIN), last);
     assert_eq!(retry_at(last, Some(end), TRY_AGAIN), last + TRY_AGAIN);
+}
+
+// [usage.actions] The button can be disabled from the first time Vapor sees it.
+#[tokio::test(start_paused = true)]
+async fn a_disabled_reset_gets_one_reminder_at_the_last_call() {
+    let scene = Scene::new(4_000).await;
+    let ends = (DaemonState::now_secs() + HOUR) / 60 * 60;
+    scene.change(|account| {
+        account.offers = vec![row(ends)];
+        account.disabled = true;
+    });
+    let notes = scene.state.resets();
+    scene.pass().await;
+    let words = format!(
+        "Claude work@example.test has a free reset until {}\nClaude isn't letting Vapor use the \
+         reset yet. Check {USAGE_PAGE}.",
+        day_and_time(ends, utc_offset(ends))
+    );
+    assert_eq!(scene.items(), [(words, vec!["Dismiss".to_owned()])]);
+    let first = needs::read(&scene.state).remove(0).id;
+    notes.note(&scene.id, |seen| seen.look = 0);
+    scene.pass().await;
+    assert_eq!(needs::read(&scene.state)[0].id, first);
+    scene.answer("dismiss").await;
+    notes.note(&scene.id, |seen| seen.look = 0);
+    scene.pass().await;
+    assert_eq!((scene.presses(), scene.items()), (0, vec![]));
+
+    // Dismissing the reminder leaves automatic claims on.
+    scene.change(|account| account.disabled = false);
+    notes.note(&scene.id, |seen| seen.look = 0);
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_offer_needs_attention_only_from_last_call_until_expiry() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| account.disabled = true);
+    scene.pass().await;
+    assert!(scene.items().is_empty());
+    let login = scene.state.account(&scene.id).await.unwrap();
+    let last = last_call(scene.ends, utc_offset);
+    for (now, count) in [
+        (last - 1, 0),
+        (last, 1),
+        (scene.ends - 1, 1),
+        (scene.ends, 0),
+    ] {
+        scene.state.remind_blocked(&login, now);
+        assert_eq!(scene.items().len(), count);
+    }
+    assert_eq!(scene.presses(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_button_disabled_during_a_claim_keeps_the_offers_deadline() {
+    let scene = Scene::new(2_000).await;
+    let ends = (DaemonState::now_secs() + HOUR) / 60 * 60;
+    scene.change(|account| account.offers = vec![row(ends)]);
+    scene.pass().await;
+    assert!(scene.items().is_empty());
+
+    // The session reaches its limit. This time the page omits the date.
+    scene.change(|account| {
+        account.used = BasisPoints::FULL;
+        account.disabled = true;
+        account.offers = vec!["Reset for free".into()];
+    });
+    scene.state.look_after(&scene.id, true, "").await;
+    assert_eq!(scene.items().len(), 1);
+    assert!(
+        scene.items()[0]
+            .0
+            .contains(&day_and_time(ends, utc_offset(ends)))
+    );
+    scene.change(|account| {
+        account.disabled = false;
+        account.offers.clear();
+    });
+    scene.state.resets().note(&scene.id, |seen| seen.look = 0);
+    scene.pass().await;
+    assert_eq!((scene.presses(), scene.items()), (0, vec![]));
 }
 
 #[tokio::test(start_paused = true)]
