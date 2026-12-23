@@ -127,7 +127,7 @@ impl Marked {
             return 0;
         }
         // The words before a match say what it is about. They get a third of the line, and
-        // more when little follows.
+        // more when little follows. The line starts at a word, never at the end of a sentence.
         let (before, rest) = self.text.split_at(first.start);
         let space = (room / 3).max(room.saturating_sub(rest.width() + 1));
         let mut used = 0;
@@ -138,7 +138,7 @@ impl Marked {
                 used += word.width();
                 used <= space
             })
-            .filter(|(_, word)| !word.trim().is_empty())
+            .filter(|(_, word)| word.contains(char::is_alphanumeric))
             .last()
             .map_or(first.start, |(at, _)| at)
     }
@@ -307,6 +307,8 @@ mod tests {
         assert_eq!(line("writes", 40), "…lock, so only one of them [writes].");
         // There is no room for words before it.
         assert_eq!(line("lock", 4), "…[lock], so only one of them writes.");
+        let moved = "…[Moved] the retry behind the upload lock, so only one of them writes.";
+        assert_eq!(line("moved", 8), moved);
         assert_eq!(line("", 4).len(), "Chapter 4 of 4. ".len() + 67);
     }
 

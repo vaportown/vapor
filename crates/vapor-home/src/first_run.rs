@@ -621,8 +621,12 @@ impl Page<'_> {
             Found::SignedOut => ("not signed in", Some(Act::SignIn(client)), "Sign in"),
             Found::SignedIn => ("signed in", Some(Act::Add(vec![client])), "Add"),
         };
+        let name_of = format!("{:<13}", name(client));
+        // The button says as much, so words without room stay away and aren't cut.
+        let room = usize::from(self.cx.width).saturating_sub(name_of.len() + 2 + word.len());
+        let state = if state.len() > room { "" } else { state };
         let left = vec![
-            Piece::new(Tone::Text, format!("{:<13}", name(client))),
+            Piece::new(Tone::Text, name_of),
             Piece::new(Tone::Dim, state),
         ];
         let mut line = Line::new(name(client), left);

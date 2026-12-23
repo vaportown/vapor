@@ -416,6 +416,11 @@ impl Screen {
         self.stale = true;
     }
 
+    /// The person works in another window or pane, as far as the terminal says.
+    pub(crate) const fn elsewhere(&self) -> bool {
+        self.elsewhere
+    }
+
     /// When something that waits may change the screen, or has to be asked for. What the daemon
     /// says waits while the person types.
     pub fn wake_at(&self) -> Option<u64> {
@@ -727,6 +732,8 @@ impl Screen {
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
     pub(crate) fn prepare(&mut self) -> &Frame {
+        // What a new second changes came by itself. A key after a pause brings a new second with
+        // it, too, and then the changes are the person's own.
         if std::mem::take(&mut self.ticked) && !self.stale {
             (self.by_daemon, self.stale) = (true, true);
         }

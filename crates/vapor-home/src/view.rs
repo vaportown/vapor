@@ -49,7 +49,7 @@ pub enum Tone {
     On,
     /// Text that matched a search.
     Match,
-    /// Something runs. Green, and a piece that is only `●` in this tone breathes.
+    /// Something runs. Green, and a piece that is only `●` in this tone moves.
     Working,
     /// Something has stopped, and only the person can get it going again. This is red, and
     /// nothing else is: what goes on by itself, such as at the next reset, is dim.
