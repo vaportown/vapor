@@ -53,6 +53,19 @@ pub(crate) fn seen(task: &mut TaskRecord, block: &str) {
     }
 }
 
+/// A wrapper repeats its registration after a daemon restart. Compare the
+/// stored values so an omitted pane or a refreshed tier won't reset the age.
+fn registration(task: &TaskRecord) -> impl PartialEq + use<> {
+    (
+        task.session_id.clone(),
+        task.pid,
+        task.rex_block.clone(),
+        task.account_id.clone(),
+        task.provider,
+        task.facets.get(NATIVE_SESSION_FACET).cloned(),
+    )
+}
+
 /// Either the registration or the handoff can arrive first. Clear the
 /// previous login's question and tier only once.
 fn continued_on(task: &mut TaskRecord, account: &AccountId) {
@@ -328,6 +341,7 @@ impl TaskStore {
         }
 
         // Repeating a registration for the current login preserves newer activity.
+        let previous = registration(task);
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
         if registering_again {
@@ -372,7 +386,9 @@ impl TaskStore {
             task.attention = None;
             task.headline = format!("Running on {}", req.account_id.0);
         }
-        task.updated_at_secs = now_secs;
+        if registration(task) != previous {
+            task.updated_at_secs = now_secs;
+        }
         self.dirty.insert(task.id.clone());
         Some(task.clone())
     }
@@ -436,6 +452,7 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            let previous = registration(task);
             task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
             continued_on(task, &req.account_id);
@@ -452,7 +469,9 @@ impl TaskStore {
             if let Some(block) = clean(&req.rex_block) {
                 task.rex_block = Some(block);
             }
-            task.updated_at_secs = now_secs;
+            if registration(task) != previous {
+                task.updated_at_secs = now_secs;
+            }
             self.dirty.insert(task.id.clone());
             return task.clone();
         }
@@ -890,6 +909,7 @@ mod tests {
             .expect("attached");
         assert_eq!(attached.tier, Some(ModelTier::Frontier));
         assert_eq!(attached.state, TaskState::Working);
+        assert_eq!(attached.updated_at_secs, 105);
         assert_eq!(attached.pid, Some(1234));
         assert_eq!(attached.rex_block.as_deref(), Some("blk-9"));
 
@@ -1028,6 +1048,29 @@ mod tests {
     }
 
     #[test]
+    fn registration_time_tracks_the_wrapper_pane_login_and_conversation() {
+        let mut store = TaskStore::new();
+        let mut req = adopt_request("sess-1", "claude:a");
+        let mut register = |req: &AdoptSessionRequest, at| {
+            store
+                .adopt(req, Some(this_host()), None, at)
+                .updated_at_secs
+        };
+        assert_eq!(register(&req, 100), 100);
+        req.pid += 1;
+        assert_eq!(register(&req, 101), 101);
+        req.rex_block = Some("blk-8".into());
+        assert_eq!(register(&req, 102), 102);
+        req.account_id = AccountId("claude:b".into());
+        assert_eq!(register(&req, 103), 103);
+        req.native_session_id = Some("conversation".into());
+        assert_eq!(register(&req, 104), 104);
+        // An omitted pane keeps the last known location.
+        req.rex_block = None;
+        assert_eq!(register(&req, 105), 104);
+    }
+
+    #[test]
     fn a_late_handoff_preserves_the_new_clients_question() {
         let mut store = TaskStore::new();
         let first = adopt_request("sess-1", "claude:a");
@@ -1100,6 +1143,8 @@ mod tests {
         );
         assert_eq!(again.id, task.id);
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(again.tier, Some(ModelTier::Frontier));
+        assert_eq!(again.updated_at_secs, switched.updated_at_secs);
         assert_eq!(again.pid, Some(4321));
         assert_eq!(again.headline, "Continued on claude:b");
         assert_eq!(store.list().len(), 1);
