@@ -70,6 +70,13 @@ pub struct Offer {
     pub known: bool,
 }
 
+/// The button Vapor pressed and whether Claude said the week started over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub offer: Offer,
+    pub confirmed: bool,
+}
+
 /// Whether two offers that end then can be one. Claude names no other mark of an offer.
 fn same_end(one: Option<u64>, other: Option<u64>) -> bool {
     one.zip(other)
@@ -137,13 +144,13 @@ impl<'a> Visit<'a> {
     }
 
     /// Presses the button of the reset that ends at `ends`, or that ends first if a person
-    /// names none. Only a new reading of the login can tell whether the week has started over.
+    /// names none. A lost reply leaves the claim for Claude Code to verify.
     pub fn claim(
         &self,
         journal: &Path,
         ends: Option<Option<u64>>,
         by: ClaimRequester,
-    ) -> Result<Offer, Problem> {
+    ) -> Result<Claim, Problem> {
         let (tab, page) = self.usage_page()?;
         let offers = page.offers(self.now, self.utc_offset);
         let meant = |offer: &Offer| ends.is_none_or(|ends| same_end(offer.ends, ends));
@@ -174,11 +181,19 @@ impl<'a> Visit<'a> {
             return Err(Problem::OtherWords);
         }
         // Closing the tab too early would take the press back.
-        let answered =
-            |page: &Page| !page.dialogs.is_empty() || !page.rows.iter().any(|r| r == row);
-        let _ = self.read_until(&tab, ANSWER_WITHIN, answered);
+        // A disabled button can disappear before the answer arrives.
+        let confirmed = self
+            .read_until(&tab, ANSWER_WITHIN, |page| {
+                page.url.starts_with("https://claude.ai/")
+                    && !page.is_signed_out()
+                    && page.organization().is_none_or(|org| org == self.org)
+                    && page.dialogs.iter().any(|words| {
+                        words.starts_with("Limits reset. Your weekly limits start fresh.")
+                    })
+            })
+            .is_ok();
         self.browser.sleep(LAST_WORDS);
-        Ok(offer)
+        Ok(Claim { offer, confirmed })
     }
 
     /// Opens the page with the resets as the account of this login.
