@@ -69,6 +69,8 @@ class Home:
         for folder in (self.x / "logs", self.x / "c", self.root / "tmp", self.root / "run", self.root / "work", self.bin, self.out):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.programs(programs)
+        for profile in (".profile", ".zprofile"):  # The login shells of some machines send programs to another folder for their settings.
+            (self.root / profile).write_text('export XDG_CONFIG_HOME="$HOME/.config"\n')
         with socket.create_server(("127.0.0.1", 0)) as s:
             self.port = s.getsockname()[1]
         self.env = {
@@ -112,6 +114,8 @@ class Home:
                         text = self.app.text({"session_id": group, "block_id": block})
                         (self.out / f"last-pane-{re.sub(r'[^A-Za-z0-9]+', '-', label or tab)[:40]}-{block[-4:]}.txt").write_text(text)
             (self.out / "last-sessions.txt").write_text(self.run("vapor", "sessions").stdout)
+            files = (str(f.relative_to(self.root)) for f in self.root.rglob("*") if f.is_file() and "/work/" not in str(f))
+            (self.out / "last-files.txt").write_text("\n".join(sorted(files)))
         except Exception as e:
             print(f"The panes aren't kept: {e}", flush=True)
 
@@ -265,11 +269,12 @@ class Home:
         line.sock.connect(f"{self.x}/d.sock")
         token = (self.root / ".local/share/vapor/local-token").read_text().strip()
         line.request("POST", "/v1/home/act", json.dumps(what), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
-        answer = json.loads(line.getresponse().read())
+        reply = line.getresponse()
+        text = reply.read().decode()
         line.close()
-        if "error" in answer:
-            raise Miss(f"the daemon says {answer} to {what}")
-        return answer
+        if reply.status != 200 or '"error"' in text[:9]:
+            raise Miss(f"the daemon says {reply.status} {text[:200]} to {what}")
+        return json.loads(text)
 
     def start_session(self, prompt, model, effort="high", folder="work"):
         """Starts a session without the prompt line, and returns its ID."""

@@ -24,6 +24,7 @@ os.set_blocking(wake_w, False)
 os.set_blocking(wake_r, False)
 signal.set_wakeup_fd(wake_w)
 signal.signal(signal.SIGWINCH, lambda *_: None)
+signal.signal(signal.SIGHUP, lambda *_: os.kill(pid, signal.SIGHUP))  # The tab closes. The program ends first, and then this one.
 now = size()
 pid, inner = pty.fork()
 if pid == 0:
@@ -54,10 +55,16 @@ try:
                 break
             note(b"o", d)
             view = memoryview(d)
-            while view:
-                view = view[os.write(1, view):]
+            try:
+                while view:
+                    view = view[os.write(1, view):]
+            except OSError:
+                pass  # Nobody looks any more.
         if 0 in ready:
-            d = os.read(0, 1 << 16)
+            try:
+                d = os.read(0, 1 << 16)
+            except OSError:
+                d = b""
             if not d:
                 open_in = False
                 os.kill(pid, signal.SIGHUP)
@@ -67,7 +74,10 @@ try:
             while view:
                 view = view[os.write(inner, view):]
 finally:
-    termios.tcsetattr(0, termios.TCSANOW, old)
+    try:
+        termios.tcsetattr(0, termios.TCSANOW, old)
+    except termios.error:
+        pass
     _, status = os.waitpid(pid, 0)
     note(b"x", str(status).encode())
 sys.exit(os.waitstatus_to_exitcode(status) & 255)

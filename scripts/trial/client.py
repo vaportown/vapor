@@ -644,7 +644,7 @@ class Client:
             return [" You've hit your limit for this model.", ""] + [f" {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
                 "", " Enter to confirm · Esc to cancel"]
         if NAME == "codex":
-            return [f"■ You’ve hit your usage limit. Try again at {at.strftime('%I:%M %p').lstrip('0')}.", "", "› Ask Codex to do anything", "",
+            return [f"■ You’ve hit your usage limit. Try again at {at.strftime('%I:%M %p').lstrip('0')}.", "", "› " + (self.typed or "Ask Codex to do anything"), "",
                     "  GPT-6.2-Astra high · ~/work", "  ← for agents · ? for shortcuts"]
         left = max(0, int(self.limited - time.time()))
         return textwrap.wrap("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """A session reaches the usage limit of its login in the middle of its work."""
+import re
+
 from home import comes, until
 from journeys import journey
 
@@ -69,7 +71,7 @@ def nobody_has_room(home, client, model):
     first = home.client("Fix the upload")
     until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
     # Vapor would read the time of the reset by itself within three minutes.
-    home.act(do="login", id=f"{client}:ana-example", act={"do": "read_again"})
+    home.act(do="login", id=f"{client}:ana-example", act="read_again")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
     home.check("harness" not in me.text(), "the item says “harness” where the prompt says “login”", finding=37)
@@ -113,3 +115,28 @@ def draft(home):
     home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")
     home.front("and look at", picture="draft")
     until(lambda: len(home.clients()) == 1, "the replacement still runs")
+
+
+@journey("limit.wait", "missions.wait", "usage.line", limit=150)
+def no_login(home):
+    """Every login is used up for hours. One item says until when, and the session names the first reset of them all."""
+    home.login("claude")
+    home.login("codex", five=100, five_resets=4)
+    home.begin()
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 5 * 3600 - 600]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    home.act(do="login", id="claude:ana-example", act="read_again")
+    me.sees("No login has room until")
+    me.picture("empty")
+    text = me.text()
+    first_reset = re.search(r"No login has room until (\S+)", text)[1]
+    home.check(first_reset in text.split("Codex ana", 1)[1][:80], f"the item says {first_reset}, and the row of Codex another time")
+    row = text.split("Sessions Fix the upload", 1)[-1][:160]
+    home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}", finding=62)
+    me.tap("Fix the upload")
+    shown = home.front("again", picture="pane")
+    home.check("mission reserve" not in shown, "the pane offers the reserve for missions, and there is none", finding=67)
+    home.check("harness" not in shown, "the pane says “harness” where the screen says “login”", finding=67)

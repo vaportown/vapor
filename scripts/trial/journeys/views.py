@@ -14,9 +14,9 @@ VIEWS = {
     "names": (lambda me: me.type("Ask @s"), ("Sol", "Sonnet"), ("ctrl+u",)),
     "folder": (lambda me: me.type("Look into ~/"), ("~/",), ("ctrl+u",)),
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
-    "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ()),
-    "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ()),
-    "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ()),
+    "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
+    "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
+    "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
 }
 DAY = {
     "Fix the flaky upload test": [["did", "read", "crates/queue/src/upload.rs"], ["say", "The retry starts before the lock is released."], ["work", 900]],
@@ -41,7 +41,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "Allow once")
+    me.sees("1 mission active", "Allow once", "3 working", "2 done", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)

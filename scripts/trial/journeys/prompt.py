@@ -13,10 +13,10 @@ def board(home):
         home.login(client)
     home.begin()
     me = home.screen()
-    me.sees("Describe the work", "Opus")
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
+        me.sees(prompt, "Claude Opus high")  # The choice of the last one was for that one alone.
         me.key("tab")
         me.sees("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder")
         me.picture(f"board-{client}")
@@ -27,7 +27,6 @@ def board(home):
         new = home.client(prompt)
         got = choice(new["args"])
         home.check(new["client"] == client and model in str(got[0]) and got[1] == "low", f"{name} low started {new['client']} with {got}")
-        me.sees("Describe the work", "Claude Opus high")
     me.sees("3 done")
     me.picture("three-started")
 

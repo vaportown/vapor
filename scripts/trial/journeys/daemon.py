@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The daemon goes away and comes back. No session may notice."""
-from home import until
+from home import comes, until
 from journeys import journey
 
 
@@ -28,13 +28,14 @@ def away_and_back(home):
     me.sees("Write the notes")
     until(lambda: any(c["first"] == "Sort the photos" and c["state"] == "idle" for c in home.clients()), "the session doesn't end its work without the daemon")
     home.start_daemon()
-    me.sees("rm -rf build", "Allow once", "1 done", "Write the notes", within=30)
+    me.sees("rm -rf build", "Allow once", "Write the notes", within=30)
+    home.check(comes(lambda: "1 done" in me.text(), 15), "a session that ended its turn while the daemon was away stays “working”", finding=73)
     me.misses("The daemon isn't running")
     me.picture("back")
     home.check({c["pid"] for c in home.clients()} == pids, "a client was started again")
     me.tap("Allow once")
     until(lambda: any(r["client"] == "codex" and r["step"] == "say" for r in home.calls("step")), "the answer doesn't arrive after the daemon came back", 20)
-    me.sees("2 done")
+    me.misses("rm -rf build")
     home.check(len(home.calls("answered")) + sum(bool(r["allow"]) for r in home.calls("hook")) == 1, "the request got more than one answer")
     me.key("enter")
     home.client("Write the notes")
