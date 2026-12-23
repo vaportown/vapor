@@ -118,7 +118,24 @@ fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
     if full.as_str().is_some_and(refused) || (notice && refused(&text)) {
         return unsuccessful(moment, true);
     }
+    if notice && text.starts_with("[Tool call skipped:") {
+        return unsuccessful(moment, false);
+    }
     match moment.kind {
+        MomentKind::Ran if error => {
+            // An approval can time out before the command starts. Only a command
+            // timeout or an exit code tells us the command actually ran.
+            let output = [text.as_str(), full.as_str().unwrap_or_default()]
+                .into_iter()
+                .map(|line| line.strip_prefix("Error: ").unwrap_or(line))
+                .find(|line| {
+                    line.starts_with("Exit code ") || line.starts_with("Command timed out after ")
+                });
+            let Some(output) = output else {
+                return unsuccessful(moment, false);
+            };
+            came_back(moment, output, LineKind::Failed);
+        }
         MomentKind::Edited if error => return unsuccessful(moment, false),
         _ if error => came_back(moment, &text, LineKind::Failed),
         MomentKind::Read => {}
