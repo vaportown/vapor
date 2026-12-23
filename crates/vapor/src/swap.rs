@@ -34,6 +34,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod wish;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
 
@@ -3280,6 +3281,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .get(&provider)
             .and_then(|kept| kept.started(provider));
         let mut picked = kept.unwrap_or_else(|| started.clone());
+        let ultra = picked.ultra.or(started.ultra);
         // Claude may record a release without ever writing the starting effort.
         if picked.family == started.family && picked.word().is_none() {
             picked = vapor_proto::dispatch::Started {
@@ -3287,6 +3289,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ..started.clone()
             };
         }
+        picked.ultra = ultra;
         Some(picked)
     }
 
@@ -7854,6 +7857,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(kept) = self.kept.borrow_mut().get_mut(&account.provider) {
             kept.fit(account.provider, &account.id, &lists);
         }
+        self.take_along(account, &lists);
         let kept = self.kept.borrow().get(&account.provider).cloned();
         let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
         if !foreign && let Some(started) = &self.picked() {
@@ -15795,7 +15799,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             for (login, first, allowed) in [
                 (&codex, true, fast),
-                (&claude, false, false),
+                // Every session is Opus in Claude Code, unless the person picks another there.
+                (&claude, false, true),
                 (&codex, false, fast),
             ] {
                 let mut spec = runner.build_spawn_spec(login, first).unwrap();
@@ -15958,14 +15963,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 .argv;
             assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
         }
-        // Another client after a switch starts on its own default.
+        // Another client after a switch gets its strongest one.
         let mut claude = codex_account("claude:b", "B", dir.path(), false);
         claude.provider = ProviderKind::Claude;
         let argv = started(Family::Terra)
             .build_spawn_spec(&claude, false)
             .unwrap()
             .argv;
-        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "opus"), "{argv:?}");
         assert!(
             started(Family::Opus)
                 .build_spawn_spec(&account, true)
