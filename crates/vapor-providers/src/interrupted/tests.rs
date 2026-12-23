@@ -31,6 +31,72 @@ fn lines(rows: &[Value]) -> String {
         .collect()
 }
 
+/// Codex 0.180 passes on this answer in two forms, over HTTP and over its socket, for a turn and
+/// for the request before it that shortens a long conversation.
+#[test]
+fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error() {
+    let answer = |code: &str| {
+        json!({"message":"The encrypted content could not be verified. Reason: Encrypted content \
+                          could not be decrypted or parsed.",
+               "type":"invalid_request_error","param":null,"code":code})
+    };
+    let row = |message: String| {
+        let mut row = failed(1_000, json!("other"));
+        row["payload"]["error"]["message"] = json!(message);
+        row
+    };
+    let read = |rows: &[Value]| codex_turn_failure(&lines(rows));
+    let code = "invalid_encrypted_content";
+    for body in [
+        json!({"error":answer(code)}),
+        json!({"type":"error","status":400,"error":answer(code)}),
+    ] {
+        let pretty = serde_json::to_string_pretty(&body).unwrap();
+        for message in [
+            body.to_string(),
+            format!("Error running remote compact task: {pretty}"),
+            pretty,
+        ] {
+            let row = row(message);
+            let failure = read(std::slice::from_ref(&row)).unwrap();
+            well_formed(&failure);
+            assert_eq!(failure.kind, FailureKind::ConversationRefused);
+            assert!(failure.kind.can_move() && !failure.kind.login_blocked());
+            assert!(matches!(
+                decide(&failure, &[], None, NOW_MS),
+                LeaveToPerson(_)
+            ));
+            assert_eq!(read(&[row, started(0)]), None);
+        }
+    }
+    for message in [
+        json!({"error":answer("unsupported_value")}).to_string(),
+        format!("The tool said {code}"),
+        format!("{{\"note\":\"{code}\"}}"),
+    ] {
+        assert_eq!(read(&[row(message)]), None);
+    }
+}
+
+#[test]
+fn a_failure_while_codex_shortens_a_conversation_is_read_like_any_other() {
+    let signed_out = "Your access token could not be refreshed. Please log out and sign in again.";
+    for (why, kind) in [
+        (
+            "stream disconnected before completion: reset",
+            FailureKind::Transient,
+        ),
+        ("Your account has been suspended.", FailureKind::AccountHeld),
+        (signed_out, FailureKind::SignInExpired),
+    ] {
+        let mut row = failed(1_000, json!("other"));
+        let words = format!("Error running remote compact task: {why}");
+        row["payload"]["error"]["message"] = json!(words);
+        let failure = codex_turn_failure(&lines(&[row]));
+        assert_eq!(failure.map(|failure| failure.kind), Some(kind), "{why}");
+    }
+}
+
 #[test]
 fn unfamiliar_failures_only_report_the_clients_redacted_words_until_work_resumes() {
     use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};

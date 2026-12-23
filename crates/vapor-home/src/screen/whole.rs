@@ -11,6 +11,7 @@ use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
+use crate::view::Tap;
 use crate::voice::{State, Voice};
 use proptest::prelude::*;
 use serde_json::Value;
@@ -1523,6 +1524,24 @@ fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
     }
 }
 
+// [screen.foot]
+#[test]
+fn the_words_above_the_last_row_end_with_it() {
+    for (cols, rows) in [(54, 30), (156, 82), (315, 87)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        press(&mut screen, Code::Char('?'), 1_000);
+        let shown = text(&mut screen);
+        let lines: Vec<_> = shown.lines().rev().take(2).collect();
+        let end = |line: &str, word: &str| {
+            let (before, _) = line.split_once(word).unwrap_or_else(|| panic!("{shown}"));
+            before.chars().count() + word.len()
+        };
+        // Two cells of the line stand behind the words, like in a heading.
+        assert_eq!(end(lines[1], "need you") + 2, end(lines[0], "close"));
+        assert_eq!(lines[1].chars().count(), usize::from(cols), "{shown}");
+    }
+}
+
 /// A screen with the parts that ship, after the daemon's first answer.
 fn on_a_day(home: Home, cols: u16, rows: u16) -> Screen {
     let mut screen = Screen::new(parts(), None, None);
@@ -1790,6 +1809,103 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     assert_eq!(opens(&mut screen, 4_150), None);
     let other = opens(&mut screen, 5_000);
     assert!(other.is_some_and(|other| other != "s0"));
+}
+
+/// The requests of a tap, and where the highlight stands after it.
+fn tapped(screen: &mut Screen, (col, row): (u16, u16), arrived: u64) -> (Vec<String>, String) {
+    screen.effects();
+    screen.input_at(Input::Tap { col, row }, 5_020, arrived);
+    let asked = screen
+        .effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Show { .. } | HomeRequest::Look { .. }) => None,
+            Effect::Ask(_, request) => Some(format!("{request:?}")),
+            _ => None,
+        });
+    let asked = asked.collect();
+    let frame = screen.frame();
+    let at = frame.target().map(|at| frame.rows[at].item());
+    (asked, format!("{at:?}"))
+}
+
+// [screen.tap] [screen.guard]
+#[test]
+fn a_tap_is_about_what_stood_there_when_the_rows_move_in_that_moment() {
+    let busy = sample::busy();
+    let (mut fewer, mut more) = (busy.clone(), busy.clone());
+    fewer.needs.remove(0);
+    let new = Need {
+        id: "new".into(),
+        from: "Water the plants".into(),
+        ..busy.needs[0].clone()
+    };
+    more.needs.insert(0, new);
+    let (mut opened, mut moved, mut gone) = (0, 0, 0);
+    // The last row is about the prompt, a request, or a session.
+    for (cols, rows, down) in [(54, 60, 0), (156, 82, 1), (219, 60, 0), (99, 60, 6)] {
+        let day = || {
+            let mut screen = on_a_day(busy.clone(), cols, rows);
+            for _ in 0..down {
+                press(&mut screen, Code::Down, 1_000);
+            }
+            screen.frame();
+            screen
+        };
+        let seen = day().frame().clone();
+        // A few cells for each thing that a tap can do.
+        let mut places: Vec<(&Row, &Tap, (u16, u16))> = Vec::new();
+        for row in &seen.rows {
+            for spot in &row.spots {
+                let Some(tap) = spot.tap.as_ref().or(row.tap.as_ref()) else {
+                    continue;
+                };
+                let does = |tap: &Tap| tap.0.split(' ').next().map(str::to_owned);
+                let alike = places.iter().filter(|(other, t, _)| {
+                    (other.region, other.which) == (row.region, row.which) && does(t) == does(tap)
+                });
+                let known = places
+                    .iter()
+                    .any(|(r, t, _)| r.item() == row.item() && *t == tap);
+                if alike.count() < 3 && !known {
+                    places.push((row, tap, (spot.x, row.y)));
+                }
+            }
+        }
+        for (row, tap, at) in places {
+            let (asked, stands) = tapped(&mut day(), at, 5_000);
+            // The rows move in the same moment, or the terminal gets them while the tap waits.
+            for (home, drawn) in [(&fewer, false), (&more, true)] {
+                let mut screen = day();
+                screen.daemon(all(home.clone()), 5_010);
+                let after = screen.prepare().rows.iter().find(|r| {
+                    let mut taps = r.spots.iter().map(|s| &s.tap).chain([&r.tap]);
+                    r.item() == row.item() && taps.any(|t| t.as_ref() == Some(tap))
+                });
+                let after = after.map(|row| row.y);
+                if drawn {
+                    screen.shown(5_015);
+                }
+                let now = tapped(&mut screen, at, 5_000);
+                let what = format!("{cols}x{rows} {:?} {tap:?}", row.item());
+                if after.is_none() {
+                    assert_eq!(now.0, Vec::<String>::new(), "{what}");
+                    gone += usize::from(!asked.is_empty());
+                } else if row.which == Which::Queue {
+                    // A request with other words needs another look.
+                    assert!(now.0.is_empty() || now.0 == asked, "{what}: {now:?}");
+                } else {
+                    assert_eq!(now, (asked.clone(), stands.clone()), "{what}");
+                    opened += usize::from(!asked.is_empty());
+                    moved += usize::from(!asked.is_empty() && after != Some(at.1));
+                }
+            }
+        }
+    }
+    assert!(
+        opened > 5 && moved > 1 && gone > 0,
+        "{opened} {moved} {gone}"
+    );
 }
 
 // [screen.tap] [screen.letters]

@@ -5,12 +5,12 @@
 
 use crate::claude::{Placement, replace_file, undo_placement};
 use crate::conversation::read_first_json_record;
-use crate::interrupted::{DEFAULT_TAIL_BYTES, read_tail};
+use crate::interrupted::{DEFAULT_TAIL_BYTES, read_tail_window};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use vapor_proto::is_conversation_id;
 
 /// Whether the next word is the value of this option of Codex.
@@ -122,14 +122,17 @@ pub fn conversation_of(file: &Path) -> Option<&str> {
 
 /// Of the conversations that one client has open, the one in which the person asked for something
 /// last. After `/new`, `/clear`, `/fork`, or `/resume` Codex keeps the one from before open, and
-/// that one can go on working behind the new one. `None` when two fit.
+/// that one can go on working behind the new one. `None` when two fit, or when one can't be read.
 #[must_use]
 pub fn on_the_screen(files: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     let mut files: Vec<_> = files.into_iter().collect();
     if files.len() < 2 {
         return files.pop();
     }
-    let mut open: Vec<_> = files.into_iter().map(|f| (last_asked(&f), f)).collect();
+    let mut open = Vec::new();
+    for file in files {
+        open.push((last_asked(&file).ok()?, file));
+    }
     open.sort();
     let (asked, file) = open.pop()?;
     (open.last()?.0 < asked).then_some(file)
@@ -137,12 +140,10 @@ pub fn on_the_screen(files: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf
 
 /// When the person last asked for something in this file, then when the file began. A fork starts
 /// with the requests from before. For a goal Codex begins turns by itself, so those don't count.
-fn last_asked(file: &Path) -> (Option<String>, Option<String>) {
+fn last_asked(file: &Path) -> io::Result<(Option<String>, Option<String>)> {
     let time = |row: &Value| row["timestamp"].as_str().map(str::to_owned);
     let began = read_first_json_record(file).as_ref().and_then(time);
-    // One turn can write megabytes.
-    let end = read_tail(file, 16 * DEFAULT_TAIL_BYTES).unwrap_or_default();
-    let asked = end.lines().rev().find_map(|line| {
+    let asked = last_row(file, |line| {
         if !line.contains("user_message") && !line.contains("UserMessage") {
             return None;
         }
@@ -150,20 +151,36 @@ fn last_asked(file: &Path) -> (Option<String>, Option<String>) {
         let item = &row["payload"];
         let asks = item["type"] == "user_message" || item["item"]["type"] == "UserMessage";
         asks.then(|| time(&row)).flatten()
-    });
-    (asked.or_else(|| began.clone()), began)
+    })?;
+    Ok((asked.or_else(|| began.clone()), began))
+}
+
+/// What `fits` finds in the last row that has it. One turn can write any number of megabytes
+/// behind that row.
+fn last_row<T>(file: &Path, fits: impl Fn(&str) -> Option<T>) -> io::Result<Option<T>> {
+    let mut look = 16 * DEFAULT_TAIL_BYTES;
+    loop {
+        let (end, whole) = read_tail_window(file, look)?;
+        let found = end.lines().rev().find_map(&fits);
+        if whole || found.is_some() {
+            return Ok(found);
+        }
+        look = look.saturating_mul(4);
+    }
 }
 
 /// The folder in which the last turn of a file worked, or else the one in which it began.
 #[must_use]
 pub fn folder_of(file: &Path) -> Option<String> {
-    let end = read_tail(file, 16 * DEFAULT_TAIL_BYTES).unwrap_or_default();
-    let mut turns = end.lines().rev().filter(|row| row.contains("turn_context"));
-    let turn = turns.find_map(|row| {
-        let row: Value = serde_json::from_str(row).ok()?;
-        (row["type"] == "turn_context").then_some(row)
+    let turn = last_row(file, |row| {
+        let turn = row
+            .contains("turn_context")
+            .then(|| serde_json::from_str(row));
+        turn?
+            .ok()
+            .filter(|row: &Value| row["type"] == "turn_context")
     });
-    let row = turn.or_else(|| read_first_json_record(file))?;
+    let row = turn.ok()?.or_else(|| read_first_json_record(file))?;
     row["payload"]["cwd"].as_str().map(str::to_owned)
 }
 
@@ -247,7 +264,8 @@ fn bases(profile: &Path, file: &Path) -> Option<Vec<(PathBuf, u64)>> {
 /// A login that had the conversation before remembers its file and opens that one. So another
 /// file with later turns would stay unread there, and the conversation is refused. It is also
 /// refused where the person went on with it in that login: Codex shows one of the two, and the
-/// turns in the other would be gone. A copy that goes on from here stays as it is.
+/// turns in the other would be gone. A copy that goes on from here stays as it is, and so does
+/// one that can't be read: its turns can be newer.
 pub fn place_conversation(
     source: &Path,
     target: &Path,
@@ -270,7 +288,9 @@ pub fn place_conversation(
             target.display()
         )
     };
-    let empty = target.join("sessions").symlink_metadata().is_err();
+    let unread = |err: io::Error| format!("conversation {id} can't be compared: {err}");
+    let empty = matches!(target.join("sessions").symlink_metadata(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound);
     let had = if empty {
         Vec::new()
     } else {
@@ -285,9 +305,9 @@ pub fn place_conversation(
         let to = target.join(file_named(target, own).as_ref().unwrap_or(base));
         // Nobody changes turns that were written, but the conversation of this file can have
         // gone on in either login.
-        let has = fs::metadata(&to).map_or(0, |found| found.len());
+        let has = length(&to).map_err(unread)?.unwrap_or(0);
         let both = has.min(*end);
-        if alike(&source.join(base), &to, both) < both {
+        if alike(&source.join(base), &to, both).map_err(unread)? < both {
             return Err(another());
         }
         if has < *end {
@@ -297,10 +317,10 @@ pub fn place_conversation(
     let (from, to) = (source.join(&file), target.join(&file));
     // A client that only opened the conversation can have written to it. So a newer copy can
     // lack the last turns.
-    let len = fs::metadata(&from).map_or(u64::MAX, |found| found.len());
-    let both = alike(&from, &to, len);
+    let len = length(&from).map_err(unread)?.ok_or_else(missing)?;
+    let both = alike(&from, &to, len).map_err(unread)?;
     if both < len {
-        if asked_after(&to, both) {
+        if asked_after(&to, both).map_err(unread)? {
             return Err(another());
         }
         copies.push((from, to));
@@ -320,33 +340,60 @@ pub fn place_conversation(
     Ok(placed)
 }
 
+/// `None` when there is no such file. Another error says nothing about what is in it. The
+/// system can have no file handle left for a moment, so this asks again.
+fn open(file: &Path) -> io::Result<Option<File>> {
+    let mut waits = [20, 100].into_iter();
+    loop {
+        match (File::open(file), waits.next()) {
+            (Ok(file), _) => return Ok(Some(file)),
+            (Err(err), _) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            (Err(_), Some(wait)) => std::thread::sleep(Duration::from_millis(wait)),
+            (Err(err), None) => return Err(err),
+        }
+    }
+}
+
+fn length(file: &Path) -> io::Result<Option<u64>> {
+    let found = open(file)?.map(|file| file.metadata());
+    Ok(found.transpose()?.map(|found| found.len()))
+}
+
 /// How many bytes the rows have that two files begin with alike, within their first `len` bytes.
-fn alike(a: &Path, b: &Path, len: u64) -> u64 {
-    let rows = |file: &Path| {
-        let start = File::open(file).ok()?.take(len);
-        Some(BufReader::new(start).split(b'\n').map_while(Result::ok))
+fn alike(a: &Path, b: &Path, len: u64) -> io::Result<u64> {
+    let (Some(a), Some(b)) = (open(a)?, open(b)?) else {
+        return Ok(0);
     };
-    rows(a).zip(rows(b)).map_or(0, |(a, b)| {
-        let same = a.zip(b).take_while(|(a, b)| a == b);
-        same.map(|(row, _)| row.len() as u64 + 1).sum()
-    })
+    let rows = |file: File| BufReader::new(file.take(len)).split(b'\n');
+    let mut both = 0;
+    for (a, b) in rows(a).zip(rows(b)) {
+        let row = a?;
+        if row != b? {
+            break;
+        }
+        both += row.len() as u64 + 1;
+    }
+    Ok(both)
 }
 
 /// Whether somebody asked for something in this file after its first `len` bytes.
-fn asked_after(file: &Path, len: u64) -> bool {
-    let Ok(mut file) = File::open(file) else {
-        return false;
+fn asked_after(file: &Path, len: u64) -> io::Result<bool> {
+    let Some(mut file) = open(file)? else {
+        return Ok(false);
     };
-    let _ = file.seek(SeekFrom::Start(len));
-    let mut rows = BufReader::new(file).split(b'\n').map_while(Result::ok);
-    rows.any(|row| String::from_utf8_lossy(&row).contains(r#""role":"user""#))
+    file.seek(SeekFrom::Start(len))?;
+    for row in BufReader::new(file).split(b'\n') {
+        if String::from_utf8_lossy(&row?).contains(r#""role":"user""#) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::claude::Undone;
-    use std::time::Duration;
 
     const ID: &str = "0199c7d2-5b1e-7a40-9c1d-0123456789ab";
     const DAY: &str = "sessions/2026/12/22";
@@ -591,6 +638,12 @@ mod tests {
                 NEXT,
             ),
             (
+                "back again for a long turn",
+                old.clone() + &once_asked("10:05:00") + &output + &output,
+                new.clone(),
+                ID,
+            ),
+            (
                 "a long turn behind",
                 old + &output + &turn("10:04:00"),
                 new,
@@ -609,7 +662,9 @@ mod tests {
                 assert_eq!(conversation_of(&shown), Some(seen), "{case}");
             }
             assert_eq!(on_the_screen([first.clone()]), Some(first.clone()));
-            assert_eq!(on_the_screen([first.clone(), first]), None);
+            assert_eq!(on_the_screen([first.clone(), first.clone()]), None);
+            // One that can't be read can be the one that the person asked last.
+            assert_eq!(on_the_screen([first, root.path().join("gone")]), None);
         }
         assert_eq!(on_the_screen([]), None);
     }
@@ -693,6 +748,25 @@ mod tests {
         assert_eq!(place_conversation(&a, &b, ID, 5).unwrap().len(), 3);
         let read = |login: &Path| fs::read_to_string(login.join(&all[0])).unwrap();
         assert_eq!(read(&b), read(&a));
+    }
+
+    /// The person went on with it in the other login, and that file can't be opened now.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_that_cannot_be_read_in_the_other_login_stays_as_it_is_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, a, b) = logins();
+        let file = Path::new(DAY).join(name(".jsonl"));
+        let begun = fs::read_to_string(a.join(&file)).unwrap();
+        let newer = format!("{begun}{{\"role\":\"user\"}}\n");
+        let had = b.join(&file);
+        write(&had, &newer, 500);
+        let allow = |mode| fs::set_permissions(&had, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        assert!(place_conversation(&a, &b, ID, 5).is_err());
+        allow(0o600);
+        assert_eq!(fs::read_to_string(&had).unwrap(), newer);
+        assert_eq!(files(&b, "sessions", |_| true), Some(vec![file]));
     }
 
     // [limit.switch]

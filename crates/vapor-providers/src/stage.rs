@@ -59,9 +59,10 @@ pub struct SwitchCheckpoint {
     end: Option<[u8; 32]>,
 }
 
-/// How much of the end of a conversation is sealed. An edit before it moves these bytes,
-/// unless it keeps the length, and the next client reads the edited conversation anyway. The
-/// terminal waits for the digest, and that of 100 MB can take over half a second.
+/// How much of the end of a conversation is sealed. An edit before it moves these bytes. One
+/// that keeps the length stays unseen: new times alone prove nothing, because Claude Code sets
+/// them when it opens a conversation, and a file shows them before a new row. The terminal
+/// waits for the digest, and that of 100 MB can take over half a second.
 const SEALED_END: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,22 +76,31 @@ impl TranscriptRevision {
     pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
             original: self.clone(),
-            end: self.digest_end(self.watermark.byte_len),
+            end: (self.digest_end(self.watermark.byte_len))
+                .filter(|_| self.only_grew(|| Self::read(&self.path))),
         }
     }
 
-    /// The digest of the last bytes before `len`. The client can add rows during the read. Any
-    /// other change gives no digest.
+    /// Whether the client has done nothing to the file since, or only added rows. While it adds
+    /// one, the file has a new time and still its old length, so look again a moment later.
+    fn only_grew(&self, mut look: impl FnMut() -> io::Result<Self>) -> bool {
+        (0..8).any(|again| {
+            std::thread::sleep(std::time::Duration::from_millis(again));
+            look().is_ok_and(|now| {
+                let (before, after) = (&self.watermark, &now.watermark);
+                now == *self || (after.inode == before.inode && after.byte_len > before.byte_len)
+            })
+        })
+    }
+
+    /// The digest of the last bytes before `len`. The client can add rows during the read.
     fn digest_end(&self, len: u64) -> Option<[u8; 32]> {
         let from = len.saturating_sub(SEALED_END);
         let mut file = vapor_os::private_file::open_regular(&self.path).ok()?;
         file.seek(SeekFrom::Start(from)).ok()?;
         let mut digest = Sha256::new();
         let read = io::copy(&mut file.take(len - from), &mut digest).ok()?;
-        let now = Self::read(&self.path).ok()?;
-        let (before, after) = (&self.watermark, &now.watermark);
-        let longer = after.inode == before.inode && after.byte_len > before.byte_len;
-        (read == len - from && (longer || now == *self)).then(|| digest.finalize().into())
+        (read == len - from).then(|| digest.finalize().into())
     }
 }
 
@@ -1411,18 +1421,38 @@ mod tests {
     fn opening_a_conversation_does_not_change_it() {
         let dir = unique_temp_dir("touched");
         let path = dir.join("log.jsonl");
+        // A long one is sealed only at its end.
+        for rows in [1, SEALED_END as usize / 3 + 1] {
+            fs::write(&path, "{}\n".repeat(rows)).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            let before = TranscriptRevision::read(&path).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before.modified + std::time::Duration::from_secs(1))
+                .unwrap();
+            let after = TranscriptRevision::read(&path).unwrap();
+            assert_eq!(after.watermark, before.watermark);
+            assert_eq!(checkpoint.compare(&after), TranscriptChange::Unchanged);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_that_is_being_added_gets_a_second_look() {
+        let dir = unique_temp_dir("half-added");
+        let path = dir.join("log.jsonl");
         fs::write(&path, "{}\n").unwrap();
-        let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
-        let before = TranscriptRevision::read(&path).unwrap();
-        fs::File::options()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(before.modified + std::time::Duration::from_secs(1))
-            .unwrap();
-        let after = TranscriptRevision::read(&path).unwrap();
-        assert_eq!(after.watermark, before.watermark);
-        assert_eq!(checkpoint.compare(&after), TranscriptChange::Unchanged);
+        let seen = TranscriptRevision::read(&path).unwrap();
+        let mut newer = seen.clone();
+        newer.modified += std::time::Duration::from_secs(1);
+        let mut longer = newer.clone();
+        longer.watermark.byte_len += 3;
+        let mut looks = [newer.clone(), longer].into_iter();
+        assert!(seen.only_grew(|| Ok(looks.next().unwrap())));
+        // An edit that keeps the length stays one.
+        assert!(!seen.only_grew(|| Ok(newer.clone())));
         fs::remove_dir_all(dir).unwrap();
     }
 

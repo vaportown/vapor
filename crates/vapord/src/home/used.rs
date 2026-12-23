@@ -13,6 +13,7 @@
 mod letters;
 
 use crate::state::DaemonState;
+use crate::tasks::EARLIER;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -271,7 +272,6 @@ impl Books {
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
             let (fuel, week) = fuel(&days, at, &mut price);
-            let week = Some(week);
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
         }
@@ -320,13 +320,19 @@ impl Books {
                 let when = task.updated_at_secs;
                 let name = format!("{}/{}", task.id, day(when, (at.offset)(when)));
                 gaps.push(unknown("opencode", &name, when));
-            } else if let Some((path, writer, id)) = self.conversation(&task, at) {
-                self.follow(
-                    &mission.id,
-                    path,
-                    Reader::new(writer, &id),
-                    task.created_at_secs,
-                );
+                continue;
+            }
+            let now = task.facets.get(NATIVE_SESSION_FACET);
+            let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+            for its in now.into_iter().chain(earlier.into_iter().flatten()) {
+                if let Some((path, writer, id)) = self.conversation(&task, its, at) {
+                    self.follow(
+                        &mission.id,
+                        path,
+                        Reader::new(writer, &id),
+                        task.created_at_secs,
+                    );
+                }
             }
         }
         if gaps.is_empty() {
@@ -335,26 +341,30 @@ impl Books {
         db.count_used(&mission.id, None, &gaps)
     }
 
-    /// The file of a session's conversation, once for each login that has it.
+    /// The file of one of a session's conversations, once for each login that has it.
     fn conversation(
         &mut self,
         task: &TaskRecord,
+        its: &serde_json::Value,
         at: &At<'_>,
     ) -> Option<(PathBuf, Writer, String)> {
-        let id = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
-        let key = (id.to_owned(), task.conversation_account()?);
+        let id = its["id"].as_str()?;
+        let login = its["account_id"].as_str().map(|id| AccountId(id.into()));
+        let key = (id.to_owned(), login.or_else(|| task.account_id.clone())?);
         let changed = task.updated_at_secs;
         let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
         if silent || self.found.contains(&key) {
             return None;
         }
         let login = at.logins.iter().find(|login| login.id == key.1);
-        let login = login.filter(|login| login.provider == task.provider);
+        // Older records don't name the client.
+        let client = its["provider"].as_str().unwrap_or(task.provider.as_str());
+        let login = login.filter(|login| login.provider.as_str() == client);
         let Some(path) = login.and_then(|login| transcript(login, at.home, &task.cwd, id)) else {
             self.missing.insert(key, changed);
             return None;
         };
-        let writer = match task.provider {
+        let writer = match login?.provider {
             ProviderKind::Claude => Writer::Claude,
             ProviderKind::Codex => Writer::Codex,
             ProviderKind::Antigravity => Writer::Antigravity,
@@ -474,6 +484,7 @@ impl Books {
                     usual: PROBE,
                     dearer: u64::MAX,
                     asked: Some(now),
+                    silent: false,
                 };
             }
         }
@@ -485,7 +496,10 @@ impl Books {
                 Err(()) => *answers = false,
             }
         }
-        price.clone()
+        Price {
+            silent: price.asked.is_none(),
+            ..price.clone()
+        }
     }
 }
 
@@ -540,6 +554,8 @@ struct Price {
     /// One that read this much has another, and Trail doesn't say which.
     dearer: u64,
     asked: Option<Secs>,
+    /// Trail hasn't said yet whether it knows a price.
+    silent: bool,
 }
 
 /// How Trail's price list names a model.
@@ -588,12 +604,13 @@ async fn receipt(
     }
 }
 
-/// Adds up what a mission used, at today's prices.
+/// Adds up what a mission used, at today's prices. There is no week for the limit until Trail
+/// has said what each part of it costs, so that a restart can't let go of a mission.
 fn fuel(
     days: &[UsedDay],
     at: &At<'_>,
     price: &mut dyn FnMut(&UsedDay) -> Price,
-) -> (Option<MissionFuel>, Week) {
+) -> (Option<MissionFuel>, Option<Week>) {
     let utc_offset = (at.offset)(at.now);
     let today = day(at.now, utc_offset);
     let midnight = |day: i64| {
@@ -607,7 +624,7 @@ fn fuel(
         at_least: false,
         utc_offset,
     };
-    let (mut all, mut all_at_least) = (0_u128, false);
+    let (mut all, mut all_at_least, mut silent) = (0_u128, false, false);
     for day in days {
         let known = day.tokens == [0; 5];
         let price = if known { Price::default() } else { price(day) };
@@ -626,6 +643,7 @@ fn fuel(
         if let Some((used, _)) = week.days.get_mut(ago) {
             *used += cost;
             week.at_least |= gap;
+            silent |= price.silent;
         }
     }
     let fuel = MissionFuel {
@@ -637,7 +655,8 @@ fn fuel(
             (false, false) => None,
         },
     };
-    ((!days.is_empty()).then_some(fuel), week)
+    let fuel = (!days.is_empty()).then_some(fuel);
+    (fuel, (!silent).then_some(week))
 }
 
 #[cfg(test)]

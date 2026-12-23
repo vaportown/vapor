@@ -161,6 +161,13 @@ impl Snapshot {
         })
     }
 
+    /// The logins as they are once a lease is there. One can have joined meanwhile.
+    pub(super) fn again(&self, transport: &impl PoolTransport) -> Result<Self, String> {
+        let mut now = Self::read(transport, None, self.same_client, None)?;
+        now.own_only = self.own_only;
+        Ok(now)
+    }
+
     // Run on the selection worker, after waiting for the pool.
     fn refresh_switching(&mut self, reader: Option<&settings::Reader>) {
         self.own_only = reader.is_some_and(|reader| {
@@ -241,10 +248,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// smaller model than the client's first one, or at a lower level. Nobody chose that, so
     /// the session goes to the next login, or waits.
     pub(super) fn runs_less_on(&self, login: &AccountRecord, lists: &Lists) -> bool {
+        login.provider != self.config.provider && self.runs_weaker_on(login, lists)
+    }
+
+    fn runs_weaker_on(&self, login: &AccountRecord, lists: &Lists) -> bool {
         let home = self.config.provider;
-        if login.provider == home {
-            return false;
-        }
         let ran = || self.kept.borrow().get(&home)?.started(home);
         let best = || strength::start(model_cache::client(home), Quality::Best);
         let found = self.picked().or_else(ran).or_else(best).and_then(|wish| {
@@ -253,6 +261,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             strength::counterpart(&wish, client, Quality::Best, offered)
         });
         found.is_none_or(|found| found.fit == Fit::Weaker)
+    }
+
+    /// Whether a worker that opens again leaves its own login, because that is billed per token
+    /// and another one of its client can run the same, maybe after a limit. The conversation
+    /// couldn't go to those in `tried`.
+    pub(super) fn leaves_paid(
+        &self,
+        now: &Snapshot,
+        own: &AccountRecord,
+        tried: &[AccountId],
+        lists: &Lists,
+    ) -> bool {
+        use AccountReadiness::{Held, SignedOut};
+        let could = |login: &AccountRecord| {
+            let pin = login.pinned_host.as_ref();
+            login.provider == own.provider
+                && pin.is_none_or(|pin| pin == &self.config.host_id)
+                && !tried.contains(&login.id)
+                && !ranking::per_token(login)
+                && !matches!(login.readiness, Held { .. } | SignedOut)
+                && !vapor_providers::interrupted::account_held(login)
+                && !self.runs_weaker_on(login, lists)
+        };
+        self.config.worker
+            && ranking::per_token(own)
+            && now.allows_switch(&self.config, false)
+            && now.accounts.iter().any(could)
     }
 
     fn policy_file(&self) -> Option<PathBuf> {

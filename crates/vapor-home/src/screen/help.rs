@@ -10,7 +10,7 @@
 use super::Screen;
 use crate::fit::Token;
 use crate::keys::Input;
-use crate::layout::{Scroll, Stack};
+use crate::layout::{Frame, Scroll, Stack};
 use crate::targets::HOLD;
 use crate::view::{Code, Foot, Head, Key, Line, Piece, Stick, Tone, Which};
 
@@ -161,16 +161,14 @@ pub(super) fn foot() -> Foot {
 
 impl Screen {
     /// Lays out the page, if it is open.
-    pub(super) fn prepare_help(&mut self) -> bool {
+    pub(super) fn prepare_help(&mut self) -> Option<Frame> {
         let high = self.high();
-        let Some(scroll) = &mut self.help else {
-            return false;
-        };
+        let scroll = self.help.as_mut()?;
         let main = self.columns.main;
         let hears = self.parts[Which::Prompt as usize].hears();
-        self.frame = page(main.width, high, self.tall, hears).place_in(main, high, scroll);
-        self.frame.cols = self.cols;
-        true
+        let mut page = page(main.width, high, self.tall, hears).place_in(main, high, scroll);
+        page.cols = self.cols;
+        Some(std::mem::replace(&mut self.frame, page))
     }
 
     /// `?` on a row or on an empty prompt. It can also begin a sentence, as any letter can.

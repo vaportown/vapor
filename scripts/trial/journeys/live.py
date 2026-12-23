@@ -27,7 +27,7 @@ def says(me, title, *words, within=20):
     me.home.say("sees under", title, *words)
 
 
-@journey(limit=200, new=True)
+@journey("sessions.live", limit=200, new=True)
 def each_client(home):
     """Each client waits for a command, and something else runs beside its turn. The row says both, and never what the command was given."""
     for client in ("claude", "codex", "agy"):
