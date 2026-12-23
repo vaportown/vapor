@@ -200,9 +200,34 @@ pub fn owns_loopback_connection(pid: u32, local: SocketAddr, remote: SocketAddr)
     }
 }
 
+/// Whether process `root` or one under it holds the end `local` of this loopback connection.
+/// Only that family's sockets are read, so this takes far less time than
+/// [`loopback_client_pid`], which looks through every process.
+pub fn held_under(root: u32, local: SocketAddr, remote: SocketAddr) -> bool {
+    #[cfg(target_os = "linux")]
+    let mut processes = linux::processes();
+    #[cfg(target_os = "macos")]
+    let mut processes = macos::processes();
+    #[cfg(windows)]
+    let mut processes = windows::connection_owner(local, remote).into_iter();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let mut processes = std::iter::empty();
+    processes.any(|pid| {
+        descends_from(pid, &[root]) == Some(true) && owns_loopback_connection(pid, local, remote)
+    })
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::{IpAddr, SocketAddr};
+
+    pub(super) fn processes() -> impl Iterator<Item = u32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+    }
 
     // Linux prints each native-endian 32-bit word in /proc/net/tcp{,6}.
     fn kernel_address(address: SocketAddr, ipv6: bool) -> Option<String> {
@@ -287,15 +312,8 @@ mod linux {
     pub(super) fn client_pid(server_port: u16, client_port: u16) -> Option<u32> {
         let inode = socket_inode(server_port, client_port)?;
         let wanted = format!("socket:[{inode}]");
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+        for pid in processes() {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
                 continue;
             };
             for fd in fds.flatten() {
@@ -318,6 +336,12 @@ mod macos {
     const INSI_LPORT: usize = 268;
     const SOCKINFO_TCP: i32 = 2;
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+
+    pub(super) fn processes() -> impl Iterator<Item = u32> {
+        all_pids()
+            .into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
+    }
 
     fn all_pids() -> Vec<libc::c_int> {
         // SAFETY: a null buffer asks for the count only.
@@ -449,6 +473,32 @@ mod tests {
         assert_eq!(descends_from(me, &[me]), Some(true));
         assert_eq!(descends_from(1, &[me]), Some(false));
         assert_eq!(descends_from(me, &[]), Some(false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_connection_is_found_in_the_family_that_holds_it() {
+        use std::process::{Command, Stdio};
+        crate::isolated_ownership_test(|| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = server.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(remote).unwrap();
+            let local = client.local_addr().unwrap();
+            let start = |stdin: Stdio| {
+                let mut program = Command::new("cat");
+                program.stdin(stdin).stdout(Stdio::null()).spawn().unwrap()
+            };
+            let mut holder = start(std::os::fd::OwnedFd::from(client).into());
+            let mut other = start(Stdio::piped());
+            assert!(held_under(std::process::id(), local, remote));
+            assert!(held_under(holder.id(), local, remote));
+            assert!(!held_under(other.id(), local, remote));
+            assert!(!held_under(holder.id(), remote, local));
+            for program in [&mut holder, &mut other] {
+                program.kill().unwrap();
+                program.wait().unwrap();
+            }
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

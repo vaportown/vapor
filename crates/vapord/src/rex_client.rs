@@ -36,6 +36,12 @@ pub trait RexClient: Send + Sync {
         wrapper(id, client, None)
     }
 
+    /// What a pane runs to start `vapor` with these arguments, on this daemon. It gets no
+    /// session's ID.
+    fn vapor_command(&self, args: &[&str]) -> Vec<String> {
+        vapor(None, None, args)
+    }
+
     /// The server generation and exact pane must come from one connection.
     fn recovery_view(&self, _block: &str) -> Option<View> {
         None
@@ -365,6 +371,10 @@ impl RexClient for CliRexClient {
         wrapper(id, client, self.daemon_url.as_deref())
     }
 
+    fn vapor_command(&self, args: &[&str]) -> Vec<String> {
+        vapor(None, self.daemon_url.as_deref(), args)
+    }
+
     fn recovery_view(&self, block: &str) -> Option<View> {
         View::inspect(&self.resolve_binary().ok()?, block, None)
     }
@@ -378,11 +388,7 @@ impl RexClient for CliRexClient {
         if !vapor_providers::trail::uuid(reference) {
             return Err("Rex could not confirm the recovery tab.".into());
         }
-        let mut command = vec!["/usr/bin/env".to_owned()];
-        let url = self.daemon_url.as_ref();
-        command.extend(url.map(|url| format!("VAPOR_DAEMON_URL={url}")));
-        command.push(resolve_vapor_binary());
-        command.extend(["rex", "restore", reference].map(str::to_owned));
+        let command = self.vapor_command(&["rex", "restore", reference]);
         let layout = json!({"block": {
             "flavor": "com.superlogical.terminal.shell",
             "label": plan.pane_label,
@@ -511,16 +517,19 @@ fn resolve_vapor_binary() -> String {
     "vapor".to_string()
 }
 
-/// The environment travels inside the command, because a pane gets a login shell's.
 fn wrapper(id: &str, client: &str, daemon_url: Option<&str>) -> Vec<String> {
-    let mut command = vec!["/usr/bin/env".into()];
     // OpenCode spends the person's money, so it refuses to start inside a session.
-    if client != "opencode" {
-        command.push(format!("VAPOR_TASK_ID={id}"));
-    }
+    let task = (client != "opencode").then(|| format!("VAPOR_TASK_ID={id}"));
+    vapor(task, daemon_url, &[client, "--task", id])
+}
+
+/// The environment travels inside the command, because a pane gets a login shell's.
+fn vapor(task: Option<String>, daemon_url: Option<&str>, args: &[&str]) -> Vec<String> {
+    let mut command = vec!["/usr/bin/env".to_owned()];
+    command.extend(task);
     command.extend(daemon_url.map(|url| format!("VAPOR_DAEMON_URL={url}")));
-    command.extend([resolve_vapor_binary(), client.into()]);
-    command.extend(["--task".into(), id.into()]);
+    command.push(resolve_vapor_binary());
+    command.extend(args.iter().map(|arg| (*arg).to_owned()));
     command
 }
 
@@ -580,6 +589,22 @@ mod tests {
         assert!(parse_focus_script_answer(r#"{"session_id":"session:1"}"#).is_none());
         assert!(parse_focus_script_answer("null").is_none());
         assert!(parse_focus_script_answer("").is_none());
+    }
+
+    #[test]
+    fn a_panes_command_names_the_daemon_and_no_session() {
+        let command = |url| vapor(None, url, &["harness", "login", "claude"]);
+        let own = command(Some("http://127.0.0.1:1"));
+        assert_eq!(
+            own[..2],
+            ["/usr/bin/env", "VAPOR_DAEMON_URL=http://127.0.0.1:1"]
+        );
+        assert_eq!(own[3..], ["harness", "login", "claude"]);
+        let usual = command(None);
+        assert_eq!(
+            [&usual[..1], &usual[1..]].concat(),
+            [&own[..1], &own[2..]].concat()
+        );
     }
 
     #[test]

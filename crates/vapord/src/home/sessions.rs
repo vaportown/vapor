@@ -380,14 +380,8 @@ struct Lane {
 struct Written {
     title: String,
     summary: String,
-    /// When each of its turns started.
-    turns: Vec<Secs>,
-}
-
-impl Written {
-    fn at(&self) -> Secs {
-        self.turns.last().copied().unwrap_or_default()
-    }
+    /// When its last turn started.
+    at: Secs,
 }
 
 /// Vapor writes a note where a summary would be when a turn failed or was too long.
@@ -400,16 +394,16 @@ impl Lane {
         let mut lane = Self::default();
         for turn in turns {
             // The last turn of a chapter has its title and its summary.
-            let before = lane.chapters.pop_if(|_| !turn.starts_chapter);
-            let mut turns = before.map_or_else(Vec::new, |chapter| chapter.turns);
-            turns.push(turn.started_at_secs);
+            if !turn.starts_chapter {
+                lane.chapters.pop();
+            }
             let title = turn.chapter_title;
             lane.chapters.push(Written {
                 title: title
                     .or_else(|| title_from_intent(&turn.chapter_so_far))
                     .unwrap_or_default(),
                 summary: turn.chapter_so_far,
-                turns,
+                at: turn.started_at_secs,
             });
             if is_written(&turn.short_turn) {
                 lane.newest = (turn.started_at_secs, turn.short_turn);
@@ -424,27 +418,12 @@ impl Lane {
 struct Story(Vec<Arc<Lane>>);
 
 impl Story {
-    /// All chapters, oldest first. When a session goes on with another login, the client copies
-    /// the conversation. The copy repeats every turn, with its old time, so that a chapter may
-    /// be told twice. The first telling stays, unless the chapter went on in the copy.
+    /// All chapters, oldest first. A copy for another login doesn't repeat any, because Trail
+    /// passes over the turns that a client copied.
     fn chapters(&self) -> Vec<&Written> {
-        let turns = |chapters: &[&Written]| -> HashSet<Secs> {
-            let turns = chapters.iter().flat_map(|chapter| &chapter.turns);
-            turns.copied().collect()
-        };
-        let mut all: Vec<&Written> = Vec::new();
-        for lane in &self.0 {
-            let told = turns(&all);
-            let mut new: Vec<_> = lane.chapters.iter().collect();
-            // Most sessions have one conversation, with nothing to compare.
-            if !told.is_empty() {
-                new.retain(|chapter| !told.contains(&chapter.at()));
-                let went_on = turns(&new);
-                all.retain(|chapter| !went_on.contains(&chapter.at()));
-            }
-            all.extend(new);
-        }
-        all.sort_by_key(|chapter| chapter.at());
+        let mut all: Vec<_> = self.0.iter().flat_map(|lane| &lane.chapters).collect();
+        // A session may go back to a client, and goes on with its first conversation there.
+        all.sort_by_key(|chapter| chapter.at);
         all
     }
 
@@ -469,7 +448,7 @@ impl Story {
             number,
             title: chapter.title.clone(),
             summary: chapter.summary.clone(),
-            at: chapter.at(),
+            at: chapter.at,
         })
     }
 
@@ -721,4 +700,4 @@ pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
 
 #[cfg(test)]
 #[path = "sessions_tests.rs"]
-pub(crate) mod tests;
+pub(super) mod tests;
