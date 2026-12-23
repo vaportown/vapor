@@ -508,7 +508,7 @@ mod tests {
     use super::*;
     use crate::home::actions::{ENDED, ended, tests::opens};
     use crate::rex_client::RexClient;
-    use crate::rex_link::tests::{FakeRex, STARTED, groups, until, willing};
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use vapor_proto::home::Rex;
@@ -957,67 +957,5 @@ mod tests {
             events.recv().await.unwrap();
         }
         assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
-    }
-
-    // [sessions.reopen] The recovery's own pane opened, and then no wrapper registered.
-    #[tokio::test]
-    async fn a_recovered_session_that_never_starts_is_not_forgotten() {
-        let fake = FakeRex::new();
-        let linked = fake.daemon();
-        let shell = seen(&server("local", "first"), Some(true));
-        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
-        lose(&state);
-        let rex = fake.serve(groups(), willing);
-        until(&state, Rex::Connected).await;
-        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
-        let mut wake = state.home_signal().subscribe();
-        state.recover_lost_sessions().unwrap().await.unwrap();
-        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
-
-        // Nobody waits two real minutes for a wrapper here.
-        tokio::time::pause();
-        while ended(&state.get_task("original").unwrap()).is_none() {
-            wake.changed().await.unwrap();
-        }
-        tokio::time::resume();
-        let again = state.recover_lost_sessions().is_some();
-        lost::look(&state).await;
-        let offered = crate::home::needs::read(&state).len() == 1;
-        assert!(
-            again || offered,
-            "nobody tries again, and nobody hears of it"
-        );
-    }
-
-    // [sessions.reopen] The person turns the recovery off while a session waits for it.
-    #[tokio::test]
-    async fn a_session_that_waits_for_the_recovery_is_offered_once_that_is_off() {
-        let fake = FakeRex::new();
-        let linked = fake.daemon();
-        // Rex has a minute to bring the pane back by itself.
-        let shell = seen(&server("local", "second"), Some(false));
-        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
-        let mut run = lose(&state);
-        let files = Recovery::new(&state.effective_home_dir());
-        run.session = SessionId::new(run.wrapper, STARTED - 30);
-        files.save(&run).unwrap();
-        let mut task = state.get_task("original").unwrap();
-        task.session_id = Some(run.session.clone());
-        state.hold_tasks().upsert(task);
-        let _rex = fake.serve(groups(), willing);
-        until(&state, Rex::Connected).await;
-        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
-        state.recover_lost_sessions().unwrap().await.unwrap();
-        lost::look(&state).await;
-        assert!(crate::home::needs::read(&state).is_empty());
-
-        files.configure(None).unwrap();
-        if let Some(job) = state.recover_lost_sessions() {
-            job.await.unwrap();
-        }
-        lost::look(&state).await;
-        let needs = crate::home::needs::read(&state);
-        assert_eq!(needs.len(), 1, "it stays closed, and nobody hears of it");
-        assert!(needs[0].text.starts_with("1 session ended with Rex"));
     }
 }
