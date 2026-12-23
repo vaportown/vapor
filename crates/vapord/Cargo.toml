@@ -53,9 +53,7 @@ proptest = { workspace = true }
 tempfile = "3"
 vapor-files.workspace = true
 vapor-store = { workspace = true, features = ["test-template"] }
-# Every workspace test build keeps connections in memory and cannot open a platform
-# secret store (the feature reaches every crate built for `cargo test --workspace`).
-vapor-os = { workspace = true, features = ["secrets", "test-store"] }
+vapor-os = { workspace = true, features = ["test-store"] }
 rusqlite = "0.41"
 tokio = { workspace = true, features = ["test-util"] }
 

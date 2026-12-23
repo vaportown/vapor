@@ -138,7 +138,7 @@ fn reset_claim_waits_for_the_provider_without_changing_other_response_deadlines(
 }
 
 fn actor_io_timeout(method: &str, path: &str) -> Duration {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
         // The host may take 15 seconds each to project and verify a chapter prefix.
         ("GET", "/v1/history/chapters" | "/v1/history/turn") => Duration::from_secs(40),
@@ -149,11 +149,6 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         ("GET", "/v1/history/auto-summaries/models")
         | ("POST", "/v1/history/auto-summaries" | "/v1/history/auto-summaries/selection") => {
             Duration::from_secs(25)
-        }
-        // A cold local model can use the host's whole 60-second inference budget.
-        ("POST", "/v1/history/embed") => Duration::from_secs(70),
-        ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
-            Duration::from_secs(70)
         }
         // PR shepherd sweeps query GitHub for every tracked pull request.
         ("POST", "/v1/prs/sweep") => Duration::from_secs(90),
@@ -4160,7 +4155,7 @@ exit 1
     }
 
     #[test]
-    fn local_history_inference_allows_the_model_deadline_only_for_explicit_requests() {
+    fn reading_a_turn_waits_as_long_as_the_host_may_take() {
         assert!(
             actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
                 >= Duration::from_secs(36)
@@ -4169,20 +4164,7 @@ exit 1
         assert!(
             actor_io_timeout("GET", "/v1/history/attachment?turn=1") >= Duration::from_secs(45)
         );
-        let cold_load = Duration::from_secs(65);
-        assert!(
-            actor_io_timeout("GET", "/v1/history/prompts?q=words&hybrid=true&limit=5") >= cold_load
-        );
-        assert!(actor_io_timeout("POST", "/v1/history/embed") >= cold_load);
-        for (method, path) in [
-            ("GET", "/v1/history/prompts?q=hybrid%3Dtrue"),
-            ("GET", "/v1/history/prompts?hybrid=false"),
-            ("GET", "/v1/history/embed"),
-            ("GET", "/v2/missions?hybrid=true"),
-            ("POST", "/v1/history/prompts?hybrid=true"),
-        ] {
-            assert_eq!(actor_io_timeout(method, path), IO_TIMEOUT);
-        }
+        assert_eq!(actor_io_timeout("POST", "/v1/history/turn"), IO_TIMEOUT);
     }
 
     pub(super) async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
@@ -4198,44 +4180,6 @@ exit 1
             .await
             .expect("client test server timed out before completing")
             .unwrap()
-    }
-
-    #[tokio::test]
-    async fn the_person_client_waits_for_a_cold_local_model() {
-        use tokio::io::AsyncBufReadExt;
-        for (method, path) in [
-            ("POST", "/v1/history/embed"),
-            ("GET", "/v1/history/prompts?hybrid=true&q=phrase"),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client =
-                VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
-                    .unwrap();
-            let call = tokio::spawn(async move {
-                client
-                    .actor_request(method, path, None, None, None, || {
-                        Ok("fixture-person".into())
-                    })
-                    .await
-            });
-            let mut stream = accept_tcp_bounded(&listener).await;
-            let mut header = String::new();
-            tokio::io::BufReader::new(&mut stream)
-                .read_line(&mut header)
-                .await
-                .unwrap();
-            assert_eq!(header, format!("{method} {path} HTTP/1.1\r\n"));
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(59)).await;
-            tokio::task::yield_now().await;
-            tokio::time::resume();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                .await
-                .unwrap();
-            drop(stream);
-            assert_eq!(call.await.unwrap().unwrap(), serde_json::json!({}));
-        }
     }
 
     #[tokio::test]
