@@ -1788,11 +1788,12 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn a_missing_folder_reads_as_it_was_chosen_and_keeps_its_path_for_retry() {
         for (kind, typed, path) in [
-            ("", "~/code/sh", "/Users/me/code/sh"),
-            ("@mission space", "~/my work", "/Users/me/my work"),
-            ("", "/Users/merle/code", "/Users/merle/code"),
+            ("", "~/code/sh", "/Users/u/code/sh"),
+            ("@mission space", "~/my work", "/Users/u/my work"),
+            ("", "/Users/user/code", "/Users/user/code"),
         ] {
             let mut t = Try::new();
+            t.prompt.me = Some("/Users/u".into());
             t.press(kind);
             t.press("@folder enter");
             t.paste(typed);
