@@ -246,6 +246,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (54, 60, true),
         (84, 40, false),
         (84, 60, false),
+        // The narrowest lists beside a preview, and the widest.
+        (92, 40, false),
+        (200, 60, false),
         (99, 82, false),
         (104, 39, false),
         (156, 82, false),
