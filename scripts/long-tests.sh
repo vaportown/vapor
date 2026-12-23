@@ -14,6 +14,7 @@ VAPORD_LONG_RUN=(
   auto_claim::tests::login_display_keeps_distinct_unix_profile_names_separate
   auto_claim::tests::login_display_uses_the_effective_store_and_onboarding_comparison
   auto_claim::tests::managed_login_is_local_and_follows_the_profile_that_was_probed
+  auto_claim::tests::nothing_uses_a_codex_login_while_nobody_is_signed_in_to_it
   auto_claim::tests::probe_claims_once_for_an_exhausted_native_account
   auto_claim::tests::probe_keeps_the_credit_when_a_condition_is_missing
   auto_claim::tests::probe_refreshes_the_native_login_display
