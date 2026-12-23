@@ -555,9 +555,17 @@ impl Screen {
         let part = &self.parts[which as usize];
         let mut lines = part.lines(&self.home, cx);
         let head = part.head(&self.home, cx).or_else(|| {
-            // A part that says nothing about its heading gets one with its name.
-            let named = !matches!(which, Which::Prompt | Which::Setup);
-            (named && !lines.is_empty()).then(|| Head::of(which))
+            let head = Head::of(which);
+            match which {
+                // Before there is a model to choose, Vapor says its name here.
+                Which::Prompt => self.first_run().then(|| Head {
+                    name: "Vapor",
+                    ..head
+                }),
+                Which::Setup => None,
+                // A part that says nothing about its heading gets one with its name.
+                _ => (!lines.is_empty()).then_some(head),
+            }
         });
         if let Some(head) = head {
             let mut head = head.rows(cx.width, cx.tall, cx.focused);
@@ -651,12 +659,7 @@ impl Screen {
         } else {
             Columns::of(self.cols)
         };
-        // Before the first login there is one thing to do, and its button says what it is.
-        self.foot_rows = if self.first_run() && self.help.is_none() {
-            0
-        } else {
-            FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum()
-        };
+        self.foot_rows = FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum();
         self.tall = self.has_tall_headings();
     }
 
@@ -776,11 +779,10 @@ impl Screen {
         }
         self.frame = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
         self.frame.cols = self.cols;
-        // The highlight may move on to another tile here, and the others are about where it
-        // stands. The foot ends where the preview does.
+        // The highlight may move on to another tile here, and the foot is about where it stands.
         self.wall();
-        self.beside();
         self.foot();
+        self.beside();
         self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         self.want();
@@ -982,7 +984,10 @@ impl Screen {
                 right = about.right;
             }
         }
-        let margins = self.columns.foot(self.side.shown.is_some());
+        // These fill the preview by themselves. A pointer can bring something else there, and it
+        // moves nothing.
+        let preview = !(self.home.needs.is_empty() && self.home.sessions.is_empty());
+        let margins = self.columns.foot(preview);
         let width = margins.across().len().saturating_sub(2) as u16;
         let mut line = Line {
             form: Form::Foot,
@@ -1029,9 +1034,13 @@ impl Screen {
     fn about_highlight(&self) -> Foot {
         let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
         if self.focus == Which::Prompt {
+            let (left, right) = match self.first_run() {
+                true => ("", "↵ add a login"),
+                false => ("⇥ models · ⇧⇥ effort", "↵ start"),
+            };
             return Foot {
-                left: dim("⇥ models · ⇧⇥ effort"),
-                right: dim("↵ start"),
+                left: dim(left),
+                right: dim(right),
             };
         }
         let lines = self.lines(self.focus);

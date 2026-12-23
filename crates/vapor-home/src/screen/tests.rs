@@ -961,8 +961,9 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     // The daemon never ran, but setup knows this computer and says what to do.
     stage.parts[SETUP].show(&["Add Claude Code"]);
     stage.screen.learned(10);
+    // Between the heading and the last two rows.
     let button = "   text ▸ Add Claude Code";
-    assert_eq!(stage.text().concat(), button);
+    assert_eq!(stage.text()[1..22].concat(), button);
     // It works before the daemon does.
     stage.press(Code::Enter, 1_000);
     assert_eq!(stage.parts[SETUP].heard(), ["enter Above", "Enter"]);
@@ -974,7 +975,7 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
         stage.parts[part].show(&[]);
     }
     stage.event(HomeEvent::All(Box::new(new)), 2_000);
-    assert_eq!(stage.text().concat(), button);
+    assert_eq!(stage.text()[1..22].concat(), button);
 
     stage.event(HomeEvent::All(Box::new(home())), 3_000);
     assert_eq!(stage.screen.focus, Which::Prompt);

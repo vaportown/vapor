@@ -103,8 +103,8 @@ impl Columns {
         }
     }
 
-    /// Where the words of the last row stand: under the lists, and under the preview when there
-    /// is one, because it is about the same item.
+    /// Where the words of the last row stand: under the lists, and under the preview on a day
+    /// that fills it, because it is about the same item.
     pub fn foot(&self, preview: bool) -> Margins {
         let main = self.main;
         let side = self.side.filter(|_| preview);

@@ -510,7 +510,9 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
     let mut screen = Screen::new(parts, None, None);
     let shown = |screen: &mut Screen| {
-        let mut parts: Vec<_> = screen.frame().rows.iter().map(|row| row.which).collect();
+        let rows = screen.frame().rows.iter();
+        let rows = rows.filter(|row| row.form == Form::Row);
+        let mut parts: Vec<_> = rows.map(|row| row.which).collect();
         parts.dedup();
         parts
     };
@@ -527,6 +529,25 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
         let spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
         let end = spots.map(|spot| spot.x + spot.width).max();
         assert_eq!(end, Some(64), "at {cols}");
+    }
+}
+
+// [usage.first-run]
+#[test]
+fn the_first_screen_says_its_name_and_what_enter_does() {
+    for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
+        let mut screen = opened(sample::first_run(), false, cols, rows);
+        let shown = text(&mut screen);
+        let top: Vec<_> = shown.lines().take(3).collect();
+        assert!(top.concat().contains("≋"), "{cols}x{rows}\n{shown}");
+        assert!(top.concat().contains("VAPOR"), "{cols}x{rows}\n{shown}");
+        assert!(shown.ends_with("↵ add\n"), "{cols}x{rows}\n{shown}");
+        press(&mut screen, Code::Up, 1_000);
+        assert_eq!(screen.focus, Which::Prompt);
+        let shown = text(&mut screen);
+        assert!(shown.ends_with("↵ add a login\n"), "{cols}x{rows}\n{shown}");
+        press(&mut screen, Code::Enter, 2_000);
+        assert_eq!(screen.focus, Which::Setup);
     }
 }
 
