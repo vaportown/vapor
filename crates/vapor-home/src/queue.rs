@@ -791,6 +791,14 @@ impl Part for Queue {
         lines
     }
 
+    /// What led to a request is in the session that asks.
+    fn looks_at(&self, name: &str, home: &Home) -> Vec<String> {
+        let need = home.needs.iter().find(|need| has(need, name));
+        need.and_then(|need| need.session.clone())
+            .into_iter()
+            .collect()
+    }
+
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         let mut items = self.items(home, cx).into_iter();
         let Some(need) = items.find(|need| has(need, name)) else {

@@ -639,6 +639,10 @@ fn a_long_request_stands_beside_its_answers() {
     assert_eq!(blocks.next(), Some(answers));
     let before = blocks.collect::<String>();
     assert!(before.contains("I read how") && before.contains("docs/keys.md"));
+    // The loop has to know whose steps these are, because the daemon sends them only when asked.
+    let session = need.session.clone().unwrap();
+    assert_eq!(queue.looks_at(&key(need), &home), [session]);
+    assert!(queue.looks_at("other 1", &home).is_empty());
 
     // Without room for all of it at once, it is read page by page, and only then answered. The
     // agent's words have no say in that, because they can arrive after the request.
@@ -894,6 +898,53 @@ fn a_new_item_ignores_enter_and_taps_for_a_moment() {
         assert_eq!(answer(3_100), 0);
         assert_eq!(answer(3_399), 0);
         assert_eq!(answer(3_900), 1);
+    }
+}
+
+// The loop and the queue have to agree on which rows of the preview belong to a request.
+// [queue.show-all]
+#[test]
+fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
+    let mut home = script();
+    home.needs.push(store());
+    home.usage.outlook = Outlook::NotRead;
+    for taps in [false, true] {
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.resize(156, 60);
+        screen.clock(NOW, 0);
+        let all = HomeEvent::All(Box::new(home.clone()));
+        screen.daemon(FromDaemon::Event(all), 1_000);
+        screen.frame();
+        screen.settle(1_500);
+        // What led to the request is what its session did.
+        let sessions = vec!["s0".to_owned()];
+        assert!(asked(&mut screen).contains(&HomeRequest::Look { sessions }));
+
+        screen.input(Input::Key(Key::plain(Code::Down)), 2_000);
+        let (col, row) = place(screen.frame(), "Allow once").unwrap();
+        let answer = if taps {
+            Input::Tap { col, row }
+        } else {
+            Input::Key(Key::plain(Code::Enter))
+        };
+        let (col, row) = place(screen.frame(), "Add rate limits").unwrap();
+        let mut answered = |input: &Input, ms| -> Vec<String> {
+            screen.input(input.clone(), ms);
+            screen.frame();
+            let answers = asked(&mut screen).into_iter();
+            let answers = answers.filter_map(|request| match request {
+                HomeRequest::Answer { need, .. } => Some(need),
+                _ => None,
+            });
+            answers.collect()
+        };
+        let none: [&str; 0] = [];
+        // The pointer brings the other request into the preview.
+        assert_eq!(answered(&Input::Point { col, row }, 3_000), none);
+        // This one comes back first, and nobody has read it at once.
+        assert_eq!(answered(&answer, 4_000), none);
+        assert_eq!(answered(&answer, 4_300), none);
+        assert_eq!(answered(&answer, 5_000), ["keys"]);
     }
 }
 
