@@ -484,6 +484,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         let _ = std::fs::remove_file(path);
     }
 
+    // Threads that still run may write. The system gives the lock back when the process ends.
+    std::mem::forget(profile);
     Ok(restarting)
 }
 
