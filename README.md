@@ -78,7 +78,7 @@ Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/open
 
 ### Permission requests
 
-With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read the choices with certainty, open the pane. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
+With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read a request in full and with certainty, open the pane to answer it. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
 
 Run `vapor codex --approvals off` to review requests yourself in one session. To [turn off automatic approvals](docs/settings.md) across sessions, run `vapor settings approve-permissions off`.
 

@@ -161,6 +161,8 @@ fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
     };
     let body = &lines[start.saturating_sub(64)..start];
     let mut pointed = false;
+    // Whether the panel can go on above the screen.
+    let mut cut = start <= 64 && kind != Panel::ExitPlan;
     for (i, line) in body.iter().enumerate().rev() {
         let row = strip_box_frame(line);
         if row.starts_with(pointer) && menu_option(row).is_some_and(|c| c.digit.is_some()) {
@@ -186,10 +188,13 @@ fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
             Panel::ExitPlan if row.starts_with("Exit") && exit_plan_heading(&body[i..]) => {
                 return true;
             }
+            Panel::Codex if row.starts_with("Question") => cut = false,
+            Panel::Ask if line.starts_with('─') => cut = false,
             _ => {}
         }
     }
-    false
+    // The keys belong to this panel alone. A pane that is too short hides its header.
+    pointed && cut
 }
 
 #[cfg(test)]
@@ -306,5 +311,37 @@ mod tests {
         ] {
             assert!(!panel(&s), "{s}");
         }
+    }
+
+    // [queue.unsure]
+    #[test]
+    fn a_question_taller_than_its_pane_waits_for_the_person() {
+        let codex = "  Question 1/2 (2 unanswered)\n  Pick one.\n\n  › 1. One\n    2. Two\n\n  tab to add notes | enter to submit answer | esc to interrupt";
+        let claude = "────────────\n  Ask · Drink\n\n  Tea or coffee?\n\n  ❯ 1. Tea\n       You prefer tea.\n    2. Coffee\n\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
+        for (provider, panel, pointer) in [
+            (ProviderKind::Codex, codex, 3),
+            (ProviderKind::ClaudeCode, claude, 5),
+        ] {
+            let rows: Vec<String> = panel.lines().map(str::to_owned).collect();
+            for hidden in 0..=pointer {
+                assert_eq!(
+                    client_dialog_lines(provider, &rows[hidden..]),
+                    Some(ClientDialog::Question),
+                    "{provider:?} without {hidden} rows"
+                );
+            }
+            // Without its choice it can be any form.
+            assert_ne!(
+                client_dialog_lines(provider, &rows[pointer + 1..]),
+                Some(ClientDialog::Question)
+            );
+        }
+        // The rule is on the screen, so the missing header can't be above it.
+        let other: Vec<String> = claude
+            .replace("Ask · Drink", "Another form")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(client_dialog_lines(ProviderKind::ClaudeCode, &other), None);
     }
 }
