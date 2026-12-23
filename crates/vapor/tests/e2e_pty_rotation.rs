@@ -8439,7 +8439,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let (tx, typed) = mpsc::channel();
         let (tell, told) = mpsc::channel::<Option<String>>();
         let person = std::thread::spawn(move || {
-            let began = Instant::now();
+            let began = std::time::Instant::now();
             let id = told.iter().flatten().next().expect("no conversation");
             tx.send(b"bye\r".to_vec()).unwrap();
             (id, began.elapsed())

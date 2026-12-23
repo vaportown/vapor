@@ -1086,9 +1086,12 @@ fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivit
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
     use vapor_proto::ProviderKind;
     let mut above_queue = false;
+    // A short conversation leaves the rows below it empty.
+    let filled = |row: &Vec<char>| row.iter().any(|c| !c.is_whitespace());
+    let end = grid.iter().rposition(filled).map_or(0, |last| last + 1);
     let grid = match provider {
-        ProviderKind::Codex => grid,
-        _ => above_prompt(grid),
+        ProviderKind::Codex => &grid[..end],
+        _ => above_prompt(&grid[..end]),
     };
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
@@ -3079,6 +3082,10 @@ mod tests {
             );
             tracker.set_base(status);
             assert!(tracker.poll(start, 100, false).is_none());
+            let mut tall = grid.clone();
+            tall.resize(grid.len() + 30, vec![' '; 40]);
+            let same = Status::working().with_working_frame(provider, &tall);
+            assert_eq!(same.detail.map(|label| label.label()), Some(expected));
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()
