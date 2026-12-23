@@ -12313,8 +12313,8 @@ exit(-e 'known' ? 0 : 57);
 
     /// Five panes on one login reach its weekly limit at the same moment, each with something
     /// else in its background. Vapor's reading of that login is six hours old and shows room.
-    /// Returns what went wrong in each. `grace` is how long a refusal has to stand beside work.
-    fn panes_at_one_limit(grace: Option<Duration>) -> Vec<String> {
+    /// Returns what went wrong in each.
+    fn panes_at_one_limit() -> Vec<String> {
         let dir = unique_temp_dir("panes-on-one-login");
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
         let store = LocalPoolStore::in_memory();
@@ -12352,12 +12352,14 @@ exit(-e 'known' ? 0 : 57);
                 .join(format!("{old}.jsonl"));
             fs::write(kept, "{\"type\":\"user\"}\n").unwrap();
             let request = format!("Finish task {number} of the day.");
+            let title = format!(" {request} (Branch) ─");
+            let titled = "─".repeat(120 - title.chars().count()) + &title;
             let rule = "─".repeat(120);
             let idle = format!(
                 "\x1b[2J\x1b[H❯ {request}\r\n  ⎿  You've hit your weekly limit · resets Dec 28 at \
                  11pm (UTC) · out of usage credits\r\n\r\n∷ Copied to user@example.com. The \
                  original stays with the account that started it.\r\n\r\n\
-                 ──────── {request} (Branch) ─\r\n❯ \r\n{rule}\r\n  ⏵⏵ auto mode on (shift+tab \
+                 {titled}\r\n❯ \r\n{rule}\r\n  ⏵⏵ auto mode on (shift+tab \
                  to cycle)"
             );
             let choices = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)];
@@ -12387,9 +12389,6 @@ exit(-e 'known' ? 0 : 57);
             let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
             config.session_id = SessionId(format!("pane-{number}"));
             config.pace = fast_pace();
-            if let Some(grace) = grace {
-                config.pace.limit_background_grace = grace;
-            }
             config.cols = 120;
             config.rows = 40;
             config.handoff_dir = here.join("handoffs");
@@ -12482,13 +12481,7 @@ exit(-e 'known' ? 0 : 57);
 
     /// Each pane goes on by itself on the other login, once, in a copy of its own conversation.
     fn real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit() {
-        let wrong = panes_at_one_limit(None);
-        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
-    }
-
-    /// For this run only: as Vapor 0.7.85 did it, a refusal beside work counts for nothing.
-    fn real_pty_five_panes_as_the_old_release_did_it() {
-        let wrong = panes_at_one_limit(Some(Duration::from_secs(3_600)));
+        let wrong = panes_at_one_limit();
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
@@ -12599,15 +12592,21 @@ IFS= read -r line || exit 3
         .collect()
     }
 
-    /// What of `claude-opus-5-6`, `max`, and ultracode the options of a start leave out.
+    /// What of Opus, `max`, and ultracode the options of a start leave out. Each option has a
+    /// line. For a login without a list of its models, Claude Code gets its own name for the
+    /// newest Opus.
     fn missing_from(options: &str) -> Vec<&'static str> {
+        let lines: Vec<&str> = options.lines().collect();
+        let opus = lines
+            .windows(2)
+            .any(|pair| pair[0] == "--model" && ["claude-opus-5-6", "opus"].contains(&pair[1]));
         [
-            ("model", "claude-opus-5-6"),
-            ("effort", "max"),
-            ("ultracode", r#""ultracode":true"#),
+            ("model", opus),
+            ("effort", options.contains("max")),
+            ("ultracode", options.contains(r#""ultracode":true"#)),
         ]
         .into_iter()
-        .filter(|(_, wanted)| !options.contains(wanted))
+        .filter(|(_, there)| !there)
         .map(|(name, _)| name)
         .collect()
     }
@@ -13358,7 +13357,6 @@ exit 8
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
-        real_pty_five_panes_as_the_old_release_did_it,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,

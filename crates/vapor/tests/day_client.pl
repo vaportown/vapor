@@ -341,6 +341,8 @@ sub chosen {
     my $all = join "\n", @ARGV;
     my ($level) = $codex ? $all =~ /model_reasoning_effort="(\w+)"/ : option('--effort');
     my $named = option('--model') // option('-m');
+    # Claude Code's own name for the newest Opus. Its records have the full one.
+    $named = 'claude-opus-5-6' if ($named // '') eq 'opus';
     return ($named // ($codex ? 'gpt-6.3-astra' : 'claude-opus-5-6'), $level // 'medium',
         $all =~ /"ultracode":\s*true/);
 }
