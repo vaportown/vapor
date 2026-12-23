@@ -46,13 +46,17 @@ impl Token {
         Self::of(Piece::new(tone, text))
     }
 
-    /// Something that isn't a word, such as a bar.
-    pub fn of(piece: Piece) -> Self {
+    /// Something that isn't a word, such as a bar, or a word that can be clicked.
+    pub fn of(mut piece: Piece) -> Self {
+        let tap = match &mut piece {
+            Piece::Text { tap, .. } => tap.take(),
+            _ => None,
+        };
         let token = Self {
             forms: Vec::new(),
             gap: None,
             ends: false,
-            tap: None,
+            tap,
         };
         token.or_piece(0, piece)
     }
@@ -64,7 +68,7 @@ impl Token {
 
     /// Words of any length, such as the title of a session. They get the cells that are left
     /// over, and end in `…` when these are too few. Until they have this many cells,
-    /// everything else gives way first.
+    /// everything else gives way first. What follows them stands after the longest title.
     pub fn title(tone: Tone, text: impl Into<String>, least: usize) -> Self {
         let mut token = Self::new(tone, text);
         for form in &mut token.forms {
@@ -187,9 +191,11 @@ fn fit(rows: &[(Vec<Token>, Vec<Token>)], width: u16, table: bool) -> Vec<Line> 
     let level = level.copied().unwrap_or(0);
 
     let (mut left, mut right, cells) = at(level);
-    let mut columns = left.columns.iter_mut().chain(&mut right.columns);
-    if let Some(title) = columns.find(|column| column.title) {
-        title.cells += width.saturating_sub(cells);
+    let mut spare = width.saturating_sub(cells);
+    for column in left.columns.iter_mut().chain(&mut right.columns) {
+        let more = column.title.saturating_sub(column.cells).min(spare);
+        column.cells += more;
+        spare -= more;
     }
     let lines = rows.iter().map(|row| {
         let (start, _) = left.pieces(&row.0, level, table);
@@ -217,7 +223,8 @@ struct Column {
     /// The space before it. The first one that shows has none.
     gap: usize,
     cells: usize,
-    title: bool,
+    /// The cells of its longest title, or none when it has no titles.
+    title: usize,
 }
 
 impl End {
@@ -231,13 +238,15 @@ impl End {
             let mut column = Column {
                 gap: 0,
                 cells: 0,
-                title: false,
+                title: 0,
             };
             for token in rows.clone().filter_map(|row| row.get(nth)) {
                 let form = token.at(level);
                 column.gap = column.gap.max(token.before(table).width());
                 column.cells = column.cells.max(form.cells);
-                column.title |= form.title;
+                if form.title {
+                    column.title = column.title.max(form.piece.width());
+                }
             }
             if end.cells == 0 || column.cells == 0 {
                 column.gap = 0;
@@ -373,6 +382,37 @@ mod tests {
         assert_eq!(shown(30), "Rotate the signin…  Claude ann");
         assert_eq!(shown(22), "Rotate th…  Claude ann");
         assert_eq!(shown(21), "Rotate the sign…  ann");
+    }
+
+    #[test]
+    fn what_follows_a_title_stands_after_the_longest_one() {
+        let shown = |width| {
+            let row = |title: &str, folder| {
+                let title = Token::title(Tone::Title, title, 6);
+                let left = vec![title, Token::new(Tone::Dim, folder)];
+                (left, vec![Token::new(Tone::Dim, "Sat 11a")])
+            };
+            let rows = [row("Move the docs", "web"), row("Trim", "api")];
+            let lines = table(&rows, width).into_iter();
+            lines.map(|line| line.text()).collect::<Vec<_>>()
+        };
+        let whole = ["Move the docs web  Sat 11a", "Trim          api  Sat 11a"];
+        assert_eq!(shown(60), whole);
+        assert_eq!(shown(26), whole);
+        assert_eq!(shown(20), ["Move t… web  Sat 11a", "Trim    api  Sat 11a"]);
+    }
+
+    #[test]
+    fn a_word_keeps_what_a_click_on_it_does() {
+        let word = Token::of(Piece::tap(Tone::Text, "2 done", "done")).or(5, "2");
+        for width in [6, 1] {
+            let line = line(vec![word.clone()], Vec::new(), width);
+            let tap = line.left.iter().find_map(|piece| match piece {
+                Piece::Text { tap, .. } => tap.clone(),
+                _ => None,
+            });
+            assert_eq!(tap, Some(Tap("done".into())));
+        }
     }
 
     /// The forms of a column, from the longest to the shortest: the rank and the cells.

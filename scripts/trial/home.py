@@ -317,7 +317,10 @@ class Home:
 
     def act(self, **what):
         """What a screen could send. Good for getting somewhere, not for showing that a screen can."""
-        return json.loads(self.ask("/v1/home/act", json.dumps(what)))
+        answer = json.loads(self.ask("/v1/home/act", json.dumps(what)))
+        if answer["result"] == "refused":
+            raise Miss(f"Vapor refuses {what}: {answer['say']}")
+        return answer
 
     def start_session(self, prompt, model, effort="high", folder="work"):
         """Starts a session without the prompt line, and returns its ID."""

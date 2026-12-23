@@ -1,0 +1,698 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What the person's terminal sends on its way to the client, and which of it is typing.
+//!
+//! The mouse, the wheel, the window's focus, and the terminal's answers to the client come
+//! the same way as the keys. A look at the pane must not call off a move or a wait, so
+//! each check says whether it asks for keys alone, or also for the pointer.
+
+use super::*;
+use vapor_vt::{InputJoiner, TerminalInput, terminal_inputs};
+
+/// How long the rest of a split sequence may take, also over a slow connection. A person
+/// can't press Escape and the next key within it.
+const SPLIT: Duration = Duration::from_millis(50);
+
+/// What has come in, and how much of it the client has got. A read counts before its bytes
+/// go anywhere, so a check under the writer lock can't miss a key, even while an earlier
+/// write stalls. A write that fails never counts as arrived.
+#[derive(Default)]
+pub(super) struct InputProgress {
+    counts: Mutex<InputCounts>,
+    /// Told about each read.
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct InputCounts {
+    /// Reads that hold this kind of input or a stronger one, by [`TerminalInput`].
+    read: [u64; 3],
+    flushed: [u64; 3],
+    /// When the last of them came, in milliseconds since the router started, or zero.
+    last_ms: [u64; 3],
+    joiner: InputJoiner,
+    /// When the sequence came whose rest is missing.
+    split_at: Option<Instant>,
+    /// The read of keys that last submitted a draft. That starts a new turn even if the
+    /// client refuses it without showing a spinner.
+    submitted: u64,
+}
+
+/// One read. Its bytes go to the client at once. Only what they mean waits for the rest of
+/// a split sequence, so that half a mouse report doesn't pass for a key.
+pub(super) struct HostInput {
+    bytes: Vec<u8>,
+    /// All parts that are whole with this read, and the strongest kind among them.
+    whole: Vec<u8>,
+    kind: TerminalInput,
+}
+
+impl HostInput {
+    fn new(bytes: Vec<u8>, whole: Vec<u8>) -> Self {
+        let kind = terminal_inputs(&whole).map(|(kind, _)| kind).max();
+        Self {
+            bytes,
+            whole,
+            kind: kind.unwrap_or(TerminalInput::Report),
+        }
+    }
+
+    fn count(&self, reads: &mut [u64; 3]) {
+        if !self.bytes.is_empty() || !self.whole.is_empty() {
+            reads[..=self.kind as usize]
+                .iter_mut()
+                .for_each(|n| *n += 1);
+        }
+    }
+}
+
+impl InputCounts {
+    fn take(&mut self, bytes: &[u8]) -> HostInput {
+        let whole = self.joiner.push(bytes);
+        self.split_at = self.joiner.waits().then(Instant::now);
+        let input = HostInput::new(bytes.to_vec(), whole);
+        input.count(&mut self.read);
+        input
+    }
+
+    /// What waited for its rest was a key, such as Escape. The client has got that already.
+    fn give_up(&mut self) -> HostInput {
+        let input = HostInput::new(Vec::new(), self.joiner.give_up());
+        input.count(&mut self.read);
+        input
+    }
+}
+
+impl InputProgress {
+    fn counts(&self) -> std::sync::MutexGuard<'_, InputCounts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts a read and queues it in one step, so that the worker can't give up on half a
+    /// sequence before it has that half. False once nobody takes reads any more.
+    fn queue(&self, bytes: &[u8], queue: &mpsc::Sender<HostInput>) -> bool {
+        let mut counts = self.counts();
+        let key = (!counts.joiner.goes_on(bytes)).then(|| counts.give_up());
+        let mut inputs = key.into_iter().chain([counts.take(bytes)]);
+        let queued = inputs.all(|input| queue.send(input).is_ok());
+        self.arrived.notify_all();
+        queued
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe(&self, bytes: &[u8]) -> HostInput {
+        let input = self.counts().take(bytes);
+        self.arrived.notify_all();
+        input
+    }
+
+    /// As if the last key had come long ago.
+    #[cfg(test)]
+    pub(super) fn typed_long_ago(&self) {
+        self.counts().last_ms = [0; 3];
+    }
+
+    /// The rest of the sequence that came at `split` never arrived.
+    fn give_up(&self, split: Instant) -> Option<HostInput> {
+        let mut counts = self.counts();
+        counts.split_at.take_if(|at| *at == split)?;
+        let input = counts.give_up();
+        self.arrived.notify_all();
+        Some(input)
+    }
+
+    /// Whether nothing of this kind came after the reads that `generation` counts. Half a
+    /// sequence can be a key or a look at the pane, so this waits until that is known.
+    pub(super) fn current(&self, kind: TerminalInput, generation: u64) -> bool {
+        let mut counts = self.counts();
+        while counts.read[kind as usize] == generation {
+            let Some(split) = counts.split_at else {
+                return true;
+            };
+            let left = SPLIT.saturating_sub(split.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            let waited = self.arrived.wait_timeout(counts, left);
+            counts = waited.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        false
+    }
+
+    pub(super) fn submitted(&self) -> u64 {
+        self.counts().submitted
+    }
+}
+
+/// Only the reader publishes input. One worker drains the queue in order.
+pub(super) struct HostInputQueue {
+    pub(super) progress: Arc<InputProgress>,
+    pub(super) receiver: mpsc::Receiver<HostInput>,
+}
+
+impl HostInputQueue {
+    /// Runs `source` on a thread of its own. It passes on each read, until that returns false.
+    pub(super) fn read_from(source: impl FnOnce(&dyn Fn(&[u8]) -> bool) + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let progress = Arc::<InputProgress>::default();
+        let reads = Arc::clone(&progress);
+        std::thread::spawn(move || source(&|bytes| reads.queue(bytes, &sender)));
+        Self { progress, receiver }
+    }
+
+    /// The next read, or the key that half a sequence turned out to be.
+    pub(super) fn next(&self) -> Option<HostInput> {
+        loop {
+            let split = self.progress.counts().split_at;
+            let Some(split) = split else {
+                return self.receiver.recv().ok();
+            };
+            let left = SPLIT.saturating_sub(split.elapsed());
+            let next = self.receiver.recv_timeout(left).ok();
+            if let Some(input) = next.or_else(|| self.progress.give_up(split)) {
+                return Some(input);
+            }
+        }
+    }
+}
+
+/// Routes host keystrokes straight to whichever child PTY is active, so typing never waits
+/// on the session loop's output poll, and remembers when a person last typed.
+#[derive(Clone)]
+pub(super) struct InputRouter {
+    pub(super) target: Arc<Mutex<SharedPtyWriter>>,
+    started: Instant,
+    pub(super) input: Arc<InputProgress>,
+    /// Enters by which the person submitted a new turn ([`TurnKeys`]).
+    enters: Arc<AtomicU64>,
+    /// Submitted `/new` slash commands from the person.
+    new_resets: Arc<AtomicU64>,
+    /// Submitted `/clear` slash commands from the person.
+    clear_resets: Arc<AtomicU64>,
+    /// What the person's keys have drafted since the last submit.
+    pub(super) keys: Arc<Mutex<TurnKeys>>,
+    /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
+    at_limit: Arc<AtomicBool>,
+    /// Whether the client shows a question in place of its editor, set by the loop.
+    pub(super) asks: Arc<AtomicBool>,
+}
+
+/// Result of scanning a chunk of host keystrokes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TurnKeysRead {
+    pub(super) submits: u64,
+    new_resets: u64,
+    clear_resets: u64,
+}
+
+/// Reads the person's keys for the one thing the limit latch needs: whether an Enter
+/// submits a new turn.
+///
+/// An Enter submits a new turn only when all three hold:
+/// - the screen is not a limit screen or limit picker of either client (an Enter there
+///   answers the picker, or does nothing);
+/// - something was typed or pasted since the latch was set or the last submit, so a draft
+///   exists (an Enter on an empty editor sends nothing);
+/// - the Enter is not inside a bracketed paste (a newline in pasted text is part of the
+///   draft).
+///
+/// Arrow keys, function keys, and other escape sequences draft nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TurnKeys {
+    pub(super) drafted: bool,
+    in_paste: bool,
+    /// Single-line ASCII draft buffer for recognizing `/new` and `/clear` submits.
+    line: [u8; 16],
+    line_len: u8,
+    line_dirty: bool,
+    /// A single printable key can answer a menu without Enter. Only a key
+    /// read alone at an empty editor can qualify.
+    pub(super) lone_letter: Option<u8>,
+    pub(super) lone_enter: bool,
+}
+
+impl TurnKeys {
+    fn clear_line(&mut self) {
+        self.line_len = 0;
+        self.line_dirty = false;
+        self.lone_letter = None;
+    }
+
+    fn push_line_byte(&mut self, b: u8) {
+        if self.in_paste {
+            self.line_dirty = true;
+            return;
+        }
+        if self.line_dirty {
+            return;
+        }
+        let len = usize::from(self.line_len);
+        if len < self.line.len() {
+            self.line[len] = b;
+            self.line_len += 1;
+        } else {
+            self.line_dirty = true;
+        }
+    }
+
+    fn classify_reset(&self) -> (u64, u64) {
+        if self.line_dirty {
+            return (0, 0);
+        }
+        let raw = &self.line[..usize::from(self.line_len)];
+        let trimmed = raw
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .and_then(|start| {
+                raw.iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map(|end| &raw[start..=end])
+            })
+            .unwrap_or(&[]);
+        match trimmed {
+            b"/new" => (1, 0),
+            b"/clear" => (0, 1),
+            _ => (0, 0),
+        }
+    }
+
+    /// Reads whole parts of input and returns how many Enters among the keys submitted a
+    /// turn or an in-place conversation reset (`/new` or `/clear`). A digit that answers a
+    /// question of the client never reaches the editor, so it drafts nothing.
+    pub(super) fn read(&mut self, input: &[u8], at_limit: bool, asks: bool) -> TurnKeysRead {
+        let mut keys = terminal_inputs(input)
+            .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part));
+        let mut out = TurnKeysRead::default();
+        // The mouse alone doesn't take back the key before it.
+        if let Some(key) = keys.next() {
+            let alone = keys.next().is_none() && !self.drafted && !self.in_paste;
+            self.lone_enter = alone && matches!(key, b"\r" | b"\n");
+            self.lone_letter = match key {
+                [key @ b'a'..=b'z'] if alone && !self.line_dirty => Some(*key),
+                _ => None,
+            };
+            if asks && alone && matches!(key, [b'0'..=b'9']) {
+                return out;
+            }
+        }
+        for (kind, part) in terminal_inputs(input) {
+            match part {
+                _ if kind == TerminalInput::Report => {}
+                // Moving the mouse or its wheel leaves the cursor where it is in the draft.
+                // A click can move it.
+                [0x1b, b'[', b'<', b'3'..=b'9', b'0'..=b'9', ..] => {}
+                b"\x1b[200~" => {
+                    self.in_paste = true;
+                    self.line_dirty = true;
+                }
+                b"\x1b[201~" => self.in_paste = false,
+                // Escape to interrupt a turn, and then `/new` or `/clear`, can arrive
+                // together.
+                [0x1b, b'/'] => {
+                    self.drafted = true;
+                    self.push_line_byte(b'/');
+                }
+                [0x1b, ..] => self.line_dirty |= self.line_len > 0,
+                text => {
+                    for &b in text {
+                        self.read_text(b, at_limit, &mut out);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn read_text(&mut self, b: u8, at_limit: bool, out: &mut TurnKeysRead) {
+        match b {
+            b'\r' | b'\n' if self.in_paste => {
+                self.drafted = true;
+                self.line_dirty = true;
+            }
+            b'\r' | b'\n' => {
+                if self.drafted && !at_limit {
+                    out.submits += 1;
+                    let (new_reset, clear_reset) = self.classify_reset();
+                    out.new_resets += new_reset;
+                    out.clear_resets += clear_reset;
+                }
+                self.drafted = false;
+                self.clear_line();
+            }
+            0x03 | 0x15 if !self.in_paste => {
+                self.drafted = false;
+                self.clear_line();
+            }
+            0x7f | 0x08 if !self.in_paste => {
+                if !self.line_dirty && self.line_len > 0 {
+                    self.line_len -= 1;
+                    self.drafted = self.line_len != 0;
+                }
+            }
+            0x20..=0x7e => {
+                self.drafted = true;
+                self.push_line_byte(b);
+            }
+            0x80..=0xff | b'\t' => {
+                self.drafted = true;
+                self.line_dirty = true;
+            }
+            _ => self.line_dirty |= self.line_len > 0,
+        }
+    }
+}
+
+/// What had come from the terminal when a screen was read. A key or click after that can
+/// change the client's choice before the client draws it.
+#[derive(Clone, Copy)]
+pub(super) struct MenuSelection<'a> {
+    pub(super) router: &'a InputRouter,
+    /// The weakest kind of input that counts.
+    kind: TerminalInput,
+    /// Input that reached the child before this frame.
+    pub(super) generation: u64,
+    /// Keys already read before display cannot answer a new request.
+    pub(super) read: u64,
+}
+
+impl MenuSelection<'_> {
+    pub(super) fn current(self) -> bool {
+        self.router.input.current(self.kind, self.generation)
+    }
+
+    /// The worker may outlive the child. Keep only its input counters.
+    pub(super) fn while_current<P: Fn() -> bool>(self, pending: P) -> impl Fn() -> bool + use<P> {
+        let input = Arc::clone(&self.router.input);
+        let (kind, generation) = (self.kind, self.generation);
+        move || pending() && input.current(kind, generation)
+    }
+
+    /// Time since the last input that counts here, or `None` if there was none.
+    pub(super) fn since_last(self) -> Option<Duration> {
+        let at = self.router.input.counts().last_ms[self.kind as usize];
+        (at != 0).then(|| Duration::from_millis(self.router.now_ms().saturating_sub(at)))
+    }
+}
+
+impl InputRouter {
+    #[cfg(test)]
+    pub(super) fn new(target: SharedPtyWriter) -> Self {
+        Self::with_input(target, Arc::default())
+    }
+
+    pub(super) fn with_input(target: SharedPtyWriter, input: Arc<InputProgress>) -> Self {
+        Self {
+            target: Arc::new(Mutex::new(target)),
+            started: Instant::now(),
+            input,
+            enters: Arc::default(),
+            new_resets: Arc::default(),
+            clear_resets: Arc::default(),
+            keys: Arc::default(),
+            at_limit: Arc::default(),
+            asks: Arc::default(),
+        }
+    }
+
+    /// Number of conversation-reset commands submitted by the person for `provider`.
+    pub(super) fn conversation_resets(&self, provider: ProviderKind) -> u64 {
+        match provider {
+            ProviderKind::Claude => self.clear_resets.load(Ordering::Relaxed),
+            ProviderKind::Codex | ProviderKind::Antigravity => {
+                self.new_resets.load(Ordering::Relaxed)
+            }
+        }
+    }
+
+    /// Records whether the screen just read is a limit screen or a limit picker.
+    pub(super) fn set_at_limit(&self, at_limit: bool) {
+        self.at_limit.store(at_limit, Ordering::Relaxed);
+    }
+
+    /// A frame or automated send can retire only the draft it observed. A
+    /// keystroke arriving after that observation belongs to the next draft.
+    pub(super) fn forget_draft_at(&self, generation: u64) {
+        if let Ok(mut keys) = self.keys.lock()
+            && self.input_current(generation)
+        {
+            keys.drafted = false;
+            keys.clear_line();
+        }
+    }
+
+    /// Whether the person has typed text or pasted lines since the last submitted turn.
+    pub(super) fn has_draft(&self) -> bool {
+        self.keys.lock().is_ok_and(|keys| keys.drafted)
+    }
+
+    /// Antigravity leaves its live editor under the refusal. The client can
+    /// read keys before painting them, even a paste marker without its body.
+    pub(super) fn can_leave_limit(&self, provider: ProviderKind) -> bool {
+        provider != ProviderKind::Antigravity
+            || self
+                .keys
+                .lock()
+                .is_ok_and(|keys| !keys.drafted && !keys.in_paste)
+    }
+
+    /// A read after which nothing else comes for a while.
+    #[cfg(test)]
+    pub(super) fn forward(&self, bytes: &[u8]) {
+        self.forward_observed(self.input.observe(bytes));
+        let split = self.input.counts().split_at;
+        if let Some(key) = split.and_then(|at| self.input.give_up(at)) {
+            self.forward_observed(key);
+        }
+    }
+
+    pub(super) fn forward_observed(&self, input: HostInput) {
+        let mut submitted = false;
+        if let Ok(mut keys) = self.keys.lock() {
+            let at_limit = self.at_limit.load(Ordering::Relaxed);
+            let read = keys.read(&input.whole, at_limit, self.asks.load(Ordering::Relaxed));
+            submitted = read.submits > 0 && matches!(input.whole.last(), Some(b'\r' | b'\n'));
+            self.enters.fetch_add(read.submits, Ordering::Relaxed);
+            self.new_resets
+                .fetch_add(read.new_resets, Ordering::Relaxed);
+            self.clear_resets
+                .fetch_add(read.clear_resets, Ordering::Relaxed);
+        }
+        let now = self.now_ms().max(1);
+        self.input.counts().last_ms[..=input.kind as usize].fill(now);
+        let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
+            return;
+        };
+        if let Ok(mut writer) = target.lock()
+            && writer.write_all(&input.bytes).is_ok()
+            && writer.flush().is_ok()
+        {
+            // The PTY reader verifies delivery and the previous screen.
+            let mut counts = self.input.counts();
+            input.count(&mut counts.flushed);
+            if submitted {
+                counts.submitted = counts.flushed[TerminalInput::Keys as usize];
+            }
+        }
+    }
+
+    fn seen(&self, kind: TerminalInput) -> MenuSelection<'_> {
+        let counts = self.input.counts();
+        MenuSelection {
+            router: self,
+            kind,
+            generation: counts.flushed[kind as usize],
+            read: counts.read[kind as usize],
+        }
+    }
+
+    /// The person's keys. A look at the pane changes nothing here.
+    pub(super) fn typing(&self) -> MenuSelection<'_> {
+        self.seen(TerminalInput::Keys)
+    }
+
+    /// All that can change the choice in a menu: the keys and the pointer.
+    pub(super) fn selection(&self) -> MenuSelection<'_> {
+        self.seen(TerminalInput::Pointer)
+    }
+
+    /// Every byte, also what the terminal sent by itself.
+    pub(super) fn arrived(&self) -> MenuSelection<'_> {
+        self.seen(TerminalInput::Report)
+    }
+
+    pub(super) fn input_generation(&self) -> u64 {
+        self.typing().generation
+    }
+
+    pub(super) fn input_current(&self, observed: u64) -> bool {
+        self.input.current(TerminalInput::Keys, observed)
+    }
+
+    /// How many times a person has pressed Enter in the session.
+    pub(super) fn enters(&self) -> u64 {
+        self.enters.load(Ordering::Relaxed)
+    }
+
+    /// Time since a person last typed into the session, or `None` if they never have.
+    pub(super) fn since_last_typed(&self) -> Option<Duration> {
+        self.typing().since_last()
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window's focus, the mouse, the wheel, and the terminal's answers to the client.
+    const LOOKS: [&[u8]; 8] = [
+        b"\x1b[I",
+        b"\x1b[O",
+        b"\x1b[24;1R",
+        b"\x1b]11;rgb:ffff/ffff/ffff\x07",
+        b"\x1b[<35;10;5M",
+        b"\x1b[<64;10;5M",
+        b"\x1b[<0;9;8M",
+        b"\x1b[<0;9;8m",
+    ];
+
+    fn router() -> InputRouter {
+        InputRouter::new(Arc::new(Mutex::new(Box::new(io::sink()))))
+    }
+
+    #[test]
+    fn a_look_at_the_pane_is_not_typing() {
+        for look in LOOKS {
+            let router = router();
+            router.forward(b"a draft");
+            let (typed, menu, all) = (router.typing(), router.selection(), router.arrived());
+            router.forward(look);
+            assert!(typed.current(), "{look:?}");
+            assert_eq!(menu.current(), !look.starts_with(b"\x1b[<"), "{look:?}");
+            assert!(!all.current(), "{look:?}");
+            assert_eq!(router.input_generation(), typed.generation);
+
+            // A key counts before it is written, and nothing after it hides it.
+            let key = router.input.observe(b"x");
+            assert!(!typed.current(), "{look:?}");
+            router.forward_observed(key);
+            router.forward(look);
+            assert!(!typed.current() && !menu.current(), "{look:?}");
+            router.forward(&[look, &b"\r"[..], look].concat());
+            assert_eq!(router.enters(), 1, "{look:?}");
+        }
+    }
+
+    #[test]
+    fn a_report_in_two_reads_is_one_report() {
+        for look in LOOKS {
+            for split in 1..look.len() {
+                let router = router();
+                let typed = router.typing();
+                for part in [&look[..split], &look[split..]] {
+                    router.forward_observed(router.input.observe(part));
+                }
+                assert!(typed.current(), "{look:?} at {split}");
+                assert!(!router.has_draft(), "{look:?} at {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_waits_until_half_a_sequence_is_whole() {
+        for (rest, untouched) in [(&b"[<35;10;5M"[..], true), (b"[B", false), (b"x", false)] {
+            let router = router();
+            let typed = router.typing();
+            router.forward_observed(router.input.observe(b"\x1b"));
+            // As if it had only just come, however slow this machine is.
+            router.input.counts().split_at = Some(Instant::now() + Duration::from_secs(3600));
+            std::thread::scope(|scope| {
+                let check = scope.spawn(|| typed.current());
+                router.forward_observed(router.input.observe(rest));
+                assert_eq!(check.join().unwrap(), untouched, "{rest:?}");
+            });
+            assert_eq!(typed.current(), untouched, "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn an_escape_that_nothing_follows_is_a_key() {
+        struct Client(Arc<Mutex<Vec<u8>>>);
+        impl Write for Client {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let queue = HostInputQueue::read_from(|read| assert!(read(b"\x1b")));
+        let router = InputRouter::with_input(
+            Arc::new(Mutex::new(Box::new(Client(Arc::clone(&written))))),
+            Arc::clone(&queue.progress),
+        );
+        let typed = router.typing();
+        let first = queue.next().unwrap();
+        router.forward_observed(first);
+        assert_eq!(
+            *written.lock().unwrap(),
+            b"\x1b",
+            "it goes to the client at once"
+        );
+        assert_eq!(
+            router.input_generation(),
+            0,
+            "it can still be half a report"
+        );
+        while let Some(read) = queue.next() {
+            router.forward_observed(read);
+        }
+        assert!(!typed.current());
+        assert_eq!(*written.lock().unwrap(), b"\x1b", "and only once");
+        assert!(router.typing().current());
+    }
+
+    #[test]
+    fn a_key_in_two_reads_is_one_key() {
+        for (reads, enters) in [
+            (vec![&b"\x1b"[..], b"2\r"], 1),  // Escape, and then a draft
+            (vec![&b"\x1b2\r"[..]], 0),       // Alt and a digit
+            (vec![&b"\x1b"[..], b"[B\r"], 0), // an arrow
+            (vec![&b"\x1b[200~two\r\x1b"[..], b"[201~\r"], 1), // a paste
+        ] {
+            let sent = reads.clone();
+            let queue = HostInputQueue::read_from(move |read| {
+                assert!(sent.iter().all(|bytes| read(bytes)));
+            });
+            let router = InputRouter {
+                input: Arc::clone(&queue.progress),
+                ..router()
+            };
+            while let Some(read) = queue.next() {
+                router.forward_observed(read);
+            }
+            assert_eq!(router.enters(), enters, "{reads:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_click_can_move_the_cursor_in_a_draft() {
+        for (pointer, drafted) in [
+            (&b"\x1b[<35;10;5M"[..], false),
+            (b"\x1b[<64;10;5M", false),
+            (b"\x1b[<0;9;8M", true),
+            (b"\x1b[M !\xf0", true),
+        ] {
+            let router = router();
+            router.forward(b"x");
+            router.forward(pointer);
+            router.forward(b"\x7f");
+            assert_eq!(router.has_draft(), drafted, "{pointer:?}");
+        }
+    }
+}

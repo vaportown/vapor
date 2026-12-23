@@ -16,7 +16,7 @@ pub mod osc7501;
 mod rows;
 pub mod samples;
 pub mod screen;
-mod terminal_replies;
+mod terminal_input;
 
 pub use account_copy::{
     AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
@@ -51,4 +51,4 @@ pub use osc7501::{
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
 pub use screen::VtScreen;
-pub use terminal_replies::handoff_replies_only;
+pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};

@@ -16,11 +16,21 @@
 //! - A menu gets one attempt. When that fails, the request stays in the terminal.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use super::readings::{self, Decision};
 use tokio::sync::watch;
+use vapor_core::approval::needs_care;
 use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Took};
 use vapor_vt::{ApprovalRequest, FolderStep};
+
+/// The longest that the fixed rules keep a menu from the person.
+const RULES: Duration = Duration::from_secs(1);
+const TOO_LONG: &str = "It is too long for Vapor's fixed rules.";
+/// The person sees twelve words. More of a judge's could only make a report too large.
+const MAX_WHY: usize = 300;
 
 /// What the session loop and the task that talks to the daemon share.
 #[derive(Clone)]
@@ -29,7 +39,7 @@ pub(crate) struct Answers(watch::Sender<Exchange>);
 #[derive(Default)]
 pub(crate) struct Exchange {
     /// The menu on screen, while the person can answer it.
-    pub(crate) menu: Option<Arc<Menu>>,
+    pub(crate) menu: Option<Arc<Offer>>,
     /// Keep the deadline through redraws and every pointer move.
     answer: Option<Answer>,
     /// What came of the last answer, until the daemon knows.
@@ -38,22 +48,92 @@ pub(crate) struct Exchange {
     last_id: u64,
 }
 
+/// A menu that the person can answer, and why it is theirs.
+pub(crate) struct Offer {
+    pub(crate) id: u64,
+    pub(super) request: ApprovalRequest,
+    cwd: String,
+    /// What Vapor's own review said about it.
+    why: Option<String>,
+}
+
+impl Offer {
+    /// The menu as the daemon gets it. The fixed rules read every word of the request, and
+    /// look some up on the disk, so they never run on the terminal's thread.
+    pub(crate) async fn menu(self: Arc<Self>, answers: Answers, home: Option<String>) -> Menu {
+        let offer = Arc::clone(&self);
+        let started = Instant::now();
+        let rules = tokio::task::spawn_blocking(move || {
+            offer.rules(home.as_deref(), || {
+                started.elapsed() < RULES && answers.offers(offer.id)
+            })
+        });
+        let decision = tokio::time::timeout(RULES, rules).await;
+        self.explained(decision.ok().and_then(Result::ok).flatten())
+    }
+
+    fn rules(&self, home: Option<&str>, current: impl Fn() -> bool) -> Option<Decision> {
+        let branch = super::checked_out_branch(Path::new(&self.cwd));
+        readings::decide(
+            &self.request,
+            &self.cwd,
+            home,
+            branch.as_deref(),
+            None,
+            current,
+        )
+    }
+
+    fn explained(&self, rules: Option<Decision>) -> Menu {
+        let (held, care) = match rules {
+            // It names the risk, whoever left the request to the person.
+            Some(Decision::Block(reason)) => (Some(reason.to_owned()), needs_care(reason)),
+            Some(_) => (self.why.clone(), false),
+            None => (Some(TOO_LONG.to_owned()), true),
+        };
+        let shown = self.request.shown.clone();
+        Menu {
+            id: self.id,
+            detail: shown.as_ref().and_then(|shown| shown.detail.clone()),
+            text: shown.map(|shown| shown.text).unwrap_or_default(),
+            held,
+            care,
+        }
+    }
+}
+
 impl Default for Answers {
     fn default() -> Self {
         Self(watch::Sender::new(Exchange::default()))
     }
 }
 
-// The exchange holds the words of a request.
+// Both hold the words of a request.
 impl std::fmt::Debug for Answers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Answers").finish_non_exhaustive()
     }
 }
 
+impl std::fmt::Debug for Offer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Offer")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Answers {
     pub(crate) fn subscribe(&self) -> watch::Receiver<Exchange> {
         self.0.subscribe()
+    }
+
+    fn offers(&self, id: u64) -> bool {
+        self.0
+            .borrow()
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.id == id)
     }
 
     /// The person's answer. One to a menu that has left the screen is refused at once.
@@ -87,10 +167,17 @@ impl Answers {
     }
 }
 
+/// Where a request runs, and what Vapor's own review said about it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Asked<'a> {
+    pub(super) cwd: &'a str,
+    pub(super) why: Option<&'a str>,
+}
+
 /// What the screen shows of a menu on one pass of the session loop.
 pub(super) enum Seen<'a> {
     /// This request, whole and settled, and nobody has used its menu.
-    Menu(&'a ApprovalRequest),
+    Menu(&'a ApprovalRequest, Asked<'a>),
     /// The screen is being drawn. The menu may still be there.
     Unsure,
     /// Nothing that the person can answer from outside the terminal.
@@ -101,7 +188,7 @@ pub(super) enum Seen<'a> {
 #[derive(Debug, Default)]
 pub(super) struct Offers {
     answers: Answers,
-    offered: Option<(u64, ApprovalRequest)>,
+    offered: Option<Arc<Offer>>,
     press: Option<Press>,
     /// The menu that had its attempt.
     spent: Option<ApprovalRequest>,
@@ -146,21 +233,21 @@ impl Offers {
         if self.press.is_some() && !self.current(now) {
             return None;
         }
-        let menu = match seen {
-            Seen::Menu(menu) => menu,
+        let (menu, asked) = match seen {
+            Seen::Menu(menu, asked) => (menu, asked),
             Seen::Unsure => return None,
             Seen::Gone => {
                 self.withdraw();
                 return None;
             }
         };
-        let Some((_, offered)) = &self.offered else {
-            self.offer(menu);
+        let Some(offered) = &self.offered else {
+            self.offer(menu, asked);
             return None;
         };
-        if !offered.same_menu(menu) {
+        if !offered.request.same_menu(menu) {
             self.close(false);
-            self.offer(menu);
+            self.offer(menu, asked);
             return None;
         }
         let press = self.press.as_mut()?;
@@ -183,13 +270,13 @@ impl Offers {
     }
 
     fn current(&mut self, now: impl FnOnce() -> Option<u64>) -> bool {
-        let (Some((id, _)), Some(press)) = (&self.offered, &self.press) else {
+        let (Some(offered), Some(press)) = (&self.offered, &self.press) else {
             return false;
         };
         let current = {
             let exchange = self.answers.0.borrow();
-            press.answer.id == *id
-                && exchange.last_id == *id
+            press.answer.id == offered.id
+                && exchange.last_id == offered.id
                 && exchange.answer == Some(press.answer)
                 && press.answer.current(now())
         };
@@ -233,35 +320,37 @@ impl Offers {
         self.spent = None;
     }
 
-    fn offer(&mut self, menu: &ApprovalRequest) {
+    fn offer(&mut self, menu: &ApprovalRequest, asked: Asked<'_>) {
         if self.spent.as_ref().is_some_and(|had| had.same_menu(menu)) {
             return;
         }
         self.spent = None;
-        let Some(shown) = menu.shown.as_ref().filter(|shown| {
+        let fits = menu.shown.as_ref().is_some_and(|shown| {
             let detail = shown.detail.as_deref().map_or(0, str::len);
-            menu.choice_count > 1
-                && menu.once_choice() == Some(menu.selected)
-                && shown.text.len() + detail <= MAX_TEXT
-        }) else {
+            shown.text.len() + detail <= MAX_TEXT
+        });
+        if !fits || menu.choice_count < 2 || menu.once_choice() != Some(menu.selected) {
             return;
-        };
+        }
         self.answers.0.send_modify(|now| {
             now.last_id += 1;
-            now.menu = Some(Arc::new(Menu {
+            let offer = Arc::new(Offer {
                 id: now.last_id,
-                text: shown.text.clone(),
-                detail: shown.detail.clone(),
-            }));
-            self.offered = Some((now.last_id, menu.clone()));
+                request: menu.clone(),
+                cwd: asked.cwd.to_owned(),
+                why: asked.why.map(|why| why.chars().take(MAX_WHY).collect()),
+            });
+            now.menu = Some(Arc::clone(&offer));
+            self.offered = Some(offer);
         });
     }
 
     fn close(&mut self, pressed: bool) {
         let press = self.press.take();
-        let Some((id, menu)) = self.offered.take() else {
+        let Some(offered) = self.offered.take() else {
             return;
         };
+        let id = offered.id;
         self.answers.0.send_modify(|now| {
             now.menu = None;
             if now.answer.take().is_some() {
@@ -269,14 +358,14 @@ impl Offers {
             }
         });
         if press.is_some() {
-            self.spent = Some(menu);
+            self.spent = Some(offered.request.clone());
         }
     }
 }
 
 impl super::Approver {
     pub(crate) fn offered_menu(&self) -> Option<&ApprovalRequest> {
-        self.offers.offered.as_ref().map(|(_, menu)| menu)
+        self.offers.offered.as_ref().map(|offer| &offer.request)
     }
 
     pub(crate) fn withdraw_offer(&mut self) {
@@ -575,8 +664,7 @@ mod tests {
                     panic!("seed {}: an offer with no menu on screen", self.seed)
                 };
                 assert!(!self.used, "seed {}", self.seed);
-                let shown = drawn.shown.as_ref().unwrap();
-                assert_eq!((&menu.text, &menu.detail), (&shown.text, &shown.detail));
+                assert_eq!(menu.request.shown, drawn.shown);
                 self.offered.insert(menu.id, unpointed(drawn));
             }
             if let Some(key) = key {
@@ -776,6 +864,11 @@ mod tests {
     fn a_menu_that_vapor_reviews_is_offered_once_vapor_leaves_it_to_the_person() {
         let mut world = World::asking(ApprovalMode::Auto, menu("cargo test", None, 3));
         assert_eq!(world.offer(), None);
+        judge_asks(&mut world, "Ask first.");
+        assert!(world.offer().is_some());
+    }
+
+    fn judge_asks(world: &mut World, rationale: &str) {
         let id = world.approver.current_record().unwrap().approval_id.clone();
         let judge = ApprovalJudge {
             provider: ProviderKind::Claude,
@@ -783,14 +876,59 @@ mod tests {
             account_id: AccountId("claude:home".into()),
         };
         let verdict = Verdict::Escalate {
-            rationale: "Ask first.".into(),
+            rationale: rationale.into(),
         };
         world
             .approver
             .judged(&id, Ok((verdict, judge)), 1_001)
             .unwrap();
         world.pass(Glitch::None);
-        assert!(world.offer().is_some());
+    }
+
+    #[test]
+    fn a_menu_says_why_it_is_left_to_the_person() {
+        let told = |world: &World| {
+            let offer = world.answers.0.borrow().menu.clone().unwrap();
+            let menu = offer.explained(offer.rules(Some("/Users/me"), || true));
+            assert_eq!(
+                Some(&menu.text),
+                offer.request.shown.as_ref().map(|s| &s.text)
+            );
+            (menu.held, menu.care)
+        };
+        // The fixed rules name the risk, also while Vapor approves nothing.
+        for (command, says, care) in [
+            (
+                "rm -rf ~/Documents",
+                Some("outside the working folder"),
+                true,
+            ),
+            ("git push --force origin main", Some("remote branch"), false),
+            ("cargo test", None, false),
+        ] {
+            let world = World::asking(ApprovalMode::Off, menu(command, None, 3));
+            let (held, needs_care) = told(&world);
+            assert_eq!(held.is_some(), says.is_some(), "{command}");
+            assert!(
+                says.is_none_or(|says| held.unwrap().contains(says)),
+                "{command}"
+            );
+            assert_eq!(needs_care, care, "{command}");
+        }
+
+        // Otherwise the judge's own words do.
+        let mut world = World::asking(ApprovalMode::Auto, menu("cargo test", None, 3));
+        judge_asks(&mut world, "It publishes a package.");
+        assert_eq!(
+            told(&world),
+            (Some("It publishes a package.".into()), false)
+        );
+
+        // Rules that never finished prove nothing about a request.
+        let offer = world.answers.0.borrow().menu.clone().unwrap();
+        assert!(offer.rules(None, || false).is_none());
+        let menu = offer.explained(None);
+        assert_eq!((menu.held.as_deref(), menu.care), (Some(TOO_LONG), true));
     }
 
     // [queue.changed]
@@ -836,18 +974,24 @@ mod tests {
         let mut offers = Offers::new(answers.clone());
         let request = menu("cargo test", None, 3);
         let at = || Some(100);
-        assert_eq!(offers.step(at, Seen::Menu(&request)), None);
+        assert_eq!(
+            offers.step(at, Seen::Menu(&request, Asked::default())),
+            None
+        );
         let id = reports.borrow().menu.as_ref().unwrap().id;
         let answer = Answer::new(id, true, 100);
         answers.give(answer);
         assert_eq!(
-            offers.step(at, Seen::Menu(&request)),
+            offers.step(at, Seen::Menu(&request, Asked::default())),
             Some(FolderStep::Confirm)
         );
         assert!(offers.written(Ok(true)));
         answers.give(answer);
         assert_eq!(reports.borrow().took, Some(Took { id, pressed: true }));
-        assert_eq!(offers.step(at, Seen::Menu(&request)), None);
+        assert_eq!(
+            offers.step(at, Seen::Menu(&request, Asked::default())),
+            None
+        );
     }
 
     #[test]
