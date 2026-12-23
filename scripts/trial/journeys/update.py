@@ -159,6 +159,8 @@ def other_sessions(home):
     me.act_old("/v1/dispatch", prompt="Say goodbye", cwd=str(home.root / "work"), provider="claude")
     over = Session("over", None, home.client("Say goodbye", 40))
     talk = me.client(over)["id"]
+    # 0.7.85 writes the title on its tab within half a minute. Without that, the new version calls it `say-goodbye` (finding 39).
+    until(lambda: '"Say goodbye"' in json.dumps(home.app.tree()), "0.7.85 doesn't write the title on the tab", 45)
     server_pid = int(until(lambda: ended(home, server), "the program in the background doesn't start")[0][1])
     me.over(over)
     full = me.session("full", "Fix the upload")
