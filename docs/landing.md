@@ -25,6 +25,8 @@ Each session registers for itself. If two sessions request a merge of the same p
 
 Use `vapor land --cancel` to stop watching in this session. Other callers keep their watches and merge requests. A merge already queued on GitHub can still go through. To cancel for everyone, run `vapor land --cancel <url>` from your own shell outside the session. Cancelling cannot undo a completed merge.
 
+When the last watch ends, Vapor checks the current commit and the GitHub event that enabled auto-merge. It asks GitHub to withdraw the request only if both match the reply Vapor saved. If the reply is missing or the request changed, check the pull request on GitHub. GitHub can still accept a change between the check and the withdrawal.
+
 To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
 
 ## Check a mission worker’s branch

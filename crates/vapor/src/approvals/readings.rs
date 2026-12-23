@@ -11,11 +11,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Decision {
     Block(&'static str),
     Allow(&'static str),
-    Review,
+    Review(Option<String>),
     Unavailable,
     Changed,
 }
@@ -71,7 +71,7 @@ pub(super) fn decide(
     }
     Some(match (fast, first) {
         (Some(_), Some(reason)) => Decision::Allow(reason),
-        _ => Decision::Review,
+        _ => Decision::Review(branch.map(str::to_owned)),
     })
 }
 
@@ -104,7 +104,7 @@ impl Worker {
             return check
                 .result
                 .get()
-                .copied()
+                .cloned()
                 .or_else(|| done.then_some(Decision::Unavailable));
         }
         // A replaced menu retires its worker at the next reading. Do not
@@ -134,8 +134,8 @@ impl Worker {
                         current,
                     )
                 {
-                    // A checkout during a long scan invalidates the fixed
-                    // rules for implicit targets. Keep both reads off the PTY.
+                    // The judge needs the same checkout throughout the scan.
+                    // Keep both reads off the PTY.
                     let decision = if checked_out_branch(Path::new(&cwd)) == branch {
                         decision
                     } else {

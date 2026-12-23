@@ -187,6 +187,20 @@ pub struct PrView {
     pub review: Option<ReviewBlock>,
 }
 
+impl PrView {
+    /// A push or a missing request ends our claim on the queued merge.
+    #[must_use]
+    pub fn still_queued(&self, sha: &str) -> bool {
+        self.state == PrState::Open && self.auto_merge && !sha.is_empty() && self.head_sha == sha
+    }
+
+    /// A person can replace the request even without pushing a new commit.
+    #[must_use]
+    pub fn can_recall(&self, sha: &str, saved: Option<&str>, current: Option<&str>) -> bool {
+        self.still_queued(sha) && saved.is_some_and(|id| !id.is_empty()) && saved == current
+    }
+}
+
 /// What the daemon learned since the last step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
