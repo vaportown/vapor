@@ -10,35 +10,24 @@ repository.workspace = true
 [features]
 # Socket peer identification for a local wrapper and its child commands.
 local-reply = ["dep:tokio"]
-# On-demand desktop host measurements, linked only by clients that read them.
-host-health = [
-    "dep:serde",
-    "windows-sys/Win32_System_LibraryLoader",
-    "windows-sys/Win32_System_Power",
-    "windows-sys/Win32_System_WindowsProgramming",
-]
 # The store selects the native SQLite implementation through this interface.
 sqlite = ["dep:rusqlite"]
 sqlite-backup = ["sqlite", "rusqlite/backup"]
-# The connection store: SecretBytes, the store trait, and reading a value without echo.
-secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
+# Secrets in memory, random bytes, and a login in the system's password store.
+secrets = ["dep:rand", "dep:zeroize"]
 # Handing a wrapped client's terminal to a newer copy of the wrapper across exec.
 pty-handover = ["dep:portable-pty", "dep:anyhow"]
 # One-shot desktop commands can remove their private files before terminating.
 termination-cleanup = ["dep:signal-hook"]
 # The terminal that a full-screen program draws in: keys, sizes, and signals in one wait.
 terminal = ["dep:signal-hook"]
-# Test builds only: the connection store is the in-memory one, and opening a platform
-# store panics. The daemon's dev-dependencies turn it on for every workspace test build.
+# For the dev-dependencies of the programs: a test never opens the system's password store.
 test-store = ["secrets"]
 
 [dependencies]
 tokio = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }
-base64 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 portable-pty = { workspace = true, optional = true }
 anyhow = { version = "1.0.105", optional = true }
@@ -81,9 +70,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
-base64 = { workspace = true }
 rand = { workspace = true }
-sha2 = { workspace = true }
 zeroize = { workspace = true }
 
 [build-dependencies]

@@ -14,10 +14,10 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
+use vapor_core::mission_routing::ModelFamily;
 use vapor_proto::{
     AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind, SessionId,
-    chapters::SummaryObservation, missions::WorkClass,
+    chapters::SummaryObservation,
 };
 use vapor_providers::{
     claude_usage::SummaryWindows,
@@ -221,7 +221,7 @@ async fn trail(path: &Path, command: &str, body: &Value) -> Option<Value> {
 
 async fn history_op<T: Send + 'static>(
     path: &Path,
-    work: impl FnOnce(SearchIndex) -> Result<T, vapor_search::SearchError> + Send + 'static,
+    work: impl FnOnce(SearchIndex) -> Result<T, String> + Send + 'static,
 ) -> Result<T, &'static str> {
     let path = path.to_owned();
     crate::blocking::run(move || work(SearchIndex::open_history(&path, true)?))
@@ -263,15 +263,11 @@ async fn source(
         v["action"] == "suppress"
     };
     if withdrawn {
-        let host = host.to_owned();
-        let batch = history::Batch {
-            session_id: grant.session_id.clone(),
-            project: None,
-            changes: vec![history::Change::Suppress {
-                exchange_id: grant.exchange_id.clone(),
-            }],
-        };
-        history_op(history, move |db| db.history_apply(&host, batch)).await?;
+        let (host, grant) = (host.to_owned(), grant.clone());
+        history_op(history, move |db| {
+            db.history_withhold(&host, &grant.session_id, &grant.exchange_id)
+        })
+        .await?;
         return Err("withheld");
     }
     if v["action"] != "ready" {
@@ -407,21 +403,8 @@ pub(crate) async fn qualified_helper(
         if fallback {
             return mission_routing::fallback_summary_routes(&home, &candidates, family);
         }
-        if family == ModelFamily::Sonnet {
-            return mission_routing::summary_routes(
-                &home,
-                &candidates,
-                mission_routing::SummaryCheck::Confirm,
-            );
-        }
-        let prefs = MissionRoutingPreferences::fixed_order(vec![family]);
-        mission_routing::resolve_for_admission(
-            &home,
-            &home,
-            WorkClass::Routine,
-            &candidates,
-            &prefs,
-        )
+        let check = mission_routing::SummaryCheck::Confirm;
+        mission_routing::summary_routes(&home, &candidates, check)
     })
     .await
     .ok()
@@ -1163,8 +1146,7 @@ impl Job<'_> {
             store
                 .with_summary_approval(&approval, DaemonState::now_secs(), || {
                     db.commit_digest(&host, &record, generation, prev, text)
-                })
-                .map_err(vapor_search::SearchError::Store)?
+                })?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })
         .await
@@ -1340,11 +1322,7 @@ impl Job<'_> {
                     (&m, &effort),
                     quote,
                     at,
-                    |host, session| {
-                        history
-                            .hold_summary_source(host, session)
-                            .map_err(|e| e.to_string())
-                    },
+                    |host, session| history.hold_summary_source(host, session),
                 )
             })
             .await

@@ -53,8 +53,8 @@ use vapor_store::landings::{
 };
 
 use crate::DaemonState;
+use crate::child::{Keep, ProcessOutput, Stopped, collect_output};
 use crate::inbox::Queued;
-use crate::plugins::{Keep, ProcessOutput, Stopped, collect_output};
 
 /// How long one `gh` call may take.
 const GH_SECS: u64 = 20;
@@ -3711,15 +3711,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_kept_from_its_end_holds_the_last_bytes_and_counts_the_rest() {
+    async fn output_past_its_limit_keeps_the_end_or_the_start() {
         let bytes: Vec<u8> = (0..100_000u32).map(|n| b'a' + (n % 26) as u8).collect();
-        let read =
-            |keep: u64| crate::plugins::read_stream(Some(&bytes[..]), Keep::Tail(keep), "stdout");
-        let (kept, dropped) = read(1_000).await.unwrap();
-        assert_eq!(kept, bytes[99_000..]);
-        assert_eq!(dropped, 99_000);
-        let (all, dropped) = read(200_000).await.unwrap();
-        assert_eq!((all.len(), dropped), (100_000, 0));
+        let read = |keep| crate::child::read_stream(Some(&bytes[..]), keep, "stdout");
+        assert_eq!(read(Keep::Tail(1_000)).await.unwrap(), bytes[99_000..]);
+        assert_eq!(read(Keep::Truncate(1_000)).await.unwrap(), bytes[..1_000]);
+        for keep in [Keep::Tail(200_000), Keep::Truncate(200_000)] {
+            assert_eq!(read(keep).await.unwrap(), bytes);
+        }
     }
 
     #[test]

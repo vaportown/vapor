@@ -334,16 +334,43 @@ async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     state.hold_tasks().upsert(task);
     let rex = fake.serve(json!([groups()[1]]), willing);
     until(&state, Rex::Connected).await;
-    // Rex keeps the program of a closed pane for a minute.
-    assert!(mission_receipts::claim(
-        &state.effective_home_dir(),
-        "one",
-        1234
-    ));
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::claim(&home, "one", 1234));
+    // Nothing waits for real when the clock stands still.
+    tokio::time::pause();
     let no = reopen(&state, "one", "key-2", None).await.unwrap_err();
     assert!(no.1.starts_with("This session is still closing."), "{no:?}");
     assert_eq!(ended(&state.get_task("one").unwrap()), Some(Ended::Closed));
     assert!(rex.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_just_closed_waits_for_its_program_to_end() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let mut task = working(&state);
+    let began = Instant::now();
+    // A session that runs keeps nobody waiting.
+    let_end(&state, "one").await;
+    task.facets.insert(ENDED.into(), json!(Ended::Closed));
+    state.hold_tasks().upsert(task);
+    let_end(&state, "one").await;
+    assert_eq!(began.elapsed(), Duration::ZERO);
+
+    let file = home.path().join(".local/state/vapor/starts/one");
+    let wrapper = fs::File::open(file).unwrap();
+    wrapper.lock().unwrap();
+    let ends = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        wrapper.unlock().unwrap();
+    };
+    tokio::join!(let_end(&state, "one"), ends);
+    let waited = began.elapsed();
+    assert!(
+        waited < CLOSING && waited >= Duration::from_secs(3),
+        "{waited:?}"
+    );
 }
 
 #[tokio::test]
@@ -404,6 +431,38 @@ async fn an_uncertain_start_is_settled_before_the_next_one() {
     let task = state.get_task("key").unwrap();
     assert_eq!(task.rex_block.as_deref(), Some("b-new"));
     assert!(mission_receipts::claim(&home, "key", 1));
+}
+
+#[tokio::test]
+async fn a_start_that_rex_never_answered_goes_on_with_the_next_connection() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), |ask| {
+        (ask["run"] == "group").then(|| willing(ask).unwrap())
+    });
+    until(&state, Rex::Connected).await;
+    let new = |key: &str| session(key, "Fix the build");
+    begin(&state, new("one")).await.unwrap();
+    assert_eq!(state.get_task("one").unwrap().rex_block, None);
+    // Rex has forgotten the key of this one.
+    let mut old = record(&state, "old".into(), new("old")).unwrap();
+    old.updated_at_secs = 1;
+    state.hold_tasks().upsert(old);
+
+    until(&state, Rex::Connecting).await;
+    let mut events = state.subscribe();
+    let rex = fake.serve(groups(), willing);
+    let task = |id: &str| state.get_task(id).unwrap();
+    while task("one").rex_block.is_none() || ended(&task("old")).is_none() {
+        events.recv().await.unwrap();
+    }
+    let asked = rex.lock().unwrap().clone();
+    let [open] = opens(&asked)[..] else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(open["key"], "one");
+    let home = state.effective_home_dir();
+    assert!(!mission_receipts::claim(&home, "old", 1), "it starts late");
 }
 
 #[test]

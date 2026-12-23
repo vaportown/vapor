@@ -597,6 +597,48 @@ fn linux_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
     collect_descendants(root_pid, &pairs)
 }
 
+/// Keeps every program that runs under this process there, also when the one that started it
+/// ends before it. Only Linux can. Call [`clear_orphans`] from time to time afterwards.
+pub fn adopt_orphans() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: this sets one flag of this process.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+
+/// Clears away the adopted programs that have ended. This process waits for its `clients`
+/// itself, and for its helpers, which it starts in its own terminal session.
+pub fn clear_orphans(clients: &[u32]) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut adopts: libc::c_int = 0;
+        // SAFETY: the kernel writes one integer.
+        unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut adopts, 0, 0, 0) };
+        if adopts == 0 {
+            return;
+        }
+        // SAFETY: getsid only looks a process up.
+        let session = |pid| unsafe { libc::getsid(pid) };
+        let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
+        for thread in threads.flatten() {
+            let children = std::fs::read_to_string(thread.path().join("children"));
+            for pid in children.unwrap_or_default().split_whitespace() {
+                let Ok(pid) = pid.parse::<libc::pid_t>() else {
+                    continue;
+                };
+                if clients.contains(&pid.cast_unsigned()) || session(pid) == session(0) {
+                    continue;
+                }
+                // SAFETY: this looks at one child, and takes only one that has ended.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = clients;
+}
+
 #[cfg(target_os = "macos")]
 mod macos_writers;
 
@@ -620,27 +662,6 @@ pub fn target() -> &'static str {
     };
     static TARGET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TARGET.get_or_init(|| format!("{}-{}-{env}", std::env::consts::ARCH, std::env::consts::OS))
-}
-
-/// The CPU time the calling thread has used. `None` where the platform does not report
-/// it, or the clock cannot be read.
-pub fn thread_cpu_time() -> Option<Duration> {
-    #[cfg(unix)]
-    {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a valid, writable timespec for the duration of the call.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-        let secs = u64::try_from(now.tv_sec).ok()?;
-        let nanos = u32::try_from(now.tv_nsec).ok()?;
-        (rc == 0).then(|| Duration::new(secs, nanos))
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
 }
 
 /// Asks the system to run this thread before background work. A Mac that builds and tests in
@@ -932,14 +953,6 @@ mod tests {
             program_version(&program.parent().unwrap().metadata().unwrap()),
             None
         );
-    }
-
-    #[test]
-    fn the_thread_cpu_clock_reads_and_never_goes_back() {
-        let first = thread_cpu_time();
-        let second = thread_cpu_time();
-        assert_eq!(first.is_some(), cfg!(unix));
-        assert!(second >= first);
     }
 
     #[test]

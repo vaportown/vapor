@@ -915,11 +915,14 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
             now.layout = Some(layout);
             now.shown = Arc::new(shown);
         }
-        screen::reported(state, !ended.was_up);
-        ended.was_up = true;
+        let first = !std::mem::replace(&mut ended.was_up, true);
+        screen::reported(state, first);
         link.rex.send_replace(Rex::Connected);
         crate::home::touch(state);
         state.wake_titles();
+        if first {
+            crate::home::actions::finish_starts(state);
+        }
     }
 }
 
