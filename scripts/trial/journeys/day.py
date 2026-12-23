@@ -129,8 +129,8 @@ def four_sessions(home):
 @journey("limit.other-client", "limit.switch", "limit.safe", "usage.order", limit=420, new=True)
 def claude_full(home):
     """Every login of Claude Code is used up until next week, three of Codex have a part of their week left, and Antigravity has nearly all of
-    one that ends sooner. A long turn with agents and a shell in the background goes on in Codex, and so do two others, not all on one login.
-    A session that is done stays where it is until the person writes to it. As one login of Codex after the other is used up, each session
+    one that ends sooner. A long turn with agents and a shell in the background goes on in Codex, and so do two others. The login whose week
+    ends first takes as many as the rest of its week can carry, and the next one takes the others. A session that is done stays where it is until the person writes to it. As one login of Codex after the other is used up, each session
     goes on with the next one in its own conversation. Only then it goes on in Antigravity."""
     home.login("claude", week=97, week_resets=116)
     home.login("codex", week=83, week_resets=40)
@@ -180,7 +180,6 @@ def claude_full(home):
         home.tell(name, "steps", steps=[["limit", "week"]])
     now = all_on("codex", old.keys() - {letter}, 3)
     me.picture("claude-full")
-    home.check(len({c["login"] for c in now.values()}) > 1, "all three crowd on the login with the least left")
     home.check([c["pid"] for c in home.clients() if c["client"] == "claude"] == [old[letter]["pid"]], "the session that is done didn't stay where it was")
     bundle = handed(now[upload])
     home.check("Fix the upload" in bundle["active_prompt"], f"the file names another request: {bundle['active_prompt']}")
@@ -198,6 +197,7 @@ def claude_full(home):
     home.app.key("enter")
     now = all_on("codex", old.keys(), 4)
     home.check("Shorten the letter" in handed(now[letter])["active_prompt"], "the message got lost on the way")
+    home.check(len({c["login"] for c in now.values()}) > 1, "all four crowd on the login with the least left")
 
     talks, texts = {s: c["id"] for s, c in now.items()}, 4
     for login in ("ana@example.com", "ben@example.com", "carl@example.com"):  # In the order in which their weeks end.
