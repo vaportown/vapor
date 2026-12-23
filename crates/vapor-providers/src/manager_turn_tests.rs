@@ -9,7 +9,9 @@ use std::{collections::BTreeMap, time::SystemTime};
 use vapor_core::missions::{
     Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
 };
-use vapor_proto::home::{Client, Family, Login, LoginState, Mission, MissionState, ModelRow};
+use vapor_proto::home::{
+    Chapter, Client, Family, Login, LoginState, Mission, MissionState, ModelRow,
+};
 use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
 
@@ -493,11 +495,26 @@ fn a_manager_reads_no_password_that_a_worker_saw() {
     for model in [Family::Opus, Family::Sol, Family::Neon] {
         bench.manager.turn.as_mut().unwrap().model = model;
         let prompt = bench.with(|facts| {
+            let mut open = facts.open.to_vec();
+            open[0].question = SEEN.into();
+            let chapter = Chapter {
+                session: "m-1-w1".into(),
+                number: 1,
+                title: "Set it up".into(),
+                summary: SEEN.into(),
+                at: NOW,
+            };
             let mut missions = facts.missions.to_vec();
             missions[1].title = SEEN.into();
             missions[1].status = SEEN.into();
+            let mut sessions = facts.sessions.to_vec();
+            sessions[0].title = SEEN.into();
+            sessions[0].summary = SEEN.into();
             let facts = Facts {
+                open: &open,
+                chapters: &[chapter],
                 missions: &missions,
+                sessions: &sessions,
                 ..*facts
             };
             facts.write(&dir).unwrap()
@@ -842,6 +859,13 @@ fn a_limit_is_told_from_a_failure() {
         codex("Not logged in. Run codex login."),
         Outcome::Failed("Its login has to sign in again".into())
     );
+    // The reason ends after 400 characters, and the filter wouldn't know half of a key.
+    let key = "Kf8sQz2LmX9vTb4R";
+    let outcome = codex(&format!("{} {key}", "x".repeat(390)));
+    let Outcome::Failed(why) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(!why.contains(&key[..6]), "{why}");
 }
 
 /// The stand-in would run for hours. The turn ends it at once.

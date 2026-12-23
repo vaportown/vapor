@@ -529,6 +529,7 @@ fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
 fn a_prompt_gives_a_short_title() {
     assert_eq!(title("\n# Fix the tests\nThen ship."), "Fix the tests");
     assert_eq!(title(" \n"), "Mission");
+    assert_eq!(title("Use TOKEN=hunter2."), "Use TOKEN=[redacted]");
     let long = title(&"word ".repeat(40));
     assert!(
         long.ends_with("word…") && long.chars().count() <= 61,

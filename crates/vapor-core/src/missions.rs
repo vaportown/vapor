@@ -19,8 +19,10 @@
 //!    doesn't come is stopped for good before there is another opening.
 
 use crate::messaging::max_inbox_text_chars;
+use crate::secrets::redact_secrets;
 use crate::typed_input::typed_line;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::home::{Client, Effort, Family, MissionState, Secs, SessionState};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, Status};
@@ -713,6 +715,17 @@ pub fn manager_model(client: Client, repairs: u32) -> Option<Family> {
         Client::Antigravity if up => Some(Family::Carbon),
         Client::Antigravity => Some(Family::Neon),
         Client::OpenCode => None,
+    }
+}
+
+/// What a model may read of a log entry. The model can run on another login than the worker that
+/// saw a password and wrote it down. What the person or the chat wrote stays whole, because the
+/// manager passes it on to workers.
+#[must_use]
+pub fn for_a_model(entry: &Entry) -> Cow<'_, str> {
+    match entry.author {
+        Author::Person | Author::Chat => Cow::Borrowed(&entry.text),
+        _ => Cow::Owned(redact_secrets(&entry.text)),
     }
 }
 
@@ -1443,7 +1456,8 @@ impl<'a> Work<'a> {
             let id = worker.session.clone();
             let text = match answer.trim() {
                 "" => "It finished without an answer.".into(),
-                answer => head(answer, RESULT),
+                // The filter wouldn't know half of a password at the cut.
+                answer => head(&redact_secrets(answer), RESULT),
             };
             self.step.lines.push(Line {
                 author: Author::Worker,

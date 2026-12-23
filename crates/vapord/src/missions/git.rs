@@ -10,6 +10,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use vapor_core::secrets::redact_secrets;
 use vapor_os::command_output::capture;
 
 const QUICK: Duration = Duration::from_secs(20);
@@ -380,8 +381,8 @@ pub(super) fn can_read(folder: &Path, place: &Path) -> bool {
     location(folder).is_some_and(|ours| location(place) == Some(ours))
 }
 
-/// What a manager has to know about the repository. `workers` has the folder of each worker,
-/// by its name.
+/// What a manager has to know about the repository, without passwords. `workers` has the folder
+/// of each worker, by its name.
 pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> String {
     let holds = holds(folder);
     if matches!(dot_git(folder), Ok(None)) {
@@ -390,6 +391,7 @@ pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> Str
     let mut text = format!("The mission's folder is under git. {holds}\n\n");
     let mut show = |title: &str, at: &Path, args: &[&str], most: usize| {
         let said = quick(at, args).unwrap_or_else(|why| format!("(git failed: {why})"));
+        let said = redact_secrets(&said);
         // One line of a generated file can be longer than everything else together.
         let short = |line: &str| line.chars().take(300).collect::<String>();
         let lines: Vec<_> = said.lines().take(most).map(short).collect();
