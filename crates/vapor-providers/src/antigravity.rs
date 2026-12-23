@@ -1570,7 +1570,7 @@ mod tests {
         // The screen copy sits inside a quoted block that says it is data.
         let prompt = &bundle.continuation_prompt;
         let written_path = tmp_dir.join(format!("{}.json", bundle.handoff_id));
-        let resume = crate::stage::build_continuation_prompt("/tmp/repo", &written_path, None);
+        let resume = HandoffAction::Resume.prompt("/tmp/repo", &written_path, &[]);
         assert!(prompt.starts_with(&resume));
         let open = prompt.rfind("\n<screen-copy-").expect("the block opens");
         assert!(prompt[..open].contains("copy of earlier screen output"));

@@ -569,7 +569,7 @@ mod tests {
             request: "Summarize the turn.",
             response: "Completed the task.",
         };
-        let err = run(&account, &route, 2_500_000, &input).unwrap_err();
+        let err = run_authorized(&account, &route, 2_500_000, "", &input, || true).unwrap_err();
         let _ = std::fs::remove_dir_all(&profile);
         assert_eq!(err, "No qualified digest harness");
     }
