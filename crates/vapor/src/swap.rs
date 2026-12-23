@@ -912,6 +912,7 @@ impl LivePty {
             cmd.env(k, v);
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
+        let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
         identity.apply(&mut cmd);
         // Only Vapor speaks for this pane. The clients and the programs they
         // launch run inside its PTY and must not be able to replace its record.
@@ -950,6 +951,7 @@ impl LivePty {
         )?;
         let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
         pty.opening_history = opens.then_some(0);
+        pty.launch_notice = notice;
         Ok(pty)
     }
 
@@ -3182,7 +3184,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let handover = self.handover.take();
         let (initial_lease, active) = match &handover {
             Some(handed) => self.adopt_handed(handed)?,
-            None => self.lease_and_spawn()?,
+            None => {
+                self.name_what_continues();
+                self.lease_and_spawn()?
+            }
         };
         self.run_active(host_out, host_in, handover, initial_lease, active)
     }
@@ -7801,7 +7806,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.resumed = resumed;
         pty.forks = forks;
         pty.review_route = review_route;
-        pty.launch_notice = launch_notice;
+        pty.launch_notice = launch_notice.or(pty.launch_notice.filter(|_| initial));
         let chosen = running::Kept::of(pty.provider, &spec.argv);
         // A record can say nothing about ultracode, so the launch is remembered.
         if chosen.has_ultracode() {

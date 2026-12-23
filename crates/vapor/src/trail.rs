@@ -780,10 +780,11 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
         ],
         ProviderKind::Antigravity => return false,
     };
-    if markers
-        .iter()
-        .any(|k| std::env::var_os(k).is_some() || spec.env.iter().any(|(name, _)| name == k))
-    {
+    let pays = |k: &str| {
+        std::env::var_os(k).is_some() && !vapor_providers::claude_payer::is_left_out(k)
+            || spec.env.iter().any(|(name, _)| name == k)
+    };
+    if markers.iter().any(|k| pays(k)) {
         return false;
     }
     let options = launch_options_without_vapor_flags(kind, &spec.argv);
