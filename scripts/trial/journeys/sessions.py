@@ -76,14 +76,28 @@ def chapters(home):
 
     home.login("claude", models={"sonnet": model})
     home.begin()
+    database = home.root / ".local/share/vapor/vapor.db"
+    # An older screen can say yes without naming any other reader.
     home.act(do="set", to={"summarize-sessions": True})
+    with sqlite3.connect(database) as store:
+        before = store.execute("SELECT epoch, since FROM automatic_summaries").fetchone()
+        home.check(not store.execute("SELECT 1 FROM automatic_summary_fallbacks").fetchone(),
+                   "the old answer allowed another reader")
+    home.act(do="set", to={"summarize-with-claude-codex-antigravity": True})
+    with sqlite3.connect(database) as store:
+        after = store.execute(
+            "SELECT epoch, since, destinations FROM automatic_summaries "
+            "JOIN automatic_summary_fallbacks USING(host, epoch)"
+        ).fetchone()
+    home.check(before and after and after[:2] == (before[0] + 1, before[1])
+               and json.loads(after[2]) == ["codex", "helium"],
+               f"the new answer should add only Codex and Helium, got {after}")
     time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
     home.plan(**{"Fix the upload": [["work", 2], ["say", "The retry starts before the lock is released."]]})
     me = home.screen()
     me.size(156, 60)
     home.start_session("Fix the upload", "opus")
     me.sees("1 done")
-    database = home.root / ".local/share/vapor/vapor.db"
     summaries = comes(lambda: home.calls("summary"), 90)
     if not summaries:
         with sqlite3.connect(database) as store:
