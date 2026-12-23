@@ -103,8 +103,8 @@ pub(crate) fn spawn_session_task(
 }
 
 pub(crate) use report::{
-    SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, local_token_path,
-    read_token, session_token_from_env, session_token_from_env_strict,
+    SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, has_session_credential_env,
+    local_token_path, read_token, session_token_from_env, session_token_from_env_strict,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
