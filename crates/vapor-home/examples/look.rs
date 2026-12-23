@@ -234,10 +234,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 50, false),
         (156, 50, true),
     ];
-    // Nine logins, at the sizes that decide how their rows look, and with one of them open.
+    // Nine logins, at the sizes that decide how their rows look, and with one of them open. In
+    // a low pane, the fourth row says how many more there are.
     let nine = [
         ("nine", "nine", "", "", ""),
-        ("nine-row", "nine", "@claude-alex", "esc", ""),
+        ("nine-row", "nine", "@codex-ana", "esc", ""),
+        (
+            "nine-fourth",
+            "nine",
+            "@claude-alex",
+            "esc down down down",
+            "",
+        ),
         ("nine-login", "nine", "@claude-alex", "", ""),
         ("nine-empty", "nine", "2×0", "", ""),
     ];
@@ -319,7 +327,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 15, false),
     ];
     // For the README: the list beside a request, narrow enough that people can read it there.
-    let readme = [("readme", "busy", "", "", "")];
+    let readme = [("readme", "nine", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     // The prompt at the widths of a pane in Rex.
     let prompt = [
@@ -919,11 +927,7 @@ fn old_daemon() -> Home {
 /// A day on which nearly every login has stopped, each for another reason.
 fn low() -> Home {
     let mut home = sample::busy();
-    let resets = Some(sample::NOW + 62 * 3_600);
-    home.usage.outlook = Outlook::Empty {
-        resets,
-        to_claim: 1,
-    };
+    let read = sample::NOW - 42 * 60;
     for login in &mut home.usage.logins {
         match login.name.as_str() {
             "Codex A" => {
@@ -937,7 +941,7 @@ fn low() -> Home {
                 };
             }
             "Claude B" => {
-                login.read = Some(sample::NOW - 42 * 60);
+                login.read = Some(read);
                 login.trouble = Some("Claude Code took over 20 seconds".into());
             }
             "Claude A" => {
@@ -948,6 +952,24 @@ fn low() -> Home {
             }
             _ => {}
         }
+    }
+    // The daemon would sum it up like this: Codex goes on after the five hours of Codex A, and
+    // the only login of Claude with room has an old reading. Neither has a next one.
+    let usage = &mut home.usage;
+    usage.outlook = Outlook::Stale { read };
+    let back = usage.logins[0].windows[1].resets;
+    for client in &mut usage.clients {
+        (client.outlook, client.left, client.next) = match client.client {
+            Client::Codex => {
+                let outlook = Outlook::Empty {
+                    resets: back,
+                    to_claim: 0,
+                };
+                (outlook, Some(30), None)
+            }
+            Client::Claude => (Outlook::Stale { read }, Some(14), None),
+            _ => continue,
+        };
     }
     home
 }

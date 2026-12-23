@@ -14,7 +14,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
-- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 100 columns on, a preview stands beside them, and from 150 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
+- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
 - An unchanged screen writes nothing, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`
@@ -66,7 +66,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Missions
 
 - The heading counts active and paused missions and leads to the archived ones. The list shows what needs you first, then what works, the soonest next check, and what is paused. Enter opens a mission's chat, and → shows its brief, sessions, and log in place. `[missions.list]`
-- A bar compares what the active missions used in the last seven days. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
+- A bar compares what the active missions used in the last seven days. Vapor counts each answer of a mission's chat, its manager, and its workers once, including the agents that they start, on every login and client. The details say “at least” where a price or a number is missing. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
 - You can pause, resume, check, archive, or reopen a mission from the list, and edit its brief in the chat or with `vapor mission edit`. `[missions.chat]`
 - An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
@@ -83,7 +83,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The heading says for each client when its logins will be empty, when one is back, or how much is left. Where the pane has room, words beside the curve of all logins say when every login will be empty and what resets next. If the logins last, they say what percentage of the full weekly allowance will expire unused. `[usage.line]`
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
-- Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it. `[usage.login]`
+- Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it. A pane without room for every login shows the most important ones, one for each client first, and a row that opens the rest. `[usage.login]`
 - Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
 - An open login also shows the last 30 days of all logins: how many usage limits your sessions reached, and after how many they went on without you. It lists the others. `[usage.history]`
 
