@@ -185,6 +185,20 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     };
     assert_eq!(moves(&as_is), None);
     assert_eq!(moves(&person), None);
+    // It says why, and names the other one, too.
+    let session = runner(&[&paid, &full], &person);
+    let mut request = asks(&session.config);
+    request.exclude_accounts.push(full.id.clone());
+    let mut before = availability::Snapshot::default();
+    let lease = session.acquire(request, Some((&full.id, &mut before, false)));
+    assert!(lease.unwrap().is_none());
+    let says = session.park_at_limit(&full, false, 0, &before).waits.says;
+    let says = says.unwrap();
+    let paid = "codex:paid is billed per token, so Vapor leaves it to you.";
+    assert!(
+        says.starts_with("codex:full is back") && says.ends_with(paid),
+        "{says}"
+    );
 }
 
 // [missions.wait]

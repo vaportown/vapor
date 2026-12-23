@@ -344,11 +344,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             _ => (None, None),
         };
+        let anywhere = nobody && (says.is_none() || !before.own_only);
+        // The person can still choose one that costs money.
+        let paid = before.accounts.iter().find(|login| {
+            anywhere
+                && before.person_only(&self.config, login)
+                && before.allows_switch(&self.config, login.provider != active.provider)
+                && ranking::is_account_eligible(login, &self.config.host_id, &[], images, now)
+        });
+        let paid = paid.map(|login| {
+            let name = name(&login.id);
+            format!("{name} is billed per token, so Vapor leaves it to you.")
+        });
+        let says: Vec<_> = says.into_iter().chain(paid).collect();
         let until = until.map(|at| Duration::from_secs(at.saturating_sub(now)));
         let waits = Waits {
             at_most: rewalk_delay(until, self.config.pace),
-            anywhere: nobody && (says.is_none() || !before.own_only),
-            says,
+            anywhere,
+            says: (!says.is_empty()).then(|| says.join(" ")),
         };
         Park::new(waits, generation, watch)
     }
