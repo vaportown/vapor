@@ -1978,6 +1978,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         last_verified_codex: None,
         validation: RolloutValidation::default(),
         last: None,
+        reading: false,
     };
     // An unnamed Claude log and an Antigravity log cannot start a walk.
     reader.started_at = UNIX_EPOCH;
@@ -2093,6 +2094,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         last_verified_codex: Some(PathBuf::from("/Users/dev/stale-rollout.jsonl")),
         validation: RolloutValidation::default(),
         last: None,
+        reading: false,
     };
     assert!(matches!(
         reader.read_completed_turn(output),
