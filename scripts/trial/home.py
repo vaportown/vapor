@@ -209,7 +209,7 @@ class Home:
     def calls(self, what=None):
         """What the stand-in clients wrote down: each start, prompt, key, answer, and end."""
         file = self.x / "logs/calls.jsonl"
-        rows = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+        rows = [json.loads(line) for line in file.read_text().split("\n")[:-1]] if file.exists() else []  # The last one may be half written.
         return [r for r in rows if what in (None, r["is"])]
 
     def approvals(self, mode):
@@ -283,6 +283,11 @@ class Home:
             port = s.getsockname()[1]
         self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
         self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))
+
+        def listens():
+            with socket.socket() as s:
+                return s.connect_ex(("127.0.0.1", port)) == 0
+        until(listens, lambda: "the stand-in for Vapor Browser doesn't start: " + self.log("browser"))  # Vapor looks for it only once an hour.
 
     def begin(self, new=False):
         """Starts everything but the screen. Vapor knows the clients' logins and has the answers to its first questions, unless it is `new`."""

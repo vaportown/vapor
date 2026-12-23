@@ -29,7 +29,7 @@ use vapor_proto::home::{
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
 use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
-use vapor_providers::model_cache;
+use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
 
@@ -879,22 +879,33 @@ fn conversation(task: &TaskRecord) -> Option<String> {
     trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
 }
 
-/// The client that a session runs. The record of an OpenCode session names the client that
-/// Vapor wraps it as.
+/// The client that a session runs.
 pub(crate) fn client(task: &TaskRecord) -> Client {
-    let runs = model_cache::client(task.provider);
-    started(task).map_or(runs, |started| started.family.client())
+    started(task).map_or_else(|| runs(task), |started| started.family.client())
+}
+
+/// The client that the record names. For an OpenCode session it names the one that Vapor wraps
+/// it as, and the login tells.
+fn runs(task: &TaskRecord) -> Client {
+    match &task.account_id {
+        Some(login) if login.0 == super::models::OPENCODE => Client::OpenCode,
+        _ => model_cache::client(task.provider),
+    }
 }
 
 /// The model that a session started with, unless it moved to another client since.
 pub(super) fn started(task: &TaskRecord) -> Option<Started> {
-    let runs = model_cache::client(task.provider);
+    let runs = runs(task);
     let chosen = Started::of(task)
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
     chosen.or_else(|| {
         // A session started at the shell has no board choice.
         let saved = task.facets.get(vapor_providers::session_options::FACET)?;
-        let family = family(saved["model"].as_str()?, runs)?;
+        let model = saved["model"].as_str()?;
+        let family = match runs {
+            Client::OpenCode if !valid_model(model) => Family::Local,
+            _ => family(model, runs)?,
+        };
         let effort = vapor_proto::home::Effort::ALL
             .into_iter()
             .find(|e| saved["effort"] == e.name());
