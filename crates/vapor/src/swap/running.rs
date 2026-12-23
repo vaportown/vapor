@@ -366,9 +366,13 @@ impl Kept {
                 model: Some(first.filter(|_| known)?.name().to_owned()),
                 ..self.clone()
             };
+            let own = (self.model.as_deref()).map(|own| without_level(kind, own));
+            let wish = first.started(kind)?;
             Some(Started {
-                release: self.model.clone(),
-                ..first.started(kind)?
+                release: own.map(|(model, _)| model.to_owned()),
+                // A start puts it back into the name.
+                effort: wish.effort.or(own.and_then(|(_, level)| level)),
+                ..wish
             })
         })
     }
@@ -767,6 +771,17 @@ mod tests {
             model: Some(model.into()),
             effort: Some(effort.into()),
             ..Kept::default()
+        }
+    }
+
+    #[test]
+    fn an_unknown_model_in_antigravity_names_its_level_once() {
+        let own = kept("claude-opus-5-5-high", "high");
+        let typed = Kept::named("claude-opus-5-5-high");
+        for own in [own, typed] {
+            let wish = own.wish(ProviderKind::Antigravity).unwrap();
+            assert_eq!(wish.release.as_deref(), Some("claude-opus-5-5"));
+            assert_eq!(wish.effort, Some(Effort::High));
         }
     }
 
