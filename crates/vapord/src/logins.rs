@@ -6,11 +6,14 @@
 //! session it was. Only the person removes a login, chooses the active one, or spends a free
 //! reset.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
+use vapor_proto::{AccountRecord, ProviderKind};
 use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::connections::{from_a_wrapper, not_from_a_session};
@@ -33,6 +36,16 @@ async fn off_thread<T: Send + 'static>(
     crate::blocking::run(check)
         .await
         .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?
+}
+
+/// Reads a new login of this machine at once, so that the person sees what it has left before
+/// the daemon's next turn. The reading goes on without this request.
+pub(crate) async fn read_new(state: &DaemonState, login: &AccountRecord) {
+    let folder = login.config_dir.as_deref().map(Path::new);
+    let known = folder.is_some_and(Path::is_dir) || login.provider == ProviderKind::Antigravity;
+    if known && crate::trail::local_enrollment(login, state.host_id()) {
+        let _ = state.probe_local_usage_shared(Duration::ZERO).await;
+    }
 }
 
 /// Whoever changes a login, by the token that the page guard accepted: the person, or a session.

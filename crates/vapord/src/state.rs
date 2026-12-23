@@ -2649,6 +2649,11 @@ impl DaemonState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_read_logins(&self) -> bool {
+        self.inner.runtime.usage_pass.has_begun()
+    }
+
     async fn meter_current(
         &self,
         id: &AccountId,
