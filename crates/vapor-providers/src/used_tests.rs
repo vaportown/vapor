@@ -359,7 +359,8 @@ fn antigravity_numbers_each_step_of_a_conversation() {
     let mut planned = used.clone();
     planned["model"] = json!("gemini-4-neon-xhigh");
     let rows = [
-        step(1, "USER_INPUT", json!({})),
+        // No model answers in such a step, whatever it says.
+        step(1, "USER_INPUT", json!({"content": "PLANNER_RESPONSE"})),
         step(2, "PLANNER_RESPONSE", planned),
         // The client shortened the conversation and doesn't say with which model.
         step(3, "CHECKPOINT", used),
