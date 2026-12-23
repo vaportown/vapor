@@ -131,6 +131,7 @@ fn here() -> impl Strategy<Value = Here> {
 enum Act {
     Key(Key),
     Tap(u16, u16),
+    Point(u16, u16),
     Wheel(i16),
     Paste(usize),
     Day(Day),
@@ -165,6 +166,7 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         12 => key.prop_map(Act::Key),
         4 => (0_u16..100, 0_u16..40).prop_map(|(col, row)| Act::Tap(col, row)),
+        2 => (0_u16..180, 0_u16..50).prop_map(|(col, row)| Act::Point(col, row)),
         1 => (-9_i16..10).prop_map(Act::Wheel),
         1 => (0..WORDS.len()).prop_map(Act::Paste),
         2 => day().prop_map(Act::Day),
@@ -347,7 +349,8 @@ proptest! {
             match act {
                 Act::Key(key) => screen.input(Input::Key(key), ms),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
-                Act::Wheel(by) => screen.input(Input::Wheel(by), ms),
+                Act::Point(col, row) => screen.input(Input::Point { col, row }, ms),
+                Act::Wheel(by) => screen.input(Input::Wheel { by, col: 0 }, ms),
                 Act::Paste(which) => screen.input(Input::Paste(WORDS[which].into()), ms),
                 Act::Day(day) => {
                     version += 1;
@@ -374,7 +377,11 @@ proptest! {
             }
             let (cols, rows, wheel) = (screen.cols, screen.rows, screen.scroll.free);
             let focus = screen.focus;
+            // A frame that was kept is what a new one would be.
+            let kept = screen.frame().clone();
+            screen.stale = true;
             let frame = screen.frame();
+            prop_assert_eq!(&kept, frame);
             let shown = Canvas::new(frame, rows, &theme).grid.text();
             if cols >= 20 && rows >= 8 && !wheel {
                 let main = frame.main().map(|i| frame.rows[i].which);

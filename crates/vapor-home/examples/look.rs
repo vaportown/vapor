@@ -28,7 +28,7 @@ use vapor_home::view::{Code, Key, Which};
 use vapor_proto::home::{Client, Home, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|quiet|queue|first-run|sign-in|no-rex|summaries] [--type TEXT] [--tap WORDS]
+     [--state busy|quiet|queue|first-run|sign-in|no-rex|summaries|key] [--type TEXT] [--tap WORDS]
      [--keys \"tab right ctrl+f\"] [--svg FILE]
 look --all FOLDER";
 
@@ -106,6 +106,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("sign-in", "sign-in", "", ""),
         ("no-rex", "no-rex", "", ""),
         ("summaries", "summaries", "", ""),
+        ("key", "key", "", ""),
         ("queue", "queue", "", ""),
         ("queue-open", "busy", "more need you", ""),
         ("board", "busy", "", "tab"),
@@ -186,7 +187,7 @@ impl Shot {
         };
         Here {
             rex,
-            service: self.state == "summaries",
+            service: matches!(self.state.as_str(), "summaries" | "key"),
             login: false,
             clients: vec![
                 (Client::Claude, found),
@@ -200,7 +201,7 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
             "site" => (site(), "Fix the flaky upload test"),
-            "quiet" => (sample::quiet(), ""),
+            "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "summaries" => {
                 let mut home = sample::quiet();
@@ -210,10 +211,14 @@ impl Shot {
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
         let mut parts = screen::parts();
-        if home.usage.outlook == Outlook::NotSetUp || self.state == "summaries" {
+        if home.usage.outlook == Outlook::NotSetUp || self.here().service {
             let here = self.here();
             home.rex = here.rex;
-            parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
+            let setup = match self.state.as_str() {
+                "key" => FirstRun::without_key(here),
+                _ => FirstRun::showing(here),
+            };
+            parts[Which::Setup as usize] = Box::new(setup);
         }
         let saved = Saved::new(Some(home), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);

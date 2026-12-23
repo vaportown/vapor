@@ -126,9 +126,10 @@ mod tests {
     #[test]
     fn destination_consent_requires_a_guard_and_survives_restart_without_backfill() {
         use Fallback::*;
-        let fixture = crate::mission_shadow::tests::Fixture::new();
+        let dir = crate::TestDir::new("vapor-summary-fallbacks");
+        let path = dir.join("vapor.db");
         let host = "fixture";
-        let db = VaporStore::open(&fixture.path(), host).unwrap();
+        let db = VaporStore::open(&path, host).unwrap();
         let original = db.set_auto_summary(host, "all", 20, 2, 5).unwrap();
         assert!(original.fallbacks.is_empty());
         assert_eq!(original.vendors(), [ProviderKind::Claude]);
@@ -195,7 +196,7 @@ mod tests {
             "routed"
         );
         drop(db);
-        let db = VaporStore::open(&fixture.path(), host).unwrap();
+        let db = VaporStore::open(&path, host).unwrap();
         let active = db.auto_summary_status(host, 16).unwrap();
         assert_eq!(active.fallbacks, list);
         assert_eq!(active.since, 10);
@@ -242,8 +243,6 @@ mod tests {
 
     fn pending_turn(host: &str) -> (VaporStore, Approval, digest::Request) {
         let db = VaporStore::open_in_memory(host).unwrap();
-        db.enable_mission_shadow(host).unwrap();
-        db.enable_mission_effects().unwrap();
         let mut task = crate::tests::sample_task("task", "review", 12);
         task.host_id = Some(vapor_proto::HostId(host.into()));
         task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
