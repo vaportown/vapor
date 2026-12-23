@@ -291,9 +291,7 @@ impl Keeper {
         client: &mut LivePty,
         now: Instant,
     ) -> Update {
-        self.rest.clear();
-        if self.kind == Kind::Own && matches!(delivery, PromptDelivery::PersonTook { typed: false })
-        {
+        if self.unsent() && matches!(delivery, PromptDelivery::PersonTook { typed: false }) {
             client.keeper = Some(Box::new(self));
             return Update::Waiting;
         }
@@ -331,7 +329,7 @@ impl LivePty {
             return Ok(Update::Waiting);
         };
         let kind = pending.kind;
-        let unsent = false;
+        let unsent = pending.unsent();
         if unsent && pending.generation != input.generation {
             pending.generation = input.generation;
             pending.next = now + PERSON_QUIET;
@@ -347,8 +345,7 @@ impl LivePty {
             self.keeper = pending.behind(now);
             return Ok(Update::Waiting);
         }
-        if touched {
-            pending.rest.clear();
+        if touched && !pending.entered {
             return Ok(pending.give_up(self, TAKEN_OVER, now));
         }
         // Never miss a brief working frame between timed editor checks.

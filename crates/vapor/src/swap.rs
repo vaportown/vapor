@@ -4308,7 +4308,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Vapor leaves a limit to the person who types at it. When they have left and the
             // editor is empty, the session goes on by itself again.
             if let Some(quiet) = router.since_last_typed()
-                && warning
+                && !warning
                 && park.is_none()
                 && rotation.phase() == RotationPhase::Running
                 && (!untouched || parked_transcript_failure.is_some())

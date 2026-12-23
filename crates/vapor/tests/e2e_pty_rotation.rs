@@ -3110,7 +3110,7 @@ exit 8
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.pace = fast_pace();
-        config.admission_timeout = Duration::from_millis(400);
+        config.admission_timeout = Duration::from_millis(900);
         config.handoff_dir = dir.join("handoffs");
         let (keys, rx) = mpsc::channel::<Vec<u8>>();
         let typed = Mutex::new(typed.map(|typed| typed.as_bytes().to_vec()));
@@ -3147,7 +3147,8 @@ exit 8
 
     /// A computer that is busy with other sessions needs longer than usual to start a client.
     fn real_pty_a_next_client_that_starts_slowly_still_takes_over() {
-        let next = "sleep 1\n: > drew\ncat idle.frame\nIFS= read -r line || exit 3\n";
+        let next = "sleep 1\n: > drew\nprintf Starting\nsleep 0.1\ncat idle.frame\n\
+                    IFS= read -r line || exit 3\n";
         let (login, screen, _) = slow_next_client(next, None);
         assert_eq!(login, "next", "{screen}");
     }
