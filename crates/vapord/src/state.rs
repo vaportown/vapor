@@ -3191,6 +3191,7 @@ impl DaemonState {
         let mut needs_seat_comparison = false;
         let mut quota_marks = Vec::new();
         let staging = check.as_ref().is_some_and(crate::agy_login::Check::changed);
+        let mut owner_read = false;
         if !updated.is_empty() || check.is_some() {
             let mut saved = false;
             let mut outside_sign_in = None;
@@ -3298,7 +3299,9 @@ impl DaemonState {
                     // ownership were checked above. A cache or an empty reply
                     // cannot show that the provider is serving it again.
                     let agy_restored = native_agy
-                        && vapor_providers::interrupted::account_held(current)
+                        && (vapor_providers::interrupted::account_held(current)
+                            || *vapor_core::lease::provider_readiness(current)
+                                == AccountReadiness::SignedOut)
                         && account.usage.as_ref().is_some_and(|usage| {
                             usage.five_hour.is_some() || usage.weekly.is_some()
                         });
@@ -3408,6 +3411,9 @@ impl DaemonState {
                             }
                         }
                     }
+                    owner_read = stored
+                        .iter()
+                        .any(|(row, _, fresh, ..)| *fresh && Some(&row.id) == c.owner.as_ref());
                     if !stored.is_empty()
                         && let (Some(writer), Some(next)) = (writing, next)
                     {
@@ -3475,10 +3481,8 @@ impl DaemonState {
             }
         }
         self.usage_trouble().note(pass.trouble, rotation);
-        // Also without a reading: a signed-out client can't give one, and a switch that failed
-        // leaves nobody signed in.
         if rotation.is_none() {
-            self.maybe_auto_switch_exclusive_slot(now).await;
+            self.maybe_auto_switch_exclusive_slot(now, owner_read).await;
         }
         crate::home::touch(self);
 

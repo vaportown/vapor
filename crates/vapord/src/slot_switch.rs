@@ -468,9 +468,13 @@ impl DaemonState {
         });
     }
 
-    /// Checks whether an exclusive-slot provider on this host should automatically switch to a parked harness.
-    pub(crate) async fn maybe_auto_switch_exclusive_slot(&self, now_secs: u64) {
-        if !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins) {
+    /// Moves this host to a parked login with room. A switch signs the active login out first,
+    /// so it needs a new reading of that login (`read`), unless nobody is signed in: a switch
+    /// that failed leaves nobody, and a signed-out client reads nothing.
+    pub(crate) async fn maybe_auto_switch_exclusive_slot(&self, now_secs: u64, read: bool) {
+        if !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
+            || !read && self.maybe_signed_in().await
+        {
             return;
         }
         if let SlotSwitchPlan::SwitchTo { to, .. } = self.antigravity_plan(now_secs).await {
@@ -485,6 +489,16 @@ impl DaemonState {
                 });
             }
         }
+    }
+
+    async fn maybe_signed_in(&self) -> bool {
+        self.ledger().read().await.accounts().any(|row| {
+            row.provider == ProviderKind::Antigravity
+                && crate::trail::local_enrollment(row, self.host_id())
+                && row.readiness != AccountReadiness::SignedOut
+                && ExclusiveSlotMeta::from_record(row)
+                    .is_none_or(|slot| slot.state != ExclusiveSlotState::Parked)
+        })
     }
 
     async fn antigravity_plan(&self, now_secs: u64) -> SlotSwitchPlan {
@@ -2513,17 +2527,52 @@ exec "${0%/*}/agy" "$@"
         };
         assert_eq!(pass(&state, dir.path()).await, [first]);
 
-        // Or the client lost the sign-in of the active login.
+        // A full login can still be signed in. Its sign-in stays until the client answers.
         let dir = tempfile::tempdir().unwrap();
         let (state, first, second) = switch_fixture(dir.path()).await;
+        let now = DaemonState::now_secs();
+        let full = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 3_600),
+            reason: "limit".into(),
+        };
+        let set = async |readiness| {
+            let mut ledger = state.ledger().write().await;
+            ledger.set_account_readiness(&first, readiness).unwrap();
+        };
+        set(full).await;
+        assert!(matches!(
+            state.antigravity_plan(now).await,
+            SlotSwitchPlan::SwitchTo { .. }
+        ));
         assert!(pass(&state, dir.path()).await.is_empty());
-        state
-            .ledger()
-            .write()
-            .await
-            .set_account_readiness(&first, AccountReadiness::SignedOut)
-            .unwrap();
+        set(AccountReadiness::SignedOut).await;
         assert_eq!(pass(&state, dir.path()).await, [second]);
+    }
+
+    #[tokio::test]
+    async fn a_login_is_back_when_its_client_reads_its_meter_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, second) = switch_fixture(home).await;
+        let mut ledger = state.ledger().write().await;
+        for id in [&first, &second] {
+            ledger
+                .set_account_readiness(id, AccountReadiness::SignedOut)
+                .unwrap();
+        }
+        drop(ledger);
+        let agy = signed_in_as(home, "one@example.com");
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        let ledger = state.ledger().read().await;
+        let provider = |id| {
+            let row = ledger.get_account(id).unwrap();
+            vapor_core::lease::provider_readiness(row).into_owned()
+        };
+        assert_eq!(provider(&first), AccountReadiness::Ready);
+        assert_eq!(provider(&second), AccountReadiness::SignedOut);
     }
 
     #[tokio::test]
