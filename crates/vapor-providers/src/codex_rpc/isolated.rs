@@ -39,12 +39,27 @@ fn client(
     let mut cmd = Command::new(bin);
     cmd.current_dir(work)
         .env_clear()
-        .env("HOME", work)
-        .env("CFFIXED_USER_HOME", work)
         .env("TMPDIR", work)
         .env("CODEX_HOME", profile)
         .env("DO_NOT_TRACK", "1")
+        // These pins are for app-server only. Passing forced_login_method to
+        // codex exec can sign out an API key login and delete its key.
         .args(CODEX_PROFILE_PINS);
+    // macOS needs the user's home to find the login keychain. Keep the empty
+    // home unless we know the profile has no auth.json.
+    let keychain = matches!(
+        profile.join("auth.json").symlink_metadata(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    );
+    for name in ["HOME", "CFFIXED_USER_HOME"] {
+        if keychain {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        } else {
+            cmd.env(name, work);
+        }
+    }
     for value in [
         r#"web_search="disabled""#,
         "mcp_servers={}",
