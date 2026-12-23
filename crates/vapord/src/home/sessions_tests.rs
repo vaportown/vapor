@@ -184,6 +184,26 @@ fn what_a_session_does_decides_where_it_counts() {
 }
 
 #[test]
+fn a_session_says_only_what_its_mark_does_not() {
+    let state = daemon();
+    let mut task = task("a");
+    for (headline, says) in [
+        ("Working", false),
+        ("Reading files", false),
+        ("Ready", false),
+        ("Running on claude:one", false),
+        ("Switching harness: Codex usage limit reached", true),
+        ("Allow Bash: cargo test", true),
+        ("", false),
+    ] {
+        task.headline = headline.into();
+        put(&state, &task);
+        let summary = &open(&state, None).1[0].summary;
+        assert_eq!(summary, if says { headline } else { "" });
+    }
+}
+
+#[test]
 fn a_session_in_the_queue_waits_for_the_person() {
     use {NeedKind as Asks, SessionState as Is};
     let after = |kind, was| {

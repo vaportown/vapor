@@ -687,11 +687,32 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         },
         started: task.created_at_secs,
         updated: task.updated_at_secs,
-        summary: task.headline.clone(),
+        summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
         login: task.account_id.as_ref().map(|login| login.0.clone()),
         branch: None,
+    }
+}
+
+/// What the wrapper reports about a session, unless the mark before its title and its login say
+/// so already. Then there is room for more of a long title.
+fn said(task: &TaskRecord) -> &str {
+    use vapor_proto::LiveActivity::*;
+    let marks = [
+        Working,
+        Thinking,
+        ReadingFiles,
+        EditingFiles,
+        RunningCommands,
+        Searching,
+        CallingTools,
+    ];
+    match &*task.headline {
+        "Ready" => "",
+        said if said.starts_with("Running on ") => "",
+        said if marks.iter().any(|mark| mark.label() == said) => "",
+        said => said,
     }
 }
 
