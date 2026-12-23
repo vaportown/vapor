@@ -5,6 +5,7 @@
 //! `crate::home::missions`.
 
 use crate::DaemonState;
+use vapor_core::missions::{Count, Manager, Stage, Worker};
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::Role;
@@ -58,8 +59,8 @@ pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<A
     closed.ok().flatten().unwrap_or_default()
 }
 
-/// Whether nobody has counted yet since the daemon started what the mission of this worker used,
-/// and the mission has a limit. It may be at it.
+/// Whether nobody can say now if this worker's mission is at its limit, and the person hasn't let
+/// it go on all the same.
 pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> bool {
     let task = state.task_id_for_session(session);
     let Some(task) = task.and_then(|id| state.get_task(&id)) else {
@@ -68,11 +69,17 @@ pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> 
     let Some((mission, Role::Worker)) = mission_of(&task) else {
         return false;
     };
-    let limited = || {
-        let mission = db.mission_record(mission).ok().flatten();
-        mission.is_some_and(|mission| mission.limit.is_some())
+    let waits = || {
+        let found = db.managed_mission(mission).ok()??;
+        let manager = Manager::read(&found.manager, 0).0;
+        let its = |worker: &Worker| {
+            let ended = matches!(worker.stage, Stage::Ended { .. });
+            !ended && worker.session.as_ref() == Some(&task.id)
+        };
+        let waived = manager.limit.count == Count::Waived;
+        Some(found.mission.limit.is_some() && !waived && manager.workers.iter().any(its))
     };
-    state.used().of(mission).week.is_none() && limited()
+    state.used().of(mission).week.is_none() && waits() == Some(true)
 }
 
 impl DaemonState {

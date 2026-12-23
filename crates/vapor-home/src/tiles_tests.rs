@@ -358,6 +358,59 @@ fn a_tile_says_what_a_session_waits_for() {
     assert_eq!(words("s5", SessionState::Done), summary);
 }
 
+// [screen.foot]
+/// Only a high risk is red.
+#[test]
+fn a_waiting_session_has_the_sign_and_the_name_of_its_request() {
+    let session = session(SessionState::NeedsYou);
+    let mut home = busy();
+    let said = |home: &Home| {
+        let words = in_full(&session, home, &cx(120, 3));
+        let words = fit::line(words, Vec::new(), 120).text();
+        words.split(" · ").next().unwrap().to_owned()
+    };
+    let asks = Need {
+        session: Some(session.id.clone()),
+        ..home.needs[0].clone()
+    };
+    for (kind, care, tone, mark, words) in [
+        (
+            NeedKind::Permission,
+            true,
+            Tone::NeedsYou,
+            "!",
+            "high-risk permission",
+        ),
+        (
+            NeedKind::Permission,
+            false,
+            Tone::Caution,
+            "!",
+            "permission",
+        ),
+        (NeedKind::Question, false, Tone::Text, "?", "question"),
+        (NeedKind::SignIn, false, Tone::Text, "◇", "sign-in"),
+    ] {
+        let need = Need {
+            kind,
+            care,
+            ..asks.clone()
+        };
+        // The person put the request off, so everything else of the session comes first.
+        let of = |kind| Need {
+            kind,
+            ..asks.clone()
+        };
+        home.needs = vec![of(NeedKind::Review), of(NeedKind::Usage), need.clone()];
+        assert_eq!(sign(&session, &home), Piece::new(tone, mark), "{kind:?}");
+        assert_eq!(sign(&session, &home), queue::sign(&need));
+        assert_eq!(said(&home), words);
+    }
+    home.needs.clear();
+    assert_eq!(sign(&session, &home), Piece::new(Tone::Caution, "!"));
+    assert_eq!(said(&home), "needs you");
+}
+
 #[test]
 fn a_command_under_a_title_keeps_its_lines() {
     let mut home = busy();
@@ -1041,7 +1094,8 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
         for rows in [1, 2, 3, 7, 15] {
             let tile = tile(session, recent, &home, &cx(49, rows));
             assert!(tile.len() <= usize::from(rows), "{}", session.title);
-            assert!(tile[0].text().starts_with(['●', '!', '%', '○', '↺']));
+            let signs = ['●', '!', '?', '◇', '%', '○', '↺'];
+            assert!(tile[0].text().starts_with(signs));
         }
         let rows = preview(session, recent, &[], &home, &cx(81, 80));
         let blank = |row: &Line| row.text().trim().is_empty() && row.ground == Ground::None;

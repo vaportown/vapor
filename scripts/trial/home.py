@@ -347,12 +347,12 @@ class Home:
             raise Miss(f"Vapor refuses {what}: {answer['say']}")
         return answer
 
-    def start_session(self, prompt, model, effort="high", folder="work"):
-        """Starts a session without the prompt line, and returns its ID."""
+    def start_session(self, prompt, model, effort="high", folder="work", **more):
+        """Starts a session without the prompt line, and returns its ID. `ultra=True` turns Ultra on."""
         self.say("starts a session:", prompt)
         (self.root / folder).mkdir(parents=True, exist_ok=True)
         answer = self.act(do="start", key=uuid.uuid4().hex, prompt=prompt,
-                          choice={"target": {"model": model}, "folder": str(self.root / folder), "effort": effort})
+                          choice={"target": {"model": model}, "folder": str(self.root / folder), "effort": effort, **more})
         if answer.get("result") != "started":
             raise Miss(f"the start of “{prompt}” says {answer}")
         return answer["id"]
@@ -378,6 +378,12 @@ class Home:
         if picture:
             self.picture(picture, self.app.text())
         return text
+
+    def none_panicked(self):
+        """A thread that panics ends only its own work, so the journey may not have noticed."""
+        for file in (self.x / "logs").glob("*.log"):
+            text = file.read_text("utf-8", "replace")
+            self.check("panicked at" not in text, f"{file.name}: {' '.join(text[text.find('panicked at'):].split())[:400]}")
 
     def none_killed(self):
         """A Claude that is killed within ten seconds of its start leaves a mark, and draws another screen the next time."""

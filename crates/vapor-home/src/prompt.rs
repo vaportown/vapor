@@ -66,6 +66,10 @@ pub struct Prompt {
     voice: Dictation,
     /// A start that no key asks for, because the last words came after Enter.
     wish: Option<HomeRequest>,
+    /// What [`Prompt::ultra`] was before the keys and taps since the last frame.
+    before: Option<((Target, usize), bool)>,
+    /// A default was saved, which is worth a short light behind the effort.
+    flash: bool,
     /// Words came that nobody may send unread. The screen asks for it once.
     unread: bool,
     /// When the last key came.
@@ -257,6 +261,8 @@ impl Default for Prompt {
             files: None,
             voice: Dictation::default(),
             wish: None,
+            before: None,
+            flash: false,
             unread: false,
             now: 0,
             came_from: None,
@@ -445,8 +451,11 @@ impl Prompt {
 
     /// The names and commands that fit the word at the cursor.
     fn matches(&self, home: &Home) -> Vec<Word> {
-        let mut names = names::matches(self.word(), home);
-        names.retain(|name| self.voice.hears() || *name != Word::Command(Command::Voice));
+        let typed = self.word();
+        let mut names = names::matches(typed, home);
+        // Where nobody is heard, only somebody who writes it out finds it, and it says why.
+        let voice = self.voice.hears() || self.voice.answers() && typed == "/voice";
+        names.retain(|name| voice || *name != Word::Command(Command::Voice));
         names
     }
 
@@ -898,6 +907,19 @@ impl Prompt {
     }
 
     // ---- Keys ----
+
+    /// The model of the next session, how many wait to start, and whether it gets Ultra.
+    fn ultra(&self, home: &Home) -> ((Target, usize), bool) {
+        let choice = self.pick.choice(home);
+        ((choice.target, self.asks.len()), choice.ultra)
+    }
+
+    /// A key or a tap comes, and it may switch Ultra.
+    fn note_ultra(&mut self, home: &Home) {
+        if self.before.is_none() {
+            self.before = Some(self.ultra(home));
+        }
+    }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         // The words came with this key, so nobody has read them yet.
@@ -1357,6 +1379,7 @@ impl Part for Prompt {
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         self.unsay(cx);
         self.now = cx.now;
+        self.note_ultra(home);
         let did = self.press(key, home, cx);
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
@@ -1383,6 +1406,7 @@ impl Part for Prompt {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        self.note_ultra(home);
         self.unsay(cx);
         self.now = cx.now;
         let hit = Hit::read(tap);
@@ -1433,6 +1457,14 @@ impl Part for Prompt {
             Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) => {}
         }
         Did::Done
+    }
+
+    fn flashes(&mut self, home: &Home) -> Option<Tap> {
+        let (chosen, ultra) = self.ultra(home);
+        // Only for the model that was chosen already, and not when a session took it away.
+        let before = self.before.take();
+        let switched = before.is_some_and(|before| before == (chosen, !ultra));
+        (mem::take(&mut self.flash) || switched).then(|| Tap(Hit::Raise.tap()))
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
@@ -1590,6 +1622,7 @@ impl Part for Prompt {
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
                 let words = format!("{} is the default.", named(&choice));
                 self.say(Tone::Done, words, until);
+                self.flash = true;
             }
             (Some(Ask::Open(_)), HomeReply::Done) => self.started = None,
             (_, HomeReply::Refused { say, .. }) => self.say(Tone::Low, say, until),
@@ -1607,9 +1640,10 @@ impl Part for Prompt {
                 _ => None,
             })
             .collect();
+        let field = self.voice.kept(&self.field);
         json!({
             "from": self.from,
-            "field": self.field.save(),
+            "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
             "pick": self.pick,
             "unsent": self.unsent,
@@ -1653,6 +1687,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod flash;
     mod instead;
     mod limits;
     mod spoken;

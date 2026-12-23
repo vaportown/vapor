@@ -333,11 +333,11 @@ fn the_list_follows_rex() {
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
  ! Rotate the signing keys  Cdx·coa Sol high           4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ! Add rate limits to the public API  Cld·clb Opus high          3m
+ ? Add rate limits to the public API  Cld·clb Opus high          3m
    Which store should hold the counters?
- ! Name the new settings page  Cld·clb Sonnet high        2m
+ ? Name the new settings page  Cld·clb Sonnet high        2m
    What should the page be called?
- ! Compare the two map libraries  Agy·ant Neon high          1m
+ ◇ Compare the two map libraries  Agy·ant Neon high          1m
    Signed out. Sign in to continue.
  ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
    PR #402 merged · Lists the new upload lock and nine fixes.
@@ -572,7 +572,7 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
     ends(
         "s2",
         50,
-        "! Add rate limits to the public API  Cld·clb   3m",
+        "? Add rate limits to the public API  Cld·clb   3m",
     );
     // In a pane of 156 columns there is room for both.
     ends("s7", 65, "service  Cld·clb Fable max·u   1m");

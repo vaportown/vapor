@@ -10,13 +10,17 @@ use std::collections::BTreeMap;
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, TaskState,
+    AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, SessionId,
+    TaskState,
 };
 use vapor_providers::at_limit::{Notes, describe};
 use vapor_providers::codex_rpc::automatic_claim_blocked;
 
 use crate::auto_claim::unattended_allowed;
 use crate::state::DaemonState;
+
+/// The sessions between two turns, each with its login.
+pub(crate) type Resting = BTreeMap<SessionId, Option<AccountId>>;
 
 /// Tells every session that a claim of this login is under way, for as long as it lives.
 pub(crate) struct Claiming {
@@ -48,7 +52,7 @@ impl DaemonState {
 
     pub(crate) fn note_for_limits(&self, snapshot: &mut PoolSnapshot) {
         let now = snapshot.generated_at_secs;
-        let at_work = self.at_work(&snapshot.leases);
+        let at_work = at_work(&snapshot.leases, &self.resting());
         let may_claim = self.claims_resets();
         for row in &mut snapshot.accounts {
             let notes = Notes {
@@ -62,20 +66,30 @@ impl DaemonState {
     /// Leases a login of the request's own client, else of another one, and of Antigravity last,
     /// because one login serves all of its sessions. Of those that can carry one more session
     /// for a while, the pool takes the one that resets first. After them, each session gets
-    /// about as much as the others. So many sessions don't crowd on one login.
+    /// about as much as the others. So many sessions don't crowd on one login. A session that
+    /// saw fewer than there are now at work on its login gets none. `resting` is read before the
+    /// ledger is locked, or a wait for the sessions would hold up every lease.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
         req: &AcquireLeaseRequest,
         now: u64,
         selection: LeaseSelection<'_>,
+        resting: &Resting,
+        saw: Option<u32>,
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
-        let at_work = self.at_work(&leases.cloned().collect::<Vec<_>>());
+        let at_work = at_work(&leases.cloned().collect::<Vec<_>>(), resting);
         let mut places = BTreeMap::<_, Vec<AccountId>>::new();
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
+            // The session wants to leave its client if it allows another one.
+            let named = (row.provider != req.provider) == req.allow_cross_provider
+                && !req.exclude_accounts.contains(&row.id);
+            if named && saw.is_some_and(|saw| login.at_work > saw) {
+                return None;
+            }
             let limits = login.five_hour.iter().chain(&login.week);
             let left = limits.map(|limit| u32::from(limit.used.remaining())).min();
             let share = left.unwrap_or(0) / (login.at_work + 1);
@@ -92,25 +106,14 @@ impl DaemonState {
         })
     }
 
-    /// The sessions in a turn on each login. One that has just come hasn't said what it does
-    /// yet, and it came to work, also when it still waits at the limit of another login.
-    fn at_work(&self, leases: &[Lease]) -> BTreeMap<AccountId, u32> {
+    pub(crate) fn resting(&self) -> Resting {
         let resting = self.with_tasks(|tasks| {
             let rests = |state| matches!(state, TaskState::Waiting | TaskState::Idle);
             let tasks = tasks.records().filter(|task| rests(task.state));
             let on = tasks.filter_map(|t| Some((t.session_id.clone()?, t.account_id.clone())));
-            on.collect::<BTreeMap<_, _>>()
+            on.collect()
         });
-        let resting = resting.unwrap_or_default();
-        let rests = |lease: &Lease| {
-            let on = resting.get(&lease.session_id);
-            on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
-        };
-        let mut at_work = BTreeMap::new();
-        for lease in leases.iter().filter(|lease| !rests(lease)) {
-            *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
-        }
-        at_work
+        resting.unwrap_or_default()
     }
 
     fn free_reset(&self, row: &AccountRecord, may_claim: bool, now: u64) -> Option<FreeReset> {
@@ -135,17 +138,62 @@ impl DaemonState {
     }
 }
 
+/// The sessions in a turn on each login. One that has just come hasn't said what it does yet,
+/// and it came to work, also when it still waits at the limit of another login.
+fn at_work(leases: &[Lease], resting: &Resting) -> BTreeMap<AccountId, u32> {
+    let rests = |lease: &Lease| {
+        let on = resting.get(&lease.session_id);
+        on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
+    };
+    let mut at_work = BTreeMap::new();
+    for lease in leases.iter().filter(|lease| !rests(lease)) {
+        *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
+    }
+    at_work
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::missions::bench::task;
-    use vapor_proto::{LeaseToken, ModelTier, SessionId};
+    use vapor_proto::{LeaseToken, ModelTier};
+
+    fn asks(state: &DaemonState, session: u32) -> AcquireLeaseRequest {
+        AcquireLeaseRequest {
+            session_id: SessionId(format!("session-{session}")),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 600,
+        }
+    }
+
+    async fn put(state: &DaemonState, id: &str, left: u64, hours: u64) {
+        let now = DaemonState::now_secs();
+        let login = serde_json::json!({
+            "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
+            "readiness": "ready", "active_sessions": 0, "active_frontier_sessions": 0,
+            "supports_images": true,
+            "usage": {
+                "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                "weekly": {
+                    "used": 10_000 - left * 100, "resets_at_secs": now + hours * 3_600,
+                    "window_secs": 604_800,
+                },
+            },
+        });
+        let login = serde_json::from_value(login).unwrap();
+        state.ledger().write().await.upsert_account(login);
+    }
 
     // [limit.switch] [limit.other-client] [usage.order] Many sessions reach a limit at once.
     #[tokio::test]
     async fn a_session_goes_where_it_can_work_for_a_while() {
         let state = DaemonState::new(Default::default(), None, None);
-        let now = DaemonState::now_secs();
         // What is left of the week, and the hours until it resets.
         let logins = [
             ("claude:full", 0, 116),
@@ -157,21 +205,7 @@ mod tests {
             ("codex:last", 30, 90),
         ];
         for (id, left, hours) in logins {
-            let week = serde_json::json!({
-                "used": 10_000 - left * 100, "resets_at_secs": now + hours * 3_600,
-                "window_secs": 604_800,
-            });
-            let login = serde_json::json!({
-                "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
-                "readiness": "ready", "active_sessions": 0, "active_frontier_sessions": 0,
-                "supports_images": true,
-                "usage": {
-                    "observed_at_secs": now, "weekly": week, "groups": [],
-                    "earned_reset_available": false,
-                },
-            });
-            let login = serde_json::from_value(login).unwrap();
-            state.ledger().write().await.upsert_account(login);
+            put(&state, id, left, hours).await;
         }
         let mut sessions = 0;
         let mut go = async |many: usize, out: &[&str]| {
@@ -179,17 +213,8 @@ mod tests {
             for _ in 0..many {
                 sessions += 1;
                 let out = out.iter().chain(&["claude:full"]);
-                let request = AcquireLeaseRequest {
-                    session_id: SessionId(format!("session-{sessions}")),
-                    host_id: state.host_id().clone(),
-                    provider: ProviderKind::Claude,
-                    tier: ModelTier::Standard,
-                    exclude_accounts: out.map(|id| AccountId((*id).into())).collect(),
-                    allow_model_fallback: false,
-                    allow_cross_provider: true,
-                    has_queued_images: false,
-                    ttl_secs: 600,
-                };
+                let mut request = asks(&state, sessions);
+                request.exclude_accounts = out.map(|id| AccountId((*id).into())).collect();
                 let lease = state.acquire_lease(request).await.unwrap().unwrap();
                 went.push(lease.account_id.0);
             }
@@ -209,6 +234,32 @@ mod tests {
         assert_eq!(go(4, &claude).await, shares);
         let others = [&claude[..], &shares[1..]].concat();
         assert_eq!(go(1, &others).await, ["antigravity:local"]);
+    }
+
+    // [limit.switch] Several sessions look at once, and each names the same login.
+    #[tokio::test]
+    async fn a_session_that_saw_fewer_at_work_looks_again() {
+        let state = DaemonState::new(Default::default(), None, None);
+        put(&state, "claude:a", 90, 60).await;
+        // An older version doesn't say what it saw.
+        let sessions = [
+            (Some(0), true),
+            (Some(0), false),
+            (Some(1), true),
+            (None, true),
+        ];
+        for (session, (saw, gets)) in (1..).zip(sessions) {
+            let mut request = asks(&state, session);
+            request.allow_cross_provider = false;
+            let lease = state.acquire_next(request, true, false, saw).await;
+            assert_eq!(lease.unwrap().is_some(), gets, "{session}");
+        }
+        // A session that leaves its client still names the full logins there, for one more look.
+        // How many work on those says nothing about the login that it goes to.
+        put(&state, "claude:a", 0, 60).await;
+        put(&state, "codex:a", 90, 60).await;
+        let lease = state.acquire_next(asks(&state, 9), true, false, Some(0));
+        assert!(lease.await.unwrap().is_some());
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
@@ -257,5 +308,15 @@ mod tests {
         // Another machine doesn't hear of it.
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());
+
+        // Whoever has the ledger doesn't wait for a change of the sessions.
+        let resting = state.resting();
+        let mut ledger = state.ledger().try_write().unwrap();
+        let _change = state.hold_tasks();
+        let mut request = asks(&state, 7);
+        request.provider = login.provider;
+        let selection = LeaseSelection::default();
+        let lease = state.lease_in_order(&mut ledger, &request, now, selection, &resting, None);
+        assert_eq!(lease.unwrap().account_id, login.id);
     }
 }

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The prompt and what it starts: the list of models, names, earlier prompts, a login without room, two Enters, and a restart of the screen."""
+import sys
+
 from home import choice, comes, until
 from journeys import journey
 
@@ -97,6 +99,27 @@ def used_up(home):
     home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
 
 
+@journey("prompt.voice", limit=60)
+def speak(home):
+    """Nobody can speak to this machine. The screen says why, and the prompt goes on as before."""
+    if sys.platform == "darwin":
+        return  # There the program would ask for the microphone.
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.sees("Describe the work")
+    home.check("oice" not in me.text(), "a machine that can't listen offers the key to speak")
+    me.type("/voice")
+    me.key("enter")
+    me.sees("Voice needs a Mac")
+    me.picture("no-voice")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("Started Opus")
+    new = home.client("Fix the upload")
+    home.check(new["first"] == "Fix the upload", f"the client got “{new['first']}”")
+
+
 @journey("prompt.default", limit=120)
 def stands_in(home):
     """The default has no room. The prompt names an equal model on another client and says why, and Enter starts that one."""
@@ -112,6 +135,22 @@ def stands_in(home):
     new = home.client("Fix the upload")
     got = choice(new["args"])
     home.check(new["client"] == "codex" and "astra" in str(got[0]), f"Astra started {new['client']} with {got}")
+
+
+@journey("prompt.default", limit=100)
+def stays(home):
+    """With "Switch logins" off, nothing stands in for a default without room. It says so, and Enter starts nothing."""
+    home.login("claude", five=100, five_resets=1.5)
+    home.login("codex")
+    home.begin()
+    home.vapor("settings", "switch-logins", "off")
+    me = home.screen()
+    me.sees("Claude · Opus", "5h limit")
+    me.picture("stays")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("No login has room for", "Fix the upload")
+    home.check(not home.calls("prompt"), "a client got the prompt although nobody chose it")
 
 
 @journey("prompt.start", "screen.restart", limit=120)

@@ -164,6 +164,10 @@ impl Bed {
     }
 
     fn look(&mut self) -> bool {
+        self.tries().unwrap()
+    }
+
+    fn tries(&mut self) -> Result<bool, String> {
         let login = |id: &str, provider| AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
@@ -206,7 +210,7 @@ impl Bed {
             now: self.now,
             offset: &|_| 0,
         };
-        self.books.look(&db, &at, &mut ask).unwrap()
+        self.books.look(&db, &at, &mut ask)
     }
 
     fn fuel(&mut self) -> MissionFuel {
@@ -339,6 +343,65 @@ fn there_is_no_week_before_everything_was_read_once() {
     assert_eq!(week(&bed), None);
     assert_eq!(bed.fuel(), exactly(20));
     assert_eq!(week(&bed).map(|week| week.fuel()), Some(20));
+}
+
+// [missions.limit] The numbers of before say nothing about now.
+#[test]
+fn a_count_that_fails_again_and_again_is_no_count() {
+    let mut bed = Bed::whole();
+    let board = Board::default();
+    let id = bed.mission.id.clone();
+    let look = |bed: &mut Bed| {
+        let looked = bed.tries();
+        board.put(&bed.books.shown);
+        board.ended(bed.books.whole);
+        looked.is_ok()
+    };
+    assert!(look(&mut bed));
+    let counted = |board: &Board| board.of(&id).week.map(|week| week.fuel());
+    assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
+    bed.sql("ALTER TABLE used_days RENAME COLUMN output TO elsewhere");
+    for _ in 1..TRIES {
+        assert!(!look(&mut bed));
+        assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
+    }
+    assert!(!look(&mut bed));
+    assert_eq!((counted(&board), board.fails()), (None, true));
+    // The screen keeps the last number, and says that it may be too low by now.
+    assert_eq!(board.of(&id).fuel, Some(at_least(ALL)));
+    bed.sql("ALTER TABLE used_days RENAME COLUMN elsewhere TO output");
+    assert!(look(&mut bed));
+    assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
+    assert_eq!(board.of(&id).fuel, Some(exactly(ALL)));
+}
+
+// [missions.limit] Each turn of a manager asks for a look. That makes no broken count out of a
+// moment's trouble.
+#[tokio::test(start_paused = true)]
+async fn a_moments_trouble_is_no_broken_count() {
+    let home = tempfile::tempdir().unwrap();
+    let pool = Some(home.path().join("pool.json"));
+    let state = DaemonState::load_or_new(Default::default(), pool, None).unwrap();
+    let state = state.with_home_dir(home.path().into());
+    state.vapor_store().unwrap();
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    db.execute_batch("ALTER TABLE missions RENAME TO elsewhere")
+        .unwrap();
+    let mut screen = state.home_signal().subscribe();
+    let looks = tokio::spawn(keep(state.clone()));
+    for _ in 0..3 * TRIES {
+        state.used().wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(!state.used().fails() && !screen.has_changed().unwrap());
+    tokio::time::sleep(TRIES * LOOK).await;
+    assert!(state.used().fails() && screen.has_changed().unwrap());
+    screen.mark_unchanged();
+    db.execute_batch("ALTER TABLE elsewhere RENAME TO missions")
+        .unwrap();
+    tokio::time::sleep(LOOK).await;
+    assert!(!state.used().fails() && screen.has_changed().unwrap());
+    looks.abort();
 }
 
 // [missions.fuel] A session can go on with another client before anybody looks.
@@ -588,6 +651,19 @@ fn a_mission_from_before_the_counting_says_at_least() {
         gap: Some(Gap::All),
     };
     assert_eq!(bed.fuel(), later);
+}
+
+// [missions.fuel] What fails for one mission doesn't stop the others, and its number says so.
+#[test]
+fn a_session_that_cant_be_read_makes_the_sum_at_least() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w1'");
+    assert!(bed.tries().is_err());
+    assert!(bed.books.whole);
+    let shown = &bed.books.shown[&bed.mission.id];
+    assert_eq!(shown.fuel, Some(at_least(ALL)));
+    assert!(shown.week.is_some_and(|week| week.at_least));
 }
 
 // [missions.fuel]

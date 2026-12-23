@@ -182,10 +182,10 @@ impl ReserveNotice {
             (row, line[..line.len().min(screen.cols())].to_owned())
         } else {
             let row = self.row.take().unwrap();
-            let Some(line) = screen.grid().get(row) else {
+            let Some(line) = screen.visible_lines().into_iter().nth(row) else {
                 return Ok(());
             };
-            (row, line.iter().collect::<String>().trim_end().to_owned())
+            (row, line)
         };
         write!(
             out,

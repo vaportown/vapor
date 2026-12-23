@@ -558,6 +558,28 @@ fn no_width_cuts_a_word_of_the_voice() {
     }
 }
 
+/// In the last row of a low pane, the sign of the microphone stands beside them.
+#[test]
+fn the_keys_of_the_voice_make_room_one_after_another() {
+    let (t, voice) = listening("");
+    for (width, keys) in [
+        (34, "Space pause · Esc cancel · ↵ start"),
+        (28, "Space pause · Esc cancel · ↵"),
+        (22, "Space · Esc cancel · ↵"),
+        (15, "Space · Esc · ↵"),
+        (7, "Esc · ↵"),
+    ] {
+        let taps = Taps {
+            speak: String::new(),
+            cancel: String::new(),
+            enter: String::new(),
+        };
+        let tokens = t.prompt.voice.keys(&voice.now(), "↵", "start", taps);
+        let row = crate::fit::line(tokens, Vec::new(), width);
+        assert_eq!(row.text(), keys);
+    }
+}
+
 #[test]
 fn f2_speaks_from_anywhere_and_a_new_vapor_waits_for_the_end() {
     let voice = Voice::pretend();

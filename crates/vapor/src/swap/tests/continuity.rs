@@ -1789,7 +1789,7 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
     pty.draw(conversation);
     assert!(limited(&pty), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     // A client draws the conversation again after its window changed.
     for _ in 0..2 {
         pty.draw(conversation);
@@ -1816,7 +1816,7 @@ fn an_old_refusal_in_a_codex_conversation_is_history() {
     };
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (true, false), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (false, true));
     pty.enters_written.set(1);
@@ -2451,6 +2451,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         wake_tx,
         cwd: cwd_str.clone(),
         started_at: started_after,
+        opened_at: None,
         probed_output: None,
         probe: None,
         probe_finished: None,
@@ -2567,6 +2568,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         wake_tx,
         cwd: "/Users/dev/src/vapor".into(),
         started_at: UNIX_EPOCH,
+        opened_at: None,
         probed_output: Some(output),
         probe: Some(ConversationProbe { output, result }),
         probe_finished: Some(output),
@@ -2838,6 +2840,57 @@ fn a_hidden_client_gets_every_key_although_it_writes_at_the_same_moment() {
         assert!(matches!(result, AdmissionResult::Admitted), "{got:?}");
         assert_eq!(written.text(), got);
         assert!(next.next().is_none());
+    }
+}
+
+/// The service can be away for a moment while a hidden client asks. That is no choice of the
+/// person, so the question waits. Only when they turn answers off does the client count as lost.
+#[test]
+fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
+    use vapor_vt::samples::{CLAUDE_ACCOUNT_COPY_QUESTION, CLAUDE_FOLDER_QUESTION};
+    for (question, accept) in [
+        (CLAUDE_ACCOUNT_COPY_QUESTION, "Copy to"),
+        (CLAUDE_FOLDER_QUESTION, "Yes, I trust"),
+    ] {
+        let question = question.replace('❯', " ");
+        let question = question.replace(&format!("  {accept}"), &format!("❯ {accept}"));
+        for (away_from, allowed) in [(1, true), (2, true), (2, false)] {
+            let (mut pty, reader, written, _) = idle_handoff_client();
+            let gate = SessionApproval::new(true);
+            let (now, pace) = (Instant::now(), Pace::default().faster(20));
+            pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+            let project = vec!["/tmp/vapor-fixture/project".to_owned()];
+            let mut looks = 0;
+            let result = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(30),
+                &gate,
+                FolderAnswerer::new(true, project, now, pace),
+                |_, _| {
+                    looks += 1;
+                    if looks == away_from {
+                        gate.disconnected();
+                    }
+                    match looks {
+                        1 => reader
+                            .send(PtyEvent::Output(question.clone().into()))
+                            .unwrap(),
+                        8 => {
+                            assert_eq!(written.text(), "");
+                            gate.set_enabled(allowed);
+                        }
+                        _ if !written.text().is_empty() => reader
+                            .send(PtyEvent::Output(vapor_vt::samples::CLAUDE_IDLE.into()))
+                            .unwrap(),
+                        _ => {}
+                    }
+                    true
+                },
+            );
+            assert_eq!(matches!(result, AdmissionResult::Admitted), allowed);
+            assert_eq!(written.text(), if allowed { "\r" } else { "" });
+            assert!(looks >= 8);
+        }
     }
 }
 

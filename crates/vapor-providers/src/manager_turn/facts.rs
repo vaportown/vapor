@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use vapor_core::missions::{
-    Doing, Folder, Manager, Question, Seen, Stage, Why, Worker, for_a_model, grouped, may_hire,
+    Count, Doing, Folder, Manager, Question, Seen, Stage, Why, Worker, for_a_model, grouped,
+    may_hire,
 };
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -211,6 +212,12 @@ impl Facts<'_> {
                 grouped(limit),
                 week.used()
             ),
+            (None, None) if self.manager.limit.count == Count::Fails => {
+                "- This mission has a limit, and Vapor can't count what it used. No worker starts \
+                 or gets more work until Vapor can count again, or until the person lets the \
+                 mission go on. Vapor asks them. What you start or tell now waits until then.\n"
+                    .into()
+            }
             (None, None) => String::new(),
         };
         let place = match self.seen.folder {
@@ -364,6 +371,7 @@ Your answer is one JSON object and nothing else:
         let seen = session.and_then(|id| self.seen.sessions.get(id));
         let words = match &worker.stage {
             Stage::Queued if self.manager.limit.full.is_some() => "waits for the limit",
+            Stage::Queued if self.manager.limit.count == Count::Fails => "waits for the count",
             Stage::Opening { asked: false, .. } if worker.no_usage => {
                 "can't start before a login has room for its model"
             }
