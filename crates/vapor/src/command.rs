@@ -4462,7 +4462,7 @@ mod tests {
         for current in [
             "vapor harness ls",
             "vapor harness import",
-            "vapor claude [--session <session-id>]",
+            "vapor claude [--here] [--session <session-id>]",
             "<harness-id>",
         ] {
             assert!(help.contains(current), "help lacks `{current}`");

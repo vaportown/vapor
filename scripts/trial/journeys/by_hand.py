@@ -219,7 +219,8 @@ def another_terminal(home):
     types(home, f"""{elsewhere} claude --append-system-prompt "it's \\$HOME; all" 'Sort the shelves'""")
     first = until(lambda: next(iter(home.clients()), None), lambda: f"it doesn't start: {app.text()[-300:]!r}")
     home.say("runs", first["args"])
-    if "it's $HOME; all" not in first["args"]:
+    # Vapor puts its own words for the agent below the person's.
+    if not any(word.startswith("it's $HOME; all\n") for word in first["args"]):
         wrong.append(f"the client gets other words: {first['args']}")
     wrong.tries("Rex shows it", home.front, "They are sorted.")
     if app.front_tab() == place:
