@@ -30,7 +30,7 @@ const ENDING: u64 = 10;
 const REASON: &str = "reason";
 pub(crate) const RETRY: &str = "vapor.reopen_if_refused";
 
-/// The daemon may restart after saving the opening key and before Rex answers.
+/// Keep the original run until the new wrapper registers, even across daemon restarts.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Retry {
     session: SessionId,
@@ -361,8 +361,13 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
             }
             last.waiting.remove(run);
             if reopen {
-                // The key that the recovery uses for this run. Whoever comes second opens nothing.
-                let key = reference(run);
+                // Share the first key with recovery. After a failed start Rex may
+                // still know that key and return a pane whose wrapper is fenced.
+                let key = if reason(&task).is_some() {
+                    rex_link::random()
+                } else {
+                    reference(run)
+                };
                 if let Err(no) = actions::reopen(&state, &task.id, &key, None).await {
                     last.wait(run.clone(), no.1);
                     continue;

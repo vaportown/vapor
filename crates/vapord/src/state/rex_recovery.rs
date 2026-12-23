@@ -958,4 +958,32 @@ mod tests {
         }
         assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
     }
+
+    // [sessions.reopen] The recovery's own pane opened, and then no wrapper registered.
+    #[tokio::test]
+    async fn a_recovered_session_that_never_starts_is_not_forgotten() {
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let shell = seen(&server("local", "first"), Some(true));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        lose(&state);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        let mut wake = state.home_signal().subscribe();
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+
+        // Nobody waits two real minutes for a wrapper here.
+        tokio::time::pause();
+        while ended(&state.get_task("original").unwrap()).is_none() {
+            wake.changed().await.unwrap();
+        }
+        tokio::time::resume();
+        assert!(state.recover_lost_sessions().is_none());
+        lost::look(&state).await;
+        let needs = crate::home::needs::read(&state);
+        assert_eq!(needs.len(), 1);
+        assert!(needs[0].text.contains("It never started."));
+    }
 }
