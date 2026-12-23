@@ -440,6 +440,60 @@ fn time_the_first_frame_and_each_key() {
     println!("PERF_METRIC home_key_to_frame_ms_p95={:.2}", worst.1);
 }
 
+/// Replay only on failure. A frame that ended one wait too soon can put the
+/// following keys a frame behind, so show the earlier steps as well.
+fn frame_report(cols: u16, rows: u16, seen: &str, steps: &[Vec<u8>], counts: &[usize]) -> String {
+    use std::fmt::Write as _;
+
+    let mut report = String::new();
+    let mut screen = VtScreen::new(rows.into(), cols.into(), 0);
+    let mut frames = seen.split_inclusive(FRAME);
+    for frame in frames.by_ref().take(counts[0]) {
+        screen.feed(frame.as_bytes());
+    }
+    for (i, (step, pair)) in steps.iter().zip(counts.windows(2)).enumerate() {
+        let count = pair[1] - pair[0];
+        let key = String::from_utf8_lossy(step);
+        let unit = if count == 1 { "frame" } else { "frames" };
+        writeln!(report, "step {} {key:?} saw {count} {unit}", i + 1).unwrap();
+        for number in pair[0] + 1..=pair[1] {
+            let frame = frames.next().unwrap();
+            let before = screen.visible_lines();
+            let cursor = screen.cursor();
+            screen.feed(frame.as_bytes());
+            writeln!(
+                report,
+                "  frame {number} cursor {cursor:?} -> {:?}",
+                screen.cursor()
+            )
+            .unwrap();
+            let lines = before.into_iter().zip(screen.visible_lines()).enumerate();
+            let mut changed = lines.filter(|(_, (a, b))| a != b).peekable();
+            if changed.peek().is_none() {
+                let output: String = frame.chars().take(160).collect();
+                writeln!(report, "    same text, output {output:?}").unwrap();
+            }
+            for (row, (a, b)) in changed {
+                writeln!(report, "    row {} {a:?} -> {b:?}", row + 1).unwrap();
+                if count == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    report
+}
+
+#[test]
+fn an_extra_frame_reports_the_step_and_the_rows_that_changed() {
+    let seen = format!("ready{FRAME}\rF    {FRAME}\rFi{FRAME}\x1b[2;1Hrequest{FRAME}cleanup");
+    let report = frame_report(80, 30, &seen, &[b"F".to_vec(), b"i".to_vec()], &[1, 2, 4]);
+    assert!(report.contains(r#"step 2 "i" saw 2 frames"#), "{report}");
+    assert!(report.contains(r#"row 1 "F" -> "Fi""#), "{report}");
+    assert!(report.contains(r#"row 2 "" -> "request""#), "{report}");
+    assert!(!report.contains("cleanup"), "{report}");
+}
+
 /// How long the start of the program took, the first frame, and each key, in 40 runs.
 fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration>) {
     let folder = tempfile::tempdir().unwrap();
@@ -449,7 +503,7 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
     keep_screen(role, cols, rows, &kept);
     let kept = std::fs::read(&kept).unwrap();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
-    for _ in 0..40 {
+    for run in 1..=40 {
         // Without what the last one typed.
         std::fs::write(&saved, &kept).unwrap();
         let start = Instant::now();
@@ -480,9 +534,11 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
                     .map(Vec::from),
             );
         }
-        let before = window.frames();
+        let mut counts = Vec::with_capacity(steps.len() + 1);
         for step in &steps {
-            let (frames, start) = (window.frames(), Instant::now());
+            let frames = window.frames();
+            counts.push(frames);
+            let start = Instant::now();
             window.press(step);
             window.until("a frame", |w| w.frames() > frames);
             keys.push(start.elapsed());
@@ -490,7 +546,15 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
         window.signal("-TERM");
         // A second frame for one key would have ended the wait for the next one too early.
         let seen = window.end().seen;
-        assert_eq!(seen.matches(FRAME).count(), before + steps.len());
+        let before = counts[0];
+        let total = seen.matches(FRAME).count();
+        counts.push(total);
+        assert_eq!(
+            total,
+            before + steps.len(),
+            "{role} {cols} by {rows}, run {run}, {before} frames before the first key\n{}",
+            frame_report(cols, rows, &seen, &steps, &counts)
+        );
     }
     (program, first, keys)
 }
