@@ -62,6 +62,13 @@ fn open(key: &str, worker: &str, session: Option<&str>) -> Do {
     }
 }
 
+fn settle(key: &str, session: Option<&str>) -> Do {
+    Do::Settle {
+        key: key.into(),
+        session: session.map(Into::into),
+    }
+}
+
 fn open_chat(key: &str, session: Option<&str>) -> Do {
     Do::OpenChat {
         key: key.into(),
@@ -145,6 +152,11 @@ impl Bed {
     fn worker(&self, name: &str) -> &Worker {
         let mut workers = self.manager.workers.iter();
         workers.find(|w| w.name == name).expect("such a worker")
+    }
+
+    /// Whether a worker keeps others out of the mission's folder.
+    fn in_folder(&self) -> bool {
+        self.manager.works(&self.seen.sessions)
     }
 
     fn count(&self, kind: EntryKind) -> usize {
@@ -631,7 +643,7 @@ fn a_worker_opens_under_one_key_until_it_is_settled() {
     bed.wait(119);
     assert!(bed.todo().is_empty());
     bed.wait(1);
-    assert_eq!(bed.todo(), [Do::Settle { key: W1.into() }]);
+    assert_eq!(bed.todo(), [settle(W1, Some("s1"))]);
     // Only now that it can't start any more is there another opening, of the same session.
     bed.opened(W1, Pane::Never("no client started".into()));
     assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some("s1"))]);
@@ -640,6 +652,41 @@ fn a_worker_opens_under_one_key_until_it_is_settled() {
     assert!(bed.todo().is_empty());
     assert_eq!(bed.last().kind, EntryKind::Problem);
     assert_eq!(bed.turn().why, "Something went wrong.");
+}
+
+#[test]
+fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    let idle = SessionState::Done;
+    assert_eq!(bed.shown(false, idle), MissionState::Resting);
+    let later = || Pane::Later("No login has room for Opus.".into());
+    bed.opened(W1, later());
+    let text = "w1 can't start yet: No login has room for Opus. Vapor keeps trying.";
+    assert_eq!(
+        (bed.last().kind, bed.last().text.as_str()),
+        (EntryKind::Problem, text)
+    );
+    bed.wait(30);
+    assert_eq!(bed.turn().why, "Something went wrong.");
+    bed.answer(bed.now + DAY, false, Vec::new());
+    let waiting = MissionState::WaitingForUsage { until: None };
+    assert_eq!(bed.shown(false, idle), waiting);
+    for _ in 0..20 {
+        bed.wait(HOUR);
+        assert_eq!(bed.todo(), [open(W1, "w1", None)]);
+        bed.opened(W1, later());
+    }
+    assert_eq!(
+        (bed.count(EntryKind::Problem), &bed.manager.turn),
+        (1, &None)
+    );
+    bed.open("w1");
+    bed.wait(60);
+    assert_eq!(
+        (bed.worker("w1").failed, bed.worker("w1").silent),
+        (0, false)
+    );
 }
 
 #[test]
@@ -766,8 +813,11 @@ fn a_worker_that_never_began_is_silent_too() {
 fn a_failed_check_is_reported_once() {
     let mut bed = Bed::checked();
     bed.hire();
-    for (key, problems) in [("7/1", 1), ("7/1", 1), ("7/2", 2)] {
-        bed.session(W1).landing = Some((key.into(), "The build failed.".into()));
+    let (first, second) = (Some("7/1"), Some("7/2"));
+    // The last one fails like the one before, and there was a fix in between.
+    let cases = [(first, 1), (first, 1), (second, 2), (None, 2), (second, 3)];
+    for (key, problems) in cases {
+        bed.session(W1).landing = key.map(|key| (key.into(), "The build failed.".into()));
         bed.wait(60);
         assert_eq!(bed.count(EntryKind::Problem), problems);
     }
@@ -823,6 +873,22 @@ fn typed_text_that_starts_a_turn_is_done() {
 }
 
 #[test]
+fn text_that_was_typed_right_after_a_turn_keeps_the_folder() {
+    let mut bed = Bed::checked();
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.hire();
+    bed.act(Author::Chat, tell("w1", "Now the next page."))
+        .unwrap();
+    bed.act(Author::Chat, start("Second.")).unwrap();
+    bed.finishes(W1, "t1", "Done.");
+    bed.look();
+    assert!(matches!(bed.todo()[..], [Do::Type { .. }]));
+    bed.wait(20);
+    assert_eq!(bed.count(EntryKind::Result), 1);
+    assert_eq!(bed.worker("w2").stage, Stage::Queued);
+}
+
+#[test]
 fn text_that_cant_be_typed_opens_the_conversation_again_at_once() {
     for text in ["Look at @docs/install.md.", &"a".repeat(600)] {
         let mut bed = Bed::checked();
@@ -845,6 +911,20 @@ fn text_waits_while_a_worker_works_and_survives_a_crash() {
     bed.look();
     let say = bed.worker("w1").say.as_deref();
     assert_eq!(say, Some("Read the log first."));
+}
+
+#[test]
+fn text_for_a_worker_whose_client_is_gone_opens_it_again() {
+    for how in [How::Crashed("signal 9".into()), How::Quit, How::Lost] {
+        let mut bed = Bed::checked();
+        bed.hire();
+        bed.finishes(W1, "t1", "Done.");
+        bed.wait(20);
+        bed.does(W1, Doing::Closed(how));
+        bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+        assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+        assert_eq!(bed.worker("w1").say.as_deref(), Some("One more page."));
+    }
 }
 
 #[test]
@@ -906,7 +986,7 @@ fn a_stopped_worker_closes_also_while_its_pane_opens() {
     };
     bed.act(Author::Chat, start("Fix it.")).unwrap();
     bed.act(Author::Chat, stop()).unwrap();
-    assert_eq!(bed.todo(), [Do::Settle { key: W1.into() }]);
+    assert_eq!(bed.todo(), [settle(W1, None)]);
     bed.does("s1", Doing::Opening);
     bed.opened(W1, Pane::Asked("s1".into()));
     assert_eq!(bed.todo(), [close("s1")]);
@@ -1144,11 +1224,19 @@ fn a_crashed_chat_comes_back_once_then_as_a_new_one() {
 
 #[test]
 fn a_chat_that_the_person_quits_stays_closed() {
-    let mut bed = Bed::checked();
-    bed.does(CHAT, Doing::Closed(How::Quit));
-    bed.wait(HOUR);
-    assert_eq!(bed.mission.status, Status::Active);
-    assert!(bed.todo().is_empty());
+    for new_pane in [false, true] {
+        let mut bed = Bed::checked();
+        if new_pane {
+            bed.does(CHAT, crashed());
+            bed.look();
+            bed.does(CHAT, Doing::Opening);
+            bed.opened("m-1-chat-2", Pane::Asked(CHAT.into()));
+        }
+        bed.does(CHAT, Doing::Closed(How::Quit));
+        bed.wait(HOUR);
+        assert_eq!(bed.mission.status, Status::Active);
+        assert!(bed.todo().is_empty());
+    }
 }
 
 #[test]
@@ -1183,29 +1271,51 @@ fn a_worker_that_was_done_stays_closed_when_rex_comes_back() {
 
 #[test]
 fn a_paused_mission_starts_nothing() {
-    let mut bed = Bed::checked();
-    bed.hire();
-    bed.set(Status::Paused);
-    assert_eq!(bed.mission.check_at, None);
-    bed.act(Author::Chat, start("Second.")).unwrap();
-    bed.does(W1, crashed());
-    bed.write(Author::Person, EntryKind::Answer, "Ship?\n\nAnswer: Yes");
-    bed.wait(DAY);
-    assert_eq!((bed.todo(), bed.manager.turn.is_some()), (vec![], false));
-    assert_eq!(bed.shown(true, SessionState::Working), MissionState::Paused);
-    bed.set(Status::Active);
-    let both = [open("m-1-w1-2", "w1", Some(W1)), open("m-1-w2", "w2", None)];
-    assert_eq!(bed.todo(), both);
+    for gone in [crashed(), Doing::Closed(How::Lost)] {
+        let mut bed = Bed::checked();
+        bed.hire();
+        bed.set(Status::Paused);
+        assert_eq!(bed.mission.check_at, None);
+        bed.act(Author::Chat, start("Second.")).unwrap();
+        bed.does(W1, gone);
+        bed.write(Author::Person, EntryKind::Answer, "Ship?\n\nAnswer: Yes");
+        bed.wait(DAY);
+        assert_eq!((bed.todo(), bed.manager.turn.is_some()), (vec![], false));
+        assert_eq!(bed.shown(true, SessionState::Working), MissionState::Paused);
+        assert!(!bed.in_folder(), "another mission may use its folder");
+        bed.set(Status::Active);
+        let both = [open("m-1-w1-2", "w1", Some(W1)), open("m-1-w2", "w2", None)];
+        assert_eq!(bed.todo(), both);
+    }
 }
 
 #[test]
-fn an_opening_waits_while_its_mission_is_paused() {
+fn an_opening_is_settled_when_its_mission_pauses() {
     let mut bed = Bed::checked();
     bed.act(Author::Chat, start("Fix it.")).unwrap();
     bed.set(Status::Paused);
-    assert!(bed.todo().is_empty());
+    assert_eq!(bed.todo(), [settle(W1, None)], "Rex may have the request");
+    bed.opened(W1, Pane::Never("nothing opened".into()));
+    assert!(bed.todo().is_empty() && !bed.in_folder());
+    assert_eq!(bed.worker("w1").failed, 0, "nothing went wrong");
     bed.set(Status::Active);
-    assert_eq!(bed.todo(), [open(W1, "w1", None)], "the same key as before");
+    assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", None)]);
+}
+
+#[test]
+fn text_that_started_nothing_leaves_the_folder_while_its_mission_is_paused() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(20);
+    bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+    bed.set(Status::Paused);
+    bed.wait(119);
+    assert!(bed.in_folder());
+    bed.wait(1);
+    assert!(!bed.in_folder());
+    bed.set(Status::Active);
+    assert_eq!(bed.todo(), [close(W1)], "it opens again with the text");
 }
 
 /// What the daemon does after it looked at every mission.
