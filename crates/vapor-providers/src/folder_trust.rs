@@ -135,7 +135,7 @@ fn text_of(file: &Path, most: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, slice::from_ref};
 
     /// A folder of the test's own, and its real path: a client prints that one.
     fn place(name: &str) -> (tempfile::TempDir, PathBuf) {
@@ -169,8 +169,8 @@ mod tests {
         fs::create_dir_all(repo.join("sub/folder")).unwrap();
         assert_eq!(repository_roots(&repo.join("sub")), Vec::<PathBuf>::new());
         fs::create_dir_all(repo.join(".git")).unwrap();
-        assert_eq!(repository_roots(&repo), [repo.clone()]);
-        assert_eq!(repository_roots(&repo.join("sub/folder")), [repo.clone()]);
+        assert_eq!(repository_roots(&repo), from_ref(&repo));
+        assert_eq!(repository_roots(&repo.join("sub/folder")), from_ref(&repo));
 
         link(&repo.join(".git"), &tree);
         fs::create_dir_all(tree.join("sub")).unwrap();
@@ -191,8 +191,9 @@ mod tests {
         // Unpacked from an archive: its file names an entry that belongs to another worktree.
         let borrowed = at.join("borrowed");
         fs::create_dir_all(&borrowed).unwrap();
-        fs::copy(tree.join(".git"), borrowed.join(".git")).unwrap();
-        assert_eq!(repository_roots(&borrowed), [borrowed.clone()]);
+        let link = fs::read(tree.join(".git")).unwrap();
+        fs::write(borrowed.join(".git"), link).unwrap();
+        assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
         // An entry of its own that points at the repository.
         let entry = borrowed.join("entry");
         fs::create_dir_all(&entry).unwrap();
@@ -207,7 +208,7 @@ mod tests {
         )
         .unwrap();
         fs::write(borrowed.join(".git"), "gitdir: entry\n").unwrap();
-        assert_eq!(repository_roots(&borrowed), [borrowed.clone()]);
+        assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
         // A submodule, and a file that names nothing.
         let module = at.join("repo/.git/modules/one");
         fs::create_dir_all(&module).unwrap();
@@ -217,7 +218,7 @@ mod tests {
             "gitdir:\n".into(),
         ] {
             fs::write(borrowed.join(".git"), text).unwrap();
-            assert_eq!(repository_roots(&borrowed), [borrowed.clone()]);
+            assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
         }
     }
 
