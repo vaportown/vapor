@@ -3528,6 +3528,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
     /// One account used up its five hours. Then another one signed in at the same place, with a
     /// plan that has only a week.
     #[tokio::test]
+    #[ignore = "polls the mock client across seven daemon starts (scripts/long-tests.sh)"]
     async fn a_limit_stays_with_the_account_that_reached_it() {
         use crate::state::DaemonState;
         let home = tempfile::tempdir().unwrap();
@@ -3761,6 +3762,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
     }
 
     #[tokio::test]
+    #[ignore = "polls mock clients for fifteen profiles (scripts/long-tests.sh)"]
     async fn native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold() {
         let home = unique_temp_dir("claude-model-limit-probe");
         let claude_bin = home.join("mock-claude");
