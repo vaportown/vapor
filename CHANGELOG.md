@@ -13,7 +13,6 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - A session that waits for its next try forgot it when Vapor's service restarted in between. It goes on once the service is back.
 - If you spoke an answer, chose another one, and pressed Enter while your last words still came in, Vapor sent the words. It sends the answer that is highlighted.
 - If you spoke in the prompt and pressed Enter in an open list before your last words had come, the prompt started. Enter chooses from the list.
-- A login that is billed per token could get a session by itself: at a limit, after a restart, or when you named no login. It gets one only when you, the mission, or the conversation names it, or when no other login can take it.
 - A question about a folder, or about the copy of a conversation, waited for you when Vapor's service was away at that moment, or the session went on in a new conversation. Vapor answers it once the service is back.
 - A reply that you send from Vapor's screen could be refused, or wait in the session's editor, because the client drew something in the moment of the key. Vapor types it again.
 - In Claude Code's classic renderer, a session with a stashed draft could move to another login and leave the draft behind. It stays with its draft.
