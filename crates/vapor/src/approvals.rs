@@ -5342,6 +5342,20 @@ mod tests {
     }
 
     #[test]
+    fn a_local_program_keeps_its_path_for_the_judge() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let menu = request("./tools/ls", 0);
+        let (id, prompt) = rig.at(0, Some(&menu), None).judge.unwrap();
+        assert!(prompt.contains("./tools/ls"));
+        assert!(rig.at(20, Some(&menu), None).keys.is_none());
+        // The person took over while the judge was deciding.
+        assert!(rig.at(30, Some(&menu), Some(1)).keys.is_none());
+        approve(&mut rig, &id);
+        assert!(rig.at(50, Some(&menu), None).keys.is_none());
+    }
+
+    #[test]
     fn fast_allow_approves_safe_workspace_commands_without_a_judge() {
         let mut rig = Rig::new(ApprovalMode::Auto);
         rig.approver = rig.approver.with_fast_allow(true);

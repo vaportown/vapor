@@ -374,7 +374,6 @@ fn drive_loop<'a>(
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
                         tell_time(&mut screen);
-                        painter.forget();
                         rows = resize(host, &mut screen, &mut painter)?;
                         screen.edited(part, text);
                     }
@@ -1201,6 +1200,32 @@ mod tests {
             [5_999, 6_001, 15_999, 16_001].map(shown),
             [true, false, false, true]
         );
+    }
+
+    #[test]
+    fn a_resize_back_to_the_same_width_restores_the_missing_text() {
+        let draft = format!("{}right edge", "x".repeat(45));
+        let played = play(
+            vec![
+                (100, Event::Bytes(draft.into_bytes())),
+                (500, Event::Resized),
+            ],
+            1_000,
+        );
+        // The terminal shrank and grew again before the loop could ask for its size.
+        // The color query marks where the loop heard about the resize.
+        let bytes = played.written.concat();
+        let (before, after) = bytes.rsplit_once(ASK_COLORS).unwrap();
+        let mut terminal = VtScreen::new(24, 80, 0);
+        terminal.feed(before.as_bytes());
+        let original = terminal.visible_lines();
+        assert!(original.join("\n").contains("right edge"));
+        terminal.resize(24, 40);
+        terminal.resize(24, 80);
+        assert_ne!(terminal.visible_lines(), original);
+        terminal.feed(after.as_bytes());
+        assert_eq!(terminal.visible_lines(), original);
+        assert_eq!(after.matches("\x1b[2J").count(), 1);
     }
 
     // [screen.fast]

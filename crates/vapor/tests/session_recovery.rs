@@ -5,6 +5,7 @@
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use vapor_providers::mission_receipts::{OPENING, allow};
 
 #[tokio::test]
 async fn local_resume_skips_discovery_only_for_explicit_ids() {
@@ -102,10 +103,11 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
         (&["codex", "--task", id], false),
     ] {
         // The daemon does this before it asks Rex for a pane. One opening starts once.
-        assert!(vapor_providers::mission_receipts::allow(home.path(), id).unwrap());
+        assert!(allow(home.path(), id, "again").unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
         command
             .env_clear()
+            .env(OPENING, "again")
             .env("HOME", home.path())
             .env("PATH", home.path())
             .env(

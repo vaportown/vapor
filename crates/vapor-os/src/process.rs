@@ -195,6 +195,36 @@ pub fn kill_group(group: u32) -> io::Result<()> {
     }
 }
 
+/// Tells the program `pid` that its terminal is gone. The rest of its process group hears it
+/// too, unless that group is the caller's own.
+pub fn hang_up(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process"))?;
+        // SAFETY: both calls only look a process up.
+        let (group, own) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+        let to = if group > 1 && group != own {
+            -group
+        } else {
+            pid
+        };
+        // SAFETY: `kill` takes plain integers and touches no memory of this process.
+        if unsafe { libc::kill(to, libc::SIGHUP) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err(crate::unsupported("hanging up on a program"))
+    }
+}
+
 /// The shell that runs a POSIX helper script, where this system has one.
 pub fn posix_shell() -> io::Result<&'static std::path::Path> {
     #[cfg(unix)]
@@ -650,6 +680,32 @@ mod tests {
         // On a thread of its own, so that the other tests keep theirs.
         let raised = std::thread::spawn(raise_priority).join().unwrap();
         assert_eq!(raised, cfg!(target_os = "macos"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_ends_a_program_and_its_group_but_never_ours() {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        let hung_up = |mut program: std::process::Child| {
+            hang_up(program.id()).unwrap();
+            program.wait().unwrap().signal() == Some(libc::SIGHUP)
+        };
+        // This one shares the group of the test.
+        assert!(hung_up(Command::new("sleep").arg("60").spawn().unwrap()));
+
+        let mut shell = Command::new("sh");
+        shell.args(["-c", "sleep 60 & echo; wait"]);
+        shell.stdout(std::process::Stdio::piped());
+        let mut shell = own_group(&mut shell).spawn().unwrap();
+        let mut out = shell.stdout.take().unwrap();
+        out.read_exact(&mut [0]).unwrap();
+        assert!(hung_up(shell));
+        // The other program in the group has the pipe open until it ends.
+        assert_eq!(out.read(&mut [0]).unwrap(), 0);
+        for pid in [0, 1, u32::MAX] {
+            assert!(hang_up(pid).is_err());
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
