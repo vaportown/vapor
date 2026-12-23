@@ -49,6 +49,8 @@ pub const LEFT_STANDING: Duration = vapor_providers::judge::REVIEW_LIMIT;
 
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
+/// How often Enter goes to the menu of one request.
+const PRESSES: u8 = 3;
 const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
 const SESSION_DISABLED: &str = "Vapor Approve was switched off for this session.";
 const MENU_INPUT: &str = "You used this menu. Choose an answer in the terminal.";
@@ -161,6 +163,15 @@ pub(crate) enum ReviewCause {
     PersonTookOver,
 }
 
+/// The Enters that went to the menu of a request.
+#[derive(Debug, Clone, Copy)]
+struct Presses {
+    times: u8,
+    last: Instant,
+    /// When the client was first seen to go on drawing after the last one.
+    drew: Option<Instant>,
+}
+
 #[derive(Debug)]
 struct Pending {
     request: ApprovalRequest,
@@ -184,6 +195,7 @@ struct Pending {
     checking: Option<readings::Flight>,
     deferred: Option<DeferredPrompt>,
     confirmation: Confirmation,
+    presses: Option<Presses>,
     /// What the person read about a request before more of it could be seen.
     said: Option<&'static str>,
 }
@@ -698,27 +710,50 @@ impl Approver {
     /// the request's lifetime and the grace for an attempted or delayed answer.
     pub(crate) fn key_deadline(&self) -> Option<Instant> {
         let pending = self.current.as_ref()?;
-        if pending.phase != Phase::Approving || pending.hidden_until.is_some() {
+        if pending.hidden_until.is_some() {
             return None;
         }
+        let start = match pending.phase {
+            Phase::Approving => pending.confirmation.grace_start(),
+            Phase::Pressed(first) => Some(first),
+            _ => return None,
+        };
         let end = pending.first_seen.checked_add(LEFT_STANDING)?;
-        let answer = pending
-            .confirmation
-            .grace_start()
-            .and_then(|at| at.checked_add(self.pace.answer_grace));
+        let answer = start.and_then(|at| at.checked_add(self.pace.answer_grace));
         Some(answer.map_or(end, |until| end.min(until)))
+    }
+
+    /// Whether the menu of the current request has been there long enough to take a key.
+    pub(crate) fn menu_takes_keys(&self, now: Instant) -> bool {
+        self.current.as_ref().is_some_and(|pending| {
+            now.saturating_duration_since(pending.first_seen) >= self.pace.menu_ready
+        })
     }
 
     /// The caller wrote the keys of the last step to the client, whole. Only then does an
     /// Enter that answers the request count as pressed; keys that were withheld or failed
     /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.
     pub fn key_written(&mut self, now: Instant) {
-        if let Some(pending) = self.current.as_mut()
-            && pending.phase == Phase::Approving
+        let Some(pending) = self.current.as_mut() else {
+            return;
+        };
+        let pressed = |times| {
+            Some(Presses {
+                times,
+                last: now,
+                drew: None,
+            })
+        };
+        if let (Phase::Pressed(_), Some(before)) = (pending.phase, pending.presses) {
+            pending.presses = pressed(before.times + 1);
+        } else if pending.phase == Phase::Approving
             && let Confirmation::Offered(first, key) = pending.confirmation
         {
             match key {
-                FolderStep::Confirm => pending.phase = Phase::Pressed(now),
+                FolderStep::Confirm => {
+                    pending.phase = Phase::Pressed(now);
+                    pending.presses = pressed(1);
+                }
                 FolderStep::MoveUp | FolderStep::MoveDown => {
                     pending.moves += 1;
                     pending.last_move_distance = Some(pending.distance_to_choice());
@@ -726,6 +761,45 @@ impl Approver {
                 }
             }
         }
+    }
+
+    /// Enter once more, for a client that passed over the last one: it went on drawing, and the
+    /// same menu still stands there, with the pointer on the same answer. `drawn` is when the
+    /// client last wrote something. One that writes nothing may have yet to read the key, and
+    /// another one would then go to whatever follows the menu.
+    pub(crate) fn press_again(
+        &mut self,
+        now: Instant,
+        frame: ApprovalFrame<'_>,
+        drawn: Instant,
+        modes: &TermModes,
+    ) -> Option<&'static [u8]> {
+        // Half a second, and the tenth of one that a client needs to act on a key.
+        let pause = self.pace.answer_grace / 6;
+        let acts = pause / 5;
+        let pending = self.current.as_mut()?;
+        let (Phase::Pressed(first), ApprovalFrame::Visible(menu, visible_for)) =
+            (pending.phase, frame)
+        else {
+            return None;
+        };
+        if pending.request != *menu || visible_for < now.saturating_duration_since(first) {
+            return None;
+        }
+        let presses = pending.presses.as_mut()?;
+        if drawn.saturating_duration_since(presses.last) >= acts {
+            presses.drew.get_or_insert(now);
+        }
+        let passed_over = presses
+            .drew
+            .is_some_and(|at| now.saturating_duration_since(at) >= acts);
+        (passed_over
+            && presses.times < PRESSES
+            && now.saturating_duration_since(presses.last) >= pause)
+            .then(|| {
+                menu.shortcut
+                    .unwrap_or_else(|| modes.key_for(FolderStep::Confirm))
+            })
     }
 
     /// A frame arrived before the writer attempted any bytes. Let the next
@@ -1553,6 +1627,7 @@ impl Approver {
             checking: None,
             deferred: None,
             confirmation: Confirmation::NotOffered,
+            presses: None,
             said: None,
         };
         let mut judge = None;
@@ -2032,6 +2107,44 @@ mod tests {
             .map(|i| format!("cargo build -p package{i:03}"))
             .collect();
         menu
+    }
+
+    #[test]
+    fn only_a_client_that_passed_over_enter_gets_it_again() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let menu = request("cargo test -p vapor-vt", 0);
+        rig.at(0, Some(&menu), None);
+        let enter = Some(b"\r".as_slice());
+        assert_eq!(rig.at(400, Some(&menu), None).keys, enter);
+        let (start, modes) = (rig.start, TermModes::default());
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut again = |ms, menu: &ApprovalRequest, visible_ms, drawn_ms| {
+            let frame = ApprovalFrame::Visible(menu, Duration::from_millis(visible_ms));
+            let key = (rig.approver).press_again(at(ms), frame, at(drawn_ms), &modes);
+            if key.is_some() {
+                rig.approver.key_written(at(ms));
+            }
+            key
+        };
+        // It has written nothing since, so it may have yet to read the key. What it wrote
+        // right after the key can be older than its next look at the keyboard.
+        assert_eq!(again(1500, &menu, 1500, 390), None);
+        assert_eq!(again(1520, &menu, 1520, 450), None);
+        // It draws on. A client that took the key would close the menu now.
+        assert_eq!(again(1600, &menu, 1600, 1590), None);
+        assert_eq!(again(1690, &menu, 1690, 1680), None);
+        // Another pointer, or a menu that was away in between, is another question.
+        let moved = request("cargo test -p vapor-vt", 1);
+        assert_eq!(again(1800, &moved, 1800, 1790), None);
+        assert_eq!(again(1800, &menu, 1300, 1790), None);
+        assert_eq!(again(1800, &menu, 1800, 1790), enter);
+        assert_eq!(again(2000, &menu, 2000, 1990), None);
+        assert_eq!(again(2290, &menu, 2290, 2280), None);
+        assert_eq!(again(2300, &menu, 2300, 2290), enter);
+        // Three are enough.
+        assert_eq!(again(2600, &menu, 2600, 2590), None);
+        assert_eq!(again(3000, &menu, 3000, 2990), None);
     }
 
     #[test]
