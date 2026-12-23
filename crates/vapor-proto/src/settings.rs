@@ -44,6 +44,9 @@ pub enum Setting {
     /// Belongs to [`Self::SwitchLogins`], and does nothing without it.
     OtherClients,
     RenewSignIns,
+    /// Only in a Set request. An older screen sends SummarizeSessions
+    /// even when it confirms the whole list. Both answer the same switch.
+    SummarizeWithClaudeCodexAntigravity,
 }
 
 impl Setting {
@@ -67,7 +70,20 @@ impl Setting {
         Self::SummarizeSessions,
     ];
 
-    /// Its name for `vapor settings`, on the wire, and in [`Saved`].
+    /// The request names the readers only when the person accepted the
+    /// complete notice. A delay or a different notice grants nothing extra.
+    pub fn answer(self, on: bool, shown: &str) -> Self {
+        if self == Self::SummarizeSessions
+            && on
+            && shown == SummaryReaders::ClaudeCodexAntigravity.notice()
+        {
+            Self::SummarizeWithClaudeCodexAntigravity
+        } else {
+            self
+        }
+    }
+
+    /// Its wire name. Only the switches in [`Self::ALL`] have command names.
     pub const fn name(self) -> &'static str {
         match self {
             Self::ClaimResets => "claim-resets",
@@ -77,6 +93,7 @@ impl Setting {
             Self::SummarizeSessions => "summarize-sessions",
             Self::OtherClients => "other-clients",
             Self::RenewSignIns => "renew-sign-ins",
+            Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
     }
 
@@ -90,7 +107,9 @@ impl Setting {
             Self::ApprovePermissions => "Approve routine permissions",
             Self::ContinueTurns => "Continue incomplete turns",
             Self::SwitchLogins => "Switch logins at usage limits",
-            Self::SummarizeSessions => "Summarize sessions",
+            Self::SummarizeSessions | Self::SummarizeWithClaudeCodexAntigravity => {
+                "Summarize sessions"
+            }
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
         }
@@ -107,12 +126,13 @@ impl Setting {
                 "After an error, a limit, or an answer that leaves requested work undone."
             }
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
-            Self::SummarizeSessions => {
-                "Session text goes to a small model on your logins, at most 20 cents a day."
-            }
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {
                 "In Vapor Browser, in the last three days before a Claude sign-in ends."
+            }
+            Self::SummarizeSessions => SummaryReaders::Claude.notice(),
+            Self::SummarizeWithClaudeCodexAntigravity => {
+                SummaryReaders::ClaudeCodexAntigravity.notice()
             }
         }
     }
@@ -293,7 +313,10 @@ impl Saved {
             Setting::ContinueTurns => self.continue_turns,
             Setting::SwitchLogins => self.switch_logins,
             Setting::RenewSignIns => self.renew_sign_ins,
-            Setting::ApprovePermissions | Setting::SummarizeSessions | Setting::OtherClients => {
+            Setting::ApprovePermissions
+            | Setting::SummarizeSessions
+            | Setting::SummarizeWithClaudeCodexAntigravity
+            | Setting::OtherClients => {
                 return None;
             }
         };
@@ -307,7 +330,10 @@ impl Saved {
             Setting::ContinueTurns => &mut self.continue_turns,
             Setting::SwitchLogins => &mut self.switch_logins,
             Setting::RenewSignIns => &mut self.renew_sign_ins,
-            Setting::ApprovePermissions | Setting::SummarizeSessions | Setting::OtherClients => {
+            Setting::ApprovePermissions
+            | Setting::SummarizeSessions
+            | Setting::SummarizeWithClaudeCodexAntigravity
+            | Setting::OtherClients => {
                 return false;
             }
         };
@@ -395,6 +421,26 @@ mod tests {
         ] {
             assert!(Saved::read(Some(text)).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn only_yes_to_the_named_readers_changes_the_summary_answer() {
+        let setting = Setting::SummarizeSessions;
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        assert_eq!(setting.says(), SummaryReaders::Claude.notice());
+        for other in [setting.says(), "Waiting for a login.", ""] {
+            assert_eq!(setting.answer(true, other), setting);
+        }
+        assert_eq!(setting.answer(false, notice), setting);
+        let yes = setting.answer(true, notice);
+        assert_eq!(yes.says(), notice);
+        assert_eq!(
+            serde_json::to_value(yes).unwrap(),
+            "summarize-with-claude-codex-antigravity"
+        );
+        assert_eq!(Setting::named(yes.name()), None);
+        assert!(!Setting::FIRST_RUN.contains(&yes));
+        assert!(!Saved::default().set(yes, true));
     }
 
     #[test]

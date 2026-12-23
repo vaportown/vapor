@@ -17,7 +17,9 @@ use vapor_notify::{
 };
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
-use vapor_proto::missions::{Author, Edit, Entry, EntryKind, MissionRecord, Schedule, Status};
+use vapor_proto::missions::{
+    ANSWER, Author, Edit, Entry, EntryKind, MissionRecord, NO_ANSWER, Schedule, Status,
+};
 
 /// The chat can improve the brief before the manager looks at it for the first time.
 pub const FIRST_CHECK_SECS: u64 = 120;
@@ -668,15 +670,13 @@ pub(crate) fn settled(
 /// whoever did that knows why.
 fn ending(end: &Resolution) -> Option<(Author, EntryKind, String)> {
     Some(match (end.reason, end.action.as_deref()) {
-        (Reason::Answered, Some("dismiss")) => (
-            Author::Person,
-            EntryKind::Answer,
-            "The person closed this question without an answer.".into(),
-        ),
+        (Reason::Answered, Some("dismiss")) => {
+            (Author::Person, EntryKind::Answer, NO_ANSWER.into())
+        }
         (Reason::Answered, _) => (
             Author::Person,
             EntryKind::Answer,
-            format!("Answer: {}", words(end)),
+            format!("{ANSWER}{}", words(end)),
         ),
         (Reason::Expired, _) => (
             Author::Vapor,
