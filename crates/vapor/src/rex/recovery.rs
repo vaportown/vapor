@@ -16,9 +16,9 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_os::private_file;
-use vapor_proto::{AccountRecord, ProviderKind};
+use vapor_proto::{AccountRecord, ProviderKind, RESUME_FACET, TaskRecord};
 use vapor_providers::rex_recovery::{
-    Checkpoint, Claim, Recovery, Replacement, Server, View, reference,
+    Checkpoint, Claim, Options, Recovery, Server, View, reference,
 };
 use vapor_providers::trail::{profile_key, uuid};
 
@@ -61,8 +61,8 @@ fn now() -> u64 {
 }
 
 /// A different installation must not treat a missing pane as a restart.
-fn server(block: &str, moved: Option<&Replacement>) -> Option<Server> {
-    let view = View::inspect(&super::find_rex_binary()?, block, moved)?;
+fn server(block: &str) -> Option<Server> {
+    let view = View::inspect(&super::find_rex_binary()?, block)?;
     (view.pane?.foreground == Some(std::process::id())).then_some(view.server)
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn verify_account(item: &Checkpoint, account: &AccountRecord) -> Resu
 }
 
 fn same_place(item: &Checkpoint, home: &Path, cwd: &Path, block: &str) -> bool {
-    (item.block == block || item.replacement.is_some())
+    item.block == block
         && vapor_providers::host_identity::load_host_id(home).as_ref() == Some(&item.host)
         && cwd == Path::new(&item.cwd)
         && profile_key(cwd).as_ref() == Some(&item.cwd_key)
@@ -145,7 +145,7 @@ pub(crate) async fn prepare(id: &str) -> Result<Box<Checkpoint>, String> {
     if !same_place(&item, &home, &cwd, &block) {
         return Err("This pane, host, or folder differs from the saved session.".into());
     }
-    let here = server(&block, None).ok_or("Rex could not confirm this terminal.")?;
+    let here = server(&block).ok_or("Rex could not confirm this terminal.")?;
     if !item.admits(&block, &here) {
         return Err("This Rex server differs from the saved session.".into());
     }
@@ -194,10 +194,7 @@ pub(crate) async fn claim(
         Some(allowed) => allowed,
         // A CLI update can precede the daemon's idle restart. Earlier
         // daemons can adopt an ordinary session in its original pane.
-        None if item.block == claim.block && item.replacement.is_none() => {
-            restore_with_earlier_host(client, &claim, item, config).await?
-        }
-        None => return Err("Update the local Vapor service to restore a missing pane.".into()),
+        None => restore_with_earlier_host(client, &claim, item, config).await?,
     };
     Ok(may_continue && item.working && config.auto_continue)
 }
@@ -226,14 +223,11 @@ async fn restore_with_earlier_host(
         Some(task) => eligible(task, item) && !task.resumes_native_conversation(),
         None => {
             !tasks.iter().any(|t| t.id == owner)
-                && server(&claim.block, None)
-                    .is_some_and(|here| item.after_upgrade(&claim.block, &here))
+                && server(&claim.block).is_some_and(|here| item.after_upgrade(&claim.block, &here))
         }
     };
     if !can_restore
-        || tasks
-            .iter()
-            .any(|other| competing(other, item, &claim.block, owner))
+        || tasks.iter().any(|other| competing(other, item, owner))
         || !item.processes_gone()
     {
         return Err("Vapor could not confirm the interrupted session.".into());
@@ -268,10 +262,22 @@ async fn restore_with_earlier_host(
     Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
 }
 
-pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), String> {
-    let opts = &item.options;
-    config.extra_args = options::arguments(item.provider, opts)
+/// The options that a lost session's client ran with. Vapor opens it again with them, so that
+/// answers that were off stay off.
+pub(crate) fn kept_options(task: &TaskRecord) -> Result<Option<Options>, String> {
+    let kept = task.facets.get(RESUME_FACET).and_then(|r| r.get("options"));
+    kept.map(|kept| serde_json::from_value(kept.clone()))
+        .transpose()
+        .map_err(|_| "Vapor cannot read the saved client options.".into())
+}
+
+pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<(), String> {
+    config.extra_args = options::arguments(config.provider, opts)
         .ok_or("Vapor cannot verify the saved client options.")?;
+    if opts.model.is_some() {
+        // The client may have changed its model since the person picked one for the launch.
+        config.started = None;
+    }
     config.pin_initial_provider = true;
     config.native_auto_review &= opts.native_review;
     config.auto_approve_folder &= opts.launch_questions;
@@ -287,4 +293,42 @@ pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), 
         _ => ApprovalMode::Auto,
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_session_opens_again_with_the_limits_that_it_had() {
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "", "title": "", "provider": "claude", "cwd": "/",
+            "project": "test", "rex_session": "test", "state": "launching", "headline": "",
+            "created_at_secs": 1, "updated_at_secs": 1,
+            "facets": {RESUME_FACET: {"options": {
+                "model": "claude-opus-9", "mode": "plan", "permissions": "off",
+                "native_review": false, "launch_questions": false, "retries": false,
+                "followup": false, "primer": true,
+            }}},
+        }))
+        .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/");
+        config.started = Some((
+            "/".into(),
+            vapor_proto::dispatch::Started {
+                family: vapor_proto::home::Family::Fable,
+                effort: None,
+            },
+        ));
+        config.approvals.mode = ApprovalMode::Auto;
+        config.auto_approve_folder = true;
+        config.auto_continue = true;
+        apply(&mut config, &kept_options(&task).unwrap().unwrap()).unwrap();
+        let args = ["--model", "claude-opus-9", "--permission-mode", "plan"];
+        assert_eq!(config.extra_args, args);
+        assert!(config.started.is_none(), "it names two models");
+        assert_eq!(config.approvals.mode, ApprovalMode::Off);
+        assert!(!config.auto_approve_folder && !config.auto_continue);
+    }
 }

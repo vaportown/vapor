@@ -388,6 +388,7 @@ async fn an_opening_that_nobody_wants_any_more_is_never_sent() {
     assert_eq!(opened.unwrap(), Opened::Pane { group, block });
 }
 
+// [sessions.rex-untouched]
 #[tokio::test]
 async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     let fake = FakeRex::new();
@@ -416,7 +417,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     let later = FakeRex::new();
     let marks = |fake: &FakeRex| marks_file(fake.home.path());
     fs::create_dir_all(marks(&later).parent().unwrap()).unwrap();
-    fs::copy(marks(&fake), marks(&later)).unwrap();
+    fs::write(marks(&later), fs::read(marks(&fake)).unwrap()).unwrap();
     let state = later.daemon();
     let rex = later.serve(
         json!([{"id": "s-9", "name": "Sessions"}, {"id": "made-Sessions", "name": "Agents"}]),
@@ -569,6 +570,7 @@ impl Drop for Server {
     }
 }
 
+// [sessions.open]
 /// How long a person waits for a jump inside a group. It starts a Rex server of its own, so
 /// that it never touches the person's:
 /// `VAPOR_TEST_REX=/path/to/rex cargo test --release -p vapord --lib two_hundred_jumps -- --ignored --nocapture`

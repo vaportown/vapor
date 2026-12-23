@@ -1773,9 +1773,17 @@ impl VaporClient {
             return Ok(None);
         }
         let body = serde_json::to_vec(claim).map_err(|err| err.to_string())?;
-        let response = self
-            .req_async(ep, "POST", "/v1/sessions/recover-rex", Some(&body))
-            .await?;
+        // Rex starts the panes together, but the daemon checks one claim at a time.
+        let response = http_request_async_with_auth(
+            ep,
+            "POST",
+            "/v1/sessions/recover-rex",
+            Some(&body),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(60),
+        )
+        .await?;
         match response.status {
             200 => serde_json::from_slice::<bool>(&response.body)
                 .map(Some)
@@ -3086,6 +3094,103 @@ exit 1
             actor_io_timeout("GET", "/v1/history/attachment?turn=1") >= Duration::from_secs(45)
         );
         assert_eq!(actor_io_timeout("POST", "/v1/history/turn"), IO_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rex_restore_waits_one_minute_for_its_pane_and_never_replays_a_claim() {
+        use tokio::net::UnixListener;
+        use tokio::time::{pause, resume, timeout};
+        use vapor_providers::rex_recovery::{Claim, FEATURE};
+
+        async fn receive(listener: &UnixListener, route: &str, body: &[u8]) -> UnixStream {
+            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(route.as_bytes()));
+            let mut received = vec![0; body.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, body);
+            stream
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = VaporClient::new(&format!("unix://{}", path.display()), None).unwrap();
+        let host = HostId("local".into());
+        let meta = serde_json::json!({
+            "host": host.0,
+            "features": [{"name": vapor_proto::session_approval::FEATURE}, {"name": FEATURE}]
+        })
+        .to_string();
+        let claim = Claim {
+            reference: "saved".into(),
+            session: SessionId("restored".into()),
+            pid: std::process::id(),
+            block: "original-pane".into(),
+            digest: "fixture".into(),
+        };
+        let body = serde_json::to_vec(&claim).unwrap();
+        let begin = || async {
+            let mut request = Box::pin(client.claim_rex_restore(&claim, &host));
+            let serve = async {
+                let mut socket = receive(&listener, "GET /v2/meta ", &[]).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{meta}",
+                    meta.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                drop(socket);
+                receive(&listener, "POST /v1/sessions/recover-rex ", &body).await
+            };
+            let socket = tokio::select! {
+                socket = serve => socket,
+                result = &mut request => panic!("claim ended before reaching the daemon: {result:?}"),
+            };
+            (request, socket)
+        };
+
+        let (request, mut socket) = begin().await;
+        drop(request);
+        let mut byte = [0];
+        let read = timeout(IO_TIMEOUT, socket.read(&mut byte)).await.unwrap();
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "canceling a claim should close the socket"
+        );
+
+        let (request, socket) = begin().await;
+        drop(socket);
+        tokio::select! {
+            _ = listener.accept() => panic!("replayed a claim after losing its reply"),
+            result = request => assert!(result.is_err()),
+        }
+
+        // Pause only after the client has sent the claim, so the socket setup
+        // and the metadata exchange don't advance the simulated clock.
+        let (mut request, mut socket) = begin().await;
+        pause();
+        let wait = timeout(Duration::from_secs(59), &mut request).await;
+        assert!(wait.is_err(), "claim ended before the reply: {wait:?}");
+        resume();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
+            .await
+            .unwrap();
+        drop(socket);
+        assert_eq!(request.await.unwrap(), Some(true));
+
+        let (request, _silent) = begin().await;
+        pause();
+        let result = timeout(Duration::from_secs(61), request).await.unwrap();
+        assert!(result.unwrap_err().contains("timed out"));
     }
 
     pub(super) async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
