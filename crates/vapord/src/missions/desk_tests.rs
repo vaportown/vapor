@@ -2185,6 +2185,7 @@ fn ready(family: Family, level: Effort) -> ModelRow {
     }
 }
 
+// [missions.any-client]
 #[test]
 fn a_worker_looks_on_every_client_before_accepting_less() {
     let opus = Started::new(Family::Opus, Some(Effort::Max));
