@@ -378,13 +378,49 @@ impl DaemonState {
         })
     }
 
+    /// A replacement can hold a second lease before the handoff, and the original
+    /// client can outlive its lease. Use the login the wrapper actually registered.
+    fn inbox_reserved(&self, wrapper: &str) -> bool {
+        if !crate::missions::any_active(self) {
+            return false;
+        }
+        let registered = self
+            .with_tasks(|tasks| {
+                tasks
+                    .newest_for_wrapper(wrapper, |task| {
+                        !matches!(task.state, TaskState::Exited | TaskState::Failed)
+                    })
+                    .and_then(|task| task.account_id.clone())
+            })
+            .flatten();
+        let Ok(pool) = self.ledger().try_read() else {
+            // A usage update is in progress. Let the next poll see its result.
+            return true;
+        };
+        let now = Self::now_secs();
+        let Some(holders) = crate::home::usage::reserve(self, pool.accounts(), now) else {
+            return false;
+        };
+        let reserved = |id: &vapor_proto::AccountId| {
+            pool.get_account(id)
+                .is_some_and(|login| !vapor_core::ranking::leaves_reserve(login, &holders, now))
+        };
+        if let Some(id) = &registered {
+            return reserved(id);
+        }
+        pool.leases().any(|lease| {
+            lease.session_id.0 == wrapper
+                && lease.expires_at_secs > now
+                && reserved(&lease.account_id)
+        })
+    }
+
     pub(crate) fn claim_session_message(
         &self,
         wrapper_session: &str,
         readiness: SessionDeliveryState,
         supports_btw: bool,
     ) -> io::Result<Option<InboxMessage>> {
-        self.note_inbox_reader(wrapper_session);
         let db = self.vapor_store()?;
         // An idle wrapper without side chat receives a main prompt. Use the
         // prefix that it will actually type and preserve urgent delivery.
@@ -455,6 +491,9 @@ pub(crate) struct InboxClaimQuery {
     readiness: Option<String>,
     #[serde(default)]
     supports_btw: Option<bool>,
+    /// The wrapper checks the renewal's `leave` flag before typing a message.
+    #[serde(default)]
+    supports_leave: bool,
 }
 
 /// The inbox routes. Only the session itself and the person get past them.
@@ -499,11 +538,17 @@ async fn claim(
         .and_then(SessionDeliveryState::parse)
         .unwrap_or(SessionDeliveryState::IdlePrompt);
     let supports_btw = query.supports_btw.unwrap_or(false);
-    crate::blocking::run(move || state.claim_session_message(&session, readiness, supports_btw))
-        .await
-        .map_err(store_error)?
-        .map(Json)
-        .map_err(store_error)
+    crate::blocking::run(move || {
+        state.note_inbox_reader(&session);
+        if !query.supports_leave && state.inbox_reserved(&session) {
+            return Ok(None);
+        }
+        state.claim_session_message(&session, readiness, supports_btw)
+    })
+    .await
+    .map_err(store_error)?
+    .map(Json)
+    .map_err(store_error)
 }
 
 /// Validates a caller-supplied correlation identifier: 1..=64 ASCII `[A-Za-z0-9._-]`.
@@ -827,6 +872,108 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].wrapper_session, "wrapper-1");
+    }
+
+    // [missions.reserve]
+    #[tokio::test]
+    async fn an_old_wrapper_gets_no_automatic_turn_until_the_reserve_lifts() {
+        use vapor_proto::{
+            AcquireLeaseRequest, BasisPoints, ModelTier, QuotaWindow, UsageSnapshot,
+        };
+
+        let (state, record) = adopted("wrapper-1").await;
+        let router = crate::http::router(state.clone());
+        let mut login = state
+            .account(&AccountId("claude:work".into()))
+            .await
+            .unwrap();
+        login.usage = Some(UsageSnapshot {
+            observed_at_secs: DaemonState::now_secs(),
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_500),
+                resets_at_secs: Some(DaemonState::now_secs() + 86_400),
+                window_secs: 604_800,
+            }),
+            ..UsageSnapshot::default()
+        });
+        state.upsert_account(login.clone()).await.unwrap();
+        let db = state.vapor_store().unwrap();
+        let lease = state
+            .acquire_lease(AcquireLeaseRequest {
+                session_id: SessionId("wrapper-1".into()),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: Vec::new(),
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        state.mission_memory().note(true, 0);
+        assert_eq!(
+            state.renew_lease(lease.token, 60).await.unwrap(),
+            vapor_core::Renewal::Leave
+        );
+        let idle = "/v1/sessions/wrapper-1/inbox?readiness=idle_prompt&supports_btw=false";
+        let working = "/v1/sessions/wrapper-1/inbox?readiness=actively_working&supports_btw=true";
+        for mode in [
+            MessageDeliveryMode::MainTurn,
+            MessageDeliveryMode::BtwSideChat,
+            MessageDeliveryMode::UrgentInterrupt,
+        ] {
+            let key = mode.as_str();
+            let meta = InboxMessageMeta {
+                delivery_mode: mode,
+                ..Default::default()
+            };
+            state
+                .queue_session_message_with_meta(&record, key, "Next.", meta)
+                .unwrap();
+            for path in [idle, working] {
+                assert_eq!(
+                    call(&router, get(path)).await,
+                    (StatusCode::OK, "null".into())
+                );
+            }
+        }
+        assert!(state.reads_inbox("wrapper-1"));
+        let rows = db.inbox(&record).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|r| r.state == "queued" && r.claimed_at.is_none())
+        );
+
+        // A wrapper that handles Leave itself still observes the ordinary delivery rules.
+        let aware = format!("{idle}&supports_leave=true");
+        let (_, body) = call(&router, get(&aware)).await;
+        let first: InboxMessage = serde_json::from_str(&body).unwrap();
+        assert_eq!(first.id, "main_turn");
+        assert!(
+            state
+                .settle_session_message("wrapper-1", &first.id, InboxSettle::SENT)
+                .unwrap()
+        );
+        // An attached session can outlive its lease. A fresh reading alone frees the queue.
+        assert!(state.release_lease(lease.token).await.unwrap());
+        assert_eq!(call(&router, get(idle)).await.1, "null");
+        login.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(8_000);
+        state.upsert_account(login).await.unwrap();
+        for key in ["btw_side_chat", "urgent_interrupt"] {
+            let (_, body) = call(&router, get(working)).await;
+            let next: InboxMessage = serde_json::from_str(&body).unwrap();
+            assert_eq!(next.id, key);
+            assert!(
+                state
+                    .settle_session_message("wrapper-1", key, InboxSettle::SENT)
+                    .unwrap()
+            );
+        }
+        assert_eq!(call(&router, get(idle)).await.1, "null");
     }
 
     #[tokio::test]

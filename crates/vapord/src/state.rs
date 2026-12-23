@@ -870,6 +870,10 @@ impl DaemonState {
         &self.inner.runtime.usage
     }
 
+    pub(crate) fn usage_payers(&self) -> &crate::probe::Payers {
+        &self.inner.runtime.usage_payers
+    }
+
     pub(crate) fn usage_trouble(&self) -> &crate::probe::Trouble {
         &self.inner.runtime.trouble
     }
@@ -2809,7 +2813,7 @@ impl DaemonState {
             crate::probe::ProbeScope {
                 collect_identity: true,
                 rotation,
-                payers: Some(&self.inner.runtime.usage_payers),
+                payers: Some(self.usage_payers()),
             },
         );
         let pass = if rotation.is_some() {
@@ -2985,7 +2989,7 @@ impl DaemonState {
                         }
                         updated = ledger.update_account_usage(&account.id, usage);
                         // A limit that a session reached belongs to the account it ran on.
-                        if self.inner.runtime.usage_payers.note(&account.id, payer) {
+                        if self.usage_payers().note(&account.id, payer) {
                             updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
                             self.forget_offers(&account.id);
                         }
@@ -3656,19 +3660,28 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
-        // The person's choice holds for every session, also one that an earlier version of
-        // the wrapper runs.
-        req.allow_cross_provider &= !self.usage_notes().same_client();
         if local
             && req.allow_cross_provider
+            && !self.usage_notes().same_client()
             && self.inner.policy.allow_cross_provider
             && !req.exclude_accounts.is_empty()
         {
             self.probe_before_cross_provider(&req).await;
         }
-        let now = Self::now_secs();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
+            let now = Self::now_secs();
+            if self.usage_notes().same_client() {
+                // Older wrappers request another provider directly, with fallback off.
+                if ledger.leases().any(|lease| {
+                    lease.session_id == req.session_id
+                        && lease.expires_at_secs > now
+                        && lease.provider != req.provider
+                }) {
+                    return Ok(None);
+                }
+                req.allow_cross_provider = false;
+            }
             let lifted = ledger.expire_limits(now);
             let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
                 Some(self.host_id().clone())
@@ -4164,7 +4177,7 @@ impl DaemonState {
     fn pool_file(&self, ledger: &PoolLedger) -> io::Result<PoolFile> {
         let mut snapshot = ledger.snapshot(Self::now_secs());
         self.local_leases().save(&mut snapshot, self.host_id())?;
-        self.inner.runtime.usage_payers.save(&mut snapshot);
+        self.usage_payers().save(&mut snapshot);
         self.as_saved(&mut snapshot.accounts);
         let mut policy = self.inner.policy.clone();
         policy.allow_cross_provider &= !self.usage_notes().same_client();
@@ -4461,6 +4474,33 @@ mod tests {
             acquired_at_secs: now,
             expires_at_secs: now + 60,
         }
+    }
+
+    #[tokio::test]
+    async fn same_client_also_blocks_a_direct_request_for_another_provider() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let mut claude = metered_account(&state, "codex:work", now).await;
+        claude.id = AccountId("claude:work".into());
+        claude.provider = ProviderKind::Claude;
+        state.upsert_account(claude).await.unwrap();
+        state.usage_notes().keep_same_client(true);
+        let mut req = AcquireLeaseRequest {
+            session_id: vapor_proto::SessionId("session".into()),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Claude,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let lease = state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        req.provider = ProviderKind::Codex;
+        assert!(state.acquire_lease(req.clone()).await.unwrap().is_none());
+        state.release_lease(lease.token).await.unwrap();
+        assert!(state.acquire_lease(req).await.unwrap().is_some());
     }
 
     #[tokio::test]

@@ -172,11 +172,17 @@ impl Payers {
 }
 
 /// The account in the answer of `claude auth status`, without its name.
-fn payer(status: &Value) -> String {
+fn payer(status: &Value) -> Option<String> {
+    if status["loggedIn"] != true || status["orgId"].as_str()?.trim().is_empty() {
+        return None;
+    }
     let account =
         ["accountId", "orgId", "email", "authMethod", "apiProvider"].map(|part| &status[part]);
     let account = serde_json::json!(account).to_string().to_lowercase();
-    vapor_providers::trail::account_key(ProviderKind::Claude, &account)
+    Some(vapor_providers::trail::account_key(
+        ProviderKind::Claude,
+        &account,
+    ))
 }
 
 #[derive(Default)]
@@ -288,11 +294,13 @@ pub(crate) async fn probe_observations(
         };
         jobs.spawn(async move {
             let mut account = account;
+            let mut fallback = fallback.as_ref().as_ref();
             let mut readiness_changed = false;
             let mut summary_windows = None;
             let mut banked = None;
             let mut login = None;
             let mut signed_in = None;
+            let mut same_payer = false;
             let stamp = if show_logins && unique_profile {
                 Profile::read(&account)
             } else {
@@ -344,26 +352,35 @@ pub(crate) async fn probe_observations(
                         failed(NOT_SAID);
                         return None;
                     }
-                    signed_in = before.as_ref().map(payer);
+                    signed_in = before.as_ref().and_then(payer);
+                    // An older pool may have no record of who used the previous meter.
+                    same_payer = signed_in.is_some() && signed_in == last_payer;
+                    // The legacy file names no payer. For a client we can ask, use it only
+                    // while the account that supplied the previous meter is still signed in.
+                    if !same_payer && (scope.is_some() || default_claude || last_payer.is_some()) {
+                        fallback = None;
+                    }
                     if !discard && profile.is_none_or(Path::is_dir) {
                         let reading = match &before {
-                            Some(status) => {
+                            Some(status) if signed_in.is_some() => {
                                 read_claude(&bin, &folder, &account, status, now_secs, until).await
                             }
                             // Someone else could sign in while the client answers.
-                            None => Err(NOT_SAID.to_owned()),
+                            _ => Err(NOT_SAID.to_owned()),
                         };
-                        if let (Ok(report), Some(a)) = (&reading, &before) {
+                        if let Some(a) = &before
+                            && (reading.is_ok() || fallback.is_some())
+                        {
                             let after = sign_in().await;
                             observed = claude_auth::readiness(after.as_ref());
-                            let Some(b) = &after else {
-                                // An interrupted bracket cannot establish the payer of this meter.
+                            let confirmed = after.as_ref().and_then(payer);
+                            if observed != AccountReadiness::SignedOut && confirmed.is_none() {
+                                // Missing identity does not mean the person signed out.
                                 failed(NOT_SAID);
                                 return None;
-                            };
-                            discard =
-                                observed == AccountReadiness::SignedOut || payer(a) != payer(b);
-                            if let Some(path) = scope
+                            }
+                            discard = confirmed != signed_in;
+                            if let (Ok(report), Some(b), Some(path)) = (&reading, &after, scope)
                                 && !discard
                                 && collect_identity
                                 && unique_profile
@@ -468,8 +485,7 @@ pub(crate) async fn probe_observations(
                 && vapor_core::lease::account_quota_deadline(&account, now_secs).is_none())
             .then_some(now_secs);
             let result = observed.or_else(|| {
-                let cached =
-                    extract_capacity_usage(fallback.as_ref().as_ref()?, &account, undated)?;
+                let cached = extract_capacity_usage(fallback?, &account, undated)?;
                 if cached.observed_at_secs > now_secs {
                     return None;
                 }
@@ -485,16 +501,9 @@ pub(crate) async fn probe_observations(
                 account.usage = None;
                 return readiness_changed.then_some((idx, Observation::without_meter(account)));
             };
-            // What one account used says nothing about another one. A `pool.json` of an older
-            // Vapor doesn't say whose its readings are.
-            let same_payer = last_payer
-                .as_ref()
-                .zip(signed_in.as_ref())
-                .is_none_or(|(last, now)| last == now);
             // Only a single native reading can authorize spending. A mix of
             // readings can keep a limit in effect, but cannot certify a reset.
-            let carried = account.provider == ProviderKind::Claude
-                && same_payer
+            let carried = same_payer
                 && account.usage.as_ref().is_some_and(|previous| {
                     if native {
                         hold_use(previous, &mut usage);
@@ -514,7 +523,7 @@ pub(crate) async fn probe_observations(
                     login,
                     summary_windows,
                     // A cached reading can be for anyone.
-                    payer: signed_in.or(last_payer).filter(|_| native || carried),
+                    payer: signed_in.filter(|_| native || carried),
                     banked,
                 },
             ))
@@ -1785,7 +1794,13 @@ fi
             (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut, false),
             // An answer that cannot be read cannot restore a signed-out harness.
             ("not a status", AccountReadiness::SignedOut, false),
-            (r#"{"loggedIn":true}"#, AccountReadiness::Ready, true),
+            // Signing in is enough to run a session, but not to attribute a meter.
+            (r#"{"loggedIn":true}"#, AccountReadiness::Ready, false),
+            (
+                r#"{"loggedIn":true,"orgId":"first"}"#,
+                AccountReadiness::Ready,
+                true,
+            ),
             (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut, false),
         ] {
             fs::write(profile.join("status"), body).unwrap();
@@ -1795,7 +1810,7 @@ fi
             assert_eq!(
                 actual.usage.is_some(),
                 metered,
-                "a signed-out harness keeps no meter: {body}"
+                "only a named organization can supply a meter: {body}"
             );
             // A harness on another host is never judged by this machine's login.
             let remote = row(&snap, &elsewhere.id);
@@ -1811,7 +1826,7 @@ fi
                 "emailAddress": "you@example.com",
             },
             "cachedUsageUtilization": {
-                "fetchedAtMs": DaemonState::now_secs() * 1_000,
+                "fetchedAtMs": (DaemonState::now_secs() - 60) * 1_000,
                 "accountUuid": "account",
                 "utilization": {
                     "five_hour": null,
@@ -1825,16 +1840,36 @@ fi
             serde_json::json!({"loggedIn": true, "orgId": organization, "email": "you@example.com"})
                 .to_string()
         };
-        for (after, week) in [("first", Some(BasisPoints(0))), ("second", None)] {
-            fs::write(profile.join("status"), status("first")).unwrap();
-            fs::write(profile.join("after"), status(after)).unwrap();
-            let usage = row(&probe().await, &bare.id).usage;
-            assert_eq!(
-                usage.map(|usage| usage.weekly.unwrap().used),
-                week,
-                "{after}"
-            );
+        fs::write(profile.join("status"), status("first")).unwrap();
+        let known = row(&probe().await, &bare.id);
+        assert_eq!(
+            known.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
+            BasisPoints::ZERO
+        );
+        // An unnamed payer is no evidence of either a sign-out or an account change.
+        let cache = home.join(".config/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        let newer = serde_json::json!({
+            "checkedAt": DaemonState::now_secs(),
+            "claude": {"accounts": [{"id":"bare", "weekly":{"usedPercent": 37}}]}
+        });
+        fs::write(cache.join("usage.json"), newer.to_string()).unwrap();
+        let unnamed = r#"{"loggedIn":true}"#;
+        for (before, after) in [
+            (unnamed.to_owned(), unnamed.to_owned()),
+            (status("first"), status("  ")),
+            (status("first"), unnamed.to_owned()),
+        ] {
+            fs::write(profile.join("status"), before).unwrap();
+            fs::write(profile.join("after"), after).unwrap();
+            let stale = row(&probe().await, &bare.id);
+            assert_eq!(stale.readiness, AccountReadiness::Ready);
+            assert_eq!(stale.usage, known.usage);
+            assert!(state.usage_payers().known().contains_key(&bare.id));
         }
+        fs::write(profile.join("status"), status("first")).unwrap();
+        fs::write(profile.join("after"), status("second")).unwrap();
+        assert!(row(&probe().await, &bare.id).usage.is_none());
     }
 
     #[cfg(unix)]
@@ -2498,7 +2533,7 @@ done
         vapor_test_support::write_executable(
             &fake_claude,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
 "#,
             0o755,
@@ -2631,7 +2666,7 @@ done
         vapor_test_support::write_executable(
             &slow_claude,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 # A successful result proves that all six native probes overlapped.
 dir=${0%/*}
 : > "$dir/started.$$"
@@ -3438,7 +3473,7 @@ exit 3
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 cd "$CLAUDE_CONFIG_DIR" || exit 2
 : > asked
 tries=0
@@ -3488,7 +3523,7 @@ exit 3
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 cd "$CLAUDE_CONFIG_DIR" || exit 2
 : > asked
 tries=0
@@ -3605,6 +3640,10 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
         sign_in("first", "You@Example.com", Value::Null);
         assert_eq!(read(false).await, (true, true));
         assert_eq!(read(false).await, (true, true));
+        // An older pool has no evidence that the previous meter belongs to this login.
+        let mut old = crate::state::load_snapshot(&pool).unwrap();
+        assert!(old.metadata.remove(Payers::KEY).is_some());
+        crate::state::save_snapshot_atomic(&pool, &old).unwrap();
         sign_in("second", "you@example.com", Value::Null);
         assert_eq!(read(false).await, (false, false));
         assert_eq!(read(true).await, (false, true));
@@ -3774,7 +3813,7 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
         exec cat "$CLAUDE_CONFIG_DIR/status.json"
         exit 0
     fi
-    printf '{"loggedIn":true}\n'
+    printf '{"loggedIn":true,"orgId":"fixture"}\n'
     exit 0
 fi
 exec cat "$CLAUDE_CONFIG_DIR/usage.json"
@@ -3903,6 +3942,9 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 "orgId": "test", "accountId": name, "subscriptionType": "max", "planTier": tier,
             });
             fs::write(home.join(name).join("status.json"), status.to_string()).unwrap();
+            if acc.usage.is_some() {
+                state.usage_payers().note(&acc.id, payer(&status));
+            }
             state.upsert_account(acc).await.unwrap();
         }
 
@@ -3971,6 +4013,10 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
         let single = crate::state::DaemonState::new(Default::default(), None, None);
         let first = by_id("claude:recent-session");
         single.upsert_account(first.clone()).await.unwrap();
+        single.usage_payers().note(
+            &first.id,
+            state.usage_payers().known().get(&first.id).cloned(),
+        );
         let reprobe = || {
             single.probe_local_usage_with_home_and_bins(
                 &home,
@@ -4015,6 +4061,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             "missing-codex",
             ProbeScope {
                 collect_identity: true,
+                payers: Some(single.usage_payers()),
                 ..Default::default()
             },
         )
@@ -4040,6 +4087,9 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
         let first_full = by_id(&longer.0);
         let after = crate::state::DaemonState::new(Default::default(), None, None);
         after.upsert_account(first_full.clone()).await.unwrap();
+        after
+            .usage_payers()
+            .note(&longer, state.usage_payers().known().get(&longer).cloned());
         fs::write(cache.join("usage.json"), serde_json::json!({
             "observed_at_secs": now - 1,
             "providers":{"claude":{"accounts":[{"id":"longer-week","weekly":{"usedPercent": 37}}]}}
