@@ -197,7 +197,7 @@ impl<'a> Visit<'a> {
             return Ok((tab, page));
         }
         let later = self.read_until(&tab, LIST_WITHIN, known);
-        let page = later.or_else(|last| last.ok_or(NOT_LOADED))?;
+        let page = later.or_else(|last| last.map(|page| *page).ok_or(NOT_LOADED))?;
         Ok((tab, page))
     }
 
@@ -255,7 +255,7 @@ impl<'a> Visit<'a> {
         tab: &Tab,
         within: Duration,
         done: impl Fn(&Page) -> bool,
-    ) -> Result<Page, Option<Page>> {
+    ) -> Result<Page, Option<Box<Page>>> {
         let end = self.until.min(self.browser.now() + within);
         let read = format!("({PAGE_JS})()");
         let mut last = None;
@@ -266,7 +266,7 @@ impl<'a> Visit<'a> {
                 if done(&page) {
                     return Ok(page);
                 }
-                last = Some(page);
+                last = Some(Box::new(page));
             }
             let left = end.saturating_duration_since(self.browser.now());
             if left.is_zero() {
@@ -285,7 +285,7 @@ struct Tab<'a> {
 
 /// Why a page never showed what Vapor looks for. If there is something on it, Claude has
 /// changed it.
-fn unlike(last: Option<Page>) -> Problem {
+fn unlike(last: Option<Box<Page>>) -> Problem {
     match last {
         Some(page) if page.loaded => Problem::OtherWords,
         _ => NOT_LOADED,

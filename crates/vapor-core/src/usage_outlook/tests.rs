@@ -510,7 +510,7 @@ fn a_new_login_has_no_speed_and_no_curve_before_there_is_something_to_measure() 
         let curves = [
             curves::week(&new, NOW),
             curves::day(&new, NOW),
-            curves::all(&[new.clone()], NOW, false),
+            curves::all(std::slice::from_ref(&new), NOW, false),
         ];
         let speeds = [RECENT, USUAL].map(|look| speed(&new, NOW, look));
         (speeds, curves.map(|curve| curve.is_some()))
