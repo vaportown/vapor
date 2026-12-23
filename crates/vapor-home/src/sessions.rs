@@ -730,7 +730,11 @@ impl Part for Sessions {
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         let enter = |does: &str| vec![Token::new(Tone::Dim, format!("Enter {does}")).or(9, "↵")];
-        let say = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
+        // Everything else gives way before a cell of these words does.
+        let whole = |tone, words: &str| {
+            let room = usize::from(cx.width).saturating_sub(3);
+            Token::title(tone, words, words.width().min(room))
+        };
         let (left, right) = match &self.at {
             Item::Session(id) => {
                 let Some(session) = self.all(home).find(|session| session.id == *id) else {
@@ -738,20 +742,23 @@ impl Part for Sessions {
                 };
                 let mut left = tiles::in_full(session, home, cx);
                 if self.cuts(session, home, cx) {
-                    // Everything else gives way before a cell of it does.
-                    let least = usize::from(cx.width).saturating_sub(3);
-                    let least = session.title.width().min(least);
-                    left.insert(0, Token::title(Tone::Text, &*session.title, least));
+                    left.insert(0, whole(Tone::Text, &session.title));
                 }
                 (left, enter(does(session)))
             }
             Item::Chapter(id, number) => {
                 let chapters = home.chapters.iter().chain(&self.closed_chapters);
                 let mut chapters = chapters.filter(|c| c.session == *id && c.number == *number);
-                let title = chapters.next().map_or("", |chapter| &chapter.title);
-                (say(title), enter("open"))
+                // A narrow row has only the title.
+                let words = chapters.next().map_or("", |c| match &*c.summary {
+                    "" => &c.title,
+                    summary => summary,
+                });
+                (vec![whole(Tone::Dim, words)], enter("open"))
             }
-            Item::Head(head) if head == GONE => (say("Closed sessions"), enter("show")),
+            Item::Head(head) if head == GONE => {
+                (vec![whole(Tone::Dim, "Closed sessions")], enter("show"))
+            }
             Item::Head(_) => (Vec::new(), enter("unfold")),
             Item::Count => (Vec::new(), enter("show them all")),
         };

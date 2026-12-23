@@ -503,6 +503,34 @@ fn the_last_row_has_the_title_that_its_own_row_cuts() {
     assert_eq!(foot("s7", Some((44, 37)), 50), beside);
 }
 
+// [sessions.chapters]
+#[test]
+fn the_last_row_says_what_a_chapter_is_about() {
+    let mut home = busy();
+    let foot = |home: &Home, width| {
+        let part = Sessions {
+            at: Item::Chapter("s0".into(), 4),
+            told: ["s0".to_string()].into(),
+            ..Sessions::default()
+        };
+        let cx = Cx {
+            room: Some(40),
+            ..cx(width)
+        };
+        let Foot { left, right } = part.foot(home, &cx);
+        fit::line(left, right, width).text()
+    };
+    let about = "The retry starts before the lock is released.";
+    assert_eq!(foot(&home, 75), format!("{about}  Enter open"));
+    // Its row has only the title here, so the words stay as long as they fit.
+    assert_eq!(foot(&home, 50), format!("{about}  ↵"));
+    assert_eq!(foot(&home, 30), "The retry starts before th…  ↵");
+    for chapter in &mut home.chapters {
+        chapter.summary.clear();
+    }
+    assert_eq!(foot(&home, 50), "Fix the race  Enter open");
+}
+
 // [screen.widths]
 #[test]
 fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
