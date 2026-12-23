@@ -189,6 +189,7 @@ fn cases() -> Vec<Case> {
     };
     let from_claude = |session: &mut Session| session.home = ProviderKind::Claude;
     let from_codex = |session: &mut Session| session.home = ProviderKind::Codex;
+    let from_antigravity = |session: &mut Session| session.home = ProviderKind::Antigravity;
     let has_opus = |session: &mut Session| session.opus = true;
     vec![
         at_limit(
@@ -424,7 +425,40 @@ fn cases() -> Vec<Case> {
                 week("X", 70.0, 90.0).door(Door::Shut),
                 week("G", 80.0, 100.0).five(90.0, 3.0),
             ],
-            "5 go to G",
+            "6 go to G",
+        ),
+        at_limit(
+            "Codex has little left, and Antigravity has much",
+            "A",
+            vec![
+                week("A", 0.0, 72.0),
+                week("X", 8.0, 90.0),
+                week("G", 80.0, 30.0).five(90.0, 3.0),
+            ],
+            "6 go to X",
+        ),
+        at_limit(
+            "only Antigravity has a little left",
+            "A",
+            vec![
+                week("A", 0.0, 72.0),
+                week("X", 0.0, 90.0),
+                week("G", 8.0, 100.0).five(90.0, 3.0),
+            ],
+            "6 go to G",
+        ),
+        with(
+            at_limit(
+                "the session began in Antigravity, and that has room again",
+                "X",
+                vec![
+                    week("X", 0.0, 90.0),
+                    week("A", 8.0, 60.0),
+                    week("G", 80.0, 100.0).five(90.0, 3.0),
+                ],
+                "5 go to G",
+            ),
+            from_antigravity,
         ),
         at_limit(
             "29: Antigravity expires first",
@@ -798,6 +832,20 @@ fn twenty_sessions_spread_over_the_logins_with_room() {
         logins.iter_mut().find(|l| l.id == id).unwrap().at_work += 1;
     }
     assert_eq!((logins[1].at_work, logins[2].at_work), (12, 8));
+}
+
+#[test]
+fn a_login_has_turns_until_what_is_left_counts_as_nothing() {
+    let has = |left, resets_in, sessions| {
+        let login = week("A", left, resets_in).at_work(sessions);
+        login.has_turns(NOW)
+    };
+    assert!(has(2.0, 40.0, 0) && !has(1.0, 40.0, 0));
+    // Several sessions at work use up more between two readings.
+    assert!(has(4.0, 40.0, 1) && !has(2.0, 40.0, 1));
+    // The reset has passed, and the reading is older.
+    assert!(has(0.0, -1.0, 3));
+    assert!(!week("A", 50.0, 40.0).five(0.0, 2.0).has_turns(NOW));
 }
 
 /// Often no time, or one near now, because the rules change there.
