@@ -640,12 +640,7 @@ pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> b
                 return false;
             }
             let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
-            [
-                "⚠ Individual quota reached.",
-                "⚠ You've reached your Google AI Pro quota limit.",
-            ]
-            .into_iter()
-            .any(|prefix| {
+            antigravity_screen::limit_openings().any(|prefix| {
                 text.iter()
                     .copied()
                     .map(crate::rows::norm_char)
@@ -1285,6 +1280,88 @@ mod tests {
                 None,
                 "{other:?}"
             );
+        }
+    }
+
+    /// As recorded with Antigravity CLI 1.6.3 at 120 columns.
+    #[test]
+    fn refusals_about_one_model_are_read_with_their_ids() {
+        let id = "0d370265-b835-4f15-9961-ece82dcae5ca-3";
+        let rule = "─".repeat(120);
+        for notice in [
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ You have exhausted your quota on this model.",
+        ] {
+            let frame = format!(
+                "> Go on with the next one.\r\n\r\n{notice}\r\nError ID: {id}\r\n\r\n\
+                 {rule}\r\n>\r\n{rule}\r\n? for shortcuts   Gemini 3.8 Flash · high"
+            );
+            let screen = feed_screen(40, 120, &frame);
+            assert_eq!(
+                classify_antigravity(&screen),
+                AntigravityState::UsageLimitRefusal,
+                "{notice}"
+            );
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some(id),
+                "{notice}"
+            );
+            assert!(antigravity_limit_started(&screen, None), "{notice}");
+        }
+    }
+
+    #[test]
+    fn input_during_a_partial_antigravity_refusal_keeps_the_editor_a_draft() {
+        let previous = "11111111-2222-4333-8444-555555555555-1";
+        let id = "11111111-2222-4333-8444-555555555555-2";
+        for notice in [
+            "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 1h.",
+            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h.",
+            "⚠ You have exhausted your quota on this model.",
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ Your AI credits balance is too low to continue.",
+            "⚠ You’ve reached your Google AI Ultra quota limit.",
+        ] {
+            let (opening, rest) = notice.split_at(notice.char_indices().nth(12).unwrap().0);
+            let mut screen = feed_screen(16, 160, &format!("\x1b[?2026h{opening}"));
+            // The wrapper records the input count here, before the editor echoes the keys.
+            assert!(
+                antigravity_limit_started(&screen, Some(previous)),
+                "{opening}"
+            );
+            assert_eq!(antigravity_limit_id(&screen), None);
+            let draft = format!(
+                "{rest}\r\nError ID: {id}\r\n\r\n{RULE}\r\n> keep this\r\n{RULE}\r\n? for shortcuts"
+            );
+            screen.feed(draft.as_bytes());
+            assert!(
+                antigravity_limit_started(&screen, Some(previous)),
+                "{notice}"
+            );
+            assert_eq!(antigravity_limit_id(&screen), None);
+            screen.feed(b"\x1b[?2026l");
+            assert!(shows_draft(ProviderKind::Antigravity, &screen));
+            assert_eq!(classify_antigravity(&screen), AntigravityState::Unknown);
+            assert_eq!(antigravity_limit_id(&screen), None);
+            assert!(!antigravity_limit_started(&screen, Some(id)));
+
+            screen.feed(b"\x1b[5;2H\x1b[K");
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some(id),
+                "{notice}"
+            );
+        }
+        for other in [
+            "  ⚠ Third-party quota",
+            "> ⚠ You have exhausted",
+            "⚠ Your files changed",
+        ] {
+            assert!(!antigravity_limit_started(
+                &feed_screen(16, 160, other),
+                None
+            ));
         }
     }
 

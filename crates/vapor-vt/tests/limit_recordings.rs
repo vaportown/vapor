@@ -5,9 +5,9 @@
 
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, PromptEcho, ProviderKind,
-    VtScreen, antigravity_limit_id, classify_antigravity, classify_claude_code,
-    claude_limit_in_history, claude_limited_model, offers_paid_usage, prompt_echo,
-    read_claude_limit_menu, samples, shows_draft,
+    VtScreen, antigravity_limit_id, antigravity_limit_started, classify_antigravity,
+    classify_claude_code, claude_limit_in_history, claude_limited_model, offers_paid_usage,
+    prompt_echo, read_claude_limit_menu, samples, shows_draft,
 };
 
 fn replay(bytes: &[u8]) -> VtScreen {
@@ -264,6 +264,7 @@ fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
         // The editor is visible before the client finishes the synchronized update.
         let (partial, end) = bytes.split_at(bytes.len() - b"\x1b[?2026l".len());
         let mut screen = replay(partial);
+        assert!(antigravity_limit_started(&screen, None));
         assert!(screen.antigravity_limit().is_none());
         assert!(antigravity_limit_id(&screen).is_none());
         screen.feed(end);
@@ -271,7 +272,8 @@ fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
             classify_antigravity(&screen),
             AntigravityState::UsageLimitRefusal
         );
-        assert!(antigravity_limit_id(&screen).is_some());
+        let id = antigravity_limit_id(&screen).unwrap();
+        assert!(!antigravity_limit_started(&screen, Some(&id)));
         let limit = screen.antigravity_limit().unwrap();
         assert!(limit.third_party_only());
         assert!(!limit.model_only());
