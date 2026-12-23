@@ -2,7 +2,7 @@
 
 Vapor is one terminal screen in Rex. You start a coding session, answer a request, return to a pane, follow a mission, or check your usage. Rex owns the pane layout. Vapor runs on the same machine as the clients.
 
-Read [SPEC.md](SPEC.md) first. It describes the product in at most 60 named sentences.
+Read [SPEC.md](SPEC.md) first. Each sentence names the behavior to test.
 Run `python3 scripts/spec.py` to see which sentences lack a test. Add `--strict` to fail on gaps.
 If a change makes a sentence false, change the sentence and its test together.
 Name the sentence in the test, for example `// [queue.answer-once]` or `queue_answer_once_after_a_lost_reply`.
@@ -53,7 +53,7 @@ cargo test --locked --workspace
 ```
 
 Run `bash scripts/long-tests.sh` after changing session rotation or daemon processes.
-It runs the slower terminal tests and the daemon's ignored integration and unit tests.
+It runs the slower terminal tests and selected daemon tests.
 Keep delays, external network calls, and checks against the wall clock out of the fast suite.
 Give every ignored test a CI step or document its manual prerequisite in `scripts/verify-repo.sh`.
 
@@ -94,6 +94,8 @@ Use `vapor_test_support::write_executable` for test scripts and `vapor_store::sq
   The coverage check needs `rustup component add llvm-tools-preview`.
 - For performance, compare release builds on the same target. [budgets.json](budgets.json) holds the limits.
   Run `cargo test --release -p vapor-home -- --ignored --nocapture` to time terminal frames and search over 1,500 chapters.
+  On both musl targets, `scripts/check-static-perf.sh` checks the 95th percentile for the first frame and for each key press.
+  The search test checks each letter against its own 8 ms limit.
 
 ## Write for the reader
 
@@ -117,7 +119,7 @@ Unless the requester limits publication or merging, an implementation includes a
 1. Push a topic branch and open a draft pull request against `main`. Share its link, checks, and any gaps.
 2. Have another agent review the pushed commit. Fix blockers on the same branch and get the new commit reviewed.
 3. Keep the pull request in draft with auto-merge off until review clears. Use the `hold` label for an external prerequisite.
-4. When review clears and the hold is lifted, mark the pull request ready. Run `vapor land <number>` from a Vapor session.
+4. When review clears and the hold is lifted, mark the pull request ready. From a Vapor session, run `vapor land --merge <url>` with the full HTTPS URL of the reviewed pull request.
 5. If Vapor cannot watch the request, use `gh pr checks <number> --watch`, then
    `gh pr merge <number> --auto --squash --match-head-commit <reviewed-sha>`.
 6. Confirm the merge on GitHub before reporting it landed. If blocked, give the pull request link and the blocker.
