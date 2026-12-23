@@ -223,6 +223,16 @@ class Person:
                             f"the list has it as {listed}, and it holds {len(held)} logins")
         until(lambda: not wrong(), wrong, within)
 
+    def all_well(self):
+        """At the end of a journey: no program of Vapor broke down, and none asked the web for something that the trial doesn't know."""
+        logs = self.home.x / "logs"
+        for file in logs.glob("vapord*.log"):
+            text = file.read_text(errors="replace")
+            self.home.check("panicked" not in text, f"{file.name}: {' '.join(text[text.find('panicked') - 100:].split())[:400]}")
+        calls = [json.loads(line) for line in (logs / "curl.jsonl").read_text().splitlines()] if (logs / "curl.jsonl").exists() else []
+        odd = {call["address"].split("?")[0] for call in calls if not call["known"]} - {"http://127.0.0.1:7845/v1/health", "https://models.dev/api.json"}
+        self.home.check(not odd, f"somebody asked for {sorted(odd)}")
+
     def moved(self, *sessions, within=150):
         """These sessions run the new program in their old process. They look for one every minute, when they are idle."""
         until(lambda: all(program(s.wrapper) == self.new for s in sessions),

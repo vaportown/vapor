@@ -52,12 +52,13 @@ def all_right(me, hello, cake):
     with contextlib.closing(sqlite3.connect(f"file:{database(me.home)}?mode=ro", uri=True)) as db:
         found = db.execute("PRAGMA integrity_check").fetchall(), db.execute("PRAGMA foreign_key_check").fetchall()
     me.home.check(found == ([("ok",)], []), f"the database isn't whole: {found}")
+    me.all_well()
 
 
 def first_try(me, until_then):
     """The person types `vapor` while the trouble lasts. Returns what stands on the screen after it."""
     screen = me.home.screen("first-try", command=("vapor",))
-    until_then()
+    until_then(screen)
     me.home.say("what `vapor` said:", screen.text()[:600])
     screen.picture("first-try")
     return screen.text()
@@ -89,10 +90,11 @@ def installer_killed(home):
 def service_killed(home):
     """The new service is killed again and again while it takes over the old data. Nothing is missing after that, or there twice."""
     me, hello, cake = a_person(home)
-    kills = home.x / "kills.json"
-    kills.write_text(json.dumps([15, 60, 150, 400] if MAC else [5, 15, 30, 60, 100, 150, 250, 400]))  # launchd waits ten seconds each time.
+    kills, moments = home.x / "kills.json", [15, 60, 150, 400] if MAC else [5, 15, 30, 60, 100, 150, 250, 400]  # launchd waits ten seconds each time.
+    kills.write_text(json.dumps(moments))
     me.install(me.new)
-    first_try(me, lambda: until(lambda: kills.read_text() == "[]", lambda: f"still to kill: {kills.read_text()}", 90))
+    log = home.x / "logs/service.log"
+    first_try(me, lambda _: until(lambda: log.read_text().count("ended with -9") == len(moments), lambda: f"still to kill: {kills.read_text()}", 90))
     all_right(me, hello, cake)
 
 
@@ -103,7 +105,7 @@ def database_locked(home):
     me.install(me.new)
     home.start("lock", sys.executable, "-I", "-c", LOCK, database(home), "30")
     until(lambda: "held" in home.log("lock"), "nobody could lock the database", 30)
-    first_try(me, lambda: until(lambda: "free" in home.log("lock"), "the lock is still there", 40))
+    first_try(me, lambda _: until(lambda: "free" in home.log("lock"), "the lock is still there", 40))
     all_right(me, hello, cake)
 
 
@@ -157,7 +159,7 @@ def no_space(home):
             me.has(hello)
         me.install(me.new)
         with full(folder, left=64 << 10):
-            first_try(me, lambda: comes(lambda: not home.screens[-1].text().endswith("Your sessions go on."), 100))
+            first_try(me, lambda screen: comes(lambda: not screen.text().endswith("Your sessions go on."), 100))
             home.say("the service's log:", home.log("vapord"))
         all_right(me, hello, cake)
 

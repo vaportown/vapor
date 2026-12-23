@@ -61,6 +61,7 @@ def sessions_go_on(home):
     me.update().picture("updated-again")
     me.has(*every)
     me.over(*every)
+    me.all_well()
 
 
 @journey("approvals.off", "limit.switch", "sessions.reopen", limit=290)
@@ -103,6 +104,7 @@ def other_sessions(home):
     screen.tap("Say hello")
     until(lambda: any(c["id"] == talk for c in home.clients()), "the closed session doesn't come back", 30)
     me.has(mine, server)
+    me.all_well()
 
 
 @journey("sessions.count", limit=290)
@@ -122,6 +124,7 @@ def real_service(home):
         me.has(*every)
         me.update()
         me.has(*every)
+        me.all_well()
     finally:
         home.run("vapor", "daemon", "stop")
 
@@ -175,6 +178,7 @@ def questions(home):
     home.say("typed into the session that asked for the handle:", prompts(home, hanger)[2:])
     for session, most in ((painter, 1), (hanger, 3), (buyer, 1)):
         home.check(len(prompts(home, session)) <= most, f"{session.name} got too much: {prompts(home, session)}")
+    me.all_well()
 
 
 @journey("queue.answer-once", "approvals.off", limit=290)
@@ -226,6 +230,7 @@ def requests(home):
     asks.tab.sees("The cache is gone.")
     home.check([len(answers(home, s)) for s in sessions] == [2, 2, 3], f"a session got an answer twice: {[(s.name, answers(home, s)) for s in sessions]}")
     me.has(*sessions)
+    me.all_well()
 
 
 CONFIG = """# How I like it
@@ -286,6 +291,7 @@ def settings(home):
     me.update()
     until(lambda: kept() == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
     home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
+    me.all_well()
 
 
 DAY = 86400
@@ -364,6 +370,7 @@ def missions(home):
     home.check(not ran, f"a mission started by itself: {ran[:2]}")
     home.act(do="mission", id="cake", act="resume")
     until(lambda: now_missions(me)["cake"][0] == "resting", lambda: f"a resumed mission is {now_missions(me)['cake']}")
+    me.all_well()
 
 
 @journey("land.commit", limit=290)
@@ -421,3 +428,4 @@ def pull_requests(home):
     lines = {session.name: prompts(home, session)[1:] for session in (painter, buyer, hanger)}
     home.say("typed:", lines)
     home.check([len(lines[name]) for name in ("painter", "buyer", "hanger")] == [2, 1, 1], f"not every line came once: {lines}")
+    me.all_well()
