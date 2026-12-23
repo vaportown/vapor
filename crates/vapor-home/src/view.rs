@@ -392,13 +392,13 @@ pub struct Cx {
     /// Rows on screen for this part, which is also how far Page Down goes. The prompt keeps
     /// its text within them. Any other part may return more rows, and the loop scrolls.
     pub rows: u16,
-    /// Rows that this part may take while it is closed, when the pane has more of them than
-    /// the short form needs. The part returns its fullest form that fits. A small screen has
-    /// no such number, and then every part is as short as it can be.
+    /// Rows that this part may take under its heading while it is closed. It returns its
+    /// fullest form that fits. Without a number, the screen asks how short it can be, and a
+    /// list with a heading needs no row at all.
     pub room: Option<u16>,
-    /// The pane has 38 rows or more, so headings take three of them. A part can then give a
-    /// row of its own to what stands in the [`Foot`] otherwise, such as the folder and the
-    /// keys under the prompt. Only the height of the pane decides this.
+    /// Headings take three rows, because the pane is so high that all lists still have theirs.
+    /// A part can then give a row of its own to what stands in the [`Foot`] otherwise, such as
+    /// the folder and the keys under the prompt. A request that comes or goes never changes it.
     pub tall: bool,
     /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
     pub tiles: bool,
