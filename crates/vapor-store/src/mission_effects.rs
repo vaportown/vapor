@@ -32,8 +32,8 @@ impl VaporStore {
         }
         inner.conn.with_tx(|conn| {
             migrate_inbox(conn)?;
-            conn.exec_batch(&crate::schema::optional()?.calls)?;
-            conn.exec_batch(&crate::schema::optional()?.effects)
+            conn.exec_batch(include_str!("digest_calls.sql"))?;
+            conn.exec_batch(include_str!("mission_effects.sql"))
         })?;
         inner.mission_effects_enabled = true;
         Ok(())
@@ -77,7 +77,7 @@ fn migrate_inbox(conn: &SqliteConn) -> Result<(), String> {
     {
         return Err("the session inbox has an unrecognized schema".into());
     }
-    conn.exec_batch(&crate::schema::optional()?.inbox)
+    conn.exec_batch(include_str!("mission_effect_inbox.sql"))
 }
 
 mod admission;

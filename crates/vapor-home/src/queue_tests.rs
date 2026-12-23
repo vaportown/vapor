@@ -244,10 +244,13 @@ fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     assert_eq!(press(&mut queue, &all, &keys), redis);
     assert!(queue.lines(&all, &cx(WIDE)).is_empty());
 
-    // An answer that got lost must not hide its item for good.
+    // An answer that got lost must not hide its item for good. Nobody may press a key by then,
+    // so the loop has to know when to draw it again.
     let mut after = cx(WIDE);
     after.now += HIDE;
     assert!(!queue.lines(&all, &after).is_empty());
+    assert_eq!(queue.changes_at(NOW), Some(after.now));
+    assert_eq!(queue.changes_at(after.now), None);
 }
 
 #[test]

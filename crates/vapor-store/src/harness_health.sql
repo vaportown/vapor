@@ -1,5 +1,4 @@
--- Host-local harness reliability, latency, and quota-yield telemetry.
--- Additive only: nothing here feeds the replication outbox.
+-- How reliable and how fast each login's client was.
 CREATE TABLE IF NOT EXISTS harness_health_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,

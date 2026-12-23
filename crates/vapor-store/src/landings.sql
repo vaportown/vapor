@@ -1,7 +1,5 @@
 -- Landings (pull requests `vapord` watches until they merge) and the messages it
--- holds for a session's wrapper to type. Host-local like the event log: nothing
--- here feeds the replication outbox.
--- Additive only: an older daemon that opens this file ignores these tables.
+-- holds for a session's wrapper to type.
 CREATE TABLE IF NOT EXISTS landings (
     id TEXT PRIMARY KEY,
     host TEXT NOT NULL,

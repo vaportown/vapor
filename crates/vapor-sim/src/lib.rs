@@ -10,6 +10,8 @@
 pub mod clock;
 pub mod faults;
 pub mod landing;
+#[cfg(test)]
+mod missions;
 pub mod world;
 
 pub use clock::SimClock;
