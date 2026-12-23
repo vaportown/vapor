@@ -4,8 +4,9 @@
 //! Every conversation here is made up.
 
 use super::*;
-use crate::home::sessions::tests::task;
+use crate::home::sessions::{self, tests::task};
 use crate::home::{feed::Feed, touch};
+use crate::state::{TitleFrom, rex_panes::NAMED};
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
@@ -17,7 +18,7 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
 use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
-use vapor_proto::{TaskRecord, TaskState};
+use vapor_proto::{PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
 const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
@@ -626,6 +627,111 @@ async fn words_are_in_no_file_but_the_clients_own() {
     );
     let found: Vec<_> = files.iter().filter(|path| has(path)).collect();
     assert_eq!(found.len(), 1, "{found:?}");
+}
+
+/// A session that a person starts in `/work/api`.
+fn started(session: &str, client: &str, talk: &str) -> TaskRecord {
+    let mut task = talks(session, client, talk);
+    task.origin = TaskOrigin::Terminal;
+    task.prompt.clear();
+    task.title = "api".into();
+    task.session_id = Some(SessionId(session.into()));
+    task.state = TaskState::Idle;
+    task
+}
+
+async fn starts(bed: &Bed, session: &str, client: &str, talk: &str) {
+    bed.put(started(session, client, talk));
+    turns(bed, session, TaskState::Working).await;
+}
+
+async fn turns(bed: &Bed, session: &str, to: TaskState) {
+    let change = |task: &mut TaskRecord| {
+        task.state = to;
+        task.updated_at_secs += 1;
+    };
+    bed.state.change_session(session, change).await;
+}
+
+/// The session's title after the daemon has looked for a request as often as it does.
+async fn title(bed: &Bed, session: &str) -> String {
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    bed.state.get_task(session).unwrap().title
+}
+
+const THIRD: &str = "01a29d31-8d00-7000-8000-000000000003";
+
+#[tokio::test(start_paused = true)]
+async fn the_first_request_names_a_session_that_a_person_started() {
+    let bed = Bed::new().await;
+    let asked = "@src/up.rs fails with sk-ant-api03-abcdefgh why\nAnd write a test";
+    bed.asks(OTHER, asked);
+    bed.asks(OTHER, "Now something else");
+    bed.asks_codex(TALK, "Explain the upload test");
+    starts(&bed, "b", "claude", OTHER).await;
+    starts(&bed, "c", "codex", TALK).await;
+    let named = title(&bed, "b").await;
+    assert!(named.starts_with("src/up.rs fails with"), "{named}");
+    assert!(named.ends_with("why"), "{named}");
+    assert!(!named.contains("abcdefgh"), "{named}");
+    assert_eq!(title(&bed, "c").await, "Explain the upload test");
+
+    // The client writes the request a moment after it begins to work.
+    starts(&bed, "late", "claude", THIRD).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    bed.asks(THIRD, "Rename the column");
+    assert_eq!(title(&bed, "late").await, "Rename the column");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
+    let bed = Bed::new().await;
+    bed.asks(OTHER, "Look at this");
+    let mut mine = started("mine", "claude", OTHER);
+    mine.facets.insert(NAMED.into(), true.into());
+    bed.put(mine);
+    turns(&bed, "mine", TaskState::Working).await;
+    for session in ["b", "c"] {
+        starts(&bed, session, "claude", OTHER).await;
+    }
+    assert_eq!(title(&bed, "mine").await, "api");
+    assert_eq!(title(&bed, "b").await, "Look at this");
+
+    for window in ["Fix the upload", "Another topic"] {
+        bed.state.emit_event(PoolEvent::SessionTitle {
+            session_id: SessionId("b".into()),
+            title: window.into(),
+        });
+        assert_eq!(title(&bed, "b").await, "Fix the upload");
+    }
+    let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
+    for (session, old) in [("b", "Fix the upload"), ("c", "Look at this")] {
+        let from = Some(TitleFrom::Chapter(&source));
+        let chapter = "The upload race".to_owned();
+        assert!(bed.state.retitle_from(session, old, chapter, from).await);
+    }
+
+    // Vapor forgets the words, and the daemon does not read them again.
+    sessions::withdraw(&bed.state, source, None).await.unwrap();
+    for session in ["b", "c"] {
+        turns(&bed, session, TaskState::Idle).await;
+        assert_eq!(title(&bed, session).await, "api");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_from_elsewhere_name_no_session() {
+    let bed = Bed::new().await;
+    // A copy begins with the words of another conversation.
+    let row = json!({"type": "user", "forkedFrom": {"sessionId": TALK},
+                     "message": {"role": "user", "content": "One"}});
+    bed.append(&format!(".claude/projects/-work-api/{OTHER}.jsonl"), &row);
+    bed.asks(OTHER, "Two");
+    bed.asks(THIRD, "Vapor: The checks passed.");
+    starts(&bed, "copy", "claude", OTHER).await;
+    starts(&bed, "told", "claude", THIRD).await;
+    assert_eq!(title(&bed, "copy").await, "api");
+    assert_eq!(title(&bed, "told").await, "api");
 }
 
 #[tokio::test]
