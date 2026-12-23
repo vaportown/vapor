@@ -632,6 +632,12 @@ impl Voice {
         }))
     }
 
+    /// Whether somebody can be heard here. The screen offers the key only then. The key itself
+    /// always calls [`Voice::start`], which says why it can't.
+    pub fn can_listen(&self) -> bool {
+        self.0.shared.program.is_none() || program::why_not().is_none()
+    }
+
     /// One line of the program, for a voice from [`Voice::pretend`]:
     /// `{"is":"listening"}`, `{"is":"level","level":5}`, `{"is":"draft","text":"add a"}`,
     /// `{"is":"words","text":"Add a test."}`, `{"is":"over"}`, `{"is":"asking"}`,
@@ -760,6 +766,12 @@ mod tests {
         voice.start();
         voice.say(r#"{"is":"listening"}"#);
         voice
+    }
+
+    #[test]
+    fn the_key_is_offered_only_where_somebody_can_be_heard() {
+        assert!(Voice::pretend().can_listen());
+        assert_eq!(Voice::new(|| ()).can_listen(), cfg!(voice_inside));
     }
 
     #[test]

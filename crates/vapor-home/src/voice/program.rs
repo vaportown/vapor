@@ -18,16 +18,22 @@ use vapor_os::{host, paths, private_file};
 #[used]
 pub(super) static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
 
-/// What starts the program, or one sentence that says why nothing can listen here.
-pub(super) fn command() -> Result<Command, String> {
+/// Why nothing can listen here, in one sentence, or nothing when it can. It is quick enough to
+/// ask at each drawing.
+pub(super) fn why_not() -> Option<String> {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let remote = set("SSH_CONNECTION") || set("SSH_TTY");
     let version = host::os_version().unwrap_or_default();
-    if let Some(why) = deaf(std::env::consts::OS, &version, remote) {
+    deaf(std::env::consts::OS, &version, remote).or_else(|| {
+        let without = "This build of Vapor has no voice. The released one has it.";
+        PROGRAM.is_empty().then(|| without.into())
+    })
+}
+
+/// What starts the program, or one sentence that says why it can't.
+pub(super) fn command() -> Result<Command, String> {
+    if let Some(why) = why_not() {
         return Err(why);
-    }
-    if PROGRAM.is_empty() {
-        return Err("This build of Vapor has no voice. The released one has it.".into());
     }
     let path = folder()
         .ok_or_else(|| io::Error::other("no private folder"))
