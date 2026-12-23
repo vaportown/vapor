@@ -36,7 +36,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
-    StatusReport,
+    ResumeQuestion, StatusReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -550,6 +550,22 @@ impl LaunchQuestion for AccountCopyQuestion {
     }
 }
 
+impl LaunchQuestion for ResumeQuestion {
+    fn next_step(&self) -> FolderStep {
+        ResumeQuestion::next_step(self)
+    }
+
+    /// It is about the conversation that Vapor opened.
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
+    }
+}
+
 /// Answers one launch question, one key at a time.
 ///
 /// Enter is sent exactly once, only while the pointer is drawn on the accepting choice,
@@ -599,6 +615,11 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             answered: false,
             left: None,
         }
+    }
+
+    /// An answerer for another question of the same client.
+    pub(crate) fn beside<R: LaunchQuestion>(&self) -> LaunchAnswerer<R> {
+        LaunchAnswerer::new(true, Vec::new(), self.started, self.pace)
     }
 
     /// Lets an answer cover the repositories with these roots.
