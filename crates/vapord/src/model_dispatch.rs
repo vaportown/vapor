@@ -463,7 +463,7 @@ mod tests {
             (Auto, Some(Client::Claude), Some(Family::Opus)),
             (Auto, Some(Client::Codex), Some(Family::Terra)),
             (Auto, Some(Client::Antigravity), Some(Family::Neon)),
-            (Frontier, None, Some(Family::Fable)),
+            (Frontier, None, Some(Family::Opus)),
             (Standard, Some(Client::Antigravity), Some(Family::Neon)),
             (Light, Some(Client::Codex), Some(Family::Terra)),
             (Astra, None, Some(Family::Astra)),
