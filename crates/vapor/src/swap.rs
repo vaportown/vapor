@@ -5223,7 +5223,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             &before_lease,
                         );
                         let misses = self.switch_misses.borrow();
-                        let retry_start = limit.startup_retry.schedule(&mut waiting, &misses);
+                        let retry = limit.startup_retry.after(&misses, self.config.pace);
+                        let wait = retry.map_or(wait, |retry| retry.min(wait));
+                        waiting.rewalk_at = waiting.rewalk_at.min(Instant::now() + wait);
                         park = Some(waiting);
                         let own_ready = self.own_ready(Instant::now());
                         // With switching off, nobody asked for another login.
@@ -5237,11 +5239,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             };
                             self.switch_missed(&active, &mut limit, why);
                         }
-                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry_start);
-                        host_out
-                            .write_all(notice.as_bytes())
-                            .and_then(|()| host_out.flush())
-                            .map_err(|e| format!("failed to write wait notice: {e}"))?;
+                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry);
+                        // The line stays among the client's rows. One for each try would push
+                        // its menu out of the pane.
+                        if limit.said != notice {
+                            host_out
+                                .write_all(notice.as_bytes())
+                                .and_then(|()| host_out.flush())
+                                .map_err(|e| format!("failed to write wait notice: {e}"))?;
+                            limit.said = notice;
+                        }
                         if vapor_providers::interrupted::provider_hold(active.provider, reason) {
                             // The daemon already opened the one appeal item for this login.
                             tracker.set_hold(None);
@@ -7044,6 +7051,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         Err(err) => {
                             delivered = SwitchDelivery::NoAnswer;
+                            self.note_miss(String::new(), SwitchMiss::NoAnswer);
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
                                 reason: err,
@@ -10439,6 +10447,8 @@ enum SwitchMiss {
     DidNotStart,
     /// It waits for an answer that only the person gives. The command opens this login.
     Asks(StartQuestion, String),
+    /// The pool did not say which login has room, so this names none.
+    NoAnswer,
 }
 
 impl SwitchMiss {
@@ -10458,35 +10468,66 @@ fn codex_refusal(misses: &[(String, SwitchMiss)]) -> Option<&str> {
     })
 }
 
+/// Which logins had room and a client that came to no prompt, in words.
+fn without_prompt(misses: &[(String, SwitchMiss)]) -> Option<String> {
+    let of = |miss| misses.iter().filter(move |(_, m)| *m == miss);
+    let stuck = of(SwitchMiss::DidNotStart).chain(of(SwitchMiss::StartupFailed));
+    let stuck: Vec<&str> = stuck.map(|(login, _)| login.as_str()).collect();
+    match stuck.as_slice() {
+        [] => None,
+        [one] => Some(format!("{one} did not reach its prompt")),
+        many => Some(format!("{} did not reach their prompts", series(many))),
+    }
+}
+
+/// Why no login took over, when none of them says more.
+fn nobody(misses: &[(String, SwitchMiss)]) -> &'static str {
+    if misses.iter().any(|(_, miss)| *miss == SwitchMiss::NoAnswer) {
+        "Vapor could not ask for another login."
+    } else {
+        "No login has room."
+    }
+}
+
 fn rotation_wait_notice(
     wait: Duration,
     misses: &[(String, SwitchMiss)],
     own_ready: bool,
-    retry_start: bool,
+    retry: Option<Duration>,
 ) -> String {
     let mut sentences = Vec::new();
     if let Some(reason) = codex_refusal(misses) {
         sentences.push(reason.to_owned());
     }
-    if !own_ready && retry_start {
-        sentences
-            .push("A replacement failed to start. Vapor will check again in a few seconds.".into());
-    } else if !own_ready {
+    if !own_ready {
+        let at_once = retry == Some(StartupRetry::QUICK);
+        let failed = misses.iter().any(|(_, m)| *m == SwitchMiss::StartupFailed);
         let asks = misses.iter().find_map(|(login, miss)| match miss {
             SwitchMiss::Asks(question, _) => {
                 Some(format!("{} {}.", label(login), question.words()))
             }
             _ => None,
         });
-        if let Some(question) = asks {
+        if at_once && failed {
+            sentences.push("A replacement failed to start.".into());
+        } else if let Some(question) = asks {
             sentences.push(question);
+        } else if let Some(stuck) = without_prompt(misses) {
+            sentences.push(format!("{}.", label(&stuck)));
         } else if sentences.is_empty() {
-            sentences.push("No login has room.".into());
+            sentences.push(nobody(misses).into());
         }
-        sentences.push(format!(
-            "Vapor will try again when space opens or in {}.",
-            wait_words(wait)
-        ));
+        sentences.push(if at_once {
+            "Vapor will check again in a few seconds.".into()
+        } else if retry.is_some() {
+            // Without a time, it stays true from one try to the next.
+            "Vapor keeps trying.".into()
+        } else {
+            format!(
+                "Vapor will try again when space opens or in {}.",
+                wait_words(wait)
+            )
+        });
     }
     if sentences.is_empty() {
         return String::new();
@@ -10528,27 +10569,18 @@ fn rotation_failed_headline(
         Some(LimitedModel::Unnamed) => "Claude model limit reached.".to_string(),
         None => format!("{reason}."),
     };
-    let named = |miss: SwitchMiss| -> Vec<&str> {
-        misses
-            .iter()
-            .filter(|(_, m)| *m == miss)
-            .map(|(label, _)| label.as_str())
-            .collect()
-    };
-    let limited = named(SwitchMiss::Limited);
-    let mut stuck = named(SwitchMiss::DidNotStart);
-    stuck.extend(named(SwitchMiss::StartupFailed));
+    let limited: Vec<&str> = misses
+        .iter()
+        .filter(|(_, miss)| *miss == SwitchMiss::Limited)
+        .map(|(label, _)| label.as_str())
+        .collect();
     let mut outcomes = Vec::new();
     match limited.as_slice() {
         [] => {}
         [one] => outcomes.push(format!("{one} is at its limit too")),
         many => outcomes.push(format!("{} are at their limits too", series(many))),
     }
-    match stuck.as_slice() {
-        [] => {}
-        [one] => outcomes.push(format!("{one} did not reach its prompt")),
-        many => outcomes.push(format!("{} did not reach their prompts", series(many))),
-    }
+    outcomes.extend(without_prompt(misses));
     let mut commands = Vec::new();
     for (login, miss) in misses {
         if let SwitchMiss::Asks(question, command) = miss {
@@ -10561,7 +10593,8 @@ fn rotation_failed_headline(
         text.push_str(&outcomes.join(", and "));
         text.push('.');
     } else if refusal.is_none() {
-        text.push_str(" No login has room.");
+        text.push(' ');
+        text.push_str(nobody(misses));
     }
     if !commands.is_empty() {
         let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
@@ -11706,7 +11739,8 @@ mod tests {
     const SET: LimitLatch = LimitLatch {
         reserve_at: None,
         checkpoint: None,
-        startup_retry: StartupRetry::Available,
+        startup_retry: StartupRetry::NONE,
+        said: String::new(),
         codex_limit: Some(CodexLimit {
             generation: 1,
             seen_ms: 1,
@@ -19905,13 +19939,13 @@ esac
         let mut misses = vec![("work".into(), SwitchMiss::launch_failure(reason))];
         let wait = Duration::from_secs(120);
         assert_eq!(
-            rotation_wait_notice(wait, &misses, false, false),
+            rotation_wait_notice(wait, &misses, false, None),
             format!(
                 "\r\n[vapor] {reason} Vapor will try again when space opens or in 2 minutes.\r\n"
             )
         );
         assert_eq!(
-            rotation_wait_notice(wait, &misses, true, false),
+            rotation_wait_notice(wait, &misses, true, None),
             format!("\r\n[vapor] {reason}\r\n")
         );
         let model = LimitedModel::Named("Fable".into());
@@ -19934,7 +19968,7 @@ esac
             assert!(mixed.contains(part), "{mixed}");
         }
         misses.push(("other".into(), SwitchMiss::StartupFailed));
-        let retry = rotation_wait_notice(wait, &misses, false, true);
+        let retry = rotation_wait_notice(wait, &misses, false, Some(StartupRetry::QUICK));
         assert!(
             retry.contains(reason) && retry.contains("check again in a few seconds"),
             "{retry}"
@@ -19969,12 +20003,27 @@ esac
         ]);
         let wait = Duration::from_secs(120);
         assert_eq!(
-            rotation_wait_notice(wait, &mixed, false, false),
-            "\r\n[vapor] home asks whether to trust its hooks. Vapor will try again when space \
-             opens or in 2 minutes.\r\n"
+            rotation_wait_notice(wait, &mixed, false, Some(wait)),
+            "\r\n[vapor] home asks whether to trust its hooks. Vapor keeps trying.\r\n"
         );
-        assert!(
-            rotation_wait_notice(wait, &mixed[..1], false, false).contains("No login has room")
+        assert!(rotation_wait_notice(wait, &mixed[..1], false, None).contains("No login has room"));
+        let late = tried(&[
+            ("work", SwitchMiss::Limited),
+            ("home", SwitchMiss::DidNotStart),
+        ]);
+        assert_eq!(
+            rotation_wait_notice(wait, &late, false, Some(wait)),
+            "\r\n[vapor] home did not reach its prompt. Vapor keeps trying.\r\n"
+        );
+        let refused = tried(&[("", SwitchMiss::NoAnswer)]);
+        assert_eq!(
+            rotation_wait_notice(wait, &refused, false, Some(StartupRetry::QUICK)),
+            "\r\n[vapor] Vapor could not ask for another login. Vapor will check again in a few \
+             seconds.\r\n"
+        );
+        assert_eq!(
+            rotation_failed_headline("Codex usage limit reached", None, &refused),
+            "Codex usage limit reached. Vapor could not ask for another login."
         );
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),
