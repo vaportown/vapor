@@ -326,10 +326,15 @@ impl Screen {
         let mut home = self.known.then(|| self.home.clone());
         self.home.recent = recent;
         // So does a command that a client wants to run, because it can hold a password. The
-        // daemon sends it again.
+        // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
                 (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+            }
+        }
+        for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
+            if session.state == SessionState::NeedsYou {
+                session.summary.clear();
             }
         }
         Saved::new(home, parts, look)

@@ -1095,7 +1095,7 @@ mod tests {
             let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
             assert!(kept.parts.is_empty(), "only the first picture was needed");
             // Some words never go to disk. Other tests are about those.
-            assert_eq!(kept.home.unwrap().sessions, sample::busy().sessions);
+            assert_eq!(kept.home.unwrap().missions, sample::busy().missions);
             let look = kept.look.unwrap();
             let colors = Some(Colors {
                 ink: Rgb([0x11, 0x22, 0x33]),
