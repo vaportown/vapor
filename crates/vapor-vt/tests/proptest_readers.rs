@@ -601,6 +601,9 @@ proptest! {
             prop_assert_eq!(read_folder_question(provider, &screen), None);
             prop_assert_eq!(read_approval_request(provider, &screen), None);
             prop_assert_eq!(read_account_copy_question(&screen), None);
+            if provider == ProviderKind::ClaudeCode {
+                prop_assert_eq!(vapor_vt::read_resume_question(&screen), None);
+            }
             prop_assert_eq!(claude_limited_model_lines(&lines), None);
             let _ = classify(provider, &screen);
         }

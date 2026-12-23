@@ -444,15 +444,6 @@ mod unix_e2e {
     }
 
     /// Writes a whole screen frame to a file a mock CLI can `cat`, and returns its path.
-    /// Gives `login` another file of the conversation that the first login has. Codex would open
-    /// that one, so a move there starts a new conversation with a handoff.
-    fn has_another_state_of_it(login: &Path) {
-        let day = login.join("sessions/2026/12/11");
-        fs::create_dir_all(&day).unwrap();
-        let name = "rollout-2026-12-11T00-00-00-11111111-2222-4333-8444-000000000001.jsonl";
-        fs::write(day.join(name), "{}\n").unwrap();
-    }
-
     fn frame_file(dir: &Path, name: &str, frame: &str) -> String {
         let path = dir.join(format!("{name}.frame"));
         fs::write(&path, frame).unwrap();
@@ -9545,7 +9536,6 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         fs::create_dir_all(&handoff_dir).unwrap();
         fs::create_dir_all(&sessions_day).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
-        has_another_state_of_it(&cfg_b);
 
         // A regular Codex harness without a folder uses CODEX_HOME or ~/.codex.
         // Bind this launcher to the profile that holds the synthetic conversation.
@@ -9557,8 +9547,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         seat_b.provider = ProviderKind::Codex;
         store.upsert_account(seat_b).unwrap();
 
-        let root_rollout = sessions_day
-            .join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+        // Without its ID in the name the conversation can't go along, so it gets a handoff.
+        let root_rollout = sessions_day.join("rollout-2026-12-12T00-00-00.jsonl");
         let subagent_rollout = sessions_day
             .join("rollout-2026-12-12T00-00-01-11111111-2222-4333-8444-000000000002.jsonl");
         let side_chat_rollout = sessions_day
@@ -10551,8 +10541,8 @@ exit 0
         let project = claude.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&day).unwrap();
         fs::create_dir_all(&project).unwrap();
-        let rollout =
-            day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+        // Without its ID in the name the conversation can't go along, so it gets a handoff.
+        let rollout = day.join("rollout-2026-12-12T00-00-00.jsonl");
         let frame = if disputed {
             samples::CODEX_USAGE_LIMIT
         } else {
@@ -10929,7 +10919,6 @@ perl -0777 -e '
         store.upsert_account(codex).unwrap();
         if chain {
             fs::create_dir_all(&other).unwrap();
-            has_another_state_of_it(&other);
             let mut second =
                 make_claude_account(if paid { "claude:b" } else { "codex:b" }, "B", &other);
             if !paid {
@@ -12102,7 +12091,8 @@ sleep 15
 
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
-    /// the handoff, and a session that has nothing to do stays where it is.
+    /// the handoff, and a session that has nothing to do stays where it is. About a long
+    /// conversation Claude Code asks whether to resume it, and it is resumed.
     fn real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open() {
         const ID: &str = "11111111-2222-4333-8444-000000000009";
         for (others, refusals, work, expected) in [
@@ -12140,6 +12130,13 @@ exit 8
                     frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
                 ),
             );
+            let question = |name: &str, resume: char, anew: char| {
+                let frame = format!(
+                    "\x1b[2J\x1b[H Resume this conversation?\r\n\r\n {resume} 1. Resume\r\n \
+                     {anew} 2. Start a new conversation\r\n\r\n Enter to confirm · Esc to cancel"
+                );
+                frame_file(&dir, name, &frame)
+            };
             write_executable_script(
                 &next,
                 &format!(
@@ -12153,18 +12150,26 @@ case " $* " in
     if [ "$(wc -l < starts)" -le {refusals} ] || [ ! -s "$log" ]; then
       echo 'No conversation found with session ID: {ID}'
       exit 1
-    fi;;
+    fi
+    stty raw -echo
+    cat '{on_new}'
+    case "$(dd bs=1 count=3 2>/dev/null)" in *A) ;; *) exit 5;; esac
+    cat '{on_resume}'
+    [ "$(dd bs=1 count=1 2>/dev/null)" = "$(printf '\r')" ] || exit 6
+    stty sane;;
   *)
     echo "$login new" >> starts
     # What Vapor left here for the client that ended is gone again.
     [ ! -e "$log" ] || exit 4;;
 esac
 stty -echo
-cat '{}'
+cat '{idle}'
 IFS= read -r line || exit 3
 printf '%s' "$line" > received
 "#,
-                    frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+                    idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                    on_new = question("on-new", ' ', '❯'),
+                    on_resume = question("on-resume", '❯', ' '),
                 ),
             );
             let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
