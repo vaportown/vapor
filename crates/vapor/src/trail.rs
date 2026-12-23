@@ -769,21 +769,17 @@ pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[Str
         }
         options = stripped;
     }
-    // The automatic reviewer changes permission handling, not billing.
-    // The adapter may prepend the model before the generated permission options.
+    // The automatic reviewer changes permission handling, not billing. A picked model and its
+    // effort can stand before its options.
     let reviewer: Option<&[&str]> = match kind {
         ProviderKind::Codex => Some(&crate::approvals::CODEX_AUTO_REVIEW_ARGS),
         ProviderKind::Claude => Some(&crate::approvals::CLAUDE_AUTO_REVIEW_ARGS),
         ProviderKind::Antigravity => None,
     };
-    if let Some(reviewer) = reviewer {
-        let start = match options.as_slice() {
-            ["--model" | "-m", _, ..] => 2,
-            _ => 0,
-        };
-        if options[start..].starts_with(reviewer) {
-            options.drain(start..start + reviewer.len());
-        }
+    if let Some(reviewer) = reviewer
+        && let Some(at) = options.windows(reviewer.len()).position(|w| w == reviewer)
+    {
+        options.drain(at..at + reviewer.len());
     }
     options
 }

@@ -309,8 +309,7 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     };
     assert_eq!(pane["key"], "key-2");
     // Its client had ended, so the new one takes the place of the old pane.
-    let old = json!({"group": "s-1", "block": "b-2", "shell": null});
-    assert_eq!(pane["instead"], old);
+    assert_eq!(pane["instead"], json!({"group": "s-1", "block": "b-2"}));
     assert!(
         pane["command"]
             .to_string()
@@ -350,13 +349,15 @@ async fn a_session_that_just_closed_waits_for_its_program_to_end() {
     let state =
         DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
     let mut task = working(&state);
-    let began = Instant::now();
+    let since = Instant::now();
     // A session that runs keeps nobody waiting.
-    let_end(&state, "one").await;
+    assert_eq!(leaves(&state, "one").await, None);
     task.facets.insert(ENDED.into(), json!(Ended::Closed));
     state.hold_tasks().upsert(task);
-    let_end(&state, "one").await;
-    assert_eq!(began.elapsed(), Duration::ZERO);
+    let (block, shell) = ("b-2".into(), None);
+    let pane = Some(Old { block, shell });
+    assert_eq!(leaves(&state, "one").await, pane);
+    assert_eq!(since.elapsed(), Duration::ZERO);
 
     let file = home.path().join(".local/state/vapor/starts/one");
     let wrapper = fs::File::open(file).unwrap();
@@ -365,12 +366,47 @@ async fn a_session_that_just_closed_waits_for_its_program_to_end() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         wrapper.unlock().unwrap();
     };
-    tokio::join!(let_end(&state, "one"), ends);
-    let waited = began.elapsed();
+    tokio::join!(leaves(&state, "one"), ends);
+    let waited = since.elapsed();
     assert!(
         waited < CLOSING && waited >= Duration::from_secs(3),
         "{waited:?}"
     );
+}
+
+#[tokio::test]
+async fn a_session_takes_its_pane_back_from_an_empty_shell() {
+    for (ours, folder, makes_room) in [
+        (true, "/", true),
+        (true, "/tmp", false),
+        (false, "/", false),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.state = TaskState::Failed;
+        task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+        if ours {
+            task.facets.insert(ONE_CLIENT.into(), true.into());
+        }
+        state.hold_tasks().upsert(task);
+        let rex = fake.serve(groups(), move |ask| {
+            let shell = json!({"shell": u32::MAX, "folder": folder, "text": "$ ", "ready": true});
+            if ask["run"] == "look" {
+                return Some(json!({ "done": shell }));
+            }
+            willing(ask)
+        });
+        until(&state, Rex::Connected).await;
+        reopen(&state, "one", "key-2", None).await.unwrap();
+        let asked = rex.lock().unwrap().clone();
+        let mut old = json!({"group": "s-1", "block": "b-2"});
+        if makes_room {
+            old["shell"] = u32::MAX.into();
+            old["text"] = "$ ".into();
+        }
+        assert_eq!(opens(&asked)[0]["instead"], old);
+    }
 }
 
 #[tokio::test]
@@ -463,6 +499,56 @@ async fn a_start_that_rex_never_answered_goes_on_with_the_next_connection() {
     assert_eq!(open["key"], "one");
     let home = state.effective_home_dir();
     assert!(!mission_receipts::claim(&home, "old", 1), "it starts late");
+}
+
+#[tokio::test]
+async fn a_start_ran_when_its_client_registered_or_its_wrapper_runs() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::claim(&home, "runs", 1));
+    fs::write(home.join(".local/state/vapor/starts/gone"), "1").unwrap();
+    for (id, registered, ran) in [
+        ("registered", true, true),
+        ("runs", false, true),
+        ("gone", false, false),
+        ("late", false, false),
+    ] {
+        let mut task = record(&state, id.into(), session(id, "Fix the build")).unwrap();
+        task.rex_block = Some("b-2".into());
+        task.session_id = registered.then(|| vapor_proto::SessionId(id.into()));
+        state.hold_tasks().upsert(task);
+        let settled = settle(&state, id).await;
+        assert_eq!(settled == Settled::Started(id.into()), ran, "{id}");
+        let task = state.get_task(id).unwrap();
+        assert_eq!(ended(&task).is_none(), ran, "{id}");
+    }
+    assert!(!mission_receipts::claim(&home, "late", 1), "it starts late");
+}
+
+#[tokio::test]
+async fn a_start_that_nobody_registers_fails_by_itself() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let mut events = state.subscribe();
+    begin(&state, session("key", "Fix the build"))
+        .await
+        .unwrap();
+    // Nothing waits for real when the clock stands still.
+    tokio::time::pause();
+    while ended(&state.get_task("key").unwrap()).is_none() {
+        events.recv().await.unwrap();
+    }
+    tokio::time::resume();
+    let task = state.get_task("key").unwrap();
+    assert_eq!(task.headline, "It never started.");
+    // The same request can try again.
+    begin(&state, session("key", "Fix the build"))
+        .await
+        .unwrap();
+    assert_eq!(ended(&state.get_task("key").unwrap()), None);
 }
 
 #[test]
