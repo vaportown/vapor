@@ -594,7 +594,7 @@ pub trait Part {
 
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight
-    /// then, and Enter goes to the part as always.
+    /// then, and Enter goes to the part as always. Only the queue's "All clear" leads nowhere.
     fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
         None
     }
@@ -668,7 +668,7 @@ pub trait Part {
     }
 
     /// The heading above the preview, such as the title of a session. It is always quiet,
-    /// because the highlight stays in the list.
+    /// because the highlight stays in the list, and it stays while the preview scrolls.
     fn preview_head(&self, _key: &str, _home: &Home, _cx: &Cx) -> Option<Head> {
         None
     }

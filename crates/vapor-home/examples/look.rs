@@ -37,7 +37,7 @@ use vapor_proto::home::{
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
-     [--state careful|queue|needs|offline|prompt|started|uncounted]
+     [--state careful|queue|needs|twenty|long-request|offline|prompt|started|uncounted]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -184,8 +184,16 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs-edit", "needs", "", "down", ""),
         ("needs-question", "needs", "", "down down", ""),
         ("needs-sign-in", "needs", "", "down down down", ""),
+        ("needs-twenty", "twenty", "", "down down down", ""),
+        ("needs-long", "long-request", "", "", ""),
+        ("needs-long-read", "long-request", "", "enter", ""),
     ];
-    let beside = [(36, 20, false), (54, 24, false), (54, 40, false)];
+    let beside = [
+        (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
+        (84, 40, false),
+    ];
     // What Vapor does by itself, before the first session and later.
     let settings = [
         ("defaults", "defaults", "", "", ""),
@@ -436,6 +444,8 @@ impl Shot {
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "needs" => (needs(), "Fix the flaky upload test"),
+            "twenty" => (twenty(), ""),
+            "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
             "uncounted" => (uncounted(), ""),
@@ -491,7 +501,8 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        if matches!(self.state.as_str(), "queue" | "needs") {
+        let queue = ["queue", "needs", "twenty", "long-request"];
+        if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
@@ -658,6 +669,41 @@ fn needs() -> Home {
     };
     home.needs.swap(1, 2);
     home.needs.extend([login, work, error]);
+    for need in &mut home.needs {
+        // The daemon takes the client from the session, and a login's item has none.
+        let mut sessions = home.sessions.iter();
+        let session = sessions.find(|session| need.session.as_ref() == Some(&session.id));
+        need.client = session.map(|session| session.client);
+    }
+    home
+}
+
+/// Twenty requests, with titles of one letter, of eighty cells, and with signs of two cells.
+fn twenty() -> Home {
+    let mut home = needs();
+    let titles = [
+        "a",
+        "👩‍🚀 鍵を回す 🇧🇷",
+        "Rotate every signing key on each host that still uses the old one, then tell all",
+        "Name the new settings page",
+    ];
+    let some = std::mem::take(&mut home.needs);
+    let needs = (0..20).map(|n| Need {
+        id: format!("need-{n}"),
+        from: titles[n % titles.len()].into(),
+        ..some[n % some.len()].clone()
+    });
+    home.needs = needs.collect();
+    home
+}
+
+/// A request with far more lines than any pane has rows.
+fn long_request() -> Home {
+    let mut home = needs();
+    let lines = (1..=400).map(|n| format!("rm -f build/part-{n:03}.o"));
+    home.needs[0].text = lines.collect::<Vec<_>>().join("\n");
+    home.needs[0].held = None;
+    home.needs[0].care = false;
     home
 }
 

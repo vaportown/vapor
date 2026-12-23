@@ -285,12 +285,12 @@ impl Frame {
         }
     }
 
-    /// Adds the preview. It scrolls by itself, and its rows start where the prompt does. The
-    /// highlight never goes there.
+    /// Adds the preview in these rows of the screen. It scrolls by itself, and the highlight
+    /// never goes there.
     pub fn beside(
         &mut self,
         margins: Margins,
-        rows: u16,
+        rows: Range<u16>,
         which: Which,
         lines: Vec<Line>,
         scroll: &mut Scroll,
@@ -303,9 +303,9 @@ impl Frame {
         let asks = lines.iter().filter(|line| line.asks).count();
         let list = lines.into_iter().map(|l| (which, quiet(l))).collect();
         scroll.free = true;
-        let (list, thumb) = view(list, usize::from(rows.saturating_sub(2)), true, scroll);
+        let (list, thumb) = view(list, rows.len(), true, scroll);
         let first = self.rows.len();
-        self.fill(Region::Side, margins, 1, list, thumb);
+        self.fill(Region::Side, margins, rows.start, list, thumb);
         self.whole = self.rows[first..].iter().filter(|row| row.asks).count() == asks;
     }
 
@@ -1198,7 +1198,13 @@ mod tests {
             let mut side: Vec<_> = logs.map(line).collect();
             side[4].marked = true;
             let mut frame = alone.clone();
-            frame.beside(Margins::around(70, 45), 12, Which::Sessions, side, scroll);
+            frame.beside(
+                Margins::around(70, 45),
+                1..11,
+                Which::Sessions,
+                side,
+                scroll,
+            );
             frame
         };
         let mut scroll = Scroll::default();
