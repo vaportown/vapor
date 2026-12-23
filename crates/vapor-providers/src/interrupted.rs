@@ -1374,9 +1374,15 @@ pub fn handoff_progress(
             last = Unknown;
             continue;
         };
-        let at = match provider {
-            ProviderKind::Antigravity => record_ms(&row["created_at"]),
-            _ => record_ms(&row["timestamp"]),
+        // Antigravity writes whole seconds. That of the start holds what came right after it.
+        let stamp = match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        };
+        let at = if vapor_proto::off("second") {
+            record_ms(stamp)
+        } else {
+            record_latest_ms(stamp)
         };
         if at.is_some_and(|at| at < started_ms) {
             last = Unknown;

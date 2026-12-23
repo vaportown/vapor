@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# Only for one run: how often one terminal test fails, alone and among all others.
+# Only for one run: how often one terminal test fails without and with a repair.
 set -uo pipefail
 part=$1 out="$RUNNER_TEMP/proof.txt"; shift
 which=("$@")
 : > "$out"
 mkdir -p "$RUNNER_TEMP/logs"
-if [[ "$part" == test-vapor ]]; then
-  name=real_pty_antigravity_quota_after_a_recap_continues_what_was_asked_since
+name=real_pty_antigravity_quota_after_a_recap_continues_what_was_asked_since
+round() { # label, how often
+  local ok=0 bad=0 log i
   export LOOP_TIMES="$RUNNER_TEMP/times.txt"
   : > "$LOOP_TIMES"
-  ok=0 bad=0
-  for i in $(seq 1 40); do
-    log="$RUNNER_TEMP/logs/loop-$i.log"
+  for i in $(seq 1 "$2"); do
+    log="$RUNNER_TEMP/logs/loop-$1-$i.log"
     if cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored "$name" > "$log" 2>&1; then ok=$((ok + 1)); rm -f "$log"; else bad=$((bad + 1)); fi
   done
-  echo "alone: $ok passed, $bad failed" | tee -a "$out"
+  echo "$1: $ok passed, $bad failed" | tee -a "$out"
   sort "$LOOP_TIMES" | tee -a "$out"
-  : > "$LOOP_TIMES"
-  for i in 1 2 3; do
-    log="$RUNNER_TEMP/logs/all-$i.log"
-    cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored > "$log" 2>&1
-    echo "among all, run $i: $(grep -hE '^test .*FAILED$' "$log" | sed -E 's/^test (.*::)?//' | tr '\n' ' ')" | tee -a "$out"
-  done
-  sort "$LOOP_TIMES" | tee -a "$out"
+}
+if [[ "$part" == test-vapor ]]; then
+  export VAPOR_OFF=second
+  LOOP_SAME_SECOND=1 round "without the repair, stamps of the second of the start" 15
+  export VAPOR_OFF=
+  LOOP_SAME_SECOND=1 round "with the repair, stamps of the second of the start" 15
+  round "with the repair, stamps of the time" 30
 else
   echo "nothing to do here" | tee -a "$out"
 fi

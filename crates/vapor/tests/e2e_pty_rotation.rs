@@ -12209,6 +12209,9 @@ perl -0777 -e '
             fs::write(&before, rows).unwrap();
             let before = before.display();
             let screen = frame_file(&dir, "at-limit", self.screen);
+            if std::env::var_os("LOOP_SAME_SECOND").is_some() {
+                fs::write(dir.join("same-second"), "").unwrap();
+            }
             for (name, frame) in [
                 ("idle", samples::CLAUDE_IDLE),
                 ("working", samples::CLAUDE_WORKING),
@@ -12552,7 +12555,7 @@ perl -MIO::Handle -MPOSIX=strftime -e '
     $text =~ s/(["\\])/\\$1/g;
     $text =~ s/\n/\\n/g;
     printf $rows qq({"step_index":%d,"created_at":"%s","type":"%s","source":"%s","status":"DONE","content":"%s"}\n),
-      $step++, strftime("%Y-%m-%dT%H:%M:%SZ", gmtime), $type, $source, $text;
+      $step++, strftime("%Y-%m-%dT%H:%M:%SZ", -e "same-second" ? gmtime($began) : gmtime), $type, $source, $text;
   }
   row("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>\n$line\n</USER_REQUEST>");
   row("PLANNER_RESPONSE", "MODEL", "The notes are out.");
