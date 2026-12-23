@@ -356,7 +356,7 @@ mode = "auto"
 """
 
 
-@journey("usage.login", "usage.actions", limit=290)
+@journey("settings.kept", "usage.login", "usage.actions", limit=290)
 def settings(home):
     """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
     home.approvals("review")
@@ -375,7 +375,7 @@ def settings(home):
     def kept():
         """What the new screen says about the person's choices."""
         feed = me.feed()
-        return {"default": feed["choices"]["default"], **{row["setting"]: row["on"] for row in feed["settings"]["rows"]},
+        return {"default": feed["choices"]["default"], "quality": feed["settings"]["quality"]["value"], **{row["setting"]: row["on"] for row in feed["settings"]["rows"]},
                 **{login["id"]: login["state"] for login in feed["usage"]["logins"]}}
     until(lambda: all(kept()[login]["is"] != "unknown" for login in kept() if ":" in login), lambda: f"a login was never read: {kept()}", 60)
     first = kept()
@@ -389,6 +389,7 @@ def settings(home):
     codex, later = next(login for login in first if login.startswith("codex:")), int(time.time()) + 5 * 3600
     for setting in ("claim-resets", "summarize-sessions", "other-clients"):
         home.vapor("settings", setting, "off")
+    home.vapor("settings", "model-quality", "balanced")
     home.act(do="login", id="claude:bea", act="resume")
     # What was read during a hold no longer counts. The next round comes within three minutes, and the row offers “Read again”.
     home.act(do="login", id="claude:bea", act="read_again")
