@@ -24,7 +24,10 @@ pub const USUAL: u64 = 48 * HOUR;
 pub const RECENT: u64 = 3 * HOUR;
 /// A shorter history than this gives no forecast.
 const ENOUGH: u64 = 3 * HOUR;
-/// What a login read longer ago than this may have changed.
+/// Vapor reads each login every few minutes, so a reading this old is late.
+pub const LATE: u64 = 10 * 60;
+/// Four sessions on one login can use a tenth of its week in an hour. A reading older than
+/// this says too little about it.
 const OLD: u64 = HOUR;
 /// Old readings may cover this share of what is left before the line says so.
 const OLD_SHARE: f64 = 0.20;
@@ -72,28 +75,24 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     if usable().next().is_none() {
         return Outlook::NoneUsable;
     }
-    let mut pool: Vec<Tank> = usable().filter_map(|m| Tank::new(m, now)).collect();
-    if pool.is_empty() {
+    let read = pool(meters, now, reserve);
+    if read.is_empty() {
         return Outlook::NotRead;
     }
-    let last = pool
-        .iter_mut()
-        .filter(|t| t.has_room())
-        .max_by_key(|t| t.order());
-    if let Some(last) = last.filter(|t| reserve && t.reset.is_none_or(|at| at > now + HOUR)) {
-        last.keep(RESERVE);
-    }
     let to_claim = usable().map(|m| m.to_claim).sum();
-    let left: f64 = pool.iter().map(|t| t.left).sum();
-    if !pool.iter().any(Tank::has_room) && claimable(&pool, now).is_none() {
-        let resets = pool.iter().filter_map(Tank::back).min();
+    if !read.iter().any(Tank::has_room) && claimable(&read, now).is_none() {
+        let resets = read.iter().filter_map(Tank::back).min();
         return Outlook::Empty { resets, to_claim };
     }
-    let old = || pool.iter().filter(|t| t.age > OLD);
-    if old().map(|t| t.left).sum::<f64>() > OLD_SHARE * left {
+    let total = |pool: &[Tank]| pool.iter().map(|t| t.left).sum::<f64>();
+    let old = || read.iter().filter(|t| t.age > OLD);
+    if old().map(|t| t.left).sum::<f64>() > OLD_SHARE * total(&read) {
         let age = old().map(|t| t.age).min().unwrap_or(0);
         return Outlook::Stale { read: now - age };
     }
+    let meters: &[Meter] = &meters.iter().map(|m| gone_on(m, now)).collect::<Vec<_>>();
+    let pool = pool(meters, now, reserve);
+    let left = total(&pool);
     let too_soon = Outlook::TooSoon {
         left: whole(left / pool.iter().map(|t| t.full).sum::<f64>() * 100.0),
     };
@@ -137,6 +136,20 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         expires: first,
         several: last - first > HOUR,
     }
+}
+
+/// The logins that can take work. `reserve` holds back the last tenth of the last one.
+fn pool(meters: &[Meter], now: u64, reserve: bool) -> Vec<Tank<'_>> {
+    let usable = meters.iter().filter(|m| m.usable);
+    let mut pool: Vec<Tank> = usable.filter_map(|m| Tank::new(m, now)).collect();
+    let last = pool
+        .iter_mut()
+        .filter(|t| t.has_room())
+        .max_by_key(|t| t.order());
+    if let Some(last) = last.filter(|t| reserve && t.reset.is_none_or(|at| at > now + HOUR)) {
+        last.keep(RESERVE);
+    }
+    pool
 }
 
 /// Keeps the run-out that the line shows until the estimate has moved by an hour and by a
@@ -283,6 +296,34 @@ fn used_and_open(meters: &[Meter], now: u64, look: u64) -> (f64, u64) {
         end = end.max(to);
     }
     (used, total)
+}
+
+/// A login whose reading is late, as it is now if its use went on at the last speed. Taken
+/// as new, the reading would promise too much and count the time since as rest.
+fn gone_on(meter: &Meter, now: u64) -> Meter {
+    let mut meter = meter.clone();
+    let late = |r: &&UsageReading| {
+        let reset = r.weekly.resets_at_secs.is_some_and(|at| at <= now);
+        meter.usable && !meter.parked && !reset && now.saturating_sub(r.to_secs) > LATE
+    };
+    let last = meter.readings.iter().rfind(|r| r.from_secs <= now);
+    let Some(mut next) = last.filter(late).cloned() else {
+        return meter;
+    };
+    let since = next.to_secs;
+    let hours = (now - since) as f64 / HOUR as f64;
+    let more = speed(&meter, since, RECENT).unwrap_or(0.0) * hours;
+    let add = |window: &mut QuotaWindow, points: f64| {
+        let used = (percent(window.used) + points).min(100.0);
+        window.used = BasisPoints((used * 100.0).round() as u16);
+    };
+    add(&mut next.weekly, more);
+    if let Some(five) = &mut next.five_hour {
+        add(five, more * five_per_week(&meter.readings));
+    }
+    (next.from_secs, next.to_secs) = (now, now);
+    meter.readings.push(next);
+    meter
 }
 
 /// Points of the five-hour limit that go with one point of the week, from the login's own

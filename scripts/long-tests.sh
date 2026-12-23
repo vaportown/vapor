@@ -27,8 +27,6 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
-  missions::tests::lost_launch_claim_refunds_once_and_fences_a_late_wrapper
-  missions::tests::mission_authority_checkpoint_and_incomplete_receipt_survive_recovery
   plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
   plugins::tests::hook_group_rejects_a_live_child_outside_its_owned_group
   plugins::tests::routing_execution_deadline_kills_and_reaps_the_owned_child
@@ -53,7 +51,6 @@ VAPORD_LONG_RUN=(
   rex_client::tests::missing_replies::a_split_never_confirms_or_closes_the_anchor_as_the_new_pane
   rex_client::tests::missing_replies::an_unresponsive_initial_resume_leaves_the_launch_uncertain
   rex_client::tests::missing_replies::focus_that_gets_no_answer_fails_and_starts_nothing_more
-  rex_client::tests::missing_replies::pane_titles_only_cross_stdin_and_a_failure_never_replays_swaps
   rex_client::tests::missing_replies::refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch
   rex_client::tests::missing_replies::retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection
   scoped_settings::tests::mission_selection_uses_the_release_available_after_preview
