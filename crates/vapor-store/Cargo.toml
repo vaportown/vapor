@@ -12,7 +12,6 @@ miniz_oxide = "0.9.1"
 [dependencies]
 miniz_oxide = "0.9.1"
 vapor-proto = { workspace = true }
-vapor-library = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
 serde = { workspace = true }

@@ -259,13 +259,6 @@ impl TokenNotes {
             .map(|(generation, _)| generation.clone())
     }
 
-    pub(crate) fn disclosure_generation(
-        &self,
-        session: &str,
-    ) -> Option<(String, vapor_proto::selection_effects::SelectionPresence)> {
-        self.lock().pairs.get(session)?.selection.clone()
-    }
-
     pub(crate) fn selection_recipient_current(
         &self,
         session: &str,
