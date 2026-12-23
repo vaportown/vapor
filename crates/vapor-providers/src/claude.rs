@@ -1169,6 +1169,10 @@ impl BackgroundTracker {
         self.ended.insert(id.to_owned());
     }
 
+    pub(crate) fn has_ended(&self, id: &str) -> bool {
+        self.ended.contains(id)
+    }
+
     /// The newest work that has not ended, oldest first.
     pub(crate) fn running(&self) -> &[BackgroundWork] {
         &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]
