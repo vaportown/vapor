@@ -552,7 +552,7 @@ fn a_picture_that_contradicts_the_client_is_doubted() {
     use vapor_vt::samples;
     const DIALOG: &str = "blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=";
     const LOST: &str = "\x1b[2J\x1b[H  half a question";
-    let moved = format!("{}\x1b[2;9r{LOST}", samples::CLAUDE_IDLE);
+    let moved = format!("{}\x1b[?K{LOST}", samples::CLAUDE_IDLE);
     for (says, frame, limit, doubt) in [
         (DIALOG, LOST, None, Some(Dialog)),
         (DIALOG, samples::CLAUDE_IDLE, None, Some(Dialog)),
