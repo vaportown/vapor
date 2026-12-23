@@ -113,8 +113,8 @@ pub enum Piece {
     Bar {
         left: u8,
         cells: u16,
-        /// Marks the percentage that an even pace would leave, for a limit that has a reset.
-        pace: Option<u8>,
+        /// The color of what is left.
+        tone: Tone,
     },
     /// One row of a curve, which `curve.rs` makes.
     Curve(Slice),
@@ -499,6 +499,8 @@ pub enum Then {
     Ask(HomeRequest),
     /// Move the highlight.
     Focus(Which),
+    /// Go to that part, as if this place in it had been tapped.
+    Tap(Which, Tap),
     /// Show these words in the choice line until the next key.
     Say(String),
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].

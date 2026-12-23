@@ -5,10 +5,12 @@
 //! output, permissions and human input between attempts.
 
 use super::*;
-use vapor_providers::interrupted::{HandoffProgress, handoff_progress};
+use vapor_providers::interrupted::{HandoffProgress, handoff_progress, handoff_queued};
 
 const SECOND: Duration = Duration::from_secs(1);
 pub(super) const DEADLINE: Duration = Duration::from_secs(600);
+const PERSON_QUIET: Duration = Duration::from_millis(crate::autopilot::INBOX_PERSON_QUIET_MS);
+const TAKEN_OVER: &str = "You took over the editor. Check the draft before continuing.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -99,12 +101,23 @@ impl Keeper {
         keep
     }
 
+    /// Whether nothing of one of the person's own messages is in the client yet. A key doesn't
+    /// touch it. It waits for an empty editor.
+    pub(super) fn unsent(&self) -> bool {
+        self.kind == Kind::Queued && self.pasted_on.is_none()
+    }
+
     pub(super) fn settle(&mut self, delay: Duration) {
         self.next += delay;
     }
 
     pub(super) fn wrote(&mut self, pasted_on: Option<Instant>, entered: bool, now: Instant) {
         if let Some(screen) = pasted_on {
+            if self.unsent() {
+                // From here on the client has ten minutes to take it.
+                self.expires = now + DEADLINE;
+                self.expired = false;
+            }
             self.repeated |= self.pasted_on.replace(screen).is_some();
         }
         self.entered |= entered;
@@ -224,15 +237,14 @@ impl Keeper {
             && records.len() as u64 >= appended
             && !records.contains('\u{fffd}');
         for row in records.split_inclusive('\n').rev() {
-            if !row.ends_with('\n')
-                || !serde_json::from_str::<serde_json::Value>(row)
-                    .is_ok_and(|v| v["type"].is_string())
-            {
+            let value = serde_json::from_str::<serde_json::Value>(row).unwrap_or_default();
+            if !row.ends_with('\n') || !value["type"].is_string() {
                 complete = false;
                 continue;
             }
             if handoff_progress(provider, row, &self.line, self.since_ms)
                 == HandoffProgress::PromptOnly
+                || handoff_queued(&value, &self.line, self.since_ms)
             {
                 return Receipt::Found;
             }
@@ -248,24 +260,50 @@ impl Keeper {
         }
     }
 
-    pub(super) fn advance(mut self, client: &mut LivePty, now: Instant) {
+    pub(super) fn advance(self, client: &mut LivePty, now: Instant) {
         client.blocked_handoff = None;
-        if let Some(next) = self.rest.pop_front() {
-            let mut queued = Self::message(next, self.generation, now);
-            queued.rest = self.rest;
-            queued.next = now + SECOND;
-            client.keeper = Some(Box::new(queued));
-        }
+        client.keeper = self.behind(now);
     }
 
-    fn notice(&mut self, client: &mut LivePty, message: &str) {
-        let mut notice = BlockedHandoff {
+    /// The messages behind this one. They wait for their turn, whatever became of it.
+    fn behind(mut self, now: Instant) -> Option<Box<Self>> {
+        let next = self.rest.pop_front()?;
+        let mut queued = Self::message(next, self.generation, now);
+        queued.rest = self.rest;
+        queued.next = now + SECOND;
+        Some(Box::new(queued))
+    }
+
+    fn give_up(self, client: &mut LivePty, message: &str, now: Instant) -> Update {
+        client.blocked_handoff = Some(BlockedHandoff {
             since: Instant::now(),
             kind: AttentionKind::Error,
             message: message.into(),
-        };
-        notice.note_skipped_prompts(self.rest.make_contiguous(), 2);
-        client.blocked_handoff = Some(notice);
+        });
+        client.keeper = self.behind(now);
+        Update::Notice
+    }
+
+    /// Ends a delivery that the person, a setting, or the rules for typed text stopped.
+    pub(super) fn stopped(
+        mut self,
+        delivery: PromptDelivery,
+        client: &mut LivePty,
+        now: Instant,
+    ) -> Update {
+        if self.unsent() && matches!(delivery, PromptDelivery::PersonTook { typed: false }) {
+            client.keeper = Some(Box::new(self));
+            return Update::Waiting;
+        }
+        let paused = matches!(delivery, PromptDelivery::Paused { .. });
+        client.blocked_handoff = delivery.blocked(&client.account.label, false);
+        if !paused {
+            client.keeper = self.behind(now);
+        } else if let Some(notice) = &mut client.blocked_handoff {
+            // Vapor types nothing here for as long as the setting is off.
+            notice.note_skipped_prompts(self.rest.make_contiguous(), 2);
+        }
+        Update::Notice
     }
 }
 
@@ -291,17 +329,24 @@ impl LivePty {
             return Ok(Update::Waiting);
         };
         let kind = pending.kind;
+        let unsent = pending.unsent();
+        if unsent && pending.generation != input.generation {
+            pending.generation = input.generation;
+            pending.next = now + PERSON_QUIET;
+        }
         let generation = pending.generation;
         let untouched = || input.generation == generation && input.current();
-        if !untouched() {
-            if pending.expired {
-                return Ok(Update::Waiting);
-            }
-            pending.notice(
-                self,
-                "You took over the editor. Check the draft before continuing.",
-            );
-            return Ok(Update::Notice);
+        let touched = !untouched();
+        if touched && unsent {
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
+        if touched && pending.expired {
+            self.keeper = pending.behind(now);
+            return Ok(Update::Waiting);
+        }
+        if touched && !pending.entered {
+            return Ok(pending.give_up(self, TAKEN_OVER, now));
         }
         // Never miss a brief working frame between timed editor checks.
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
@@ -323,8 +368,8 @@ impl LivePty {
             return Ok(Update::Waiting);
         }
         pending.next = now + SECOND;
-        if working && !typed {
-            // A message can wait for the end of a long turn.
+        if !typed && (working || input.router.has_draft()) {
+            // A message can wait for the end of a long turn, and for the person's own words.
             pending.expires = now + DEADLINE;
         }
         let receipt = if typed {
@@ -339,11 +384,31 @@ impl LivePty {
         let grew = pending.record_grew(&receipt);
         if now >= pending.expires && !pending.expired {
             pending.expired = true;
-            pending.notice(self, "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.");
+            let notice = if unsent {
+                "A message waits here. Vapor types it once the editor is empty."
+            } else {
+                "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing."
+            };
+            self.blocked_handoff = Some(BlockedHandoff {
+                since: Instant::now(),
+                kind: AttentionKind::Error,
+                message: notice.into(),
+            });
             self.keeper = Some(pending);
             return Ok(Update::Notice);
         }
-        if pending.expired
+        if touched {
+            // Vapor pressed Enter before this key. The client has the text, unless it stands in
+            // the editor or doesn't come into the record.
+            let left = now >= pending.retry && self.shows_prompt(&pending.line)
+                || now >= pending.retry + SECOND * 20 && matches!(receipt, Receipt::Missing(_));
+            if complete && left {
+                return Ok(pending.give_up(self, TAKEN_OVER, now));
+            }
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
+        if (pending.expired && !unsent)
             || working
             || !complete
             || !self.output_current()
@@ -408,13 +473,13 @@ impl LivePty {
             return Ok(Update::Waiting);
         }
 
-        self.blocked_handoff = None;
         let provider = to_vt_provider(self.provider);
         let echo = typed && self.shows_prompt(&pending.line);
         let clear = view.at_empty_prompt
             && !shows_draft(provider, &self.screen)
             && (kind != Kind::Own || self.can_continue(view));
         if clear || echo {
+            self.blocked_handoff = None;
             pending.dismissed_offer = false;
         }
         if !clear {
@@ -452,11 +517,11 @@ impl LivePty {
                 || vapor_vt::classify::prompt_progress(provider, &self.screen, &pending.line)
                     .is_none())
         {
-            pending.notice(
-                self,
-                "The editor changed. Review the draft before continuing.",
-            );
-            return Ok(Update::Notice);
+            // The person's own words stand there. A message that isn't sent yet waits for them.
+            if !unsent {
+                let changed = "The editor changed. Review the draft before continuing.";
+                return Ok(pending.give_up(self, changed, now));
+            }
         } else if clear {
             let empty = *pending.empty.get_or_insert(now);
             // An idle editor can still have the first paste waiting in its input queue.
@@ -488,8 +553,7 @@ impl LivePty {
                         | PromptDelivery::Refused(_)
                         | PromptDelivery::PersonTook { .. }
                 ) {
-                    self.blocked_handoff = delivery.blocked(&self.account.label, false);
-                    return Ok(Update::Notice);
+                    return Ok(pending.stopped(delivery, self, now));
                 }
                 if entered {
                     result = Update::Enter(kind);

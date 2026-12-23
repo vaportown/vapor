@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
 use vapor_proto::home::Effort;
 use vapor_proto::{
-    AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionActivity, SessionId, SwapEpoch,
-    TaskAttention, missions,
+    AccountId, AttentionKind, HandoffReceipt, PoolEvent, ProviderKind, SessionActivity, SessionId,
+    SwapEpoch, TaskAttention, missions,
 };
 use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
 
@@ -174,6 +174,13 @@ fn what_a_session_does_decides_where_it_counts() {
         });
         assert_eq!(state_of(&task), is, "{was:?}, {asks:?}");
     }
+    let mut kept = task("a");
+    kept.attention = Some(TaskAttention {
+        kind: Asks::Limit,
+        message: format!("Usage limit reached. {}", vapor_proto::KEPT_BY_TEXT),
+        since_secs: 1,
+    });
+    assert_eq!(state_of(&kept), Is::NeedsYou);
     // Rex can bring a closed pane back for a minute, and its program runs on until then.
     let mut closed = task("a");
     closed.facets.insert("vapor.ended".into(), json!("closed"));
