@@ -1207,40 +1207,41 @@ mod tests {
 
     // [usage.forecast] [usage.line]
     #[test]
-    fn no_client_lasts_longer_than_all_of_them_together() {
-        use ProviderKind::{Claude, Codex};
-        let mut facts = Facts {
-            rows: vec![
-                row("one", Claude, 2_000, 4 * DAY),
-                row("work", Codex, 7_000, 3 * DAY),
-            ],
-            crosses: true,
-            ..Default::default()
-        };
-        // Claude spends 10% an hour, and Codex 3%.
-        let history = History::from([
-            (AccountId("one".into()), vec![was(5_000, 3 * HOUR, 4 * DAY)]),
-            (
-                AccountId("work".into()),
-                vec![was(7_900, 3 * HOUR, 3 * DAY)],
-            ),
-        ]);
-        let ends = |facts: &Facts| {
+    fn a_client_does_the_work_of_one_that_is_empty_before_it() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        // What is left, and what was left three hours ago.
+        let logins = [
+            ("one", Claude, 2_000, 5_000),
+            ("work", Codex, 7_000, 7_900),
+            ("agy", Antigravity, 9_400, 9_400),
+        ];
+        let rows = logins.map(|(id, client, left, _)| row(id, client, left, 4 * DAY));
+        let history = logins.map(|(id, _, _, before)| {
+            let before = was(before, 3 * HOUR, 4 * DAY);
+            (AccountId(id.into()), vec![before])
+        });
+        let history = History::from(history);
+        // When each client is empty, and then all of them, in quarters of an hour.
+        let ends = |crosses| {
+            let facts = Facts {
+                rows: rows.to_vec(),
+                crosses,
+                ..Default::default()
+            };
             let usage = facts.read(&history, NOW);
-            let each = [Client::Claude, Client::Codex].map(|client| {
-                let mut clients = usage.clients.iter();
-                clients.find(|of| of.client == client).unwrap().outlook
-            });
-            [each[0], each[1], usage.outlook].map(|outlook| match outlook {
-                Outlook::Depleted { at, .. } => (at - NOW) * 4 / HOUR,
-                other => panic!("{other:?}"),
+            let of = |client| usage.clients.iter().find(|of| of.client == client).unwrap();
+            let clients = [Client::Claude, Client::Codex, Client::Antigravity];
+            let [a, b, c] = clients.map(|client| of(client).outlook);
+            [a, b, c, usage.outlook].map(|outlook| match outlook {
+                Outlook::Depleted { at, .. } => Some((at - NOW) * 4 / HOUR),
+                _ => None,
             })
         };
-        // The 90% of both together last for almost seven hours.
-        assert_eq!(ends(&facts), [8, 27, 27]);
-        // Without a move to the other client, each of them has its own work only.
-        facts.crosses = false;
-        assert_eq!(ends(&facts)[..2], [8, 93]);
+        // Claude spends 10% an hour, and Codex 3%. After two hours, Codex does both. When that
+        // is empty, too, Antigravity does everything.
+        assert_eq!(ends(true), [Some(8), Some(27), Some(56), Some(56)]);
+        // Without these moves, each client has its own work only.
+        assert_eq!(ends(false), [Some(8), Some(93), None, None]);
     }
 
     #[test]
