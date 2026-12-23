@@ -227,11 +227,12 @@ impl Books {
             now: DaemonState::now_secs(),
             offset: &offset,
         };
-        let more = self.look(&db, &at, &mut ask)?;
+        // What fails for one mission holds back no other one.
+        let more = self.look(&db, &at, &mut ask);
         if state.used().put(&self.shown) {
             super::touch(state);
         }
-        Ok(more)
+        more
     }
 
     /// Says whether there is more to read.

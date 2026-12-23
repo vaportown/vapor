@@ -559,7 +559,6 @@ fn a_limit_knows_when_each_of_the_seven_days_stops_counting() {
     // The first is over. The last is tomorrow, since somebody set the clock back.
     let days = [(7, 90), (6, 4), (5, 3), (0, 2), (-1, 1)].map(|(ago, fuel)| used(ago, fuel));
     let (sum, week) = fuel(&days, &at, &mut price);
-    let week = week.unwrap();
     assert_eq!(
         sum,
         Some(MissionFuel {

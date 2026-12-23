@@ -439,6 +439,7 @@ fn a_mission_waits_for_the_first_count_after_a_restart() {
     bed.act(Author::Chat, start("Do more.")).unwrap();
     assert!(bed.starts("w3"));
     let week = bed.seen.week.take();
+    bed.look();
     assert_eq!(bed.todo(), []);
     bed.act(Author::Chat, start("Do that, too.")).unwrap();
     bed.act(Author::Chat, tell("w2", "Go on.")).unwrap();

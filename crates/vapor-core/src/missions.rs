@@ -1211,7 +1211,7 @@ impl<'a> View<'a> {
             let (key, session) = (worker.key.clone(), worker.session.clone());
             match &worker.stage {
                 Stage::Opening { asked: false, .. }
-                    if may_open && new_work && self.folder_free(&manager.workers, i) =>
+                    if may_open && self.folder_free(&manager.workers, i) =>
                 {
                     todo.push(Do::Open {
                         key,

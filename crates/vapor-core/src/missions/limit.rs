@@ -258,7 +258,7 @@ impl Work<'_> {
         held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
         let full = match (limit.filter(|_| active), self.view.seen.week) {
             // Vapor started a moment ago, and still counts. Nothing new starts until then.
-            (Some(_), None) => return,
+            (Some(_), None) => return self.hold_openings(),
             (Some(limit), Some(week)) => {
                 // Without prices, what held the mission back still does, unless its time is
                 // over or somebody has raised the limit.
