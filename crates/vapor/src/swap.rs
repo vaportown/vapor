@@ -12767,6 +12767,7 @@ mod tests {
         fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
         fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
 
+        let mut wrong = Vec::new();
         for (provider, works_in, root, trusted, answers) in [
             (Claude, &start, None, None, true),
             (Claude, &tree, Some(&start), None, true),
@@ -12831,8 +12832,11 @@ mod tests {
                 std::thread::yield_now();
                 found = look(now + quiet);
             }
-            assert_eq!(found.0, answers, "{case}: {found:?}");
+            if found.0 != answers {
+                wrong.push((case, found));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         let _ = fs::remove_dir_all(&top);
     }
 
