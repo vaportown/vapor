@@ -4115,14 +4115,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            said.first().map(String::as_str),
-            Some(
-                "Claude Fable limit reached. No other harness took over: Account B is at its \
-                 limit too. To keep working, press Esc and switch models with /model."
-            ),
-            "captured:\n{captured}"
-        );
+        assert_waits_for_a(said.first(), "Claude Fable limit reached.", &captured);
         assert_eq!(
             *replacements.lock().unwrap(),
             1,
@@ -4247,13 +4240,19 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             } if attention.kind == AttentionKind::Limit => Some(attention.message.clone()),
             _ => None,
         });
-        assert_eq!(
-            said.as_deref(),
-            Some(
-                "Claude model limit reached. No other harness took over: Account B is at its \
-                 limit too. To keep working, press Esc and switch models with /model."
-            ),
-            "captured:\n{captured}"
+        assert_waits_for_a(said.as_ref(), "Claude model limit reached.", &captured);
+    }
+
+    /// The person learns which login is back first, and that another model goes on at once. The
+    /// time depends on the hour of the test.
+    fn assert_waits_for_a(said: Option<&String>, limit: &str, captured: &str) {
+        let start = format!(
+            "{limit} No other harness took over: Account B is at its limit too. Account A is back "
+        );
+        let end = "To keep working, press Esc and switch models with /model.";
+        assert!(
+            said.is_some_and(|said| said.starts_with(&start) && said.ends_with(end)),
+            "{said:?}, captured:\n{captured}"
         );
     }
 

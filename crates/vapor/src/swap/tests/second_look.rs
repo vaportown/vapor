@@ -42,7 +42,9 @@ struct Host(BufWriter, Option<mpsc::Sender<Vec<u8>>>);
 impl Write for Host {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.0.write(buf)?;
-        if self.0.text().contains("will try again")
+        let text = self.0.text();
+        let waits = ["will try again", "goes on after that"];
+        if waits.iter().any(|words| text.contains(words))
             && let Some(keys) = self.1.take()
         {
             keys.send(b"\x1b[I".to_vec()).unwrap();
