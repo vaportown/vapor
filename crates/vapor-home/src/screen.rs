@@ -235,7 +235,13 @@ impl Screen {
     pub fn new(mut parts: Parts, saved: Option<Saved>, block: Option<String>) -> Self {
         let mut home = None;
         let mut resume = None;
+        let mut focus = Which::Prompt;
         if let Some(saved) = saved {
+            if let Some(name) = saved.parts.get("focus").and_then(|v| v.as_str())
+                && let Some(i) = NAMES.iter().position(|n| *n == name)
+            {
+                focus = ALL[i];
+            }
             home = saved.home;
             for (name, value) in saved.parts {
                 if let Some(i) = NAMES.iter().position(|n| *n == name) {
@@ -250,7 +256,7 @@ impl Screen {
             parts,
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
-            focus: Which::Prompt,
+            focus,
             prompt_returned: None,
             open: None,
             list_at: None,
@@ -266,7 +272,7 @@ impl Screen {
             paste_stopped: false,
             away: None,
             quitting: false,
-            touched: false,
+            touched: focus != Which::Prompt,
             pressed: None,
             tapped: None,
             still_until: 0,
@@ -292,6 +298,11 @@ impl Screen {
             words_due: None,
             elsewhere: false,
         };
+        if screen.known && focus == Which::Queue {
+            // Check the version before the first key, even before a fresh feed arrives.
+            let cx = screen.cx(focus);
+            screen.parts[focus as usize].changed(&screen.home, &cx);
+        }
         if let Some(request) = resume {
             screen.ask(Which::Prompt, request);
         }
@@ -348,12 +359,30 @@ impl Screen {
     }
 
     pub(crate) fn saved_parts(&self) -> serde_json::Map<String, serde_json::Value> {
-        NAMES
+        let mut parts: serde_json::Map<_, _> = NAMES
             .iter()
             .zip(&self.parts)
             .map(|(name, part)| ((*name).to_owned(), part.save()))
             .filter(|(_, value)| !value.is_null())
-            .collect()
+            .collect();
+        if self.focus != Which::Prompt {
+            parts.insert("focus".into(), NAMES[self.focus as usize].into());
+        }
+        parts
+    }
+
+    /// The search and folder fields last only while they are open. Let the
+    /// person leave them before handing the terminal to the new program.
+    pub(crate) fn can_restart(&self) -> bool {
+        !self.paste_stopped
+            && match self.focus {
+                Which::Sessions => !self.parts[Which::Sessions as usize].open(),
+                Which::Prompt if self.board => !self
+                    .lines(Which::Prompt)
+                    .iter()
+                    .any(|l| l.key == "folder" && l.cursor.is_some()),
+                _ => true,
+            }
     }
 
     pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
@@ -413,6 +442,7 @@ impl Screen {
     fn lines(&self, which: Which) -> Vec<Line> {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
+            Which::Queue if self.focus == Which::Queue => false,
             Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
             Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
@@ -1233,7 +1263,7 @@ impl Screen {
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
-        if !(self.known || matches!(which, Which::Prompt | Which::Setup)) {
+        if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
             return Did::Pass;
         }
         let cx = self.cx(which);
