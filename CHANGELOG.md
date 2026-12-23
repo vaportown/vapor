@@ -35,10 +35,11 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - `vapor claude --resume` and `--continue` could open a conversation that a running session had open, and both wrote into it. They name that session instead.
 - A Codex conversation that the next login can't read goes on in a new one. A long turn could make a session open another conversation at a switch, and doesn't any more.
 - When a pane got wider, the highlight of a long request could move from “Show all” to “Allow once”. It stays on the same answer.
+- When the disk was full, Vapor deleted the last record that brings a session back after Rex ends. It keeps that record and writes a new one as soon as it can.
 - A reopened Antigravity session runs its own model again, and not the one that you chose last in another session.
-- A message that waited in Claude Code during a switch could reach the next client twice.
+- A session could get a message twice: after a switch if the message had waited in Claude Code, and after an update if Vapor's service had restarted in between.
 - A script that waits in `vapor ask` gets its answer also after its terminal has closed or Vapor's service has restarted.
-- The forecast counted two entries of one account as two logins, so “Depleted” came too early. When every login of one client was empty, it left out the work that moves to the next client, so that date came too late.
+- The forecast counted two entries of one account as two logins, so “Depleted” came too early. It left out the work that an empty client sends to the next one, so a client could seem to last longer than all logins together.
 - A mission's fuel counts every call that an answer of Claude Code took, and says “at least” for fast mode.
 
 ## 0.8.0 (prerelease)
