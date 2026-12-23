@@ -19,9 +19,7 @@ members = [
     "crates/vapor",
     "crates/vapor-sim",
     "crates/vapor-runtime",
-    "crates/vapor-view",
     "crates/vapor-os",
-    "crates/vapor-device",
     "crates/vapor-tls",
     "crates/vapor-telemetry",
     "crates/vapor-update",
@@ -45,13 +43,11 @@ vapor-library = { version = "0.7.84", path = "crates/vapor-library" }
 vapor-vt = { version = "0.7.84", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.84", path = "crates/vapor-providers" }
 vapor-store = { version = "0.7.84", path = "crates/vapor-store" }
-vapor-device = { version = "0.7.84", path = "crates/vapor-device" }
 vapor-files = { version = "0.7.84", path = "crates/vapor-files" }
 vapor-search = { version = "0.7.84", path = "crates/vapor-search" }
 vapor-app-core = { version = "0.7.84", path = "crates/vapor-app-core" }
 vapor-home = { version = "0.7.84", path = "crates/vapor-home" }
 vapor-tui = { version = "0.7.84", path = "crates/vapor-tui" }
-vapor-view = { version = "0.7.84", path = "crates/vapor-view" }
 vapor-os = { version = "0.7.84", path = "crates/vapor-os" }
 vapor-tls = { version = "0.7.84", path = "crates/vapor-tls" }
 vapor-telemetry = { version = "0.7.84", path = "crates/vapor-telemetry" }
@@ -112,11 +108,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-sim]
-opt-level = 2
-
-# The group record decoder runs once per byte position in its mutation tests, and the
-# group fixture verifies Ed25519 signatures, whose C code ring builds at this level.
-[profile.dev.package.vapor-device]
 opt-level = 2
 
 [profile.dev.package.ring]

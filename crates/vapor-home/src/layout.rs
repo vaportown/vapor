@@ -87,9 +87,11 @@ impl Frame {
 /// Words with one space on each side are the inside of a pill, highlighted or not. The
 /// space hangs into the margin, so that the words line up with the rows around them.
 fn padded(piece: Option<&Spot>) -> bool {
-    let Some(What::Words(text, _)) = piece.map(|p| &p.what) else {
-        return false;
-    };
+    matches!(piece.map(|p| &p.what), Some(What::Words(text, _)) if is_pill(text))
+}
+
+/// Whether the words have the space around them that a pill needs.
+pub(crate) fn is_pill(text: &Safe) -> bool {
     let text = text.as_str();
     text.starts_with(' ') && text.ends_with(' ') && !text.trim().is_empty()
 }

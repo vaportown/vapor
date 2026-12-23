@@ -1,0 +1,416 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The test plays the Rex server. The `rex` program that the daemon starts prints what the test
+//! writes, and the test reads the commands that the daemon sends.
+
+use super::*;
+
+/// The commands that Rex got.
+pub(crate) type Asked = Arc<Mutex<Vec<Value>>>;
+
+/// Rex as a test plays it.
+pub(crate) struct FakeRex {
+    home: tempfile::TempDir,
+}
+
+impl Drop for FakeRex {
+    fn drop(&mut self) {
+        // The daemon may be waiting for Rex. Opening the pipe for a moment ends that program.
+        let _ = fs::remove_file(self.home.path().join("rex"));
+        let _ = OpenOptions::new().read(true).write(true).open(self.out());
+    }
+}
+
+impl FakeRex {
+    pub(crate) fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let rex = Self { home };
+        let made = Command::new("mkfifo").arg(rex.out()).status().unwrap();
+        assert!(made.success());
+        let program = format!("#!/bin/sh\nexec cat '{}'\n", rex.out().display());
+        vapor_test_support::write_executable(rex.home.path().join("rex"), program, 0o755);
+        rex
+    }
+
+    fn out(&self) -> PathBuf {
+        self.home.path().join("out")
+    }
+
+    /// A daemon that has this Rex.
+    pub(crate) fn daemon(&self) -> DaemonState {
+        let program = self.home.path().join("rex");
+        let client = crate::rex_client::CliRexClient::with_binary(program);
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(self.home.path().to_owned())
+            .with_rex_client(Arc::new(client));
+        keep_open(&state);
+        state
+    }
+
+    /// The program prints `words` and ends.
+    fn say(&self, words: &str) {
+        let mut out = OpenOptions::new().write(true).open(self.out()).unwrap();
+        writeln!(out, "{words}").unwrap();
+    }
+
+    /// Plays one connection: reports `groups` and answers each command. No answer ends the
+    /// connection.
+    pub(crate) fn serve(
+        &self,
+        groups: Value,
+        mut answer: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+    ) -> Asked {
+        let (home, out) = (self.home.path().to_owned(), self.out());
+        let asked = Asked::default();
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            // This waits for the daemon to start the program.
+            let mut out = OpenOptions::new().write(true).open(out).unwrap();
+            let pipe = File::open(home.join(".local/state/vapor/rex.pipe")).unwrap();
+            writeln!(out, "{}", json!({"up": {}})).unwrap();
+            writeln!(out, "{}", json!({"layout": {"groups": groups}})).unwrap();
+            for line in BufReader::new(pipe).lines() {
+                let ask: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                log.lock().unwrap().push(ask.clone());
+                let Some(mut reply) = answer(&ask) else { break };
+                reply["to"] = ask["id"].clone();
+                writeln!(out, "{reply}").unwrap();
+            }
+        });
+        asked
+    }
+}
+
+/// Waits until the daemon sees Rex this way.
+pub(crate) async fn until(state: &DaemonState, rex: Rex) {
+    let mut now = state.rex_link().rex.subscribe();
+    now.wait_for(|now| *now == rex).await.unwrap();
+}
+
+/// A tab with one pane.
+pub(crate) fn tab(id: &str, block: &str) -> Value {
+    json!({"id": id, "name": "Window 1", "panes": [
+        {"block": block, "label": "shell", "layer": 1, "x": 0, "y": 0}
+    ]})
+}
+
+/// Two groups that the person made.
+pub(crate) fn groups() -> Value {
+    json!([
+        {"id": "s-1", "name": "Work", "tabs": [tab("w-1", "b-1"), tab("w-2", "b-2")]},
+        {"id": "s-2", "name": "Home", "tabs": [tab("w-3", "b-3")]},
+    ])
+}
+
+fn new_pane(key: &str) -> NewPane {
+    NewPane {
+        key: key.into(),
+        group: OurGroup::Sessions,
+        title: "Fix\n the \u{1b}build".into(),
+        folder: "/".into(),
+        command: vec!["vapor".into()],
+    }
+}
+
+/// A Rex that makes every group and every tab.
+pub(crate) fn willing(ask: &Value) -> Option<Value> {
+    Some(match ask["run"].as_str().unwrap() {
+        "group" => json!({"done": {"group": format!("made-{}", ask["name"].as_str().unwrap())}}),
+        "open" => json!({"done": {"group": ask["group"], "block": "b-new"}}),
+        _ => json!({"done": {}}),
+    })
+}
+
+fn runs(asked: &[Value]) -> Vec<&str> {
+    asked.iter().filter_map(|ask| ask["run"].as_str()).collect()
+}
+
+fn list(asked: &Asked) -> Vec<Value> {
+    asked.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_request_says_in_words_why_rex_cant_take_it() {
+    let missing = FakeRex::new();
+    fs::remove_file(missing.home.path().join("rex")).unwrap();
+    let state = missing.daemon();
+    until(&state, Rex::NotInstalled).await;
+    let no = focus(&state, "b-1", None).await.unwrap_err();
+    assert!(no.1.starts_with("Rex isn't installed."), "{no:?}");
+
+    let stopped = "Error: no Rex server is running at /fixture/s.sock, and autostart is disabled";
+    for (said, rex, words) in [
+        (stopped, Rex::NotRunning, "Rex isn't running."),
+        ("{\"too_old\":true}", Rex::TooOld, "This Rex is too old"),
+        (
+            "error: unrecognized subcommand 'do'",
+            Rex::TooOld,
+            "This Rex is too old",
+        ),
+    ] {
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        fake.say(said);
+        until(&state, rex).await;
+        for no in [
+            focus(&state, "b-1", None).await.unwrap_err(),
+            open(&state, new_pane("key")).await.unwrap_err(),
+        ] {
+            assert_eq!(no.0, Refusal::Rex);
+            assert!(no.1.starts_with(words), "{no:?}");
+        }
+    }
+}
+
+#[test]
+fn the_link_waits_longer_each_time_and_knows_where_rex_listens() {
+    let mut pause = Pause::default();
+    let stopped = || {
+        Ok(Ended {
+            socket: socket_in(
+                "Error: no Rex server is running at /fixture/s.sock, and autostart is disabled",
+            ),
+            ..Ended::default()
+        })
+    };
+    let waits: Vec<_> = (0..9)
+        .map(|_| {
+            assert_eq!(pause.after(stopped()), Rex::NotRunning);
+            pause.next.as_millis()
+        })
+        .collect();
+    let expected = [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000];
+    assert_eq!(waits, expected);
+    assert_eq!(pause.socket.as_deref(), Some(Path::new("/fixture/s.sock")));
+    // It tries at once after a connection that worked.
+    let was_up = Ended {
+        was_up: true,
+        ..Ended::default()
+    };
+    assert_eq!(pause.after(Ok(was_up)), Rex::Connecting);
+    assert_eq!(pause.next, Duration::ZERO);
+    assert_eq!(pause.socket.as_deref(), Some(Path::new("/fixture/s.sock")));
+}
+
+#[tokio::test]
+async fn the_layout_is_in_memory_in_the_order_that_the_person_sees() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    assert_eq!(layout(&state), None);
+    let pane = |block: &str, layer: u32, x: f64, y: f64| json!({"block": block, "label": "shell", "layer": layer, "x": x, "y": y});
+    let _rex = fake.serve(
+        json!([
+            {"id": "s-1", "name": "Work", "tabs": [
+                {"id": "w-1", "name": "main", "panes": [
+                    pane("above", 2, 0.0, 0.0), pane("low", 1, 0.0, 0.5),
+                    pane("right", 1, 0.5, 0.0), pane("left", 1, 0.0, 0.0),
+                ]},
+                {"id": "w-2", "name": "main"},
+                tab("w-3", "last"),
+            ]},
+            {"id": "s-2", "name": "Empty"},
+        ]),
+        willing,
+    );
+    until(&state, Rex::Connected).await;
+    let layout = layout(&state).unwrap();
+    let names: Vec<_> = layout.groups.iter().map(|g| (&*g.name, g.ours)).collect();
+    assert_eq!(names, [("Work", false), ("Empty", false)]);
+    let panes: Vec<_> = layout.panes.iter().map(|p| (&*p.block, p.order)).collect();
+    let expected = [
+        ("left", 0),
+        ("right", 1),
+        ("low", 2),
+        ("above", 3),
+        ("last", 4),
+    ];
+    assert_eq!(panes, expected);
+    assert_eq!(layout.pane("last").unwrap().tab.as_deref(), Some("w-3"));
+}
+
+#[tokio::test]
+async fn a_jump_asks_the_app_only_when_the_group_changes() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), |ask| {
+        let shown = if ask["show"] == true {
+            json!({"shown": true})
+        } else {
+            json!({})
+        };
+        Some(json!({"done": shown}))
+    });
+    until(&state, Rex::Connected).await;
+    focus(&state, "b-2", Some("b-1")).await.unwrap();
+    focus(&state, "b-3", Some("b-1")).await.unwrap();
+    focus(&state, "b-2", None).await.unwrap();
+    let asked: Vec<_> = list(&rex)
+        .iter()
+        .map(|ask| ["group", "block", "tab", "show"].map(|key| ask[key].clone()))
+        .collect();
+    let expected = [
+        [json!("s-1"), json!("b-2"), json!("w-2"), json!(false)],
+        [json!("s-2"), json!("b-3"), json!("w-3"), json!(true)],
+        [json!("s-1"), json!("b-2"), json!("w-2"), json!(true)],
+    ];
+    assert_eq!(asked, expected);
+}
+
+#[tokio::test]
+async fn a_jump_that_fails_says_what_to_do() {
+    let refused =
+        "client declined. (superlogical.rex) method=client.perform code=refused status=409";
+    let gone =
+        "no such block (superlogical.rex) method=session.focus_block code=not_found status=404";
+    for (reply, why, words) in [
+        (
+            json!({"done": {"shown": false, "why": refused}}),
+            Refusal::RemoteControl,
+            "The session is in the group \"Home\". To let Vapor switch groups, turn on Remote \
+             Control in Rex under Settings > General > Client Info.",
+        ),
+        (
+            json!({"done": {"shown": false}}),
+            Refusal::Rex,
+            "Rex didn't switch groups. The session is in the group \"Home\".",
+        ),
+        (
+            json!({"no": gone}),
+            Refusal::Gone,
+            "That session's pane is closed.",
+        ),
+        (
+            json!({"no": "code=timeout"}),
+            Refusal::Rex,
+            "Rex couldn't bring that pane forward.",
+        ),
+    ] {
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        let _rex = fake.serve(groups(), move |_| Some(reply.clone()));
+        until(&state, Rex::Connected).await;
+        let no = focus(&state, "b-3", Some("b-1")).await.unwrap_err();
+        assert_eq!(no, No::new(why, words));
+        // Rex needn't be asked about a pane that it no longer lists.
+        let no = focus(&state, "b-9", Some("b-1")).await.unwrap_err();
+        assert_eq!(no.0, Refusal::Gone);
+    }
+}
+
+#[tokio::test]
+async fn the_link_comes_back_after_rex_restarts_in_the_middle_of_a_jump() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let _first = fake.serve(groups(), |_| None);
+    until(&state, Rex::Connected).await;
+    let no = focus(&state, "b-2", Some("b-1")).await.unwrap_err();
+    assert_eq!(no, silent());
+    until(&state, Rex::Connecting).await;
+    // The screen keeps its list meanwhile.
+    assert_eq!(layout(&state).unwrap().panes.len(), 3);
+    let _second = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    focus(&state, "b-2", Some("b-1")).await.unwrap();
+}
+
+#[tokio::test]
+async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let opened = Opened::Pane {
+        group: "made-Vapor".into(),
+        block: "b-new".into(),
+    };
+    assert_eq!(open(&state, new_pane("one")).await.unwrap(), opened);
+    assert_eq!(open(&state, new_pane("two")).await.unwrap(), opened);
+    let mission = NewPane {
+        group: OurGroup::Missions,
+        ..new_pane("three")
+    };
+    open(&state, mission).await.unwrap();
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["group", "open", "open", "group", "open"]);
+    assert_eq!(asked[0]["name"], "Vapor");
+    assert_eq!(asked[3]["name"], "Missions");
+    assert_eq!(asked[1]["key"], "one");
+    assert_eq!(asked[1]["title"], "Fix the build");
+
+    // The person renamed it, and made a group of their own with the old name.
+    let later = FakeRex::new();
+    let marks = |fake: &FakeRex| marks_file(fake.home.path());
+    fs::create_dir_all(marks(&later).parent().unwrap()).unwrap();
+    fs::copy(marks(&fake), marks(&later)).unwrap();
+    let state = later.daemon();
+    let rex = later.serve(
+        json!([{"id": "s-9", "name": "Vapor"}, {"id": "made-Vapor", "name": "Agents"}]),
+        willing,
+    );
+    until(&state, Rex::Connected).await;
+    let ours: Vec<_> = layout(&state)
+        .unwrap()
+        .groups
+        .iter()
+        .map(|g| g.ours)
+        .collect();
+    assert_eq!(ours, [false, true]);
+    open(&state, new_pane("four")).await.unwrap();
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["open"]);
+    assert_eq!(asked[0]["group"], "made-Vapor");
+}
+
+#[tokio::test]
+async fn a_group_whose_answer_was_lost_is_found_and_not_made_again() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let mine = json!({"id": "s-9", "name": "Vapor"});
+    let first = fake.serve(json!([mine]), |_| None);
+    until(&state, Rex::Connected).await;
+    let no = open(&state, new_pane("one")).await.unwrap_err();
+    assert_eq!(no, silent());
+    assert_eq!(runs(&list(&first)), ["group"]);
+    until(&state, Rex::Connecting).await;
+    // Rex did make it. The person's own group of that name was there before.
+    let rex = fake.serve(json!([mine, {"id": "s-10", "name": "Vapor"}]), willing);
+    until(&state, Rex::Connected).await;
+    open(&state, new_pane("one")).await.unwrap();
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["open"]);
+    assert_eq!(asked[0]["group"], "s-10");
+}
+
+#[tokio::test]
+async fn a_group_that_the_person_closed_is_made_again() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let mut tries = 0;
+    let rex = fake.serve(groups(), move |ask| match ask["run"].as_str() {
+        Some("group") => {
+            tries += 1;
+            Some(json!({"done": {"group": format!("made-{tries}")}}))
+        }
+        _ if ask["group"] == "made-1" => Some(json!({"no": "code=session_not_found status=404"})),
+        _ => willing(ask),
+    });
+    until(&state, Rex::Connected).await;
+    let opened = open(&state, new_pane("one")).await.unwrap();
+    assert!(matches!(opened, Opened::Pane { group, .. } if group == "made-2"));
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["group", "open", "group", "open"]);
+    assert_ne!(asked[0]["key"], asked[2]["key"]);
+}
+
+#[tokio::test]
+async fn a_pane_whose_answer_was_lost_may_still_appear() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let _rex = fake.serve(groups(), |ask| {
+        (ask["run"] == "group").then(|| willing(ask).unwrap())
+    });
+    until(&state, Rex::Connected).await;
+    let opened = open(&state, new_pane("one")).await.unwrap();
+    assert_eq!(opened, Opened::Unsure);
+}

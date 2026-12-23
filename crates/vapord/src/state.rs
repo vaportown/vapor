@@ -479,8 +479,6 @@ struct RuntimeNotes {
     local_leases: LocalLeases,
     trail_leases: RwLock<HashMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
-    sync_wake: tokio::sync::Notify,
-    sync_activity: StdMutex<crate::sync::Activity>,
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
@@ -575,8 +573,6 @@ impl Default for RuntimeNotes {
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
             search: std::sync::OnceLock::new(),
-            sync_wake: tokio::sync::Notify::new(),
-            sync_activity: StdMutex::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
@@ -827,30 +823,6 @@ impl DaemonState {
 
     pub(crate) fn mission_meter(&self) -> &tokio::sync::Notify {
         &self.inner.runtime.mission_meter
-    }
-
-    pub(crate) fn sync_wake(&self) -> &tokio::sync::Notify {
-        &self.inner.runtime.sync_wake
-    }
-
-    pub(crate) fn sync_activity(&self) -> std::sync::MutexGuard<'_, crate::sync::Activity> {
-        self.inner
-            .runtime
-            .sync_activity
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Makes the choice of the `--relay-content` launch option: the relay
-    /// connection may carry prompts, paths, and other content until a signed
-    /// cutover withdraws it. Without this call the relay reads status only.
-    pub fn with_relay_content(self) -> Self {
-        {
-            let mut activity = self.sync_activity();
-            activity.relay_enabled = true;
-            activity.relay_content = true;
-        }
-        self
     }
 
     pub(crate) fn database_path(&self) -> Option<PathBuf> {

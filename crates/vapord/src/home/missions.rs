@@ -275,7 +275,7 @@ pub(crate) async fn fresh_chat(
     });
     let (log, mission) = found.await?;
     let choices = models::choices(state);
-    let family = match choices.default.target {
+    let default = match choices.default.target {
         Target::Model(family) => Some(family),
         Target::Mission => choices.models.first().copied(),
     };
@@ -283,12 +283,20 @@ pub(crate) async fn fresh_chat(
         key,
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),
-        family: family.unwrap_or(Family::Opus),
+        family: chat_model(&mission.models, default),
         effort: choices.default.effort,
         folder: mission.folder,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await
+}
+
+/// The person's own model, when the mission may use it.
+fn chat_model(allowed: &[Family], default: Option<Family>) -> Family {
+    default
+        .filter(|family| allowed.is_empty() || allowed.contains(family))
+        .or(allowed.first().copied())
+        .unwrap_or(Family::Opus)
 }
 
 const CHAT: &str = "\
