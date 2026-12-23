@@ -25,7 +25,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - One Enter starts one session, even when the reply is lost. `[prompt.start-once]`
 - Tab opens a board of every client, model, and effort level, and a wide window shows beside it what the chosen model has left. `[prompt.board]`
 - A known name after `@` sets the model, effort, folder, or mission, and any other text after `@` stays in the prompt. `[prompt.names]`
-- A model's name means its newest release. `[prompt.newest]`
+- A model's name means its newest release, and a start that gets an older one or a lower effort says so. `[prompt.newest]`
 - Until you save a default, it is Claude's Opus, or the first model of a client that you have. `[prompt.default]`
 - Vapor runs the model you picked, and never chooses one from the words in the prompt. `[prompt.your-model]`
 - Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`

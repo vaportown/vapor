@@ -11,6 +11,7 @@ use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
 use crate::state::DaemonState;
+use crate::state::rex_panes::NAMED;
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -250,7 +251,8 @@ fn chapter_title(
 ) -> Option<(String, String, String)> {
     let task = state.get_task(id).filter(|task| is_here(state, task))?;
     // A mission names its own sessions, and a person may name a pane in Rex.
-    if mission_of(&task).is_some() || Panes::of(layout).named(&task).is_some() {
+    let named = task.facets.contains_key(NAMED) || Panes::of(layout).named(&task).is_some();
+    if named || mission_of(&task).is_some() {
         return None;
     }
     let kept = state.home_kept();
