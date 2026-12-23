@@ -739,9 +739,9 @@ pub(crate) fn claude_model_only_session_limit(
         )
 }
 
-/// The wrapper reports the refusal it saw on screen even when Antigravity writes
-/// nothing to the transcript. Only a later native reading for that login can
-/// narrow the reported limit to Claude and GPT while Gemini still has room.
+/// A generic refusal can still be narrowed to Claude and GPT by a later
+/// native reading for the same login. An explicit third-party report never
+/// starts the login cooldown in the first place.
 pub(crate) fn antigravity_third_party_only_session_limit(
     current: &AccountRecord,
     fresh: &AccountRecord,
@@ -2942,16 +2942,18 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 session: session_id.0.clone(),
             }))
             .with_state(state.clone());
-        let event = PoolEvent::LimitHit {
-            session_id,
-            account_id: id.clone(),
-            provider,
-            reason: "Antigravity usage limit reached".into(),
-            resolved_by_reset: false,
-        };
-        let send_report = async || {
+        const THIRD_PARTY: &str = "Antigravity third-party usage limit reached";
+        const GENERAL: &str = "Antigravity usage limit reached";
+        let send_report = async |report_id: &str, reason: &str| {
+            let event = PoolEvent::LimitHit {
+                session_id: session_id.clone(),
+                account_id: id.clone(),
+                provider,
+                reason: reason.into(),
+                resolved_by_reset: false,
+            };
             let body = serde_json::json!({
-                "id": "refusal", "type": "harness.limit.reached", "event": event
+                "id": report_id, "type": "harness.limit.reached", "event": event
             });
             let request = Request::post("/events/reports")
                 .body(Body::from(body.to_string()))
@@ -2959,8 +2961,21 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             let response = reports.clone().oneshot(request).await.unwrap();
             assert!(response.status().is_success());
         };
-        send_report().await;
+        // The screen names the group even before the first meter reading.
+        let before = state.account(&id).await.unwrap();
+        assert!(before.usage.is_none());
+        send_report("third-party", THIRD_PARTY).await;
+        assert_eq!(state.account(&id).await.unwrap(), before);
+        let history = state.quota_history(Some(&id), 0).unwrap();
+        assert_eq!(history.marks.len(), 1);
+        assert_eq!(history.marks[0].group.as_deref(), Some("3p"));
+        assert_eq!(history.marks[0].window, None);
+        assert_eq!(history.marks[0].scheduled_reset_at_secs, None);
+
+        send_report("refusal", GENERAL).await;
         let limited = state.account(&id).await.unwrap();
+        send_report("another-third-party", THIRD_PARTY).await;
+        assert_eq!(state.account(&id).await.unwrap(), limited);
         // Place the reading relative to the report, independent of how long the test takes.
         let noted = vapor_core::lease::session_limit_noted_at(&limited, 0)
             .flatten()
@@ -2991,12 +3006,32 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             ledger.sync_meter_readiness(&id, now);
         }
         // A lost reply must not put Gemini back on hold after the next reading.
-        send_report().await;
+        send_report("refusal", GENERAL).await;
+        send_report("third-party", THIRD_PARTY).await;
+        assert_eq!(state.quota_history(Some(&id), 0).unwrap().marks.len(), 2);
         let ready = state.account(&id).await.unwrap();
         assert_eq!(ready.readiness, AccountReadiness::Ready);
         assert!(vapor_providers::antigravity::only_third_party_limit(
             &ready, now
         ));
+        // A new report can name the full window, but cannot undo a person's hold.
+        let held = state
+            .hold_account_until(&id, "pause".into(), Some(now + 600))
+            .await
+            .unwrap()
+            .unwrap();
+        send_report("metered", THIRD_PARTY).await;
+        assert_eq!(state.account(&id).await.unwrap(), held);
+        let history = state.quota_history(Some(&id), 0).unwrap();
+        assert_eq!(history.marks.len(), 3);
+        let full = history
+            .marks
+            .iter()
+            .find(|mark| mark.window.is_some())
+            .unwrap();
+        assert_eq!(full.group.as_deref(), Some("3p"));
+        assert_eq!(full.window, Some(vapor_proto::QuotaWindowName::FiveHour));
+        assert_eq!(full.scheduled_reset_at_secs, Some(now + 4323));
     }
 
     #[test]

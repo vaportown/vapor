@@ -1839,9 +1839,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     }
                 }
             }
-            if failed > 0 && !all {
-                eprintln!("{SESSION_ID}\n{CODEX}");
-            }
             Ok(i32::from(failed > 0))
         }
         Command::Tasks => crate::shared::print_sessions(&VaporClient::from_env()?).await,

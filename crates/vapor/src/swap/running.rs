@@ -416,6 +416,24 @@ fn ultracode(args: &mut Vec<String>) {
     }
 }
 
+pub(super) fn choice_args(kind: ProviderKind, args: &[String]) -> Vec<String> {
+    settings(kind, args)
+        .into_iter()
+        .flat_map(|(start, words, _)| &args[start..start + words])
+        .cloned()
+        .collect()
+}
+
+/// Leave a single flag for each choice, even when the record names only one of them.
+pub(super) fn omit_set_choices(kind: ProviderKind, defaults: &mut Vec<String>, args: &[String]) {
+    let set = settings(kind, args);
+    for (start, words, model) in settings(kind, defaults).into_iter().rev() {
+        if set.iter().any(|&(_, _, other)| model == other) {
+            defaults.drain(start..start + words);
+        }
+    }
+}
+
 /// Where `args` set the model or the effort: the first word, how many words, and whether
 /// it is the model.
 fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {

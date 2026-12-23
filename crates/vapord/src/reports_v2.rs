@@ -96,14 +96,14 @@ async fn report(
             session_id,
             account_id,
             provider,
+            reason,
             ..
         }) = limit
         {
             state
-                .note_limit_seen(&session_id, &account_id, provider)
+                .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-            state.record_limit_reached(&account_id, provider).await;
         }
         state.persist_reported_limits().await.map_err(|e| {
             eprintln!("vapord: could not persist a reported limit: {e}");
@@ -879,11 +879,12 @@ mod tests {
             session_id,
             account_id,
             provider,
+            reason,
             ..
         }) = effect.take()
         {
             state
-                .note_limit_seen(&session_id, &account_id, provider)
+                .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .unwrap();
         }
@@ -898,11 +899,12 @@ mod tests {
             session_id,
             account_id,
             provider,
+            reason,
             ..
         }) = effect.take()
         {
             state
-                .note_limit_seen(&session_id, &account_id, provider)
+                .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .unwrap();
         } else {
