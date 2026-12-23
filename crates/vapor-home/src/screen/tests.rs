@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::fit::Token;
 use crate::grid::Safe;
 use crate::layout::{Row, What};
-use crate::view::{Group, Tap};
+use crate::view::{Group, Head, Tap};
 use proptest::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -31,6 +32,8 @@ struct Fake {
     long: bool,
     /// The preview of an item has what its session did last.
     looks: bool,
+    /// Has this heading above its items.
+    head: Option<Head>,
 }
 
 #[derive(Clone, Default)]
@@ -117,6 +120,10 @@ impl Part for FakePart {
             ));
         }
         rows
+    }
+
+    fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
+        self.shared.0.borrow().head.clone()
     }
 
     fn key(&mut self, key: Key, home: &Home, _cx: &Cx) -> Did {
@@ -469,6 +476,32 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     assert_eq!(words(&mut stage), rows);
     stage.needs(2, vec![need("a", "ls")], 1_000);
     assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
+}
+
+#[test]
+fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
+    let mut stage = Stage::new();
+    let words = |text, short| Token::new(Tone::Text, text).or(10, short);
+    let head = Head::of(Which::Missions)
+        .left(vec![words("1 active", "1")])
+        .right(vec![words("8 archived", "")]);
+    stage.parts[MISSIONS].0.borrow_mut().head = Some(head);
+    stage.screen.resize(60, 24);
+    let row = stage.row("❖ Missions · 1 active  ") as usize;
+    assert!(stage.text()[row].ends_with(" 8 archived"));
+    assert_eq!(stage.text()[row + 1].trim(), "missions");
+
+    // Without a row it can still have the highlight, and Enter still reaches the part.
+    stage.parts[MISSIONS].show(&[]);
+    stage.screen.resize(30, 24);
+    let row = stage.row("❖ Missions") as usize;
+    assert_eq!(stage.text()[row], "  ❖ Missions · 1");
+    stage.press(Code::Down, 2_000);
+    stage.press(Code::Down, 2_000);
+    assert_eq!(stage.screen.focus, Which::Missions);
+    assert_eq!(stage.text()[row], "▎ ❖ Missions · 1");
+    stage.press(Code::Enter, 4_000);
+    assert_eq!(stage.parts[MISSIONS].heard(), ["enter Above", "Enter"]);
 }
 
 // [screen.letters]
