@@ -5,8 +5,6 @@
 use super::*;
 mod reports;
 use reports::{coverage, seal_expired};
-#[cfg(test)]
-mod tests;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

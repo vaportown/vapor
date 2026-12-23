@@ -26,7 +26,6 @@ use vapor_proto::{
     session_approval::{Change, Limits, Status, Subject, Synchronize, valid_instance},
 };
 
-mod checkpoint;
 mod enrollment;
 pub(crate) mod input;
 
@@ -134,10 +133,6 @@ pub(crate) fn routes(allow_enrollment: bool) -> Router<DaemonState> {
         .route(
             "/session-approval/launch-choice",
             post(launch_choice::record),
-        )
-        .route(
-            "/session-approval/mission-checkpoint",
-            post(checkpoint::claim),
         )
         .layer(DefaultBodyLimit::max(4096))
 }

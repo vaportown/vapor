@@ -10,6 +10,7 @@
 use super::actions::{self, NewSession};
 use super::{No, Reply, models};
 use crate::events_v2::Guard;
+use crate::http::PrivateJson;
 use crate::state::DaemonState;
 use crate::tokens::Writer;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
@@ -435,7 +436,7 @@ async fn command(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
-    Json(request): Json<wire::Request>,
+    PrivateJson(request): PrivateJson<wire::Request>,
 ) -> Response {
     let caller = match guard.authenticated_writer(&headers) {
         Err((status, _)) => return status.into_response(),
