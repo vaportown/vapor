@@ -42,12 +42,10 @@ const LOOK: Duration = Duration::from_secs(60);
 
 pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
     let shelf = Shelf::read(state);
-    let row = |client: Client| {
-        let families = Family::ALL.into_iter().filter(|f| f.client() == client);
-        let models: Vec<_> = families.filter_map(|f| shelf.model(f)).collect();
-        (!models.is_empty()).then_some(ModelRow { client, models })
-    };
-    Client::ALL.into_iter().filter_map(row).collect()
+    Client::ALL
+        .into_iter()
+        .filter_map(|client| shelf.row(client))
+        .collect()
 }
 
 pub(super) struct Reset {
@@ -109,7 +107,7 @@ struct Shelf {
     /// In the order in which sessions take them.
     logins: Vec<AccountRecord>,
     choices: Choices,
-    opencode: Vec<Family>,
+    opencode: Vec<Offer>,
     /// The logins that hold the managers' reserve, while a mission is active.
     reserve: Option<Vec<AccountId>>,
     now: Secs,
@@ -120,14 +118,31 @@ impl Shelf {
         let (home, now) = (state.effective_home_dir(), DaemonState::now_secs());
         let mut logins = logins(state, now);
         logins.sort_by_cached_key(|login| rank_key(login, now));
+        let lists = Lists::read(&home);
         Self {
-            lists: Lists::read(&home),
+            opencode: lists.opencode_offers(&home, &AccountId(OPENCODE.into())),
+            lists,
             choices: current(state).choices,
-            opencode: model_cache::opencode(&home),
             reserve: usage::reserve(state, logins.iter(), now),
             logins,
             now,
         }
+    }
+
+    fn row(&self, client: Client) -> Option<ModelRow> {
+        let models: Vec<_> = if client == Client::OpenCode {
+            self.opencode
+                .iter()
+                .filter_map(|offer| self.model(offer.family))
+                .collect()
+        } else {
+            Family::ALL
+                .into_iter()
+                .filter(|f| f.client() == client)
+                .filter_map(|f| self.model(f))
+                .collect()
+        };
+        (!models.is_empty()).then_some(ModelRow { client, models })
     }
 
     /// Whether this login can start the family. What a mission's manager needs to go on is
@@ -153,9 +168,8 @@ impl Shelf {
             Some((self.room(login, family), offer))
         };
         let mut offers: Vec<_> = logins.clone().filter_map(offer).collect();
-        if self.opencode.contains(&family) {
-            let offer = self.lists.offer(&AccountId(OPENCODE.into()), family);
-            offers.extend(offer.map(|offer| (Room::Ready, offer)));
+        if let Some(offer) = self.opencode.iter().find(|o| o.family == family) {
+            offers.push((Room::Ready, offer.clone()));
         }
         offers.sort_by_key(|(room, offer)| (back(*room), Reverse(version(offer))));
 
@@ -223,6 +237,28 @@ impl Shelf {
 
 fn display_name(offer: &Offer) -> String {
     let name = offer.family.name();
+    if offer.family == Family::Local {
+        if offer.release.is_empty() {
+            return "Choose in pane".into();
+        }
+        // Keep the exact tag in release, including the default tag that Ollama adds.
+        let id = offer
+            .release
+            .strip_suffix(":latest")
+            .unwrap_or(&offer.release);
+        let (model, tag) = id.split_at(id.find(':').unwrap_or(id.len()));
+        let mut label = String::new();
+        for word in model.split('-').filter(|word| !word.is_empty()) {
+            if !label.is_empty() {
+                label.push(' ');
+            }
+            let mut letters = word.chars();
+            label.push(letters.next().unwrap().to_ascii_uppercase());
+            label.push_str(letters.as_str());
+        }
+        label.push_str(tag);
+        return label;
+    }
     if offer.family.client() == Client::OpenCode {
         return REVIEWED
             .iter()
@@ -550,26 +586,42 @@ fn a_model_shows_its_release_without_the_snapshot_date() {
 
 #[test]
 fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
-    let shelf = Shelf {
-        lists: Lists::default(),
+    let lists = Lists::default();
+    let families = [
+        Family::Mistral,
+        Family::Local,
+        Family::Kimi,
+        Family::DeepSeek,
+    ];
+    let mut shelf = Shelf {
+        opencode: families
+            .into_iter()
+            .map(|family| lists.offer(&AccountId(OPENCODE.into()), family).unwrap())
+            .collect(),
+        lists,
         logins: vec![],
         choices: Home::empty().choices,
-        opencode: vec![
-            Family::Kimi,
-            Family::DeepSeek,
-            Family::Mistral,
-            Family::Local,
-        ],
         reserve: None,
         now: 1,
     };
-    for (&family, reviewed) in shelf.opencode.iter().zip(REVIEWED) {
+    let row = shelf.row(Client::OpenCode).unwrap();
+    assert_eq!(
+        row.models.iter().map(|m| m.family).collect::<Vec<_>>(),
+        families
+    );
+    for (family, reviewed) in [Family::Kimi, Family::DeepSeek, Family::Mistral]
+        .into_iter()
+        .zip(REVIEWED)
+    {
         let model = shelf.model(family).unwrap();
         assert_eq!(model.release.as_deref(), Some(reviewed.id));
         assert_eq!(model.name(), reviewed.name);
         assert_eq!(model.cost, Some(Cost::PerRequest));
     }
-    assert_eq!(shelf.model(Family::Local).unwrap().cost, Some(Cost::Local));
+    assert_eq!(row.models[1].cost, Some(Cost::Local));
+    assert_eq!(row.models[1].name(), "Choose in pane");
+    shelf.opencode[1].release = "qwen3-coder:latest".into();
+    assert_eq!(shelf.model(Family::Local).unwrap().name(), "Qwen3 Coder");
 }
 
 #[cfg(test)]
