@@ -703,7 +703,7 @@ fn a_request_stays_in_sight_when_its_client_missed_the_look() {
     assert_eq!(session.size(), SMALL);
     session.waits(3_000);
     session.typing = false;
-    let mut drawn_for = SMALL;
+    let (mut drawn_for, mut restore) = (SMALL, None);
     for _ in 0..200 {
         session.waits(20);
         if session.size() != drawn_for {
@@ -712,6 +712,14 @@ fn a_request_stays_in_sight_when_its_client_missed_the_look() {
                 LARGE => recorded.large,
                 _ => recorded.small,
             });
+        }
+        // The session loop gives the size back a moment after it asked for a new drawing.
+        if session.pty.redraw_restore.is_some() {
+            let at = *restore.get_or_insert(session.now + 60);
+            if session.now >= at {
+                (restore, session.pty.redraw_restore) = (None, None);
+                session.pty.resize(PANE);
+            }
         }
     }
     assert!(!session.pty.looks.on());
@@ -776,6 +784,7 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
         let mut typed = None;
         let mut answering = false;
         let mut largest = false;
+        let mut restore = None;
         while session.now < 12_000 {
             session.now += 10;
             let busy = session.now < 5_000;
@@ -804,6 +813,7 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
             }
             if busy && chance(if on { 25 } else { 200 }) {
                 pane = PANES[usize::from(chance(2)) + usize::from(chance(2))];
+                (restore, session.pty.redraw_restore) = (None, None);
                 session.pty.look_ends(session.at());
                 session.pty.resize(TermSize {
                     rows: pane.0,
@@ -813,9 +823,20 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
                 terminal.resize(pane.0.into(), pane.1.into());
             }
             answering = busy && answering != chance(20);
-            // The session loop.
+            // The session loop. It gives the size back a moment after it asked for a drawing.
             if chance(2) {
                 continue;
+            }
+            if session.pty.redraw_restore.is_some() {
+                let at = *restore.get_or_insert(session.now + 60);
+                if session.now >= at {
+                    (restore, session.pty.redraw_restore) = (None, None);
+                    session.pty.look_ends(session.at());
+                    session.pty.resize(TermSize {
+                        rows: pane.0,
+                        cols: pane.1,
+                    });
+                }
             }
             let view = ScreenView::read(&session.pty);
             let occasion = crate::swap::look::Occasion {
@@ -825,6 +846,7 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
                     cols: pane.1,
                 },
                 answering,
+                keys: typed.unwrap_or_default(),
                 input: session.router.selection().generation,
                 typing: typed.is_some_and(|at| session.now < at + 1_000),
                 person: &session.router.input,
