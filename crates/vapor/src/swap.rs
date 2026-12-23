@@ -807,6 +807,7 @@ impl CopyWatch {
         now: Instant,
         cwd: &str,
         every: Duration,
+        open: impl FnOnce() -> Option<String>,
     ) -> Option<(String, Option<String>)> {
         if self.found {
             return None;
@@ -819,13 +820,18 @@ impl CopyWatch {
             return None;
         }
         self.next = now + every;
-        let copy = claude::find_copied_conversation(
-            &self.profile,
-            cwd,
-            &self.original,
-            &self.known,
-            self.since,
-        )?;
+        // The client says which conversation it has open. Its files can't tell the copies of
+        // two sessions apart that were made in the same moment.
+        let said = open().filter(|open| *open != self.original);
+        let copy = said.or_else(|| {
+            claude::find_copied_conversation(
+                &self.profile,
+                cwd,
+                &self.original,
+                &self.known,
+                self.since,
+            )
+        })?;
         self.found = true;
         Some((self.original.clone(), Some(copy)))
     }
@@ -1420,7 +1426,11 @@ impl LivePty {
                 now,
             ));
         }
-        let (original, copy) = self.copy_watch.as_mut()?.poll(now, cwd, every)?;
+        let (pid, started) = (self.child.process_id(), self.started_at);
+        let watch = self.copy_watch.as_mut()?;
+        let profile = watch.profile.clone();
+        let open = || Some(ClaudeSession::of(&profile, pid?, started)?.id);
+        let (original, copy) = watch.poll(now, cwd, every, open)?;
         let follows = copy
             .as_ref()
             .is_some_and(|copy| !self.forks || self.native_id.as_ref() == Some(copy));
@@ -2620,6 +2630,22 @@ impl Drop for InboxAtExit<'_> {
     }
 }
 
+/// The project in which `profile` keeps Claude conversation `id` of a session that started in
+/// `cwd`. `/cd` and a worktree move the conversation to another one. A project has the name that
+/// its folder's path becomes in a profile, so that name can stand for the path.
+fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    let usual = claude::slug_for_cwd(cwd);
+    if claude::conversation_path(profile, &usual, id).is_file() {
+        return usual;
+    }
+    let found = claude::find_conversation_anywhere(&[profile.to_owned()], id);
+    let folder = found.as_ref().and_then(|found| found.path.parent());
+    let name = folder
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    name.map_or(usual, str::to_owned)
+}
+
 /// Supplemental files that belong to a conversation once its launch is accepted.
 struct ConversationCarry {
     source: PathBuf,
@@ -2633,7 +2659,7 @@ impl ConversationCarry {
         claude::stage_conversation_files(
             &self.source,
             &self.target,
-            cwd,
+            &project_of(&self.source, &self.source_id, cwd),
             &self.source_id,
             &self.target_id,
         )
@@ -5404,10 +5430,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Vapor from naming the first one, and `/clear` and `/resume` open others.
             if active.provider == ProviderKind::Claude && now >= look_at {
                 look_at = now + self.config.pace.copy_watch_every;
-                if let Some((id, _)) = failures.claude_session()
-                    && active.native_id.as_ref() != Some(&id)
+                if let Some(session) = failures.claude_session()
+                    && active.native_id.as_ref() != Some(&session.id)
                 {
-                    active.native_id = Some(id);
+                    self.copied.replace(Some(ResumeConversation {
+                        id: session.id.clone(),
+                        account: active.account.id.clone(),
+                    }));
+                    active.native_id = Some(session.id);
                     copied = true;
                 }
             }
@@ -7807,10 +7837,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A login removed from the pool since leaves its copy, if any, where it was.
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
+        let project = project_of(&source, id, &self.config.cwd);
         let placement = if client == ProviderKind::Codex {
             vapor_providers::codex::place_conversation(&source, &target, id, now)?
         } else {
-            claude::place_conversation(&source, &target, &self.config.cwd, id, now)?
+            claude::place_conversation(&source, &target, &project, id, now)?
         };
         if placement.wrote.is_some() {
             self.placed.replace(Some(placement));
@@ -7902,8 +7933,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         })
     }
 
-    /// The harness whose profile holds the newest copy of Claude conversation `id` of this
-    /// session's folder, if any does.
+    /// The harness whose profile holds the newest copy of Claude conversation `id`, if any does.
     fn holder_of(&self, id: &str) -> Option<ResumeConversation> {
         self.accounts_for_launch()
             .ok()?
@@ -7911,14 +7941,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|account| account.provider == ProviderKind::Claude)
             .filter_map(|account| {
                 let profile = provider_config_dir(&account, ProviderKind::Claude)?;
-                let path = claude::conversation_path(&profile, &self.config.cwd, id);
-                let meta = std::fs::symlink_metadata(path).ok()?;
-                meta.file_type().is_file().then(|| {
-                    (
-                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        account.id,
-                    )
-                })
+                let found = claude::find_conversation_anywhere(&[profile], id)?;
+                Some((found.modified, account.id))
             })
             .max_by_key(|(modified, _)| *modified)
             .map(|(_, account)| ResumeConversation {
@@ -7988,10 +8012,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let restoring = include_initial_prompt && self.restore.is_some();
         if include_initial_prompt
             && (restoring || account.provider != ProviderKind::Claude)
-            && let Some(resume) = self.opens()
+            && let Some(mut resume) = self.opens()
         {
             let had = self.find_account(&resume.account);
             let had = had.unwrap_or_else(|_| account.clone());
+            // Up to 0.7.85 Vapor saved the ID that the conversation had before Claude Code
+            // copied it for this login.
+            if had.provider == ProviderKind::Claude
+                && let Some(profile) = provider_config_dir(&had, had.provider)
+                && let Some(live) =
+                    claude::goes_on(&[profile], &resume.id, |_, other_login| other_login)
+            {
+                resume.id = live.id().to_owned();
+            }
             // Say so here: a client given an unknown id can start a new conversation.
             if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
                 return Err(format!(
@@ -9085,6 +9118,45 @@ enum AntigravityWriterError {
     WaitingForPreview,
 }
 
+/// What a running Claude Code says about itself.
+#[derive(Debug, PartialEq, Eq)]
+struct ClaudeSession {
+    /// The conversation that it has open. `/clear`, `/resume`, a branch, and a copy for
+    /// another login change it.
+    id: String,
+    idle: bool,
+    /// Where it works. `/cd` and a worktree change it.
+    folder: String,
+}
+
+impl ClaudeSession {
+    /// What the process `pid`, which started at `started_at`, says in the profile `root`.
+    fn of(root: &Path, pid: u32, started_at: SystemTime) -> Option<Self> {
+        let path = safe_no_symlink_file(root, &["sessions", &format!("{pid}.json")])?;
+        let file = std::fs::File::open(path).ok()?;
+        // Ignore a receipt left behind by a previous holder of this PID.
+        // Allow for file timestamps recorded only to the nearest second.
+        if started_at
+            .duration_since(file.metadata().ok()?.modified().ok()?)
+            .is_ok_and(|age| age >= Duration::from_secs(1))
+        {
+            return None;
+        }
+        // Probe one extra byte so a clipped JSON prefix cannot name the next session.
+        let mut input = std::io::BufReader::new(file.take(64 * 1024 + 1));
+        let record: serde_json::Value = serde_json::from_reader(&mut input).ok()?;
+        if input.get_ref().limit() == 0 {
+            return None;
+        }
+        let id = record["sessionId"].as_str()?;
+        (record["pid"] == pid && vapor_providers::trail::uuid(id)).then(|| Self {
+            id: id.to_owned(),
+            idle: record["status"] == "idle",
+            folder: record["cwd"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+}
+
 /// Reads the latest failed or completed turn from the conversation the active client is writing.
 struct FailureReader {
     provider: ProviderKind,
@@ -9455,23 +9527,32 @@ impl FailureReader {
     }
 
     fn named_claude_path(&self) -> Option<PathBuf> {
-        let (id, _) = self.claude_session()?;
-        if !vapor_providers::trail::uuid(&id) {
+        let session = self.claude_session()?;
+        if !vapor_providers::trail::uuid(&session.id) {
             return None;
         }
-        let slug = claude::slug_for_cwd(&self.cwd);
-        safe_no_symlink_file(
-            self.config_dir.as_deref()?,
-            &["projects", &slug, &format!("{id}.jsonl")],
-        )
+        let root = self.config_dir.as_deref()?;
+        let file = format!("{}.jsonl", session.id);
+        // `/cd` and a worktree move the record to their own project. The client can work in a
+        // folder below the one that names the project.
+        let folders = Path::new(&session.folder).ancestors();
+        let folders = folders.chain([Path::new(&self.cwd)]);
+        folders.filter_map(Path::to_str).find_map(|folder| {
+            safe_no_symlink_file(root, &["projects", &claude::slug_for_cwd(folder), &file])
+        })
     }
 
     // The live child can change conversations after launch. Only fall
     // back to the launch ID if the child has no session file at all.
     // An unrelated writer in the same folder is never evidence of ownership.
-    // The second value means that the child itself reported idle.
-    fn claude_session(&self) -> Option<(String, bool)> {
-        let launch = || self.native_id.clone().map(|id| (id, false));
+    fn claude_session(&self) -> Option<ClaudeSession> {
+        let launch = || {
+            Some(ClaudeSession {
+                id: self.native_id.clone()?,
+                idle: false,
+                folder: self.cwd.clone(),
+            })
+        };
         let Some(pid) = self.child_pid else {
             return launch();
         };
@@ -9482,26 +9563,7 @@ impl FailureReader {
         {
             return launch();
         }
-        let path = safe_no_symlink_file(root, &["sessions", &name])?;
-        let file = std::fs::File::open(path).ok()?;
-        // Ignore a receipt left behind by a previous holder of this PID.
-        // Allow for file timestamps recorded only to the nearest second.
-        if self
-            .started_at
-            .duration_since(file.metadata().ok()?.modified().ok()?)
-            .is_ok_and(|age| age >= Duration::from_secs(1))
-        {
-            return None;
-        }
-        // Probe one extra byte so a clipped JSON prefix cannot name the next session.
-        let mut input = std::io::BufReader::new(file.take(64 * 1024 + 1));
-        let record: serde_json::Value = serde_json::from_reader(&mut input).ok()?;
-        if input.get_ref().limit() == 0 {
-            return None;
-        }
-        let id = record["sessionId"].as_str()?;
-        (record["pid"] == pid && record["cwd"] == self.cwd && vapor_providers::trail::uuid(id))
-            .then(|| (id.to_owned(), record["status"] == "idle"))
+        ClaudeSession::of(root, pid, self.started_at)
     }
 
     fn read_completed_turn(&mut self, last_output: Instant) -> CompletedTurnRead {
@@ -9565,8 +9627,9 @@ impl FailureReader {
         }
         match self.provider {
             ProviderKind::Claude => {
-                let (id, idle) = self.claude_session()?;
-                if !idle || self.native_id.as_deref().is_some_and(|named| named != id) {
+                let session = self.claude_session()?;
+                let named = self.native_id.as_ref();
+                if !session.idle || named.is_some_and(|named| *named != session.id) {
                     return None;
                 }
             }
@@ -12264,50 +12327,57 @@ mod tests {
                 start,
             )
         };
+        let poll = |watch: &mut CopyWatch, now| watch.poll(now, &cwd, every, || None);
 
         // Nothing turns up: it looks every `every`, then gives up once, without an id.
         let mut empty = watch(Some(dir.join("profile")));
-        assert_eq!(empty.poll(start, &cwd, every), None);
-        assert_eq!(empty.poll(start + every / 2, &cwd, every), None);
+        assert_eq!(poll(&mut empty, start), None);
+        assert_eq!(poll(&mut empty, start + every / 2), None);
+        assert_eq!(poll(&mut empty, start + COPY_WATCH_FOR - every), None);
         assert_eq!(
-            empty.poll(start + COPY_WATCH_FOR - every, &cwd, every),
-            None
-        );
-        assert_eq!(
-            empty.poll(start + COPY_WATCH_FOR, &cwd, every),
+            poll(&mut empty, start + COPY_WATCH_FOR),
             Some((original.into(), None))
         );
-        assert_eq!(empty.poll(start + COPY_WATCH_FOR * 2, &cwd, every), None);
+        assert_eq!(poll(&mut empty, start + COPY_WATCH_FOR * 2), None);
 
         // With nothing to look in, it gives up at once.
         let mut blind = watch(None);
-        assert_eq!(
-            blind.poll(start, &cwd, every),
-            Some((original.into(), None))
-        );
-        assert_eq!(blind.poll(start + every, &cwd, every), None);
+        assert_eq!(poll(&mut blind, start), Some((original.into(), None)));
+        assert_eq!(poll(&mut blind, start + every), None);
 
         // The copy turns up: it is named once.
         let profile = dir.join("profile");
         let projects = profile.join("projects").join(claude::slug_for_cwd(&cwd));
         std::fs::create_dir_all(&projects).unwrap();
-        let mut found = watch(Some(profile));
-        assert_eq!(found.poll(start, &cwd, every), None);
+        let mut found = watch(Some(profile.clone()));
+        assert_eq!(poll(&mut found, start), None);
         std::fs::write(
             projects.join(format!("{copy}.jsonl")),
             format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\n"),
         )
         .unwrap();
+        assert_eq!(poll(&mut found, start + every / 2), None, "not yet due");
         assert_eq!(
-            found.poll(start + every / 2, &cwd, every),
-            None,
-            "not yet due"
-        );
-        assert_eq!(
-            found.poll(start + every, &cwd, every),
+            poll(&mut found, start + every),
             Some((original.into(), Some(copy.into())))
         );
-        assert_eq!(found.poll(start + COPY_WATCH_FOR, &cwd, every), None);
+        assert_eq!(poll(&mut found, start + COPY_WATCH_FOR), None);
+
+        // Another session made a copy in the same moment. The client knows which one is its own.
+        let other = "0f8e6c1a-cccc-4bbb-8ccc-0123456789ab";
+        std::fs::write(
+            projects.join(format!("{other}.jsonl")),
+            format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{other}\"}}\n"),
+        )
+        .unwrap();
+        let mut told = watch(Some(profile));
+        assert_eq!(poll(&mut told, start), None);
+        let mut ask = |now, open: &str| told.poll(now, &cwd, every, || Some(open.into()));
+        assert_eq!(ask(start + every, original), None, "it waits for an answer");
+        assert_eq!(
+            ask(start + every * 2, copy),
+            Some((original.into(), Some(copy.into())))
+        );
     }
 
     #[test]
@@ -12499,13 +12569,35 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.resize(64 * 1024, b' ');
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(reader.claude_session(), Some((current.into(), true)));
+        let said = ClaudeSession {
+            id: current.into(),
+            idle: true,
+            folder: cwd.into(),
+        };
+        assert_eq!(reader.claude_session(), Some(said));
         bytes.push(b' ');
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(reader.claude_session(), None);
         bytes.push(b'{');
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(reader.claude_session(), None);
+        // A worktree has a project of its own. A folder below the session's has none.
+        for (works_in, files_in) in [
+            ("/tmp/example/.claude/worktrees/export", None),
+            ("/tmp/example/src", Some(cwd)),
+        ] {
+            let filed = claude::slug_for_cwd(files_in.unwrap_or(works_in));
+            let log = dir.path().join("projects").join(filed);
+            std::fs::create_dir_all(&log).unwrap();
+            let log = log.join(format!("{current}.jsonl"));
+            std::fs::write(&log, "{}\n").unwrap();
+            let receipt = serde_json::json!({
+                "pid": 12345, "cwd": works_in, "sessionId": current, "status": "busy",
+            });
+            std::fs::write(&path, receipt.to_string()).unwrap();
+            let log = log.canonicalize().unwrap();
+            assert_eq!(reader.resolve_path(Instant::now()), Some(log), "{works_in}");
+        }
         receipt(98765, other);
         assert_eq!(reader.resolve_path(Instant::now()), None);
         receipt(12345, other);
