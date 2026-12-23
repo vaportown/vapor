@@ -842,11 +842,11 @@ fn only_the_persons_own_words_are_saved() {
 
 /// The place of these words on screen.
 fn place(frame: &Frame, words: &str) -> Option<(u16, u16)> {
-    frame.rows.iter().enumerate().find_map(|(row, line)| {
+    frame.rows.iter().find_map(|line| {
         let spot = line.spots.iter().find(
             |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == words),
         )?;
-        Some((spot.x + spot.width / 2, row as u16))
+        Some((spot.x + spot.width / 2, line.y))
     })
 }
 
@@ -984,9 +984,9 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
 }
 
 /// Follows a person through these steps. The error says which rule an answer broke.
-fn follow(acts: &[Act]) -> Result<(), String> {
+fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
     let mut screen = Screen::new(screen::parts(), None, None);
-    screen.resize(80, 24);
+    screen.resize(cols, rows);
     screen.clock(NOW, 0);
     let mut ms = 1_000;
     let mut queue: Vec<Need> = Vec::new();
@@ -1005,11 +1005,11 @@ fn follow(acts: &[Act]) -> Result<(), String> {
                 screen.input(Input::Key(key), ms);
             }
             Act::Tap(n) | Act::Point(n) => {
-                let rows = screen.frame().rows.iter().enumerate();
-                let rows = rows.filter(|(_, row)| row.which == Which::Queue);
-                let spots = rows.flat_map(|(at, row)| {
+                let rows = screen.frame().rows.iter();
+                let rows = rows.filter(|row| row.which == Which::Queue);
+                let spots = rows.flat_map(|row| {
                     let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
-                    spots.map(move |spot| (spot.x + spot.width / 2, at as u16))
+                    spots.map(|spot| (spot.x + spot.width / 2, row.y))
                 });
                 let spots: Vec<_> = spots.collect();
                 if let Some(&(col, row)) = spots.get(n % spots.len().max(1)) {
@@ -1094,7 +1094,11 @@ proptest! {
     // tap, for words that were all on screen and stood still, and it says what was on screen.
     // [queue.person-answers] [queue.show-all]
     #[test]
-    fn only_what_was_on_screen_is_answered(acts in proptest::collection::vec(act(), 1..60)) {
-        prop_assert_eq!(follow(&acts).map_err(|why| format!("{why}, after {acts:?}")), Ok(()));
+    fn only_what_was_on_screen_is_answered(
+        size in proptest::sample::select(vec![(80, 24), (160, 50)]),
+        acts in proptest::collection::vec(act(), 1..60),
+    ) {
+        let followed = follow(size, &acts);
+        prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
     }
 }
