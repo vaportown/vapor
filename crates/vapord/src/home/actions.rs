@@ -6,7 +6,7 @@
 use super::{No, Reply};
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
 use crate::state::DaemonState;
-use crate::state::rex_panes::LABEL;
+use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -219,13 +219,12 @@ async fn record(state: &DaemonState, id: String, new: NewSession) -> Result<Task
         (Started::FACET.to_owned(), json!(started)),
         // The model belongs to one client, so the wrapper stays with it.
         ("vapor.initial_provider".to_owned(), true.into()),
-        (LABEL.to_owned(), json!([rex_link::label(&title)])),
     ]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
     }
     let now = DaemonState::now_secs();
-    Ok(TaskRecord {
+    let mut task = TaskRecord {
         id,
         title,
         prompt: new.prompt,
@@ -253,7 +252,9 @@ async fn record(state: &DaemonState, id: String, new: NewSession) -> Result<Task
         attention: None,
         origin: TaskOrigin::Dispatch,
         facets,
-    })
+    };
+    task.facets.insert(LABEL.into(), json!(given_labels(&task)));
+    Ok(task)
 }
 
 /// Opens the pane of a session whose record is written. The record has the key, so Rex opens
@@ -281,7 +282,7 @@ async fn launch(state: &DaemonState, task: &TaskRecord, instead: Option<String>)
             Some(_) => OurGroup::Missions,
             None => OurGroup::Sessions,
         },
-        title: task.title.clone(),
+        title: pane_label(task),
         folder: task.cwd.clone(),
         command: state.rex_client().session_command(&task.id, client),
     };
@@ -390,6 +391,7 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
         task.facets.insert(RESUME_FACET.into(), resume);
     }
     task.facets.insert(OPENING.into(), key.into());
+    task.facets.insert(LABEL.into(), json!(given_labels(task)));
     task.state = TaskState::Launching;
     task.headline.clear();
     task.attention = None;
