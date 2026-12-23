@@ -17,6 +17,7 @@
 use super::{rows, week};
 use crate::fit::{self, Token};
 use crate::forecast::{self, about, clock, when};
+use crate::tiles;
 use crate::view::{Cx, Line, Tone};
 use vapor_proto::home::{ClientUse, Login, LoginState, Outlook, Usage};
 
@@ -197,35 +198,66 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
         };
         let resets = resets(login).map(|at| clock(at, cx.now, cx.utc_offset));
         let resets = resets.map_or_else(String::new, |at| format!("resets {at}"));
+        // Without these, a login seems to last longer than its speed allows.
+        let speeds = rows::speeds(login, cx.now).map_or_else(Token::none, |[soon, later]| {
+            Token::new(Tone::Dim, format!("{soon} for 5h, then {later}"))
+                .or(20, format!("later {later}"))
+                .or(35, "")
+        });
         return vec![
             address(login, Tone::Text),
+            // It gives way to the words after it, and is whole again when they are gone.
             Token::new(Tone::Dim, plan(login))
+                .or(30, login.client.name())
+                .or(35, plan(login))
                 .or(40, login.client.name())
                 .or(45, ""),
             Token::new(Tone::Dim, why(login, cx)).or(35, ""),
+            speeds,
             Token::new(Tone::Dim, live).or(25, ""),
             Token::new(Tone::Dim, resets).or(15, ""),
         ];
     }
-    let count = logins.len().min(20) as u8;
-    let tokens = (0_u8..).zip(logins).flat_map(|(n, login)| {
-        let gone = |token: Token| match n {
-            0 => token,
-            n => token.or(80 + count.saturating_sub(n), ""),
-        };
+    several(logins.iter(), |login| {
         let form = |form: fn(u64, u64, i32) -> String| {
             resets(login).map_or_else(String::new, |at| form(at, cx.now, cx.utc_offset))
         };
         let (long, short) = (form(clock), form(when));
-        let at = Token::new(Tone::Dim, long).or(10, short).gap(" ");
-        [gone(address(login, Tone::Text)), gone(at)]
+        [
+            address(login, Tone::Text),
+            Token::new(Tone::Dim, long).or(10, short),
+        ]
+    })
+}
+
+/// The logins that a low pane has no rows for, each with what is left or why it stands still.
+/// One person has the same letters in every client, so these stand before them.
+pub(super) fn hidden(logins: Vec<&Login>, cx: &Cx) -> Vec<Token> {
+    several(logins.into_iter(), |login| {
+        let who = format!("{}·{}", tiles::brief(login.client), rows::code(login));
+        [Token::new(Tone::Text, who), rows::brief(login, cx.now)]
+    })
+}
+
+/// Logins beside each other, each with a word after it. The last ones give way first.
+fn several<'a>(
+    logins: impl ExactSizeIterator<Item = &'a Login>,
+    says: impl Fn(&Login) -> [Token; 2],
+) -> Vec<Token> {
+    let count = logins.len().min(20) as u8;
+    let tokens = (0_u8..).zip(logins).flat_map(|(n, login)| {
+        let [who, word] = says(login);
+        [who, word.gap(" ")].map(|token| match n {
+            0 => token,
+            n => token.or(80 + count.saturating_sub(n), ""),
+        })
     });
     tokens.collect()
 }
 
 /// The whole address, which is the last thing to give way: first what comes after the `@`, and
 /// then all but the three letters of the row.
-fn address(login: &Login, tone: Tone) -> Token {
+pub(super) fn address(login: &Login, tone: Tone) -> Token {
     let whole = super::address(login);
     let short = whole.split('@').next().unwrap_or_default().to_owned();
     Token::new(tone, whole)

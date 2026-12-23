@@ -37,6 +37,7 @@ pub mod sample;
 
 // The parts, from top to bottom.
 pub mod chooser;
+pub mod dictation;
 pub mod ends;
 pub mod files;
 pub mod history;
