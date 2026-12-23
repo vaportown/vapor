@@ -53,13 +53,16 @@ impl Reader {
             env("VAPOR_AUTO_SWITCH_SLOT").as_deref(),
             None | Some("" | "1" | "true" | "on" | "yes")
         );
+        let ceiling = config.approvals.mode;
         let folder = config.auto_approve_folder;
         let retries = config.auto_continue;
         let followup = config.auto_followup;
         let decide = move |mut approvals: ApprovalSettings, saved: &Saved| {
-            if let Some(mode) = fixed {
-                approvals.mode = mode;
-            }
+            approvals.mode = match (ceiling, fixed.unwrap_or(approvals.mode)) {
+                (ApprovalMode::Off, _) | (_, ApprovalMode::Off) => ApprovalMode::Off,
+                (ApprovalMode::Review, _) | (_, ApprovalMode::Review) => ApprovalMode::Review,
+                _ => ApprovalMode::Auto,
+            };
             let auto = approvals.mode == ApprovalMode::Auto;
             let handoff = mission || saved.continue_turns.unwrap_or(true);
             let continue_turns = retries && handoff;
@@ -189,6 +192,20 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    /// A queued sample can predate the request. Never apply it over the
+    /// fresh reading. If output arrived first, reconsider the new frame.
+    pub(super) fn approval_mode(
+        &mut self,
+        pty: &LivePty,
+        pending: &mut Option<PtyEvent>,
+    ) -> Option<ApprovalMode> {
+        self.pending = None;
+        let fresh = pty.read_settings(pending);
+        pending
+            .is_none()
+            .then(|| fresh.map_or(ApprovalMode::Off, |s| s.approvals.mode))
+    }
+
     pub(super) fn poll(&mut self, reader: &Reader, now: Instant) -> Option<SessionSettings> {
         let result = self.pending.as_mut().and_then(|rx| rx.try_recv().ok());
         if result.is_some() {
@@ -210,30 +227,30 @@ impl LivePty {
         pending: &mut Option<PtyEvent>,
         permitted: impl FnOnce(&SessionSettings) -> bool,
     ) -> bool {
-        let Some(reader) = &self.settings else {
-            return true;
-        };
+        self.settings.is_none() || self.read_settings(pending).is_some_and(permitted)
+    }
+
+    pub(super) fn read_settings(&self, pending: &mut Option<PtyEvent>) -> Option<SessionSettings> {
+        let reader = self.settings.as_ref()?;
         if pending.is_some() {
-            return false;
+            return None;
         }
         let mut answer = reader.read(Some(self.wake_tx.clone()));
         let deadline = Instant::now() + POLL_INTERVAL;
         loop {
             match answer.try_recv() {
-                Ok((settings, _)) => return permitted(&settings),
-                Err(oneshot::error::TryRecvError::Closed) => return false,
+                Ok((settings, _)) => return Some(settings),
+                Err(oneshot::error::TryRecvError::Closed) => return None,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
+            let wait = deadline.checked_duration_since(Instant::now())?;
             match self.rx.recv_timeout(wait) {
                 Ok(PtyEvent::Wake) => {}
                 Ok(event) => {
                     *pending = Some(event);
-                    return false;
+                    return None;
                 }
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
     }
@@ -525,6 +542,25 @@ mod tests {
         )
         .unwrap();
         assert!(!now(&questions).copy_conversation);
+    }
+
+    #[test]
+    fn a_restored_permission_limit_survives_a_change_to_auto() {
+        let home = home();
+        let path = ApprovalSettings::path(home.path());
+        for mode in [ApprovalMode::Off, ApprovalMode::Review] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.approvals.mode = mode;
+            replace(&path, r#"{"mode":"off"}"#);
+            let session =
+                Reader::start(&config, None, false, Some(home.path().to_owned()), |_| None)
+                    .unwrap();
+            assert_eq!(now(&session).approvals.mode, ApprovalMode::Off);
+            replace(&path, r#"{"mode":"auto"}"#);
+            let latest = now(&session);
+            assert_eq!(latest.approvals.mode, mode);
+            assert!(!latest.approve_folder);
+        }
     }
 
     #[test]
