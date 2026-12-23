@@ -465,6 +465,7 @@ fn only_the_options_that_vapor_adds_are_metered() {
     use ProviderKind::*;
     let metered = |kind, options: &str| metered_options(kind, options.split(' '));
     assert!(metered(Claude, "--model claude-fable-13-7 --effort max"));
+    assert!(metered(Claude, "--model opus --effort max"));
     let codex = "--model gpt-12.11-astra -c";
     let effort = format!(r#"{codex} model_reasoning_effort="ultra""#);
     assert!(metered(Codex, &effort));
