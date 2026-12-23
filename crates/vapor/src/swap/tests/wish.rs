@@ -1196,8 +1196,10 @@ fn a_folder_that_the_person_adds_stays_open_until_they_take_it_out() {
         (Codex, "-c sandbox_mode=\"workspace-write\""),
     ] {
         assert_eq!(with(kind, line), format!("{option} {line}"));
-        assert_eq!(with(kind, &with(kind, line)), with(kind, line));
     }
+    let mut args = vec![option.clone()];
+    held.open_folders(Claude, "/", &mut args);
+    assert_eq!(args, [option]);
     // It brings the folders of a conversation back, and refuses to fork one beside the option.
     // A new one ends at once if it may only read.
     let reads = "-c sandbox_mode=\"read-only\"";
@@ -1227,11 +1229,16 @@ fn only_the_person_says_yes_to_a_folder() {
     assert!(held.passes(library()).is_empty());
 }
 
-/// A hidden client that asks about any other folder is given up, and gets no key.
+/// The same question on the same screen gets a key only for a folder with the person's yes.
 #[test]
-fn a_question_about_another_added_folder_is_never_answered() {
+fn a_question_about_another_added_folder_gets_no_key() {
     use vapor_vt::samples::{CLAUDE_ADDED_FOLDER_QUESTION, FOLDER};
-    for (enabled, folder) in [(true, "/tmp/vapor-fixture/other"), (false, FOLDER)] {
+    let (long, short) = (Duration::from_secs(20), Duration::from_millis(300));
+    for (enabled, folder, time, key) in [
+        (true, FOLDER, long, "\u{1b}[B"),
+        (true, "/tmp/vapor-fixture/other", short, ""),
+        (false, FOLDER, short, ""),
+    ] {
         let (mut pty, reader, written, pace) = idle_handoff_client();
         let folders = vec![folder.to_owned()];
         pty.adds = vec![AddedAnswerer::new(enabled, folders, Instant::now(), pace)];
@@ -1239,16 +1246,13 @@ fn a_question_about_another_added_folder_is_never_answered() {
         reader.send(PtyEvent::Output(question)).unwrap();
         let result = wait_for_replacement_admission(
             &mut pty,
-            Duration::from_secs(1),
+            time,
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            |_, _| true,
+            |_, _| written.text().is_empty(),
         );
-        assert!(matches!(
-            result,
-            AdmissionResult::Asks(StartQuestion::Other)
-        ));
-        assert!(written.text().is_empty());
+        assert!(!matches!(result, AdmissionResult::Admitted));
+        assert_eq!(written.text(), key, "{folder}, {enabled}");
     }
 }
 

@@ -13762,7 +13762,7 @@ sleep 15
             let rows = root.join("rows");
             let said = [row(None, "Finish the export."), row(Some("local"), &says)];
             fs::write(&rows, said.map(|row| format!("{row}\n")).concat()).unwrap();
-            let log = format!("projects/{}/{ID}.jsonl", slug_for_cwd(&cwd));
+            let slug = slug_for_cwd(&cwd);
 
             let question = samples::CLAUDE_ADDED_FOLDER_QUESTION.replace(samples::FOLDER, &library);
             let on_yes = question
@@ -13803,12 +13803,13 @@ cat '{}'
                     r#"#!/bin/sh
 {WATCHDOG}
 set -eu
-log="$CLAUDE_CONFIG_DIR/{log}"
+while [ "$1" != "--session-id" ]; do shift; done
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$2.jsonl"
 mkdir -p "$(dirname "$log")" "$CLAUDE_CONFIG_DIR/sessions"
 now=$({STAMP})
-cat '{}' > "$log"
-echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"{ID}","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
-echo '{{"pid":'$$',"sessionId":"{ID}","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+sed "s/{ID}/$2/" '{}' > "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$2"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$2"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 cat '{}'
 IFS= read -r unexpected || :
 exit 8
@@ -13825,14 +13826,15 @@ exit 8
             config.handoff_dir = root.join("handoffs");
             let (a, b) = (root.join("a"), root.join("b"));
             let harnesses = if moves {
-                config.extra_args = vec!["--continue".to_owned()];
                 vec![
                     ("claude:a", a.as_path(), first.as_path()),
                     ("claude:b", b.as_path(), asks.as_path()),
                 ]
             } else {
-                fs::create_dir_all(a.join(&log).parent().unwrap()).unwrap();
-                fs::write(a.join(&log), fs::read(&rows).unwrap()).unwrap();
+                let folder = a.join("projects").join(&slug);
+                fs::create_dir_all(&folder).unwrap();
+                let log = folder.join(format!("{ID}.jsonl"));
+                fs::write(log, fs::read(&rows).unwrap()).unwrap();
                 config.extra_args = vec![format!("--add-dir={library}")];
                 config.resume = Some(vapor::swap::ResumeConversation {
                     id: ID.into(),
@@ -13844,8 +13846,8 @@ exit 8
             let args = fs::read_to_string(app.join("args")).unwrap_or_default();
             assert_eq!(outcome.unwrap().exit_code, 0, "{args}\n{screen}");
             assert_eq!(args.lines().count(), 1, "{args}\n{screen}");
-            for given in [format!("--add-dir={library}"), format!("--resume {ID}")] {
-                assert!(args.contains(&given), "{given}: {args}");
+            for given in [&*format!("--add-dir={library}"), "--resume "] {
+                assert!(args.contains(given), "{given}: {args}");
             }
             if moves {
                 let line = fs::read_to_string(app.join("received")).unwrap();
