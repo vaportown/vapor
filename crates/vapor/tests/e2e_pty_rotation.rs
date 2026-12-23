@@ -8378,10 +8378,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             config.model = None;
             config.started = Some((
                 dir.to_path_buf(),
-                vapor_proto::dispatch::Started {
-                    family: vapor_proto::home::Family::Opus,
-                    effort: None,
-                },
+                vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
             ));
         }
         config.primer = false;

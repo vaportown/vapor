@@ -60,11 +60,18 @@ pub(crate) fn last(path: &str) -> &str {
 
 /// A choice in as few words as it takes, such as `Sol xhigh`.
 pub(crate) fn words(choice: &Choice) -> String {
-    match (choice.target, choice.effort) {
-        (Target::Mission, _) => "Mission".into(),
-        (Target::Model(family), None) => family.name().into(),
-        (Target::Model(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
+    let Target::Model(family) = choice.target else {
+        return "Mission".into();
+    };
+    let mut words = family.name().to_owned();
+    if let Some(effort) = choice.effort {
+        words.push(' ');
+        words.push_str(effort.name());
     }
+    if choice.ultra {
+        words.push_str(" Ultra");
+    }
+    words
 }
 
 impl Word {
@@ -75,6 +82,7 @@ impl Word {
             Self::Client(client) => client.name().into(),
             Self::Target(Target::Mission) => "Mission".into(),
             Self::Target(Target::Model(family)) => family.name().into(),
+            Self::Effort(Effort::Ultra) => "Ultra".into(),
             Self::Effort(effort) => effort.name().into(),
             Self::Folder(path) => last(path).into(),
             Self::Folders => "folder".into(),
@@ -83,7 +91,10 @@ impl Word {
 
     /// These letters are the whole name.
     pub(crate) fn is(&self, letters: &str) -> bool {
-        self.text().to_lowercase() == letters.to_lowercase()
+        let letters = letters.to_lowercase();
+        // Claude Code calls it ultracode, and people who know it from there type that.
+        let theirs = *self == Self::Effort(Effort::Ultra) && letters == "ultracode";
+        theirs || self.text().to_lowercase() == letters
     }
 }
 
@@ -198,7 +209,8 @@ mod tests {
             ("s", "Sol"),
             ("SON", "Sonnet"),
             ("t", "Terra"),
-            ("u", "ultra"),
+            ("u", "Ultra"),
+            ("ultracode", "Ultra"),
             ("x", "xhigh"),
             ("codex", "Codex"),
             ("ap", "api"),

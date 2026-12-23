@@ -2042,7 +2042,7 @@ mod tests {
     fn words_about_a_key_make_way_two_seconds_later() {
         let day = |last: &[(u64, &str)]| {
             let home = HomeEvent::All(Box::new(sample::busy()));
-            // Shift+Tab raises the effort, and Ctrl+S makes the choice the default.
+            // Shift+Tab adds Ultra to the highest level, and Ctrl+S makes the choice the default.
             let keys = |(at, keys): (u64, &str)| (at, Event::bytes(keys));
             let mut events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
@@ -2056,11 +2056,11 @@ mod tests {
             events.extend(last.iter().copied().map(keys));
             play(events, 20_000).shown
         };
-        let said = "Claude Opus xhigh is the default.";
+        let said = "Claude Opus max Ultra is the default.";
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
-        assert!(shown.contains("Claude  Opus  xhigh"), "{shown}");
+        assert!(shown.contains("Claude  Opus  max  Ultra"), "{shown}");
     }
 
     #[test]

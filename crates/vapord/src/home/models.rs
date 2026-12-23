@@ -19,6 +19,7 @@ use vapor_core::choice::{self, FOLDERS};
 use vapor_core::ranking::{
     RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
 };
+use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
     Choice, Choices, Client, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room,
@@ -120,7 +121,7 @@ impl Shelf {
         logins.sort_by_cached_key(|login| rank_key(login, now));
         Self {
             lists: Lists::read(&home),
-            choices: saved(state).choices,
+            choices: current(state).choices,
             opencode: model_cache::opencode(&home),
             reserve: usage::reserve(state, logins.iter(), now),
             logins,
@@ -174,11 +175,11 @@ impl Shelf {
         let unsure = logins.clone().any(sooner);
         // Until a login has answered, the name is a guess.
         let known = family.client() == Client::OpenCode || self.lists.newest(family).is_some();
-        let efforts: Vec<_> = Effort::ALL.into_iter().filter(offered).collect();
+        let mut efforts: Vec<_> = Effort::ALL.into_iter().filter(offered).collect();
         let ready = logins.filter(|login| self.room(login, family) == Room::Ready);
         let ranked = |effort| {
             self.lists
-                .takes(ready.clone(), &Started { family, effort }, self.now)
+                .takes(ready.clone(), &Started::new(family, effort), self.now)
                 .into_iter()
                 .flatten()
                 .map(|login| login.0)
@@ -188,6 +189,7 @@ impl Shelf {
         let order = ranked(usual);
         let mut by_effort = Vec::new();
         if order.len() > 1 {
+            // The switches of Codex stand among its levels, and a login may lack them too.
             for &level in &efforts {
                 if Some(level) != usual {
                     let ids = ranked(Some(level));
@@ -196,6 +198,10 @@ impl Shelf {
                     }
                 }
             }
+        }
+        // Claude Code has it as a setting beside the level, for every model with this one.
+        if family.client() == Client::Claude && efforts.contains(&Effort::Xhigh) {
+            efforts.push(Effort::Ultra);
         }
         Some(Model {
             family,
@@ -315,30 +321,111 @@ pub(crate) fn choices(state: &DaemonState) -> Choices {
     choices_for(state, &read(state))
 }
 
+/// The level that a start of this model gets when nobody names one: what the person saved for
+/// it, or what the setting says, and never more than the model offers.
+pub(crate) fn usual(state: &DaemonState, family: Family) -> Option<Effort> {
+    let rows = read(state);
+    let level = choice::usual(&choices_for(state, &rows), family);
+    match rows
+        .iter()
+        .flat_map(|row| &row.models)
+        .find(|m| m.family == family)
+    {
+        Some(model) => choice::fit(&model.efforts, level),
+        None => (family.client() != Client::OpenCode).then_some(level),
+    }
+}
+
+/// Whether some login offers this model with the switch that splits large tasks among agents.
+pub(crate) fn has_ultra(state: &DaemonState, family: Family) -> bool {
+    let rows = read(state);
+    let model = rows
+        .iter()
+        .flat_map(|row| &row.models)
+        .find(|m| m.family == family);
+    model.is_some_and(|m| m.efforts.contains(&Effort::Ultra))
+}
+
+/// What the person saved with the default, such as `Opus high`, while it is a model. It goes
+/// before the setting.
+pub(crate) fn saved_start(state: &DaemonState) -> Option<Started> {
+    let Saved { chosen, choices } = saved(state);
+    let Target::Model(family) = choices.default.target else {
+        return None;
+    };
+    let mut start = Started::new(family, choices.default.effort);
+    start.ultra = start.ultra.or(choices.default.ultra.then_some(true));
+    chosen.then_some(start)
+}
+
+/// The clients that a login is set up for.
+pub(crate) fn clients(state: &DaemonState) -> Vec<Client> {
+    let logins = logins(state, DaemonState::now_secs());
+    let has = |c: &Client| logins.iter().any(|l| model_cache::client(l.provider) == *c);
+    Client::ALL.into_iter().filter(has).collect()
+}
+
+/// The person chose how strong the models are. That says something about every model, so what
+/// they saved for single ones before goes away. A mission stays the default.
+pub(crate) fn forget_levels(state: &DaemonState) -> io::Result<()> {
+    let Saved { chosen, choices } = saved(state);
+    if !chosen && choices.models.is_empty() && choices.efforts.is_empty() {
+        return Ok(());
+    }
+    change(state, |saved| {
+        saved.chosen &= saved.choices.default.target == Target::Mission;
+        saved.choices.default.effort = None;
+        saved.choices.default.ultra = false;
+        saved.choices.models.clear();
+        saved.choices.efforts.clear();
+    })
+}
+
+/// What the person saved, beside the quality that everything else follows.
+fn current(state: &DaemonState) -> Saved {
+    let mut saved = saved(state);
+    saved.choices.quality = crate::settings::quality(state);
+    if !saved.chosen {
+        // Nobody saved it. An earlier Vapor only wrote down what was usual then.
+        saved.choices.default.effort = None;
+        saved.choices.default.ultra = false;
+    }
+    saved
+}
+
 pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
     let Saved {
         chosen,
         mut choices,
-    } = saved(state);
+    } = current(state);
     if let Target::Model(preferred) = choices.default.target {
         let own = rows.iter().find(|row| row.client == preferred.client());
-        if let Some(row) = own.or_else(|| rows.first()) {
-            let family = if chosen {
-                preferred
-            } else {
-                choice::first_model(&choices, row.client)
-            };
-            let offered = row
-                .models
-                .iter()
-                .find(|m| m.family == family)
-                .or_else(|| row.models.first());
-            if let Some(model) = offered {
-                let effort = choice::usual(&choices, model.family);
-                choices.default.target = Target::Model(model.family);
-                choices.default.effort = choice::fit(&model.efforts, effort);
-            }
-        }
+        let row = own.or_else(|| rows.first());
+        let client = row.map_or(preferred.client(), |row| row.client);
+        // The saved model, the one saved for this client, and then the strongest that is there.
+        // Fable comes only when the person saved it, or when nothing else is there.
+        let wanted = chosen
+            .then_some(preferred)
+            .into_iter()
+            .chain([choice::first_model(&choices, client)])
+            .chain(strength::models(client).iter().copied());
+        let models = row.map_or(&[][..], |row| &row.models);
+        let offered = wanted
+            .clone()
+            .find_map(|family| models.iter().find(|m| m.family == family))
+            .or(models.first());
+        let family = offered.map_or_else(
+            || wanted.clone().next().unwrap_or(preferred),
+            |model| model.family,
+        );
+        let level = choice::usual(&choices, family);
+        choices.default.effort = match offered {
+            Some(model) => choice::fit(&model.efforts, level),
+            None => Some(level),
+        };
+        // The switch belongs to the model that it was saved with.
+        choices.default.ultra &= family == preferred;
+        choices.default.target = Target::Model(family);
     }
     for folder in folders(state) {
         if choices.folders.len() < FOLDERS && !choices.folders.contains(&folder) {

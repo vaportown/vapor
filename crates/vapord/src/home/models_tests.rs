@@ -109,6 +109,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
     Choice {
         target: Target::Model(family),
         effort: Some(effort),
+        ultra: false,
         folder: Some(folder.into()),
     }
 }
@@ -167,11 +168,11 @@ async fn a_login_with_an_older_release_or_a_lower_level_comes_after_the_others()
 
     // Highlighting max must work before the person makes it the default.
     assert_eq!(
-        opus().order_for(Some(Effort::Max)),
+        opus().order_for(Some(Effort::Max), false),
         ["claude:max", "claude:low", "claude:old"]
     );
     assert_eq!(
-        opus().order_for(Some(Effort::High)),
+        opus().order_for(Some(Effort::High), false),
         ["claude:low", "claude:max", "claude:old"]
     );
 
@@ -510,6 +511,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
         choice: Choice {
             target: Target::Mission,
             effort: None,
+            ultra: false,
             folder: Some(folder.clone().into()),
         },
     };

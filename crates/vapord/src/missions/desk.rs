@@ -22,6 +22,7 @@ use vapor_core::missions::{
     Step, Turn, View, Worker, group,
 };
 use vapor_core::naming::title_from_intent;
+use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
 use vapor_proto::{AccountId, TaskRecord, TaskState};
@@ -766,6 +767,7 @@ impl Desk {
             title: Some(format!("{}: {title}", worker.name)),
             family: worker.model,
             effort: worker.effort,
+            ultra: false,
             folder: copy.map_or(mission.folder.clone(), |copy| {
                 copy.folder.to_string_lossy().into_owned()
             }),
@@ -886,7 +888,7 @@ impl Desk {
         self.hands
             .client(&Job {
                 login: &login,
-                model: &offer.args(Some(Effort::High)),
+                model: &offer.args(&Started::new(turn.model, Some(Effort::High))),
                 dir,
                 folders: &folders,
                 prompt: &prompt,
