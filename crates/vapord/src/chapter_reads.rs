@@ -14,7 +14,7 @@ use std::{future::Future, sync::Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use vapor_proto::chapters::PendingTurn;
 use vapor_search::history::DigestSource;
-use vapor_store::mission_effects::digest::Reserved;
+use vapor_store::summaries::digest::Reserved;
 
 /// Preparing the reservation does not spend anything. The worker that owns
 /// the live client is the only place the database write can run.

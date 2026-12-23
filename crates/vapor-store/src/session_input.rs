@@ -83,7 +83,7 @@ impl VaporStore {
             return Err(Refusal::Unavailable);
         }
         db.conn.with_tx(|tx| {
-            if !tx.view_files_current()? {
+            if !tx.file_current()? {
                 return Ok(Err(Refusal::Unavailable));
             }
             match work(tx) {
@@ -372,6 +372,18 @@ mod tests {
         assert!(!first);
         assert_eq!(receipt.phase, Phase::Refused);
         assert_eq!(db.reserve_steer(&send, true, 16).unwrap(), (receipt, false));
+    }
+
+    #[test]
+    fn a_daemon_whose_database_file_was_replaced_takes_no_input() {
+        let dir = crate::TestDir::new("vapor-input-replaced");
+        let path = dir.join("vapor.db");
+        let db = VaporStore::open(&path, "host").unwrap();
+        db.queue_input(&input(), 5).unwrap();
+        std::fs::rename(&path, dir.join("before.db")).unwrap();
+        drop(VaporStore::open(&path, "host").unwrap());
+        let claim = db.claim_input(&input().target, &receiver(), 6);
+        assert!(matches!(claim, Err(Refusal::Unavailable)));
     }
 
     // An older Vapor queued turns for a phone without their text.

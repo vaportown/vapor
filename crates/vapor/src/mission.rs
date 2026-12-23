@@ -534,12 +534,6 @@ pub(crate) mod edit {
     }
 }
 
-pub(crate) fn implicit_plan(
-    _home: &std::path::Path,
-) -> Result<vapor_store::mission_shadow::ImplicitMissionPlan, String> {
-    Ok(Default::default())
-}
-
 #[cfg(test)]
 #[path = "mission_tests.rs"]
 mod tests;

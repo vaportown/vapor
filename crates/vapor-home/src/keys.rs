@@ -19,8 +19,16 @@ pub enum Input {
         col: u16,
         row: u16,
     },
-    /// The wheel or a finger moved the rows by one. Down is positive.
-    Wheel(i16),
+    /// The pointer came to this cell. No button is down.
+    Point {
+        col: u16,
+        row: u16,
+    },
+    /// The wheel or a finger moved the rows in this column by one. Down is positive.
+    Wheel {
+        by: i16,
+        col: u16,
+    },
     /// The terminal's own color for text.
     Ink(Rgb),
     /// The terminal's own background.
@@ -334,14 +342,13 @@ fn named(code: u32, shifted: Option<u32>, base: Option<u32>, mods: u16) -> Optio
 
 fn click(button: Option<u32>, col: Option<u32>, row: Option<u32>) -> Option<Input> {
     let cell = |n: Option<u32>| u16::try_from(n?.checked_sub(1)?).ok();
-    // The bits for Shift, Alt, and Ctrl. Those clicks belong to the terminal.
-    match button? {
-        0 => Some(Input::Tap {
-            col: cell(col)?,
-            row: cell(row)?,
-        }),
-        b if b & !0b1_1100 == 64 => Some(Input::Wheel(-1)),
-        b if b & !0b1_1100 == 65 => Some(Input::Wheel(1)),
+    let (button, col, row) = (button?, cell(col)?, cell(row)?);
+    // Without the bits for Shift, Alt, and Ctrl. Clicks with those belong to the terminal.
+    match (button, button & !0b1_1100) {
+        (0, _) => Some(Input::Tap { col, row }),
+        (_, 35) => Some(Input::Point { col, row }),
+        (_, 64) => Some(Input::Wheel { by: -1, col }),
+        (_, 65) => Some(Input::Wheel { by: 1, col }),
         _ => None,
     }
 }
@@ -444,8 +451,13 @@ mod tests {
     #[test]
     fn a_tap_is_a_plain_press_of_the_left_button() {
         assert_eq!(one(b"\x1b[<0;12;3M"), Input::Tap { col: 11, row: 2 });
-        assert_eq!(one(b"\x1b[<64;1;1M"), Input::Wheel(-1));
-        assert_eq!(one(b"\x1b[<65;1;1M"), Input::Wheel(1));
+        let wheel = |by, col| Input::Wheel { by, col };
+        assert_eq!(one(b"\x1b[<64;1;1M"), wheel(-1, 0));
+        assert_eq!(one(b"\x1b[<65;9;1M"), wheel(1, 8));
+        // The pointer moved, also with Shift held.
+        for bytes in [b"\x1b[<35;12;3M", b"\x1b[<39;12;3M"] {
+            assert_eq!(one(bytes), Input::Point { col: 11, row: 2 });
+        }
         // Let go, the right button, with Shift, a drag, and outside the pane.
         for bytes in ["<0;12;3m", "<2;1;1M", "<4;1;1M", "<32;1;1M", "<0;0;0M"] {
             assert_eq!(read(format!("\x1b[{bytes}").as_bytes()), [], "{bytes}");
