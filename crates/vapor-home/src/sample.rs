@@ -181,6 +181,7 @@ pub fn rough() -> Home {
     if let Some(quality) = &mut home.settings.quality {
         quality.saved = Some("Opus high".into());
     }
+    home.choices.default.effort = Some(Effort::High);
     let changes = [
         (
             "s0",
@@ -328,6 +329,8 @@ pub fn careful() -> Home {
     if let Some(quality) = &mut home.settings.quality {
         quality.value = Quality::Balanced;
     }
+    home.choices.quality = Quality::Balanced;
+    home.choices.default.effort = Some(Effort::Medium);
     for row in &mut home.settings.rows {
         match row.setting {
             Setting::ClaimResets => {

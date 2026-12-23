@@ -30,12 +30,8 @@ pub const ALL: [Setting; 7] = [
     Setting::RenewSignIns,
 ];
 
-/// What switching says while it may also go to another client, and while it may not.
-const TO_CLIENTS: &str =
-    "The conversation can go to any client. The same client's logins come first.";
-const ONE_CLIENT: &str = "The conversation stays in its client. Only the login changes.";
 /// What the summaries are for. The list itself says who reads the text, and the price.
-const PURPOSE: &str = "For titles and chapters, within your plans.";
+const PURPOSE: &str = "Titles and chapters, covered by your plans.";
 /// What a switch says while the one that it belongs to is off.
 const IDLE: &str = "Only while the switch above is on.";
 /// What the last row says about something that this screen can't change. The list says why.
@@ -47,8 +43,8 @@ const SWITCHES: &str = "Vapor does these without asking.";
 const GAP: usize = 2;
 /// Cells of a mark and the space after it.
 const MARK: usize = 4;
-/// The longest sentence that is Vapor's own and stands beside a name, so each of them has one
-/// row there.
+/// A sentence stands beside its name when it has this many cells there. That is one row for
+/// all but the two that nobody may miss.
 const LEAST: usize = 38;
 /// A wide pane gives a sentence no more than this. Two short rows are quicker to read than one
 /// long row, and they are the same in every pane that has room for them.
@@ -201,9 +197,10 @@ fn about(row: &QualityRow, chosen: bool) -> Vec<String> {
     }
     let [best, balanced] = Quality::ALL.map(Quality::label);
     let mut says = vec![format!("{best} uses up your limits sooner.")];
-    let saved = row.saved.as_ref().map(|saved| {
-        format!("You saved {saved}. Choose {best} or {balanced} to use that instead.")
-    });
+    let saved = row
+        .saved
+        .as_ref()
+        .map(|saved| format!("You saved {saved}. {best} or {balanced} replaces it."));
     says.extend(row.note.clone().or(saved));
     if !chosen {
         says.reverse();
@@ -218,9 +215,9 @@ fn halves(says: &str) -> (&str, &str) {
     (first, rest.trim_start())
 }
 
-/// The heading of this page. Esc goes back, and so does a tap on its last words.
-pub fn head(name: &'static str) -> Head {
-    let close = Token::new(Tone::Dim, "Esc close").tap("close");
+/// The heading of this page, and what Esc does. A tap on those words does the same.
+pub fn head(name: &'static str, esc: &str) -> Head {
+    let close = Token::new(Tone::Dim, esc).tap("close");
     Head {
         name,
         ..Head::of(Which::Setup)
@@ -252,8 +249,8 @@ impl List {
             items.extend(Quality::ALL.map(|quality| {
                 let more = match quality {
                     _ if fixed => FIXED,
-                    Quality::Best => "The strongest models at their top level.",
-                    Quality::Balanced => "Your limits last longer.",
+                    Quality::Best => "The models think as long as they can.",
+                    Quality::Balanced => "The models think less. Limits last longer.",
                 };
                 Item {
                     what: What::Quality(quality),
@@ -282,10 +279,25 @@ impl List {
             let idle = setting == Setting::OtherClients && on(Setting::SwitchLogins) == Some(false);
             let (says, more) = match setting {
                 _ if idle => (IDLE, ""),
-                Setting::SwitchLogins if on(Setting::OtherClients) == Some(false) => {
-                    halves(ONE_CLIENT)
+                // Whoever presses Enter at once has to know where that ends.
+                Setting::ApprovePermissions => (setting.says(), ""),
+                Setting::SwitchLogins => {
+                    let others = on(Setting::OtherClients) != Some(false);
+                    let says = match others {
+                        // Settings has a switch of its own for other clients, below this one.
+                        _ if which.contains(&Setting::OtherClients) => {
+                            "The conversation goes along."
+                        }
+                        true => "The conversation can go to any client.",
+                        false => "The conversation stays in its client.",
+                    };
+                    let more = if others {
+                        "The same client's logins come first."
+                    } else {
+                        "Only the login changes."
+                    };
+                    (says, more)
                 }
-                Setting::SwitchLogins => halves(TO_CLIENTS),
                 Setting::SummarizeSessions => {
                     (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
                 }

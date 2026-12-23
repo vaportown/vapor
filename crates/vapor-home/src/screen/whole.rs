@@ -640,6 +640,19 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
 
 // [settings.first-run]
 #[test]
+fn a_terminal_of_24_rows_shows_the_whole_list() {
+    for cols in [54, 80, 156] {
+        let mut screen = opened(sample::defaults(), true, cols, 24);
+        let shown = text(&mut screen);
+        for words in ["Model quality", "Money,", "cents a day.", "Keep these"] {
+            assert!(shown.contains(words), "{words} at {cols}\n{shown}");
+        }
+        keeps(&press(&mut screen, Code::Enter, 1_000));
+    }
+}
+
+// [settings.first-run]
+#[test]
 fn the_shade_in_the_list_is_behind_one_item() {
     let mut screen = opened(sample::defaults(), true, 80, 30);
     let shaded = |screen: &mut Screen| {
