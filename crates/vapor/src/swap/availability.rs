@@ -142,7 +142,7 @@ impl Snapshot {
     }
 
     /// Which other logins the session may use, both for the watch and the lease.
-    fn allows_switch(&self, config: &RunnerConfig, other_client: bool) -> bool {
+    pub(super) fn allows_switch(&self, config: &RunnerConfig, other_client: bool) -> bool {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
@@ -216,7 +216,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Sample before asking for a lease. An arrival between a failed
         // request and the wait notice must be new to the next check.
         // Even a pinned client can have logins with different models.
-        let needs_list = (initial && self.initial_account().is_some())
+        let opens = initial && self.opens().is_some();
+        let needs_list = opens
             || self.config.started.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
@@ -233,7 +234,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(err) if needs_list => return Err(err),
                 Err(_) => {} // Only the availability check needed this list.
             }
-            if !initial {
+            if !initial || opens {
                 before.refresh_switching(self.config.settings.as_ref().map(|(reader, _)| reader));
             }
         }
