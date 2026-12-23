@@ -109,9 +109,17 @@ pub async fn collect_doctor_report() -> DoctorReport {
         crate::rex::find_rex_binary(),
     )
     .await;
-    let (settings, problems) = ApprovalSettings::load();
-    checks.push(permissions(settings.mode, &problems));
-    checks.extend(settings_problem(&home));
+    if home.as_os_str().is_empty() {
+        checks.push(Check::warn(
+            "settings",
+            "Vapor can't find your settings files.",
+            "Set HOME to your home folder.",
+        ));
+    } else {
+        let variable = std::env::var("VAPOR_APPROVALS").ok();
+        checks.push(permissions(&home, variable.as_deref()));
+        checks.extend(settings_problem(&home));
+    }
     let worst = checks.iter().map(|check| check.status).max();
     DoctorReport {
         overall: worst.unwrap_or(CheckStatus::Ok),
@@ -366,40 +374,65 @@ fn login_check(row: &AccountRecord) -> Option<Check> {
     None
 }
 
-fn settings_problem(home: &Path) -> Option<Check> {
-    let path = home.join(Saved::FILE);
-    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return None;
+/// A missing file uses defaults. A link to a missing file needs repair.
+fn settings_text(path: &Path) -> std::io::Result<Option<String>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(_) if path.is_file() => std::fs::read_to_string(path).map(Some),
+        Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
     }
+}
+
+fn settings_problem(home: &Path) -> Option<Check> {
     // A parser error can quote the contents of the file.
-    if path.is_file()
-        && let Ok(text) = std::fs::read_to_string(&path)
-        && Saved::read(Some(&text)).is_ok()
+    if let Ok(text) = settings_text(&home.join(Saved::FILE))
+        && Saved::read(text.as_deref()).is_ok()
     {
         return None;
     }
     Some(Check::warn(
         "settings",
         format!("Vapor couldn't read ~/{}.", Saved::FILE),
-        "Check the file permissions, JSON, and setting values.",
+        "Check the link target, file permissions, JSON, and setting values.",
     ))
 }
 
 /// How a client's requests for permission are answered in sessions that Vapor starts.
-fn permissions(mode: ApprovalMode, problems: &[String]) -> Check {
-    if let Some(problem) = problems.first() {
-        let problem = problem.trim_end_matches("; using off");
-        let fix = if problem.contains("VAPOR_APPROVALS") {
-            "Set VAPOR_APPROVALS to `auto`, `review`, or `off`."
-        } else {
-            "Correct ~/.config/vapor/approvals.json, or delete it."
-        };
-        let says = format!("You answer every permission request yourself, because {problem}.");
-        return Check::warn("permissions", says, fix);
+fn permissions(home: &Path, variable: Option<&str>) -> Check {
+    let file_problem = || {
+        Check::warn(
+            "permissions",
+            "Vapor couldn't read your permission settings.",
+            "Check the link target, permissions, and contents of ~/.config/vapor/approvals.json.",
+        )
+    };
+    let Ok(text) = settings_text(&ApprovalSettings::path(home)) else {
+        return file_problem();
+    };
+    // Serde can read a struct from an array, but the daemon edits fields by name.
+    if text
+        .as_deref()
+        .is_some_and(|file| !file.trim_start().starts_with('{'))
+    {
+        return file_problem();
+    }
+    let resolve = |value| ApprovalSettings::resolve(text.as_deref().map(Ok), value);
+    let (settings, problems) = resolve(variable);
+    if !problems.is_empty() {
+        // Diagnose the file separately. The error itself can contain either value.
+        if variable.is_none() || !resolve(None).1.is_empty() {
+            return file_problem();
+        }
+        return Check::warn(
+            "permissions",
+            "Vapor doesn't recognize the permission mode in VAPOR_APPROVALS.",
+            "Set VAPOR_APPROVALS to `auto`, `review`, or `off`.",
+        );
     }
     Check::fine(
         "permissions",
-        match mode {
+        match settings.mode {
             ApprovalMode::Auto => {
                 "Vapor allows the permission requests that it finds safe, and leaves the others to you."
             }
@@ -631,22 +664,50 @@ mod tests {
 
     #[test]
     fn broken_settings_for_permissions_name_the_place_to_correct() {
-        let shown = |file: Option<&str>, variable| {
-            let (settings, problems) = ApprovalSettings::resolve(file.map(Ok), variable);
-            permissions(settings.mode, &problems)
-        };
-        for fine in [
-            shown(None, None),
-            shown(Some(r#"{"mode":"review"}"#), None),
-            shown(None, Some("off")),
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = ApprovalSettings::path(home);
+        assert_eq!(permissions(home, None).status, CheckStatus::Ok);
+        let off = permissions(home, Some("off"));
+        assert_eq!(off.status, CheckStatus::Ok);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"  {"mode":"review"}"#).unwrap();
+        assert_eq!(permissions(home, None), off);
+        let variable = permissions(home, Some("private value"));
+        assert_eq!(variable.status, CheckStatus::Warn);
+        assert!(variable.fix.as_ref().unwrap().contains("VAPOR_APPROVALS"));
+        assert!(!says(&[variable]).contains("private value"));
+
+        for invalid in [
+            "{",
+            r#"{"mode":"private value VAPOR_APPROVALS"}"#,
+            r#"["auto",null,null,null,null,null,null,null]"#,
         ] {
-            assert_eq!((fine.status, fine.fix), (CheckStatus::Ok, None));
+            std::fs::write(&file, invalid).unwrap();
+            let warning = permissions(home, Some("auto"));
+            assert_eq!(warning.status, CheckStatus::Warn);
+            assert!(warning.fix.as_ref().unwrap().contains("approvals.json"));
+            assert!(!says(&[warning]).contains("private value"));
         }
-        let file = shown(Some("{"), None);
-        assert_eq!(file.status, CheckStatus::Warn);
-        assert!(file.fix.unwrap().contains("approvals.json"));
-        let variable = shown(None, Some("sometimes"));
-        assert!(variable.fix.unwrap().contains("VAPOR_APPROVALS"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_distinguishes_a_dangling_link_from_a_missing_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let settings = home.join(Saved::FILE);
+        let approvals = ApprovalSettings::path(home);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("choices", &settings).unwrap();
+        std::os::unix::fs::symlink("permissions", &approvals).unwrap();
+        assert!(settings_problem(home).is_some());
+        assert_eq!(permissions(home, None).status, CheckStatus::Warn);
+        std::fs::write(settings.with_file_name("choices"), "{}").unwrap();
+        std::fs::write(approvals.with_file_name("permissions"), "{}").unwrap();
+        assert!(settings_problem(home).is_none());
+        assert_eq!(permissions(home, None).status, CheckStatus::Ok);
+        assert!(settings.is_symlink() && approvals.is_symlink());
     }
 
     /// Answers `GET /v1/health` and `GET /v1/snapshot` like a daemon with these logins.
