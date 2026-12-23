@@ -219,7 +219,7 @@ impl Second {
                 for _ in 0..n.min(width) {
                     while self.col > 0 {
                         self.col -= 1;
-                        if self.col % 8 == 0 {
+                        if self.col.is_multiple_of(8) {
                             break;
                         }
                     }
@@ -303,7 +303,7 @@ impl Second {
         self.full = false;
         while self.col + 1 < self.width {
             self.col += 1;
-            if self.col % 8 == 0 {
+            if self.col.is_multiple_of(8) {
                 break;
             }
         }
