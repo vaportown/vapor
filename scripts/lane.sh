@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
 set -euo pipefail
-out="${RUNNER_TEMP:?}/result.txt"
+out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
 # Code that waits for another lane is unused for a while. The full CI still reports it.
 # These crates take longest to compile, so their tests get a job of their own.
 daemon=(vapord vapor-store)
@@ -32,6 +32,7 @@ complete() { git rev-parse HEAD > target/.lane-complete; }
 pack() {
   # A build that stopped halfway still holds parts of older commits, and cargo would take them for new.
   if [[ "$(cat target/.lane-complete 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
+    rm -f target/debug/vapor target/debug/vapord # Nobody should try old programs under a new commit's name.
     echo "This run did not compile everything. The last saved build stays."; return 0
   fi
   git rev-parse HEAD > target/.lane-base
@@ -41,12 +42,44 @@ pack() {
   ls -lh "$RUNNER_TEMP/base.tar.zst"
 }
 
+# Says what failed, and keeps the whole log of the step beside the result.
 report() { # name, exit code, log
-  if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
-    echo "$1: FAILED" >> "$out"
-    grep -E '^(error|FAIL: |warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|^assertion |left:|right:|Test failed: |minimal failing input|^[A-Za-z.]+(Error|Expired):' "$3" |
-      grep -v '^error: aborting' | awk '!seen[$0]++ {print substr($0, 1, /failing input|Test failed|^assertion / ? 4000 : 300)}' | head -160 >> "$out" || true
-  fi
+  if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; return; fi
+  echo "$1: FAILED" >> "$out"
+  python3 -I - "$3" "$RUNNER_TEMP/logs/$1.log" >> "$out" <<'PY' || true
+import re, sys
+from pathlib import Path
+
+log, copy = map(Path, sys.argv[1:])
+# Tests print what a terminal got, with its colors, cursor moves, and titles.
+codes = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|[\x00-\x08\x0b-\x1f\x7f]"
+text = re.sub(codes, "", log.read_text("utf-8", "replace"))
+copy.parent.mkdir(exist_ok=True)
+copy.write_text(text, "utf-8")
+
+telling = re.compile(r"^(error|FAIL: |\S+:\d+:\d+: error)|^Diff in |FAILED$|^    [a-z_0-9:]+$|^test result: FAILED"
+                     r"|could not compile|^assertion |left:|right:|Test failed: |minimal failing input"
+                     r"|^[A-Za-z.]*(Error|Expired):")
+long = re.compile(r"failing input|Test failed|^assertion |^AssertionError")
+over = re.compile(r"note: run with|---- |failures:|test .+ \.\.\. |test result: |     Running |   Doc-tests ")
+shown, seen, message = [], set(), 0
+for line in text.split("\n"):
+    if "panicked at" in line:
+        message = 46  # this line and what the test says after it
+    elif over.match(line):
+        message = 0
+    if message:
+        message -= 1
+    elif line in seen or line.startswith("error: aborting") or not telling.search(line):
+        continue
+    seen.add(line)
+    shown.append(line[:4000 if long.search(line) else 300].rstrip())
+if len(shown) > 300:
+    shown[300:] = [f"... and {len(shown) - 300} more lines"]
+sys.stdout.reconfigure(encoding="utf-8")
+print(*shown, sep="\n")
+PY
+  echo "The whole log: notes/ci/${GITHUB_RUN_ID:-}/result-$part/logs/$1.log" >> "$out"
 }
 
 step() { # name, command...
