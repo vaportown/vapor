@@ -188,19 +188,6 @@ pub const FAMILIES: &[Family] = &[
         ],
     },
     Family {
-        name: "forum",
-        guarantee: Guarantee::Atomic,
-        producer: "The record engine, from Forum's declarations",
-        types: &[
-            fact("forum.post.added"),
-            fact("forum.post.changed"),
-            fact("forum.post.removed"),
-            fact("forum.relation.added"),
-            fact("forum.relation.removed"),
-            fact("forum.space.changed"),
-        ],
-    },
-    Family {
         name: "plugin",
         guarantee: Guarantee::After,
         producer: "The plugin registry",
