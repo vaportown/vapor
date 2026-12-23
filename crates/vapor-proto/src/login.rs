@@ -55,6 +55,11 @@ impl AccountRecord {
         if self.readiness == AccountReadiness::SignedOut {
             return None;
         }
+        self.last_email()
+    }
+
+    /// The address of the last sign-in, also while the login is signed out.
+    pub fn last_email(&self) -> Option<&str> {
         login_address(self.facets.get(NATIVE_LOGIN)?.get("email")?.as_str()?)
     }
 

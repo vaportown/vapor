@@ -409,6 +409,12 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
 }
 
+/// The wrapper also reports expired sign-ins and provider holds as LimitHit.
+pub(crate) fn is_usage_limit(provider: ProviderKind, reason: &str) -> bool {
+    !expired_sign_in(provider, reason)
+        && !vapor_providers::interrupted::provider_hold(provider, reason)
+}
+
 fn expired_sign_in(provider: ProviderKind, reason: &str) -> bool {
     use vapor_providers::interrupted::{
         ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED,
@@ -960,9 +966,7 @@ impl DaemonState {
                 provider,
                 reason,
                 ..
-            } if !expired_sign_in(*provider, reason)
-                && !vapor_providers::interrupted::provider_hold(*provider, reason) =>
-            {
+            } if is_usage_limit(*provider, reason) => {
                 self.record_internal_health_event(
                     account_id,
                     *provider,
@@ -2645,12 +2649,20 @@ impl DaemonState {
         account_id: Option<&AccountId>,
         since_secs: u64,
     ) -> io::Result<vapor_proto::HarnessQuotaHistory> {
-        let marks = self
-            .vapor_store()?
+        let db = self.vapor_store()?;
+        let now = Self::now_secs();
+        let marks = db
             .load_quota_marks(account_id, since_secs)
             .map_err(io::Error::other)?;
+        let mut limits = db
+            .session_limits(account_id, since_secs, now)
+            .map_err(io::Error::other)?;
+        for limit in &mut limits.exceptions {
+            limit.task_id = self.task_id_for_session(&limit.session_id);
+        }
         Ok(vapor_proto::HarnessQuotaHistory {
-            generated_at_secs: Self::now_secs(),
+            generated_at_secs: now,
+            session_limits: Some(limits),
             since_secs,
             summaries: vapor_core::quota_history::summarize(&marks),
             marks,
@@ -4440,6 +4452,7 @@ impl DaemonState {
                 if let Err(err) = state.reap_dead_tasks().await {
                     eprintln!("vapord: failed to settle tasks of dead sessions: {err}");
                 }
+                crate::reports_v2::expire_limits(&state).await;
                 // Slow or unavailable Rex must never hold up lease expiry.
                 if recovering.as_ref().is_none_or(|job| job.is_finished()) {
                     recovering = state.recover_lost_sessions();

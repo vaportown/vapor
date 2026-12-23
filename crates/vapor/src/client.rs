@@ -2154,8 +2154,16 @@ impl VaporClient {
     ///
     /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
+        self.emit_progress(event, None).await
+    }
+
+    pub(crate) async fn emit_progress(
+        &self,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<(), String> {
         if let Some(ep) = &self.endpoint
-            && self.reports.send(ep, event).await == Sent::UseV1
+            && self.reports.send_progress(ep, event, progress).await == Sent::UseV1
         {
             self.emit_v1(ep, event).await?;
         }
@@ -2168,16 +2176,30 @@ impl VaporClient {
     }
 
     /// Keep `retry_id` with this event until acknowledged. A new state gets its own ID.
+    #[cfg(test)]
     pub(crate) async fn report_event(
         &self,
         event: &PoolEvent,
         retry_id: &mut Option<String>,
     ) -> Result<Sent, String> {
+        self.report_progress(event, retry_id, None).await
+    }
+
+    pub(crate) async fn report_progress(
+        &self,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<Sent, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(Sent::Unsupported);
         };
         // Let the sender process newer state before trying this report again.
-        match self.reports.send_with_id(ep, event, retry_id, &[]).await {
+        match self
+            .reports
+            .send_with_id(ep, event, retry_id, &[], progress)
+            .await
+        {
             Sent::UseV1 => self.emit_v1(ep, event).await,
             outcome => Ok(outcome),
         }
