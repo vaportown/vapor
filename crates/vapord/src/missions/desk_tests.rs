@@ -1271,7 +1271,7 @@ fn repository(bed: &Bed) -> PathBuf {
 
 #[test]
 fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
-    let bed = Bed::new();
+    let mut bed = Bed::new();
     let owner = bed.works("Uploads");
     let neighbor = bed.start("Downloads");
     let folder = |id: &str| bed.desk.folder(&bed.mission(id).0, bed.clock());
@@ -1286,10 +1286,33 @@ fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
         session: None,
         key: None,
     };
-    let db = bed.db();
-    db.add_to_mission(&owner, &entry, bed.now()).unwrap();
-    assert!(db.managed_mission(&owner).is_err());
-    assert_eq!(folder(&neighbor), Folder::Shared { taken: true });
+    bed.db().add_to_mission(&owner, &entry, bed.now()).unwrap();
+    bed.restart();
+    assert!(bed.db().managed_mission(&owner).is_err());
+
+    // The other manager can plan work, but its worker must wait for the folder.
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+    assert_eq!(bed.panes(), [format!("{owner}-w1")]);
+
+    let elsewhere = bed.home.path().join("downloads");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(elsewhere.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&neighbor, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.run();
+    assert_eq!(
+        bed.panes(),
+        [format!("{owner}-w1"), format!("{neighbor}-w1")]
+    );
+    let session = bed.worker(&neighbor).session.unwrap();
+    let task = bed.desk.state.get_task(&session).unwrap();
+    assert_eq!(PathBuf::from(task.cwd), elsewhere);
 }
 
 #[test]
