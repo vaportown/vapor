@@ -11,9 +11,7 @@
 //!
 //! Nothing is written into the project directory or the user's client config files:
 //! - **Antigravity:** `--add-dir` pointing at a Vapor-owned directory under
-//!   `~/.local/state/vapor/hooks/agy/<hash>/` containing `.agents/hooks.json`. Only a client
-//!   that the person set to ask nobody gets it, and the hook can refuse there. Any other one
-//!   draws its menu whatever a hook says, and the session's wrapper reviews that menu.
+//!   `~/.local/state/vapor/hooks/agy/<hash>/` containing `.agents/hooks.json`.
 //! - **Claude Code:** merged into the ephemeral `--settings` JSON argument on launch
 //!   (leaving `~/.claude/settings.json` and project `.claude/settings.json` untouched).
 

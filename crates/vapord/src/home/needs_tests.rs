@@ -251,7 +251,6 @@ async fn a_request_says_why_vapor_left_it_to_the_person() {
             cwd: Some("/w".into()),
             reason: None,
             user_input: None,
-            never_asks: false,
         };
         let path = "/v1/sessions/s1/approve-hook";
         post(&state, wrapper(), token, path, &asked).await.0

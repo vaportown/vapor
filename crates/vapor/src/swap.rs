@@ -1031,13 +1031,7 @@ impl LivePty {
             },
         )?;
         pty.modes.feed(&carry.modes);
-        // Up to 0.8.1 Vapor left Antigravity's menus to its hook, which can't answer them.
-        pty.review_route = match carry.review_route.into() {
-            ReviewRoute::Native if carry.provider == ProviderKind::Antigravity => {
-                ReviewRoute::Terminal
-            }
-            route => route,
-        };
+        pty.review_route = reviewer(carry.provider, carry.review_route.into());
         pty.resumed = carry.resumed.clone();
         pty.forks = carry.forks;
         pty.opening_history = carry.only_opened.then_some(0);
@@ -8619,36 +8613,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && self.judge.is_none()
             && self.spawn_customizer.is_none()
         {
-            self.approval_control.hook_route()
+            reviewer(account.provider, self.approval_control.hook_route())
         } else {
             ReviewRoute::Terminal
         };
-        let hook;
-        (review_route, hook) = reviewer(
-            account.provider,
-            review_route,
-            model_oversight(model_argument(&spec.argv)),
-            || {
-                agy_brain_dir(account)
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .is_some_and(vapor_providers::antigravity::never_asks)
-            },
-        );
-        let hooked = hook
-            && std::env::current_exe().is_ok_and(|vapor_exe| {
-                matches!(
-                    vapor_providers::approval_hook::apply(
-                        account.provider,
-                        &mut spec,
-                        &vapor_exe,
-                        home.as_deref().map(Path::new),
-                    ),
-                    vapor_providers::approval_hook::Applied::Added
-                        | vapor_providers::approval_hook::Applied::Merged
-                )
-            });
-        if review_route == ReviewRoute::Native && !hooked {
+        // The daemon's hook sees the task record, which can omit the picked
+        // model or name a previous client. Keep stricter reviews in this wrapper.
+        if review_route == ReviewRoute::Native
+            && (model_oversight(model_argument(&spec.argv)) == OversightLevel::Elevated
+                || !std::env::current_exe().is_ok_and(|vapor_exe| {
+                    matches!(
+                        vapor_providers::approval_hook::apply(
+                            account.provider,
+                            &mut spec,
+                            &vapor_exe,
+                            home.as_deref().map(Path::new),
+                        ),
+                        vapor_providers::approval_hook::Applied::Added
+                            | vapor_providers::approval_hook::Applied::Merged
+                    )
+                }))
+        {
             review_route = ReviewRoute::Terminal;
         }
         let mut spec = match &self.spawn_customizer {
@@ -8670,23 +8655,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
-/// Who reviews the requests of a client that Vapor can give its hook, and whether it gets it.
-fn reviewer(
-    kind: ProviderKind,
-    route: ReviewRoute,
-    oversight: OversightLevel,
-    never_asks: impl FnOnce() -> bool,
-) -> (ReviewRoute, bool) {
-    match (route, kind) {
-        // Antigravity draws its menu also after a yes of the hook, so this wrapper reviews the
-        // menu. When the person set it to ask nobody, the hook can still say no.
-        (ReviewRoute::Native, ProviderKind::Antigravity) => (ReviewRoute::Terminal, never_asks()),
-        // The daemon's hook sees the task record, which can omit the picked model or name a
-        // previous client. Keep stricter reviews in this wrapper.
-        (ReviewRoute::Native, _) if oversight == OversightLevel::Elevated => {
-            (ReviewRoute::Terminal, false)
-        }
-        (route, _) => (route, route == ReviewRoute::Native),
+/// Who reviews what a client asks when its connection offers `route`. Antigravity draws its menu
+/// also after a yes of a hook, so its wrapper reviews that menu, as it does for Codex.
+fn reviewer(kind: ProviderKind, route: ReviewRoute) -> ReviewRoute {
+    match (kind, route) {
+        (ProviderKind::Antigravity, ReviewRoute::Native) => ReviewRoute::Terminal,
+        (_, route) => route,
     }
 }
 
@@ -11859,6 +11833,30 @@ mod tests {
         let account = old.account.clone();
         let new = LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
         assert_eq!(new.native_id.as_deref(), Some("second"));
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn a_client_that_is_taken_over_gets_a_reviewer_that_can_answer_it() {
+        for (kind, expected) in [
+            (ProviderKind::Claude, ReviewRoute::Native),
+            (ProviderKind::Antigravity, ReviewRoute::Terminal),
+        ] {
+            let (mut old, _tx, _, _) = idle_handoff_client();
+            old.provider = kind;
+            old.review_route = ReviewRoute::Native;
+            let mut account = old.account.clone();
+            account.provider = kind;
+            let size = TermSize {
+                rows: 24,
+                cols: 100,
+            };
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let child = Box::new(FakeChild::default());
+            let new =
+                LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
+            assert_eq!(new.review_route, expected, "{kind:?}");
+        }
     }
 
     #[test]
@@ -17108,34 +17106,6 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 );
                 assert_eq!(active.client_carry().model, active.launch.model);
             }
-        }
-    }
-
-    // [approvals.judge]
-    #[test]
-    fn antigravity_gets_the_hook_only_to_say_no() {
-        use OversightLevel::{Elevated, Fast};
-        use ProviderKind::{Antigravity, Claude};
-        use ReviewRoute::{Native, Person, Terminal};
-        for (kind, route, oversight, never_asks, expected) in [
-            (Claude, Native, Fast, false, (Native, true)),
-            (Claude, Native, Elevated, false, (Terminal, false)),
-            (Claude, Terminal, Fast, false, (Terminal, false)),
-            // It asks, and this wrapper answers.
-            (Antigravity, Native, Fast, false, (Terminal, false)),
-            (Antigravity, Native, Elevated, false, (Terminal, false)),
-            // It asks nobody.
-            (Antigravity, Native, Fast, true, (Terminal, true)),
-            (Antigravity, Native, Elevated, true, (Terminal, true)),
-            // Vapor's own service is away, or reviews nothing.
-            (Antigravity, Person, Fast, true, (Person, false)),
-            (Antigravity, Terminal, Fast, true, (Terminal, false)),
-        ] {
-            let got = reviewer(kind, route, oversight, || never_asks);
-            assert_eq!(
-                got, expected,
-                "{kind:?} {route:?} {oversight:?} {never_asks}"
-            );
         }
     }
 

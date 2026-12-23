@@ -617,16 +617,12 @@ pub struct ApproveHookRequest {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_input: Option<String>,
-    /// The person set the client to run everything without asking, so only a no stops it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub never_asks: bool,
 }
 
 /// Local daemon verdict returned to a native harness approval hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproveHookResponse {
     /// `"allow"` to auto-approve or `"ask"` to fall back to the harness's interactive prompt.
-    /// `"deny"` only for a client that never asks, when a fixed safety rule names the request.
     pub decision: String,
     pub rationale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

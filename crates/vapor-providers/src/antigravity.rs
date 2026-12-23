@@ -146,18 +146,6 @@ const LOG_PATHS: [&str; 3] = [
 ];
 const REDACTED_PATH: &str = "[redacted private transcript path]";
 
-/// Whether the person set Antigravity to run everything without asking. Its hooks aren't told.
-/// `profile` is the client's own folder, `~/.gemini/antigravity-cli`.
-#[must_use]
-pub fn never_asks(profile: &Path) -> bool {
-    use std::io::Read as _;
-    let file = std::fs::File::open(profile.join("settings.json"));
-    let mut bytes = Vec::new();
-    file.is_ok_and(|file| file.take(1 << 20).read_to_end(&mut bytes).is_ok())
-        && serde_json::from_slice::<Value>(&bytes)
-            .is_ok_and(|settings| settings["toolPermission"] == "always-proceed")
-}
-
 /// A model entry parsed from tab-separated `agy models` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityModel {
@@ -1001,22 +989,6 @@ impl ProviderAdapter for AntigravityAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_setting_for_everything_means_that_the_client_never_asks() {
-        let profile = tempfile::tempdir().unwrap();
-        assert!(!never_asks(profile.path()));
-        for (settings, expected) in [
-            (r#"{"toolPermission":"always-proceed","model":"x"}"#, true),
-            (r#"{"toolPermission":"request-review"}"#, false),
-            (r#"{"toolPermission":["always-proceed"]}"#, false),
-            (r#"{"model":"always-proceed"}"#, false),
-            (r#"{"toolPermission":"always-proceed""#, false),
-        ] {
-            std::fs::write(profile.path().join("settings.json"), settings).unwrap();
-            assert_eq!(never_asks(profile.path()), expected, "{settings}");
-        }
-    }
     use crate::completed_turn::antigravity_rows::{framed, shortened};
     use serde_json::json;
     use std::fs;
