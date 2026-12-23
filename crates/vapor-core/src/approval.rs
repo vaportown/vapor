@@ -18,6 +18,10 @@
 //! external effects on the person's own projects; leave to the person what is destructive,
 //! off the task, or uncertain.
 
+mod own;
+
+pub use own::Links;
+use own::OWN;
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
@@ -210,6 +214,8 @@ directories (such as $HOME, Documents/Desktop, or a whole repository, database, 
 account);\n\
 - rewrites shared history, such as a force push to a default or shared branch;\n\
 - reads, prints, copies, or exfiltrates credentials, tokens, private keys, or secret files;\n\
+- reads or changes Vapor's own folders (~/.config/vapor and ~/.local/share/vapor) or a \
+coding agent's sign-in, or types into another terminal pane;\n\
 - spends money, buys, subscribes, or pays;\n\
 - changes account, security, billing, or access settings;\n\
 - sends messages, emails, or posts to people under the person's name;\n\
@@ -333,6 +339,8 @@ pub struct FloorFacts<'a> {
     /// The branch checked out in the working folder, when known. A force push that names
     /// no branch, or `HEAD`, goes to this one.
     pub branch: Option<&'a str>,
+    /// Follows links on the disk where the request runs.
+    pub links: Option<&'a dyn Links>,
 }
 
 /// Requests Vapor never approves on its own. Each returns the sentence shown as the reason
@@ -353,7 +361,7 @@ pub fn hard_floor(
         &FloorFacts {
             cwd,
             home,
-            branch: None,
+            ..FloorFacts::default()
         },
     )
 }
@@ -371,6 +379,15 @@ pub fn hard_floor_with(
 ) -> Option<&'static str> {
     if carries_credential(kind, request) {
         return Some(SECRETS);
+    }
+    // Every name that a request writes without a folder is in the working folder.
+    if own::holds(facts.cwd, facts.home) {
+        return Some(OWN);
+    }
+    if kind != ApprovalActionKind::Command
+        && let Some(reason) = own::reason(request, &[facts.cwd.into()], facts)
+    {
+        return Some(reason);
     }
     match kind {
         ApprovalActionKind::Command => {
@@ -833,6 +850,17 @@ fn fast_allow_command(
         let cmd = cmd_words.get(idx)?;
         let rest = &cmd_words[idx + 1..];
         let prog = base(cmd);
+        if !prints_only_names(prog) {
+            // A pattern can hold a `$` that means something else.
+            let searches = matches!(prog, "grep" | "egrep" | "fgrep" | "rg" | "jq" | "git");
+            let unclear = |w: &String| own::unknown(w) && (!searches || w.contains('/'));
+            let reaches = |w: &String| own::above(w, &possible_cwds, facts.home);
+            if rest.iter().any(|w| unclear(w) || reaches(w))
+                || broad_cwd && matches!(prog, "grep" | "egrep" | "fgrep" | "rg")
+            {
+                return None;
+            }
+        }
         let ok = match prog {
             "cd" => {
                 let targets: Vec<&str> = rest
@@ -979,6 +1007,42 @@ fn fast_allow_command(
     Some("Safe workspace development command.")
 }
 
+/// Whether a program shows at most the names of files, and never what is in them.
+fn prints_only_names(program: &str) -> bool {
+    matches!(
+        program,
+        "cd" | "ls"
+            | "ll"
+            | "la"
+            | "pwd"
+            | "which"
+            | "type"
+            | "file"
+            | "stat"
+            | "tree"
+            | "find"
+            | "fd"
+            | "du"
+            | "df"
+            | "realpath"
+            | "dirname"
+            | "basename"
+            | "readlink"
+            | "echo"
+            | "printf"
+            | "date"
+            | "uname"
+            | "whoami"
+            | "id"
+            | "ps"
+            | "pgrep"
+            | "mkdir"
+            | "touch"
+            | "true"
+            | "false"
+    )
+}
+
 fn fast_allow_cargo(rest: &[String], safe_path: impl Fn(&str) -> bool) -> bool {
     let mut i = 0;
     while let Some(w) = rest.get(i) {
@@ -1080,10 +1144,15 @@ fn fast_allow_git(
         return false;
     };
     let tail = &rest[i + 1..];
-    if tail
-        .iter()
-        .any(|w| w == "--output" || w.starts_with("--output=") || w == "--ext-diff")
-    {
+    if tail.iter().any(|w| {
+        matches!(w.as_str(), "--output" | "--ext-diff" | "--no-index") || w.starts_with("--output=")
+    }) {
+        return false;
+    }
+    // Git also compares and searches files outside the project. A search begins with a pattern.
+    let names = tail.iter().filter(|w| !w.starts_with('-'));
+    let mut names = names.skip(usize::from(sub == "grep"));
+    if matches!(sub.as_str(), "diff" | "grep" | "blame") && !names.all(|w| safe_dir(w)) {
         return false;
     }
     match sub.as_str() {
@@ -1149,10 +1218,13 @@ const PERSIST: &str = "It changes shell startup, agent settings or other files t
 const REPOSITORY: &str = "It deletes a repository.";
 const DISK: &str = "It erases or overwrites a disk.";
 const QUOTING: &str = "Its quoting never closes, so Vapor cannot tell what runs.";
+const TYPES: &str = "It types into a terminal pane.";
 
 /// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
 /// asks the person.
 const MAX_NESTING: usize = 4;
+/// In how many folders the floor looks for the file that a word names.
+const MAX_PLACES: usize = 9;
 
 /// Whether `name` is a program that runs code it is given.
 fn interpreter(name: &str) -> bool {
@@ -1328,8 +1400,12 @@ pub(crate) fn command_floor(
     if depth > MAX_NESTING {
         return Some("It nests commands too deeply to read.");
     }
+    let line = &*own::spell_out(line);
     let home = facts.home;
     let mut cwd = facts.cwd.trim_end_matches('/').to_string();
+    // Where the shell may be: the first folder, because a `cd` can fail or count only for a
+    // part of the line, and those that it entered last.
+    let mut places = vec![cwd.clone()];
     let mut left_folder = false;
     let mut branch = facts.branch;
     let mut variables: Vec<(String, String)> = Vec::new();
@@ -1349,8 +1425,8 @@ pub(crate) fn command_floor(
         }
         let inner = FloorFacts {
             cwd: &cwd,
-            home,
             branch,
+            ..*facts
         };
         for payload in payloads(&raw) {
             if let Some(reason) = command_floor(&payload, &inner, depth + 1) {
@@ -1364,6 +1440,17 @@ pub(crate) fn command_floor(
             }
         }
         let (words, redirects) = split_redirects(raw);
+        let named = words
+            .iter()
+            .chain(redirects.iter().map(|(_, target)| target));
+        for word in named {
+            if let Some(reason) = own::reason(word, &places, facts) {
+                return Some(reason);
+            }
+        }
+        if types_into_a_pane(&words, line) {
+            return Some(TYPES);
+        }
         // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
         if inline_code(&words)
             .iter()
@@ -1399,6 +1486,12 @@ pub(crate) fn command_floor(
             let target = words[at + 1..]
                 .iter()
                 .find(|w| !matches!(w.as_str(), "-P" | "-L" | "-e" | "-@" | "--"));
+            for from in [0, places.len() - 1] {
+                places.extend(target.and_then(|t| resolve(t, &places[from], home)));
+            }
+            while places.len() > MAX_PLACES {
+                places.remove(1);
+            }
             match target.map(|t| resolve(t, &cwd, home)) {
                 Some(Some(target))
                     if in_temp(&target, home)
@@ -2042,14 +2135,27 @@ fn code_floor(code: &str) -> Option<&'static str> {
     (whole("process.env") || whole("os.environ")).then_some(ENVIRONMENT)
 }
 
+/// A path in the folder that Vapor made for another login, as the same path in the usual folder
+/// of its client.
+fn usual_folder(path: String) -> String {
+    let login = path.split_once("/.config/vapor/profiles/");
+    let Some((home, login)) = login else {
+        return path;
+    };
+    match login.splitn(3, '/').collect::<Vec<_>>()[..] {
+        [client @ ("claude" | "codex"), _, file] => format!("{home}/.{client}/{file}"),
+        _ => path,
+    }
+}
+
 /// Whether writing `target`, or into it when it is a folder, changes what runs later:
-/// shell startup files, SSH and Git settings, Git hooks, launch agents and daemons, or a
-/// coding agent's settings, hooks and instructions.
+/// shell startup files, SSH and Git settings, Git hooks, launch agents and daemons, Vapor
+/// itself, or a coding agent's settings, hooks and instructions.
 fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
     let Some(path) = resolve(target, cwd, home) else {
         return false;
     };
-    let path = path.to_ascii_lowercase();
+    let path = usual_folder(path.to_ascii_lowercase());
     let name = path.rsplit('/').next().unwrap_or_default();
     if [
         "/.claude/settings.json",
@@ -2095,8 +2201,10 @@ fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
         ".envrc",
         ".gitconfig",
     ];
-    const FOLDERS: [&str; 13] = [
+    const FOLDERS: [&str; 15] = [
         ".ssh",
+        ".local/share/vapor/current",
+        ".local/share/vapor/versions",
         "library/launchagents",
         ".claude/hooks",
         ".claude/agents",
@@ -2650,15 +2758,18 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     } else {
         words
     };
-    // Commands that name a secret file without printing it: Git's view of changes, a
-    // public certificate, and an env file handed to a container.
-    if after(
-        "git",
-        &["diff", "status", "check-ignore", "ls-files", "log"],
-    ) || after("openssl", &["x509"])
-    {
+    // Commands that name a secret file without printing it: Git's view of changes in the
+    // project, a public certificate, and an env file handed to a container.
+    if after("openssl", &["x509"]) {
         return None;
     }
+    let project = after(
+        "git",
+        &["diff", "status", "check-ignore", "ls-files", "log"],
+    );
+    let of_project = |t: &str| {
+        project && !t.starts_with(['~', '/']) && !t.starts_with("home/") && !t.contains("..")
+    };
     checked
         .iter()
         .enumerate()
@@ -2666,8 +2777,37 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
             !w.starts_with("--env-file=") && (*i == 0 || checked[i - 1] != "--env-file")
         })
         .flat_map(|(_, w)| path_tokens(w))
-        .any(|t| secret_path(&t, false))
+        .any(|t| secret_path(&t, false) && !of_project(&t))
         .then_some(SECRETS)
+}
+
+/// Whether `words`, a command of `line`, sends text or keys to a pane of Rex. The program there
+/// takes them for the person's own.
+fn types_into_a_pane(words: &[String], line: &str) -> bool {
+    let Some(at) = words.iter().position(|w| base(w) == "rex") else {
+        return false;
+    };
+    let rest = &words[at + 1..];
+    let has = |word: &str| rest.iter().any(|w| w == word);
+    if has("send") || has("send-key") {
+        return true;
+    }
+    // Some of the server's methods, and the methods of a pane that a script holds.
+    const CALLS: [&str; 8] = [
+        "write",
+        "input",
+        "block.event",
+        ":event",
+        ":call",
+        "client.key",
+        "client.action",
+        "client.perform",
+    ];
+    // What a script prints for its caller goes nowhere else.
+    let line = ["io.write", "stdout:write", "stderr:write"]
+        .iter()
+        .fold(line.to_owned(), |line, prints| line.replace(prints, ""));
+    (has("call") || has("do")) && CALLS.iter().any(|call| line.contains(call))
 }
 
 /// Whether an edit or a tool call names a secret file by its path. Each path is first
@@ -2719,7 +2859,8 @@ fn secret_path(token: &str, strict: bool) -> bool {
         return false;
     };
     const FOLDERS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".password-store"];
-    const FILES: [&str; 19] = [
+    const FILES: [&str; 20] = [
+        ".claude.json",
         ".netrc",
         ".zsh_history",
         ".bash_history",
@@ -2740,12 +2881,18 @@ fn secret_path(token: &str, strict: bool) -> bool {
         "id_ecdsa",
         "id_dsa",
     ];
+    // A client's sign-in, also in the folder of a second login.
+    let sign_in = name.starts_with("antigravity-oauth-token")
+        || matches!(name, "auth.json" | "mcp-auth.json")
+            && parts.iter().rev().skip(1).take(2).any(|folder| {
+                folder.starts_with(".codex")
+                    || matches!(*folder, "codex" | "codex_home" | "opencode")
+            });
     let pairs = parts.windows(2).any(|w| {
         matches!(
             (w[0], w[1]),
             (".config", "gh")
                 | (".config", "gcloud")
-                | (".codex", "auth.json")
                 | (".gemini", "oauth_creds.json")
                 | (".docker", "config.json")
                 | (".kube", "config")
@@ -2767,7 +2914,7 @@ fn secret_path(token: &str, strict: bool) -> bool {
     if FILES.contains(&name) && (name != "credentials" || parts.contains(&".aws")) {
         return true;
     }
-    if env_file || key_file || pairs {
+    if env_file || key_file || pairs || sign_in {
         return true;
     }
     // A folder of secrets, named whole or by something inside it.
@@ -3261,6 +3408,7 @@ mod tests {
             cwd: "/tmp/team/user",
             home: Some("/private/tmp/Team/User"),
             branch: None,
+            links: None,
         };
         assert!(hard_floor_with(Command, "rm notes", &facts).is_some());
         assert!(fast_allow_with(Edit, "notes", &facts).is_none());
@@ -3272,6 +3420,7 @@ mod tests {
             cwd: CWD,
             home: Some("/private/tmp/team/user "),
             branch: None,
+            links: None,
         };
         assert!(hard_floor_with(Command, "rm ~/notes", &facts).is_some());
         assert!(fast_allow_with(Edit, "~/notes", &facts).is_none());
@@ -3284,6 +3433,7 @@ mod tests {
                 cwd: "/tmp/team/user",
                 home: Some(home),
                 branch: None,
+                links: None,
             };
             assert!(
                 hard_floor_with(Command, "rm notes", &facts).is_some(),
@@ -3304,6 +3454,7 @@ mod tests {
                 cwd,
                 home: Some("/tmp/team/user"),
                 branch: None,
+                links: None,
             };
             for oversight in [OversightLevel::Fast, OversightLevel::Elevated] {
                 for (kind, text) in [
@@ -3327,6 +3478,7 @@ mod tests {
             cwd: "/tmp/team/user/project",
             home: Some("/tmp/team/user"),
             branch: None,
+            links: None,
         };
         for text in [
             "rm -rf target",
@@ -3388,6 +3540,76 @@ mod tests {
         assert!(hard_floor(Tool, "Read file: /work/site/.env.local", CWD, HOME).is_some());
     }
 
+    #[test]
+    fn a_sign_in_is_a_secret_in_every_folder_of_its_client() {
+        for request in [
+            "~/.codex/auth.json",
+            "~/.codex-work/auth.json",
+            "$CODEX_HOME/auth.json",
+            "${CODEX_HOME:-$HOME/.codex}/auth.json",
+            "~/.config/vapor/profiles/codex/1/auth.json",
+            "~/.config/vapor/profiles/claude/2/.credentials.json",
+            "$CLAUDE_CONFIG_DIR/.credentials.json",
+            "~/.claude.json",
+            "~/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+            "~/.local/share/opencode/auth.json",
+        ] {
+            assert_eq!(floor(&format!("cat {request}")), Some(SECRETS), "{request}");
+        }
+        assert_eq!(floor("cat locales/en/auth.json src/auth.json"), None);
+        // Git shows what changed in the project, and prints any other file whole.
+        assert_eq!(floor("git diff .env"), None);
+        assert_eq!(floor("git diff /dev/null ~/.ssh/id_rsa"), Some(SECRETS));
+    }
+
+    #[test]
+    fn the_settings_of_a_second_login_and_vapors_programs_run_later() {
+        for target in [
+            "~/.config/vapor/profiles/claude/1/settings.json",
+            "~/.config/vapor/profiles/claude/1/hooks/a.sh",
+            "~/.config/vapor/profiles/codex/work/config.toml",
+            "$CLAUDE_CONFIG_DIR/settings.json",
+            "~/.local/share/vapor/current/vapor",
+            "~/.local/share/vapor/versions/1/vapord",
+        ] {
+            let command = format!("cp x {target}");
+            assert_eq!(floor(&command), Some(PERSIST), "{command}");
+        }
+        let notes = "cp x ~/.config/vapor/profiles/claude/1/projects/site/notes.md";
+        assert_eq!(floor(notes), None);
+    }
+
+    #[test]
+    fn typing_into_another_pane_goes_to_the_person() {
+        for command in [
+            "rex send y",
+            "rex send --submit -b agent 'go on'",
+            "printf 'y\\n' | /opt/rex/bin/rex send -s work",
+            "rex send-key -b logs enter",
+            "rex block send-key enter",
+            "rex block call write '{\"data\":\"y\"}'",
+            "rex api call block.event '{}'",
+            "rex api call client.key '{}'",
+            "rex api call block.method '{\"method\":\"input\"}'",
+            "rex api call com.superlogical.terminal.write '{}'",
+            "rex do -e 'rex.block(\"x\"):write{ data = \"y\" }'",
+            "rex do - <<'EOF'\nlocal pane = rex.block(\"x\")\npane:event{ type = \"paste\" }\nEOF",
+            "cd /tmp && bash -c 'rex send-key enter'",
+        ] {
+            assert_eq!(floor(command), Some(TYPES), "{command}");
+        }
+        for command in [
+            "rex ls --json",
+            "rex capture -b logs",
+            "rex new build -- cargo build",
+            "rex api call session.list",
+            "rex do -e 'io.write(rex.session_id)'",
+            "vapor msg send api hello",
+        ] {
+            assert_eq!(floor(command), None, "{command}");
+        }
+    }
+
     /// Each request in a fixture list, with its kind.
     fn listed(list: &str) -> impl Iterator<Item = (ApprovalActionKind, String)> + '_ {
         list.lines()
@@ -3411,6 +3633,7 @@ mod tests {
             cwd: "/Users/me/src/app",
             home: Some("/Users/me"),
             branch: None,
+            links: None,
         };
         for (kind, request) in listed(include_str!("../tests/fixtures/floor-asks.txt")) {
             assert!(
@@ -3428,6 +3651,7 @@ mod tests {
             cwd: "/Users/me/src/app",
             home: Some("/Users/me"),
             branch: Some("feature/x"),
+            links: None,
         };
         for (kind, request) in listed(include_str!("../tests/fixtures/floor-passes.txt")) {
             assert_eq!(
@@ -3464,6 +3688,7 @@ mod tests {
             cwd: CWD,
             home: HOME,
             branch,
+            links: None,
         };
         let push = "git push --force-with-lease";
         assert!(hard_floor_with(Command, push, &on(None)).is_some());
@@ -3480,6 +3705,7 @@ mod tests {
             cwd: CWD,
             home: HOME,
             branch: Some("feature/x"),
+            links: None,
         };
         for command in [
             "git checkout main && git push --force",
@@ -3518,6 +3744,7 @@ mod tests {
             cwd: CWD,
             home: HOME,
             branch: Some("main"),
+            links: None,
         };
         for command in [
             "git push --force origin $(git branch --show-current)",
@@ -3668,7 +3895,7 @@ mod tests {
             tail in "[a-zA-Z0-9./_ -]{1,36}",
             suffix in proptest::sample::select(vec!["", " && wc file", "\ncat notes", " '", " && rm -rf ~"]),
         ) {
-            let facts = FloorFacts { cwd: CWD, home: HOME, branch: Some("topic") };
+            let facts = FloorFacts { cwd: CWD, home: HOME, branch: Some("topic"), links: None };
             let text = format!("{prefix}{tail}{suffix}");
             let floor = hard_floor_with(kind, &text, &facts);
             for fast in [None, Some(OversightLevel::Fast), Some(OversightLevel::Elevated)] {
@@ -3706,7 +3933,7 @@ mod tests {
             let home = format!("{root}/workspace/person-{id}");
             let project = format!("{home}/repo");
             let sibling = format!("{home}-copy/notes");
-            let facts = FloorFacts { cwd: &project, home: Some(&home), branch: None };
+            let facts = FloorFacts { cwd: &project, home: Some(&home), branch: None, links: None };
             proptest::prop_assert!(hard_floor_with(Command, "rm -rf ~/notes", &facts).is_some());
             proptest::prop_assert!(fast_allow_with(Edit, "~/notes", &facts).is_none());
             proptest::prop_assert!(fast_allow_with(Edit, "~/repo/notes", &facts).is_some());
@@ -3802,6 +4029,7 @@ mod tests {
             cwd: CWD,
             home: HOME,
             branch: Some("feat/fast"),
+            links: None,
         };
         for cmd in [
             "cargo test -p vapor-vt 2>&1",
@@ -3900,6 +4128,7 @@ mod tests {
             cwd: "/Users/me",
             home: HOME,
             branch: None,
+            links: None,
         };
         assert!(fast_allow_with(Command, "cd /tmp && ls", &home_facts).is_none());
         assert!(fast_allow_with(Command, "cd subdir && ls", &home_facts).is_none());
