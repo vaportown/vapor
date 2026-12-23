@@ -167,7 +167,8 @@ def judged(home):
         home.login(client)
     home.begin()
     home.set("judge", [{"when": "make check", "decision": "approve", "rationale": "It runs the tests of this folder."}])
-    home.plan(**{"Run the tests": [["run", "make check", "See whether they pass"], ["say", "All of them pass."]],
+    # A model thinks before it asks. Vapor needs that moment to learn whether a judge may answer in a new session.
+    home.plan(**{"Run the tests": [["work", 2], ["run", "make check", "See whether they pass"], ["say", "All of them pass."]],
                  "Read the keys": [["run", "cat ~/.aws/credentials", "See which account it is"], ["say", "It is the account for tests."]]})
     me = home.screen()
     for client in ("claude", "codex"):

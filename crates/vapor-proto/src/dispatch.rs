@@ -246,6 +246,11 @@ impl Launched {
     }
 }
 
+/// The final message in Rex and in Closed when the session has no summary.
+pub fn exit_message(code: i32) -> &'static str {
+    if code == 0 { "" } else { "Ended with an error" }
+}
+
 /// The first successful spawn can follow the wrapper's initial registration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Attachment {
