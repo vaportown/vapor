@@ -153,6 +153,12 @@ pub trait PoolTransport: Send + Sync {
     fn acquire_reserve(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
         self.acquire_lease(req)
     }
+    /// Like `acquire_lease`, for a session that opens again while no login of its client has
+    /// room. It gets one of them, and waits there for its limit to end. A daemon of an earlier
+    /// version grants none.
+    fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire_lease(req)
+    }
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String>;
     /// Like `renew_lease`, and says when only a mission manager's reserve is left. A daemon of
     /// an earlier version never says so.
