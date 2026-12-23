@@ -29,6 +29,7 @@ mod program_status;
 mod prompt;
 mod recap;
 mod renewal;
+mod selection;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -3094,6 +3095,9 @@ pub struct PtySessionRunner<T: PoolTransport> {
     placed: RefCell<Option<claude::Placement>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
     transport: Arc<T>,
+    releases: RefCell<Vec<JoinHandle<()>>>,
+    // The login list read after acquiring a replacement also locates Claude's copies.
+    launch_accounts: RefCell<Option<Vec<AccountRecord>>>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
     on_event: Option<EventCallback>,
@@ -3136,6 +3140,10 @@ pub(crate) type ReportCarrySource = Box<dyn Fn() -> crate::client::ReportCarry +
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     pub fn new(config: RunnerConfig, transport: T) -> Self {
+        Self::from_shared(config, Arc::new(transport))
+    }
+
+    fn from_shared(config: RunnerConfig, transport: Arc<T>) -> Self {
         let size = TermSize {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
@@ -3149,7 +3157,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             fork: RefCell::new(None),
             placed: RefCell::new(None),
             pending_carries: RefCell::new(Vec::new()),
-            transport: Arc::new(transport),
+            transport,
+            releases: RefCell::default(),
+            launch_accounts: RefCell::default(),
             spawn_customizer: None,
             on_handoff: None,
             on_event: None,
@@ -3196,8 +3206,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// for [`Pace::rewalk_unknown`] when they name none.
     fn note_limited(&self, account: &AccountRecord) {
         let now = now_secs();
-        let fresh = self.find_account(&account.id).ok();
-        let until = limit_lifts_at(fresh.as_ref().unwrap_or(account), now).unwrap_or_else(|| {
+        let until = limit_lifts_at(account, now).unwrap_or_else(|| {
             now.saturating_add(self.config.pace.rewalk_unknown.as_secs().max(1))
         });
         let mut limited = self.limited.borrow_mut();
@@ -4653,7 +4662,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     } else {
                         reset_tried_epoch = Some(screen_epoch);
                     }
-                    let resp = cb(&active.account);
+                    let claim = Arc::clone(cb);
+                    let account = active.account.clone();
+                    let response = active.ask_at_limit(
+                        &mut host_out,
+                        self.config.answer_status_query,
+                        &router,
+                        input_at_detection,
+                        move |reply| reply.send(claim(&account)),
+                    )?;
+                    view = ScreenView::read(&active);
+                    let Some(resp) = response else {
+                        limit.read(
+                            view.classification,
+                            router.enters() + active.enters_written.get(),
+                        );
+                        router.set_at_limit(is_limit_state(view.classification).is_some());
+                        continue;
+                    };
                     if let Some(notice) = resp
                         .as_ref()
                         .and_then(|resp| reset_not_redeemed_notice(resp, &active.account))
@@ -4704,6 +4730,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reason: reason.to_string(),
                         resolved_by_reset: false,
                     });
+                    let pool = Arc::clone(&self.transport);
+                    let accounts = active.ask_at_limit(
+                        &mut host_out,
+                        self.config.answer_status_query,
+                        &router,
+                        input_at_detection,
+                        move |reply| reply.send(pool.list_accounts()),
+                    )?;
+                    view = ScreenView::read(&active);
+                    let Some(accounts) = accounts else {
+                        limit.read(
+                            view.classification,
+                            router.enters() + active.enters_written.get(),
+                        );
+                        router.set_at_limit(is_limit_state(view.classification).is_some());
+                        continue;
+                    };
+                    if let Some(fresh) = accounts
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|a| a.id == active.account.id))
+                    {
+                        active.account.usage = fresh.usage;
+                    }
                     self.note_limited(&active.account);
                 }
 
@@ -6172,6 +6221,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.take_back_passed_over(&mut rep);
         }
 
+        self.finish_releases();
         if let Some(token) = retiring {
             let _ = self.transport.release_lease(token);
         }
@@ -6245,6 +6295,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // a terminal reply. Only the subsequent handoff uses this count.
         let replies_before = *router.input.replies();
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
+        let input = evidence.input_at_detection;
+        let withdraw = |rotation: &mut InPlaceRotation| {
+            // No pending lease belongs to the reducer while selection is in flight.
+            // Discard its exhaustion notices when the original session moved on.
+            let _ = rotation.step(RotationInput::NoAccountAvailable {
+                now_secs: now_secs(),
+                reason: "Switch canceled".into(),
+            });
+            WalkOutcome::Withdrawn
+        };
         let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
         let dialog_progress = active.native_dialog_progress;
@@ -6261,10 +6321,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     LimitedModel::Named(name) => Some(name),
                     LimitedModel::Unnamed => None,
                 };
-                let source = self
-                    .find_account(&active.account.id)
-                    .unwrap_or_else(|_| active.account.clone());
-                vapor_providers::claude_usage::limited_models(&source, named.as_deref(), now_secs())
+                vapor_providers::claude_usage::limited_models(
+                    &active.account,
+                    named.as_deref(),
+                    now_secs(),
+                )
             }
             _ => Vec::new(),
         };
@@ -6297,10 +6358,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::ReleaseLease { lease_token } => {
-                    let _ = self.transport.release_lease(heartbeat.retire(lease_token));
+                    self.release_after_switch(heartbeat.retire(lease_token));
                 }
 
                 RotationEffect::RequestReplacementLease { mut exclude } => {
+                    if outcome == WalkOutcome::Withdrawn {
+                        outcome = withdraw(rotation);
+                        continue;
+                    }
                     if !Path::new(&self.config.cwd).is_dir() {
                         // All logins need the same folder. End the search and replace
                         // the generic capacity notices with one explanation.
@@ -6325,7 +6390,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     if !limited_models.is_empty() {
-                        let accounts = self.transport.list_accounts().unwrap_or_default();
+                        let pool = Arc::clone(&self.transport);
+                        let Some(accounts) = active.ask_at_limit(
+                            host_out,
+                            self.config.answer_status_query,
+                            router,
+                            input,
+                            move |reply| reply.send(pool.list_accounts().unwrap_or_default()),
+                        )?
+                        else {
+                            outcome = withdraw(rotation);
+                            continue;
+                        };
                         let capped = vapor_providers::claude_usage::model_capped(
                             &accounts,
                             &limited_models,
@@ -6356,46 +6432,46 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         ttl_secs: self.config.lease_ttl_secs,
                     };
 
-                    self.signed_out_claude.borrow_mut().clear();
-                    let leased = self.acquire(req, Some((&mut before_lease, evidence.use_reserve)));
-                    for id in self.signed_out_claude.borrow_mut().drain(..) {
+                    let select = self.select_replacement(
+                        req,
+                        evidence.use_reserve,
+                        std::mem::take(&mut before_lease),
+                    );
+                    let Some(selection) = active.ask_at_limit(
+                        host_out,
+                        self.config.answer_status_query,
+                        router,
+                        input,
+                        select,
+                    )?
+                    else {
+                        outcome = withdraw(rotation);
+                        continue;
+                    };
+                    before_lease = selection.before;
+                    for id in selection.signed_out {
                         if !walk_signed_out.contains(&id) {
                             walk_signed_out.push(id);
                         }
                     }
-                    match leased {
+                    match selection.result {
                         // Each harness is tried once per walk. A pool that offers a tried
                         // one again would start the walk over without end.
-                        Ok(Some(new_lease)) if tried.contains(&new_lease.account_id) => {
-                            let _ = self.transport.release_lease(new_lease.token);
+                        Ok(Some(offer)) if tried.contains(&offer.lease.account_id) => {
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
                                 reason: "all eligible harnesses exhausted".to_string(),
                             });
                             queue.extend(next);
                         }
-                        Ok(Some(new_lease)) => {
+                        Ok(Some(offer)) => {
                             timing.preparing();
-                            let target_account = match self.find_account(&new_lease.account_id) {
-                                Ok(acc) => acc,
-                                Err(err) => {
-                                    timing.failed();
-                                    let _ = self.transport.release_lease(new_lease.token);
-                                    let (next, _) =
-                                        rotation.step(RotationInput::NoAccountAvailable {
-                                            now_secs: now_secs(),
-                                            reason: err,
-                                        });
-                                    queue.extend(next);
-                                    continue;
-                                }
-                            };
-
+                            let target_account = &offer.account;
                             let screen_tail = active.screen.tail_text(80);
                             let built_handoff = if let Some(prior) = evidence.forward {
                                 evidence.source.action.forward(
                                     prior,
-                                    &target_account,
+                                    target_account,
                                     &self.config.handoff_dir,
                                 )
                             } else {
@@ -6412,7 +6488,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &self.config.session_id,
                                     &self.config.cwd,
                                     &active.account,
-                                    &target_account,
+                                    target_account,
                                     &screen_tail,
                                     &self.config.handoff_dir,
                                     evidence.source,
@@ -6430,13 +6506,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     let (next, _) =
                                         rotation.step(RotationInput::ReplacementLeased {
                                             now_secs: now_secs(),
-                                            lease: new_lease,
+                                            lease: offer.accept(),
                                             handoff,
                                         });
                                     queue.extend(next);
                                 }
                                 Err(err) => {
-                                    let _ = self.transport.release_lease(new_lease.token);
                                     self.switch_misses.borrow_mut().push((
                                         target_account.label.clone(),
                                         SwitchMiss::DidNotStart,
@@ -6471,12 +6546,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                     replacement_rechecks = 0;
                     staged = Some(handoff);
-                    let mut rep = match self.spawn_for_lease(&lease, false) {
+                    // Recheck enrollment after staging. Use this same snapshot for any
+                    // conversation copies the new client needs.
+                    let pool = Arc::clone(&self.transport);
+                    let listed = active.ask_at_limit(
+                        host_out,
+                        self.config.answer_status_query,
+                        router,
+                        input,
+                        move |reply| reply.send(pool.list_accounts()),
+                    );
+                    let Some(accounts) =
+                        listed.inspect_err(|_| self.release_after_switch(lease.token))?
+                    else {
+                        outcome = WalkOutcome::Withdrawn;
+                        let (next, _) = rotation.step(RotationInput::ReplacementLimited {
+                            now_secs: now_secs(),
+                            reason: "Switch canceled".into(),
+                        });
+                        queue.extend(next);
+                        continue;
+                    };
+                    let spawned = accounts.and_then(|accounts| {
+                        self.launch_accounts.replace(Some(accounts));
+                        self.spawn_for_lease(&lease, false)
+                    });
+                    let accounts = self.launch_accounts.take().unwrap_or_default();
+                    let mut rep = match spawned {
                         Ok(pty) => pty,
                         Err(reason) => {
-                            let label = self
-                                .find_account(&lease.account_id)
-                                .map_or_else(|_| lease.account_id.0.clone(), |a| a.label);
+                            let label = accounts
+                                .into_iter()
+                                .find(|a| a.id == lease.account_id)
+                                .map_or_else(|| lease.account_id.0.clone(), |a| a.label);
                             self.switch_misses
                                 .borrow_mut()
                                 .push((label, SwitchMiss::StartupFailed));
@@ -6729,7 +6831,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             stage::handoff_json_path(&self.config.handoff_dir, &discard_handoff_id);
                         let _ = std::fs::remove_file(path);
                     }
-                    let _ = self.transport.release_lease(lease_token);
+                    self.release_after_switch(lease_token);
                 }
 
                 RotationEffect::ReleaseTypedReplacement { lease_token } => {
@@ -6737,7 +6839,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if pending_pty.take().is_some() {
                         self.keep_conversation_files();
                     }
-                    let _ = self.transport.release_lease(lease_token);
+                    self.release_after_switch(lease_token);
                 }
 
                 RotationEffect::CommitInPlaceSwap {
@@ -7026,8 +7128,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     fn acquire(
         &self,
+        req: AcquireLeaseRequest,
+        replacement: Option<(&mut availability::Snapshot, bool)>,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        self.acquire_while(req, replacement, || true)
+    }
+
+    fn acquire_while(
+        &self,
         mut req: AcquireLeaseRequest,
         replacement: Option<(&mut availability::Snapshot, bool)>,
+        current: impl Fn() -> bool,
     ) -> Result<Option<vapor_proto::Lease>, String> {
         // The pool keeps the requested tier across clients. A switch can also
         // bring us back to the client that will run the picked model.
@@ -7055,7 +7166,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
         loop {
+            if !current() {
+                return Ok(None);
+            }
             self.sample_for_lease(&req, initial, before)?;
+            if !current() {
+                return Ok(None);
+            }
             if let Some(id) = required {
                 req.allow_cross_provider = false;
                 for account in &before.accounts {
@@ -7069,6 +7186,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             else {
                 return Ok(None);
             };
+            if !current() {
+                self.transport.release_lease(lease.token)?;
+                return Ok(None);
+            }
             // A new login can win between listing accounts and taking the lease.
             // Exclude it and try again, unless the pool ignored an exclusion.
             if required.is_some_and(|id| id != &lease.account_id) {
@@ -7389,8 +7510,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }));
     }
 
+    fn accounts_for_launch(&self) -> Result<Vec<AccountRecord>, String> {
+        match self.launch_accounts.borrow().as_ref() {
+            Some(accounts) => Ok(accounts.clone()),
+            None => self.transport.list_accounts(),
+        }
+    }
+
     fn find_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
-        let accounts = self.transport.list_accounts()?;
+        let accounts = self.accounts_for_launch()?;
         accounts
             .into_iter()
             .find(|a| &a.id == id)
@@ -7514,8 +7642,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// The harness whose profile holds the newest copy of Claude conversation `id` of this
     /// session's folder, if any does.
     fn holder_of(&self, id: &str) -> Option<ResumeConversation> {
-        self.transport
-            .list_accounts()
+        self.accounts_for_launch()
             .ok()?
             .into_iter()
             .filter(|account| account.provider == ProviderKind::Claude)
@@ -13089,6 +13216,150 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_survives_a_title_change_but_not_a_turn_that_already_finished() {
+        let (mut active, reader, _, _) = idle_handoff_client();
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        for (bytes, expected) in [
+            (b"\x1b]0;title\x07".as_slice(), Some(42)),
+            (
+                b"\x1b]7501;state=working\x07\x1b]7501;state=idle\x07".as_slice(),
+                None,
+            ),
+        ] {
+            // A read already completed when the reply arrives must be drawn first.
+            reader.send(PtyEvent::Output(bytes.to_vec())).unwrap();
+            let mut host = Vec::new();
+            let result = active
+                .ask_at_limit(&mut host, false, &router, 0, |reply| reply.send(42))
+                .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(host, bytes);
+        }
+    }
+
+    #[test]
+    fn a_late_lease_goes_back_while_keys_and_output_stay_with_the_original() {
+        struct Delayed {
+            store: LocalPoolStore,
+            reader: ScriptedReader,
+            resume: Mutex<mpsc::Receiver<()>>,
+            released: mpsc::Sender<LeaseToken>,
+            terminal: std::thread::ThreadId,
+        }
+
+        impl PoolTransport for Delayed {
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                assert_ne!(self.terminal, std::thread::current().id());
+                self.store.list_accounts()
+            }
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                assert_ne!(self.terminal, std::thread::current().id());
+                let lease = self.store.acquire_lease(req)?;
+                self.reader
+                    .send(PtyEvent::Output(b"\x1b]0;still drawing\x07".to_vec()))
+                    .unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Ok(lease)
+            }
+            fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+                self.store.release_lease(token)?;
+                self.released.send(token).unwrap();
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut active, reader, written, _) = idle_handoff_client();
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let config = RunnerConfig::new(active.provider, dir.path().to_string_lossy());
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account(
+                "claude:next",
+                dir.path(),
+                AccountReadiness::Ready,
+            ))
+            .unwrap();
+        let (resume, wait) = mpsc::channel();
+        let (released, returned) = mpsc::channel();
+        let pool = Delayed {
+            store,
+            reader,
+            resume: Mutex::new(wait),
+            released,
+            terminal: std::thread::current().id(),
+        };
+        let runner = PtySessionRunner::new(config, pool)
+            .with_spawn_customizer(|_, _| panic!("the person canceled the switch"));
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut host = FailingHost(|bytes| {
+            if bytes == b"\x1b]0;still drawing\x07" {
+                router.forward(b"first");
+                router.forward(b" second");
+            }
+            false
+        });
+        let mut rotation = InPlaceRotation::new(None);
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 1,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut None,
+                &mut Vec::new(),
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    startup_retry: false,
+                    input_at_detection: 0,
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Withdrawn);
+        assert_eq!(rotation.phase(), RotationPhase::Running);
+        assert_eq!(written.text(), "first second");
+        assert!(router.has_draft());
+        resume.send(()).unwrap();
+        assert_eq!(
+            returned.recv_timeout(Duration::from_secs(5)).unwrap(),
+            LeaseToken(1)
+        );
+        assert!(runner.transport.store.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
     fn progress_while_the_replacement_asks_for_capabilities_keeps_the_original() {
         struct Reply(Option<Box<dyn FnOnce() + Send>>);
         impl Write for Reply {
@@ -13316,6 +13587,7 @@ mod tests {
                 assert!(router.has_draft());
                 assert_eq!(router.enters(), 0);
             }
+            runner.finish_releases();
             let leases = runner.transport.snapshot().unwrap().leases;
             assert_eq!(
                 current.killed.load(Ordering::Relaxed),
@@ -16196,6 +16468,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let script_str = script.to_string_lossy().into_owned();
 
         let out = BufWriter::default();
+        let terminal = std::thread::current().id();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_acc, mut spec| {
                 spec.program = script_str.clone();
@@ -16203,11 +16476,21 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 spec
             })
             .with_event_callback(move |ev| {
+                // Let the client resume only after the wrapper accepted the reset.
+                if matches!(
+                    ev,
+                    PoolEvent::LimitHit {
+                        resolved_by_reset: true,
+                        ..
+                    }
+                ) {
+                    writeln!(&reset, "restored").unwrap();
+                }
                 events_cb.lock().unwrap().push(ev);
             })
             .with_claim_reset_callback(move |acc| {
+                assert_ne!(terminal, std::thread::current().id());
                 claim_calls_cb.fetch_add(1, Ordering::SeqCst);
-                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: acc.id.clone(),
                     provider: acc.provider,

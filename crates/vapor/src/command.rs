@@ -21,9 +21,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
+use std::time::{Duration, Instant};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetStatus, DispatchRequest, HostId, ProviderKind,
+    ClaimResetStatus, DispatchRequest, HostId, ProviderKind, TaskRecord,
 };
 use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_chooser};
 
@@ -2264,6 +2265,28 @@ async fn run_session_command(
     result
 }
 
+/// The record of the session that this wrapper runs. A daemon that is starting again answers
+/// after a few seconds.
+async fn own_record(client: &VaporClient, id: &str) -> Result<TaskRecord, String> {
+    const PAUSE: Duration = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(500)
+    };
+    let record = client.get_task(id).await;
+    if record.is_ok() {
+        return record;
+    }
+    let (since, mut said) = (Instant::now(), false);
+    while !matches!(client.health().await, Ok(true)) && since.elapsed() < Duration::from_secs(30) {
+        if !std::mem::replace(&mut said, true) {
+            eprintln!("Waiting for the Vapor service.");
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    client.get_task(id).await
+}
+
 async fn run_provider(
     client: VaporClient,
     provider: ProviderKind,
@@ -2297,23 +2320,26 @@ async fn run_provider(
     let mut native_resume = false;
     let mut recoverable = task_id.is_none();
     if let Some(tid) = task_id {
-        // What makes a close final: a pane that Rex opens late, or a second
-        // pane for the same session, starts no client.
-        if let Some(home) = vapor_os::paths::local_client_home()
-            && !vapor_providers::mission_receipts::claim(&home, tid, std::process::id())
-        {
+        use vapor_providers::mission_receipts;
+
+        // An error goes to task_launch_failed. A duplicate pane must leave
+        // the session that won the claim alone.
+        let home = vapor_os::paths::local_client_home()
+            .filter(|path| path.is_absolute())
+            .ok_or("Set HOME to an absolute path before starting this session.")?;
+        let claimed = mission_receipts::try_claim(&home, tid, std::process::id())
+            .map_err(|error| mission_receipts::start_error(&error))?;
+        if !claimed {
             eprintln!("This session was closed or is already running.");
             return Ok(1);
         }
-        let task = client.get_task(tid).await?;
+        let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         config.pin_initial_provider =
             task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
         config.native_auto_review =
             task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
         if let Some(started) = picked_for(&task) {
-            let home = vapor_os::paths::local_client_home()
-                .ok_or("Cannot find the home folder that lists each harness's models.")?;
             config.started = Some((home, started));
         }
         if reopens && !task.resumes_native_conversation() {
@@ -4104,6 +4130,37 @@ mod tests {
         ] {
             assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_waits_for_a_daemon_that_is_starting_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&address, None).unwrap();
+        let record = serde_json::json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+        });
+        let daemon = async {
+            // It goes away in the middle of two requests.
+            for reply in [None, None, Some("{}".to_owned()), Some(record.to_string())] {
+                let mut stream = listener.accept().await.unwrap().0;
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    asked.push(stream.read_u8().await.unwrap());
+                }
+                if let Some(body) = reply {
+                    let length = body.len();
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let ((), task) = tokio::join!(daemon, own_record(&client, "one"));
+        assert_eq!(task.unwrap().prompt, "Look around");
     }
 
     #[test]

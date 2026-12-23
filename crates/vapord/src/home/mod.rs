@@ -6,12 +6,16 @@
 //! Each file here reads one part of the screen and carries out that part's requests. When a
 //! part's data changes, its code calls [`touch`]. The feed then reads every part again and
 //! sends what differs, so no part needs to work out its own changes.
+//!
+//! Only `recent` differs. Nobody tells the daemon when a client writes into its own record, so
+//! each feed looks for itself, and only at the sessions in view.
 
 pub(crate) mod actions;
 mod feed;
 pub(crate) mod missions;
 pub(crate) mod models;
 pub(crate) mod needs;
+mod recent;
 pub(crate) mod sessions;
 pub(crate) mod usage;
 
@@ -27,25 +31,22 @@ use axum::{
 use std::sync::Arc;
 use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Target};
 
-/// Wakes every open feed.
-#[derive(Debug)]
-pub(crate) struct Signal(tokio::sync::watch::Sender<u64>);
-
-impl Default for Signal {
-    fn default() -> Self {
-        Self(tokio::sync::watch::Sender::new(0))
-    }
+/// Wakes every open feed, and knows what each screen has in view.
+#[derive(Debug, Default)]
+pub(crate) struct Signal {
+    wake: tokio::sync::watch::Sender<u64>,
+    looks: recent::Looks,
 }
 
 impl Signal {
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.0.subscribe()
+        self.wake.subscribe()
     }
 }
 
 /// Something on the screen may have changed. It costs nothing while no screen is open.
 pub(crate) fn touch(state: &DaemonState) {
-    state.home_signal().0.send_modify(|n| *n += 1);
+    state.home_signal().wake.send_modify(|n| *n += 1);
 }
 
 /// Reads every part. The feed sets the version.
@@ -91,6 +92,11 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
+    if let HomeRequest::Look { sessions } = &request {
+        // The words go only to the screen that asks.
+        let screen = peer.map(|peer| peer.named_by(&headers));
+        state.home_signal().looks.set(screen, sessions.clone());
+    }
     Json(carry_out(&state, request).await).into_response()
 }
 
@@ -117,7 +123,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::SameClient { on } => usage::set_same_client(state, on).await,
         HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
-        // Nothing reads the sessions' own records so far, so the tiles stay empty.
+        // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
         HomeRequest::Show { from } => crate::rex_link::show(state, from).await,
     };
