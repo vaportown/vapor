@@ -140,11 +140,11 @@ def watch(home, done):
                     now["login " + short(row["id"])] = {"used": (usage.get("weekly") or {}).get("used"), "read": usage.get("observed_at_secs"),
                                                           "ready": row["readiness"], "notes": row.get("facets", {}).get("vapor.at_limit")}
             for lease in pool["leases"]:
-                now[f"lease {lease['session_id'][:4]}"] = {"on": short(lease["account_id"]), "since": lease["acquired_at_secs"], "token": lease["token"]}
+                now[f"lease {lease['session_id'][-4:]}"] = {"on": short(lease["account_id"]), "since": lease["acquired_at_secs"], "token": lease["token"]}
             with sqlite3.connect(home.root / ".local/share/vapor/vapor.db", timeout=1) as store:
                 for (record,) in store.execute("SELECT record_json FROM core_tasks"):
                     task = json.loads(record)
-                    now[f"session {(task.get('session_id') or '')[:4]}"] = {"title": task["title"], "state": task["state"], "on": short(task.get("account_id"))}
+                    now[f"session {task['title'][:4]}"] = {"id": (task.get("session_id") or "")[-4:], "state": task["state"], "on": short(task.get("account_id"))}
             for key in sorted(now.keys() | seen.keys()):
                 if now.get(key) != seen.get(key):
                     home.say(f"{time.time():.2f}", key, json.dumps(now.get(key)))
