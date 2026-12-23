@@ -153,16 +153,20 @@ fn arrows_leave_at_the_ends_and_a_tap_presses_a_row() {
 #[test]
 fn on_a_phone_everything_to_press_has_space_under_it() {
     let narrow = Cx { width: 27, ..WIDE };
+    // Both words of the quality set the same item, and a tap beside them gives it the other one.
+    // So a thumb that misses still does what it meant, and the item counts as one thing.
+    let thing = |tap: &Tap| match Quality::named(&tap.0) {
+        Some(_) => Tap(Quality::NAME.into()),
+        None => tap.clone(),
+    };
     let taps = |line: &Line| {
         let pills = line.left.iter().filter_map(|piece| match piece {
-            Piece::Text { tap, .. } => tap.clone(),
+            Piece::Text { tap, .. } => tap.as_ref(),
             _ => None,
         });
-        line.tap
-            .clone()
-            .into_iter()
-            .chain(pills)
-            .collect::<Vec<_>>()
+        let mut taps: Vec<_> = line.tap.iter().chain(pills).map(thing).collect();
+        taps.dedup();
+        taps
     };
     for (home, things) in [
         // The button adds Claude Code, and so does the first row.
