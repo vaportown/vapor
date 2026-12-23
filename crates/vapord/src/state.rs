@@ -112,7 +112,7 @@ const MAX_SCANNED_PROJECTS: usize = 200;
 /// How long `POST /v1/probe` waits for the usage pass before it answers with what the pool
 /// holds. Shorter than the 45 seconds the apps give the request, so a slow pass is an
 /// answer and not a timeout; the pass goes on, and its readings reach clients as events.
-pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(25);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2812,7 +2812,10 @@ impl DaemonState {
                             ));
                         }
                         updated = ledger.update_account_usage(&account.id, usage);
-                        self.inner.runtime.usage_payers.note(&account.id, payer);
+                        // A limit that a session reached belongs to the account it ran on.
+                        if self.inner.runtime.usage_payers.note(&account.id, payer) {
+                            updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
+                        }
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
                     }
