@@ -23,15 +23,16 @@ fn words(text: &str) -> Token {
 /// The row in this many cells. It is quiet, so that a change in it never holds up an answer.
 pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line {
     let live = home.live(&session.id);
+    if let Some(change) = change(live, home) {
+        return fit::line(vec![change], Vec::new(), width);
+    }
     let (left, right) = match session.state {
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => {
             (vec![words(&doing(session, home, cx))], Vec::new())
         }
-        SessionState::Working => now(session, live, home),
+        SessionState::Working => now(session, live),
         SessionState::Done | SessionState::Closed => {
-            // A pull request goes on, or ends, after the session has stopped.
-            let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
-            let mut left: Vec<_> = pulls.flat_map(|live| told(live, 0)).collect();
+            let mut left = pulls(live);
             if !session.summary.is_empty() {
                 left.push(words(&session.summary));
             }
@@ -46,15 +47,38 @@ pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line 
     fit::line(left, right, width)
 }
 
-/// What the client and the daemon say now. A change of the session itself stands alone.
-fn now(session: &Session, live: &[Live], home: &Home) -> (Vec<Token>, Vec<Token>) {
-    let change = live.iter().find_map(|live| match live {
-        Live::Changing(change) => Some(changing(change, home)),
-        _ => None,
-    });
-    if let Some(change) = change {
-        return (vec![words(&change)], Vec::new());
+/// The same in a tile, which has another row for the summary. So the summary keeps its place
+/// while the words above it change.
+pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> {
+    let live = home.live(&session.id);
+    if let Some(change) = change(live, home) {
+        return Some(fit::line(vec![change], Vec::new(), width));
     }
+    let (left, right) = match session.state {
+        SessionState::Working => now(session, live),
+        SessionState::Done | SessionState::Closed => (pulls(live), Vec::new()),
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => return None,
+    };
+    (!left.is_empty()).then(|| fit::line(left, right, width))
+}
+
+/// A pull request goes on, or ends, after the session has stopped.
+fn pulls(live: &[Live]) -> Vec<Token> {
+    let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
+    pulls.flat_map(|live| told(live, 0)).collect()
+}
+
+/// A change of the session itself stands alone, in every state. One that stopped at a limit still
+/// waits for usage while it moves to another login.
+fn change(live: &[Live], home: &Home) -> Option<Token> {
+    live.iter().find_map(|live| match live {
+        Live::Changing(change) => Some(words(&changing(change, home))),
+        _ => None,
+    })
+}
+
+/// What the client and the daemon say now.
+fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
     let mut left: Vec<Token> = Vec::new();
     let mut right = Vec::new();
     for live in live {

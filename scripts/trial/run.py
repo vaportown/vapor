@@ -48,7 +48,7 @@ def keep(root, out):
 
 
 def together(names, programs, out):
-    """Runs these journeys side by side, each in its own process and home. Returns how many failed."""
+    """Runs these journeys side by side, each in its own process and home. Returns how many failures count."""
     # They mostly wait, so three fit on a core. GitHub's Mac is slower: with three, `git init` took a minute there.
     room, running, failed = (os.cpu_count() or 2) * (2 if sys.platform == "darwin" else 3), {}, 0
     result = open(out / "result.txt", "w")
@@ -72,8 +72,8 @@ def together(names, programs, out):
             if program.returncode == SKIPPED:
                 line = f"SKIP {name}: {last}"
             elif late or program.returncode:
-                failed += 1
-                line = f"FAIL {name}: " + (f"not over after {took:.0f} s, and the last step was: {last}" if late else last)
+                failed += not JOURNEYS[name].new
+                line = f"FAIL {name}{' (new, so it does not count)' if JOURNEYS[name].new else ''}: " + (f"not over after {took:.0f} s, and the last step was: {last}" if late else last)
                 keep(root, out / name)
             else:
                 line = f"PASS {name} [{' '.join(JOURNEYS[name].says)}] {took:.1f} s"

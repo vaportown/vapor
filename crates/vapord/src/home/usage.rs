@@ -375,6 +375,12 @@ pub(crate) async fn manager_room(
     room_for_manager(&rows, state.host_id(), avoid, repairs, now)
 }
 
+/// A login that is signed in and shows no limit is billed for each token.
+fn per_token(row: &AccountRecord) -> bool {
+    let limit = |usage: &UsageSnapshot| usage.five_hour.is_some() || usage.weekly.is_some();
+    row.readiness == AccountReadiness::Ready && !row.usage.as_ref().is_some_and(limit)
+}
+
 fn room_for_manager(
     rows: &[AccountRecord],
     host: &HostId,
@@ -382,22 +388,28 @@ fn room_for_manager(
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    let runs = |row: &&AccountRecord| {
+        let client = model_cache::client(row.provider);
+        crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()
+    };
+    // Nobody presses Enter for a manager's turn. So it costs money only where the person has
+    // no other login for it, not even one that is signed out.
+    let only = rows.iter().filter(runs).all(per_token);
+    let rows = || rows.iter().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
         manager_model(client, repairs)
             .map_or(Room::NoLogin, |model| model_cache::room(row, model, now))
     };
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
-    let first = rows
-        .iter()
+    let first = rows()
         .filter(|row| crate::trail::local_ready(row, host, now) && room(row) == Room::Ready)
         .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
         None => {
-            let first = rows
-                .iter()
+            let first = rows()
                 .filter_map(|row| room_again(row, room(row), now))
                 .min();
             let known = first.filter(|(_, is_a_guess)| !is_a_guess);
@@ -755,6 +767,37 @@ mod tests {
         assert_eq!(room(&[full.clone(), later], &[]), free);
         let until = Some(NOW + 200_000);
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
+    }
+
+    // [missions.wait] A login that has never shown a limit is billed for each token.
+    #[test]
+    fn a_manager_leaves_a_login_without_a_limit_to_the_person() {
+        // Claude Code says that such a login has no limits. Codex answers without any.
+        let mut silent = login("silent", 0, 0);
+        silent.usage = None;
+        let mut bare = login("bare", 0, 0);
+        bare.usage.as_mut().unwrap().weekly = None;
+        let paid = [silent, bare];
+        let with = |other| [&paid[..], &[other]].concat();
+
+        let full = login("full", 0, 500);
+        let until = Some(NOW + 500);
+        assert_eq!(room(&with(full), &[]), ManagerRoom::Empty { until });
+        let last = login("last", 900, 90_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&with(last), &[]), reserve);
+        let mut out = login("out", 0, 0);
+        (out.usage, out.readiness) = (None, AccountReadiness::SignedOut);
+        assert_eq!(room(&with(out), &[]), ManagerRoom::Empty { until: None });
+        // Without another login that could, the mission runs on what the person has.
+        let mut other = login("other", 900, 90_000);
+        other.provider = ProviderKind::Antigravity;
+        let mut away = login("away", 900, 90_000);
+        away.host_id = Some(HostId("another Mac".into()));
+        for only in paid {
+            let free = ManagerRoom::Free(only.id.clone());
+            assert_eq!(room(&[only, other.clone(), away.clone()], &[]), free);
+        }
     }
 
     /// A session of Claude Code that may move to another client asks for a login.

@@ -117,6 +117,7 @@ impl Sessions {
             Some(line) => line.rows(Tone::Dim, width, 2),
             None => tiles::subtitle(session, home, cx, 2, Tone::Dim),
         };
+        let about = about.into_iter().map(tiles::row).collect();
         tiles::low(session, title, about, home, cx)
     }
 

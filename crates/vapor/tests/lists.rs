@@ -72,6 +72,92 @@ fn known(path: &str) -> Value {
     }
 }
 
+fn harness_add(home: &std::path::Path, daemon: String) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("VAPOR_DAEMON_URL", daemon)
+        .env("VAPOR_AUTH_TOKEN", "fixture")
+        .current_dir(home)
+        .args(["harness", "add", "--provider", "claude"])
+        .args(["--email", "dev@example.org", "--config-dir"])
+        .arg(home);
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_the_same_login_offline_changes_only_an_explicit_label() {
+    let home = tempfile::tempdir().unwrap();
+    let add = |args: &[&str]| {
+        let daemon = format!("unix://{}/absent.sock", home.path().display());
+        let out = harness_add(home.path(), daemon)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(add(&["--label", "First"]).contains("Added harness"));
+    let pool = client::LocalPoolStore::open(home.path().join(".config/vapor/pool.json")).unwrap();
+    let first = pool.snapshot().unwrap().accounts.remove(0);
+    let mut held = pool.hold_account(&first.id, "Review".into()).unwrap();
+    let renamed = add(&["--label", "Work"]);
+    assert!(
+        renamed.contains("already") && renamed.contains("Work"),
+        "{renamed}"
+    );
+    assert!(!renamed.contains("Added harness"));
+    held.label = "Work".into();
+    assert_eq!(pool.snapshot().unwrap().accounts, [held]);
+    assert_eq!(add(&[]), renamed);
+    let named = add(&["--id", &first.id.0, "--label", "Office"]);
+    assert!(
+        named.contains("already") && named.contains("Office"),
+        "{named}"
+    );
+    assert_eq!(add(&["--id", &first.id.0]), named);
+    assert_eq!(pool.snapshot().unwrap().accounts.len(), 1);
+}
+
+#[test]
+fn harness_add_reports_the_daemons_result_and_prints_the_saved_id_safely() {
+    let home = tempfile::tempdir().unwrap();
+    for (status, words) in [
+        (201, "Added harness"),
+        (200, "already"),
+        (405, "vapor daemon restart"),
+    ] {
+        let at = stand_in::serve(move |asked| {
+            assert_eq!(
+                asked.what,
+                "POST /v1/accounts/add?allocate=true&relabel=true"
+            );
+            let mut row: Value = serde_json::from_slice(&asked.body).unwrap();
+            assert_eq!(row["label"], "Work");
+            row["id"] = "claude:saved\nname".into();
+            asked.answer(status, &row.to_string());
+        });
+        let out = harness_add(home.path(), format!("http://{at}"))
+            .args(["--label", "Work"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.success(), status < 400, "{said}");
+        assert!(said.contains(words), "{said}");
+        if out.status.success() {
+            assert!(
+                said.contains("claude:saved name") && said.contains("Work"),
+                "{said}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_folders_name_is_printed_as_text_in_its_own_row() {
     let home = tempfile::tempdir().unwrap();
