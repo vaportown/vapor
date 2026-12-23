@@ -1184,7 +1184,7 @@ fn what_another_screen_puts_off_comes_last_here_too() {
     assert_eq!(ids(&queue, &other), ["name", "keys", "store"]);
 }
 
-// [approvals.person]
+// [approvals.person] [queue.person-answers]
 #[test]
 fn a_risky_request_has_no_answer_one_key_away() {
     let risky = Need {
