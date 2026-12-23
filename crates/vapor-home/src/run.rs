@@ -1511,6 +1511,36 @@ mod tests {
         assert!(prompt::resume(&saved.parts["prompt"]).is_none());
     }
 
+    // [prompt.voice]
+    #[test]
+    fn what_was_only_said_is_saved_like_what_was_typed() {
+        let voice = Voice::pretend();
+        let prompt = Prompt::default().with_voice(voice.clone(), true);
+        let mut screen = Screen::new(screen::with_prompt(prompt), None, None);
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        let mut edits = Edits {
+            at: 0,
+            active: false,
+        };
+        let f2 = crate::view::Key::plain(crate::view::Code::F2);
+        screen.input(Input::Key(f2), 500);
+        voice.say(r#"{"is":"listening"}"#);
+        assert!(!edits.learned(&mut screen, 600), "nobody has said anything");
+        voice.say(r#"{"is":"words","text":"Fix it."}"#);
+        assert!(edits.learned(&mut screen, 700));
+        assert!(edits.active);
+
+        // The pane closes in the middle of a sentence.
+        let at = edits.at;
+        voice.say(r#"{"is":"draft","text":"then test"}"#);
+        edits.hush(&mut screen);
+        assert!(edits.at > at);
+        let last = edits.save(screen.save(None), None);
+        let text = &last.screen.parts["prompt"]["field"]["text"];
+        assert_eq!(text, "Fix it. then test");
+    }
+
     // [screen.letters]
     #[test]
     fn a_bracket_after_the_escape_key_shows_without_another_key() {
