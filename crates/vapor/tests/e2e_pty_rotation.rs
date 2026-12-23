@@ -13274,6 +13274,99 @@ sleep 30
     }
 
     // [limit.switch]
+    /// With `/resume` a person opens a conversation inside Claude Code that stopped at a limit,
+    /// maybe a minute ago in another pane. Nobody has asked this login for anything there, so the
+    /// old refusal says nothing about it.
+    fn real_pty_claude_stays_when_a_refused_conversation_is_opened_inside_it() {
+        let mut left = Vec::new();
+        for in_file in [false, true] {
+            let dir = unique_temp_dir("claude-resume-inside");
+            let cwd = dir.to_string_lossy().into_owned();
+            let ids = ["1", "2"].map(|n| format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{n}"));
+            let store = LocalPoolStore::in_memory();
+            for login in ["a", "b"] {
+                let profile = dir.join(login);
+                fs::create_dir_all(profile.join("sessions")).unwrap();
+                fs::create_dir_all(profile.join("projects").join(slug_for_cwd(&cwd))).unwrap();
+                let id = format!("claude:{login}");
+                let account = make_claude_account(&id, login, &profile);
+                store.upsert_account(account).unwrap();
+            }
+            let frames = [samples::CLAUDE_IDLE, samples::CLAUDE_LIMIT_HISTORY];
+            let frames = [0, 1].map(|n| frame_file(&dir, &format!("frame-{n}"), frames[n]));
+            let opens = [0, 1].map(|n| {
+                format!(
+                    "printf '{{\"pid\":%s,\"cwd\":\"{cwd}\",\"sessionId\":\"{}\",\"status\":\"idle\"}}' \
+                     $$ > \"$CLAUDE_CONFIG_DIR/sessions/$$.json\"\ncat '{}'\nIFS= read -r line\n",
+                    ids[n], frames[n]
+                )
+            });
+            let refused = if in_file {
+                format!(
+                    "printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"sessionId\":\"{id}\",\
+                     \"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":\
+                     \"usage_limit_reached\",\"message\":{{\"model\":\"<synthetic>\",\"content\":\
+                     \"You have reached a usage limit.\"}}}}\\n' \"$({STAMP})\" \
+                     > \"$CLAUDE_CONFIG_DIR/projects/{}/{id}.jsonl\"\nsleep 0.1\n",
+                    slug_for_cwd(&cwd),
+                    id = ids[1]
+                )
+            } else {
+                String::new()
+            };
+            let client = dir.join("client.sh");
+            write_executable_script(
+                &client,
+                &format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncase \"$CLAUDE_CONFIG_DIR\" in */a) ;;\n\
+                     *) cat '{}'; IFS= read -r line; exit 3;; esac\n{}[ \"$line\" = /resume ] || exit 4\n{refused}{}\
+                     [ \"$line\" = bye ] || exit 5\n",
+                    frames[0], opens[0], opens[1]
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            // A prompt on the command line keeps Vapor from naming the conversation.
+            config.extra_args = vec!["Fix the pricing table on phones".into()];
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let (tx, typed) = mpsc::channel();
+            let (tell, told) = mpsc::channel::<Option<String>>();
+            let person = std::thread::spawn(move || {
+                let mut told = told.iter().flatten();
+                let opened = told.next();
+                tx.send(b"/resume\r".to_vec()).unwrap();
+                let then = told.next();
+                // Long enough for a move to begin.
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = tx.send(b"bye\r".to_vec());
+                [opened, then]
+            });
+            let (events, sink) = event_log();
+            let screen = SharedBuf::default();
+            let outcome = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .with_spawn_callback(move |_, _, _, native| {
+                    let _ = tell.send(native.map(str::to_owned));
+                })
+                .with_report_callback(move |event, _| sink(event))
+                .run_with_writer(screen.clone(), Some(typed))
+                .unwrap();
+            assert_eq!(person.join().unwrap(), ids.map(Some));
+            let limit = |event: &PoolEvent| matches!(event, PoolEvent::LimitHit { .. });
+            let refused = events.lock().unwrap().iter().any(limit);
+            if refused || outcome.exit_code != 0 || outcome.swap_epoch != SwapEpoch(0) {
+                let screen = screen.as_string();
+                left.push(format!(
+                    "in the file: {in_file}, limit: {refused}\n{screen}"
+                ));
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
+
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. The conversation began in another folder. At each limit the next login
     /// opens the same conversation in that folder, with the message that waited in the first
@@ -15375,6 +15468,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
+        real_pty_claude_stays_when_a_refused_conversation_is_opened_inside_it,
         real_pty_codex_goes_on_in_the_same_conversation_on_each_login,
         real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
         real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same,

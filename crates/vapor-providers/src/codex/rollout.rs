@@ -349,7 +349,7 @@ fn open(file: &Path) -> io::Result<Option<File>> {
             (Ok(file), _) => return Ok(Some(file)),
             (Err(err), _) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             (Err(_), Some(wait)) => std::thread::sleep(Duration::from_millis(wait)),
-            (Err(err), None) => return Err(err),
+            (Err(_), None) => return Ok(None),
         }
     }
 }
