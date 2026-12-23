@@ -117,7 +117,7 @@ def out(o):
 
 MODELS = {
     "claude": {"default": "claude-opus-5-6", "fable": "claude-fable-5-2", "opus": "claude-opus-5-6[1m]", "sonnet": "claude-sonnet-5-6", **LOGIN.get("models", {})},
-    "codex": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-terra"],
+    "codex": LOGIN.get("offers", ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-terra"]),
     "agy": ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"],
 }
 EFFORT = next((a.split("=", 1)[1].strip(chr(34)) for a in sys.argv if a.startswith("model_reasoning_effort=")), "high")
@@ -435,7 +435,7 @@ class Client:
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
-        self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.2-astra", "agy": "gemini-4-carbon-medium"}[NAME])
+        self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.3-astra", "agy": "gemini-4-carbon-medium"}[NAME])
 
     def arguments(self):
         """The prompt, the conversation's ID, and whether it goes on from before."""
