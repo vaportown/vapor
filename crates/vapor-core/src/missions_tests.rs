@@ -637,7 +637,7 @@ fn the_person_can_answer_with_a_pause() {
 }
 
 #[test]
-fn the_manager_cannot_replace_a_control_question() {
+fn the_manager_cannot_replace_or_withdraw_vapors_questions() {
     let mut bed = Bed::checked();
     for key in [GROUP, FAILING, "failure/w1", "failure/chat"] {
         let ask = Act::Ask {
@@ -646,8 +646,11 @@ fn the_manager_cannot_replace_a_control_question() {
             choices: vec![RESUME_ALL.into(), PAUSE.into()],
         };
         assert!(bed.act(Author::Manager, ask).is_err());
+        let withdraw = Act::Withdraw { key: key.into() };
+        assert!(bed.act(Author::Manager, withdraw).is_err());
     }
     assert!(bed.asks.is_empty());
+    assert!(bed.withdrawn.is_empty());
 }
 
 #[test]

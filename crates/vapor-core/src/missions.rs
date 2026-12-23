@@ -1813,14 +1813,17 @@ impl<'a> Work<'a> {
                     self.line(by.clone(), EntryKind::Decision, text, its);
                 }
             }
+            // Only the rules that asked these questions can take them back.
+            Act::Ask { key, .. } | Act::Withdraw { key }
+                if key == FAILING || key == GROUP || key.starts_with(SESSION_FAILURE) =>
+            {
+                return Err(format!("Use another key than {key}."));
+            }
             Act::Ask {
                 key,
                 question,
                 choices,
             } => {
-                if key == FAILING || key == GROUP || key.starts_with(SESSION_FAILURE) {
-                    return Err(format!("Use another key than {key}."));
-                }
                 self.step.asks.push(Question {
                     key: key.clone(),
                     question: question.clone(),
