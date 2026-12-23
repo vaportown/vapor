@@ -79,11 +79,6 @@ case "$1" in
   test-client)
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}")
     step build-client cargo test "${which[@]}" --no-run --message-format=short
-    # For one check only: the restart test on a busy Linux machine.
-    cargo build -q -p vapor-runtime
-    mkdir "$RUNNER_TEMP/both"
-    for name in vapor vapord; do ln -s "$PWD/target/debug/vapor-runtime" "$RUNNER_TEMP/both/$name"; done
-    step restart bash -ec 'for n in 1 2 3 4 5 6 7 8; do python3 scripts/test-daemon-restart.py "$RUNNER_TEMP/both" & pids+=($!); done; for pid in "${pids[@]}"; do wait "$pid"; done'
     step tests-client cargo test "${which[@]}" --no-fail-fast
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look"

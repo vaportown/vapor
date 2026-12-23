@@ -59,7 +59,7 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 ## Update
 
-Run `vapor update --check` to inspect the available release. Run `vapor update` to review the update or `vapor update --rollback` to return to a retained version. If a package manager owns the installation, follow the instructions it reports.
+Run `vapor update --check` to inspect the available release. Run `vapor update` to review the update or `vapor update --rollback` to return to a retained version. Your sessions keep running while `vapord` restarts. If a package manager owns the installation, follow the instructions it reports.
 
 ## Build from source
 
