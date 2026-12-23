@@ -1458,10 +1458,12 @@ impl LivePty {
         let mut answerer = self.adds.swap_remove(at);
         let quiet = now.duration_since(self.last_output);
         let typed = selection.is_some_and(|seen| seen.generation != 0 || !seen.current());
-        if let Some(key) = answerer.observe(now, Some(&question), quiet, typed, &self.modes)
-            && !matches!(self.send_launch_key(key, selection), Ok(true))
-        {
-            answerer.key_withheld();
+        if let Some(key) = answerer.observe(now, Some(&question), quiet, typed, &self.modes) {
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => answerer.key_deferred_for_output(),
+                LaunchKey::Withheld => answerer.key_withheld(),
+            }
         }
         let answering = answerer.answering(now);
         self.adds.push(answerer);
