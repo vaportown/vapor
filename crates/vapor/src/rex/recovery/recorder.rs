@@ -227,7 +227,8 @@ impl Recorder {
 
 /// Keeps the record of the session. It goes when the session ended in order. In every other case
 /// the daemon opens the session again from it, unless the person closed the pane. When a newer
-/// one can't be written, for example on a full disk, the last one stays.
+/// one can't be written, for example on a full disk, the last one stays, unless the person has
+/// switched Vapor's approvals off since.
 fn record(
     mut owner: Owner,
     store: Recovery,
@@ -292,6 +293,10 @@ fn record(
         if store.save(&next).is_err() {
             if store.revoked(&next.generation) {
                 break;
+            }
+            let wider = |last: &mut Checkpoint| !state.approved && last.options != next.options;
+            if last.take_if(wider).is_some() {
+                clear(&store, &owner.session);
             }
             unwritten = (unwritten * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
             continue;
@@ -373,6 +378,7 @@ mod tests {
             ("nobody can read the client's conversation", true),
             ("a signal ends the client and the wrapper", true),
             ("the disk is full, and the wrapper fails", true),
+            ("approvals end on a full disk, and the wrapper fails", false),
             ("recovery is off, and the wrapper fails", false),
             ("the person ends the client", false),
         ] {
@@ -428,6 +434,14 @@ mod tests {
             } else if case.starts_with("recovery is off") {
                 store.configure(None).unwrap();
                 earlier("session-earlier");
+            } else if case.starts_with("approvals end") {
+                let approved = Activity {
+                    working: false,
+                    approved: true,
+                };
+                tx.send(Change::Activity(approved)).unwrap();
+                assert!(ready.recv().is_ok(), "{case}");
+                earlier(&"x".repeat(20_000));
             } else if case.starts_with("the disk") {
                 // A record is never this long, so it fails as on a full disk. The next one fits.
                 earlier(&"x".repeat(20_000));
