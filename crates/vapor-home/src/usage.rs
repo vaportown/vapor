@@ -422,7 +422,8 @@ fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
         }
         None => {
             let says = Line::new("", vec![arrow, Piece::new(Tone::Dim, short)]);
-            [vec![says], in_rows(vec![pill], room, cx)].concat()
+            let thumbs = cx.narrow() && cx.room.is_none();
+            [vec![says], in_rows(vec![pill], room, thumbs)].concat()
         }
     }
 }
