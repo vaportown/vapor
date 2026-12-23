@@ -10,6 +10,7 @@ use crate::grid::Safe;
 use crate::pictures::{Image, SOLID};
 use crate::theme::{Look, Paper, Rgb};
 use crate::view::{Cx, Line, Piece, Tone};
+use std::ops::Range;
 use std::sync::Arc;
 use vapor_core::usage_outlook::curves::{DAY_AHEAD, DAY_BACK, WEEK_AHEAD, WEEK_BACK};
 use vapor_proto::home::{Curve, Login, Secs};
@@ -236,6 +237,7 @@ impl Slice {
             high: usize::from(cell.1),
             above: high * f32::from(self.row),
             pixels: vec![0; wide as usize * usize::from(cell.1)],
+            kept: (0..0, 0..0),
         };
         if let Some(end) = past.last() {
             let mut tops = vec![f32::INFINITY; sheet.wide];
@@ -252,10 +254,21 @@ impl Slice {
                 if under { solid(WASH) } else { old }
             });
         }
+        // The number stands in front of the lines. A thin one begins after it, because the bit
+        // before it would look like a minus.
+        let mut after = 0.0;
+        if let Some((at, words)) = self.label() {
+            let cells = [usize::from(at), usize::from(at) + words.len()];
+            let [from, to] = cells.map(|cells| cells * usize::from(cell.0));
+            // As high as the digits, so that the line below or above them stays whole.
+            let [top, end] = [0.15, 0.82].map(|share| (share * high).round() as usize);
+            sheet.kept = (from..to, top..end);
+            after = to as f32 + f32::from(cell.0) / 2.0;
+        }
         let hair = (high / 18.0).round().max(1.0);
         for left in self.form.lines() {
             let top = (spot((0.0, *left)).1 - hair / 2.0).round();
-            sheet.each((0.0, wide), (top, top + hair), |_, _, old| {
+            sheet.each((after, wide), (top, top + hair), |_, _, old| {
                 old.max(solid(HAIR))
             });
         }
@@ -366,6 +379,8 @@ struct Sheet {
     high: usize,
     above: f32,
     pixels: Vec<u8>,
+    /// Columns and rows that stay as they are.
+    kept: (Range<usize>, Range<usize>),
 }
 
 impl Sheet {
@@ -384,8 +399,11 @@ impl Sheet {
         for y in within(top - self.above, end - self.above, self.high) {
             let row = &mut self.pixels[y * self.wide..][cols.clone()];
             let center = y as f32 + 0.5 + self.above;
+            let kept = self.kept.1.contains(&y);
             for (x, pixel) in cols.clone().zip(row) {
-                *pixel = change(x as f32 + 0.5, center, *pixel);
+                if !(kept && self.kept.0.contains(&x)) {
+                    *pixel = change(x as f32 + 0.5, center, *pixel);
+                }
             }
         }
     }
