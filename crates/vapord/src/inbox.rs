@@ -623,8 +623,12 @@ impl DaemonState {
         if let Some(id) = record_id.as_deref() {
             crate::notifications_v2::reset_asks(self, &db, id).map_err(io::Error::other)?;
         }
-        db.inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
-            .map_err(io::Error::other)
+        let retired = db
+            .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
+            .map_err(io::Error::other)?;
+        // The session's line leaves the pull requests of the conversation before.
+        self.landing_notes().bump_changed();
+        Ok(retired)
     }
 }
 
