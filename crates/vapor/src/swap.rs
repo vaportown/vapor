@@ -15865,10 +15865,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.primer = false;
             config.started = Some((
                 dir.path().to_owned(),
-                Started {
-                    family,
-                    effort: None,
-                },
+                Started::new(family, None),
             ));
             config.initial_prompt = Some("--model=astra".into());
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
@@ -15925,10 +15922,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.started = family.map(|family| {
                 (
                     dir.path().to_owned(),
-                    Started {
-                        family,
-                        effort: None,
-                    },
+                    Started::new(family, None),
                 )
             });
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
@@ -15952,10 +15946,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
             config.started = Some((
                 dir.path().into(),
-                Started {
-                    family,
-                    effort: Some(level),
-                },
+                Started::new(family, Some(level)),
             ));
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             let model = format!("claude-{}-5-6", family.name().to_lowercase());
@@ -16003,10 +15994,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let mut config = RunnerConfig::new(login.provider, "/work");
             config.started = Some((
                 dir.path().into(),
-                Started {
-                    family: Family::Opus,
-                    effort: Some(Effort::Max),
-                },
+                Started::new(Family::Opus, Some(Effort::Max)),
             ));
             config.resume = Some(ResumeConversation {
                 id: id.into(),
@@ -16045,10 +16033,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture");
             config.started = Some((
                 dir.path().to_path_buf(),
-                Started {
-                    family,
-                    effort: None,
-                },
+                Started::new(family, None),
             ));
             PtySessionRunner::new(config, LocalPoolStore::in_memory())
         };
@@ -16585,7 +16570,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     let mut config = RunnerConfig::new(account.provider, "/fixture/project");
                     config.approvals.mode = crate::approvals::ApprovalMode::Auto;
                     config.native_auto_review = review;
-                    config.started = Some((home.path().into(), Started { family, effort }));
+                    config.started = Some((home.path().into(), Started::new(family, effort)));
                     config.initial_prompt = Some("Write the report".into());
                     let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
                     let argv = runner.build_spawn_spec(account, true).unwrap().argv;
@@ -17102,10 +17087,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         config.primer = false;
         config.started = Some((
             home.to_owned(),
-            vapor_proto::dispatch::Started {
-                family,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(family, None),
         ));
         config
     }
@@ -17499,10 +17481,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         config.primer = false;
         config.started = Some((
             dir.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: vapor_proto::home::Family::Opus,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
         ));
         let replied = |runner: &PtySessionRunner<LocalPoolStore>,
                        (login, record): &(AccountRecord, PathBuf),
@@ -17789,10 +17768,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let mut config = RunnerConfig::new(ProviderKind::Claude, home.path().to_string_lossy());
         config.started = Some((
             home.path().to_owned(),
-            Started {
-                family: Family::Opus,
-                effort: None,
-            },
+            Started::new(Family::Opus, None),
         ));
         let request = AcquireLeaseRequest {
             session_id: config.session_id.clone(),
@@ -18133,10 +18109,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
         config.started = Some((
             dir.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: Family::Sonnet,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(Family::Sonnet, None),
         ));
         let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
         let switched = ["--model", "claude-opus-5-6"].map(String::from);

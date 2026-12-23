@@ -564,10 +564,7 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Claude, "/");
         config.started = Some((
             "/".into(),
-            vapor_proto::dispatch::Started {
-                family: vapor_proto::home::Family::Fable,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Fable, None),
         ));
         config.approvals.mode = ApprovalMode::Auto;
         config.auto_approve_folder = true;

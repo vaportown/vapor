@@ -772,7 +772,7 @@ mod tests {
             reason: String::new(),
         };
         let takes = |family, effort| {
-            let groups = lists.takes(logins.iter(), &Started { family, effort }, 1);
+            let groups = lists.takes(logins.iter(), &Started::new(family, effort), 1);
             let name = |login: &AccountId| login.0.replace("claude:", "");
             let words = |group: &Vec<AccountId>| {
                 let names: Vec<_> = group.iter().map(name).collect();

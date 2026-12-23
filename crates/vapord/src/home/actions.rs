@@ -359,10 +359,7 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
         return Err(No::new(Refusal::Failed, "Type a prompt first."));
     }
     check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
-    let started = Started {
-        family: new.family,
-        effort: new.effort,
-    };
+    let started = Started::new(new.family, new.effort);
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));

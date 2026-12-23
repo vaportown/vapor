@@ -121,6 +121,10 @@ impl Family {
 }
 
 /// How long a model thinks, from least to most. No model offers every level.
+///
+/// `Persistent` and `Ultra` are no steps, although Codex keeps them in the same place: the first
+/// leaves a turn open, and the second lets the agent split its work among others. Nothing that
+/// raises, lowers, or compares levels may land on them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
@@ -155,6 +159,10 @@ impl Effort {
             Self::Ultra => "ultra",
         }
     }
+
+    pub const fn is_step(self) -> bool {
+        !matches!(self, Self::Persistent | Self::Ultra)
+    }
 }
 
 /// What a prompt starts.
@@ -173,6 +181,9 @@ pub struct Choice {
     /// Absent when the model sets its own effort, and for a mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// The agent splits large tasks among others without being asked. Only for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultra: bool,
     /// An absolute path. Absent means the folder used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
@@ -233,10 +244,13 @@ pub struct ModelRow {
 pub struct Choices {
     /// What Enter does with nothing chosen.
     pub default: Choice,
-    /// The model that a client's name picks.
+    /// The models that the person saved for a client's name. For the others Vapor chooses.
     pub models: Vec<Family>,
-    /// The effort that each model starts with, where it differs from the client's own.
+    /// The levels that the person saved. The other models start at the level of `quality`.
     pub efforts: Vec<(Family, Effort)>,
+    /// What Vapor starts where the person saved nothing.
+    #[serde(default)]
+    pub quality: Quality,
     /// The latest different choices, newest first.
     pub recent: Vec<Choice>,
     /// Folders to offer, most recently used first.
@@ -868,11 +882,13 @@ impl Home {
             choices: Choices {
                 default: Choice {
                     target: Target::Model(Family::Opus),
-                    effort: Some(Effort::High),
+                    effort: Some(Effort::Max),
+                    ultra: false,
                     folder: None,
                 },
-                models: vec![Family::Opus, Family::Sol, Family::Neon, Family::DeepSeek],
+                models: Vec::new(),
                 efforts: Vec::new(),
+                quality: Quality::Best,
                 recent: Vec::new(),
                 folders: Vec::new(),
                 typed: None,
@@ -1270,6 +1286,7 @@ mod tests {
             choice: Choice {
                 target: Target::Model(Family::DeepSeek),
                 effort: None,
+                ultra: false,
                 folder: Some("/src/api".into()),
             },
         };

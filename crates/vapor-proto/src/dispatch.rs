@@ -199,19 +199,57 @@ pub fn usable_launch_id(id: &str) -> bool {
     !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
 }
 
-/// The model a session was started with. A session that a person started in a terminal has none.
+/// What a session is meant to run. Only the person changes it.
+///
+/// A login that can't offer this runs something else for a while, and [`Launched`] says what.
+/// This stays as it is, so the way back leads to the same model at the same level.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Started {
     pub family: Family,
+    /// A step from low to max. Absent when nobody chose one, or when the model sets its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Whether the agent splits large tasks among others without being asked. Absent when
+    /// nobody chose, and then it doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra: Option<bool>,
+    /// The person told Codex to keep the turn open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
+    /// The exact release, only when the person typed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 impl Started {
     pub const FACET: &str = "vapor.choice";
 
+    /// Codex keeps two switches among its levels. Here they become switches.
+    pub fn new(family: Family, effort: Option<Effort>) -> Self {
+        Self {
+            family,
+            effort: match effort {
+                Some(Effort::Ultra) => Some(Effort::Max),
+                step => step.filter(|e| e.is_step()),
+            },
+            ultra: (effort == Some(Effort::Ultra)).then_some(true),
+            persistent: effort == Some(Effort::Persistent),
+            release: None,
+        }
+    }
+
     pub fn of(task: &crate::TaskRecord) -> Option<Self> {
         serde_json::from_value(task.facets.get(Self::FACET)?.clone()).ok()
+    }
+
+    /// The word that stands where the client keeps its levels. In Codex a switch takes the
+    /// place of the level.
+    pub fn word(&self) -> Option<Effort> {
+        match self.family.client() {
+            crate::home::Client::Codex if self.persistent => Some(Effort::Persistent),
+            crate::home::Client::Codex if self.ultra == Some(true) => Some(Effort::Ultra),
+            _ => self.effort,
+        }
     }
 }
 

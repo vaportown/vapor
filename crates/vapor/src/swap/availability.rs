@@ -779,10 +779,7 @@ mod tests {
         runner.config.use_settings(reader, initial);
         runner.config.started = Some((
             home.path().into(),
-            vapor_proto::dispatch::Started {
-                family: vapor_proto::home::Family::Opus,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
         ));
         let mut current = account("claude:a");
         current.provider = ProviderKind::Claude;

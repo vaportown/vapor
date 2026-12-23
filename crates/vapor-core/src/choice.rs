@@ -7,53 +7,49 @@
 //! never promises something else.
 
 use crate::mission_routing::release_parts;
+use crate::strength;
 use vapor_proto::home::{Choice, Choices, Client, Effort, Family, Target};
 
-/// Every model starts here until the person makes another level its default.
-pub const USUAL: Effort = Effort::High;
 /// More than the board shows, because some of them may be the default or gone by then.
 const RECENT: usize = 8;
 pub const FOLDERS: usize = 40;
 
 /// The level that a model runs at when the person wants `want`: that one, or the next lower
-/// one that it offers. A model that offers no levels sets its own.
+/// one that it offers. A model that offers no levels sets its own. `persistent` is no level,
+/// so only its own name leads there.
 pub fn fit(offered: &[Effort], want: Effort) -> Option<Effort> {
-    let lower = offered.iter().filter(|e| **e <= want).max();
-    lower.or_else(|| offered.iter().min()).copied()
+    if want == Effort::Persistent && offered.contains(&want) {
+        return Some(want);
+    }
+    strength::level(want, offered)
 }
 
-/// One level up, and from the highest back to the lowest.
-pub fn raise(offered: &[Effort], from: Effort) -> Option<Effort> {
-    let higher = offered.iter().filter(|e| **e > from).min();
-    higher.or_else(|| offered.iter().min()).copied()
+/// The level that the person saved for a model.
+pub fn saved_level(choices: &Choices, family: Family) -> Option<Effort> {
+    let default = Some(&choices.default).filter(|c| c.target == Target::Model(family));
+    let own = || choices.efforts.iter().find(|(f, _)| *f == family);
+    default
+        .and_then(|c| c.effort)
+        .or_else(|| own().map(|(_, effort)| *effort))
 }
 
 /// The level that a model starts with until the person picks one.
 pub fn usual(choices: &Choices, family: Family) -> Effort {
-    let default = &choices.default;
-    if default.target == Target::Model(family)
-        && let Some(effort) = default.effort
-    {
-        return effort;
-    }
-    let own = choices.efforts.iter().find(|(f, _)| *f == family);
-    own.map_or(USUAL, |(_, effort)| *effort)
+    saved_level(choices, family)
+        .unwrap_or_else(|| strength::usual(family.client(), choices.quality))
 }
 
-/// The model that a client's name picks.
+/// The model that a client's name picks. OpenCode's cost money for each request, so one of them
+/// starts only when the person names the client.
 pub fn first_model(choices: &Choices, client: Client) -> Family {
     let chosen = choices.models.iter().find(|f| f.client() == client);
-    chosen.copied().unwrap_or(match client {
-        Client::Claude => Family::Opus,
-        Client::Codex => Family::Sol,
-        Client::Antigravity => Family::Neon,
-        Client::OpenCode => Family::DeepSeek,
-    })
+    let first = chosen.or(strength::models(client).first());
+    first.copied().unwrap_or(Family::DeepSeek)
 }
 
-/// The same model or mission at the same level. The folder doesn't count.
+/// The same model or mission at the same level, with the same switch. The folder doesn't count.
 pub fn same(a: &Choice, b: &Choice) -> bool {
-    a.target == b.target && a.effort == b.effort
+    a.target == b.target && a.effort == b.effort && a.ultra == b.ultra
 }
 
 /// Makes a choice the default: its client, its model for that client, and its effort for
@@ -80,10 +76,8 @@ pub fn make_default(choices: &mut Choices, choice: &Choice) {
 
 fn set_effort(choices: &mut Choices, family: Family, effort: Effort) {
     choices.efforts.retain(|(f, _)| *f != family);
-    if effort != USUAL {
-        choices.efforts.push((family, effort));
-        choices.efforts.sort_unstable();
-    }
+    choices.efforts.push((family, effort));
+    choices.efforts.sort_unstable();
 }
 
 /// Puts what was started at the front of the recent choices, and its folder at the front of
@@ -128,11 +122,13 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use vapor_proto::home::Home;
+    use vapor_proto::settings::Quality;
 
     fn model(family: Family, effort: Effort) -> Choice {
         Choice {
             target: Target::Model(family),
             effort: Some(effort),
+            ultra: false,
             folder: None,
         }
     }
@@ -141,49 +137,58 @@ mod tests {
     fn a_level_the_model_lacks_becomes_the_next_lower_one() {
         use Effort::*;
         let opus = [Low, Medium, High, Xhigh, Max];
-        assert_eq!(fit(&opus, Ultra), Some(Max));
+        let astra = [Low, Medium, High, Xhigh, Persistent, Max, Ultra];
         assert_eq!(fit(&opus, Persistent), Some(Xhigh));
-        assert_eq!(fit(&opus, Medium), Some(Medium));
-        assert_eq!(fit(&[Medium, High], Low), Some(Medium), "nothing is lower");
+        assert_eq!(fit(&astra, Persistent), Some(Persistent), "its own name");
+        assert_eq!(fit(&[Low, Persistent, Ultra], High), Some(Low));
         assert_eq!(fit(&[], High), None, "the model sets its own");
     }
 
     #[test]
-    fn raising_goes_through_every_level_and_wraps() {
-        use Effort::*;
-        let opus = [Low, Medium, High, Xhigh, Max];
-        let mut at = High;
-        let seen = [0; 5].map(|_| {
-            at = raise(&opus, at).unwrap();
-            at
-        });
-        assert_eq!(seen, [Xhigh, Max, Low, Medium, High]);
-        assert_eq!(raise(&[], High), None);
+    fn what_nobody_saved_follows_the_quality() {
+        let mut choices = Home::empty().choices;
+        choices.default.effort = None;
+        assert_eq!(usual(&choices, Family::Opus), Effort::Max);
+        assert_eq!(usual(&choices, Family::Neon), Effort::Xhigh);
+        choices.quality = Quality::Balanced;
+        for family in [Family::Opus, Family::Astra, Family::Neon] {
+            assert_eq!(usual(&choices, family), Effort::Medium);
+            assert_eq!(saved_level(&choices, family), None);
+        }
+        // A level that somebody saved stays, also when it is the usual one of the quality.
+        make_default(&mut choices, &model(Family::Opus, Effort::Medium));
+        make_default(&mut choices, &model(Family::Astra, Effort::Low));
+        choices.quality = Quality::Best;
+        assert_eq!(usual(&choices, Family::Opus), Effort::Medium);
+        assert_eq!(usual(&choices, Family::Astra), Effort::Low);
+        assert_eq!(usual(&choices, Family::Sol), Effort::Max);
     }
 
     #[test]
     fn a_default_covers_the_client_the_model_and_the_effort() {
         let mut choices = Home::empty().choices;
-        assert_eq!(usual(&choices, Family::Opus), Effort::High);
+        let first = Client::ALL.map(|client| first_model(&choices, client));
+        let models = [Family::Opus, Family::Astra, Family::Neon, Family::DeepSeek];
+        assert_eq!(first, models);
+
+        make_default(&mut choices, &model(Family::Sol, Effort::Persistent));
+        assert_eq!(choices.default, model(Family::Sol, Effort::Persistent));
         assert_eq!(first_model(&choices, Client::Codex), Family::Sol);
-
-        make_default(&mut choices, &model(Family::Astra, Effort::Persistent));
-        assert_eq!(choices.default, model(Family::Astra, Effort::Persistent));
-        assert_eq!(first_model(&choices, Client::Codex), Family::Astra);
         assert_eq!(first_model(&choices, Client::Claude), Family::Opus);
-        assert_eq!(usual(&choices, Family::Astra), Effort::Persistent);
-        assert_eq!(usual(&choices, Family::Sol), Effort::High);
+        assert_eq!(usual(&choices, Family::Sol), Effort::Persistent);
+        assert_eq!(usual(&choices, Family::Astra), Effort::Max);
 
-        // Going back keeps the effort that Astra was given.
-        make_default(&mut choices, &model(Family::Opus, Effort::Max));
-        assert_eq!(usual(&choices, Family::Astra), Effort::Persistent);
-        assert_eq!(usual(&choices, Family::Opus), Effort::Max);
+        // Going back keeps the effort that Sol was given.
+        make_default(&mut choices, &model(Family::Opus, Effort::High));
+        assert_eq!(usual(&choices, Family::Sol), Effort::Persistent);
+        assert_eq!(usual(&choices, Family::Opus), Effort::High);
 
         make_default(
             &mut choices,
             &Choice {
                 target: Target::Mission,
                 effort: None,
+                ultra: false,
                 folder: Some("/src/api".into()),
             },
         );
@@ -192,7 +197,7 @@ mod tests {
             choices.default.folder, None,
             "the folder is the one used last"
         );
-        assert_eq!(usual(&choices, Family::Opus), Effort::Max);
+        assert_eq!(usual(&choices, Family::Opus), Effort::High);
         assert_eq!(first_model(&choices, Client::Claude), Family::Opus);
     }
 
@@ -237,28 +242,7 @@ mod tests {
         }
     }
 
-    fn efforts() -> impl Strategy<Value = Vec<Effort>> {
-        proptest::sample::subsequence(Effort::ALL.to_vec(), 0..=7)
-    }
-
-    fn effort() -> impl Strategy<Value = Effort> {
-        proptest::sample::select(Effort::ALL.to_vec())
-    }
-
     proptest! {
-        #[test]
-        fn a_fitted_level_is_one_the_model_offers(offered in efforts(), want in effort()) {
-            match fit(&offered, want) {
-                None => prop_assert!(offered.is_empty()),
-                Some(level) => {
-                    prop_assert!(offered.contains(&level));
-                    // It is higher than asked only when the model has nothing lower.
-                    prop_assert!(level <= want || offered.iter().all(|e| *e > want));
-                    prop_assert!(!offered.contains(&want) || level == want);
-                }
-            }
-        }
-
         #[test]
         fn any_text_can_be_offered_as_a_release(id in ".{0,60}") {
             let _ = release(&id);

@@ -184,10 +184,7 @@ mod tests {
         let mut config = RunnerConfig::new(Claude, "/work");
         config.started = Some((
             home.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: vapor_proto::home::Family::Opus,
-                effort: Some(vapor_proto::home::Effort::High),
-            },
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, Some(vapor_proto::home::Effort::High)),
         ));
         let options = capture(&config, Claude, &AccountId("a".into()), None).unwrap();
         assert_eq!(

@@ -256,7 +256,7 @@ impl Kept {
         let effort = Effort::ALL
             .into_iter()
             .find(|effort| Some(effort.name()) == self.effort.as_deref());
-        Some(Started { family, effort })
+        Some(Started::new(family, effort))
     }
 
     /// An exact release from the conversation takes precedence over a newer release
@@ -649,10 +649,7 @@ mod tests {
         );
         assert_eq!(
             kept("claude-fable-5-5", "max").started(ProviderKind::Claude),
-            Some(Started {
-                family: Family::Fable,
-                effort: Some(Effort::Max)
-            })
+            Some(Started::new(Family::Fable, Some(Effort::Max)))
         );
     }
 }

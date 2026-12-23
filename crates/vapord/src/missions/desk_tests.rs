@@ -188,10 +188,7 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            let started = Started {
-                family: new.family,
-                effort: new.effort,
-            };
+            let started = Started::new(new.family, new.effort);
             task.facets.insert(Started::FACET.into(), json!(started));
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.

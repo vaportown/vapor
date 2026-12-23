@@ -178,7 +178,7 @@ impl Shelf {
         let ready = logins.filter(|login| self.room(login, family) == Room::Ready);
         let ranked = |effort| {
             self.lists
-                .takes(ready.clone(), &Started { family, effort }, self.now)
+                .takes(ready.clone(), &Started::new(family, effort), self.now)
                 .into_iter()
                 .flatten()
                 .map(|login| login.0)
