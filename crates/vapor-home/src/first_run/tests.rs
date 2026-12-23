@@ -583,7 +583,14 @@ fn row(home: &mut Home, setting: Setting) -> &mut Row {
 
 /// Keeps the list with these off, and with this quality if the person chose one.
 fn keeps(quality: Option<Quality>, off: &[Setting]) -> Did {
-    let to = Setting::FIRST_RUN.map(|setting| (setting, !off.contains(&setting)));
+    let to = Setting::FIRST_RUN.map(|setting| {
+        let on = !off.contains(&setting);
+        if on && setting == Setting::SummarizeSessions {
+            (Setting::SummarizeWithClaudeCodexAntigravity, true)
+        } else {
+            (setting, on)
+        }
+    });
     Did::And(Then::Ask(HomeRequest::Set {
         to: to.into(),
         quality,
@@ -602,6 +609,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     let row = |setting: Setting| {
         let says = match setting {
             Setting::SwitchLogins => "The conversation goes along, also to another client.",
+            Setting::SummarizeSessions => Setting::SummarizeWithClaudeCodexAntigravity.says(),
             setting => setting.says(),
         };
         format!("[✓] {:<31}{says}", setting.label())
@@ -911,7 +919,7 @@ fn beside_a_short_list_the_words_about_later_get_a_row() {
 fn the_button_counts_with_the_price_and_an_item_without_it() {
     let home = sample::defaults();
     let part = asked(&home);
-    for width in [27, 37, 75, 100] {
+    for width in [27, 37, 40, 60, 75, 80, 100] {
         let lines = part.lines(&home, &Cx { width, ..WIDE });
         let button = lines.iter().position(|line| line.marked).unwrap();
         let key = &lines[button].key;
@@ -929,10 +937,9 @@ fn the_button_counts_with_the_price_and_an_item_without_it() {
         let words: Vec<_> = words.split_whitespace().collect();
         let words = words.join(" ");
         assert!(
-            words.contains("] Summarize sessions Session text goes to"),
+            words.ends_with("] Summarize sessions Session text goes to Claude, Codex, or Antigravity, at most 20 cents a day."),
             "{words}"
         );
-        assert!(words.ends_with("at most 20 cents a day."), "{words}");
         // A tap on the item doesn't wait for the button, which can be out of view.
         let button = others.last().unwrap();
         assert!(button.text().starts_with(" Keep these "));
