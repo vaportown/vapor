@@ -6,17 +6,20 @@
 
 use crate::DaemonState;
 
+#[cfg(test)]
+pub(crate) mod bench;
 mod desk;
 mod git;
 mod hands;
 mod keep;
 mod seen;
-pub(crate) use keep::Memory;
+pub(crate) use keep::{Memory, hold, turns};
+#[allow(unused_imports)] // The lanes `missions` and `usage` call these next.
+pub(crate) use keep::{act, any_active};
 
 impl DaemonState {
-    /// Starts nothing until the loop in `keep` is complete.
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async {})
+        crate::spawn_background(keep::keep(self.clone()))
     }
 
     /// Whether this daemon records a registered type of event.
