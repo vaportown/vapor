@@ -5,7 +5,7 @@
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
 mod admission;
-use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
+use admission::{AdmissionResult, StartQuestion, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
 mod context;
@@ -58,7 +58,8 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
     ClaimResetResponse, ClaimResetStatus, HandoffBundle, HandoffReceipt, HostId, InboxMessage,
     LeaseToken, ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind,
-    QueuedPrompt, SessionActivity, SessionDeliveryState, SessionId, SwapEpoch,
+    QueuedPrompt, SessionActivity, SessionDeliveryState, SessionId, SwapEpoch, SwitchMissed,
+    SwitchMissedWhy,
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
@@ -1596,10 +1597,12 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account",
             ))
-        } else if !self.native_status && view.command_prompt() && view.approval.is_none() {
-            // A clipped menu can identify the question without establishing
-            // the action. Keep its wait out of the client's cached activity.
-            Some(ScreenQuestion::Permission("Waiting to approve a command"))
+        } else if view.menu
+            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            && (self.reported.as_ref())
+                .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
+        {
+            Some(ScreenQuestion::Permission("Waiting for your answer"))
         } else {
             None
         }
@@ -2577,6 +2580,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     switch_reason: RefCell<Option<String>>,
     /// The harnesses the current rotation tried that did not take over, and why.
     switch_misses: RefCell<Vec<(String, SwitchMiss)>>,
+    /// The login the current rotation tried last.
+    tried: RefCell<Option<AccountId>>,
     /// The Claude conversation a launch that resumes one continues, once the client copied
     /// it to another account under a new id, and the harness that holds the copy.
     copied: RefCell<Option<ResumeConversation>>,
@@ -2655,6 +2660,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             config,
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
+            tried: RefCell::new(None),
             copied: RefCell::new(None),
             fork: RefCell::new(None),
             next_conversation: RefCell::default(),
@@ -3933,6 +3939,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 let changed = waiting.watch.changed(now, &self, &active.account);
                 if !reserve && waiting.generation != input.generation {
+                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
                     self.own_wait.take();
                     attempts = Default::default();
                     park = None;
@@ -4397,6 +4404,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 if !limit.check_request(source_revision.as_ref()) {
+                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Record);
                     limit.stop_switch(
                         CHANGED_REQUEST,
                         router.enters() + active.enters_written.get(),
@@ -4670,6 +4678,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The login refused the turn, whatever ended the question about the others.
                     self.note_limited(&active.account, refused_at);
                     if !answered {
+                        let why = if !selection.current() {
+                            SwitchMissedWhy::Person
+                        } else if is_limit_state(view.classification).is_some() {
+                            SwitchMissedWhy::NoAnswer
+                        } else {
+                            SwitchMissedWhy::Client
+                        };
+                        self.switch_missed(&active, &mut limit, why);
                         limit.read(
                             view.classification,
                             router.enters() + active.enters_written.get(),
@@ -4681,6 +4697,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 // A limit callback can itself give the person time to respond.
                 if !selection.current() {
+                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
                     continue;
                 }
 
@@ -4722,6 +4739,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     input_at_detection,
                 };
                 self.switch_misses.borrow_mut().clear();
+                self.tried.take();
                 let (outcome, delivery, before_lease) = if self.own_ready(Instant::now()) {
                     (
                         WalkOutcome::Exhausted,
@@ -4763,6 +4781,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.conversation_source.clone(),
                 );
                 if outcome == WalkOutcome::Withdrawn {
+                    let why = match delivery {
+                        SwitchDelivery::Stopped(MISSING_FOLDER) => SwitchMissedWhy::Folder,
+                        _ if !selection.current() => SwitchMissedWhy::Person,
+                        SwitchDelivery::Stopped(_) | SwitchDelivery::RecheckLog => {
+                            SwitchMissedWhy::Record
+                        }
+                        _ => SwitchMissedWhy::Client,
+                    };
+                    self.switch_missed(&active, &mut limit, why);
                     // The last check can consume EOF. Let the normal exit path
                     // settle the last frame before supervising another request.
                     if active.eof_seen {
@@ -4898,6 +4925,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // while it waited: a turn that began meanwhile ends the latch.
                     view = ScreenView::read(&active);
                     if at_work(view.classification) {
+                        self.switch_missed(&active, &mut limit, SwitchMissedWhy::Client);
                         parked_transcript_failure = None;
                     }
                     let still_at_limit = is_limit_state(view.classification).is_some()
@@ -4922,12 +4950,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let misses = self.switch_misses.borrow();
                         let retry_start = limit.startup_retry.schedule(&mut waiting, &misses);
                         park = Some(waiting);
-                        let notice = rotation_wait_notice(
-                            wait,
-                            &misses,
-                            self.own_ready(Instant::now()),
-                            retry_start,
-                        );
+                        let own_ready = self.own_ready(Instant::now());
+                        // With switching off, nobody asked for another login.
+                        if !own_ready && before_lease.allows_switch(&self.config, false) {
+                            let why = if matches!(delivery, SwitchDelivery::NoAnswer) {
+                                SwitchMissedWhy::NoAnswer
+                            } else if misses.iter().any(|(_, miss)| *miss != SwitchMiss::Limited) {
+                                SwitchMissedWhy::NotStarted
+                            } else {
+                                SwitchMissedWhy::NoRoom
+                            };
+                            self.switch_missed(&active, &mut limit, why);
+                        }
+                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry_start);
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -6562,6 +6597,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         Ok(Some(offer)) => {
                             let target_account = &offer.account;
+                            self.tried.replace(Some(target_account.id.clone()));
                             let screen_tail =
                                 vapor_core::secrets::redact_secrets(&active.screen.tail_text(80));
                             let built_handoff = if let Some(prior) = evidence.forward {
@@ -6638,6 +6674,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }));
                         }
                         Err(err) => {
+                            delivered = SwitchDelivery::NoAnswer;
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
                                 reason: err,
@@ -6721,11 +6758,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
-                        AdmissionResult::ModelChange => Some(SwitchMiss::ModelChange),
+                        AdmissionResult::Asks(question) => {
+                            Some(SwitchMiss::Asks(question, command_to_open(&rep.account)))
+                        }
                     };
                     if let Some(miss) = miss {
+                        // Claude Code can also ask something about the conversation itself.
                         if falls_back
-                            && matches!(miss, SwitchMiss::StartupFailed | SwitchMiss::DidNotStart)
+                            && matches!(
+                                miss,
+                                SwitchMiss::StartupFailed
+                                    | SwitchMiss::DidNotStart
+                                    | SwitchMiss::Asks(StartQuestion::Other, _)
+                            )
                         {
                             unopened.push(rep.account.id.clone());
                         }
@@ -6744,7 +6789,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Exited
                         | AdmissionResult::SwitchingOff
                         | AdmissionResult::TimedOut
-                        | AdmissionResult::ModelChange => RotationInput::ReplacementTimedOut {
+                        | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
                             now_secs: now_secs(),
                         },
                     };
@@ -6813,7 +6858,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         if rewritten && still_limited {
                             delivered = SwitchDelivery::Stopped(CHANGED_REQUEST);
-                        } else if (transcript_advanced && active.provider == ProviderKind::Codex)
+                        } else if (transcript_advanced
+                            && active.provider != ProviderKind::Antigravity)
                             || (still_limited && agy_changed)
                         {
                             delivered = SwitchDelivery::RecheckLog;
@@ -8201,6 +8247,8 @@ struct ScreenView {
     approval: Option<ApprovalRequest>,
     /// Claude Code's question about a conversation another account started.
     account_copy: Option<AccountCopyQuestion>,
+    /// The client waits at a menu or a form that no reader above can name.
+    menu: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -8217,6 +8265,7 @@ impl Default for ScreenView {
             recap_card: false,
             approval: None,
             account_copy: None,
+            menu: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -8250,6 +8299,7 @@ impl ScreenView {
             || self.folder_question.is_some()
             || self.account_copy.is_some()
             || self.model_change
+            || self.menu
             || (claude && self.person_question())
     }
 
@@ -8303,6 +8353,7 @@ impl ScreenView {
                 recap_card: false,
                 approval: None,
                 account_copy: None,
+                menu: false,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -8327,7 +8378,7 @@ impl ScreenView {
             pty.stop_screen.set(Some(StopScreen::Taken));
         }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
-        Self {
+        let view = Self {
             classification,
             dialog,
             folder_question: read_folder_question_lines(provider, &lines, cols),
@@ -8343,8 +8394,20 @@ impl ScreenView {
             working_session: (dialog.is_none() && pty.provider == ProviderKind::Codex)
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
+            menu: false,
             at_empty_working_composer: dialog.is_none()
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
+        };
+        let known = view.approval.is_some()
+            || view.folder_question.is_some()
+            || view.account_copy.is_some()
+            || view.model_change
+            || view.person_question()
+            || is_limit_state(classification).is_some()
+            || at_work(classification);
+        Self {
+            menu: !known && vapor_vt::menu_waits(provider, &lines, cols),
+            ..view
         }
     }
 }
@@ -8530,6 +8593,8 @@ enum SwitchDelivery {
     RecheckLog,
     /// No other login can fix this refusal. Leave the original client in charge.
     Stopped(&'static str),
+    /// The pool did not say which login has room.
+    NoAnswer,
     Other,
 }
 
@@ -8684,7 +8749,9 @@ impl BeforeSwap {
             },
             ProviderKind::Codex => false,
         };
-        let change = evidence.checkpoint.map(stage::SwitchCheckpoint::change);
+        let change = evidence
+            .checkpoint
+            .map(|before| before.change(active.provider));
         let rewritten = change == Some(stage::TranscriptChange::Rewritten);
         let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
         let transcript_advanced = conversation_changed
@@ -9906,8 +9973,8 @@ enum SwitchMiss {
     CodexRefused(String),
     /// A prompt did not become available. The client may need the person.
     DidNotStart,
-    /// Codex asked the person to change models.
-    ModelChange,
+    /// It waits for an answer that only the person gives. The command opens this login.
+    Asks(StartQuestion, String),
 }
 
 impl SwitchMiss {
@@ -9942,15 +10009,35 @@ fn rotation_wait_notice(
     if retry_start {
         return "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned();
     }
-    let why = if misses
-        .iter()
-        .any(|(_, miss)| *miss == SwitchMiss::ModelChange)
-    {
-        "Another login needs a model change in Codex. Retrying in"
-    } else {
-        "No login has room. Vapor will try again when space opens or in"
+    let asks = misses.iter().find_map(|(login, miss)| match miss {
+        SwitchMiss::Asks(question, _) => Some(format!("{} {}", label(login), question.words())),
+        _ => None,
+    });
+    format!(
+        "\r\n[vapor] {}. Vapor will try again when space opens or in {}.\r\n",
+        asks.as_deref().unwrap_or("No login has room"),
+        wait_words(wait)
+    )
+}
+
+/// The command that opens a login by itself, for the questions that it asks at its start.
+fn command_to_open(account: &AccountRecord) -> String {
+    let own = account.config_dir.as_deref().filter(|dir| !dir.is_empty());
+    let (variable, program, folder) = match account.provider {
+        ProviderKind::Claude => {
+            let folder = claude::login_folder(account);
+            ("CLAUDE_CONFIG_DIR", "claude", folder)
+        }
+        ProviderKind::Codex => ("CODEX_HOME", "codex", own.map(PathBuf::from)),
+        ProviderKind::Antigravity => return "agy".into(),
     };
-    format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
+    folder.map_or_else(
+        || program.into(),
+        |dir| {
+            let dir = vapor_providers::approval_hook::shell_quote(&dir.to_string_lossy());
+            label(&format!("{variable}={dir} {program}"))
+        },
+    )
 }
 
 /// What a session that stays at its limit tells the person: the limit, what became of each
@@ -9990,12 +10077,12 @@ fn rotation_failed_headline(
         [one] => outcomes.push(format!("{one} did not reach its prompt")),
         many => outcomes.push(format!("{} did not reach their prompts", series(many))),
     }
-    let changed = named(SwitchMiss::ModelChange);
-    if !changed.is_empty() {
-        outcomes.push(format!(
-            "Codex requires a model change on {}",
-            series(&changed)
-        ));
+    let mut commands = Vec::new();
+    for (login, miss) in misses {
+        if let SwitchMiss::Asks(question, command) = miss {
+            outcomes.push(format!("{login} {}", question.words()));
+            commands.push(format!("`{command}`"));
+        }
     }
     if outcomes.is_empty() {
         text.push_str(" No login has room.");
@@ -10003,6 +10090,13 @@ fn rotation_failed_headline(
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
+    }
+    if !commands.is_empty() {
+        let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+        text.push_str(&format!(
+            " To answer, run {} in this session's folder.",
+            series(&commands)
+        ));
     }
     if model.is_some() {
         text.push_str(" To keep working, press Esc and switch models with /model.");
@@ -11147,6 +11241,7 @@ mod tests {
         warning_only: false,
         redeemed: true,
         enters_at: 3,
+        missed: Vec::new(),
     };
 
     #[test]
@@ -19123,14 +19218,22 @@ esac
                 .map(|(l, m)| ((*l).to_string(), m.clone()))
                 .collect()
         };
+        let mut home = claude_account(
+            "home",
+            Path::new("/logins/my home"),
+            AccountReadiness::Ready,
+        );
+        home.provider = ProviderKind::Codex;
+        let asks = |question| SwitchMiss::Asks(question, command_to_open(&home));
         let mixed = tried(&[
             ("work", SwitchMiss::Limited),
-            ("home", SwitchMiss::ModelChange),
+            ("home", asks(StartQuestion::Hooks)),
         ]);
         let wait = Duration::from_secs(120);
         assert_eq!(
             rotation_wait_notice(wait, &mixed, false, false),
-            "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
+            "\r\n[vapor] home asks whether to trust its hooks. Vapor will try again when space \
+             opens or in 2 minutes.\r\n"
         );
         assert!(
             rotation_wait_notice(wait, &mixed[..1], false, false).contains("No login has room")
@@ -19138,8 +19241,11 @@ esac
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),
             "Codex usage limit reached. No other harness took over: work is at its limit too, \
-             and Codex requires a model change on home."
+             and home asks whether to trust its hooks. To answer, run \
+             `CODEX_HOME='/logins/my home' codex` in this session's folder."
         );
+        home.config_dir = None;
+        assert_eq!(command_to_open(&home), "codex");
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
             "Claude usage limit reached. No login has room."

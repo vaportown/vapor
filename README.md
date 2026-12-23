@@ -78,7 +78,7 @@ Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/open
 
 ### Permission requests
 
-With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read the choices with certainty, open the pane. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
+With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read a request in full and with certainty, open the pane to answer it. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
 
 Run `vapor codex --approvals off` to review requests yourself in one session. To [turn off automatic approvals](docs/settings.md) across sessions, run `vapor settings approve-permissions off`.
 
@@ -87,6 +87,8 @@ Run `vapor codex --approvals off` to review requests yourself in one session. To
 By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
 
 A Claude Code session opens the same conversation on its next Claude login. If that fails, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
+
+A login can ask a question when it starts, such as whether to trust its hooks. Vapor leaves the answer to you and tries the next login. If none takes over, the session names the question and the command that opens that login.
 
 Reviews of requests, mission managers, and the summaries that you allow run on your own logins and count against their limits.
 

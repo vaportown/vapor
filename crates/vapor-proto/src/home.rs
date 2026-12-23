@@ -202,9 +202,37 @@ pub enum Room {
     NoLogin,
 }
 
+/// How the person pays for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cost {
+    Included,
+    PerRequest,
+    Local,
+}
+
+impl Cost {
+    pub const fn for_family(family: Family) -> Self {
+        match (family, family.client()) {
+            (Family::Local, _) => Self::Local,
+            (_, Client::OpenCode) => Self::PerRequest,
+            _ => Self::Included,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
     pub family: Family,
+    /// The name to show, such as `Opus 5.6`. Older daemons send neither name nor cost.
+    #[serde(
+        default,
+        deserialize_with = "decode_model_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
     /// The exact release that the family points to, such as `claude-opus-5-6`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
@@ -223,7 +251,43 @@ pub struct Model {
     pub room: Room,
 }
 
+fn decode_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(Model::plain_name))
+}
+
 impl Model {
+    /// Keep the release ID separate. If a label contains instructions for the terminal
+    /// or markup, use the family instead of guessing which part was the name.
+    pub fn plain_name(mut name: String) -> Option<String> {
+        const LIMIT: usize = 40;
+        let mut used = 0;
+        let mut end = 0;
+        for (at, c) in name.char_indices() {
+            if !c.is_alphanumeric() && !" .-:/…".contains(c) {
+                return None;
+            }
+            // Catalog IDs are ASCII. Reserve two cells for other letters on a newer feed.
+            used += if c.is_ascii() || c == '…' { 1 } else { 2 };
+            if used > LIMIT {
+                name.truncate(end);
+                name.push('…');
+                break;
+            }
+            if used < LIMIT {
+                end = at + c.len_utf8();
+            }
+        }
+        name.chars().any(char::is_alphanumeric).then_some(name)
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or_else(|| self.family.name())
+    }
+
+    pub fn cost(&self) -> Cost {
+        self.cost.unwrap_or_else(|| Cost::for_family(self.family))
+    }
+
     /// The logins that would take a start at this level, the first one first.
     pub fn order_for(&self, effort: Option<Effort>, ultra: bool) -> &[String] {
         let at = |wanted: Effort| self.by_effort.iter().find(|(level, _)| *level == wanted);
@@ -530,6 +594,9 @@ pub struct Answer {
     /// What a lasting permission covers, in the client's own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covers: Option<String>,
+    /// It opens the window where the person goes on. The item stays until the step is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens: bool,
 }
 
 /// How the person can answer.
@@ -1306,6 +1373,66 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_name_cannot_add_terminal_commands_markup_or_a_price() {
+        let read = |name: &str| {
+            serde_json::from_value::<Model>(serde_json::json!({
+                "family": "deepseek", "room": "ready", "name": name
+            }))
+            .unwrap()
+        };
+        for name in [
+            "",
+            "   ",
+            "A\nB",
+            "A\tB",
+            "\x1b[31mFree",
+            "\u{9b}2J",
+            "ABC\u{202e}123",
+            "A\u{200b}B",
+            "**Free**",
+            "<b>Free</b>",
+            "[Free](link)",
+            "DeepSeek$",
+        ] {
+            let model = read(name);
+            assert_eq!(model.name, None, "{name:?}");
+            assert_eq!(model.name(), "DeepSeek");
+            assert_eq!(model.cost(), Cost::PerRequest);
+        }
+        let wide = "界".repeat(20);
+        assert_eq!(read(&wide).name(), wide);
+        let longer = read(&format!("A{wide}"));
+        assert_eq!(longer.name(), format!("A{}…", "界".repeat(19)));
+        assert_eq!(read(longer.name()), longer);
+    }
+
+    #[test]
+    fn screens_and_daemons_can_update_in_either_order() {
+        #[derive(Deserialize)]
+        struct OldModel {
+            family: Family,
+            release: Option<String>,
+            room: Room,
+        }
+
+        let old = r#"{"family":"deepseek","release":"deepseek/example","room":"ready"}"#;
+        let mut model: Model = serde_json::from_str(old).unwrap();
+        assert_eq!(model.name(), "DeepSeek");
+        assert_eq!(model.cost(), Cost::PerRequest);
+
+        model.name = Some("DeepSeek V3.2".into());
+        model.cost = Some(Cost::PerRequest);
+        let new = serde_json::to_string(&model).unwrap();
+        let old_screen: OldModel = serde_json::from_str(&new).unwrap();
+        assert_eq!(old_screen.family, Family::DeepSeek);
+        assert_eq!(old_screen.release.as_deref(), Some("deepseek/example"));
+        assert_eq!(old_screen.room, Room::Ready);
+        let screen: Model = serde_json::from_str(&new).unwrap();
+        assert_eq!(screen, model);
+        assert_eq!(screen.name(), "DeepSeek V3.2");
+    }
 
     fn session(id: &str, title: &str) -> Session {
         Session {

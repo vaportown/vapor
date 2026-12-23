@@ -137,6 +137,8 @@ impl Bench {
         ];
         let model = |family, room| Model {
             family,
+            name: None,
+            cost: None,
             release: None,
             newest: None,
             by_effort: Vec::new(),
@@ -152,7 +154,8 @@ impl Bench {
             ModelRow {
                 client: Client::Codex,
                 models: vec![
-                    model(Family::Sol, ModelRoom::UsedUp { until: Some(NOW) }),
+                    model(Family::Astra, ModelRoom::UsedUp { until: Some(NOW) }),
+                    model(Family::Sol, ModelRoom::Ready),
                     model(Family::Terra, ModelRoom::NoLogin),
                 ],
             },
@@ -285,13 +288,19 @@ fn the_prompt_holds_what_the_next_decision_needs() {
         "m-2, \"Write the docs\", in /work/app, rests until its next check. Two pages are left.",
         "\"Fix the login page\", Claude, in /work/app, works. Changed the form.",
         "- claude opus: has room.",
-        "- codex sol: is used up until T1000000.",
+        "- codex astra: is used up until T1000000.",
         "- Claude, ready: Week 34% until T1000060",
         "Git gives every worker a worktree",
     ] {
         assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
     }
-    for words in ["sam@example.com", "m-3", "terra", "The last try"] {
+    for words in [
+        "sam@example.com",
+        "m-3",
+        "terra",
+        "- codex sol:",
+        "The last try",
+    ] {
         assert!(!prompt.contains(words), "{words:?} is in:\n{prompt}");
     }
 }
@@ -606,15 +615,30 @@ fn the_prompt_the_shape_and_the_types_agree() {
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());
 
+    let start = &shape["properties"]["actions"]["items"]["anyOf"][0]["properties"];
+    assert_eq!(
+        start["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max", null])
+    );
     // A model without a login can't be chosen, and a limit by the person counts.
     let models = |bench: &Bench| {
         let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
         shape["properties"]["actions"]["items"]["anyOf"][0]["properties"]["model"]["enum"].clone()
     };
-    assert_eq!(models(&bench), json!(["opus", "sol"]));
+    assert_eq!(models(&bench), json!(["opus", "astra"]));
     let mut bench = bench;
     bench.mission.models = vec![Family::Fable];
     assert_eq!(models(&bench), json!(["fable"]));
+    assert!(
+        bench
+            .prompt()
+            .contains(r#""model": "fable", "effort": null"#)
+    );
+    bench.mission.models = vec![Family::Opus, Family::Sol, Family::Astra];
+    assert_eq!(models(&bench), json!(["opus", "astra"]));
+    bench.mission.models.clear();
+    bench.models.clear();
+    assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
 }
 
 /// Codex refuses a shape in which a property is optional or something else is allowed.

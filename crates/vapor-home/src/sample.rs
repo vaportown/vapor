@@ -494,6 +494,7 @@ fn needs() -> Vec<Need> {
                 id: (*id).into(),
                 label: (*label).into(),
                 covers: None,
+                opens: false,
             })
             .collect()
     };
@@ -907,6 +908,8 @@ fn models() -> Vec<ModelRow> {
                 .filter(|f| f.client() == client && *f != Family::Local)
                 .map(|family| Model {
                     family,
+                    name: None,
+                    cost: None,
                     release: release(family),
                     newest: None,
                     by_effort: Vec::new(),

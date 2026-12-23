@@ -113,6 +113,15 @@ pub(crate) struct Pass {
     pub trouble: BTreeMap<AccountId, String>,
 }
 
+/// Logs and events leave out an ID that is the person's address.
+pub(crate) fn log_id(id: &AccountId) -> &str {
+    if id.0.contains('@') {
+        "[redacted]"
+    } else {
+        &id.0
+    }
+}
+
 /// Why logins had no new reading when Vapor last asked them.
 #[derive(Default)]
 pub(crate) struct Trouble(Mutex<BTreeMap<AccountId, String>>);
@@ -127,7 +136,7 @@ impl Trouble {
         let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for (id, why) in &found {
             if known.get(id) != Some(why) {
-                eprintln!("vapord: no new usage reading for {}: {why}", id.0);
+                eprintln!("vapord: no new usage reading for {}: {why}", log_id(id));
             }
         }
         known.retain(|id, _| asked.is_some_and(|asked| !asked.contains(id)));

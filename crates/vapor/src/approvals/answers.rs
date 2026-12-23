@@ -412,6 +412,7 @@ mod tests {
                 text: format!("Run {command}"),
                 detail: detail.map(str::to_owned),
             }),
+            part: None,
         }
     }
 

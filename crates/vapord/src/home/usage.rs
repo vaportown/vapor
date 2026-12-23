@@ -626,13 +626,8 @@ mod tests {
         }
         let room =
             async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], repairs).await;
-        // After two repairs the manager would run Fable. Both logins must wait.
-        assert_eq!(
-            room(2).await,
-            ManagerRoom::Empty {
-                until: Some(now + 90_000)
-            }
-        );
+        // Fable's limit doesn't affect either kind of turn on Opus.
+        assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(refused) = room(0).await else {
             panic!("both logins have room")
         };
@@ -647,12 +642,7 @@ mod tests {
             model_cache::room(&row, Family::Sonnet, DaemonState::now_secs()),
             Room::Ready
         );
-        assert_eq!(
-            room(2).await,
-            ManagerRoom::Empty {
-                until: Some(now + 90_000)
-            }
-        );
+        assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(next) = room(0).await else {
             panic!("the other login has room")
         };
@@ -662,15 +652,14 @@ mod tests {
         );
     }
 
-    // [missions.wait] A refusal on a repair must leave the usual model available.
+    // [missions.wait] Repairs and ordinary turns share a model limit.
     #[tokio::test]
-    async fn a_refused_repair_leaves_room_for_an_ordinary_turn() {
+    async fn a_refused_repair_stops_an_ordinary_turn_on_the_same_login() {
         let dir = crate::TempDir::new("vapord-manager-repair");
         let state = start(&dir);
         for (provider, model) in [
-            (ProviderKind::Claude, Family::Fable),
+            (ProviderKind::Claude, Family::Opus),
             (ProviderKind::Codex, Family::Astra),
-            (ProviderKind::Antigravity, Family::Carbon),
         ] {
             let mut row = only(5_000, 60);
             row.provider = provider;
@@ -684,7 +673,7 @@ mod tests {
             );
             assert_eq!(
                 manager_room(&state, &[provider], &[], 0).await,
-                ManagerRoom::Free(id)
+                ManagerRoom::Empty { until: None }
             );
         }
     }
