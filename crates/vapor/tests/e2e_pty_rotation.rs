@@ -12521,10 +12521,12 @@ cat '{stopped}'
 IFS= read -r line || exit 7
 says busy
 row user '{{"role":"user","content":"'"$line"'"}}'
+stty -icanon min 0 time 45
+cat '{works}'
+# An answer from after the start of this turn, and no key of the person for three seconds.
+sleep 0.5
 answers b
 ends b
-stty -icanon min 0 time 20
-cat '{works}'
 again=$(key)
 [ -z "$again" ] || {{ echo "STOPPED_AGAIN $again"; exit 8; }}
 printf '\033[2J\033[HWENT_ON=[%s]\r\n' "$line"
