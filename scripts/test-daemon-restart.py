@@ -34,6 +34,7 @@ while IFS= read -r line; do
   case "$line" in
     quit) exit 3 ;;
     ask) vapor ask --no-wait "Which color?" > "$HOME/ask" 2>&1; line="ask $?" ;;
+    permit) vapor ask --permission "Write fixture.txt?" > "$HOME/permit" 2>&1; line="permit $?" ;;
     idle|working) screen=$line ;;
   esac
   say "$line"
@@ -103,12 +104,24 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         assert len(sessions) == 1, sessions
         return sessions[0]
 
-    def says(line, answer=None):
+    def says(line, answer=None, meanwhile=None):
         """Types a line into the client, and waits for what it says to that."""
         before = len(shown)
         os.write(terminal, line.encode() + b"\r")
+        if meanwhile:
+            meanwhile()
         answer = rf"({answer or line}) from {client}\.".encode()
         return until(line, lambda: re.search(answer, shown[before:]))[1].decode()
+
+    def decide(action):
+        """Answers the permission that a command in the session waits for, as the person would."""
+        def waiting():
+            open_ones = ask("GET", "/v2/notifications")["notifications"]
+            return [one["id"] for one in open_ones if one["title"] == "Write fixture.txt?"]
+        [request] = until("a request", waiting)
+        done = subprocess.run([programs / "vapor", "notification", "answer", request, "--action", action], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert done.returncode == 0, done
 
     with open(home / "log", "w") as log:
         try:
@@ -126,7 +139,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             known = {key: session()[key] for key in ("id", "session_id", "pid", "account_id")}
             assert known["pid"] == wrapper, known
 
-            for end in (signal.SIGKILL, signal.SIGTERM):
+            for end, action, code in ((signal.SIGKILL, "allow_once", 0), (signal.SIGTERM, "reject_once", 6)):
                 # Neither a reading nor a request that waits for it keeps an update from going on.
                 waits = send("POST", "/v1/probe")
                 until("a reading", lambda: str(daemon.pid) in (home / "readings").read_text().split())
@@ -142,7 +155,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 for state in ("working", "idle"):
                     says(state)
                     until(state, lambda: session()["state"] == state)
-                until("access", lambda: says("ask", r"ask \d+") == "ask 0")
+                assert says("ask", r"ask \d+") == "ask 0", (home / "ask").read_text()
+                permit = says("permit", r"permit \d+", lambda: decide(action))
+                assert permit == f"permit {code}", (home / "permit").read_text()
 
             # The same database never gets a second daemon.
             second = subprocess.run([*command, "--socket", home / "second.sock"], env=env,
@@ -162,4 +177,5 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             if daemon:
                 daemon.kill()
                 daemon.wait()
-print("A session went on through two restarts of its daemon, and its database had one daemon at a time.")
+print("A session went on through two restarts of its daemon, a command in it got the person's answers, "
+      "and its database had one daemon at a time.")

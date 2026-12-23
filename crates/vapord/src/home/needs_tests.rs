@@ -143,7 +143,7 @@ fn shows(menu: Option<(u64, &str)>, took: Option<(u64, bool)>) -> Report {
         menu: menu.map(|(id, text)| Menu {
             id,
             text: text.into(),
-            detail: Some("Reason: Publish".into()),
+            detail: Some("The release needs it.".into()),
         }),
         took: took.map(|(id, pressed)| Took { id, pressed }),
     }
@@ -193,7 +193,7 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
         let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
         let asked = needs.remove(0);
         assert_eq!(asked.text, "Run git push");
-        assert_eq!(asked.detail.as_deref(), Some("Reason: Publish"));
+        assert_eq!(asked.detail.as_deref(), Some("The release needs it."));
         assert_eq!(labels(&asked.reply), ["Allow once", "Reject"]);
         answer(&state, asked.id, asked.seen, Given::One(REJECT.into())).await
     };
@@ -364,6 +364,17 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     assert_eq!(resolution.value, Some(json!("Postgres")));
     let again = answer(&state, id, asked.seen, given).await;
     assert_eq!(again, Err(No::new(Refusal::Gone, "Already answered.")));
+}
+
+#[test]
+fn all_that_an_agent_writes_is_part_of_its_request() {
+    let mut asked = content("Drop the table?", None, TEXT);
+    asked.body = Some("Nothing reads it.".into());
+    asked.detail = Some("It has 9 million rows.".into());
+    let all = "Drop the table?\nNothing reads it.\nIt has 9 million rows.";
+    assert_eq!(text(&asked), all);
+    asked.origin.how = How::Detected;
+    assert_eq!(text(&asked), "Nothing reads it.\nIt has 9 million rows.");
 }
 
 #[test]
