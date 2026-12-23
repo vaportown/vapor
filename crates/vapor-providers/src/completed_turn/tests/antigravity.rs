@@ -452,6 +452,18 @@ fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
         assert_eq!(turn.user_prompt.as_deref(), user["content"].as_str());
         assert_eq!(turn.assistant_response, answer["content"]);
     }
+    // The same goes for the request that a server error cut off.
+    let failed = json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+        "step_index":4,"created_at":"2026-12-13T01:00:01Z","error":"Deadline exceeded"});
+    let go_on = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":5,"created_at":"2026-12-13T01:00:01Z","content":CONTINUE_PROMPT});
+    let mut last = answer.clone();
+    last["step_index"] = json!(6);
+    let [short, full] =
+        [&prompt, &user].map(|first| lines(&[first, &failed, &go_on, &last].map(Value::clone)));
+    assert!(antigravity_completed_turn(&short, None).is_none());
+    let turn = antigravity_completed_turn(&short, Some(&full)).unwrap();
+    assert_eq!(turn.earlier_requests, [user["content"].as_str().unwrap()]);
     let compact = lines(&[user.clone(), result]);
     for (key, value) in [
         ("step_index", json!(1)),
@@ -465,6 +477,8 @@ fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
         ("truncated_fields", json!(["content"])),
         ("content", json!(" ")),
         ("content", json!("A different answer.")),
+        // The same start and end around more than was taken out.
+        ("content", json!("Build passed. When may I publish?")),
     ] {
         let mut altered = answer.clone();
         altered[key] = value;

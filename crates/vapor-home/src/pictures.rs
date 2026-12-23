@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars,
-//! clients' marks, and the glow around a working dot.
+//! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars, the
+//! marks of Vapor and of the clients, and the glow around a working dot.
 //!
 //! A picture lies under the text and never says something that the text doesn't. It is drawn
 //! at the terminal's own cell size, sent once, and after that only moved.
@@ -10,6 +10,7 @@
 use crate::curve::Slice;
 use crate::motion;
 use crate::theme::Rgb;
+use crate::view::Mark;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use std::fmt::Write;
@@ -31,7 +32,7 @@ pub enum Picture {
         rest: Rgb,
     },
     Mark {
-        client: Client,
+        mark: Mark,
         color: Rgb,
     },
     /// One row of a curve.
@@ -62,8 +63,12 @@ impl Picture {
             Self::Cap { .. } => 1,
             Self::Bar { cells, .. } => *cells,
             Self::Curve { slice, .. } => slice.cells,
-            Self::Mark { .. } => crate::view::MARK as u16,
-            Self::Glow { .. } => 3,
+            // Vapor's own mark is wider than its cell, and reaches into the spaces beside it.
+            Self::Mark {
+                mark: Mark::Vapor, ..
+            }
+            | Self::Glow { .. } => 3,
+            Self::Mark { mark, .. } => mark.cells(),
         }
     }
 
@@ -106,7 +111,7 @@ impl Picture {
                     ]
                 })
             }
-            Self::Mark { client, color } => match mask(client) {
+            Self::Mark { mark, color } => match mask(mark) {
                 Some(mask) => {
                     // About as high as a capital letter with its line.
                     let side = (height * 0.72).min(width * 0.86);
@@ -137,13 +142,14 @@ impl Picture {
     }
 }
 
-/// A client's mark. Only how solid each pixel is counts.
-fn mask(client: Client) -> Option<Image> {
-    let png: &[u8] = match client {
-        Client::Claude => include_bytes!("marks/claude.png"),
-        Client::Codex => include_bytes!("marks/codex.png"),
-        Client::Antigravity => include_bytes!("marks/antigravity.png"),
-        Client::OpenCode => return None,
+/// The pixels of a mark. Only how solid each one is counts.
+fn mask(mark: Mark) -> Option<Image> {
+    let png: &[u8] = match mark {
+        Mark::Vapor => include_bytes!("marks/vapor.png"),
+        Mark::Client(Client::Claude) => include_bytes!("marks/claude.png"),
+        Mark::Client(Client::Codex) => include_bytes!("marks/codex.png"),
+        Mark::Client(Client::Antigravity) => include_bytes!("marks/antigravity.png"),
+        Mark::Client(Client::OpenCode) => include_bytes!("marks/opencode.png"),
     };
     Image::read(png)
 }
@@ -466,17 +472,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_client_but_one_has_a_mark() {
-        for client in Client::ALL {
-            let mark = Picture::Mark { client, color: INK }.draw((10, 20));
-            let pixels = mark.bytes.as_chunks::<4>().0;
+    fn every_mark_can_be_seen_in_a_small_cell() {
+        let clients = Client::ALL.into_iter().map(Mark::Client);
+        for mark in clients.chain([Mark::Vapor]) {
+            let image = Picture::Mark { mark, color: INK }.draw((10, 20));
+            let pixels = image.bytes.as_chunks::<4>().0;
             let all = pixels.len();
             let solid = pixels.iter().filter(|p| p[3] > 200).count();
-            if client == Client::OpenCode {
-                assert_eq!(solid, 0);
-            } else {
-                assert!((20..all * 3 / 4).contains(&solid), "{client:?}: {solid}");
-            }
+            assert!((20..all * 3 / 4).contains(&solid), "{mark:?}: {solid}");
         }
     }
 
@@ -641,7 +644,7 @@ pub(crate) mod tests {
             cell in (1_u16..40, 1_u16..60),
             left in 0_u8..=255,
         ) {
-            let mark = Picture::Mark { client: Client::Codex, color: INK };
+            let mark = Picture::Mark { mark: Mark::Client(Client::Codex), color: INK };
             let cap = Picture::Cap { right: true, color: INK };
             for picture in [bar(left), cap, mark] {
                 let size = (u32::from(cell.0 * picture.cells()), u32::from(cell.1));

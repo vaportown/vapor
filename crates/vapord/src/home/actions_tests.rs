@@ -1289,10 +1289,12 @@ fn written(state: &DaemonState, file: Written<'_>) {
     let mut rows = vec![own.to_string()];
     for (n, hour) in hours.iter().enumerate() {
         let at = format!("2026-12-23T{hour:02}:00:00.000Z");
+        let answers = from.is_some() && n >= copied;
+        let kind = if answers { "assistant" } else { "user" };
         let from = from.filter(|_| n < copied);
         let from = from.map(|id| json!({"sessionId": id, "messageUuid": at}));
         let row = json!({
-            "type": "user", "uuid": at, "timestamp": at, "cwd": folder, "forkedFrom": from,
+            "type": kind, "uuid": at, "timestamp": at, "cwd": folder, "forkedFrom": from,
         });
         rows.push(row.to_string());
     }
@@ -1449,7 +1451,7 @@ async fn an_id_of_the_morning_leads_to_what_was_said_since() {
 }
 
 /// The person opened one conversation in two sessions. After a restart of Rex each one goes on
-/// with its own part, whichever Vapor saved the records.
+/// with its own part, whichever Vapor saved the records. Their common ID leads to both.
 #[tokio::test]
 async fn two_sessions_from_one_conversation_stay_two() {
     const FIRST: &str = CONVERSATION;
@@ -1518,6 +1520,17 @@ async fn two_sessions_from_one_conversation_stay_two() {
         let expected = names.into_iter().zip(sessions);
         let expected = expected.map(|(name, (_, _, id))| (name.to_owned(), json!(id)));
         assert_eq!(opened, expected.collect::<Vec<_>>(), "{case}");
+        if case.starts_with("0.7.85") {
+            let ask = resume(&state, FIRST).await.unwrap_err().1;
+            for id in [SECOND, THIRD] {
+                assert!(
+                    ask.contains(&format!("vapor sessions resume {id}")),
+                    "{ask}"
+                );
+                let shown = resume(&state, id).await.unwrap();
+                assert!(shown.is_some_and(|name| names.contains(&&*name)), "{id}");
+            }
+        }
         assert_eq!(opens(&rex.lock().unwrap().clone()).len(), 2, "{case}");
     }
 }
