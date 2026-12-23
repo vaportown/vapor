@@ -1457,10 +1457,13 @@ mod kani_proofs {
         screen.utf8_expected = kani::any_where(|bytes| (2..=4).contains(bytes));
         kani::assume(screen.utf8_buf[0] >= 0xC0 && screen.utf8_len < screen.utf8_expected);
         let ch = screen.continue_char(kani::any());
-        kani::cover!(ch == Some('日'), "the last byte makes a character");
-        assert!(ch != Some(WIDE_END));
         assert!(ch.is_some() == (screen.utf8_len == 0));
-        assert!(ch.is_some() || screen.utf8_len < screen.utf8_expected);
+        if let Some(ch) = ch {
+            kani::cover!(ch == '日', "the last byte makes a character");
+            assert!(ch != WIDE_END);
+        } else {
+            assert!(screen.utf8_len < screen.utf8_expected);
+        }
 
         (screen.utf8_len, screen.utf8_expected) = (1, 4);
         let prev_epoch = screen.screen_epoch;
