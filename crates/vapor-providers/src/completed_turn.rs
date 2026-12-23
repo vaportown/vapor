@@ -48,6 +48,15 @@ pub struct CompletedTurn {
     pub has_pending_question: bool,
 }
 
+/// Whether an answer from `at_ms` can have come after a line that Vapor typed at `since_ms`.
+/// Antigravity writes whole seconds, and most of its answers have the second of their request.
+/// Ask this only about an answer to that very line. What came before it can have its second, too.
+#[must_use]
+pub fn can_follow(at_ms: u64, since_ms: u64) -> bool {
+    let rest_of_its_second = if at_ms % 1000 == 0 { 999 } else { 0 };
+    at_ms + rest_of_its_second >= since_ms
+}
+
 fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(provider.as_bytes());
