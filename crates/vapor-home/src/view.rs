@@ -760,8 +760,20 @@ pub fn age(now: Secs, since: Secs) -> String {
 /// The grid places one grapheme at a time. A font may join two of them,
 /// as in Arabic lam and alef, but each still has its own cells.
 pub(crate) fn letters(text: &str) -> impl Iterator<Item = (&str, usize)> {
-    text.graphemes(true)
-        .map(|g| (g, unicode_width::UnicodeWidthStr::width(g)))
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let (letter, cells) = match rest.as_bytes() {
+            // Most of a screen, and quick to tell: only what isn't ASCII can join such a letter.
+            [b' '..=b'~'] => (rest, 1),
+            [b' '..=b'~', next, ..] if next.is_ascii() => (&rest[..1], 1),
+            _ => {
+                let letter = rest.graphemes(true).next()?;
+                (letter, unicode_width::UnicodeWidthStr::width(letter))
+            }
+        };
+        rest = &rest[letter.len()..];
+        Some((letter, cells))
+    })
 }
 
 /// The number of cells that the grid uses for this text.
@@ -925,6 +937,17 @@ mod tests {
             for row in &rows {
                 prop_assert!(row.width() <= width, "{row:?} is wider than {width}");
             }
+        }
+
+        /// Plain letters take a shorter way. It must not change what belongs together, also beside
+        /// marks, joiners, flags, parts of a syllable, and line ends.
+        #[test]
+        fn plain_letters_are_those_of_unicode(
+            text in r"([a-z ~\r\n\t\x00\x7f]|[\x{301}\x{200d}\x{fe0f}\x{600}\x{903}\x{e33}\x{94d}]|[鍵éक가가🇧🇷👩🚀☺]){0,24}",
+        ) {
+            let width = unicode_width::UnicodeWidthStr::width;
+            let whole: Vec<_> = text.graphemes(true).map(|g| (g, width(g))).collect();
+            prop_assert_eq!(letters(&text).collect::<Vec<_>>(), whole);
         }
 
         #[test]
