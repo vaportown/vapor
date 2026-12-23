@@ -27,6 +27,7 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -315,6 +316,7 @@ fn the_heading_says_how_many_wait_for_what() {
     assert_eq!(heading(&queue, &many, 51), some);
 }
 
+// [screen.foot]
 #[test]
 fn the_foot_says_what_enter_does() {
     let mut home = script();
@@ -403,15 +405,87 @@ fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     let redis = answer("store", Given::One("0".into()));
     let keys = [Code::Tab, Code::Tab, Code::Left, Code::Left, Code::Enter];
     assert_eq!(press(&mut queue, &all, &keys), redis);
-    assert!(queue.lines(&all, &cx(WIDE)).is_empty());
+    assert_eq!(heading(&queue, &all, WIDE), "✓ All clear");
+    assert_eq!(queue.changes_at(NOW), Some(NOW + CLEAR));
 
     // An answer that got lost must not hide its item for good. Nobody may press a key by then,
     // so the loop has to know when to draw it again.
     let mut after = cx(WIDE);
     after.now += HIDE;
-    assert!(!queue.lines(&all, &after).is_empty());
-    assert_eq!(queue.changes_at(NOW), Some(after.now));
+    assert!(queue.lines(&all, &after).iter().any(|line| line.asks));
+    assert_eq!(queue.changes_at(NOW + CLEAR), Some(after.now));
     assert_eq!(queue.changes_at(after.now), None);
+}
+
+#[test]
+fn all_clear_stands_for_a_moment_after_the_last_answer_from_here() {
+    let mut all = home([keys()]);
+    all.sessions = sample::busy().sessions;
+    let working = |count| {
+        let mut home = all.clone();
+        let states = (0..).map(|n| match n < count {
+            true => SessionState::Working,
+            false => SessionState::Done,
+        });
+        for (session, state) in home.sessions.iter_mut().zip(states) {
+            session.state = state;
+        }
+        home
+    };
+    let mut queue = entered(&all);
+    let rows = queue.lines(&all, &cx(WIDE)).len();
+    assert!(matches!(
+        press(&mut queue, &all, &[Code::Enter]),
+        Did::And(Then::Ask(_))
+    ));
+    let clear = [
+        (0, "✓ All clear"),
+        (1, "✓ All clear · 1 session working"),
+        (4, "✓ All clear · 4 sessions working"),
+    ];
+    for (count, words) in clear {
+        assert_eq!(heading(&queue, &working(count), WIDE), words);
+    }
+    let at = |seconds| Cx {
+        now: NOW + seconds,
+        ..cx(WIDE)
+    };
+    // The daemon takes the item away meanwhile.
+    let empty = home([]);
+    queue.changed(&empty, &at(0));
+    for seconds in [0, 1] {
+        let left = queue.lines(&empty, &at(seconds));
+        assert_eq!(left.len(), rows, "what stands below stays where it is");
+        assert!(left.iter().all(|line| line.text().trim().is_empty()));
+    }
+    // The clock of the machine can be set back, too.
+    for at in [at(CLEAR), Cx { now: 1, ..at(0) }] {
+        assert!(queue.lines(&empty, &at).is_empty());
+        assert!(queue.head(&empty, &at).is_none());
+    }
+
+    // Another request has the heading at once.
+    let other = home([store()]);
+    queue.changed(&other, &at(0));
+    assert!(heading(&queue, &other, WIDE).starts_with("! Needs you · 1"));
+
+    // Someone answers in the pane, or the daemon refuses.
+    let mut queue = entered(&all);
+    queue.changed(&empty, &at(0));
+    assert!(queue.head(&empty, &at(0)).is_none());
+    let mut queue = entered(&all);
+    press(&mut queue, &all, &[Code::Enter]);
+    let refused = HomeReply::Refused {
+        why: Refusal::Gone,
+        say: "It's gone.".into(),
+    };
+    let request = HomeRequest::Answer {
+        need: "keys".into(),
+        seen: all.needs[0].seen.clone(),
+        given: Given::One("allow_once".into()),
+    };
+    queue.reply_to(&request, refused, &empty, &at(0));
+    assert!(queue.head(&empty, &at(0)).is_none());
 }
 
 #[test]
@@ -563,14 +637,15 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     assert!(queue.open());
     read(&mut queue, &home, &cx(WIDE));
     let allow = answer("keys", Given::One("allow_once".into()));
-    let mut pages = 0;
-    while press(&mut queue, &home, &[Code::Enter]) != allow {
+    for to in [19, 38, 57, 61] {
+        assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
         assert!(!draw(&queue, &home, WIDE).contains('['), "nothing to press");
+        let foot = foot(&queue, &home, WIDE);
+        assert!(foot.contains(&format!("{to} of 61 lines")), "{foot}");
         press(&mut queue, &home, &[Code::Down]);
         read(&mut queue, &home, &cx(WIDE));
-        pages += 1;
     }
-    assert_eq!(pages, 4, "61 rows, 19 at a time");
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), allow);
 
     // Someone who hurries past a page has to go back to it.
     let first = say("Read these rows first.");
@@ -722,9 +797,10 @@ fn the_highlight_opens_each_item_on_its_way() {
     home.needs.splice(0..0, new);
     queue.changed(&home, &cx);
     let drawn = drawn(queue.lines(&home, &cx));
-    let above = " ? New · May I? |Cdx · 4m\n";
-    let at = format!("{above}{above}>! Rotate the signing keys |Cdx · 4m\n");
-    assert!(drawn.starts_with(&at), "{drawn}");
+    let at = " ? New · May I? |Cdx · 4m\n>! Rotate the signing keys |Cdx · 4m\n";
+    assert!(drawn.starts_with(at), "{drawn}");
+    let next = "\n ? Add rate limits · Which store should hold the counters? |Cdx · 4m";
+    assert!(drawn.ends_with(next), "{drawn}");
 }
 
 #[test]
@@ -851,19 +927,14 @@ fn a_long_request_stands_beside_its_answers() {
     let small = |rows| Cx { rows, ..cx(width) };
     let lines = queue.preview(&key(need), &home, &small(rows));
     assert!(lines.iter().all(|line| line.key == key(need)));
-    let words = [need.from.as_str(), "Every", "set -eu", "host-1", "host-11"];
-    for words in words {
+    for words in ["Every", "set -eu", "host-1", "host-11"] {
         let line = lines.iter().find(|line| line.text().contains(words));
         assert!(line.unwrap().asks, "{words}");
     }
     let whole = drawn(lines);
+    assert!(!whole.contains(&need.from), "its heading has the title");
     let mut blocks = whole.split("\n\n");
-    assert!(
-        blocks
-            .next()
-            .unwrap()
-            .starts_with(" ! Rotate the signing keys |4m")
-    );
+    assert!(blocks.next().unwrap().contains("Opus high"));
     assert_eq!(blocks.next(), Some("   Every host needs the new key."));
     let hosts = (1..=11).map(|n| format!("!    ./deploy.sh host-{n}\n"));
     let request = format!("!\n!  set -eu\n{}!", hosts.collect::<String>());
@@ -909,6 +980,38 @@ fn a_long_request_stands_beside_its_answers() {
 }
 
 #[test]
+fn no_word_of_a_title_gets_lost_between_its_rows() {
+    let from = "Add rate limits to the public API and to every page behind it";
+    for until in [None, Some(NOW + 50), Some(NOW + 3_000)] {
+        let home = home([Need {
+            from: from.into(),
+            until,
+            ..store()
+        }]);
+        let queue = entered(&home);
+        for width in 24..WIDE {
+            let lines = queue.lines(&home, &cx(width));
+            let cells = |pieces: &[Piece]| pieces.iter().map(Piece::width).sum::<usize>();
+            let first = cells(&lines[0].left) + 2 + cells(&lines[0].right);
+            assert!(
+                first <= usize::from(width + INDENT),
+                "the loop cuts {width}"
+            );
+            let pieces = lines.iter().take(2).flat_map(|line| &line.left);
+            let titles = pieces.filter_map(|piece| match piece {
+                Piece::Text { text, tone, .. } if *tone == Tone::Title => Some(text.trim()),
+                _ => None,
+            });
+            let title = titles.collect::<Vec<_>>().join(" ");
+            assert!(
+                from.starts_with(title.trim_end_matches('…')),
+                "{width}: {title}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
     let mut home = script();
     home.needs[0].from = "Rotate the signing keys on every host that uses the old ones, \
@@ -926,10 +1029,16 @@ fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
         ..self::cx(width)
     };
     let name = key(&home.needs[0]);
+    let head = |now| {
+        let head = queue.preview_head(&name, &home, &at(now)).unwrap();
+        drawn(head.rows(width, false, false))
+    };
+    let title = " ! Rotate the signing keys on every host that uses the… |4m";
+    assert_eq!(head(NOW), title);
     let lines = queue.preview(&name, &home, &at(NOW));
-    let title = " ! Rotate the signing keys on every host that uses the old |4m
-   ones, tell the teams that sign with them, and remove
-   the old keys from the vault afterwards, together with…
+    let title = "   Rotate the signing keys on every host that uses the old
+   ones, tell the teams that sign with them, and remove the old
+   keys from the vault afterwards, together with every copy of…
 ";
     assert!(drawn(lines.clone()).starts_with(title));
     // Someone who answers has seen all of it, and a longer wait moves none of it.
@@ -995,6 +1104,7 @@ fn a_long_command_breaks_before_what_runs_next() {
     assert_eq!(request(&need, 26), ["Shall I run the tests &&", "deploy?"]);
 }
 
+// [queue.next]
 #[test]
 fn later_puts_an_item_last_at_once() {
     let home = home([keys(), store()]);
@@ -1062,6 +1172,37 @@ fn a_risky_request_has_no_answer_one_key_away() {
     read(&mut queue, &long, &cx(WIDE));
     assert_eq!(press(&mut queue, &long, &[Code::Enter]), say(CHOOSE));
     assert_eq!(press(&mut queue, &long, &[Code::Right, Code::Enter]), allow);
+}
+
+#[test]
+fn a_long_title_goes_on_in_a_second_row_unless_the_preview_has_it() {
+    let long = |from: &str| Need {
+        from: from.into(),
+        ..store()
+    };
+    let begins = |need: Need, cx: &Cx, rows| {
+        let home = home([need]);
+        let queue = entered(&home);
+        drawn(queue.lines(&home, cx).into_iter().take(rows).collect())
+    };
+    let limits = "Add rate limits to every endpoint of the public API";
+    let phone = "\
+>? Add rate limits to every |Cdx · 4m
+   endpoint of the public API";
+    assert_eq!(begins(long(limits), &cx(PHONE), 2), phone);
+    let words = "Add rate limits to every endpoint of the public API, then write down \
+        what each of them allows, and tell the teams that call it";
+    let two = "\
+>? Add rate limits to every endpoint of the |Cdx · 4m
+   public API, then write down what each of them allows,…";
+    assert_eq!(begins(long(words), &cx(56), 2), two);
+    let one = ">? Add rate limits to every endpoint of the p… |Cdx · 4m";
+    assert_eq!(begins(long(words), &column(20), 1), one);
+    // One word without a break, and one letter.
+    let word = "z".repeat(50);
+    let broken = begins(long(&word), &cx(PHONE), 2);
+    assert_eq!(broken.matches('z').count(), 50, "{broken}");
+    assert_eq!(begins(long("a"), &cx(PHONE), 1), ">? a |Cdx · 4m");
 }
 
 #[test]
@@ -1222,7 +1363,8 @@ fn a_refused_answer_is_still_in_its_field() {
     queue.reply_to(&to, HomeReply::Done, &home, &cx(WIDE));
     let empty = Home::empty();
     queue.changed(&empty, &cx(WIDE));
-    assert!(queue.lines(&empty, &cx(WIDE)).is_empty());
+    let rows = queue.lines(&empty, &cx(WIDE));
+    assert!(rows.iter().all(|row| row.key == HEAD), "only \"All clear\"");
 }
 
 // [queue.person-answers]
@@ -1462,12 +1604,19 @@ fn the_sign_precedes_the_request_even_in_a_short_or_narrow_pane() {
             matches!(&row.spots[0].what, What::Words(mark, Tone::Caution) if mark.as_str() == "!"),
             "{size:?}"
         );
-        assert!(
-            matches!(&row.spots[2].what, What::Words(name, Tone::Title)
-                if name.as_str() == title || size.0 == 40 && name.as_str().ends_with("keys…")),
-            "{size:?}"
-        );
+        let What::Words(name, Tone::Title) = &row.spots[2].what else {
+            panic!("{size:?}");
+        };
+        let narrow = size.0 == 40;
+        let first = if narrow {
+            "Rotate the signing keys"
+        } else {
+            title
+        };
+        assert_eq!(name.as_str(), first, "{size:?}");
         assert_eq!(row.spots[2].x, row.spots[0].x + 2);
+        // What doesn't fit goes on in the next row.
+        assert_eq!(place(frame, "today").is_some(), narrow, "{size:?}");
     }
 }
 
@@ -1691,7 +1840,7 @@ fn in_prompt(screen: &mut Screen, words: &str) -> bool {
     spots.any(|spot| matches!(&spot.what, What::Words(text, _) if text.as_str() == words))
 }
 
-// [screen.letters]
+// [screen.letters] [queue.next]
 #[test]
 fn a_letter_puts_an_item_off_when_no_sentence_follows() {
     for letter in ['l', 'L'] {
