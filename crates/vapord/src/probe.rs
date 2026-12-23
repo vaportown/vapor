@@ -737,21 +737,20 @@ pub(crate) fn claude_model_only_session_limit(
         )
 }
 
-/// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
-/// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
-/// puts on Antigravity's third-party (`3p`) models alone while Gemini still has room.
+/// The wrapper reports the refusal it saw on screen even when Antigravity writes
+/// nothing to the transcript. Only a later native reading for that login can
+/// narrow the reported limit to Claude and GPT while Gemini still has room.
 pub(crate) fn antigravity_third_party_only_session_limit(
     current: &AccountRecord,
     fresh: &AccountRecord,
     now_secs: u64,
 ) -> bool {
-    let Some(noted_at) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
-        return false;
-    };
-    fresh
-        .usage
-        .as_ref()
-        .is_some_and(|u| noted_at.is_none_or(|noted| u.observed_at_secs > noted))
+    current.provider == ProviderKind::Antigravity
+        && current.id == fresh.id
+        && fresh
+            .usage
+            .as_ref()
+            .is_some_and(|meter| read_after_session_limit(current, meter, now_secs))
         && vapor_providers::antigravity::only_third_party_limit(fresh, now_secs)
 }
 
@@ -2916,6 +2915,100 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         ));
     }
 
+    #[tokio::test]
+    async fn an_antigravity_screen_report_and_a_new_meter_release_gemini_without_a_transcript() {
+        use axum::{Extension, body::Body, http::Request};
+        use tower::ServiceExt;
+        use vapor_proto::{AcquireLeaseRequest, ModelTier, PoolEvent, SessionId};
+
+        let home = unique_temp_dir("agy-report");
+        let state = crate::state::DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.to_path_buf())
+            .with_host_id(HostId("local".into()));
+        let provider = ProviderKind::Antigravity;
+        let login = sample_account("antigravity:local", "local", provider);
+        let id = login.id.clone();
+        state.upsert_account(login).await.unwrap();
+        let session_id = SessionId("screen".into());
+        let lease = state
+            .acquire_lease(AcquireLeaseRequest {
+                session_id: session_id.clone(),
+                host_id: state.host_id().clone(),
+                provider,
+                tier: ModelTier::Standard,
+                exclude_accounts: vec![],
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, id);
+
+        let reports = crate::reports_v2::routes()
+            .layer(Extension(crate::tokens::Writer::Wrapper {
+                session: session_id.0.clone(),
+            }))
+            .with_state(state.clone());
+        let event = PoolEvent::LimitHit {
+            session_id,
+            account_id: id.clone(),
+            provider,
+            reason: "Antigravity usage limit reached".into(),
+            resolved_by_reset: false,
+        };
+        let send_report = async || {
+            let body = serde_json::json!({
+                "id": "refusal", "type": "harness.limit.reached", "event": event
+            });
+            let request = Request::post("/events/reports")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = reports.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success());
+        };
+        send_report().await;
+        let limited = state.account(&id).await.unwrap();
+        // Place the reading relative to the report, independent of how long the test takes.
+        let noted = vapor_core::lease::session_limit_noted_at(&limited, 0)
+            .flatten()
+            .expect("the wrapper report must mark the login");
+        let now = noted + 1;
+        let mut fresh = limited.clone();
+        fresh.usage = Some(
+            parse_agy_usage_json(
+                &serde_json::json!({"buckets": [
+                    {"id": "gemini-5h", "remaining_fraction": 0.9, "reset_time": now + 3600},
+                    {"id": "gemini-weekly", "remaining_fraction": 0.7, "reset_time": now + 86400},
+                    {"id": "3p-5h", "remaining_fraction": 0.0, "reset_time": now + 4323}
+                ]})
+                .to_string(),
+                now,
+            )
+            .unwrap(),
+        );
+        assert!(antigravity_third_party_only_session_limit(
+            &limited, &fresh, now
+        ));
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.confirm_account_quota_reset(&id).unwrap();
+            ledger
+                .update_account_usage(&id, fresh.usage.unwrap())
+                .unwrap();
+            ledger.sync_meter_readiness(&id, now);
+        }
+        // A lost reply must not put Gemini back on hold after the next reading.
+        send_report().await;
+        let ready = state.account(&id).await.unwrap();
+        assert_eq!(ready.readiness, AccountReadiness::Ready);
+        assert!(vapor_providers::antigravity::only_third_party_limit(
+            &ready, now
+        ));
+    }
+
     #[test]
     fn antigravity_third_party_only_session_limit_requires_post_limit_meter() {
         let now = 1_797_613_200_u64;
@@ -2965,6 +3058,23 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         assert!(antigravity_third_party_only_session_limit(
             &limited,
             &post_limit,
+            now
+        ));
+        let mut other = post_limit.clone();
+        other.id = AccountId("antigravity:other".into());
+        assert!(!antigravity_third_party_only_session_limit(
+            &limited, &other, now
+        ));
+        let mut legacy = limited.clone();
+        legacy.facets.clear();
+        assert!(!antigravity_third_party_only_session_limit(
+            &legacy,
+            &post_limit,
+            now
+        ));
+        assert!(antigravity_third_party_only_session_limit(
+            &legacy,
+            &make_fresh(now, 0.0, 0.92),
             now
         ));
         assert!(!antigravity_third_party_only_session_limit(
