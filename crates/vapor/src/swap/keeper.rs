@@ -411,6 +411,10 @@ impl LivePty {
             self.keeper = Some(pending);
             return Ok(Update::Waiting);
         }
+        // A question that covers the editor comes first. The look below says again that the text
+        // waits there.
+        self.blocked_handoff
+            .take_if(|notice| notice.message == TEXT_WAITS);
         if (pending.expired && !unsent)
             || working
             || !complete

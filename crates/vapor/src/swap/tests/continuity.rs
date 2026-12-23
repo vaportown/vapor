@@ -943,6 +943,12 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
         let waits = crate::autopilot::TEXT_WAITS;
         assert_eq!(asks, (at >= 121).then_some(waits), "at {at}");
     }
+    pty.draw(CLAUDE_FOLDER_QUESTION.as_bytes());
+    tick(&mut pty, 721);
+    assert!(pty.blocked_handoff.is_none(), "the question comes first");
+    pty.draw(draft.as_bytes());
+    tick(&mut pty, 722);
+    assert!(pty.blocked_handoff.is_some());
     router.forward(b"x");
     assert!(tick(&mut pty, 780) == keeper::Update::Notice);
     assert!(pty.blocked_handoff.is_some());

@@ -170,7 +170,8 @@ impl Pace {
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
             echo_wait: self.echo_wait / factor,
-            text_waits: self.text_waits / factor,
+            // The pauses between two Enters stay as they are, too.
+            text_waits: self.text_waits,
             title_report_pause: self.title_report_pause / factor,
             copy_watch_every: self.copy_watch_every / factor,
             rewalk_floor: self.rewalk_floor / factor,
