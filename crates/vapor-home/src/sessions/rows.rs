@@ -18,8 +18,6 @@ use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
 use vapor_proto::home::{Chapter, Home, Place, Session, SessionState};
 
-/// With fewer free rows than this, a list that needs more shows only its heading.
-const FEW: usize = 3;
 /// Cells that a title keeps before the words at the right give way.
 const TITLE: usize = 24;
 /// With less room than this, the summary of a chapter stands under its title.
@@ -114,7 +112,7 @@ impl Sessions {
         } else {
             let room = usize::from(cx.room.unwrap_or_default());
             let titles = shown.len() + hidden + told + wide;
-            if room < FEW && (titles + after).max(1) > room {
+            if room == 0 {
                 return Vec::new();
             }
             extras(room, titles, after, names - hidden.min(names))
@@ -411,10 +409,14 @@ impl View {
     /// beyond an end is shown itself, because the row that counts it is no shorter.
     fn new(rows: &[Row], room: usize, top: usize) -> Self {
         let len = rows.len();
-        if len <= room || room < FEW {
+        if len <= room {
             return Self { from: 0, to: len };
         }
         let at = rows.iter().position(|(_, line)| line.marked);
+        if room < 3 {
+            let from = at.unwrap_or(top.min(len - 1));
+            return Self { from, to: from + 1 };
+        }
         let last = len + 1 - room;
         let view = |from: usize| match from {
             0 | 1 => Self {
@@ -455,8 +457,11 @@ pub(super) fn window(mut rows: Vec<Row>, room: usize, top: usize) -> Vec<Row> {
         let tap = Some(Tap("list".into()));
         (None, Line { tap, ..line })
     };
-    let above = (from > 0).then(|| more("↑", &rows[..from]));
-    let below = (to < rows.len()).then(|| more("↓", &rows[to..]));
+    // One of two rows has the session, and the other one counts those after it first.
+    let left = room.saturating_sub(to - from);
+    let below = (to < rows.len() && left > 0).then(|| more("↓", &rows[to..]));
+    let left = left - usize::from(below.is_some());
+    let above = (from > 0 && left > 0).then(|| more("↑", &rows[..from]));
     rows.truncate(to);
     rows.drain(..from);
     above.into_iter().chain(rows).chain(below).collect()

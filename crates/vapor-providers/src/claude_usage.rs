@@ -148,24 +148,30 @@ pub fn model_limit(account: &AccountRecord, family: Option<&str>, now_secs: u64)
         || model_refused(account, family, now_secs)
 }
 
+/// The weeks that count for one Claude model alone, or those of every model.
+pub(crate) fn model_weeks<'a>(
+    account: &'a AccountRecord,
+    family: Option<&str>,
+) -> impl Iterator<Item = &'a QuotaWindow> {
+    let usage = account.usage.as_ref();
+    let usage = usage.filter(|_| account.provider == ProviderKind::Claude);
+    let groups = usage.into_iter().flat_map(|usage| &usage.groups);
+    groups
+        .filter(move |group| {
+            CLAUDE_MODEL_GROUPS.contains(&group.name.as_str())
+                && family.is_none_or(|model| group.models.iter().any(|m| m == model))
+        })
+        .filter_map(|group| group.weekly.as_ref())
+}
+
 pub(crate) fn model_limit_window<'a>(
     account: &'a AccountRecord,
     family: Option<&str>,
     now_secs: u64,
 ) -> Option<&'a QuotaWindow> {
-    if account.provider != ProviderKind::Claude {
-        return None;
-    }
-    let usage = account.usage.as_ref()?;
-    usage
-        .groups
-        .iter()
-        .filter(|group| {
-            CLAUDE_MODEL_GROUPS.contains(&group.name.as_str())
-                && family.is_none_or(|model| group.models.iter().any(|m| m == model))
-        })
-        .filter_map(|group| group.weekly.as_ref())
-        .filter(|window| window_limited(window, usage.observed_at_secs, now_secs))
+    let read = account.usage.as_ref()?.observed_at_secs;
+    model_weeks(account, family)
+        .filter(|window| window_limited(window, read, now_secs))
         .max_by_key(|window| (window.resets_at_secs.is_none(), window.resets_at_secs))
 }
 

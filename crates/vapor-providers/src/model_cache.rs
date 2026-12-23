@@ -208,11 +208,15 @@ fn only_local(home: &Path) -> Option<String> {
 /// Without a newer reading, a refusal lasts as long as an undated full meter.
 pub(crate) const FRESH_SECS: Secs = 15 * 60;
 
+/// Where a login notes when it refused a model. Existing pools already keep Claude session
+/// reports under the first name.
+pub const REFUSALS: [&str; 2] = ["vapor.claude.refused", "vapor.model.refused"];
+
 fn refusal_key(provider: ProviderKind) -> &'static str {
+    let [claude, others] = REFUSALS;
     match provider {
-        // Existing pools already keep Claude session reports here.
-        ProviderKind::Claude => "vapor.claude.refused",
-        ProviderKind::Codex | ProviderKind::Antigravity => "vapor.model.refused",
+        ProviderKind::Claude => claude,
+        ProviderKind::Codex | ProviderKind::Antigravity => others,
     }
 }
 
