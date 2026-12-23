@@ -362,9 +362,23 @@ pub(crate) fn apply(config: &mut RunnerConfig, saved: &Options) -> Permissions {
     let mut opts = saved.clone();
     let unknown = client_options::leave_out_unknown(config.provider, &mut opts);
     config.left_out.extend(unknown.into_iter().map(Into::into));
-    let lost = |limit: &str| config.left_out.iter().any(|name| name == limit);
-    // Nobody can tell how much a lost limit allowed.
-    if lost("sandbox") || lost("approval") || lost("mode") {
+    // Nobody can tell how much a lost limit allowed, or whether an option that only another
+    // release knows is one. Without these the client does no more than before.
+    let no_limits = [
+        "model",
+        "effort",
+        "permissions",
+        "native_review",
+        "launch_questions",
+        "retries",
+        "followup",
+        "primer",
+    ];
+    if !config
+        .left_out
+        .iter()
+        .all(|name| no_limits.contains(&&**name))
+    {
         client_options::only_read(config.provider, &mut opts);
     }
     let args = client_options::arguments(config.provider, &opts).unwrap_or_default();
@@ -390,10 +404,20 @@ pub(crate) fn apply(config: &mut RunnerConfig, saved: &Options) -> Permissions {
         }
     };
     config.approvals.mode = Permissions::restrict(config.approvals.mode, limit);
+    config.left_out.sort();
+    config.left_out.dedup();
     Permissions {
         fixed,
         no_copy: no_copy.is_some(),
     }
+}
+
+/// What the person should know about saved options that this release can't use.
+pub(crate) fn left_out_notice(config: &RunnerConfig) -> Option<String> {
+    let names = config.left_out.join(", ");
+    let names = names.escape_debug();
+    (!config.left_out.is_empty())
+        .then(|| format!("This version can't use these saved options of the session: {names}."))
 }
 
 #[cfg(test)]
@@ -640,27 +664,35 @@ mod tests {
     fn an_option_that_this_release_does_not_know_never_ends_a_session() {
         use ProviderKind::{Claude, Codex};
         let mut saved = all_on("no-copy:auto");
+        assert_eq!(left_out_notice(&goes_on(Claude, &saved).0), None);
         saved["model"] = json!("opus");
         saved["mode"] = json!("acceptEdits");
         saved["effort"] = json!("tremendous");
-        saved["colour"] = json!("green");
+        saved["retries"] = json!("often");
         let (config, permissions) = goes_on(Claude, &saved);
-        assert_eq!(config.left_out, ["colour", "effort"]);
+        assert_eq!(config.left_out, ["effort", "retries"]);
         let args = ["--model", "opus", "--permission-mode", "acceptEdits"];
         assert_eq!(config.extra_args, args);
         assert_eq!(config.approvals.mode, ApprovalMode::Auto);
-        assert!(config.native_auto_review && config.auto_continue && permissions.no_copy);
+        assert!(config.native_auto_review && !config.auto_continue && permissions.no_copy);
 
-        // Nobody can tell how much a lost limit allowed, so the client gets its strictest.
-        for lost in [json!("everything"), json!(7)] {
-            saved["mode"] = lost;
-            let (mut config, permissions) = goes_on(Claude, &saved);
-            config.left_out.sort();
-            assert_eq!(config.left_out, ["colour", "effort", "mode"]);
+        // Nobody can tell how much a lost limit allowed, so the client gets its strictest. An
+        // option that only another release knows can be a limit too.
+        for (name, lost) in [
+            ("mode", json!("everything")),
+            ("mode", json!(7)),
+            ("may\u{1b}write", json!(false)),
+        ] {
+            let mut saved = saved.clone();
+            saved[name] = lost;
+            let (config, permissions) = goes_on(Claude, &saved);
+            assert_eq!(config.left_out, ["effort", name, "retries"]);
             let args = ["--model", "opus", "--permission-mode", "plan"];
             assert_eq!(config.extra_args, args);
             assert_eq!(config.approvals.mode, ApprovalMode::Off);
             assert!(!config.native_auto_review && permissions.no_copy);
+            let notice = left_out_notice(&config).unwrap();
+            assert!(!notice.contains(char::is_control), "{notice}");
         }
         let mut saved = all_on("superb");
         let (config, _) = goes_on(Codex, &saved);
