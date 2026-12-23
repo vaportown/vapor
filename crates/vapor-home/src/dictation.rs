@@ -363,7 +363,7 @@ impl Dictation {
         ];
         if now.seconds > 0 || matches!(now.state, State::Listening | State::Paused) {
             let time = format!("{}:{:02}", now.seconds / 60, now.seconds % 60);
-            words.push(Token::new(Tone::Text, time));
+            words.push(Token::new(Tone::Text, time).or(90, ""));
         }
         match now.state {
             State::Listening if !self.still => {

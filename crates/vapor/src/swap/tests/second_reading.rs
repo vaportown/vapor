@@ -130,3 +130,21 @@ fn a_session_that_vapor_opens_again_runs_nothing_less_than_before() {
     ];
     assert_eq!(opens_again_on(lists, logins), "claude:own");
 }
+
+// [limit.switch]
+/// The session can't wait on its own login, because nobody is signed in there. It goes on with
+/// less, as it does while it runs, or it wouldn't open at all.
+#[test]
+fn a_session_whose_login_is_signed_out_still_opens_where_there_is_less() {
+    let lists: &[(&str, &str, &str, &[&str])] = &[
+        ("claude:own", "opus", "claude-opus-5-6", ALL),
+        ("claude:less", "opus", "claude-opus-5-6", &ALL[..2]),
+    ];
+    let mut own = login("claude:own", 20, None);
+    own.readiness = AccountReadiness::SignedOut;
+    own.usage = None;
+    let logins = [own, login("claude:less", 20, None)];
+    let while_it_runs = goes(lists, &logins, false);
+    assert_eq!(while_it_runs.as_deref(), Some("claude:less"));
+    assert_eq!(opens_again_on(lists, logins), "claude:less");
+}
