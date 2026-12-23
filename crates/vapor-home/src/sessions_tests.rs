@@ -597,8 +597,8 @@ fn the_mark_of_a_client_takes_the_place_of_its_letters() {
     };
     ends(true, 68, "  (Claude) clb Fable max  Ultra   1m");
     // The mark takes two cells, so it stays in a row that has no room for the letters.
-    ends(true, 45, "  (Claude) clb max·u   1m");
-    ends(false, 45, "  clb max·u   1m");
+    ends(true, 46, "  (Claude) clb max·u    1m");
+    ends(false, 46, "  clb max·u    1m");
     ends(true, 42, "  clb max·u   1m");
 }
 

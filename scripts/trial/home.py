@@ -406,7 +406,8 @@ class Screen:
         return (self.tape.changed - self.last) / 1e6
 
     def misses(self, *words, within=20, cols=None):
-        """Waits until none of these words is on the screen, or in its first `cols` columns."""
+        """Waits until none of these words is on the screen, or in its first `cols` columns. The preview beside them shows what
+        a session did, so an answered command or question stands there rightly."""
         until(lambda: not any(w in self.text(cols) for w in words),
               lambda: "still " + " and ".join(f"“{w}”" for w in words if w in self.text(cols)) + f" on the {self.name}", within)
 
