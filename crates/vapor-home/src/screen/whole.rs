@@ -1072,17 +1072,17 @@ fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
     let mut screen = on_a_day(home, 36, 20);
     press(&mut screen, Code::Down, 1_000);
     assert!(text(&mut screen).contains("Show all (400 lines)"));
-    let mut ms = 2_000;
-    while !text(&mut screen).contains("Allow once") {
-        let sent = press(&mut screen, Code::Enter, ms);
-        assert_eq!(answered(&sent), [""; 0]);
-        press(&mut screen, Code::PageDown, ms + 500);
-        ms += 1_000;
-        assert!(ms < 80_000, "the end never comes");
-    }
-    assert!(text(&mut screen).contains("rm part-399"));
-    let sent = press(&mut screen, Code::Enter, ms);
-    assert_eq!(answered(&sent).len(), 1);
+    let mut read = HashSet::new();
+    let sent = (4..200).find(|n| {
+        let words = text(&mut screen);
+        let words = words.split_whitespace();
+        let parts = words.filter_map(|word| word.strip_prefix("part-"));
+        read.extend(parts.map(str::to_owned));
+        let code = if n % 2 == 0 { Code::Down } else { Code::Enter };
+        !answered(&press(&mut screen, code, 500 * n)).is_empty()
+    });
+    assert!(sent.is_some(), "it never gets to the answers");
+    assert_eq!(read.len(), 400);
 }
 
 // [screen.guard]

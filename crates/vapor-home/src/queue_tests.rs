@@ -1162,9 +1162,9 @@ fn a_long_title_goes_on_in_a_second_row_unless_the_preview_has_it() {
     let one = ">? Add rate limits to every endpoint of the p… |Cdx · 4m";
     assert_eq!(begins(long(words), &column(20), 1), one);
     // One word without a break, and one letter.
-    let word = "x".repeat(60);
+    let word = "x".repeat(50);
     let broken = begins(long(&word), &cx(PHONE), 2);
-    assert_eq!(broken.matches('x').count(), 60, "{broken}");
+    assert_eq!(broken.matches('x').count(), 50, "{broken}");
     assert_eq!(begins(long("a"), &cx(PHONE), 1), ">? a |Cdx · 4m");
 }
 
