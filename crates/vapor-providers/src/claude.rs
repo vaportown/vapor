@@ -1894,7 +1894,8 @@ impl ClaudeAdapter {
                 background = scanned.background;
                 staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
             } else {
-                background = Some(source.unread(target_account.provider == ProviderKind::Claude));
+                let same_client = target_account.provider == ProviderKind::Claude;
+                background = Some(source.unread(same_client, &mut history));
             }
         }
 
@@ -3431,6 +3432,14 @@ mod tests {
 
     /// The handoff after a limit in this conversation.
     fn handoff_after(path: &Path, target: &AccountRecord) -> HandoffBundle {
+        second_handoff(path, target, None)
+    }
+
+    fn second_handoff(
+        path: &Path,
+        target: &AccountRecord,
+        previous: Option<&HandoffBundle>,
+    ) -> HandoffBundle {
         ClaudeAdapter::build_session_handoff(
             &SessionId("session".into()),
             "/work",
@@ -3441,7 +3450,7 @@ mod tests {
             HandoffSource {
                 path: Some(path),
                 action: HandoffAction::Resume,
-                previous: None,
+                previous,
             },
         )
         .unwrap()
@@ -3451,19 +3460,30 @@ mod tests {
     fn a_conversation_that_nobody_can_read_goes_on_only_in_the_client_that_wrote_it() {
         let dir = test_dir();
         let gone = dir.join("gone.jsonl");
+        let first = dir.join("first.jsonl");
+        let request = "Move the export to the new interface.";
+        let row =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": request}});
+        fs::write(&first, format!("{row}\n")).unwrap();
         let claude = claude_account("claude:dst", None);
+        let earlier = handoff_after(&first, &claude);
         let mut codex = claude.clone();
         codex.provider = ProviderKind::Codex;
         for (target, waits) in [(claude, false), (codex, true)] {
-            let bundle = handoff_after(&gone, &target);
-            assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
-            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
-            assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
-            assert_eq!(
-                crate::stage::is_recap_prompt(&bundle.continuation_prompt),
-                waits
-            );
-            assert_eq!(crate::stage::left_unread(&bundle), waits);
+            // What an earlier handoff named is still known, also when nobody can read on.
+            for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
+                let bundle = second_handoff(&gone, &target, previous);
+                assert_eq!(bundle.active_prompt.as_deref(), known);
+                let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+                assert!(turns.eq(known), "{:?}", bundle.recent_turns);
+                assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+                assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+                assert_eq!(
+                    crate::stage::is_recap_prompt(&bundle.continuation_prompt),
+                    waits
+                );
+                assert_eq!(crate::stage::left_unread(&bundle), waits);
+            }
         }
     }
 

@@ -12,10 +12,11 @@
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, ProviderKind, ScreenClassification, VtScreen,
     classify, classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    read_folder_question, read_folder_question_lines,
+    menu_waits, read_approval_request, read_folder_question, read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
+const DASHED: &str = "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌";
 
 /// Text a conversation can show, at the column a tool's output or a pasted transcript
 /// would put it.
@@ -129,6 +130,90 @@ const QUOTES: &[(&str, &[&str])] = &[
             "",
             "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
             "esc to cancel",
+        ],
+    ),
+    (
+        "the end of antigravity's command approval",
+        &[
+            "   cargo test --test last",
+            "",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. No, cancel",
+            "",
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+            "esc to cancel  auto · Gemini 4 Carbon · medium",
+        ],
+    ),
+    (
+        "claude code's whole permission request",
+        &[
+            RULE,
+            " Bash command",
+            " Run the tests",
+            DASHED,
+            " cargo test",
+            DASHED,
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            "",
+            " Tab to amend · Esc to cancel",
+        ],
+    ),
+    (
+        "the end of claude code's permission request",
+        &[
+            " cargo test --test last",
+            DASHED,
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            "",
+            " Tab to amend · Esc to cancel",
+        ],
+    ),
+    (
+        "claude code's permission request with no first",
+        &[
+            " Do you want to proceed?",
+            " ❯ No",
+            "   Yes",
+            "",
+            " tab to amend · esc to cancel",
+        ],
+    ),
+    (
+        "the end of claude code's plan approval",
+        &[
+            "   Would you like to proceed?",
+            "",
+            "   ❯ 1. Yes, and use auto mode",
+            "     2. No, keep planning",
+        ],
+    ),
+    (
+        "codex's whole permission request",
+        &[
+            "  Would you like to run the following command?",
+            "",
+            "  $ cargo test",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "",
+            "  Press enter to confirm or esc to cancel",
+        ],
+    ),
+    (
+        "the end of codex's permission request",
+        &[
+            "  cargo test --test last",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "",
+            "  Press enter to confirm or esc to cancel",
         ],
     ),
 ];
@@ -271,6 +356,11 @@ fn text_quoted_above_a_live_composer_is_conversation_whatever_it_says() {
                     "{what}"
                 );
                 // No client's question is being asked, in any reader's eyes.
+                assert!(
+                    !menu_waits(provider, &screen.visible_lines(), 100),
+                    "{what}"
+                );
+                assert_eq!(read_approval_request(provider, &screen), None, "{what}");
                 for reader in PROVIDERS {
                     assert_eq!(read_folder_question(reader, &screen), None, "{what}");
                     assert_eq!(
@@ -380,6 +470,11 @@ fn a_quote_directly_above_the_composer_never_reads_as_a_dialog_or_a_limit() {
                 if live != Live::Idle {
                     assert_eq!(state, expected(provider, live), "{what}");
                 }
+                assert!(
+                    !menu_waits(provider, &screen.visible_lines(), 100),
+                    "{what}"
+                );
+                assert_eq!(read_approval_request(provider, &screen), None, "{what}");
                 for reader in PROVIDERS {
                     assert_eq!(read_folder_question(reader, &screen), None, "{what}");
                 }

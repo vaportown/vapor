@@ -37,6 +37,7 @@ fn session(key: &str, prompt: &str) -> NewSession {
         effort: Some(Effort::High),
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: None,
     }
 }
@@ -245,6 +246,7 @@ async fn the_screen_hears_the_new_session() {
             effort: None,
             ultra: false,
             folder: Some("/".into()),
+            login: None,
         };
         let prompt = "Look around".into();
         start(&state, key.into(), prompt, Family::Fable, choice, None).await
@@ -276,6 +278,37 @@ async fn a_start_without_a_login_leaves_its_key_free() {
     assert_eq!(no.unwrap_err().0, Refusal::SignedOut);
     assert_eq!(state.get_task("key"), None);
     assert!(rex.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_start_on_a_chosen_login_never_becomes_one_on_another() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let on = |login: &str| NewSession {
+        login: Some(login.into()),
+        ..session(&login.replace(':', "-"), "Fix the build")
+    };
+    // The other login has room for it, and it isn't the one that the person chose.
+    let no = begin(&state, on("claude:gone")).await.unwrap_err();
+    assert_eq!(no.0, Refusal::Gone);
+    assert!(rex.lock().unwrap().is_empty());
+    assert_eq!(state.get_task("claude-gone"), None);
+
+    assert_eq!(begin(&state, on("claude:a")).await.unwrap(), "claude-a");
+    let mut task = state.get_task("claude-a").unwrap();
+    assert_eq!(task.facets[FIRST_LOGIN], "claude:a");
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+
+    // It never got a conversation, so it comes back as a prompt for the same login.
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task);
+    let HomeReply::Draft { choice, .. } = open(&state, "claude-a".into(), None).await.unwrap()
+    else {
+        panic!("expected the prompt")
+    };
+    assert_eq!(choice.login.as_deref(), Some("claude:a"));
 }
 
 #[tokio::test]
@@ -626,7 +659,8 @@ async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() 
                 target: vapor_proto::home::Target::Model(Family::Fable),
                 effort: Some(Effort::High),
                 ultra: false,
-                folder: Some("/".into())
+                folder: Some("/".into()),
+                login: None,
             },
         }
     );
@@ -1384,6 +1418,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         effort: Some(Effort::High),
         ultra: false,
         folder: Some("/".into()),
+        login: None,
     };
     let prompt = "Check the build".to_owned();
     start(&state, first.into(), prompt, Family::Fable, choice, None)

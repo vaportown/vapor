@@ -204,6 +204,20 @@ pub fn create_dir(path: &Path, recursive: bool) -> io::Result<()> {
     }
 }
 
+/// Makes a link at `at` that leads to `target`, whether or not something is there. A name that
+/// is taken keeps what it has, and the call fails with `AlreadyExists`.
+pub fn link(target: &Path, at: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, at);
+        Err(crate::unsupported("making a link"))
+    }
+}
+
 /// Opens `path` as a file readable only by this user, as `how` says. A file this call
 /// creates gets the private mode; a file that is already there keeps its own.
 pub fn open(path: &Path, how: Create) -> io::Result<File> {

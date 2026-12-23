@@ -301,6 +301,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         effort: None,
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: Some((mission.into(), Role::Chat)),
     }
 }
@@ -1974,6 +1975,8 @@ fn ready(family: Family, level: Effort) -> ModelRow {
         client: family.client(),
         models: vec![vapor_proto::home::Model {
             family,
+            name: None,
+            cost: None,
             release: None,
             newest: None,
             order: vec!["one".into()],
@@ -2092,6 +2095,7 @@ fn a_worker_without_a_level_runs_at_the_persons_level() {
         effort: Some(Effort::Max),
         ultra: false,
         folder: None,
+        login: None,
     };
     let saved = crate::home::models::set_default(&bed.stand.state, best);
     bed.stand.tokio.block_on(saved).unwrap();
@@ -2114,6 +2118,7 @@ fn a_worker_inherits_ultra_only_from_the_mission() {
             effort: Some(Effort::Max),
             ultra: !on,
             folder: None,
+            login: None,
         };
         let save = crate::home::models::set_default(&bed.stand.state, saved);
         bed.stand.tokio.block_on(save).unwrap();

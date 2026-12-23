@@ -141,17 +141,22 @@ pub(super) fn source(
 impl PendingHandoff {
     /// Work that was cut off goes on in the next client, also when this one refused before it
     /// wrote the handoff down. A recap keeps its answer for the review only when the client
-    /// refused exactly this handoff. Once the transcript shows new work, stage that
-    /// conversation instead.
+    /// refused exactly this handoff. Once the client did some of the work, stage its own
+    /// conversation instead. So does a file (`recorded`) whose turn could not be read: only a
+    /// missing file says that nothing was done.
     pub(super) fn carry(
         &self,
         reader: &FailureReader,
+        recorded: bool,
         tail: Option<&str>,
     ) -> Option<(stage::HandoffAction, Option<CompletedTurn>)> {
         use vapor_providers::interrupted::{HandoffProgress, handoff_progress};
         let original = || Some((self.action, self.completed.clone()));
         if self.submission == Submission::BeforeEnter {
             return original();
+        }
+        if self.action == stage::HandoffAction::Resume && recorded && tail.is_none() {
+            return None;
         }
         let start = unix_ms(reader.started_at);
         let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);

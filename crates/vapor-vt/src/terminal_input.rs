@@ -35,7 +35,7 @@ fn first(bytes: &[u8]) -> Option<(TerminalInput, usize)> {
                 .take_while(|byte| (0x20..=0x3f).contains(*byte))
                 .count();
             let len = fields + 3;
-            let kind = match (&body[..fields], *body.get(fields)?) {
+            let kind = match (&body[..fields], *body[fields..].first()?) {
                 // This byte can't end a sequence, so it begins the next part.
                 (_, 0x00..=0x3f | 0x7f..) => return Some((Keys, len - 1)),
                 ([b'<', ..], b'M' | b'm') | ([b'0'..=b'9', ..], b'M') => Pointer,
