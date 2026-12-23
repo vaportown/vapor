@@ -365,11 +365,6 @@ async fn exchange_with_token(
     body: Option<&Value>,
     override_token: Option<&str>,
 ) -> Result<(u16, Value), String> {
-    if !client.endpoint().is_some_and(|e| e.is_local()) {
-        return Err(
-            "Landings are kept by the daemon on the host the session runs on. Unset VAPOR_DAEMON_URL, or run this command there.".into(),
-        );
-    }
     let body = body.map(Value::to_string);
     let body = body.as_deref().map(str::as_bytes);
     // A registration waits for the daemon's own read of the pull request.
