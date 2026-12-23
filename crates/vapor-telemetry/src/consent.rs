@@ -165,15 +165,6 @@ pub fn update(
     change: impl FnOnce(&mut Consent) -> bool,
 ) -> io::Result<Option<Consent>> {
     let _lock = lock(path)?;
-    update_locked(path, mode, change)
-}
-
-/// [`update`] for a caller already holding [`lock`].
-pub fn update_locked(
-    path: &Path,
-    mode: Mode,
-    change: impl FnOnce(&mut Consent) -> bool,
-) -> io::Result<Option<Consent>> {
     let mut consent = match load(path) {
         Loaded::Found(c) if c.schema <= SCHEMA || mode == Mode::Force => c,
         Loaded::Missing if mode == Mode::Existing => return Ok(None),
@@ -237,14 +228,6 @@ pub fn mark_notice_shown(path: &Path) -> io::Result<(Option<Consent>, bool)> {
         marked
     })?;
     Ok((after, marked))
-}
-
-/// A new install id after sign-out, only for an existing readable file.
-pub fn rotate_existing(path: &Path) -> io::Result<Option<Consent>> {
-    update(path, Mode::Existing, |c| {
-        c.rotate();
-        true
-    })
 }
 
 #[cfg(test)]

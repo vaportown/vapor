@@ -2362,7 +2362,6 @@ async fn run_provider(
         let mut runner = PtySessionRunner::new(config, client)
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
-            .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_event_callback(move |event| {
                 // Before the first child starts, allow the host time to enroll
