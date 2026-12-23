@@ -11,6 +11,7 @@ pub mod claude;
 pub mod claude_auth;
 pub mod claude_login;
 pub mod claude_reset;
+pub mod claude_running;
 pub mod claude_usage;
 pub mod codex;
 pub mod codex_rpc;
