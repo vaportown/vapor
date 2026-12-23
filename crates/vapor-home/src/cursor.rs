@@ -154,8 +154,8 @@ fn room(cx: &Cx) -> usize {
 
 fn label(text: &str) -> String {
     match text.lines().count() {
-        0 | 1 => format!("[pasted {} letters]", text.chars().count()),
-        lines => format!("[pasted {lines} lines]"),
+        0 | 1 => format!("[paste · {} letters]", text.chars().count()),
+        lines => format!("[paste · {lines} lines]"),
     }
 }
 
@@ -905,7 +905,7 @@ mod tests {
         type_all(&mut field, "Fix it");
         let whole = format!("Read this: {log}Fix it");
         assert_eq!(field.text(), whole);
-        let row = "Read this: [pasted 12 lines]Fix it";
+        let row = "Read this: [paste · 12 lines]Fix it";
         assert_eq!(drawn(&field, 60, 9).0, [row]);
 
         field.key(ctrl('a'), &CX);
@@ -984,7 +984,7 @@ mod tests {
         let new = format!("Read {} and explain it", "x".repeat(1_000));
         field.set(&new);
         assert_eq!(field.text(), new);
-        let row = "Read [pasted 1000 letters] and explain it";
+        let row = "Read [paste · 1000 letters] and explain it";
         assert_eq!(drawn(&field, 60, 9).0, [row]);
         assert_eq!(field.take(), new);
         assert_eq!(drawn(&field, 60, 9), (vec!["Hint".into()], Some((0, 0))));

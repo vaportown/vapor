@@ -9,6 +9,7 @@
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
 use crate::ends;
+use crate::history::History;
 use crate::names::{self, Word};
 use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
@@ -31,6 +32,8 @@ const CUT_OFF: &str = "Vapor closed before an answer came. Enter won't start thi
 #[derive(Debug, Clone)]
 pub struct Prompt {
     field: Field,
+    /// The prompts that were sent, which Up brings back.
+    history: History,
     pick: Pick,
     from: Option<String>,
     origins: Origins,
@@ -416,6 +419,7 @@ impl Prompt {
                     typed.end += 1;
                 }
                 self.field.replace(typed, "");
+                self.history.edited();
                 self.track_request(false, None);
             }
         }
@@ -502,12 +506,14 @@ impl Prompt {
         // A name at the edge of a fragment may be in the middle of the paste.
         if !whole {
             let fits = self.field.paste(text);
+            self.history.edited();
             return self.pasted(&[], fits, home);
         }
         let (before, after) = self.field.text().split_at(self.field.at());
         let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
         let (names, rest) = names::split(text, home, start, end);
         let fits = self.field.paste(rest);
+        self.history.edited();
         self.pasted(&names, fits, home)
     }
 
@@ -566,6 +572,7 @@ impl Prompt {
             },
         };
         self.field.take();
+        self.history.edited();
         self.track_request(false, None);
         self.pick = Pick::after(&start.choice);
         self.under = Under::Nothing;
@@ -603,6 +610,7 @@ impl Prompt {
         }
         let (start, why) = self.unsent.remove(0);
         self.field.restore(start.field.clone());
+        self.history.edited();
         self.origins = Origins::default();
         self.pick = Pick::of(&start.choice);
         self.from.clone_from(&start.from);
@@ -630,6 +638,7 @@ impl Prompt {
             Code::Tab | Code::Enter if plain && !ready(home) => {
                 return Did::And(Then::Focus(Which::Setup));
             }
+            Code::Enter if plain && self.new_row() => self.typed(home),
             Code::Enter if plain => return self.start(home, cx),
             Code::Tab if plain => match &self.under {
                 Under::Models(_) => self.under = Under::Nothing,
@@ -652,9 +661,16 @@ impl Prompt {
                     || !self.origins.undo.is_empty()
                     || !self.origins.redo.is_empty();
                 let was_blank = tracking && self.blank();
+                let at = self.field.at();
+                if (at == 0 || at == self.field.text().len())
+                    && let Some(did) = self.recall(key)
+                {
+                    return did;
+                }
                 match self.field.key(key, &beside_the_sign(cx)) {
-                    Typed::Pass => return Did::Pass,
+                    Typed::Pass => return self.recall(key).unwrap_or(Did::Pass),
                     Typed::Changed => {
+                        self.history.edited();
                         if tracking {
                             self.track_request(was_blank, Some(key));
                         }
@@ -669,6 +685,43 @@ impl Prompt {
             }
         }
         Did::Done
+    }
+
+    /// A `\` before Enter begins a new row, as in the clients.
+    fn new_row(&mut self) -> bool {
+        let at = self.field.at();
+        let escaped = self.field.text()[..at].ends_with('\\') && !self.field.folded(at - 1);
+        escaped && {
+            self.history.edited();
+            self.field.replace(at - 1..at, "\n")
+        }
+    }
+
+    /// Up on an empty prompt brings back the prompts that were sent, the newest first. Down
+    /// leads to the newer ones and to the empty prompt again. With the cursor inside of a
+    /// prompt, both move it there first.
+    fn recall(&mut self, key: Key) -> Option<Did> {
+        if key != Key::plain(key.code) {
+            return None;
+        }
+        let browsing = self.history.browsing();
+        let text = self.field.text();
+        let end = text.len();
+        let found = match key.code {
+            Code::Up if browsing || text.trim().is_empty() => self.history.older(text),
+            Code::Down if browsing => self.history.newer(),
+            _ => return None,
+        };
+        let Some(found) = found.map(str::to_owned) else {
+            // Nothing is older than the oldest one, and it stays.
+            return browsing.then_some(Did::Done);
+        };
+        let was_blank = self.blank();
+        self.field.replace(0..end, &found);
+        self.track_request(was_blank, None);
+        // A name at its end was text when it was sent.
+        self.kept = names::typing(&self.field).map(|word| word.start);
+        Some(Did::Done)
     }
 
     /// Nothing when the list has no use for the key. A digit takes an earlier choice and `U`
@@ -768,6 +821,7 @@ impl Prompt {
             under if !self.field.is_empty() => {
                 let was_blank = self.blank();
                 self.field.take();
+                self.history.edited();
                 self.track_request(was_blank, None);
                 self.kept = None;
                 if let Under::Models(_) = under {
@@ -928,6 +982,7 @@ impl Part for Prompt {
         let (names, rest) = names::split(text, home, true, true);
         let was_blank = self.blank();
         let fits = self.field.set(rest);
+        self.history.edited();
         self.track_request(was_blank, None);
         self.pasted(&names, fits, home)
     }
@@ -997,6 +1052,7 @@ impl Part for Prompt {
             if !self.field.paste(&prompt) {
                 return Did::And(Then::Say(TOO_LONG.into()));
             }
+            self.history.edited();
             self.pick = Pick::of(&choice);
             (self.again, self.started, self.kept) = (None, None, None);
             self.say(
@@ -1008,6 +1064,7 @@ impl Part for Prompt {
         }
         match (self.asks.pop_front(), reply) {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
+                self.history.started(&start.prompt);
                 if self.starting().is_none() && self.quiet_since(&start) {
                     let Start { choice, less, .. } = start;
                     self.started = Some(Started { id, choice, less });
@@ -1048,6 +1105,7 @@ impl Part for Prompt {
         json!({
             "from": self.from,
             "field": self.field.save(),
+            "history": self.history,
             "pick": self.pick,
             "unsent": self.unsent,
             "pending": pending,
@@ -1064,6 +1122,7 @@ impl Part for Prompt {
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
         self.origins = Origins::default();
+        self.history = read(&saved["history"]);
         self.pick = read(&saved["pick"]);
         self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
         self.asks = pending(&saved).collect();
@@ -1763,10 +1822,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "✓ Started Opus max with Ultra  ↵ open");
         t.home.sessions = crate::sample::busy().sessions;
         t.home.sessions[0].login = Some("claude-a".into());
-        assert_eq!(
-            t.line(),
-            "✓ Started Opus max with Ultra on Claude A  ↵ open"
-        );
+        assert_eq!(t.line(), "✓ Started Opus max with Ultra on cla  ↵ open");
         t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
             client: vapor_proto::home::Client::Claude,
             model: "claude-opus-5-6".into(),
@@ -1775,7 +1831,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         });
         assert_eq!(
             t.line(),
-            "✓ Started Opus high, not Opus max with Ultra, on Claude A  ↵ open"
+            "✓ Started Opus high, not Opus max with Ultra, on cla  ↵ open"
         );
     }
 
@@ -2029,6 +2085,91 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.prompt.send(), Did::Done);
         assert_eq!(t.text(), "kept");
         t.prompt.restore(Value::Null);
+    }
+
+    // ---- Earlier prompts ----
+
+    #[test]
+    fn up_brings_earlier_prompts_back_and_down_leads_to_the_empty_one() {
+        let mut t = Try::empty();
+        assert_eq!(t.press("up"), Did::Pass, "nothing was sent yet");
+        for text in ["one", "two"] {
+            t.press(&format!("{text} enter"));
+            t.reply(HomeReply::Started { id: text.into() });
+        }
+        t.press("three enter");
+        t.refuse("Rex isn't running.");
+        assert_eq!(
+            t.press("up"),
+            Did::Pass,
+            "what didn't start is a draft again"
+        );
+        t.press("ctrl+c");
+        // A new screen knows them too.
+        t.restart(None);
+        let go = |t: &mut Try, key: &str| (t.press(key), t.text().to_owned());
+        let done = |text: &str| (Did::Done, text.to_owned());
+        for (key, text) in [
+            ("up", "two"),
+            ("up", "one"),
+            ("up", "one"),
+            ("down", "two"),
+            ("down", ""),
+        ] {
+            assert_eq!(go(&mut t, key), done(text), "{key}");
+        }
+        assert_eq!(go(&mut t, "down"), (Did::Pass, String::new()));
+        // It starts as if it had been typed, and is the newest one then.
+        t.press("up up enter");
+        assert_eq!(t.starts().last().unwrap().1, "one");
+        t.reply(HomeReply::Started { id: "s3".into() });
+        assert_eq!(go(&mut t, "up"), done("one"));
+        assert_eq!(go(&mut t, "up"), done("two"));
+    }
+
+    #[test]
+    fn an_earlier_prompt_that_was_changed_is_a_draft() {
+        let mut t = Try::empty();
+        t.press("one enter");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        t.press("two shift+enter rows enter");
+        t.reply(HomeReply::Started { id: "s2".into() });
+        // With the cursor inside of it, the arrows move the cursor first.
+        t.press("up left up");
+        assert_eq!((t.text(), t.prompt.field.at()), ("two\nrows", 3));
+        t.press("up");
+        assert_eq!(t.text(), "one");
+        t.press("s");
+        for key in ["up", "down"] {
+            assert_eq!(t.press(key), Did::Pass);
+            assert_eq!(t.text(), "ones");
+        }
+        // Ctrl+Z takes back the letter and then what Up did.
+        t.press("ctrl+z");
+        assert_eq!(t.text(), "one");
+        t.press("ctrl+z");
+        assert_eq!(t.text(), "two\nrows");
+    }
+
+    /// A name in an earlier prompt was text when it was sent.
+    #[test]
+    fn a_name_at_the_end_of_an_earlier_prompt_stays_text() {
+        let mut t = Try::empty();
+        t.press("ask space @s esc enter");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        t.press("up enter");
+        let starts = t.starts();
+        assert_eq!((&*starts[1].1, &*starts[1].2), ("ask @s", "Opus max"));
+    }
+
+    #[test]
+    fn a_backslash_before_enter_begins_a_new_row() {
+        let mut t = Try::empty();
+        t.press("a\\ enter b");
+        assert_eq!(t.text(), "a\nb");
+        assert!(t.sent.is_empty());
+        t.press("enter");
+        assert_eq!(t.starts()[0].1, "a\nb");
     }
 
     // ---- The folder ----
@@ -2424,7 +2565,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("Tab models", "Claude · Opus 5.6 · max  Ultra"),
             ("Terra", "Codex · Terra · max  Ultra"),
             ("low", "Codex · Terra · low "),
-            ("Antigravity", "Antigravity · Neon · low "),
+            ("Antigravity", "Antigravity · Neon · low"),
             // A low level turned Ultra off, and Ultra needs a high one.
             ("Sol", "Codex · Sol · low "),
             ("Ultra needs xhigh", "Codex · Sol · max  Ultra"),
@@ -2582,7 +2723,9 @@ Claude A   1 session                    resets Mon 7pm   71%
                 match t.sent.pop() {
                     Some(HomeRequest::Start { prompt, choice, .. }) => {
                         prop_assert!(!prompt.trim().is_empty());
-                        let started = ends::head(&Pick::of(&choice), &t.home, &t.cx);
+                        let mut cx = t.cx;
+                        cx.now -= READ;
+                        let started = ends::head(&Pick::of(&choice), &t.home, &cx);
                         let started = started.line(t.cx.width).text();
                         prop_assert_eq!(started.trim_start_matches("≋ "), &line);
                         let away = matches!(

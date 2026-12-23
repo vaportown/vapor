@@ -206,7 +206,8 @@ impl Grid {
             let end = columns(*gap).last().map_or(0, |end| end - gap);
             end + if ends > 0 { ends + 2 } else { 0 } <= width
         };
-        let gap = [3, 2, 1].into_iter().find(fits).unwrap_or(1);
+        // Every word has a space on both sides, so two cells are the least.
+        let gap = if fits(&3) { 3 } else { 2 };
         let mut columns = columns(gap);
         columns.pop();
         if columns.is_empty() {
@@ -235,12 +236,13 @@ impl Grid {
         line
     }
 
-    /// How many of these words fit in a row. The loop cuts a single word that doesn't.
-    fn fit(&self, words: &[Piece], flow: bool, ends: usize) -> usize {
+    /// How many of these words fit in a row whose right end has `end` cells. The loop cuts a
+    /// single word that doesn't.
+    fn fit(&self, words: &[Piece], flow: bool, end: usize) -> usize {
         // The space after the last word may hang over the end of the row.
-        let fits = |n: &usize| {
-            width(&self.row("", None, &words[..*n], flow).left) + ends <= self.width + 1
-        };
+        let end = if end > 0 { end + 2 } else { 0 };
+        let fits =
+            |n: &usize| width(&self.row("", None, &words[..*n], flow).left) + end <= self.width + 1;
         (1..=words.len()).take_while(fits).last().unwrap_or(1)
     }
 }
@@ -342,10 +344,10 @@ impl Chooser {
                 Hit::Pick(Word::Client(row.client)).tap(),
             ));
             // Names that are too long for the columns follow each other instead.
-            let flow = grid.fit(&words, false, width(&end) + 1) < words.len();
+            let flow = grid.fit(&words, false, width(&end)) < words.len();
             let (mut rest, mut end) = (&words[..], Some(end));
             while !rest.is_empty() {
-                let room = end.as_ref().map_or(0, |end| width(end) + 1);
+                let room = end.as_ref().map_or(0, |end| width(end));
                 let (now, after) = rest.split_at(grid.fit(rest, flow, room));
                 let mut line = grid.row(row.client.name(), label.take(), now, flow);
                 line.marked = now.iter().any(is_on);
@@ -520,12 +522,12 @@ mod tests {
             Line::new("", lines[1].right.clone()).text()
         }
         let mut home = sample();
-        assert!(claude(&home, Family::Sol).starts_with("Claude A 62%"));
+        assert!(claude(&home, Family::Sol).starts_with("cla 62%"));
 
         // It is 3:20pm. Opus is empty, and Sonnet has room.
         let until = Some(CX.now + 5 * 3_600);
         set(&mut home, Family::Opus, Room::UsedUp { until });
-        assert!(claude(&home, Family::Sol).starts_with("Claude A 62%"));
+        assert!(claude(&home, Family::Sol).starts_with("cla 62%"));
         assert_eq!(claude(&home, Family::Opus), "back at 8:20pm");
 
         set(&mut home, Family::Sonnet, Room::NoLogin);
