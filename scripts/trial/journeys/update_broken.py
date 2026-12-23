@@ -198,8 +198,9 @@ def copy_put_back(home):
     def old_state():
         return {m["id"]: (m["status"], m["brief"]) for m in json.loads(home.vapor("mission", "list", "--json"))["missions"]}
     before = old_state()
-    me.act_old("/v1/history/auto-summaries", action="on", source="claude", daily_fuel=20, turn_fuel=1)
-    until((database(home).parent / "prompt-history/search.db").exists, "the old version doesn't begin its summaries", 60)
+    # This is how `vapor history import` begins the file of the summaries. The command wants port 7845.
+    me.act_old("/v1/history/apply", session_id="claude:000000000000000000000001", project="door", changes=[
+        {"action": "upsert", "kind": "prompt", "exchange_id": "e_000000000000000000000002", "started_at_secs": 8, "text": "Paint the door"}])
     done = home.run(home.env["SHELL"], "-c", COPY)
     home.say("the copy:", done.stdout, done.stderr)
     home.check(done.returncode == 0 and "\nok\n" in done.stdout, "the copy failed")

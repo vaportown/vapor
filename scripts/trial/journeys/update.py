@@ -87,7 +87,8 @@ def other_sessions(home):
     screen.picture("other-sessions")
     home.picture("feed", json.dumps(me.feed(), indent=1))
     me.has(mine, server)
-    home.check(not home.calls("manager turn"), "a judge looked at the request of a session with approvals off")
+    judged = [call for call in home.calls("manager turn") if "whether Vapor approves a coding agent" in call["prompt"]]
+    home.check(not judged, "a judge looked at the request of a session with approvals off")
     screen.tap("Open")
     home.front("rm -rf build")
     home.app.key("enter")
@@ -278,9 +279,11 @@ def settings(home):
     home.act(do="same_client", on=True)
     home.act(do="summaries", on=False)
     home.act(do="login", id="claude:bea", act="resume")
+    # What was read during a hold no longer counts. The next round comes within three minutes, and the row offers “Read again”.
+    home.act(do="login", id="claude:bea", act="read_again")
     home.act(do="login", id=codex, act={"hold": {"until": later}})
     home.act(do="set_default", choice={"target": {"model": "astra"}, "folder": str(home.root / "work"), "effort": "high"})
-    until(lambda: kept()["claude:bea"]["is"] == "ready" and kept()[codex]["is"] == "on_hold", lambda: f"the two holds are {kept()}", 90)
+    until(lambda: kept()["claude:bea"]["is"] == "ready" and kept()[codex]["is"] == "on_hold", lambda: f"the two holds are {kept()}", 30)
     mine = kept()
     home.say("under the new version:", mine)
     screen.end()
@@ -370,6 +373,67 @@ def missions(home):
     home.check(not ran, f"a mission started by itself: {ran[:2]}")
     home.act(do="mission", id="cake", act="resume")
     until(lambda: now_missions(me)["cake"][0] == "resting", lambda: f"a resumed mission is {now_missions(me)['cake']}")
+    me.all_well()
+
+
+# What an agent runs at the end of its pass, when it needs the person's answer to go on.
+ASKS = """vapor ask --no-wait 'Which colour?' --choice crimson --choice azure | python3 -I -c '
+import json, os, sys
+wake = json.load(sys.stdin)["notification"]["mission_next_wake"]
+print(json.dumps({"run_id": os.environ["VAPOR_TASK_ID"], "result": "The gate is sanded.", "goals": [], "next_wake": wake}))' |
+vapor mission checkpoint --json-stdin"""
+
+
+@journey("missions.list", "queue.answer-once", limit=290)
+def missions_at_work(home):
+    """During the update, one mission's session works, and another mission waits for an answer. Its result and the answer arrive once."""
+    home.approvals("off")
+    home.plan(**{
+        "Write the page": [["work", 280, "Writing"]],
+        "Paint the gate": [["shell", ASKS], ["say", "Asked for the colour."], ["wait"]]})
+    home.set("manager", [{"when": "crimson", "status": "The gate gets its colour.", "next_check": 3600, "done": False, "actions": []}])
+    me = Person(home)
+    door = home.root / "src/door"
+    door.mkdir(parents=True)
+    home.run("git", "init", "-q", door)
+
+    def its_pass(name, brief):
+        home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", "--every", str(DAY))
+        home.vapor("mission", "wake", name)
+        return until(lambda: next((call["pid"] for call in home.calls("prompt") if f"Mission: {brief}" in call["prompt"]), None),
+                     lambda: f"no session starts for “{name}”: {home.vapor('mission', 'passes', name)}", 90)
+
+    def ran(pid):
+        return [(call["code"], call["text"]) for call in home.calls("program ended") if call["pid"] == pid]
+    gate = its_pass("gate", "Paint the gate")
+    code, words = until(lambda: ran(gate), "the question isn't asked", 30)[0]
+    home.check(code == 0, f"the pass of “gate” couldn't end: {words}")
+    page = its_pass("page", "Write the page")
+
+    screen = me.update()
+    found = now_missions(me)
+    home.picture("missions-after-the-update", json.dumps([list(found.values()), me.feed()["needs"]], indent=1))
+    home.check(found["page"][2]["workers"] and "goes on as w1" in json.dumps(found["page"][2]), f"the session at work isn't the mission's worker: {found['page']}")
+    screen.sees("Which colour?", "crimson")
+    screen.picture("missions-at-work")
+    screen.tap("crimson")
+    screen.misses("Which colour?")
+
+    def lines(name, words):
+        return [line for line in now_missions(me)[name][2]["log"] if words in json.dumps(line)]
+    until(lambda: lines("gate", "crimson"), lambda: f"the answer isn't in the mission's log: {now_missions(me)['gate']}")
+    until(lambda: any("crimson" in call["prompt"] for call in home.calls("manager turn")), "no manager hears of the answer", 60)
+    home.tell(next(c["session"] for c in home.clients() if c["pid"] == page), "steps", steps=[
+        ["shell", "echo '{}' | vapor mission checkpoint --json-stdin"], ["shell", "vapor mission log --result 'The page is written.'"], ["say", "The page is done."], ["wait"]])
+    _, words = until(lambda: ran(page), "the session at work doesn't go on", 30)[0]
+    home.check("vapor mission log --result" in words, f"the old command doesn't name the new one: {words}")
+    until(lambda: ran(page)[1:], "the result isn't written")
+    until(lambda: lines("page", "The page is written."), lambda: f"the result isn't in the log: {now_missions(me)['page']}")
+    time.sleep(5)
+    home.picture("missions-in-the-end", json.dumps(list(now_missions(me).values()), indent=1))
+    home.check(len(lines("gate", "Answer: crimson")) == 1, f"the answer stands in the log {len(lines('gate', 'Answer: crimson'))} times")
+    home.check(len(lines("page", "The page is written.")) == 1, f"the result stands in the log {len(lines('page', 'The page is written.'))} times")
+    screen.picture("missions-in-the-end")
     me.all_well()
 
 
