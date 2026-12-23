@@ -377,9 +377,13 @@ fn room_for_manager(
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    let runs = |row: &&AccountRecord| {
+        let client = model_cache::client(row.provider);
+        crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()
+    };
     // Nobody presses Enter for a manager's turn. So it costs money only where the person has
-    // no other login, not even one that is signed out.
-    let only = rows.iter().all(per_token);
+    // no other login for it, not even one that is signed out.
+    let only = rows.iter().filter(runs).all(per_token);
     let rows = || rows.iter().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
@@ -774,10 +778,14 @@ mod tests {
         let mut out = login("out", 0, 0);
         (out.usage, out.readiness) = (None, AccountReadiness::SignedOut);
         assert_eq!(room(&with(out), &[]), ManagerRoom::Empty { until: None });
-        // Without another login, the mission runs on what the person has.
+        // Without another login that could, the mission runs on what the person has.
+        let mut other = login("other", 900, 90_000);
+        other.provider = ProviderKind::Antigravity;
+        let mut away = login("away", 900, 90_000);
+        away.host_id = Some(HostId("another Mac".into()));
         for only in paid {
             let free = ManagerRoom::Free(only.id.clone());
-            assert_eq!(room(&[only], &[]), free);
+            assert_eq!(room(&[only, other.clone(), away.clone()], &[]), free);
         }
     }
 
