@@ -229,7 +229,8 @@ mod tests {
     fn folder(text: &str, selected: usize) -> FolderQuestion {
         FolderQuestion {
             provider: vapor_vt::ProviderKind::ClaudeCode,
-            folders: vec![text.into()],
+            folder: Some(text.into()),
+            repository: None,
             selected,
             accept: 1,
             choice_count: 2,

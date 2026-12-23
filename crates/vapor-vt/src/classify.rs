@@ -177,7 +177,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     // editor can be choices, even if the conversation contains a numbered list.
     let lines = match claude_screen::composer_with_status(lines) {
         Some((editor, status)) if editor.limit_notice.is_some() => status,
-        _ => lines,
+        _ => crate::rows::above_title_rule(lines),
     };
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;

@@ -33,7 +33,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Enter uses the client, model, effort, and login shown above the prompt and the folder shown below it. Vapor never chooses a model from the words in the prompt. Running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
 - One Enter starts one session in the background, even if the reply is lost. The next prompt keeps the folder and restores the default model and effort, and Up on an empty prompt brings earlier ones back. `[prompt.start]`
 - Tab opens a list of every client, model, and effort level that shows what the login for each client has left, and Ultra is a switch that goes with xhigh and max. `[prompt.models]`
-- A known name after `@` selects a client, model, effort, folder, or mission, and unknown names stay in the prompt. `[prompt.names]`
+- A known name after `@` selects a client, model, effort, folder, or mission, and a file stays in the prompt as its path. A command after `/` at the start does what its key does. Any other word is sent as you typed it. `[prompt.names]`
 - A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
 - Until you save a default, Vapor prefers Claude's Opus or the preferred model of your first available client. If the preferred model is missing, Vapor selects the first model on that row. `[prompt.default]`
 - Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`
@@ -80,10 +80,10 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Usage
 
-- One line says when every login will be empty and what resets next, or what percentage of the full weekly allowance will expire unused. `[usage.line]`
+- The heading says for each client when its logins will be empty, when one is back, or how much is left. Where the pane has room, one line beside the curve of all logins says when every login will be empty and what resets next, or what percentage of the full weekly allowance will expire unused. `[usage.line]`
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
-- Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`
+- Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it, and the last row of the screen names the highlighted login in full. `[usage.login]`
 - Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
 - With no login set up, the steps to add one take the place of these rows, and the prompt keeps its text. `[usage.first-run]`
 
