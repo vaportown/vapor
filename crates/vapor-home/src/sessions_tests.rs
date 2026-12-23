@@ -13,6 +13,7 @@ pub(super) fn cx(width: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     }

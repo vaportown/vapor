@@ -3,6 +3,7 @@
 
 //! A made-up day, for the `look` example and for tests. Nothing in it is real.
 
+use vapor_core::codes::codes;
 use vapor_proto::home::{
     Answer, Change, Changed, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family, Group,
     Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
@@ -201,6 +202,7 @@ pub fn quiet() -> Home {
     .map(|(family, effort)| Choice {
         target: Target::Model(family),
         effort: Some(effort),
+        ultra: false,
         folder: None,
     })
     .collect();
@@ -232,6 +234,8 @@ fn settings() -> Settings {
             fixed: None,
             best: "Opus and Astra max, Neon xhigh".into(),
             balanced: "Opus, Astra, and Neon at medium".into(),
+            saved: None,
+            note: None,
         }),
     }
 }
@@ -541,8 +545,11 @@ fn needs() -> Vec<Need> {
                 mission: None,
                 text: text.into(),
                 detail: None,
+                held: None,
+                care: false,
                 reply,
                 since: session.updated,
+                until: None,
                 seen: "1".into(),
             })
         })
@@ -618,6 +625,11 @@ fn missions() -> Vec<Mission> {
                     ]
                 },
                 updated,
+                code: String::new(),
+                fuel: None,
+                limit: None,
+                models: Vec::new(),
+                every: None,
             }
         })
         .collect()
@@ -710,7 +722,7 @@ fn logins() -> Vec<Login> {
         (Antigravity, "A", Parked, 87, (6, 9), (100, 0), 0, 0),
     ];
     let rows = rows.into_iter();
-    rows.map(|(client, name, state, left, week, five, speed, sessions)| {
+    let logins = rows.map(|(client, name, state, left, week, five, speed, sessions)| {
         let window = |name: &str, left, resets, only| Window {
             name: name.into(),
             left,
@@ -734,6 +746,7 @@ fn logins() -> Vec<Login> {
             id,
             client,
             name: format!("{} {name}", client.name()),
+            code: String::new(),
             plan: plan(client).map(Into::into),
             state,
             windows,
@@ -754,8 +767,21 @@ fn logins() -> Vec<Login> {
             week: Some(week_of(left, resets, speed.unwrap_or(0), works)),
             day: soon.map(|resets| day_of(five.0, resets)),
         }
-    })
-    .collect()
+    });
+    with_codes(logins.collect())
+}
+
+/// Gives each login the code that the daemon would give it.
+fn with_codes(mut logins: Vec<Login>) -> Vec<Login> {
+    let all = logins.clone();
+    let codes = codes(
+        all.iter()
+            .map(|l| (l.client, l.id.as_str(), l.name.as_str())),
+    );
+    for login in &mut logins {
+        login.code = codes[login.id.as_str()].clone();
+    }
+    logins
 }
 
 /// A week that someone uses by day: what was left over the last five days, and what the speed
@@ -890,7 +916,9 @@ fn models() -> Vec<ModelRow> {
                         (_, Family::Astra) => {
                             vec![Low, Medium, High, Xhigh, Persistent, Max, Ultra]
                         }
-                        _ => vec![Low, Medium, High, Xhigh, Max],
+                        (_, Family::Carbon) => vec![Low, Medium, High],
+                        (Client::Antigravity, _) => vec![Low, Medium, High, Xhigh],
+                        _ => vec![Low, Medium, High, Xhigh, Max, Ultra],
                     },
                     room: if client == Client::Antigravity {
                         Room::UsedUp {

@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
+use vapor_proto::HarnessQuotaHistory;
 use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
 
 /// How the screen ended. The terminal is as it was before.
@@ -70,6 +71,8 @@ pub struct Options {
     pub folder: Option<String>,
     /// Shared with the socket reader so a stopped terminal also stops the feed.
     pub feed: Option<FeedLimit>,
+    /// Read the last 30 days only when someone opens usage details.
+    pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
 }
 
 impl Default for Options {
@@ -85,6 +88,7 @@ impl Default for Options {
             setup: None,
             folder: None,
             feed: None,
+            usage_history: None,
         }
     }
 }
@@ -114,6 +118,7 @@ impl Options {
             setup: None,
             folder: None,
             feed: None,
+            usage_history: None,
         }
     }
 }
@@ -128,7 +133,7 @@ pub enum Event {
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
     Daemon(u64, FromDaemon),
-    /// Setup or the folder picker learned something about this computer.
+    /// A background reader finished, so the screen can show its answer.
     Learned,
 }
 
@@ -355,6 +360,7 @@ impl Edits {
 /// One writer orders regular saves, starts, and the last save on exit. A newer draft
 /// can replace an older one, but a start must reach disk before it reaches the daemon.
 fn keep(path: PathBuf, saves: Receiver<Save>, link: &dyn Link, replies: Sender<FromDaemon>) {
+    Saved::remove_stale_restarts(&path);
     while let Ok(mut save) = saves.recv() {
         while save.start.is_none()
             && let Ok(newer) = saves.try_recv()
@@ -417,6 +423,10 @@ fn drive_loop<'a>(
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
     let mut parts = screen::with_prompt(prompt);
+    if let Some(read) = options.usage_history {
+        parts[Which::Usage as usize] =
+            Box::new(crate::usage::Usage::with_history(read, into.clone()));
+    }
     if let Some(computer) = options.setup.clone() {
         let into = into.clone();
         let wake = move || drop(into.send(Event::Learned));
@@ -1904,6 +1914,60 @@ mod tests {
         }
     }
 
+    // [screen.restart]
+    #[test]
+    fn starting_a_screen_removes_only_abandoned_restart_files() {
+        use vapor_os::private_file::{self, Create};
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let path = dir.join("home-screen.json");
+        let mut fresh = Saved::new(None, Default::default(), None);
+        fresh.parts.insert("queue".into(), "answer".into());
+        fresh.write_restart(&path).unwrap();
+
+        let old = |name: &str| {
+            let file = dir.join(name);
+            private_file::open(&file, Create::New)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            file
+        };
+        let pid = std::process::id() + 1;
+        let abandoned = old(&format!("home-screen.restart-{pid}.json"));
+        let keep = [
+            old("home-screen.restart-42.json.bak"),
+            old("home-screen.restart-.json"),
+            old("home-screen.restart-0.json"),
+            old("home-screen.restart-042.json"),
+            old("home-screen.restart-+42.json"),
+            old("home-screen.restart-4294967296.json"),
+            old("home-screen.restart-other.json"),
+        ];
+        #[cfg(unix)]
+        let links = {
+            let soft = dir.join(format!("home-screen.restart-{}.json", pid + 1));
+            let hard = dir.join(format!("home-screen.restart-{}.json", pid + 2));
+            std::os::unix::fs::symlink(&keep[0], &soft).unwrap();
+            std::fs::hard_link(&keep[1], &hard).unwrap();
+            (soft, hard)
+        };
+
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        play_with(&options, vec![], 1_000);
+        assert!(!abandoned.exists());
+        assert!(keep.iter().all(|file| file.exists()));
+        #[cfg(unix)]
+        assert!(links.0.is_symlink() && links.1.exists());
+        assert_eq!(
+            Saved::take_restart(&path, &Saved::restart_name()),
+            Some(fresh)
+        );
+    }
+
     // An update starts every open screen again at the same moment.
     // [screen.restart]
     #[test]
@@ -2069,7 +2133,7 @@ mod tests {
     fn words_about_a_key_make_way_two_seconds_later() {
         let day = |last: &[(u64, &str)]| {
             let home = HomeEvent::All(Box::new(sample::busy()));
-            // Shift+Tab raises the effort, and Ctrl+S makes the choice the default.
+            // Shift+Tab adds Ultra to the highest level, and Ctrl+S makes the choice the default.
             let keys = |(at, keys): (u64, &str)| (at, Event::bytes(keys));
             let mut events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
@@ -2083,11 +2147,11 @@ mod tests {
             events.extend(last.iter().copied().map(keys));
             play(events, 20_000).shown
         };
-        let said = "Claude Opus xhigh is the default.";
+        let said = "Claude Opus max Ultra is the default.";
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
-        assert!(shown.contains("Claude  Opus  xhigh"), "{shown}");
+        assert!(shown.contains("Claude  Opus  max  Ultra"), "{shown}");
     }
 
     #[test]

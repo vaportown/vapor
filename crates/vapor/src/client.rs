@@ -514,6 +514,11 @@ impl LocalPoolStore {
             account.readiness.clone_from(&live.readiness);
         }
         let id = account.id.clone();
+        if let Some(saved) = guard.ledger.get_account(&id)
+            && saved.provider == account.provider
+        {
+            account.keep_sharing_of(saved);
+        }
         guard.ledger.upsert_account(account);
         let stored = guard
             .ledger
@@ -695,13 +700,13 @@ impl LocalPoolStore {
     }
 }
 
-impl PoolTransport for LocalPoolStore {
-    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+impl LocalPoolStore {
+    fn acquire(&self, req: &AcquireLeaseRequest, at_limit: bool) -> Result<Option<Lease>, String> {
         let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         let policy = guard.policy.clone();
-        let slot = vapor_providers::antigravity::slot_admission(&guard.ledger, &req, true, || {
+        let slot = vapor_providers::antigravity::slot_admission(&guard.ledger, req, true, || {
             vapor_os::paths::local_client_home()
                 .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
         });
@@ -709,13 +714,26 @@ impl PoolTransport for LocalPoolStore {
             slot: &slot,
             ..Default::default()
         };
-        let lease = guard
-            .ledger
-            .acquire_with_selection(&req, now, &policy, selection);
+        let ledger = &mut guard.ledger;
+        let lease = if at_limit {
+            ledger.acquire_at_limit(req, now, &slot)
+        } else {
+            ledger.acquire_with_selection(req, now, &policy, selection)
+        };
         if let Some(lease) = &lease {
             guard.last_issued = lease.token;
         }
         Ok(lease)
+    }
+}
+
+impl PoolTransport for LocalPoolStore {
+    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, false)
+    }
+
+    fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, true)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
@@ -784,6 +802,7 @@ struct AcquireLeaseBody<'a> {
     #[serde(flatten)]
     lease: &'a AcquireLeaseRequest,
     use_reserve: bool,
+    at_limit: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1269,16 +1288,18 @@ impl VaporClient {
     }
 
     /// Asks the daemon for a lease. `use_reserve` lets this session use what is left for mission
-    /// managers. The local pool holds nothing back.
+    /// managers, and the local pool holds nothing back. `at_limit` asks for a login without room.
     fn acquire(
         &self,
-        req: AcquireLeaseRequest,
+        req: &AcquireLeaseRequest,
         use_reserve: bool,
+        at_limit: bool,
     ) -> Result<Option<Lease>, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&AcquireLeaseBody {
-                lease: &req,
+                lease: req,
                 use_reserve,
+                at_limit,
             })
             .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
             match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
@@ -1296,18 +1317,14 @@ impl VaporClient {
                         resp.status
                     ));
                 }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.acquire_lease(req);
-                    }
-                    return Err(err);
-                }
+                Err(err) if self.fallback.is_none() => return Err(err),
+                Err(_) => {}
             }
         }
         self.fallback
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .acquire_lease(req)
+            .acquire(req, at_limit)
     }
 
     /// Renews a lease (`POST /v1/leases/renew`), falling back locally.
@@ -2149,8 +2166,16 @@ impl VaporClient {
     ///
     /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
+        self.emit_progress(event, None).await
+    }
+
+    pub(crate) async fn emit_progress(
+        &self,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<(), String> {
         if let Some(ep) = &self.endpoint
-            && self.reports.send(ep, event).await == Sent::UseV1
+            && self.reports.send_progress(ep, event, progress).await == Sent::UseV1
         {
             self.emit_v1(ep, event).await?;
         }
@@ -2163,16 +2188,30 @@ impl VaporClient {
     }
 
     /// Keep `retry_id` with this event until acknowledged. A new state gets its own ID.
+    #[cfg(test)]
     pub(crate) async fn report_event(
         &self,
         event: &PoolEvent,
         retry_id: &mut Option<String>,
     ) -> Result<Sent, String> {
+        self.report_progress(event, retry_id, None).await
+    }
+
+    pub(crate) async fn report_progress(
+        &self,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<Sent, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(Sent::Unsupported);
         };
         // Let the sender process newer state before trying this report again.
-        match self.reports.send_with_id(ep, event, retry_id, &[]).await {
+        match self
+            .reports
+            .send_with_id(ep, event, retry_id, &[], progress)
+            .await
+        {
             Sent::UseV1 => self.emit_v1(ep, event).await,
             outcome => Ok(outcome),
         }
@@ -2288,11 +2327,15 @@ impl PoolTransport for VaporClient {
     }
 
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        self.acquire(req, false)
+        self.acquire(&req, false, false)
     }
 
     fn acquire_reserve(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        self.acquire(req, true)
+        self.acquire(&req, true, false)
+    }
+
+    fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, false, true)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
@@ -3705,6 +3748,27 @@ exit 1
     }
 
     #[test]
+    fn a_sign_in_without_the_daemon_keeps_what_the_person_chose_about_sharing() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let mut login = sample_account("claude:b");
+        login.set_sharing(Sharing::Separate);
+        let saved = store.save_account(login, AccountEdit::Add).unwrap();
+        assert_eq!(saved.sharing(), Sharing::Separate);
+
+        for edit in [AccountEdit::SignIn, AccountEdit::Replace] {
+            let mut before = sample_account(&saved.id.0);
+            before.set_sharing(Sharing::With("/home/dev/.claude"));
+            let again = store.save_account(before, edit).unwrap();
+            assert_eq!(again.sharing(), Sharing::Separate);
+        }
+        let reopened = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let row = reopened.snapshot().unwrap().accounts.remove(0);
+        assert_eq!(row.sharing(), Sharing::Separate);
+    }
+
+    #[test]
     fn standalone_leases_cannot_reach_a_paused_login_through_an_old_name() {
         let store = LocalPoolStore::in_memory();
         let mut local = sample_account("antigravity:local");
@@ -3778,7 +3842,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn the_person_can_let_a_session_use_the_managers_reserve() {
+    async fn a_session_says_when_it_takes_the_reserve_or_a_full_login() {
         let request = AcquireLeaseRequest {
             session_id: SessionId("one".into()),
             host_id: HostId("here".into()),
@@ -3790,14 +3854,27 @@ exit 1
             has_queued_images: false,
             ttl_secs: 60,
         };
-        let asks = request.clone();
-        let (sent, _) = exchange("null", |client| client.acquire_reserve(asks)).await;
-        assert!(sent.contains(r#""session_id":"one""#) && sent.contains(r#""use_reserve":true"#));
-        let (sent, _) = exchange("null", |client| {
-            PoolTransport::acquire_lease(&client, request)
-        })
-        .await;
-        assert!(sent.contains(r#""use_reserve":false"#));
+        type Ask = fn(&VaporClient, AcquireLeaseRequest) -> Result<Option<Lease>, String>;
+        let asks: [(Ask, &str); 3] = [
+            (
+                PoolTransport::acquire_lease,
+                r#""use_reserve":false,"at_limit":false}"#,
+            ),
+            (
+                PoolTransport::acquire_reserve,
+                r#""use_reserve":true,"at_limit":false}"#,
+            ),
+            (
+                PoolTransport::acquire_at_limit,
+                r#""use_reserve":false,"at_limit":true}"#,
+            ),
+        ];
+        for (ask, says) in asks {
+            let request = request.clone();
+            let (sent, _) = exchange("null", move |client| ask(&client, request)).await;
+            assert!(sent.contains(r#""session_id":"one""#), "{sent}");
+            assert!(sent.ends_with(says), "{sent}");
+        }
     }
 
     #[test]

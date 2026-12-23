@@ -46,11 +46,12 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
 - In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file, name the file in the entry, and say there what matters in it, because not every manager can open files. `vapor mission log "<text>"` adds a note.
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
+- For a worker, use the mission's model or a stronger one. On another client, use its first model. OpenCode requires an explicit entry in the mission's model list.
 - Workers only write to the log. A mission's chat changes the mission when the person asks: `vapor mission edit`, `worker start|tell|stop`, and `pause|resume|archive|reopen`. `vapor mission --help` gives the forms. To start a mission, the person runs `vapor` and chooses Mission beside the prompt.
 
 ## Usage, harnesses, and fuel
 
-- `vapor harness ls` lists harnesses and whether each is ready. `vapor harness health` compares them. `vapor harness resets` lists past resets and limits.
+- `vapor harness ls` lists harnesses and whether each is ready. `vapor harness health` compares them. `vapor harness resets` lists resets and shows how many sessions continued without you after a limit in the last 30 days. Use `--json` for the counts and the sessions that needed help, closed, or are still waiting.
 - One fuel is $0.01 at standard API rates. `vapor trail fuel` reports priced usage, and `vapor trail forecast --account <name> --fuel <n>` tests whether work fits before a quota resets.
 - `vapor trail list --project <name>` and `vapor trail show <id>` read the records of past sessions. Text from `--include-text` is private. Never commit it.
 - `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in. With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. The event log records each change with this session's ID.
@@ -67,7 +68,7 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. With summaries on, `vapor settings summarize-sessions` names the clients that may read session text and their shared daily limit. If sessions wait an hour without a new summary, it explains why and when Vapor will try again.
 
-Turning summaries on from the command line lets Claude read new sessions. If the person accepts the choice on the screen that names Claude, Codex, and Antigravity, Codex or Antigravity can write when Claude cannot. The three clients share the same 20 cents a day.
+Turning summaries on from the command line lets Claude read new sessions. After the person accepts the notice naming all three clients, Codex or Antigravity can fill in when Claude cannot write. Summaries use the writer’s plan allowance. Vapor counts estimated usage across all three toward one daily limit of 20 cents.
 
 With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
 
