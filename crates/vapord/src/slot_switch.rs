@@ -649,7 +649,8 @@ impl DaemonState {
         let revision = ledger.account_revision(target_id);
         let cache = self.invalidate_native_login().await;
         drop(ledger);
-        let stamp = SignInStamp::read(&self.effective_home_dir());
+        let home = self.effective_home_dir();
+        let stamp = SignInStamp::read(&home);
         let found = observe_email()
             .await
             .map(|email| email.trim().to_ascii_lowercase())
@@ -661,8 +662,9 @@ impl DaemonState {
         let already_signed_in = found.as_ref() == Some(&expected_email);
         let (writer, mut ledger) = self.lock_native_login(already_signed_in).await;
         let now = Self::now_secs();
-        if ledger.account_revision(target_id) != revision {
-            return refused("The login changed while Antigravity checked the account. Try again.");
+        let changed_login = "The login changed while Antigravity checked the account. Try again.";
+        if ledger.account_revision(target_id) != revision || SignInStamp::read(&home) != stamp {
+            return refused(changed_login);
         }
         let target_row = ledger
             .accounts_at(now)
@@ -810,23 +812,26 @@ impl DaemonState {
             marked
         };
         drop(ledger);
-        if let Err(error) = self.persist().await {
-            // No browser work has begun. A failed write must not strand
-            // the live pool in Switching until the next daemon restart.
+        let undo_marks = async || {
             let mut ledger = self.ledger().write().await;
+            let mut restored = Vec::new();
             for (marked, original) in &marked_rows {
                 if let Some(mut row) = switching_row(&ledger, marked) {
                     restore_slot(&mut row, original.as_ref());
-                    ledger.upsert_account(row);
+                    ledger.upsert_account(row.clone());
+                    restored.push(row);
                 }
             }
+            restored
+        };
+        if let Err(error) = self.persist().await {
+            undo_marks().await;
             return Err(error);
         }
         for (row, _) in &marked_rows {
             self.emit_event(PoolEvent::AccountUpdated(row.clone()));
         }
 
-        let home = self.effective_home_dir();
         let label = target.label.clone();
         let expected_for_worker = expected_email.clone();
         let profile_for_worker = browser_profile.clone();
@@ -834,32 +839,48 @@ impl DaemonState {
 
         // Run browser preflight BEFORE signing out the working login. Track whether
         // sign_out already ran so a post-sign-out failure never leaves `previous` marked Active.
-        let switch_outcome: Result<Result<(), (SwitchFailure, bool)>, String> =
-            crate::blocking::run(move || {
-                let browser = browser_factory();
-                let cancelled = move || state_for_cancel.event_log().is_closing();
-                let req = SlotSwitchTarget {
-                    browser_profile: &profile_for_worker,
-                    label: &label,
-                    email: &expected_for_worker,
-                    interactive,
-                    cancelled: &cancelled,
-                };
-                if let Err(failure) = driver.preflight(browser.as_ref(), &req) {
-                    return Err((failure, false));
-                }
-                if let Err(err) = driver.sign_out(&home) {
-                    return Err((SwitchFailure::new(err), true));
-                }
-                driver
-                    .sign_in(browser.as_ref(), &home, &req, &mut |_| {})
-                    .map_err(|failure| (failure, true))
-            })
-            .await
-            .map_err(|err| format!("slot switch worker failed: {err}"));
+        enum Attempt {
+            LoginChanged,
+            SignedIn,
+        }
+        let switch_outcome = crate::blocking::run(move || {
+            let browser = browser_factory();
+            let cancelled = move || state_for_cancel.event_log().is_closing();
+            let req = SlotSwitchTarget {
+                browser_profile: &profile_for_worker,
+                label: &label,
+                email: &expected_for_worker,
+                interactive,
+                cancelled: &cancelled,
+            };
+            if let Err(failure) = driver.preflight(browser.as_ref(), &req) {
+                return Err((failure, false));
+            }
+            // The person may have signed in while the browser was opening.
+            if SignInStamp::read(&home) != stamp {
+                return Ok(Attempt::LoginChanged);
+            }
+            if let Err(err) = driver.sign_out(&home) {
+                return Err((SwitchFailure::new(err), true));
+            }
+            driver
+                .sign_in(browser.as_ref(), &home, &req, &mut |_| {})
+                .map_err(|failure| (failure, true))?;
+            Ok(Attempt::SignedIn)
+        })
+        .await
+        .map_err(|err| format!("slot switch worker failed: {err}"));
 
         let failure_and_signed_out = match switch_outcome {
-            Ok(Ok(())) => match (observe_email)().await {
+            Ok(Ok(Attempt::LoginChanged)) => {
+                let restored = undo_marks().await;
+                self.persist().await?;
+                for row in restored {
+                    self.emit_event(PoolEvent::AccountUpdated(row));
+                }
+                return refused(changed_login);
+            }
+            Ok(Ok(Attempt::SignedIn)) => match (observe_email)().await {
                 Some(found) if found.trim().eq_ignore_ascii_case(&expected_email) => None,
                 Some(found) => {
                     let reason = format!(
@@ -1444,6 +1465,56 @@ mod tests {
             }
             one_outside_sign_in(&state, &first, &second);
             assert_eq!(changed, BTreeSet::from([first, second]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_during_preflight_cancels_the_switch_before_sign_out() {
+        for during_status in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _, target) = switch_fixture(dir.path()).await;
+            let before = state.snapshot().await.accounts;
+            let folder = dir.path().join(".gemini/antigravity-cli");
+            std::fs::create_dir_all(&folder).unwrap();
+            let marker = folder.join("antigravity-oauth-token-unified");
+            let driver = Arc::new(FakeDriver::default());
+            let observe = {
+                let marker = marker.clone();
+                Arc::new(move || {
+                    if during_status {
+                        std::fs::File::create_new(&marker).unwrap();
+                        confirmed()
+                    } else {
+                        Box::pin(async { Some("one@example.com".into()) }) as Email
+                    }
+                })
+            };
+            let result = state
+                .switch_exclusive_slot_with(
+                    &target,
+                    false,
+                    driver.clone(),
+                    move || {
+                        assert!(!during_status);
+                        std::fs::File::create_new(&marker).unwrap();
+                        Box::new(DummyBrowser::Online)
+                    },
+                    observe,
+                )
+                .await
+                .unwrap();
+            assert!(!result.switched);
+            assert!(result.reason.unwrap().contains("login changed"));
+            assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 0);
+            assert_eq!(driver.sign_ins.load(Ordering::Relaxed), 0);
+            assert!(!state.switching_antigravity());
+            assert_eq!(state.snapshot().await.accounts, before);
+            assert!(lock(&state.slot_switches().failed).is_empty());
+            assert!(sign_ins(&state).is_empty());
+            if !during_status {
+                let disk = crate::state::load_snapshot(&dir.path().join("pool.json")).unwrap();
+                assert_eq!(disk.accounts, before);
+            }
         }
     }
 
