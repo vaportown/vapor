@@ -589,6 +589,7 @@ fn script() -> Home {
         session: session.id.clone(),
         seq: 1,
         moments: moments.into(),
+        more: false,
     }];
     home.sessions = vec![session];
     home

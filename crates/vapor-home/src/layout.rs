@@ -496,12 +496,23 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
 }
 
 /// How far the rows under the prompt are scrolled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scroll {
     /// Rows out of view above the first one.
     pub offset: usize,
     /// The wheel or a tap chose this place. The next key brings the highlight into view.
     pub free: bool,
+    /// The item that was tapped, and the row where it began, counted from the top of the pane
+    /// and from the first row of the list. What opens there pushes the rows after it down.
+    pub tapped: Option<(Which, String, usize)>,
+}
+
+impl Scroll {
+    /// Follows the highlight again. Says whether the wheel or a tap had chosen the place.
+    pub fn follow(&mut self) -> bool {
+        self.tapped = None;
+        std::mem::take(&mut self.free)
+    }
 }
 
 /// What goes on screen, from top to bottom.
@@ -578,9 +589,19 @@ impl Stack {
                 list.extend(lines.into_iter().map(|l| (which, l)));
             }
         }
-        if let Some((at, which)) = low_from {
-            let free = rows.saturating_sub(top.len() + list.len() + 1);
-            list.splice(at..at, repeat_n(blank(which), free));
+        let mut free = 0;
+        if let Some((from, which)) = low_from {
+            free = rows.saturating_sub(top.len() + list.len() + 1);
+            if let Some((what, key, y)) = &scroll.tapped
+                && let Some(first) = list.iter().position(|(w, l)| (w, &l.key) == (what, key))
+                && first >= from
+                && let Some(kept) = y.checked_sub(top.len() + first)
+            {
+                // It stays where it was, unless its end would leave the pane.
+                let (_, last) = item(&list, first);
+                free = kept.min(rows.saturating_sub(top.len() + last + 2));
+            }
+            list.splice(from..from, repeat_n(blank(which), free));
         }
         // The space under the choice line doesn't scroll away.
         if list.first().is_some_and(|(_, l)| is_blank(l)) {
@@ -595,7 +616,11 @@ impl Stack {
         } else {
             list.len()
         };
-        let mut over = (top.len() + least).saturating_sub(rows);
+        // Where rows are to spare, nothing has to move together.
+        let mut over = match free {
+            0 => (top.len() + least).saturating_sub(rows),
+            _ => 0,
+        };
         // Without the space after the board, the next part would read as more of it.
         let ends_board = |rows: &[Placed], i: usize| {
             rows[i].0 != Which::Prompt && i > 0 && rows[i - 1].0 == Which::Prompt
@@ -638,25 +663,27 @@ fn view(
     let mut shown: Vec<_> = whole.take(room).collect();
     let room = room - shown.len();
     let is_heading = |i: usize| open && list[i].1.stick == Stick::Heading;
-    if !scroll.free {
-        match highlight(&list) {
-            Some(mark) => {
-                let (first, last) = item(&list, mark);
-                let margin = if room >= 10 { 2 } else { 0 };
-                let heading = usize::from((0..first).any(is_heading));
-                let most = first.saturating_sub(margin + heading);
-                let least = (last + 1 + margin).saturating_sub(room);
-                let mut at = scroll.offset.max(least).min(most);
-                // Start with a whole item, so that no summary stands there without its title.
-                while at < most && continues(&list, at + heading) {
-                    at += 1;
-                }
-                // Of an item that is too tall, the row with the highlight matters most.
-                scroll.offset = at.max((mark + 1).saturating_sub(room));
+    let mark = highlight(&list).filter(|_| !scroll.free || scroll.tapped.is_some());
+    if let Some(mark) = mark {
+        let (first, last) = item(&list, mark);
+        let margin = if room >= 10 && !scroll.free { 2 } else { 0 };
+        let heading = usize::from((0..first).any(is_heading));
+        let most = first.saturating_sub(margin + heading);
+        let least = (last + 1 + margin).saturating_sub(room);
+        let mut at = scroll.offset.max(least).min(most);
+        if !scroll.free {
+            // Start with a whole item, so that no summary stands there without its title.
+            while at < most && continues(&list, at + heading) {
+                at += 1;
             }
-            None if open => {}
-            None => scroll.offset = 0,
+            // Of an item that is too tall, the row with the highlight matters most.
+            scroll.offset = at.max((mark + 1).saturating_sub(room));
+        } else if least <= most {
+            // The rows under a finger move only as far as they must to show all of the item.
+            scroll.offset = at;
         }
+    } else if !(scroll.free || open) {
+        scroll.offset = 0;
     }
     scroll.offset = scroll.offset.min(list.len().saturating_sub(room));
     let at = scroll.offset;
@@ -915,6 +942,15 @@ mod tests {
         );
     }
 
+    /// The wheel has left it there.
+    fn freely(offset: usize) -> Scroll {
+        Scroll {
+            offset,
+            free: true,
+            tapped: None,
+        }
+    }
+
     fn sessions() -> Stack {
         let mut rows = lines("", &["count", "search", "", "Vapor"]);
         rows[0].stick = Stick::Top;
@@ -981,10 +1017,7 @@ mod tests {
     fn the_wheel_moves_the_rows_and_the_next_key_brings_the_highlight_back() {
         let mut stack = sessions();
         mark(&mut stack, "v0");
-        let mut scroll = Scroll {
-            offset: 9,
-            free: true,
-        };
+        let mut scroll = freely(9);
         let rows = shown(&stack.place(80, 12, &mut scroll));
         assert_eq!(rows[4..8], ["count", "search", "Vapor", "v4"]);
         scroll.free = false;
@@ -997,8 +1030,7 @@ mod tests {
     #[test]
     fn a_row_knows_what_the_edges_hide_of_its_item() {
         let cuts = |offset| {
-            let mut scroll = Scroll { offset, free: true };
-            let frame = sessions().place(80, 12, &mut scroll);
+            let frame = sessions().place(80, 12, &mut freely(offset));
             let cut = frame.rows.into_iter().filter(|r| r.cut != Cut::default());
             cut.map(|r| (r.key, r.cut.above, r.cut.below))
                 .collect::<Vec<_>>()
@@ -1011,10 +1043,7 @@ mod tests {
 
     #[test]
     fn a_line_at_the_edge_shows_which_part_of_the_list_is_in_view() {
-        let thumbs = |rows, offset| {
-            let mut scroll = Scroll { offset, free: true };
-            sessions().place(80, rows, &mut scroll).thumbs
-        };
+        let thumbs = |rows, offset| sessions().place(80, rows, &mut freely(offset)).thumbs;
         assert_eq!(thumbs(40, 0), [], "all of it is in view");
         // Six rows stay at the top. Of the other 22, there is room for 14.
         assert_eq!(thumbs(20, 0), [(79, 6..14)]);
@@ -1072,6 +1101,55 @@ mod tests {
         let last = ["missions", "", "", "outlook", "", "one", "two"];
         assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
         assert_eq!(rows(19)[9..14], ["more", "", "missions", "", ""]);
+    }
+
+    // [screen.rows]
+    #[test]
+    fn what_was_tapped_stays_and_pushes_the_rows_after_it_down() {
+        // Three logins stand at the end, and one of them has two rows more while it is open.
+        let place = |open: &str, rows, scroll: &mut Scroll| {
+            let login = |key: &str| {
+                let more = if key == open { 3 } else { 1 };
+                let mut login = lines(key, &[key, "one", "two"][..more]);
+                login[0].marked = key == open;
+                login
+            };
+            let mut stack = Stack { low: 1, ..busy() };
+            stack.parts[3].1 = ["a", "b", "c"].into_iter().flat_map(login).collect();
+            shown(&stack.place(80, rows, scroll))
+        };
+        let tapped = |key: &str, y| Scroll {
+            tapped: Some((Which::Usage, key.into(), y)),
+            ..freely(0)
+        };
+        assert_eq!(
+            place("", 22, &mut Scroll::default())[17..],
+            ["", "a", "b", "c"]
+        );
+        let mut scroll = tapped("a", 18);
+        assert_eq!(
+            place("a", 22, &mut scroll)[17..],
+            ["", "a", "one", "two", "b"]
+        );
+        // The end of the last one has to be in view, so that one moves as far as it must.
+        let rows = place("c", 22, &mut tapped("c", 20));
+        assert_eq!(rows[15..], ["", "a", "b", "c", "one", "two"]);
+        // It closes again, and the next key brings everything back to the bottom.
+        assert_eq!(place("", 22, &mut scroll)[17..], ["", "a", "b", "c"]);
+        assert!(scroll.follow());
+        assert_eq!(
+            place("a", 22, &mut scroll)[15..],
+            ["", "a", "one", "two", "b", "c"]
+        );
+
+        // Without rows to spare, the list scrolls instead.
+        let mut scroll = tapped("c", 9);
+        scroll.offset = 1;
+        assert_eq!(place("c", 9, &mut scroll)[6..], ["c", "one", "two"]);
+        assert_eq!(scroll.offset, 3);
+        let mut scroll = tapped("b", 8);
+        assert_eq!(place("b", 10, &mut scroll)[6..], ["a", "b", "one", "two"]);
+        assert_eq!(scroll.offset, 1, "no further");
     }
 
     /// The rows with their places, of a wall with the tiles `a` and `b` beside each other and
@@ -1150,10 +1228,7 @@ mod tests {
         tiles(Some("a"), &mut scroll);
         assert_eq!(scroll.offset, 0);
         // The wheel can go anywhere but beyond the end.
-        scroll = Scroll {
-            offset: 40,
-            free: true,
-        };
+        scroll = freely(40);
         tiles(Some("a"), &mut scroll);
         assert_eq!(scroll.offset, 2);
     }
@@ -1221,14 +1296,17 @@ mod tests {
             offset in 0_usize..40,
             (open, free, roomy) in any::<(bool, bool, bool)>(),
             low in 0_usize..3,
+            tapped in proptest::option::of(("[ab]", 0_usize..30)),
         ) {
             let parts = vec![(Which::Queue, part.clone()), (Which::Usage, part)];
             let stack = Stack { head, board, parts, open, roomy, low };
-            let mut scroll = Scroll { offset, free };
+            let tapped = tapped.map(|(key, y)| (Which::Usage, key, y));
+            let mut scroll = Scroll { offset, free, tapped };
             let frame = stack.clone().place(cols, rows, &mut scroll);
-            if let Some((row, offset)) = frame.rows.iter().find_map(|r| Some((r, r.cut.above?))) {
+            let mut hidden = frame.rows.iter().filter(|_| scroll.tapped.is_none());
+            if let Some((row, offset)) = hidden.find_map(|r| Some((r, r.cut.above?))) {
                 // There, all of the item is in view.
-                let there = stack.place(cols, rows, &mut Scroll { offset, free: true });
+                let there = stack.place(cols, rows, &mut freely(offset));
                 let whole = |r: &Row| r.item() == row.item() && r.cut == Cut::default();
                 prop_assert!(there.rows.iter().any(whole), "{row:?} {:?}", there.rows);
             }
