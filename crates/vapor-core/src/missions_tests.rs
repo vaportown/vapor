@@ -382,6 +382,28 @@ fn an_answer_is_dropped_when_the_log_changed_meanwhile() {
 }
 
 #[test]
+fn a_change_gets_a_new_turn_even_if_the_worker_has_gone_back_to_work() {
+    for answer_arrives_first in [false, true] {
+        let mut bed = Bed::checked();
+        bed.hire();
+        bed.finishes(W1, "t1", "Done.");
+        bed.wait(REST);
+        let turn = bed.turn().id;
+        // Neither the result of a busy worker nor a chat decision wakes the manager.
+        bed.does(W1, Doing::Working);
+        bed.write(Author::Chat, EntryKind::Decision, "Changed the folder.");
+        if answer_arrives_first {
+            bed.answer(T0 + DAY, true, Vec::new());
+        } else {
+            bed.look();
+        }
+        assert!(!bed.mission.done && bed.manager.turn.is_none());
+        bed.wait(30);
+        assert!(bed.turn().id > turn);
+    }
+}
+
+#[test]
 fn a_turn_never_marks_a_gap_in_the_log_as_read() {
     let mut bed = Bed::new();
     bed.write(Author::Worker, EntryKind::Note, "Still working.");
@@ -736,9 +758,30 @@ fn a_note_that_arrives_during_a_failed_turn_still_gets_one_try() {
     bed.fails();
     bed.write(Author::Person, EntryKind::Message, "Check the links.");
     bed.fails();
+    assert_eq!(bed.manager.trouble.failed, 3);
+    assert_eq!(bed.asks[0].key, FAILING);
     assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
     bed.wait(WRITING);
     assert_eq!(bed.turn().id, 4);
+    bed.fails();
+    assert_eq!(bed.mission.check_at, Some(bed.now + 2 * HOUR));
+}
+
+#[test]
+fn an_edit_during_a_failure_gets_a_turn_when_the_worker_is_busy_again() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(REST);
+    bed.fails();
+    bed.fails();
+    bed.does(W1, Doing::Working);
+    bed.write(Author::Chat, EntryKind::Decision, "Changed the folder.");
+    bed.fails();
+    assert_eq!(bed.manager.trouble.failed, 3);
+    assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
+    bed.wait(WRITING);
+    assert_eq!(bed.turn().read, bed.mission.last_line);
     bed.fails();
     assert_eq!(bed.mission.check_at, Some(bed.now + 2 * HOUR));
 }
@@ -2059,13 +2102,14 @@ fn the_list_shows_the_first_state_that_applies() {
 }
 
 #[test]
-fn a_manager_that_cant_be_read_starts_over_and_says_so() {
-    let (manager, line) = Manager::read(r#"{"workers":5}"#, 3);
-    assert_eq!((manager.hired, manager.workers.len()), (3, 0));
-    assert_eq!(line.unwrap().kind, EntryKind::Problem);
+fn a_manager_must_be_an_object_with_readable_workers() {
+    for bad in ["{", "[]", r#"{"workers":5}"#, r#"{"workers":[{}]}"#] {
+        assert!(Manager::decode(bad).is_err(), "{bad}");
+    }
+    assert_eq!(Manager::decode("{}").unwrap(), Manager::default());
     // Fields from a later version don't matter.
-    let (manager, line) = Manager::read(r#"{"turns":4,"later":true}"#, 3);
-    assert_eq!((manager.turns, line), (4, None));
+    let manager = Manager::decode(r#"{"turns":4,"later":true}"#).unwrap();
+    assert_eq!(manager.turns, 4);
 }
 
 #[test]
