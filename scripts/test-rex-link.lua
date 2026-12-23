@@ -148,6 +148,12 @@ end
 assert(not stays("after_success", 0), "nobody needs the tab of a finished sign-in")
 assert(stays("after_success", 1), "nobody can read why the sign-in failed")
 assert(stays("never", 0) and stays("never", 1) and not stays("always", 1))
+-- A label from Vapor would count as the person's own, so a tab without a title gets none.
+for title, label in pairs({ ["Fix it"] = "Fix it", [""] = false }) do
+  rex_3.ask({ run = "open", group = "g", closes = "never", title = title })
+  local made = rex_3.did("session.new_window")
+  assert((made.window_label or false) == label and (made.layout.block.label or false) == label)
+end
 -- After a restart, Rex has a shell in that tab.
 rex_3.panes["new tab"] = shell("$ git commit ")
 local left = rex_3.ask({ run = "close", group = "g", block = "new tab" })

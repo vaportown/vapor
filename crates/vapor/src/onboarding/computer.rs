@@ -10,7 +10,6 @@ use super::logins::{self, Account, Place, Reading, Shell};
 use crate::client::VaporClient;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use vapor_home::first_run::{Computer, Found, Here, Program, Startup};
@@ -49,7 +48,6 @@ pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
         home,
         service,
         found: Mutex::default(),
-        key_refused: AtomicBool::new(false),
         pause: Duration::from_secs(5),
     }))
 }
@@ -61,8 +59,6 @@ struct ThisComputer {
     service: Option<Service>,
     /// The sign-ins that the last look found, for the button that adds them.
     found: Mutex<Vec<(Client, Place, Account)>>,
-    /// The key can remain in the file after Rex refused to load it.
-    key_refused: AtomicBool,
     /// The time between two looks.
     pause: Duration,
 }
@@ -321,14 +317,11 @@ impl Computer for ThisComputer {
     }
 
     fn lacks_key(&self) -> bool {
-        crate::rex::is_inside_rex()
-            && (self.key_refused.load(Ordering::Relaxed) || !crate::rex::settings::has_key())
+        crate::rex::is_inside_rex() && !crate::rex::settings::has_key()
     }
 
     fn add_key(&self) -> Result<(), String> {
-        let result = crate::rex::settings::add_key();
-        self.key_refused.store(result.is_err(), Ordering::Relaxed);
-        result
+        crate::rex::settings::add_key()
     }
 }
 
@@ -366,7 +359,6 @@ mod tests {
                 starts_within: Duration::from_secs(20),
             }),
             found: Mutex::default(),
-            key_refused: AtomicBool::new(false),
             pause: Duration::ZERO,
         }
     }
@@ -618,12 +610,34 @@ mod tests {
     }
 
     #[test]
+    fn a_key_in_a_file_that_rex_doesnt_read_is_no_key() {
+        alone_in_rex(|home| async move {
+            // The shell in this pane has another `XDG_CONFIG_HOME` than Rex's server.
+            let rex = home.0.join("bin/rex");
+            let server = fs::read_to_string(&rex).unwrap();
+            let pane = server.replace("path: $HOME/.config/", "path: $HOME/panes/");
+            assert_ne!(pane, server);
+            vapor_test_support::write_executable(rex, pane, 0o755);
+            let computer = computer(&home);
+            let why = computer.add_key().unwrap_err();
+            let file = home.0.join("panes/rex/init.lua");
+            let says = format!("Rex didn't take the key from {}.", file.display());
+            assert!(why.starts_with(&says), "{why}");
+            assert!(computer.lacks_key());
+            assert!(!file.exists());
+        });
+    }
+
+    #[test]
     fn second_look_lines_that_rex_refused_are_no_key() {
         alone_in_rex(|home| async move {
             // Rex finds an error, and at the same time an editor saves the file.
             let rex = r#"#!/bin/sh
 case "$*" in
 *" config check") echo "path: $HOME/.config/rex/init.lua" ;;
+*" keymap --json")
+    [ ! -f "$HOME/fixed" ] || key='{"keys":["cmd+j"],"action":"vapor"}'
+    echo "{\"bindings\":[$key]}" ;;
 *" config reload")
     [ ! -f "$HOME/fixed" ] || exit 0
     echo "-- newer" >> "$HOME/.config/rex/init.lua"

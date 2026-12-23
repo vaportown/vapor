@@ -435,6 +435,13 @@ impl RolloutCheck {
         })
     }
 
+    /// [`TurnStatus::waiting`](turn_status::TurnStatus::waiting) from the whole file, if this
+    /// state of it was read.
+    pub(crate) fn waiting(&self, revision: &Revision) -> Option<bool> {
+        let checked = (self.checked.as_ref()).filter(|checked| checked.revision == *revision)?;
+        Some(checked.history.forms.pending() || checked.history.completions.disputed)
+    }
+
     pub(crate) fn current(&self, revision: &Revision) -> std::task::Poll<Option<&str>> {
         use std::task::Poll;
         let Some(checked) = self
@@ -1027,46 +1034,48 @@ pub fn build_session_handoff(
     let mut watermark = None;
     let mut staged_transcript_path = None;
     let mut history = CodexHistory::new(MAX_RECENT_TURNS);
+    let mut unread = None;
 
-    if source
-        .path
-        .is_some_and(|path| !crate::conversation::is_root_codex_rollout_for_cwd(path, cwd))
-    {
-        return Err("The active Codex conversation changed before handoff.".to_string());
-    }
-    if let Some(src_rollout) = source.path {
-        let wm = capture_watermark(src_rollout)
-            .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
-        watermark = Some(wm);
+    if let Some(path) = source.path {
+        // Another conversation never stands in for this one.
+        let found = crate::conversation::is_root_codex_rollout_for_cwd(path, cwd)
+            .then(|| Some((capture_watermark(path).ok()?, read_public_turns(path).ok()?)))
+            .flatten();
+        if let Some((mark, turns)) = found {
+            watermark = Some(mark);
+            history = turns;
 
-        history = read_public_turns(src_rollout)
-            .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
+            // A clipped tail cannot overrule an unresolved form or a
+            // replay recognized only while streaming the full history.
+            if history.completions.disputed || history.forms.pending() {
+                source.action = HandoffAction::Recap;
+            }
 
-        // A clipped tail cannot overrule an unresolved form or a
-        // replay recognized only while streaming the full history.
-        if history.completions.disputed || history.forms.pending() {
-            source.action = HandoffAction::Recap;
-        }
-
-        // claim[rotation.handoff]
-        // Only Codex gets a staged copy. The watermark can retain the original path.
-        if target_account.provider == ProviderKind::Codex
-            && let Some(file_name) = src_rollout.file_name()
-        {
-            let staged_dst = handoff_dir
-                .join("staged-transcripts")
-                .join(&handoff_id)
-                .join(file_name);
-            stage_file_atomic(src_rollout, &staged_dst)
-                .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
-            staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
+            // claim[rotation.handoff]
+            // Only Codex gets a staged copy. The watermark can retain the original path.
+            // Without room for it, the turns still go along.
+            if target_account.provider == ProviderKind::Codex
+                && let Some(file_name) = path.file_name()
+            {
+                let copy = handoff_dir
+                    .join("staged-transcripts")
+                    .join(&handoff_id)
+                    .join(file_name);
+                staged_transcript_path = (stage_file_atomic(path, &copy).ok())
+                    .map(|()| copy.to_string_lossy().into_owned());
+            }
+        } else {
+            let same_client = target_account.provider == ProviderKind::Codex;
+            unread = Some(source.unread(same_client, &mut history.public));
+            history.asked = true;
         }
     }
 
     let mut active_prompt = history.active_prompt();
-    let background_note = history
+    let inherited = history
         .public
         .inherit(&mut source, &mut active_prompt, handoff_dir);
+    let background_note = unread.or(inherited);
     let (recent_turns, last_final_answer_index) = history.public.finish();
 
     let extra_note = if let Some(staged) = &staged_transcript_path {
@@ -1074,7 +1083,7 @@ pub fn build_session_handoff(
             "Staged Codex rollout available at {}.",
             vapor_core::typed_input::quote_path(staged)
         ))
-    } else if target_account.provider != ProviderKind::Codex {
+    } else if target_account.provider != ProviderKind::Codex && watermark.is_some() {
         Some(
             "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
                 .to_string(),
@@ -2178,17 +2187,43 @@ mod tests {
 
         // A live session may only use its own file. Another conversation in the same
         // folder must never be staged when the active one disappears or is unknown.
+        // Codex goes on without it. Another client can't know the work, so that waits.
         let missing = rollout_dir.join("rollout-missing.jsonl");
-        let lost = build_handoff_with_rollout(
-            &SessionId("closed".into()),
-            "/Users/dev/src/vapor",
-            &src,
-            &codex_dst,
-            "limit",
-            &handoff_dir,
-            Some(&missing),
-        );
-        assert!(lost.is_err());
+        for (target, waits) in [(&codex_dst, false), (&claude_dst, true)] {
+            let lost = build_handoff_with_rollout(
+                &SessionId("closed".into()),
+                "/Users/dev/src/vapor",
+                &src,
+                target,
+                "limit",
+                &handoff_dir,
+                Some(&missing),
+            )
+            .unwrap();
+            assert!(lost.staged_transcript_path.is_none() && lost.watermark.is_none());
+            assert!(lost.recent_turns.is_empty() && lost.active_prompt.is_none());
+            assert!(lost.continuation_prompt.contains(crate::stage::UNREAD));
+            assert_eq!(
+                crate::stage::is_recap_prompt(&lost.continuation_prompt),
+                waits
+            );
+            assert_eq!(crate::stage::left_unread(&lost), waits);
+            // What an earlier handoff named is still known.
+            let mut earlier = lost.clone();
+            earlier.active_prompt = Some("Refactor the router".into());
+            let source = HandoffSource {
+                path: Some(&missing),
+                action: HandoffAction::Resume,
+                previous: Some(&earlier),
+            };
+            let id = SessionId("closed".into());
+            let cwd = "/Users/dev/src/vapor";
+            let again =
+                build_session_handoff(&id, cwd, &src, target, "limit", &handoff_dir, source)
+                    .unwrap();
+            assert_eq!(again.active_prompt, earlier.active_prompt);
+            assert_eq!(crate::stage::left_unread(&again), waits);
+        }
         let unknown = build_handoff_with_rollout(
             &SessionId("unknown".into()),
             "/Users/dev/src/vapor",
@@ -2351,18 +2386,18 @@ mod tests {
         assert!(missing.staged_transcript_path.is_none());
 
         for bad in [&side_chat, &subagent, &other] {
-            assert!(
-                build_handoff_with_rollout(
-                    &SessionId("explicit".into()),
-                    "/work/demo",
-                    &src,
-                    &dst,
-                    "limit",
-                    &handoff_dir,
-                    Some(bad)
-                )
-                .is_err()
-            );
+            let bundle = build_handoff_with_rollout(
+                &SessionId("explicit".into()),
+                "/work/demo",
+                &src,
+                &dst,
+                "limit",
+                &handoff_dir,
+                Some(bad),
+            )
+            .unwrap();
+            assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
         }
         let second = fs::read_to_string(&primary)
             .unwrap()

@@ -1147,6 +1147,9 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// Shown while the client has nothing to do. Unlike `hold`, it leaves the session open to
+    /// messages and follow-ups.
+    notice: Option<Status>,
     /// Only a wait published for the client's panel belongs to its redraw.
     panel_question: bool,
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
@@ -1169,6 +1172,7 @@ impl StatusTracker {
             needs_you_hold: pace.needs_you_hold,
             base: None,
             hold: None,
+            notice: None,
             panel_question: false,
             hold_immediate: false,
             last_approval: None,
@@ -1181,6 +1185,10 @@ impl StatusTracker {
 
     pub fn set_base(&mut self, status: Status) {
         self.base = Some(status);
+    }
+
+    pub(crate) fn notice(&mut self) -> &mut Option<Status> {
+        &mut self.notice
     }
 
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
@@ -1297,7 +1305,8 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
-        let desired = self.hold.as_ref().or(self.base.as_ref());
+        let notice = self.notice.as_ref().filter(|_| self.is_idle());
+        let desired = (self.hold.as_ref()).or(notice).or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
             self.desired_since = now;
@@ -3385,6 +3394,42 @@ mod tests {
         let (activity, attention) = status_event(tracker.poll(later, 7, false)).unwrap();
         assert_eq!(activity, SessionActivity::NeedsYou);
         assert_eq!(attention.unwrap().kind, AttentionKind::Permission);
+    }
+
+    #[test]
+    fn a_notice_stands_whenever_the_client_is_idle_and_keeps_the_session_open_to_messages() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        let lost = Status::needs_you(AttentionKind::Error, "Tell the new client what to do next.");
+        *tracker.notice() = Some(lost);
+        let shown = |tracker: &mut StatusTracker, s| {
+            assert!(tracker.hold_kind().is_none());
+            assert!(tracker.poll(at(s), s, false).is_none_or(|event| {
+                status_event(Some(event)).unwrap().0 != SessionActivity::NeedsYou
+            }));
+            status_event(tracker.poll(at(s + 1), s + 1, false))
+        };
+        // The recap itself, then the wait for the person.
+        tracker.set_base(Status::working());
+        assert_eq!(shown(&mut tracker, 0), None);
+        tracker.set_base(Status::idle());
+        let (_, Some(first)) = shown(&mut tracker, 2).unwrap() else {
+            panic!("expected the notice")
+        };
+        assert_eq!(first.kind, AttentionKind::Error);
+        assert!(tracker.is_idle());
+        // A message from Vapor or another session answers nothing.
+        tracker.set_base(Status::working());
+        assert_eq!(shown(&mut tracker, 4), None);
+        tracker.set_base(Status::idle());
+        assert!(shown(&mut tracker, 6).unwrap().1.is_some());
+        // The person does.
+        *tracker.notice() = None;
+        assert_eq!(
+            status_event(tracker.poll(at(8), 8, false)),
+            Some((SessionActivity::Idle, None))
+        );
     }
 
     #[test]
