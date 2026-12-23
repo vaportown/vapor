@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest, SessionState};
+use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest, Live, SessionState};
 use vapor_proto::{PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
@@ -67,6 +67,18 @@ impl Bed {
 
     fn asks(&self, talk: &str, text: &str) {
         let row = json!({"type": "user", "message": {"role": "user", "content": text}});
+        self.append(&format!(".claude/projects/-work-api/{talk}.jsonl"), &row);
+    }
+
+    /// The agent called a tool a few seconds ago, and nothing came back yet.
+    fn calls(&self, talk: &str, tool: &str, input: Value) {
+        let row = json!({
+            "type": "assistant",
+            "timestamp": vapor_update::rfc3339(clock() - 5),
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "1", "name": tool, "input": input}
+            ]}
+        });
         self.append(&format!(".claude/projects/-work-api/{talk}.jsonl"), &row);
     }
 
@@ -642,6 +654,93 @@ async fn each_screen_gets_what_it_looks_at() {
     assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 1);
 }
 
+// ---- Live lines ----
+
+#[tokio::test(start_paused = true)]
+async fn a_row_has_a_live_line_and_its_words_come_with_a_tile() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "cargo test -p acme"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let runs = [Live::Doing("cargo test".into())];
+    assert_eq!(screen.home.live("a"), runs);
+    assert!(screen.home.recent.is_empty());
+    assert!(!screen.next().await);
+
+    let start = Instant::now();
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert!(start.elapsed() < PACE);
+    assert_eq!(screen.words("a"), ["One", "cargo test -p acme"]);
+    assert_eq!(screen.home.live("a"), runs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_line_ends_in_the_same_event_as_the_turn() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "WebSearch", json!({"query": "zebra"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let searches = [Live::Doing("Searching the web".into())];
+    assert_eq!(screen.home.live("a"), searches);
+
+    let mut rests = talks("a", "claude", TALK);
+    rests.state = TaskState::Idle;
+    bed.put(rests);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    let session = screen.home.session("a").unwrap();
+    assert_eq!(session.state, SessionState::Done);
+    assert!(screen.home.live.is_empty());
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_screen_gets_the_live_lines_of_its_own_rows() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    bed.calls(OTHER, "Bash", json!({"command": "git push"}));
+    let screen = |id| Some(Peer::Process(id));
+    let mut one = Screen::open(&bed, screen(1)).await;
+    let mut two = Screen::open(&bed, screen(2)).await;
+    bed.shows(screen(1), &[], &["a"]);
+    bed.shows(screen(2), &[], &["b"]);
+    assert!(one.next().await && two.next().await);
+    let line = |id: &str, does: &str| Now {
+        id: id.into(),
+        live: vec![Live::Doing(does.into())],
+    };
+    assert_eq!(one.home.live, [line("a", "cargo test")]);
+    assert_eq!(two.home.live, [line("b", "git push")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_conversation_ends_the_live_line_of_the_old_one() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await && !screen.home.live.is_empty());
+    bed.put(talks("a", "claude", OTHER));
+    assert!(screen.next().await && screen.home.live.is_empty());
+    // The old client writes on for a moment.
+    bed.calls(TALK, "Bash", json!({"command": "git push"}));
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_without_a_record_gets_one_answer() {
+    let bed = Bed::new().await;
+    bed.put(task("b"));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["b", "unknown"]);
+    assert!(screen.next().await && screen.home.live.is_empty());
+    assert!(!screen.next().await);
+}
+
 #[tokio::test(start_paused = true)]
 async fn words_leave_the_memory_with_the_tile() {
     let bed = Bed::new().await;
@@ -660,10 +759,14 @@ async fn words_leave_the_memory_with_the_tile() {
 async fn words_are_in_no_file_but_the_clients_own() {
     let bed = Bed::new().await;
     bed.asks(TALK, "xylophone");
+    bed.calls(TALK, "Read", json!({"file_path": "/work/xylophone.rs"}));
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", "xylophone"]);
+    let words = ["One", "xylophone", "/work/xylophone.rs"];
+    assert_eq!(screen.words("a"), words);
+    let reads = [Live::Doing("Reading xylophone.rs".into())];
+    assert_eq!(screen.home.live("a"), reads);
     bed.state.persist_tasks().await.unwrap();
     let has = |path: &PathBuf| {
         let bytes = std::fs::read(path).unwrap();
@@ -869,8 +972,7 @@ async fn only_the_person_can_look() {
         app.clone().oneshot(request.body(body).unwrap())
     };
     let look = |token| {
-        let sessions = vec!["a".to_owned()];
-        let rows = Vec::new();
+        let (sessions, rows) = (vec!["a".to_owned()], vec!["b".to_owned()]);
         let look = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
         ask(Request::post(ACT), token, Body::from(look))
     };
@@ -901,6 +1003,10 @@ async fn only_the_person_can_look() {
         panic!("expected a change");
     };
     assert_eq!(change.recent[0].moments[0].text, "One");
+    {
+        let looks = bed.state.home_signal().looks.0.lock().unwrap();
+        assert_eq!(looks[0].view.borrow().rows, ["b"]);
+    }
 
     // A resize hid the tile before the earlier request arrived.
     numbered(2, Vec::new()).await;
