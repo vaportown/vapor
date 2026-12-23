@@ -68,6 +68,8 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 
 The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. Any other word after it goes to the client, so `/review` works as it does there.
 
+On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes back what you said, and Enter starts the session after your last word. A program on your Mac [turns the sound into words](docs/voice.md).
+
 [The guide](https://vapor.town/docs) lists the names and the keys. A click or a tap works too.
 
 To start Claude Code yourself, name it directly.

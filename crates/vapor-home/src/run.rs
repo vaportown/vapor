@@ -15,10 +15,12 @@ use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
 use crate::prompt::Prompt;
+use crate::queue::Queue;
 use crate::saved::{Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
+use crate::voice::Voice;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -74,6 +76,8 @@ pub struct Options {
     pub feed: Option<FeedLimit>,
     /// Read the last 30 days only when someone opens usage details.
     pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
+    /// Somebody may speak where they can type. The microphone opens only at their key.
+    pub voice: bool,
 }
 
 impl Default for Options {
@@ -90,6 +94,7 @@ impl Default for Options {
             folder: None,
             feed: None,
             usage_history: None,
+            voice: false,
         }
     }
 }
@@ -120,6 +125,7 @@ impl Options {
             folder: None,
             feed: None,
             usage_history: None,
+            voice: true,
         }
     }
 }
@@ -428,7 +434,19 @@ fn drive_loop<'a>(
         None => Prompt::default(),
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
+    // Each field has a voice of its own, because a voice gives every word only once.
+    let voice = || {
+        let into = into.clone();
+        Voice::new(move || drop(into.send(Event::Learned)))
+    };
+    if options.voice {
+        prompt = prompt.with_voice(voice(), options.motion);
+    }
     let mut parts = screen::with_prompt(prompt);
+    if options.voice {
+        let queue = Queue::default().with_voice(voice(), options.motion);
+        parts[Which::Queue as usize] = Box::new(queue);
+    }
     if let Some(read) = options.usage_history {
         parts[Which::Usage as usize] =
             Box::new(crate::usage::Usage::with_history(read, into.clone()));

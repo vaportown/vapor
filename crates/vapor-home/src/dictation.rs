@@ -83,9 +83,10 @@ impl Dictation {
         }
     }
 
-    /// Whether somebody can speak here at all, so that the screen shows the key for it.
+    /// Whether somebody can speak here at all, so that the screen shows the key for it. Without
+    /// that the key says why not.
     pub fn hears(&self) -> bool {
-        self.voice.is_some()
+        self.voice.as_ref().is_some_and(Voice::can_listen)
     }
 
     /// What was typed after an Enter that waits for the last words.
@@ -146,7 +147,7 @@ impl Dictation {
     /// microphone is closed then.
     pub fn key(&mut self, key: Key, field: &mut Field) -> bool {
         let plain = key == Key::plain(key.code);
-        if plain && key.code == Code::F2 && self.hears() {
+        if plain && key.code == Code::F2 && self.voice.is_some() {
             self.speak(field);
             return true;
         }
