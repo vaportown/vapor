@@ -357,9 +357,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Err(err) = state.reconcile_event_log().await {
         eprintln!("vapord: failed to reconcile the event log: {err}");
     }
-    let summaries = crate::spawn_background(
-        crate::prompt_history::automatic::worker(state.clone()),
-    );
+    let summaries =
+        crate::spawn_background(crate::prompt_history::automatic::worker(state.clone()));
     let retention = crate::events_v2::spawn_retention(state.clone());
     let notification_clock = state.start_notifications();
     // Sessions that ended with a machine restart left tasks whose process ids now belong

@@ -1,12 +1,12 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Produce one scrubbed turn digest and chapter update under a scoped person grant.
+//! Produce one scrubbed turn digest and chapter update under the person's approval.
 
 use crate::{
     prompt_history::{
+        automatic,
         chapter_reads::{BeforeInput, Reservation},
-        summary_policy::automatic,
     },
     state::DaemonState,
     trail::revisions::{self, SourceRevision},
@@ -31,9 +31,8 @@ use vapor_search::{
 use vapor_store::{
     VaporStore,
     mission_effects::{
-        MissionEffect,
         automatic::{Approval, Choice, Fallback, SummaryResult},
-        digest::{self, CapacityQuote, Measured, Published, Request, Reserved},
+        digest::{CapacityQuote, Measured, Request, Reserved},
     },
 };
 
@@ -336,7 +335,7 @@ async fn qualified(
     db: &VaporStore,
     grant: &Request,
     session_id: SessionId,
-    automatic: Option<&Choice>,
+    choice: &Choice,
 ) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
@@ -345,7 +344,7 @@ async fn qualified(
         state,
         db,
         session_id,
-        automatic,
+        choice,
         ModelFamily::Sonnet,
         grant.max_microfuel,
     )
@@ -356,21 +355,18 @@ pub(crate) async fn qualified_helper(
     state: &DaemonState,
     db: &VaporStore,
     session_id: SessionId,
-    automatic: Option<&Choice>,
+    choice: &Choice,
     family: ModelFamily,
     max_microfuel: u64,
 ) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
     let fallback = family.provider() != ProviderKind::Claude;
-    if fallback && !automatic.is_some_and(|c| c == &Choice::default()) {
+    if fallback && *choice != Choice::default() {
         return Err("unqualified");
     }
     let accounts = state.accounts().await;
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
-    if !fallback
-        && automatic.is_some()
-        && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs())
-    {
+    if !fallback && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
         return Err("capacity");
     }
     let mut candidates = Vec::new();
@@ -387,7 +383,7 @@ pub(crate) async fn qualified_helper(
         if fallback
             && (account.active_sessions != 0
                 || !state
-                    .helper_capacity_binding(&account.id, None, true)
+                    .helper_capacity_binding(&account.id, None)
                     .await
                     .is_some_and(|meter| fallback::can_meter(account, &meter)))
         {
@@ -398,10 +394,9 @@ pub(crate) async fn qualified_helper(
     if fallback && candidates.is_empty() {
         return Err("capacity");
     }
-    let waiting = if automatic.is_some()
-        && candidates
-            .iter()
-            .any(|a| a.readiness == AccountReadiness::Ready)
+    let waiting = if candidates
+        .iter()
+        .any(|a| a.readiness == AccountReadiness::Ready)
     {
         "model"
     } else {
@@ -435,13 +430,10 @@ pub(crate) async fn qualified_helper(
     // Partition once, retaining catalog order within each group. Try
     // unused logins before waiting for proof from an open terminal.
     let (free, shared): (Vec<_>, Vec<_>) = routes.into_iter().partition(|route| {
-        automatic.is_none()
-            || accounts
-                .iter()
-                .any(|a| a.id == route.account_id && a.active_sessions == 0)
+        accounts
+            .iter()
+            .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
-    let default = Choice::default();
-    let choice = automatic.unwrap_or(&default);
     let mut eligible = false;
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
@@ -463,17 +455,9 @@ pub(crate) async fn qualified_helper(
         if !crate::trail::local_enrollment(account, state.host_id()) {
             continue;
         }
-        if headroom(
-            state,
-            db,
-            account,
-            &route,
-            max_microfuel,
-            automatic.is_some(),
-            None,
-        )
-        .await
-        .is_none()
+        if headroom(state, db, account, &route, max_microfuel, None)
+            .await
+            .is_none()
         {
             continue;
         }
@@ -503,16 +487,8 @@ pub(crate) async fn qualified_helper(
             continue;
         };
         if lease.account_id == account.id
-            && let Some(available) = headroom(
-                state,
-                db,
-                account,
-                &route,
-                max_microfuel,
-                automatic.is_some(),
-                Some(lease.token),
-            )
-            .await
+            && let Some(available) =
+                headroom(state, db, account, &route, max_microfuel, Some(lease.token)).await
         {
             return Ok((route, account.clone(), lease, available));
         }
@@ -532,28 +508,21 @@ async fn headroom(
     account: &AccountRecord,
     route: &ModelRoute,
     max: u64,
-    automatic: bool,
     token: Option<vapor_proto::LeaseToken>,
 ) -> Option<Headroom> {
-    let meter = state
-        .helper_capacity_binding(&account.id, token, automatic)
-        .await?;
+    let meter = state.helper_capacity_binding(&account.id, token).await?;
     let observed = meter.at;
-    let summary = if automatic {
-        if account.provider == ProviderKind::Claude {
-            if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
-                return None;
-            }
-        } else if !fallback::can_meter(account, &meter) {
+    if account.provider == ProviderKind::Claude {
+        if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
             return None;
         }
-        Some(SummaryLimit {
-            usage: account.usage.as_ref()?,
-            windows: meter.windows,
-            max,
-        })
-    } else {
-        None
+    } else if !fallback::can_meter(account, &meter) {
+        return None;
+    }
+    let limit = SummaryLimit {
+        usage: account.usage.as_ref()?,
+        windows: meter.windows,
+        max,
     };
     let path = crate::trail::executable()?;
     let model = mission_routing::forecast_model(account.provider, &route.model)?;
@@ -569,19 +538,19 @@ async fn headroom(
         &meter.identity.key,
         Some(max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0),
         Some(model),
-        // Automatic work runs in the background. Large local histories can
-        // take longer than the interactive forecast deadline.
-        std::time::Duration::from_secs(if automatic { 15 } else { 3 }),
+        // A summary runs in the background. Large local histories can take
+        // longer than the interactive forecast deadline.
+        std::time::Duration::from_secs(15),
     )
     .await?;
     let now = DaemonState::now_secs();
     let fits = match account.provider {
-        ProviderKind::Claude => helper_fits(&fit, quote, now, summary),
+        ProviderKind::Claude => helper_fits(&fit, quote, now, &limit),
         _ => fallback::matches_report(account, &fit, quote, max, now),
     };
     let fits = fits
         && state
-            .helper_capacity_binding(&account.id, token, automatic)
+            .helper_capacity_binding(&account.id, token)
             .await
             .as_ref()
             == Some(&meter);
@@ -670,21 +639,16 @@ fn enough_fuel(bucket: &Value, required: f64) -> bool {
     }
 }
 
-fn helper_fits(
-    fit: &Value,
-    quote: CapacityQuote,
-    now: u64,
-    summary: Option<SummaryLimit<'_>>,
-) -> bool {
+fn helper_fits(fit: &Value, quote: CapacityQuote, now: u64, limit: &SummaryLimit<'_>) -> bool {
     let Some(applicable) = current_buckets(fit, quote, now) else {
         return false;
     };
-    if summary.as_ref().is_some_and(|s| !s.has_room(quote)) {
+    if !limit.has_room(quote) {
         return false;
     }
     match fit["fit"].as_str() {
         Some("yes") => applicable.iter().all(|b| b["fit"] == "yes"),
-        Some("unknown") => summary.is_some_and(|limit| limit.permits(&applicable, quote)),
+        Some("unknown") => limit.permits(&applicable, quote),
         _ => false,
     }
 }
@@ -751,11 +715,11 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
                 ..quote
             },
             observed + 1,
-            Some(SummaryLimit {
+            &SummaryLimit {
                 usage,
                 windows,
                 max,
-            }),
+            },
         )
     };
     // The display parser keeps the first reading. A conflicting native
@@ -788,11 +752,11 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
                 ..quote
             },
             usage.observed_at_secs + 1,
-            Some(SummaryLimit {
+            &SummaryLimit {
                 usage,
                 windows: parsed.summary_windows,
                 max: 2_000_000,
-            }),
+            },
         )
     };
     assert!(native(""));
@@ -803,10 +767,6 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     let permitted = |report: &Value| fits(report, &meter, both, 2_000_000, 0);
     assert!(permitted(&report));
     assert!(!fits(&report, &meter, None, 2_000_000, 0));
-    assert!(
-        !helper_fits(&report, quote, observed + 1, None),
-        "manual grants require the usual forecast"
-    );
     assert!(!fits(&report, &meter, both, 2_000_001, 0));
     assert!(!fits(&report, &meter, both, 2_000_000, 2_000_001));
     for (path, value) in [
@@ -892,24 +852,18 @@ async fn price(
     Some((amount, basis.to_owned()))
 }
 
-#[derive(Clone)]
-enum Authority {
-    Manual(MissionEffect),
-    Automatic(Approval),
-}
-// Publication and the complete Mission receipt are different outcomes.
 // A useful turn can keep the previous chapter when no boundary is known.
 enum Publication {
     EstimateLimit,
     Cached,
     Turn,
-    Chapter(Published),
+    Chapter,
 }
 
 struct Job<'a> {
     state: &'a DaemonState,
     db: &'a VaporStore,
-    authority: Authority,
+    approval: Approval,
     grant: Request,
     path: PathBuf,
     history: PathBuf,
@@ -996,15 +950,12 @@ impl Job<'_> {
     }
 
     async fn produce(&self, successor: Option<&str>) -> Result<Publication, &'static str> {
-        if let Authority::Automatic(approval) = &self.authority
-            && !automatic::current(self.state, approval).await
-        {
+        if !automatic::current(self.state, &self.approval).await {
             return Err("withdrawn");
         }
         let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
-        if let Authority::Automatic(approval) = &self.authority
-            && (meta.started_at_secs <= approval.job.policy.since
-                || meta.started_at_secs > DaemonState::now_secs())
+        if meta.started_at_secs <= self.approval.job.policy.since
+            || meta.started_at_secs > DaemonState::now_secs()
         {
             return Err("withdrawn");
         }
@@ -1030,9 +981,7 @@ impl Job<'_> {
         };
         // Wait using metadata only. Re-read the pool at admission after opening
         // the turn, so a login change during the read cannot authorize a call.
-        let automatic = matches!(self.authority, Authority::Automatic(_));
-        if automatic
-            && self.fallbacks().is_empty()
+        if self.fallbacks().is_empty()
             && waiting_for_claude(
                 &self.state.accounts().await,
                 self.state.host_id(),
@@ -1059,13 +1008,10 @@ impl Job<'_> {
         let missing_chapter = current == limit::NO_CHAPTER;
         let current = cleaned(self.state, limit::chapter_input(&current)).await?;
         let old = cleaned(self.state, limit::chapter_input(&old)).await?;
-        let session_id = match &self.authority {
-            Authority::Manual(effect) => format!("system-digest-{}-{}", effect.mission, effect.key),
-            Authority::Automatic(_) => format!(
-                "system-summary-{}-{}",
-                self.grant.exchange_id, self.grant.source_revision
-            ),
-        };
+        let session_id = format!(
+            "system-summary-{}-{}",
+            self.grant.exchange_id, self.grant.source_revision
+        );
         let input = Input {
             turn: meta.turn,
             previous_chapter: &old,
@@ -1110,7 +1056,6 @@ impl Job<'_> {
             None => return Err("usage"),
         };
         let db = self.db.clone();
-        let authority = self.authority.clone();
         let grant = self.grant.clone();
         let host = self.host.clone();
         let measurements = observations.map(|permit| (permit, self.grant.session_id.clone()));
@@ -1120,23 +1065,13 @@ impl Job<'_> {
                 basis: &basis,
             };
             let at = DaemonState::now_secs();
-            let (charged, mission, operation) = match &authority {
-                Authority::Automatic(_) => (
-                    db.charge_summary(&host, &grant, (generation, prev), cost, at)?,
-                    None,
-                    format!("summary/{}/{}", grant.exchange_id, grant.source_revision),
-                ),
-                Authority::Manual(effect) => (
-                    db.charge_digest(effect, cost, at)?,
-                    Some(effect.mission.as_str()),
-                    format!("digest/{}/{}", effect.mission, effect.key),
-                ),
-            };
+            let charged = db.charge_summary(&host, &grant, (generation, prev), cost, at)?;
+            let operation = format!("summary/{}/{}", grant.exchange_id, grant.source_revision);
             if charged && let Some((permit, session)) = measurements {
                 use vapor_store::local_health::{Purpose, Sample, Scope};
                 let scope = Scope {
                     session: Some(&session),
-                    mission,
+                    mission: None,
                     harness: harness.as_deref(),
                     model: Some(&model),
                     client: None,
@@ -1176,9 +1111,8 @@ impl Job<'_> {
         if amount > self.grant.max_microfuel {
             return Err("budget");
         }
-        if automatic && let Some(summary) = attempt.turn_only {
+        if let Some(summary) = attempt.turn_only {
             // Preserve the last verified revision just as for local excerpts.
-            // Manual Missions require the full, unambiguous observation.
             source(&self.path, &self.history, &self.host, &self.grant, true).await?;
             let summary = cleaned(self.state, &summary).await?;
             return self.publish_local(record, generation, prev, summary).await;
@@ -1205,13 +1139,7 @@ impl Job<'_> {
             },
         };
         match self.publish(record, generation, prev, text).await? {
-            DigestCommit::Applied { revision } => Ok(Publication::Chapter(Published {
-                revision,
-                starts_chapter: digest.starts_chapter,
-                outcome: digest.outcome,
-                outstanding_questions: u8::try_from(digest.asks.len())
-                    .map_err(|_| "unqualified")?,
-            })),
+            DigestCommit::Applied { .. } => Ok(Publication::Chapter),
             DigestCommit::Cached => Ok(Publication::Cached),
             DigestCommit::Stale => Err("source"),
             DigestCommit::Withheld => Err("withheld"),
@@ -1227,21 +1155,17 @@ impl Job<'_> {
     ) -> Result<DigestCommit, &'static str> {
         let host = self.host.clone();
         let store = self.db.clone();
-        let authority = self.authority.clone();
-        if let Authority::Automatic(approval) = &authority
-            && !automatic::current(self.state, approval).await
-        {
+        let approval = self.approval.clone();
+        if !automatic::current(self.state, &approval).await {
             return Err("withdrawn");
         }
         history_op(&self.history, move |db| {
-            let commit = || db.commit_digest(&host, &record, generation, prev, text);
-            match authority {
-                Authority::Manual(_) => commit(),
-                Authority::Automatic(approval) => store
-                    .with_summary_approval(&approval, DaemonState::now_secs(), commit)
-                    .map_err(vapor_search::SearchError::Store)?
-                    .unwrap_or(Ok(DigestCommit::Withheld)),
-            }
+            store
+                .with_summary_approval(&approval, DaemonState::now_secs(), || {
+                    db.commit_digest(&host, &record, generation, prev, text)
+                })
+                .map_err(vapor_search::SearchError::Store)?
+                .unwrap_or(Ok(DigestCommit::Withheld))
         })
         .await
     }
@@ -1250,10 +1174,7 @@ impl Job<'_> {
     // Revalidate the source and entire prefix, preserve the last chapter and
     // label the short local extract explicitly. Never resend the failed input.
     async fn recover(&self) -> Result<(), &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
-        if !automatic::current(self.state, approval).await {
+        if !automatic::current(self.state, &self.approval).await {
             return Err("withdrawn");
         }
         let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
@@ -1311,16 +1232,13 @@ impl Job<'_> {
     /// Status-only receipts never enter model selection or expense recovery.
     /// Verify the original revision and every predecessor before publishing.
     async fn terminal(&self, metadata: Value, label: &'static str) -> Result<(), &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
         let meta: Selected = serde_json::from_value(metadata).map_err(|_| "source")?;
         if meta.session_id != self.grant.session_id
             || meta.exchange_id != self.grant.exchange_id
             || meta.source_revision != self.grant.source_revision
-            || meta.started_at_secs <= approval.job.policy.since
+            || meta.started_at_secs <= self.approval.job.policy.since
             || meta.started_at_secs > DaemonState::now_secs()
-            || !automatic::current(self.state, approval).await
+            || !automatic::current(self.state, &self.approval).await
         {
             return Err("withdrawn");
         }
@@ -1390,63 +1308,46 @@ impl Job<'_> {
     ) -> Result<Reservation, &'static str> {
         let db = self.db.clone();
         let m = route.model.clone();
-        match self.authority.clone() {
-            Authority::Manual(effect) => Ok(Box::new(move || {
-                db.reserve_digest(
-                    &effect,
-                    generation,
-                    previous,
-                    &m,
-                    quote,
-                    DaemonState::now_secs(),
-                )
-                .map_err(|_| "budget")
-            })),
-            Authority::Automatic(approval) => {
-                let grant = self.grant.clone();
-                let effort = route.effort.clone();
-                let identity = meter.identity.clone();
-                // Probe the native seat after the terminal has answered. Open
-                // the index here so that no file setup runs under the pool locks.
-                let confirm = async {
-                    if !automatic::bound(self.state, &approval).await {
-                        return Err("withdrawn");
-                    }
-                    let history = history_op(&self.history, Ok).await?;
-                    let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
-                    let bin = route.program.to_str().ok_or("capacity")?;
-                    let signed_in = match account.provider {
-                        ProviderKind::Claude => crate::trail::claude_status(bin, profile)
-                            .await
-                            .and_then(|status| crate::trail::claude_identity(&status, profile)),
-                        _ => fallback::confirm(account, route).await,
-                    };
-                    if signed_in.as_ref() != Some(&identity) {
-                        return Err("capacity");
-                    }
-                    Ok(history)
-                };
-                self.state
-                    .prepare_automatic_summary(&account.id, token, meter, confirm, {
-                        let approval = approval.clone();
-                        move |history, at| {
-                            db.reserve_summary(
-                                (&approval, &grant),
-                                (generation, previous),
-                                (&m, &effort),
-                                quote,
-                                at,
-                                |host, session| {
-                                    history
-                                        .hold_summary_source(host, session)
-                                        .map_err(|e| e.to_string())
-                                },
-                            )
-                        }
-                    })
-                    .await
+        let approval = self.approval.clone();
+        let grant = self.grant.clone();
+        let effort = route.effort.clone();
+        let identity = meter.identity.clone();
+        // Probe the native seat after the terminal has answered. Open
+        // the index here so that no file setup runs under the pool locks.
+        let confirm = async {
+            if !automatic::bound(self.state, &self.approval).await {
+                return Err("withdrawn");
             }
-        }
+            let history = history_op(&self.history, Ok).await?;
+            let profile = Path::new(account.config_dir.as_deref().ok_or("capacity")?);
+            let bin = route.program.to_str().ok_or("capacity")?;
+            let signed_in = match account.provider {
+                ProviderKind::Claude => crate::trail::claude_status(bin, profile)
+                    .await
+                    .and_then(|status| crate::trail::claude_identity(&status, profile)),
+                _ => fallback::confirm(account, route).await,
+            };
+            if signed_in.as_ref() != Some(&identity) {
+                return Err("capacity");
+            }
+            Ok(history)
+        };
+        self.state
+            .prepare_automatic_summary(&account.id, token, meter, confirm, move |history, at| {
+                db.reserve_summary(
+                    (&approval, &grant),
+                    (generation, previous),
+                    (&m, &effort),
+                    quote,
+                    at,
+                    |host, session| {
+                        history
+                            .hold_summary_source(host, session)
+                            .map_err(|e| e.to_string())
+                    },
+                )
+            })
+            .await
     }
 
     fn subscription(
@@ -1487,42 +1388,6 @@ impl Job<'_> {
     }
 }
 
-pub(super) async fn run(
-    state: DaemonState,
-    db: VaporStore,
-    effect: MissionEffect,
-) -> Result<bool, String> {
-    let result = if let (Some(grant), Some(path), Some(history_path)) = (
-        digest::request(&effect.args),
-        crate::trail::executable(),
-        state.database_path(),
-    ) {
-        let job = Job {
-            state: &state,
-            db: &db,
-            authority: Authority::Manual(effect.clone()),
-            grant,
-            path,
-            history: history::path(&history_path),
-            host: state.host_id().0.clone(),
-        };
-        job.produce(None).await
-    } else {
-        Err("unqualified")
-    };
-    crate::blocking::run(move || {
-        let (receipt, error) = match result {
-            Ok(Publication::Chapter(value)) => (Some(value), None),
-            Ok(Publication::Cached) => (None, None),
-            Ok(Publication::Turn | Publication::EstimateLimit) => (None, Some("unqualified")),
-            Err(reason) => (None, Some(reason)),
-        };
-        db.finish_digest(&effect, receipt, error, DaemonState::now_secs())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
@@ -1545,7 +1410,7 @@ pub(crate) async fn generate(
     let job = Job {
         state,
         db,
-        authority: Authority::Automatic(approval),
+        approval,
         grant,
         path: crate::trail::executable().ok_or("source")?,
         history: history::path(&state.database_path().ok_or("source")?),
@@ -1560,15 +1425,13 @@ pub(crate) async fn generate(
     }
     let result = job.produce(successor).await;
     let observation = match result {
-        Ok(Publication::Turn | Publication::Chapter(_)) => Some(SummaryResult::Published),
+        Ok(Publication::Turn | Publication::Chapter) => Some(SummaryResult::Published),
         Ok(Publication::EstimateLimit) => Some(SummaryResult::Unavailable),
         Ok(Publication::Cached) => None,
         Err(reason) => summary_failure(reason),
     };
-    if let Some(report) = observation
-        && let Authority::Automatic(current) = &job.authority
-    {
-        let work = current.job.clone();
+    if let Some(report) = observation {
+        let work = job.approval.job.clone();
         let store = db.clone();
         let _ = crate::blocking::run(move || {
             store.note_summary(&work, report, DaemonState::now_secs())
@@ -1581,7 +1444,7 @@ pub(crate) async fn generate(
             job.recover().await.map_err(|_| reason)?;
             Ok(SummaryObservation::ReplyFallback)
         }
-        Ok(Publication::Chapter(_)) => Ok(SummaryObservation::Summarized),
+        Ok(Publication::Chapter) => Ok(SummaryObservation::Summarized),
         Ok(Publication::Turn) => Ok(SummaryObservation::TurnOnly),
         Ok(Publication::Cached) => Ok(SummaryObservation::Cached),
         Err(reason) => Err(reason),
@@ -1725,7 +1588,7 @@ async fn admission_rechecks_login_after_reading_the_turn() {
     let state =
         DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
     let db = state.vapor_store().unwrap();
-    let grant = digest::request(&json!({
+    let grant = vapor_store::mission_effects::digest::request(&json!({
         "session_id": format!("claude:{}", "a".repeat(24)),
         "exchange_id": format!("e_{}", "b".repeat(24)),
         "source_revision": "c".repeat(64),
@@ -1736,15 +1599,7 @@ async fn admission_rechecks_login_after_reading_the_turn() {
     }))
     .unwrap();
     let choice = Choice::default();
-    let admit = |automatic: bool| {
-        qualified(
-            &state,
-            &db,
-            &grant,
-            SessionId("fixture".into()),
-            automatic.then_some(&choice),
-        )
-    };
+    let admit = || qualified(&state, &db, &grant, SessionId("fixture".into()), &choice);
     let until = Some(DaemonState::now_secs() + 3600);
     for (after_read, expected) in [
         (AccountReadiness::SignedOut, "capacity"),
@@ -1774,14 +1629,13 @@ async fn admission_rechecks_login_after_reading_the_turn() {
             DaemonState::now_secs()
         ));
         state.upsert_account(account(after_read)).await.unwrap();
-        assert_eq!(admit(true).await.err(), Some(expected));
-        assert_eq!(admit(false).await.err(), Some("unqualified"));
+        assert_eq!(admit().await.err(), Some(expected));
     }
 }
 
 #[tokio::test]
 async fn local_status_members_fit_the_metadata_pipe_without_widening_selection() {
-    use crate::prompt_history::summary_policy::METADATA_BYTES;
+    use automatic::METADATA_BYTES;
     use vapor_proto::chapters::INTERRUPTED_TURN;
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("status.json");
