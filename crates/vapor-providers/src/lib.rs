@@ -38,6 +38,7 @@ mod questions;
 pub mod recent;
 pub mod reset_eligibility;
 pub mod rex_recovery;
+pub mod session_options;
 pub mod stage;
 pub mod trail;
 

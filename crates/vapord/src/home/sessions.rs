@@ -40,10 +40,12 @@ const WAITS: SessionState = SessionState::WaitingForUsage { until: None };
 /// How long a folder's branch counts as known while no session reports anything there.
 const BRANCH_HOLDS: Duration = Duration::from_secs(60);
 
-/// Rex's groups, the open sessions, every chapter they have, and [`Home::closed`].
+/// Rex's groups, open sessions and chapters, [`Home::closed`], and the recent count.
 ///
 /// [`Home::closed`]: vapor_proto::home::Home::closed
-type Open = (Vec<Group>, Vec<Session>, Vec<Chapter>, u64);
+type Open = (Vec<Group>, Vec<Session>, Vec<Chapter>, u64, u32);
+
+const WEEK: Secs = 7 * 86400;
 
 /// `needs` holds what waits for the person.
 pub(crate) fn read(state: &DaemonState, needs: &[Need]) -> Open {
@@ -53,22 +55,50 @@ pub(crate) fn read(state: &DaemonState, needs: &[Need]) -> Open {
 }
 
 fn open(state: &DaemonState, layout: Option<&Layout>) -> Open {
+    open_at(state, layout, DaemonState::now_secs())
+}
+
+fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
+    let mut recent = 0;
     let panes = Panes::of(layout);
     let kept = state.home_kept();
     let mut closed = kept.rewritten.load(Ordering::SeqCst);
     let (mut sessions, sources): (Vec<_>, Vec<_>) = state
         .with_tasks(|tasks| {
             let here = tasks.records().filter(|task| is_here(state, task));
+            let mut live = HashSet::new();
+            let mut ended_here = HashSet::new();
             // One pass, so that a session which ends now is either in the list or in the number.
-            let open = here.filter(|task| {
+            let open = here.filter(|&task| {
                 let ended = state_of(task) == SessionState::Closed;
+                let native = || {
+                    task.facets
+                        .get(NATIVE_SESSION_FACET)?
+                        .get("id")?
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                };
                 if ended {
                     closed = closed.wrapping_add(kept.number(task, &panes));
+                    if mission_of(task).is_none() && now.saturating_sub(task.updated_at_secs) < WEEK
+                    {
+                        if let Some(id) = native() {
+                            ended_here.insert(id);
+                        } else {
+                            recent += 1;
+                        }
+                    }
+                } else if let Some(id) = native() {
+                    live.insert(id);
                 }
                 !ended
             });
-            open.map(|task| (session(task, &panes), Source::of(task)))
-                .unzip()
+            let rows = open
+                .map(|task| (session(task, &panes), Source::of(task)))
+                .unzip();
+            // The list shows a resumed conversation only once, under its newest record.
+            recent += ended_here.difference(&live).count() as u32;
+            rows
         })
         .unwrap_or_default();
 
@@ -83,7 +113,13 @@ fn open(state: &DaemonState, layout: Option<&Layout>) -> Open {
     if sessions.iter().any(|session| session.state == WAITS) {
         say_until(&super::models::read(state), &mut sessions);
     }
-    (groups(layout, &sessions), sessions, chapters, closed)
+    (
+        groups(layout, &sessions),
+        sessions,
+        chapters,
+        closed,
+        recent,
+    )
 }
 
 /// Closed sessions that can be reopened: the best matches for these words, or the newest ones
@@ -130,13 +166,8 @@ fn matching_in(
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
             let (session, source) = (session(task, &panes), Source::of(task));
-            let lost = match session.role {
-                // A mission lists its workers itself. Its chat can always be reopened, because
-                // a mission without one gets a new one.
-                Some(role) => role == Role::Worker,
-                None => source.conversation.is_none(),
-            };
-            if !(is_closed(&session) && lost) {
+            // A mission lists its workers itself.
+            if !(is_closed(&session) && session.role == Some(Role::Worker)) {
                 rows.push((session, source));
             }
         }
@@ -823,24 +854,47 @@ pub(crate) fn client(task: &TaskRecord) -> Client {
 }
 
 /// The model that a session started with, unless it moved to another client since.
-fn started(task: &TaskRecord) -> Option<Started> {
+pub(super) fn started(task: &TaskRecord) -> Option<Started> {
     let runs = model_cache::client(task.provider);
-    Started::of(task).filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+    let chosen = Started::of(task)
+        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
+    chosen.or_else(|| {
+        // A session started at the shell has no board choice.
+        let saved = task.facets.get(vapor_providers::session_options::FACET)?;
+        let family = family(saved["model"].as_str()?, runs)?;
+        let effort = vapor_proto::home::Effort::ALL
+            .into_iter()
+            .find(|e| saved["effort"] == e.name());
+        Some(Started { family, effort })
+    })
 }
 
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
+    use vapor_proto::dispatch::Launched;
     let (client, started) = (client(task), started(task));
+    let launch = task
+        .facets
+        .get(Launched::FACET)
+        .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
+        .filter(|ran| ran.client == client);
     let state = state_of(task);
     let (mission, role) = mission_of(task).unzip();
     Session {
         id: task.id.clone(),
         title: panes.title(task),
         client,
-        family: match &started {
-            Some(started) => Some(started.family),
-            None => family(task.model.as_deref().unwrap_or_default(), client),
+        family: match &launch {
+            Some(ran) if client != Client::OpenCode => family(&ran.model, client),
+            _ => started
+                .as_ref()
+                .map(|s| s.family)
+                .or_else(|| family(task.model.as_deref().unwrap_or_default(), client)),
         },
-        effort: started.and_then(|started| started.effort),
+        effort: match &launch {
+            Some(ran) => ran.effort,
+            None => started.and_then(|started| started.effort),
+        },
+        launch,
         folder: task.cwd.clone(),
         state,
         place: match state {
@@ -879,7 +933,7 @@ fn said(task: &TaskRecord) -> &str {
 }
 
 /// The family that a model's name mentions, such as `claude-opus-5-6`.
-fn family(model: &str, client: Client) -> Option<Family> {
+pub(super) fn family(model: &str, client: Client) -> Option<Family> {
     Family::ALL.into_iter().find(|family| {
         family.client() == client
             && model

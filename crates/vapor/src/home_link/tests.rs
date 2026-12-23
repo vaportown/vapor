@@ -625,6 +625,7 @@ fn a_daemon_restart_after_accepting_a_start_gets_the_same_key_and_words() {
     let (listener, at) = listener();
     let (into, from) = channel();
     let start = HomeRequest::Start {
+        from: None,
         key: "first".into(),
         prompt: "finish this".into(),
         choice: Home::empty().choices.default,
