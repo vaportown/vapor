@@ -34,8 +34,12 @@ fn wrapper() -> Peer {
 
 /// Adds a session that this process wraps. Returns its record's ID.
 async fn session(state: &DaemonState, name: &str) -> String {
+    wrapped(state, name, std::process::id()).await
+}
+
+async fn wrapped(state: &DaemonState, name: &str, wrapper: u32) -> String {
     let task = state.adopt_session(AdoptSessionRequest {
-        pid: std::process::id(),
+        pid: wrapper,
         host_id: Some(state.host_id().clone()),
         session_id: SessionId(name.into()),
         account_id: AccountId("codex:work".into()),
@@ -65,9 +69,9 @@ fn prompts(state: &DaemonState, session: &str, words: Option<&str>) {
     });
 }
 
-/// Opens a record as `vapor ask` does.
-fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
-    let content = Content {
+/// What a program declares with `vapor ask`.
+fn content(title: &str, session: Option<&str>, request: &str) -> Content {
+    Content {
         kind: Kind::NeedsYou,
         need: Some(Asks::Question),
         origin: Origin {
@@ -84,7 +88,12 @@ fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request
             session: session.map(str::to_owned),
             ..Refs::default()
         },
-    };
+    }
+}
+
+/// Opens a record as `vapor ask` does.
+fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
+    let content = content(title, session, request);
     let id = fresh_id().unwrap();
     let w = Write {
         host: &state.host_id().0,
@@ -276,6 +285,56 @@ async fn no_session_answers_or_offers_a_menu_for_another() {
     assert_eq!(read(&state), []);
 }
 
+// A session that has no token of its own sends the person's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_persons_token_is_the_persons_only_outside_every_session() {
+    let state = state();
+    let own = session(&state, "s1").await;
+    let mut cat = std::process::Command::new("cat");
+    let mut other = cat.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    wrapped(&state, "s2", other.id()).await;
+    let (yes, no) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let mut asked = Vec::new();
+    for (peer, named, expected) in [
+        (wrapper(), Some("s1"), yes),
+        (wrapper(), Some("s2"), no),
+        (wrapper(), None, no),
+        (Peer::Unknown, Some("s1"), no),
+        (OUTSIDE, Some("s2"), yes),
+        (OUTSIDE, None, yes),
+    ] {
+        let id = format!("ask{}", asked.len());
+        let body = json!({"request_id": id, "title": "Go on?", "session": named});
+        let (status, reply) = post(&state, peer, "person", "/v2/notifications", &body).await;
+        assert_eq!(status, expected, "{peer:?} {named:?}");
+        asked.push(serde_json::from_slice::<serde_json::Value>(&reply).unwrap());
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    let question = &asked[0]["notification"];
+    assert_eq!(question["refs"]["session"], own.as_str());
+    let path = format!("/v2/notifications/{}", question["id"].as_str().unwrap());
+    for (verb, mut body) in [
+        ("acknowledge", json!({})),
+        ("snooze", json!({"seconds": 60})),
+        ("answer", json!({"action": "reply", "text": "Yes"})),
+        ("resolve", json!({})),
+    ] {
+        body["request_id"] = json!(verb);
+        let path = format!("{path}/{verb}");
+        for peer in [wrapper(), Peer::Unknown] {
+            let (status, _) = post(&state, peer, "person", &path, &body).await;
+            assert_eq!(status, no, "{verb} {peer:?}");
+        }
+        if verb != "answer" {
+            let (status, _) = post(&state, OUTSIDE, "person", &path, &body).await;
+            assert_eq!(status, yes, "{verb}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     let state = state();
@@ -309,7 +368,7 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
 
 #[test]
 fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
-    let offers = |json: &str| reply(Some(&serde_json::from_str(json).unwrap()));
+    let offers = |json: &str| reply(&content("Go?", None, json));
     assert_eq!(offers(TEXT), wire::Reply::Text);
     let several = CHOICE
         .replace("\"choice\"", "\"multi\"")
@@ -317,11 +376,40 @@ fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
     assert!(matches!(offers(&several), wire::Reply::Several { .. }));
     let own_words = CHOICE.replace("dismiss", "reply");
     assert_eq!(labels(&offers(&own_words)), ["Redis", "Postgres", "Other…"]);
+    // Nobody can choose from options that the request doesn't let them choose.
+    let no_choice = CHOICE.replace("\"choose\"", "\"open\"");
+    assert_eq!(labels(&offers(&no_choice)), ["Dismiss"]);
+    let mut other = content("Go?", None, TEXT);
+    other.request = Some(Request::open_only());
+    assert_eq!(reply(&other), wire::Reply::Pane);
+    other.request = None;
+    assert_eq!(reply(&other), wire::Reply::Pane);
+}
+
+#[test]
+fn an_answer_that_vapor_knows_is_called_what_it_does() {
+    let offers = |json: &str| reply(&content("Go?", None, json));
+    for action in record::ACTION_IDS {
+        let one = json!({"answer_path": "mailbox", "actions": [{"id": action, "label": "Theirs"}]});
+        let reply = offers(&one.to_string());
+        assert!(!labels(&reply).contains(&"Theirs"), "{action}");
+    }
+    // Options of the asker's own stay out of a list with one of Vapor's answers.
+    let mixed = r#"{"answer": {"kind": "choice", "options": ["Reject", "Go on"]},
+        "answer_path": "mailbox", "actions": [{"id": "choose", "label": "Choose"},
+        {"id": "allow_once", "label": "Reject"}, {"id": "reject_once", "label": "Allow once"}]}"#;
+    let wire::Reply::One { answers } = offers(mixed) else {
+        panic!("one answer");
+    };
+    let shown: Vec<_> = answers.iter().map(|a| (&*a.id, &*a.label)).collect();
+    assert_eq!(shown, [(ALLOW, "Allow once"), (REJECT, "Reject")]);
+
     let renew = r#"{"answer_path": "mailbox", "actions": [{"id": "dismiss", "label": "Dismiss"},
         {"id": "approve", "label": "Renew sign-in"}]}"#;
-    assert_eq!(labels(&offers(renew)), ["Renew sign-in", "Dismiss"]);
-    assert_eq!(reply(Some(&Request::open_only())), wire::Reply::Pane);
-    assert_eq!(reply(None), wire::Reply::Pane);
+    assert_eq!(labels(&offers(renew)), ["Approve", "Dismiss"]);
+    let mut ours = content("Go?", None, renew);
+    ours.origin.signal = "daemon".into();
+    assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
 }
 
 #[tokio::test]

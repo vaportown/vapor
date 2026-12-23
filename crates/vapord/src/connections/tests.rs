@@ -79,6 +79,43 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// The program that asks is this test, and its session's wrapper is the process above it.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_program_of_the_session_acts_in_its_name() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = listener.local_addr().unwrap();
+    let socket = std::net::TcpStream::connect(server).unwrap();
+    let client = socket.local_addr().unwrap();
+    let held = Peer::Tcp { server, client };
+    let me = Peer::Process(std::process::id());
+    let state = daemon_with_a_session(std::os::unix::process::parent_id()).await;
+    let record = state.task_id_for_session("wrapper-1").unwrap();
+    for session in ["wrapper-1", &record] {
+        let from = |peer| from_session(&state, peer, session).is_ok();
+        assert!(
+            from(Some(me)) && from(Some(held)) && from(None),
+            "{session}"
+        );
+        assert!(!from(Some(Peer::Process(1))) && !from(Some(Peer::Unknown)));
+    }
+    assert!(from_session(&state, Some(me), "wrapper-2").is_err());
+
+    // A session next to this one, whose wrapper is another program.
+    let mut other = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let state = daemon_with_a_session(other.id()).await;
+    assert_eq!(wrapper(&state, "wrapper-1"), Some(other.id()));
+    assert!(from_session(&state, Some(me), "wrapper-1").is_err());
+    assert!(from_session(&state, Some(held), "wrapper-1").is_err());
+    // Its wrapper ended, so nothing runs in it any more.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(wrapper(&state, "wrapper-1"), None);
+}
+
 // A request names its process to spare the daemon a search. An agent can write any name.
 #[cfg(unix)]
 #[tokio::test]
@@ -190,4 +227,85 @@ async fn a_session_cannot_answer_its_own_question() {
     // The same answer from outside every session is taken.
     let (status, body) = post(&state, &path, Peer::Process(1), answer).await;
     assert!(status.is_success(), "{status} {body}");
+}
+
+// A wrapper sends no token for its inbox, so its process counts there.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inbox_answers_its_session_and_the_person_and_the_archive_only_the_person() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let state = daemon_with_a_session(std::process::id()).await;
+    // A second session: its wrapper, and an agent that the wrapper runs.
+    let mut wrapper = Command::new("sh")
+        .args(["-c", "sh -c 'echo $$; cat'; :"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut agent = String::new();
+    BufReader::new(wrapper.stdout.as_mut().unwrap())
+        .read_line(&mut agent)
+        .unwrap();
+    let agent = Peer::Process(agent.trim().parse().unwrap());
+    let mut second = state.list_tasks().remove(0);
+    second.id = "second".into();
+    second.session_id = Some(vapor_proto::SessionId("wrapper-2".into()));
+    second.pid = Some(wrapper.id());
+    state.hold_tasks().upsert(second);
+    let (_, token) = state.tokens().issue("wrapper-2", "r").unwrap().unwrap();
+
+    let send = async |method: &str, path: &str, token: Option<&str>, peer: Peer, body: Value| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let router = crate::http::router(state.clone());
+        router.oneshot(request).await.unwrap().status().as_u16()
+    };
+    let first = Peer::Process(std::process::id());
+    let terminal = Peer::Process(1);
+    for (session, token, peer, answers) in [
+        ("wrapper-1", None, first, true),
+        ("wrapper-2", None, Peer::Process(wrapper.id()), true),
+        ("wrapper-2", Some(&*token), agent, true),
+        ("wrapper-2", Some("t"), terminal, true),
+        ("wrapper-2", None, first, false),
+        ("wrapper-2", None, terminal, false),
+        ("wrapper-2", None, Peer::Unknown, false),
+        ("wrapper-2", Some("t"), first, false),
+        ("wrapper-1", Some(&*token), agent, false),
+    ] {
+        let inbox = format!("/v1/sessions/{session}/inbox");
+        for (method, path, done) in [
+            ("GET", inbox.clone(), 200),
+            ("POST", format!("{inbox}/none"), 404),
+            ("DELETE", inbox, 204),
+        ] {
+            let status = send(method, &path, token, peer, json!({"outcome": "sent"})).await;
+            let expected = if answers { done } else { 403 };
+            assert_eq!(status, expected, "{method} {session} {token:?} {peer:?}");
+        }
+    }
+
+    let close =
+        json!({"action": "stop", "created_at_secs": 1, "updated_at_secs": 1, "rex_session": ""});
+    for (token, peer, expected) in [
+        (Some("t"), terminal, 404),
+        (Some("t"), first, 403),
+        (Some(&*token), agent, 403),
+        (None, terminal, 401),
+    ] {
+        let path = "/v1/tasks/none/archive";
+        let status = send("POST", path, token, peer, close.clone()).await;
+        assert_eq!(status, expected, "{token:?} {peer:?}");
+    }
+    drop(wrapper.stdin.take());
+    wrapper.wait().unwrap();
 }

@@ -1085,6 +1085,7 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     Ok(week.kinds)
 }
 
+// [missions.next-check] [missions.start-once]
 #[test]
 fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
     let weeks: Vec<_> = std::thread::scope(|scope| {
