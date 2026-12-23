@@ -126,8 +126,9 @@ def one_sign_in(home):
     """A sign-in waits for the person while Vapor's service starts again. The same button goes on with it and opens no second one."""
     home.login("claude")
     home.begin()
+    home.stop("vapord")
     home.meter("claude", signed_in=False)
-    home.act(do="login", id="claude:ana-example", act="read_again")
+    home.start_daemon()  # It looks at every login when it starts.
     me = home.screen()
 
     def press():
