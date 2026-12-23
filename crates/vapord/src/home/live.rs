@@ -130,7 +130,7 @@ impl Lines {
 
 impl Line {
     fn live(&mut self, working: bool, now: Instant, clock: Secs) -> Option<Vec<Live>> {
-        let facts = self.facts.as_ref()?;
+        let facts = self.facts.as_mut()?;
         let doing = facts.doing.as_ref();
         let change = facts.change.as_ref();
         if let Some(change) = change.and_then(|change| change.live(doing, clock)) {
@@ -150,7 +150,9 @@ impl Line {
             live.extend(doing.map(Live::Doing));
             live.extend((facts.beside > 0).then_some(Live::Beside(facts.beside)));
         } else {
-            // It waits, for a prompt or for an answer. The next turn begins anew.
+            // It waits, for a prompt or for an answer. The next turn begins anew, and with what
+            // is read then: a client that died leaves its last call open in the record.
+            facts.doing = None;
             self.calm = Calm::default();
         }
         Some(live)

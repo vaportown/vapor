@@ -703,6 +703,51 @@ async fn a_live_line_ends_in_the_same_event_as_the_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_client_that_died_during_a_command_never_runs_it_again() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [Live::Doing("cargo test".into())]);
+
+    let mut died = talks("a", "claude", TALK);
+    died.state = TaskState::Exited;
+    bed.put(died);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert!(screen.home.live.is_empty());
+    assert!(!screen.next().await);
+
+    // It comes back for something else. Its record never says how the command ended.
+    bed.asks(TALK, "Two");
+    bed.put(talks("a", "claude", TALK));
+    touch(&bed.state);
+    assert!(screen.next().await);
+    let state = screen.home.session("a").unwrap().state;
+    assert_eq!(state, SessionState::Working);
+    assert!(screen.home.live.is_empty());
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_of_a_mission_has_a_line_too() {
+    use vapor_proto::{home::Role, missions};
+    let bed = Bed::new().await;
+    let mut worker = talks("one-w1", "claude", OTHER);
+    worker.origin = TaskOrigin::Dispatch;
+    let facet = missions::facet("one", Role::Worker);
+    worker.facets.insert(missions::FACET.into(), facet);
+    bed.put(worker);
+    bed.calls(OTHER, "Edit", json!({"file_path": "/work/api/src/menu.rs"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["one-w1"]);
+    assert!(screen.next().await);
+    let edits = [Live::Doing("Editing menu.rs".into())];
+    assert_eq!(screen.home.live("one-w1"), edits);
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_screen_gets_the_live_lines_of_its_own_rows() {
     let bed = Bed::new().await;
     bed.put(talks("b", "claude", OTHER));

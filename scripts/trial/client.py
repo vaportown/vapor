@@ -10,6 +10,9 @@ without one it works for three seconds and says "Done.".
   ["limit"], the five hours or with ["limit", "week"] the week are used up, or ["limit", "five", seconds until the reset]
   ["run", "command", "why", "output"]  ["ask", "question", ["a", "b"]]  ["shell", "command"]
   ["did", "read" | "search" | "ran" | "edit", …]  one step of its work, see `did`
+  ["runs", "command", seconds]  a command that its turn waits for
+  ["leaves", "command"]  a command that Codex or Antigravity leaves running beside the turn
+  ["counts", "name", done, of]  how far Claude's workflow is, or the list that Antigravity keeps
   ["helpers", [["words", seconds], …], "command"]  Claude's agents in the background, and a shell that runs on
 `Home.tell` replaces the steps while it runs.
 
@@ -403,6 +406,7 @@ class Client:
         self.state, self.since, self.words, self.until = "idle", time.time(), "", None
         self.menu, self.pointer, self.limited, self.child, self.question, self.title = None, 0, None, None, None, ""
         self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
+        self.open, self.left, self.flows = None, 0, {}
         self.code, self.size = None, None
         self.hook, self.slow = None, 0
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
@@ -545,9 +549,9 @@ class Client:
     def item(self, item, rows):
         rows.append({"timestamp": stamp(), "type": "event_msg", "payload": {"type": "item_completed", "thread_id": self.id, "turn_id": getattr(self, "turn", ""), "item": item}})
 
-    def step(self, kind, text, calls=None):
+    def step(self, kind, text, calls=None, status="DONE"):
         self.count = getattr(self, "count", -1) + 1
-        return {"step_index": self.count, "type": kind, "source": "USER" if kind == "USER_INPUT" else "AGENT", "status": "DONE",
+        return {"step_index": self.count, "type": kind, "source": "USER" if kind == "USER_INPUT" else "AGENT", "status": status,
                 "content": text, "timestamp": stamp(), "created_at": stamp(), **({"tool_calls": calls} if calls else {})}
 
     def did(self, what, *more):
@@ -617,8 +621,12 @@ class Client:
             self.keep(self.record(), rows)
         else:
             text = f"Command exited with code 0.\nCommand output:\n{out}\n" if allowed else "The user denied permission to run this command."
-            self.keep(self.record(), [self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command, "Cwd": CWD}}]),
-                                      self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
+            rows = [] if asked is self.open else [self.planned(command)]
+            self.keep(self.record(), rows + [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
+
+    def planned(self, command):
+        """Antigravity's row with a call. What comes back gets a row of its own."""
+        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command, "Cwd": CWD}}])
 
     def hold(self):
         """Antigravity keeps a database and a lock per conversation. Vapor finds the conversation by the lock that is open."""
@@ -697,6 +705,37 @@ class Client:
         note("copied", old=old, new=self.id)
         self.come_up()
 
+    def leaves(self, command):
+        """A command that runs on beside the turn. Codex shows only how many there are, and Antigravity's record names each."""
+        self.left += 1
+        if NAME == "agy":
+            text = f"Tool is running as a background task with task id: {self.id}/task-{self.left}"
+            self.keep(self.record(), [self.planned(command), self.step("GENERIC", text, status="RUNNING")])
+
+    def counts(self, name, done, of):
+        """Claude's workflow has a folder with a journal, and a file of its own once it is over. Antigravity's list is a call."""
+        if NAME == "agy":
+            steps = [{"title": f"{name} {n}", "status": "done" if n < done else "pending"} for n in range(of)]
+            return self.keep(self.record(), [self.step("PLANNER_RESPONSE", "", [{"name": "update_steps", "args": {"steps": steps}}])])
+        home = self.record().removesuffix(".jsonl")
+        if name not in self.flows:
+            run, task = f"wf_{secrets.token_hex(4)}-{secrets.token_hex(2)[1:]}", "w" + secrets.token_hex(4)
+            self.flows[name] = run, task, 0, 0
+            self.keep(self.record(), self.used("Workflow", {"name": name}, "It runs in the background.", {
+                "status": "async_launched", "runId": run, "workflowName": name, "taskId": task, "taskType": "local_workflow"}))
+            os.makedirs(f"{home}/subagents/workflows/{run}")
+            self.send(f"state=working:app=claude-code:id={task}:title={coded(name)}")
+        run, task, was_done, was_of = self.flows[name]
+        self.flows[name] = run, task, done, of
+        rows = [("started", n) for n in range(was_of, of)] + [("result", n) for n in range(was_done, done)]
+        with open(f"{home}/subagents/workflows/{run}/journal.jsonl", "a") as f:
+            f.writelines(json.dumps({"type": says, "key": f"k{n}", "agentId": f"a{n}"}, separators=(",", ":")) + "\n" for says, n in rows)
+        if done == of:
+            os.makedirs(f"{home}/workflows", exist_ok=True)
+            save({"runId": run}, f"{home}/workflows/{run}.json")
+            self.send(f"state=clear:id={task}")
+            del self.flows[name]
+
     # What works beside the conversation
 
     def launch(self, agents, command=None):
@@ -743,7 +782,7 @@ class Client:
         """What it says about the conversation itself. While helpers work, a refusal and its menu aren't in there."""
         if self.question:
             return
-        if self.helpers or self.state not in ("idle", "limit"):
+        if self.helpers or self.flows or self.state not in ("idle", "limit"):
             now = "working"
         elif self.limited:
             now = f"error:msg={coded(self.said[-1][1])}" if time.time() < self.since + 0.6 else f"blocked:msg={coded('dialog open')}" if self.pointer >= 0 else None
@@ -783,12 +822,19 @@ class Client:
         if NAME == "claude":
             if work:
                 lines += [f"✽ {self.words or 'Thinking'}… ({secs}s · ↓ 1.2k tokens)", ""]
-            beside = len(self.helpers) + bool(self.shell)
+            beside = len(self.helpers) + bool(self.shell) + len(self.flows)
             lines += [self.title_rule(w), *self.box(w), rule, "  esc to interrupt" if work else f"  {beside} background task{'s' * (beside > 1)} · ↓ to manage" if beside else "  ? for shortcuts"]
             lines += ["  ⏺ main"] * bool(self.helpers) + [f"  ◯ general-purpose  {name}" for _, _, name in self.helpers]
         elif NAME == "codex":
+            # Its number has the command that the turn waits for, too.
+            n = self.left + bool(self.open)
+            beside = f"{n} background terminal{'s' * (n > 1)} running"
+            if self.open:
+                lines += [f"    ▸ Running {self.open['command']}"]
             if work:
-                lines += [f"• {self.words or 'Working'} ({secs}s • esc to interrupt)", ""]
+                lines += [f"• {self.words or 'Working'} ({secs}s • esc to interrupt)" + f" · {beside}" * bool(n), ""]
+            elif n:
+                lines += [f"  {beside} · /ps to view · /stop to close", ""]
             lines += [*self.box(w), "", f"  GPT-6.2-{self.model.rsplit('-', 1)[-1].title()} high · {CWD.replace(HOME, '~')}", "  ← for agents · ? for shortcuts"]
         else:
             if work:
@@ -907,6 +953,9 @@ class Client:
     def next(self):
         self.menu, self.limited, self.held_back = None, None, False
         self.drop_hook()
+        if self.open:
+            self.settled(self.open, True)
+            self.open = None
         if not self.steps:
             return self.go("idle")
         what, *more = self.steps.pop(0)
@@ -920,9 +969,15 @@ class Client:
         elif what == "did":
             self.did(*more)
             self.next()
-        elif what == "helpers":
-            self.launch(*more)
+        elif what in ("helpers", "leaves", "counts"):
+            {"helpers": self.launch, "leaves": self.leaves, "counts": self.counts}[what](*more)
             self.next()
+        elif what == "runs":
+            self.open = {"command": more[0], "why": None}
+            self.calls(self.open)
+            if NAME == "agy":
+                self.keep(self.record(), [self.planned(more[0])])
+            self.go("work", secs=more[1])
         elif what == "run":
             asked = {"command": more[0], "why": more[1] if len(more) > 1 else None, "out": more[2] if len(more) > 2 else "ok"}
             self.calls(asked)
