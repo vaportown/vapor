@@ -841,8 +841,10 @@ impl Approver {
             {
                 Seen::Gone
             }
-            (_, ApprovalFrame::Visible(shown, age)) if age >= APPROVAL_REDRAW_SETTLE => {
-                Seen::Menu(shown)
+            (Some(pending), ApprovalFrame::Visible(shown, age))
+                if age >= APPROVAL_REDRAW_SETTLE =>
+            {
+                Seen::Menu(shown, pending.asked())
             }
             _ => Seen::Unsure,
         };
@@ -1672,6 +1674,19 @@ impl Approver {
 }
 
 impl Pending {
+    /// What the person hears about a request that is left to them. Without a review there is
+    /// nothing to say.
+    fn asked(&self) -> answers::Asked<'_> {
+        let reviewed = !matches!(
+            self.cause,
+            None | Some(ReviewCause::Disabled | ReviewCause::PersonTookOver)
+        );
+        answers::Asked {
+            cwd: &self.record.cwd,
+            why: self.record.rationale.as_deref().filter(|_| reviewed),
+        }
+    }
+
     fn notice(&self) -> &'static str {
         match self.cause {
             Some(ReviewCause::Unreadable) => match self.request.display_limit() {
@@ -4320,7 +4335,7 @@ mod tests {
         assert_eq!(reports.borrow().took, Some(Took { id, pressed: false }));
         let next = reports.borrow().menu.clone().unwrap();
         assert_ne!(id, next.id);
-        assert_eq!(next.text, second.shown.as_ref().unwrap().text);
+        assert_eq!(next.request.shown, second.shown);
         answers.give(Answer::new(next.id, true, 20));
         assert_eq!(observe(40, &second), Some(&b"\r"[..]));
     }

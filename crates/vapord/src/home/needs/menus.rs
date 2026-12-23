@@ -369,7 +369,7 @@ mod tests {
         Some(Menu {
             id,
             text: text.into(),
-            detail: None,
+            ..Menu::default()
         })
     }
 

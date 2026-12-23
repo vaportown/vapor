@@ -148,6 +148,7 @@ fn shows(menu: Option<(u64, &str)>, took: Option<(u64, bool)>) -> Report {
             id,
             text: text.into(),
             detail: Some("The release needs it.".into()),
+            ..Menu::default()
         }),
         took: took.map(|(id, pressed)| Took { id, pressed }),
     }
