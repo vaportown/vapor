@@ -872,6 +872,13 @@ pub enum HomeRequest {
     Summaries {
         on: bool,
     },
+    /// Makes sure that Vapor's own screen is open in Rex.
+    Show {
+        /// The Rex block that asks. The app that shows it goes to the screen. Without one no
+        /// app moves, because Rex's own key brings the screen forward.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// Why nothing happened. `HomeReply::Refused` carries the words to show.
@@ -904,6 +911,13 @@ pub enum HomeReply {
     Found {
         sessions: Vec<Session>,
         chapters: Vec<Chapter>,
+    },
+    /// Vapor's screen is open in this Rex group.
+    Shown {
+        group: String,
+        /// Why Rex still shows another group, in words for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        say: Option<String>,
     },
     Refused {
         why: Refusal,

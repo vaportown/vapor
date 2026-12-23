@@ -116,6 +116,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::SameClient { on } => usage::set_same_client(state, on).await,
         HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
+        HomeRequest::Show { from } => crate::rex_link::show(state, from).await,
     };
     result.unwrap_or_else(|no| HomeReply::Refused {
         why: no.0,

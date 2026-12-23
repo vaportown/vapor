@@ -912,7 +912,7 @@ impl Part for Sessions {
                 Did::Done
             }
             HomeReply::Refused { say, .. } => Did::And(Then::Say(say)),
-            HomeReply::Done | HomeReply::Started { .. } | HomeReply::Found { .. } => Did::Done,
+            _ => Did::Done,
         }
     }
 

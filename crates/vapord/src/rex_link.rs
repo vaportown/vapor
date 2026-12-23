@@ -24,6 +24,9 @@ use tokio::sync::{oneshot, watch};
 use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
 
+mod screen;
+pub(crate) use screen::show;
+
 const SCRIPT: &str = include_str!("rex_link.lua");
 
 /// The API revision of the oldest Rex that has everything the script calls.
@@ -86,17 +89,22 @@ pub(crate) struct NewPane {
     pub(crate) instead: Option<String>,
 }
 
-/// Vapor makes at most two groups.
+/// Vapor makes at most three groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OurGroup {
+    /// Vapor's own screen has a group to itself.
+    Screen,
     Sessions,
     Missions,
 }
 
 impl OurGroup {
+    const ALL: [Self; 3] = [Self::Screen, Self::Sessions, Self::Missions];
+
     const fn name(self) -> &'static str {
         match self {
-            Self::Sessions => "Vapor",
+            Self::Screen => "Vapor",
+            Self::Sessions => "Sessions",
             Self::Missions => "Missions",
         }
     }
@@ -154,8 +162,23 @@ pub(crate) async fn ready(state: &DaemonState) -> Result<(), No> {
     Err(No::new(Refusal::Rex, say))
 }
 
-/// Brings a pane forward. `from` is the block that shows Vapor's screen.
+/// Brings a session's pane forward. `from` is the block that shows Vapor's screen.
 pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) -> Result<(), No> {
+    match bring(state, block, from, true, "The session").await? {
+        None => Ok(()),
+        Some(no) => Err(no),
+    }
+}
+
+/// Makes a pane the active one of its group. With `follow`, the app that shows the block `from`
+/// goes there too, and the words say why it didn't. `who` is in the pane.
+async fn bring(
+    state: &DaemonState,
+    block: &str,
+    from: Option<&str>,
+    follow: bool,
+    who: &str,
+) -> Result<Option<No>, No> {
     ready(state).await?;
     let link = state.rex_link();
     let gone = || No::new(Refusal::Gone, "That session's pane is closed.");
@@ -165,7 +188,10 @@ pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) 
     let here = from
         .and_then(|from| layout.pane(from))
         .is_some_and(|from| from.group == pane.group);
-    let ask = json!({"group": pane.group, "block": block, "tab": pane.tab, "show": !here});
+    let show = follow && !here;
+    let ask = json!({
+        "group": pane.group, "block": block, "tab": pane.tab, "show": show, "from": from,
+    });
     let done = match link.ask(JUMP, "focus", ask).await {
         Ok(done) => done,
         Err(Miss::No(why)) if missing(&why) => return Err(gone()),
@@ -178,32 +204,46 @@ pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) 
         }
         Err(Miss::Unsent | Miss::Lost) => return Err(silent()),
     };
-    if here || done["shown"] == true {
-        return Ok(());
+    let shown = done["shown"] == true;
+    if shown {
+        link.now().told = false;
     }
-    let name = layout.name(&pane.group);
+    if shown || !show {
+        return Ok(None);
+    }
+    let place = format!("{who} is in the group \"{}\".", layout.name(&pane.group));
     let why = done["why"].as_str().unwrap_or_default();
     if why.contains("code=refused") {
-        return Err(No::new(
-            Refusal::RemoteControl,
+        let told = std::mem::replace(&mut link.now().told, true);
+        let say = if told {
+            place
+        } else {
             format!(
-                "The session is in the group \"{name}\". To let Vapor switch groups, turn on \
-                 Remote Control in Rex under Settings > General > Client Info."
-            ),
-        ));
+                "{place} To let Vapor switch groups, turn on Remote Control in Rex under \
+                 Settings > General > Client Info."
+            )
+        };
+        return Ok(Some(No::new(Refusal::RemoteControl, say)));
     }
     if !why.is_empty() {
         eprintln!("vapord: Rex didn't switch groups: {why}");
     }
-    Err(No::new(
-        Refusal::Rex,
-        format!("Rex didn't switch groups. The session is in the group \"{name}\"."),
-    ))
+    let say = format!("Rex didn't switch groups. {place}");
+    Ok(Some(No::new(Refusal::Rex, say)))
 }
 
 /// Opens a pane in the background, in a tab of its own. An error means that nothing opened and
 /// nothing will. Hold [`DaemonState::session_turn`] around it.
 pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, No> {
+    open_over(state, pane, None).await
+}
+
+/// The same, where the shell with this process ID may end with the pane that it is in.
+async fn open_over(
+    state: &DaemonState,
+    pane: NewPane,
+    shell: Option<u64>,
+) -> Result<Opened, No> {
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
@@ -212,13 +252,16 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
     // The new pane keeps the name that a person gave the old one.
     let title = instead.and_then(|old| old.named.clone());
     let title = title.unwrap_or(pane.title);
-    let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
+    let instead =
+        instead.map(|old| json!({"group": old.group, "block": old.block, "shell": shell}));
+    // Vapor's screen leaves nothing to read when it quits.
+    let closes = pane.group == OurGroup::Screen;
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
         let mut ask = json!({
             "group": group, "key": pane.key, "title": label(&title), "folder": pane.folder,
-            "command": pane.command,
+            "command": pane.command, "closes": closes,
         });
         if let Some(old) = &instead {
             ask["instead"] = old.clone();
@@ -234,7 +277,9 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
                     }),
                 );
             }
-            Err(Miss::No(why)) if missing(&why) => link.mark(&file, pane.group, Made::default()),
+            Err(Miss::No(why)) if missing(&why) => {
+                link.mark(&file, |marks| *marks.of(pane.group) = Made::default());
+            }
             Err(Miss::Lost) => return Ok(Opened::Unsure),
             Err(miss) => return Err(unopened(miss)),
         }
@@ -259,7 +304,7 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<bool, No> 
         return Ok(false);
     };
     // A group that the person renamed is theirs.
-    let names = [OurGroup::Sessions, OurGroup::Missions].map(OurGroup::name);
+    let names = OurGroup::ALL.map(OurGroup::name);
     let mut groups = layout.groups.iter();
     let tidy = groups.any(|g| g.id == pane.group && g.ours && names.contains(&&*g.name));
     let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
@@ -396,6 +441,8 @@ enum Miss {
 pub(crate) struct Link {
     rex: watch::Sender<Rex>,
     now: Mutex<Now>,
+    /// Held while Vapor looks for its screen or opens it.
+    screen_turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -407,6 +454,12 @@ struct Now {
     asked: u64,
     waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
     marks: Marks,
+    /// The pane in which Vapor's screen runs.
+    screen: Option<String>,
+    /// What the file for Rex's key says. Absent before the first report.
+    noted: Option<String>,
+    /// The person knows that Rex's app doesn't take requests.
+    told: bool,
     /// Ends the thread's wait for the next try. Dropping it ends the thread.
     hurry: Option<SyncSender<()>>,
 }
@@ -416,6 +469,7 @@ impl Default for Link {
         Self {
             rex: watch::Sender::new(Rex::Connecting),
             now: Mutex::default(),
+            screen_turn: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -468,25 +522,20 @@ impl Link {
             group.id.clone()
         } else {
             let ask = json!({"name": kind.name(), "key": asked.key});
-            let asked = Some(asked);
-            self.mark(file, kind, Made { id: None, asked });
+            self.mark(file, |marks| *marks.of(kind) = Made::due(asked));
             let done = self.ask(OPEN, "group", ask).await;
             if matches!(done, Err(Miss::No(_))) {
-                self.mark(file, kind, Made::default());
+                self.mark(file, |marks| *marks.of(kind) = Made::default());
             }
             done?["group"].as_str().ok_or(Miss::Lost)?.to_owned()
         };
-        let made = Made {
-            id: Some(id.clone()),
-            asked: None,
-        };
-        self.mark(file, kind, made);
+        self.mark(file, |marks| *marks.of(kind) = Made::is(&id));
         Ok(id)
     }
 
-    fn mark(&self, file: &Path, kind: OurGroup, made: Made) {
+    fn mark(&self, file: &Path, change: impl FnOnce(&mut Marks)) {
         let mut now = self.now();
-        *now.marks.of(kind) = made;
+        change(&mut now.marks);
         if let Err(error) = now.marks.write(file) {
             eprintln!("vapord: could not remember Vapor's groups in Rex: {error}");
         }
@@ -507,8 +556,11 @@ pub(crate) fn random() -> String {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Marks {
+    screen: Made,
     sessions: Made,
     missions: Made,
+    /// The pane of Vapor's screen.
+    pane: Made,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +578,22 @@ struct Asked {
     before: Vec<String>,
 }
 
+impl Made {
+    fn is(id: &str) -> Self {
+        Self {
+            id: Some(id.into()),
+            asked: None,
+        }
+    }
+
+    fn due(asked: Asked) -> Self {
+        Self {
+            id: None,
+            asked: Some(asked),
+        }
+    }
+}
+
 impl Marks {
     fn read(file: &Path) -> Self {
         let bytes = fs::read(file).unwrap_or_default();
@@ -538,13 +606,14 @@ impl Marks {
 
     fn of(&mut self, kind: OurGroup) -> &mut Made {
         match kind {
+            OurGroup::Screen => &mut self.screen,
             OurGroup::Sessions => &mut self.sessions,
             OurGroup::Missions => &mut self.missions,
         }
     }
 
     fn ours(&self, group: &str) -> bool {
-        let made = [&self.sessions, &self.missions];
+        let made = [&self.screen, &self.sessions, &self.missions];
         made.iter().any(|made| made.id.as_deref() == Some(group))
     }
 }
@@ -850,6 +919,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
             now.layout = Some(layout);
             now.shown = Arc::new(shown);
         }
+        screen::reported(state, !ended.was_up);
         ended.was_up = true;
         link.rex.send_replace(Rex::Connected);
         crate::home::touch(state);
