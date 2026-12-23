@@ -316,7 +316,7 @@ async fn a_waiting_session_names_the_first_reset_it_can_use() {
         RESUME_FACET.into(),
         json!({"id":"saved","account_id":"claude:a"}),
     );
-    assert_eq!(shown(&waiting), at(same));
+    assert_eq!(shown(&waiting), at(other));
     waiting.facets.remove(RESUME_FACET);
     place.write(
         ".config/vapor/settings.json",

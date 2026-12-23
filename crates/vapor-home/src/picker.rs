@@ -1048,6 +1048,7 @@ pub(crate) mod tests {
         now: crate::sample::NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     };

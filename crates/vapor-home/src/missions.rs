@@ -82,6 +82,7 @@ impl Action {
             // Opening an archived mission brings it back paused, and this one lets it go on.
             Self::Set(MissionAct::Resume | MissionAct::Reopen) => " Resume ",
             Self::Set(MissionAct::Archive) => " Archive ",
+            Self::Set(MissionAct::CheckNow) => " Check now ",
         }
     }
 
