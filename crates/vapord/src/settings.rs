@@ -628,6 +628,28 @@ mod tests {
         );
     }
 
+    /// Someone who has had summaries for a while accepts the longer list of readers. Their running
+    /// sessions began before that answer, and still get their titles and chapters: the worker
+    /// leaves out every session that began before `since`.
+    #[tokio::test]
+    async fn second_look_more_readers_keep_the_sessions_that_are_being_summarized() {
+        let dir = crate::TempDir::new("summary-readers-since");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "all", 20, 2, 1).unwrap();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, true));
+        let readers = SummaryReaders::ClaudeCodexAntigravity;
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        let after = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(after.vendors().len(), 3);
+        assert_eq!(after.since, before.since);
+    }
+
     #[test]
     fn summary_cost_delays_name_the_limit_and_the_retry_time() {
         for (issue, reason, retry) in [
