@@ -322,8 +322,12 @@ async fn a_start_on_a_chosen_login_never_becomes_one_on_another() {
 // [prompt.default]
 #[tokio::test]
 async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
+    let dir = tempfile::tempdir().unwrap();
     let fake = FakeRex::new();
-    let state = daemon(&fake).await;
+    // It has to keep the recent choices.
+    let pool = Some(dir.path().join("pool.json"));
+    let state = fake.give(DaemonState::new(Default::default(), pool, None));
+    let state = with_logins(state).await;
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let week = async |login: &str, used: u16| {

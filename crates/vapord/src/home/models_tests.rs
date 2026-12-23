@@ -644,7 +644,7 @@ async fn another_model_stands_in_while_the_default_has_no_room() {
         observed_at_secs: now,
         weekly: Some(week(half)),
         groups: vec![vapor_proto::QuotaGroup {
-            name: "Fable".into(),
+            name: "fable".into(),
             models: vec!["fable".into()],
             five_hour: None,
             weekly: Some(week(BasisPoints::FULL)),
