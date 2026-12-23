@@ -2922,6 +2922,29 @@ fn nobody_speaks_into_a_queue_without_the_highlight() {
     assert_eq!(answer_to(&queue, &home.needs[0]), "Settings and themes.");
 }
 
+/// A pane of 24 columns leaves 22 cells for the last row.
+#[test]
+fn the_last_row_of_a_spoken_answer_is_never_cut() {
+    let home = home([name()]);
+    let (mut queue, _voice) = speaking(&home);
+    for pause in [false, true] {
+        if pause {
+            press(&mut queue, &home, &[Code::Char(' ')]);
+        }
+        for width in 22..=80 {
+            let foot = queue.foot(&home, &cx(width));
+            let row = fit::line(foot.left, foot.right, width);
+            let cells: usize = row.left.iter().chain(&row.right).map(Piece::width).sum();
+            let text = row.text();
+            assert!(cells + 2 <= width.into(), "{width}: {text}");
+            let all = ["● Voice", "Esc", "↵"]
+                .iter()
+                .all(|word| text.contains(word));
+            assert!(all, "{width}: {text}");
+        }
+    }
+}
+
 /// In a low pane the heading is out of view, and the last row says that somebody listens.
 #[test]
 fn a_low_pane_shows_that_the_voice_is_on() {
