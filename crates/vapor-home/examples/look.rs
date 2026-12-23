@@ -281,7 +281,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (104, 39, false),
         (156, 82, false),
     ];
-    // For the README: the narrowest window with all columns, so that people can read it there.
+    // For the README: the list beside a request, narrow enough that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     // The prompt at the widths of a pane in Rex.
