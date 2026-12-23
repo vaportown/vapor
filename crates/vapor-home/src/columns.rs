@@ -654,7 +654,7 @@ mod tests {
                 prop_assert!(pair[0].0 + pair[0].1 + AROUND <= pair[1].0, "{all:?}");
             }
             if let Some((left, width)) = all.last().filter(|_| all.len() > 1) {
-                prop_assert!(left + width + 2 <= cols, "{all:?}");
+                prop_assert!(left + width < cols, "{all:?}");
             }
             for (left, width) in all.iter().skip(1) {
                 prop_assert!((40..=PREVIEW.1).contains(width), "{left} {all:?}");

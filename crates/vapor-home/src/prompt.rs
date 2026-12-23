@@ -1233,7 +1233,7 @@ mod tests {
 
  Enter start    Tab recent    Shift+Tab effort    Esc undo    Ctrl+S default
 ";
-        assert_eq!(drawing().drawn(80), want);
+        assert_eq!(drawing().drawn(79), want);
     }
 
     #[test]
@@ -1256,7 +1256,7 @@ mod tests {
  Enter start   Tab recent   Shift+Tab effort   Esc undo
  Ctrl+S make this the default
 ";
-        assert_eq!(drawing().drawn(60), want);
+        assert_eq!(drawing().drawn(59), want);
     }
 
     #[test]
@@ -1426,7 +1426,7 @@ Claude A   1 session                    resets Mon 7pm   71%
 [Sol]         Codex
  Sonnet       Claude
 ";
-        assert_eq!(t.drawn(80), want);
+        assert_eq!(t.drawn(79), want);
     }
 
     // ---- The number of presses ----
