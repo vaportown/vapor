@@ -740,6 +740,32 @@ async fn finish(db: &VaporStore, work: Work, progress: Progress) {
     let _ = crate::blocking::run(move || store.finish_summary(&work, progress, now)).await;
 }
 
+// The hour can pass without a session event, even when the daily limit
+// prevents the worker from taking a job. Only wake open screens on a change.
+#[derive(Default)]
+struct Delay {
+    checked: Option<u64>,
+    issue: Option<String>,
+}
+
+impl Delay {
+    async fn check(&mut self, state: &DaemonState, db: &VaporStore, now: u64) {
+        if self.checked.is_some_and(|at| now >= at && now - at < 60) {
+            return;
+        }
+        self.checked = Some(now);
+        let db = db.clone();
+        let host = state.host_id().0.clone();
+        if let Ok(Ok((_, issue))) =
+            crate::blocking::run(move || db.summary_setting(&host, now)).await
+            && issue != self.issue
+        {
+            self.issue = issue;
+            crate::home::touch(state);
+        }
+    }
+}
+
 pub(crate) async fn worker(state: DaemonState) {
     let Ok(db) = state.vapor_store() else { return };
     let mut head = state.event_log().follow();
@@ -750,7 +776,9 @@ pub(crate) async fn worker(state: DaemonState) {
     let mut active = String::new();
     let mut deferred = Vec::new();
     let earlier = Arc::new(EarlierSessions::default());
+    let mut delay = Delay::default();
     loop {
+        delay.check(&state, &db, DaemonState::now_secs()).await;
         if deferred.len() == MAX_DEFERRED {
             let _ = calls.join_next().await;
         } else {
@@ -797,6 +825,44 @@ pub(crate) async fn worker(state: DaemonState) {
             _=tokio::time::sleep(Duration::from_secs(2))=>{}
         }
     }
+}
+
+#[tokio::test]
+async fn a_quiet_screen_learns_when_the_summary_warning_changes() {
+    let home = crate::TempDir::new("summary-delay");
+    let pool = home.join(".config/vapor/pool.json");
+    std::fs::create_dir_all(pool.parent().unwrap()).unwrap();
+    let state = DaemonState::load_or_new(Default::default(), Some(pool), None)
+        .unwrap()
+        .with_home_dir(home.to_owned());
+    let db = state.vapor_store().unwrap();
+    db.set_auto_summary(&state.host_id().0, "all", 20, 2, 1)
+        .unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch(
+        "UPDATE automatic_summary_options SET last_issue='price';
+         INSERT INTO automatic_summary_queue(host,task,seq,due,queued)
+         SELECT host,'task',1,120,60 FROM automatic_summaries;",
+    )
+    .unwrap();
+    let mut screen = state.home_signal().subscribe();
+    let mut delay = Delay::default();
+    delay.check(&state, &db, 3600).await;
+    assert!(!screen.has_changed().unwrap());
+    delay.check(&state, &db, 3660).await;
+    assert!(screen.has_changed().unwrap());
+    screen.borrow_and_update();
+    delay.check(&state, &db, 3720).await;
+    assert!(!screen.has_changed().unwrap());
+    raw.execute_batch("UPDATE automatic_summary_options SET last_issue='meter'")
+        .unwrap();
+    delay.check(&state, &db, 3780).await;
+    assert!(screen.has_changed().unwrap());
+    screen.borrow_and_update();
+    raw.execute_batch("DELETE FROM automatic_summary_queue")
+        .unwrap();
+    delay.check(&state, &db, 3840).await;
+    assert!(screen.has_changed().unwrap());
 }
 
 #[test]

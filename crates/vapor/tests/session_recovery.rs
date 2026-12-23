@@ -17,7 +17,7 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
             &["lost"][..],
             "POST /v1/tasks/lost/resume",
             "409 Conflict",
-            "unsupported session",
+            "This session has no saved conversation, so review its request in Closed on the Vapor screen.",
         ),
         (&[], "GET /v1/tasks", "200 OK", "[]"),
         (&["--all"], "GET /v1/tasks", "200 OK", "[]"),
@@ -44,14 +44,12 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
         assert_eq!(output.status.success(), status == "200 OK");
         let error = String::from_utf8_lossy(&output.stderr);
         let text = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() {
-            assert!(error.contains("resumes Claude conversations"));
-            assert!(error.contains("codex resume <conversation-id>"));
-            assert!(error.contains("original Codex profile"));
-            assert!(!error.contains("vapor codex resume"));
-        }
         if status == "409 Conflict" {
-            assert!(error.contains(detail));
+            assert_eq!(
+                error.trim(),
+                format!("vapor: cannot resume `lost`: {detail}")
+            );
+            assert!(text.is_empty());
         } else if args.is_empty() {
             assert!(text.contains("No lost Claude sessions"));
             assert!(text.contains("codex resume <conversation-id>"));

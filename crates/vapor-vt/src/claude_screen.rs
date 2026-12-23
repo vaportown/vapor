@@ -351,8 +351,8 @@ pub(crate) struct Composer {
     pub placeholder: Option<(usize, usize)>,
     /// The client shows a turn in progress.
     pub working: bool,
-    /// The client's usage-limit notice is on the first row under the composer.
-    pub limit_notice: bool,
+    /// The current status takes precedence over an earlier inline refusal.
+    pub limit_notice: Option<ClaudeLimitNotice>,
 }
 
 fn is_rule(line: &str) -> bool {
@@ -414,6 +414,7 @@ const LIMIT_NOTICE_ROWS: usize = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudeLimitNotice {
     Refusal,
+    /// Claude is spending credits or will do so automatically after its included wrap-up.
     UsageCredits,
 }
 
@@ -425,22 +426,18 @@ impl ClaudeLimitNotice {
 }
 
 impl crate::VtScreen {
-    /// Read the notice at the composer separately from keyboard state. A menu offering
-    /// credits says nothing about whether the client has started spending them.
+    /// Read the notice separately from keyboard state. A menu offering credits
+    /// does not mean Claude will continue on paid usage.
     #[must_use]
     pub fn claude_limit_notice(&self) -> Option<ClaudeLimitNotice> {
         if !self.frame_complete() || !self.drawn_since_resize() {
             return None;
         }
-        let lines = self.visible_lines();
-        let (editor, status) = composer_with_status(&lines)?;
-        if status.first().is_some_and(|row| using_credits(row)) {
-            return Some(ClaudeLimitNotice::UsageCredits);
-        }
-        (editor.limit_notice
-            && !editor.working
-            && (editor.empty || editor.placeholder == Some(self.cursor())))
-        .then_some(ClaudeLimitNotice::Refusal)
+        let editor = composer(&self.visible_lines())?;
+        editor.limit_notice.filter(|notice| {
+            notice.using_credits()
+                || (!editor.working && (editor.empty || editor.placeholder == Some(self.cursor())))
+        })
     }
 }
 
@@ -452,6 +449,11 @@ fn notice_body(row: &str) -> &str {
 fn using_credits(row: &str) -> bool {
     let mut parts = notice_body(row).split(is_hint_separator);
     let message = parts.next().unwrap_or_default();
+    if eq_norm_words(message, LIMIT_NOTICE) {
+        return parts.next().is_some_and(|detail| {
+            eq_norm_words(detail, "brief included wrap-up, then usage credits")
+        }) && parts.next().is_none();
+    }
     if ![
         "Now using usage credits",
         "You're now using usage credits",
@@ -473,6 +475,14 @@ fn using_credits(row: &str) -> bool {
                         .is_some_and(|when| !when.trim().is_empty())
                 })
     })
+}
+
+fn status_notice(row: &str) -> Option<ClaudeLimitNotice> {
+    if limit_notice(row) {
+        Some(ClaudeLimitNotice::Refusal)
+    } else {
+        using_credits(row).then_some(ClaudeLimitNotice::UsageCredits)
+    }
 }
 
 /// Claude Code's notice that a usage limit stopped this session, as the client draws it on
@@ -709,7 +719,10 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
 /// client can show that history before it has attempted its first turn.
 pub fn claude_limit_in_history(lines: &[String]) -> bool {
     composer_bounds(lines).is_some_and(|(top, bottom, _)| {
-        !lines.get(bottom + 1).is_some_and(|line| limit_notice(line))
+        lines
+            .get(bottom + 1)
+            .and_then(|row| status_notice(row))
+            .is_none()
             && inline_limit_notice(&lines[..top])
     })
 }
@@ -736,10 +749,12 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
 pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[String])> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
-    let status_limit_notice = status.first().is_some_and(|l| limit_notice(l));
+    let status_limit_notice = status.first().and_then(|row| status_notice(row));
     if status.iter().enumerate().any(|(row, l)| {
         is_pointer_row(l)
-            || if status_limit_notice && (1..=LIMIT_NOTICE_ROWS).contains(&row) {
+            || if status_limit_notice == Some(ClaudeLimitNotice::Refusal)
+                && (1..=LIMIT_NOTICE_ROWS).contains(&row)
+            {
                 waiting_row_hint(l)
             } else {
                 is_dialog_hint(l)
@@ -776,10 +791,9 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
     // A paid continuation can leave the earlier refusal above the editor.
-    let limit_notice = status_limit_notice
-        || (!working
-            && inline_limit_notice(&lines[..top])
-            && !status.first().is_some_and(|row| using_credits(row)));
+    let limit_notice = status_limit_notice.or_else(|| {
+        (!working && inline_limit_notice(&lines[..top])).then_some(ClaudeLimitNotice::Refusal)
+    });
     Some((
         Composer {
             empty,
@@ -1557,7 +1571,7 @@ mod tests {
         empty: true,
         placeholder: None,
         working: false,
-        limit_notice: false,
+        limit_notice: None,
     };
 
     #[test]
@@ -1724,7 +1738,7 @@ mod tests {
         const WAITING: &str =
             "    Continuing automatically at 10pm · Esc to cancel · /usage-credits to continue now";
         let noticed = |status: &[&str]| {
-            composer(&composed(&["⏺ Done."], &["❯ "], status)).map(|c| c.limit_notice)
+            composer(&composed(&["⏺ Done."], &["❯ "], status)).map(|c| c.limit_notice.is_some())
         };
         assert_eq!(noticed(&[NOTICE, WAITING]), Some(true));
         assert_eq!(noticed(&[NOTICE]), Some(true));
@@ -1751,7 +1765,6 @@ mod tests {
             "  ⚠ Usage limit reached · limit resets ",
             "  Usage limit reached again · set to continue automatically at",
             "  Usage limit reached · wrapping up",
-            "  Usage limit reached · brief included wrap-up, then usage credits",
             "  Fable limit reached · continuing on Opus",
             "  Approaching usage limit · resets 10pm",
         ] {
@@ -1779,6 +1792,8 @@ mod tests {
             "Now using usage credits?",
             "You're now using usage credits · Your 5-hour limit resets",
             "Now using usage credits · Your weekly limit resets 2pm · press Enter",
+            "Usage limit reached · brief included wrap-up, then usage credits?",
+            "Usage limit reached · brief included wrap-up, then usage credits · press Enter",
         ] {
             assert!(!using_credits(row), "{row}");
         }
