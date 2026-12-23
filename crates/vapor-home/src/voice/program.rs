@@ -91,10 +91,18 @@ pub(super) fn place(folder: &Path, program: &[u8]) -> io::Result<PathBuf> {
 
 /// Takes the program away again when Vapor leaves this computer.
 pub fn remove() -> io::Result<()> {
-    match folder().map(fs::remove_dir_all) {
-        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    folder().map_or(Ok(()), |folder| take_away(&folder))
+}
+
+/// Everything else in `folder` belongs to somebody else and stays.
+fn take_away(folder: &Path) -> io::Result<()> {
+    match fs::remove_file(folder.join("vapor-voice")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
+    // This works only when the folder is empty.
+    let _ = fs::remove_dir(folder);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -153,6 +161,24 @@ mod tests {
             1,
             "nothing else stays"
         );
+    }
+
+    #[test]
+    fn only_the_program_goes_away_with_vapor() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("voice");
+        take_away(&folder).unwrap();
+        let path = place(&folder, b"one").unwrap();
+        let own = folder.join("notes.txt");
+        fs::write(&own, b"mine").unwrap();
+        take_away(&folder).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(&own).unwrap(), b"mine");
+
+        fs::remove_file(&own).unwrap();
+        place(&folder, b"one").unwrap();
+        take_away(&folder).unwrap();
+        assert!(!folder.exists());
     }
 
     #[cfg(unix)]

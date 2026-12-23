@@ -250,6 +250,10 @@ pub(crate) struct Handover {
     /// Vapor leaves the next such question to the person. Version 0.8.0 doesn't say.
     #[serde(default)]
     pub declinable: bool,
+    /// What became of the daemon's last messages, by their IDs, so that none is typed twice.
+    /// Version 0.8.0 doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<(String, String)>>,
 }
 
 impl Handover {
@@ -555,6 +559,7 @@ mod tests {
             home: None,
             held: Default::default(),
             declinable: true,
+            messages: Some(vec![("msg/1".into(), "sent".into())]),
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);
@@ -568,6 +573,7 @@ mod tests {
         assert_eq!(back.chosen.effort(), Some("high"));
         assert_eq!(back.swap_epoch, 2);
         assert!(back.declinable);
+        assert_eq!(back.messages, handover.messages);
         assert_eq!(back.client.model, handover.client.model);
         assert_eq!(back.login().config_dir, None);
         assert_eq!(
