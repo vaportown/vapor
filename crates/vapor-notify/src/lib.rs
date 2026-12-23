@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Vapor's notification records, without I/O: what a record says and the checks it
-//! passes, its lifecycle as one state machine, the answer rules, and the reminder
-//! schedule. `vapor-store` keeps the rows and `vapord` serves them under
-//! `/v2/notifications`.
+//! passes, its lifecycle as one state machine, and the answer rules. `vapor-store` keeps
+//! the rows and `vapord` serves them under `/v2/notifications`.
 //!
 //! A notification is one record with a key, a kind, and a lifecycle. While a record
 //! is unresolved, its key names no other unresolved record, so a need reported
@@ -50,9 +49,6 @@ pub fn detected_title(need: Need) -> &'static str {
 
 /// Where an answer came from: Vapor's own screen.
 pub const TERMINAL: &str = "terminal";
-
-/// The name every built-in trigger starts with. A person's trigger cannot take it.
-pub const BUILT_IN_PREFIX: &str = "core.";
 
 #[cfg(test)]
 mod tests {
