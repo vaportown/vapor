@@ -6629,7 +6629,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         Ok(Some(offer)) => {
                             let target_account = &offer.account;
-                            let screen_tail = active.screen.tail_text(80);
+                            let screen_tail =
+                                vapor_core::secrets::redact_secrets(&active.screen.tail_text(80));
                             let built_handoff = if let Some(prior) = evidence.forward {
                                 evidence.source.action.forward(
                                     prior,
