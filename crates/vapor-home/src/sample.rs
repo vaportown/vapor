@@ -808,6 +808,15 @@ fn models() -> Vec<ModelRow> {
         Family::Astra => Some("gpt-6.3-astra".to_owned()),
         _ => None,
     };
+    let order = |family: Family| {
+        let logins: &[&str] = match family.client() {
+            Client::Claude if family == Family::Fable => &["claude-a"],
+            Client::Claude => &["claude-b", "claude-a"],
+            Client::Codex => &["codex-a", "codex-b"],
+            Client::Antigravity | Client::OpenCode => &[],
+        };
+        logins.iter().map(|id| (*id).to_owned()).collect()
+    };
     Client::ALL
         .into_iter()
         .map(|client| ModelRow {
@@ -818,6 +827,8 @@ fn models() -> Vec<ModelRow> {
                 .map(|family| Model {
                     family,
                     release: release(family),
+                    newest: None,
+                    order: order(family),
                     efforts: match (client, family) {
                         (Client::OpenCode, _) => Vec::new(),
                         (_, Family::Astra) => {
