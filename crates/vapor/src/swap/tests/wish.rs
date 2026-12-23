@@ -1348,7 +1348,7 @@ fn a_session_started_by_hand_opens_again_as_it_ran() {
         ("claude:old", "opus max", "runs claude-opus-5-5 max"),
         (
             "codex:one",
-            "astra max",
+            "gpt-6.3-astra max",
             "runs gpt-6.3-astra max; picks gpt-6.3-astra xhigh",
         ),
         ("again codex:one", "gpt-6.3-astra xhigh", ""),
@@ -1410,12 +1410,13 @@ fn every_way_leads_to_what_the_person_said_last() {
                             happens += "; /effort ultracode";
                         }
                         2 => {
-                            let (name, picked) =
-                                [("opus", "claude-opus-5-6"), ("sonnet", "claude-sonnet-5-6")]
-                                    [roll(2)];
+                            let (typed, picked) = [
+                                ("opus = Opus 5.6", "claude-opus-5-6"),
+                                ("sonnet = Sonnet 5.6", "claude-sonnet-5-6"),
+                            ][roll(2)];
                             // The one that stands in for another client's is no change.
                             model = if picked == runs { model } else { picked };
-                            happens += &format!("; /model {name} = Its name");
+                            happens += &format!("; /model {typed}");
                         }
                         _ => {}
                     }
