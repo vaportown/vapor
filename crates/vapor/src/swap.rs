@@ -6353,30 +6353,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 link.receive(&mut inbox);
                             }
                         }
-                        if inbox.holding()
-                            || !matches!(
-                                self.approval_control.if_current(policy, || {
-                                    active.send_turn_if(&bytes, || {
-                                        !router.has_draft() && followup_typing.current()
-                                    })
-                                }),
-                                Some(Ok(true))
-                            )
-                        {
+                        if inbox.holding() {
                             followup.withheld();
+                        } else {
+                            followup.written(self.approval_control.if_current(policy, || {
+                                active.send_turn_if(&bytes, || {
+                                    !router.has_draft() && followup_typing.current()
+                                })
+                            }));
                         }
                     }
                     FollowupAction::Enter => {
-                        if !matches!(
-                            self.approval_control.if_current(policy, || {
-                                active.send_turn_if(b"\r", || {
-                                    !router.has_draft() && followup_typing.current()
-                                })
-                            }),
-                            Some(Ok(true))
-                        ) {
-                            followup.withheld();
-                        }
+                        followup.written(self.approval_control.if_current(policy, || {
+                            active.send_turn_if(b"\r", || {
+                                !router.has_draft() && followup_typing.current()
+                            })
+                        }));
                     }
                 }
             }
