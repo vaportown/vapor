@@ -1322,7 +1322,7 @@ mod tests {
         let mut t = Try::new();
         t.home.usage.logins = crate::sample::busy().usage.logins;
         t.home.models[0].models[1].by_effort =
-            vec![(Effort::Max, vec!["claude-a".into(), "claude-b".into()])];
+            vec![(Effort::Low, vec!["claude-a".into(), "claude-b".into()])];
         t.press("tab");
         assert!(t.beside(60).contains("Uses Claude B first, then Claude A."));
         t.press("shift+tab shift+tab");
@@ -1420,7 +1420,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("@s");
         let want = " Fix the flaky upload test @s
 
- Codex  Sol  high                                                  ~/src/api
+ Codex  Sol  max                                                   ~/src/api
 
 [Sol]         Codex
  Sonnet       Claude
@@ -1441,6 +1441,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@l enter", "Opus low"),
             ("@hi enter", "Opus high"),
             ("@u enter", "Opus max Ultra"),
+            ("@ultracode enter", "Opus max Ultra"),
+            ("@l space @u enter", "Opus max Ultra"),
+            ("@u space @x enter", "Opus xhigh Ultra"),
+            ("@u space @l enter", "Opus low"),
+            ("@a space @p space @u enter", "Astra max Ultra"),
+            ("@a space @u space @p enter", "Astra persistent"),
             ("tab left enter", "Fable max"),
             ("tab right enter", "Sonnet max"),
             ("tab down enter", "Sol max"),
@@ -1658,10 +1664,10 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.reply(HomeReply::Started { id: "s1".into() });
         assert_eq!(
             t.line(),
-            "Started with Claude Opus xhigh in api. Enter opens it."
+            "Started with Claude Opus max with Ultra in api. Enter opens it."
         );
         t.cx.width = 37;
-        assert_eq!(t.line(), "Started with Claude Opus xhigh in ap…");
+        assert_eq!(t.line(), "Started with Claude Opus max with Ul…");
         t.cx.width = 75;
         t.press("enter");
         assert_eq!(
@@ -1682,7 +1688,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.press("shift+tab enter");
         t.reply(HomeReply::Started { id: "s0".into() });
-        assert!(t.line().contains("xhigh"));
+        assert!(t.line().contains("max with Ultra"), "{}", t.line());
         t.home.sessions = crate::sample::busy().sessions;
         t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
             client: vapor_proto::home::Client::Claude,
@@ -1791,7 +1797,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn a_used_up_model_says_when_it_returns_and_starts_nothing() {
         let mut t = drawing();
         t.press("@h");
-        assert!(t.line().starts_with("Antigravity  Helium  high"));
+        assert!(t.line().starts_with("Antigravity  Helium  xhigh"));
         assert!(t.line().contains("back at 6pm"));
         t.press("enter");
         assert_eq!(t.line(), "No login has room for Helium. It's back at 6pm.");
@@ -2161,15 +2167,11 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn an_effort_stays_while_models_without_it_go_by() {
         let mut t = Try::new();
-        t.press("@astra space @persistent space @ultra space");
-        let astra = "Codex  Astra  persistent  Ultra";
+        t.press("@astra space @persistent space");
+        let astra = "Codex  Astra  persistent";
         assert!(t.line().starts_with(astra), "{}", t.line());
         t.press("tab right");
-        assert!(
-            t.line().starts_with("Codex  Sol  max  Ultra"),
-            "{}",
-            t.line()
-        );
+        assert!(t.line().starts_with("Codex  Sol  xhigh"), "{}", t.line());
         t.press("down down");
         assert!(t.line().starts_with("OpenCode  DeepSeek"), "{}", t.line());
         assert!(!t.line().contains("max"), "{}", t.line());
@@ -2297,14 +2299,33 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn everything_on_the_board_takes_a_tap() {
         let mut t = Try::new();
-        t.tap("high");
-        assert!(t.line().starts_with("Claude  Opus  xhigh"), "{}", t.line());
+        t.tap("max");
+        assert!(
+            t.line().starts_with("Claude  Opus  max  Ultra"),
+            "{}",
+            t.line()
+        );
         t.press("tab");
         t.tap("Terra");
         t.tap("low");
         assert!(t.line().starts_with("Codex  Terra  low"), "{}", t.line());
         t.tap("Antigravity");
         assert!(t.line().starts_with("Antigravity  Neon  low"));
+        // A low level turned Ultra off, and Ultra needs a high one.
+        t.tap("Sol");
+        assert!(t.line().starts_with("Codex  Sol  low "), "{}", t.line());
+        t.tap("Ultra");
+        assert!(
+            t.line().starts_with("Codex  Sol  max  Ultra"),
+            "{}",
+            t.line()
+        );
+        t.tap("xhigh");
+        assert!(
+            t.line().starts_with("Codex  Sol  xhigh  Ultra"),
+            "{}",
+            t.line()
+        );
         t.tap("Fable max");
         assert!(t.line().starts_with("Claude  Fable  max"), "{}", t.line());
         t.tap("Mission");

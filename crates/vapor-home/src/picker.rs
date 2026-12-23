@@ -98,6 +98,12 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
     found
 }
 
+/// Ultra splits large tasks, so a lower level turns it off, and it raises one that is lower.
+/// Codex has it in place of a level, so a low one beside it would promise what doesn't happen.
+fn goes_with_ultra(effort: Effort) -> bool {
+    effort.is_step() && effort >= Effort::Xhigh
+}
+
 impl Pick {
     /// The changes that make this choice again.
     pub(crate) fn of(choice: &Choice) -> Self {
@@ -195,8 +201,18 @@ impl Pick {
                 self.target = family.map(Target::Model).or(self.target);
             }
             Word::Target(target) => self.target = Some(*target),
-            Word::Effort(Effort::Ultra) => self.ultra = Some(true),
-            Word::Effort(effort) => self.effort = Some(*effort),
+            Word::Effort(Effort::Ultra) => {
+                self.ultra = Some(true);
+                if !self.choice(home).effort.is_none_or(goes_with_ultra) {
+                    self.effort = Some(Effort::Max);
+                }
+            }
+            Word::Effort(effort) => {
+                self.effort = Some(*effort);
+                if !goes_with_ultra(*effort) {
+                    self.ultra = Some(false);
+                }
+            }
             Word::Folder(path) => self.folder = Some(path.clone()),
             Word::Folders => {}
         }
@@ -1077,7 +1093,7 @@ pub(crate) mod tests {
     fn earlier_choices_leave_out_the_default_and_what_nobody_offers() {
         let mut home = sample();
         home.choices.recent = vec![
-            model(Family::Opus, Effort::High),
+            model(Family::Opus, Effort::Max),
             model(Family::Local, Effort::High),
             model(Family::Sol, Effort::Ultra),
             // An earlier Vapor called the switch a level. Sol ran at max with it.
@@ -1095,7 +1111,7 @@ pub(crate) mod tests {
         assert_eq!(names(&home), ["Sol max", "Astra low", "Mission"]);
         // Another default lets the old one in.
         choice::make_default(&mut home.choices, &model(Family::Sol, Effort::Max));
-        assert_eq!(names(&home), ["Opus high", "Astra low", "Mission"]);
+        assert_eq!(names(&home), ["Opus max", "Astra low", "Mission"]);
     }
 
     #[test]

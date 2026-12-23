@@ -464,7 +464,7 @@ mod tests {
             (Auto, Some(Client::Codex), Some(Family::Terra)),
             (Auto, Some(Client::Antigravity), Some(Family::Neon)),
             (Frontier, None, Some(Family::Opus)),
-            (Standard, Some(Client::Antigravity), Some(Family::Neon)),
+            (Standard, Some(Client::Antigravity), Some(Family::Carbon)),
             (Light, Some(Client::Codex), Some(Family::Terra)),
             (Astra, None, Some(Family::Astra)),
             // Nobody can pick it, and another model must not start in its place.

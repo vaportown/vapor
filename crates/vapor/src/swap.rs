@@ -17801,10 +17801,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         config.primer = false;
         config.started = Some((
             dir.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: if claude { Family::Opus } else { Family::Sol },
-                effort: Some(Effort::High),
-            },
+            vapor_proto::dispatch::Started::new(
+                if claude { Family::Opus } else { Family::Sol },
+                Some(Effort::High),
+            ),
         ));
         config.resume = Some(ResumeConversation {
             id: id.into(),

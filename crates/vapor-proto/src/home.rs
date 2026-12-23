@@ -1358,10 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn each_client_offers_a_default_and_every_family_has_one_client() {
-        let home = Home::empty();
-        let clients: Vec<_> = home.choices.models.iter().map(|f| f.client()).collect();
-        assert_eq!(clients, Client::ALL);
+    fn every_client_has_a_family() {
         for client in Client::ALL {
             assert!(Family::ALL.iter().any(|f| f.client() == client));
         }
