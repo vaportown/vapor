@@ -1487,6 +1487,136 @@ fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
 }
 
 #[test]
+fn a_server_error_after_work_of_any_length_is_tried_again() {
+    use serde_json::{Value, json};
+    let id = "11111111-2222-4333-8444-000000000003";
+    let at = "2026-12-23T09:00:00Z";
+    // Five megabytes of work, one step of them three megabytes long.
+    let work = |row: &dyn Fn(String) -> Value| -> Vec<Value> {
+        (std::iter::once(3_000_000).chain([20_000; 100]))
+            .map(|size| row("x".repeat(size)))
+            .collect()
+    };
+    let claude = |mut row: Value| {
+        row["sessionId"] = id.into();
+        row["timestamp"] = at.into();
+        row
+    };
+    let codex = |kind: &str, payload: Value| json!({"type":kind,"timestamp":at,"payload":payload});
+    let step = |kind: &str, source: &str, key: &str, text: &str| json!({"type":kind,"source":source,"status":"DONE","created_at":at,key:text});
+    let claude_rows = [
+        vec![claude(
+            json!({"type":"user","message":{"role":"user","content":"Build it."}}),
+        )],
+        work(&|output| {
+            claude(json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"one","content":output}]}}))
+        }),
+        vec![claude(json!({"type":"assistant","isApiErrorMessage":true,
+            "error":"server_error","apiErrorStatus":503,
+            "message":{"role":"assistant","content":[{"type":"text","text":"API Error"}]}}))],
+    ];
+    let codex_rows = |running: Vec<Value>| {
+        [
+            vec![
+                codex("event_msg", json!({"type":"task_started","turn_id":"one"})),
+                codex(
+                    "event_msg",
+                    json!({"type":"user_message","message":"Build it."}),
+                ),
+            ],
+            work(&|output| {
+                codex(
+                    "response_item",
+                    json!({"type":"function_call_output","call_id":"one","output":output}),
+                )
+            }),
+            running,
+            vec![codex(
+                "event_msg",
+                json!({"type":"task_complete","turn_id":"one","last_agent_message":null,
+                    "error":{"message":"Try later","codex_error_info":"server_overloaded"}}),
+            )],
+        ]
+    };
+    let agent = codex(
+        "event_msg",
+        json!({"type":"item_completed","item":{"type":"CollabAgentToolCall",
+            "agents_states":{"one":{"status":"running"}}}}),
+    );
+    let mut antigravity_rows = [
+        vec![step(
+            "USER_INPUT",
+            "USER_EXPLICIT",
+            "content",
+            "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+        )],
+        work(&|output| step("GENERIC", "MODEL", "content", &output)),
+        vec![step(
+            "ERROR_MESSAGE",
+            "SYSTEM",
+            "error",
+            "Deadline exceeded",
+        )],
+    ]
+    .concat();
+    for (number, row) in antigravity_rows.iter_mut().enumerate() {
+        row["step_index"] = number.into();
+    }
+    for (provider, place, rows) in [
+        (
+            ProviderKind::Claude,
+            format!("projects/{}/{id}.jsonl", claude::slug_for_cwd("/work")),
+            claude_rows.concat(),
+        ),
+        (
+            ProviderKind::Codex,
+            "rollout.jsonl".into(),
+            codex_rows(Vec::new()).concat(),
+        ),
+        // One of its agents goes on by itself.
+        (
+            ProviderKind::Codex,
+            "rollout.jsonl".into(),
+            codex_rows(vec![agent]).concat(),
+        ),
+        (
+            ProviderKind::Antigravity,
+            format!("{id}/.system_generated/logs/transcript.jsonl"),
+            antigravity_rows,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(place);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        assert!(text.len() > 5_000_000);
+        fs::write(&path, text).unwrap();
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.provider = provider;
+        let output = pty.last_change;
+        let mut reader = FailureReader::new(&pty, "/work");
+        reader.set_native_id(Some(id));
+        reader.config_dir = Some(dir.path().to_owned());
+        reader.agy_brain = Some(dir.path().to_owned());
+        reader.child_pid = None;
+        if provider == ProviderKind::Codex {
+            reader.child_pid = Some(42);
+            reader.tree_path = Some(path);
+            reader.probed_output = Some(output);
+        }
+        let failure = loop {
+            match reader.continuation_failure(output) {
+                FailureRead::Pending => std::thread::yield_now(),
+                FailureRead::Ready(failure) => break failure,
+            }
+        };
+        let kind = failure.map(|failure| failure.kind);
+        assert_eq!(kind, Some(FailureKind::Transient), "{provider:?}");
+    }
+}
+
+#[test]
 fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     let dir = tempfile::tempdir().unwrap();
     let (mut pty, _tx, written, pace) = idle_handoff_client();
@@ -1510,10 +1640,12 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     let primary = logs.join("transcript.jsonl");
     let full = logs.join("transcript_full.jsonl");
     let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
-        "step_index":1,"content":"Check both builds."});
+        "step_index":1,"content":"<USER_REQUEST>\nCheck both builds.\n</USER_REQUEST>"});
+    let rest = " Which target should I deploy?";
     let mut reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
         "step_index":2,"created_at":"2026-12-13T01:00:02Z",
-        "content":"Passed.","truncated_fields":["content"]});
+        "content":format!("Passed.\n<truncated {} bytes>\n", rest.len()),
+        "truncated_fields":["content"]});
     fs::write(&primary, format!("{request}\n{reply}\n")).unwrap();
     reader.probe_finished = now.checked_sub(Duration::from_secs(6));
     assert!(watch.changed(&mut reader, output, now + Duration::from_secs(6), pace));
@@ -1529,7 +1661,7 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
             .is_some()
     );
     reply["truncated_fields"] = serde_json::json!([]);
-    reply["content"] = serde_json::json!("Passed. Which target should I deploy?");
+    reply["content"] = serde_json::json!(format!("Passed.{rest}"));
     fs::write(&full, reply.to_string()).unwrap();
     assert!(matches!(
         reader.read_completed_turn(output),
@@ -1610,6 +1742,7 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
         bundle
     };
     let (cut_off, finished) = (stage::HandoffAction::Resume, stage::HandoffAction::Recap);
+    let unread = || Some(stage::UNREAD.to_owned());
     let note = || Some("Two shells ended. Start them again.".to_owned());
     let long = || {
         Some(format!(
@@ -1619,11 +1752,8 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
     };
     for (action, note, typed) in [
         (cut_off, None, Some(CONTINUE_PROMPT.to_owned())),
-        (
-            cut_off,
-            Some(stage::UNREAD.to_owned()),
-            Some(CONTINUE_PROMPT.to_owned()),
-        ),
+        (cut_off, unread(), Some(CONTINUE_PROMPT.to_owned())),
+        (finished, unread(), None),
         (
             cut_off,
             note(),
@@ -1643,7 +1773,9 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
             Some("Vapor: Two shells ended. Start them again.".into()),
         ),
     ] {
-        assert_eq!(recap::go_on(&bundle(action, note)), typed);
+        // The handoff leaves to the person what nobody could read.
+        let saved = if note == unread() { finished } else { action };
+        assert_eq!(recap::go_on(&bundle(saved, note), action), typed);
     }
 
     let mut waiting: Vec<claude::Waiting> = serde_json::from_value(serde_json::json!([

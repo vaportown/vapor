@@ -18,12 +18,7 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             // Its steps were for the request before.
             shelf.calls.stop();
             shelf.list = None;
-            // The client adds facts of its own around the person's words.
-            let asked = text.split_once("<USER_REQUEST>").map_or(text, |cut| cut.1);
-            let asked = asked
-                .split_once("</USER_REQUEST>")
-                .map_or(asked, |cut| cut.0);
-            shelf.words(MomentKind::Asked, asked);
+            shelf.words(MomentKind::Asked, text);
         }
         "PLANNER_RESPONSE" => {
             shelf.words(MomentKind::Said, text);

@@ -3,6 +3,7 @@
 
 """Exercise the exact distribution archive from this checkout."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
             extracted / "vapor", extracted / "vapor-plugin-host",
             extracted / trail,
         ], check=True, timeout=45)
+        # The job that built `vapor` still has the program that it put inside.
+        if args.package_only:
+            voice = Path(os.environ["VAPOR_VOICE"]).read_bytes()
+            assert voice and voice in (extracted / "vapor").read_bytes(), "vapor lacks the program that listens"
+            print(f"vapor carries the program that listens: {len(voice)} bytes, SHA-256 {hashlib.sha256(voice).hexdigest()}")
     executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", trail)]
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)

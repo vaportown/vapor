@@ -74,6 +74,21 @@ pub fn named_conversation(args: &[String]) -> Option<&str> {
     words.find(|word| is_conversation_id(word))
 }
 
+/// Takes out the options that choose the folder of a new conversation. One that goes on has a
+/// folder, and Codex doesn't open it with `--worktree`.
+pub fn without_folder(args: &mut Vec<String>) {
+    let mut at = 0;
+    while let Some(option) = args.get(at).filter(|option| *option != "--") {
+        let words = 1 + usize::from(takes_value(option) && at + 1 < args.len());
+        let folder = option.starts_with("-C") || option.starts_with("--cd=");
+        if folder || option == "--cd" || option == "--worktree" {
+            args.drain(at..at + words);
+        } else {
+            at += words;
+        }
+    }
+}
+
 /// The name of a file of a conversation, `rollout-<time>-<conversation>.jsonl`. When the person
 /// goes back to an earlier prompt, Codex starts another file with the turns from there on,
 /// `rollout-<time>-<conversation>_<own ID>.jsonl`.
@@ -137,6 +152,19 @@ fn last_asked(file: &Path) -> (Option<String>, Option<String>) {
         asks.then(|| time(&row)).flatten()
     });
     (asked.or_else(|| began.clone()), began)
+}
+
+/// The folder in which the last turn of a file worked, or else the one in which it began.
+#[must_use]
+pub fn folder_of(file: &Path) -> Option<String> {
+    let end = read_tail(file, 16 * DEFAULT_TAIL_BYTES).unwrap_or_default();
+    let mut turns = end.lines().rev().filter(|row| row.contains("turn_context"));
+    let turn = turns.find_map(|row| {
+        let row: Value = serde_json::from_str(row).ok()?;
+        (row["type"] == "turn_context").then_some(row)
+    });
+    let row = turn.or_else(|| read_first_json_record(file))?;
+    row["payload"]["cwd"].as_str().map(str::to_owned)
 }
 
 /// The files below `folder` in `profile` whose names fit, relative to `profile`. `None` when a
@@ -448,6 +476,40 @@ mod tests {
         write(&b.join(&file), &format!("{longer}opened\n"), 4_000);
         place(&a, &b, 78);
         assert_eq!(read(&b), read(&a));
+    }
+
+    #[test]
+    fn a_conversation_that_goes_on_keeps_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(name(".jsonl"));
+        let row = |kind: &str, cwd: &str| {
+            format!("{{\"type\":\"{kind}\",\"payload\":{{\"cwd\":\"{cwd}\"}}}}\n")
+        };
+        write(&file, &row("session_meta", "/first"), 1_000);
+        assert_eq!(folder_of(&file).as_deref(), Some("/first"));
+        let rows = [
+            row("session_meta", "/first"),
+            row("turn_context", "/second"),
+            row("turn_context", "/moved"),
+            "{\"type\":\"event_msg\",\"payload\":{\"message\":\"turn_context\"}}\n".into(),
+        ];
+        write(&file, &rows.concat(), 1_000);
+        assert_eq!(folder_of(&file).as_deref(), Some("/moved"));
+        assert_eq!(folder_of(&root.path().join("none")), None);
+
+        for typed in [
+            &["-C", "export"][..],
+            &["-Cexport"],
+            &["--cd", "export"],
+            &["--cd=export"],
+            &["--worktree"],
+        ] {
+            let rest = ["-m", "-C", "--search", "--", "-C", "export"];
+            let line = [&rest[..2], typed, &rest[2..]].concat();
+            let mut line: Vec<String> = line.into_iter().map(str::to_owned).collect();
+            without_folder(&mut line);
+            assert_eq!(line, rest, "{typed:?}");
+        }
     }
 
     /// The person can go on with a conversation in each login, in two windows or without Vapor.
