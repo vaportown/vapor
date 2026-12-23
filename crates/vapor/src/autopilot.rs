@@ -1150,12 +1150,13 @@ pub struct StatusTracker {
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
     /// and must be reported on the same tick without waiting out `needs_you_hold`.
     hold_immediate: bool,
-    /// The last request until a different status reaches the daemon.
+    /// The last request until a different status is queued.
     last_approval: Option<ApprovalNotice>,
     desired: Option<Status>,
     desired_since: Instant,
     desired_since_secs: u64,
-    sent: Option<Status>,
+    /// Last change handed to the background sender. It owns delivery and retries.
+    queued: Option<Status>,
 }
 
 impl StatusTracker {
@@ -1172,7 +1173,7 @@ impl StatusTracker {
             desired: None,
             desired_since: now,
             desired_since_secs: 0,
-            sent: None,
+            queued: None,
         }
     }
 
@@ -1307,13 +1308,13 @@ impl StatusTracker {
             // A clipped question has no approval record. Retire the wait
             // we published even in that case.
             if !matches!(
-                self.sent.as_ref()?.attention,
+                self.queued.as_ref()?.attention,
                 Some((AttentionKind::Permission | AttentionKind::Question, _))
             ) {
                 return None;
             }
             self.last_approval = None;
-            self.sent = None;
+            self.queued = None;
             return Some(PoolEvent::SessionStatus {
                 session_id: self.session_id.clone(),
                 activity: SessionActivity::Working,
@@ -1321,7 +1322,7 @@ impl StatusTracker {
                 detail: Some(vapor_proto::AWAITING_CLIENT.into()),
             });
         };
-        if self.sent.as_ref() == Some(desired) {
+        if self.queued.as_ref() == Some(desired) {
             return None;
         }
         // A confirmed approval handoff must not wait on an unrelated
@@ -1338,7 +1339,7 @@ impl StatusTracker {
         if !self.hold_immediate {
             self.last_approval = None;
         }
-        self.sent = Some(desired.clone());
+        self.queued = Some(desired.clone());
         Some(PoolEvent::SessionStatus {
             session_id: self.session_id.clone(),
             activity: desired.activity,
