@@ -18,16 +18,20 @@
 //! 2. A worker never runs twice. An opening is stored before a pane is asked for. A pane that
 //!    doesn't come is stopped for good before there is another opening.
 
+mod limit;
+
+pub use limit::{FUEL, Full, Held, Week, grouped, weekday, whole};
+
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
-use crate::strength;
 use crate::typed_input::typed_line;
+use crate::{strength, usage_outlook};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, MissionState, ModelRow, Secs, SessionState};
 use vapor_proto::missions::{
-    ANSWER, Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, NO_ANSWER, Status,
+    ANSWER, Act, Author, Entry, EntryKind, Limit, ManagerAnswer, MissionRecord, NO_ANSWER, Status,
 };
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, MessageDeliveryMode};
@@ -129,6 +133,7 @@ pub struct Manager {
     pub told: u32,
     /// The person closed the whole Rex group, which paused the mission.
     pub group: Option<Group>,
+    pub limit: Held,
     /// The newest answer that the program itself acted on.
     pub heard: u64,
     /// The sessions of an archived mission were told to close.
@@ -359,6 +364,8 @@ pub struct Seen {
     pub folder: Folder,
     /// The person's default before applying this mission's model list.
     pub usual: Family,
+    /// Absent until Vapor has counted what the mission used.
+    pub week: Option<Week>,
 }
 
 /// Where the next turn of the manager could run.
@@ -544,6 +551,8 @@ pub struct Step {
     pub messages: Vec<(String, String)>,
     pub asks: Vec<Question>,
     pub withdraw: Vec<String>,
+    /// The person chose another limit.
+    pub limit: Option<Limit>,
 }
 
 impl Step {
@@ -924,6 +933,10 @@ pub fn shown(
         MissionState::WaitingForUsage { until }
     } else if mission.done {
         MissionState::Done
+    } else if let Some(full) = manager.limit.full {
+        MissionState::WaitingForUsage {
+            until: Some(full.until),
+        }
     } else {
         MissionState::Resting
     }
@@ -971,6 +984,7 @@ impl<'a> View<'a> {
     pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
         work.tidy();
+        work.limit();
         work.chat();
         for i in 0..work.step.manager.workers.len() {
             work.worker(i);
@@ -1069,6 +1083,15 @@ impl<'a> View<'a> {
                 worker.panes -= 1;
                 worker.retry_at = self.now + MINUTE;
                 work.cant_start(i, &why);
+            }
+            // The mission came to its limit while Rex opened this pane. Its worker has it.
+            (Pane::Asked(session), stage @ Stage::Queued) => {
+                *stage = Stage::Opening {
+                    since: self.now,
+                    asked: true,
+                };
+                worker.panes += 1;
+                worker.session = Some(session);
             }
             // It was stopped while its pane opened. That pane has to close.
             (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
@@ -1200,7 +1223,11 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open if mission.status == Status::Active && worker.owes => {
+                Stage::Open
+                    if mission.status == Status::Active
+                        && manager.limit.full.is_none()
+                        && worker.owes =>
+                {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
                         && self.folder_free(&manager.workers, i)
                         && !tell.claimed
@@ -1670,6 +1697,7 @@ impl<'a> Work<'a> {
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
         let ready = self.active() && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
+        let ready = ready && manager.limit.full.is_none();
         let worker = &mut manager.workers[i];
         let ready = ready && now >= worker.retry_at;
         let Some(tell) = &mut worker.tell else {
@@ -1883,7 +1911,7 @@ impl<'a> Work<'a> {
 
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
-        if !self.view.seen.rex {
+        if !self.view.seen.rex || self.step.manager.limit.full.is_some() {
             return;
         }
         loop {
@@ -1939,6 +1967,7 @@ impl<'a> Work<'a> {
         match e.kind {
             // The first check is for the first brief.
             EntryKind::Brief => e.seq > 1,
+            EntryKind::Answer if limit::settles(e) => false,
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
@@ -2305,7 +2334,8 @@ impl<'a> Work<'a> {
             }
             // Only the rules that asked these questions can take them back.
             Act::Ask { key, .. } | Act::Withdraw { key }
-                if key == FAILING || key == GROUP || key.starts_with(SESSION_FAILURE) =>
+                if [FAILING, GROUP, limit::LIMIT].contains(&key.as_str())
+                    || key.starts_with(SESSION_FAILURE) =>
             {
                 return Err(format!("Use another key than {key}."));
             }
@@ -2483,6 +2513,7 @@ fn unchanged(view: View<'_>) -> Step {
         messages: Vec::new(),
         asks: Vec::new(),
         withdraw: Vec::new(),
+        limit: None,
     }
 }
 
@@ -2496,6 +2527,9 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
             EntryKind::Brief => "The brief changed.",
             EntryKind::Answer => "The person answered.",
             EntryKind::Message if entry.author == Author::Person => "The person wrote.",
+            EntryKind::Message if entry.author == Author::Vapor => {
+                "The mission reached its limit, or is below it again."
+            }
             EntryKind::Message => "Another mission wrote.",
             EntryKind::Problem => "Something went wrong.",
             EntryKind::Result => "A worker finished.",

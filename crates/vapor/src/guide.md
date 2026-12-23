@@ -48,6 +48,7 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
 - For a worker, use the mission's model or a stronger one. On another client, use its first model. Omit `--effort` to inherit the mission's level. Only the person can turn on Ultra in the mission chat. OpenCode requires an explicit entry in the mission's model list.
 - Workers only write to the log. A mission's chat changes the mission when the person asks: `vapor mission edit`, `worker start|tell|stop`, and `pause|resume|archive|reopen`. `vapor mission --help` gives the forms. To start a mission, the person runs `vapor` and chooses Mission beside the prompt.
+- `vapor mission edit --limit 500` sets the most fuel that a mission may use in seven days. Set one only when the person names a number. The chat can lower it, and Vapor asks the person before it goes up. At the limit, no worker starts or gets more work until the person raises it or enough of the seven days is over.
 
 ## Usage, harnesses, and fuel
 
