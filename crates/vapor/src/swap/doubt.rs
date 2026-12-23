@@ -145,7 +145,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let quiet = Duration::from_millis(INBOX_PERSON_QUIET_MS);
         let typing = router.has_draft() || router.since_last_typed().is_some_and(|ago| ago < quiet);
-        if typing || !active.doubts.due(self.config.pace.idle_settle, now) {
+        if typing || !active.doubts.due(self.config.pace.idle_settle * 1000, now) {
             return false;
         }
         active.force_redraw(self.size.get());

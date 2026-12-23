@@ -75,7 +75,7 @@ pub(super) fn nothing_typed(
 ) -> bool {
     match view.classification {
         ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
-            !router.has_draft() || first.is_some_and(|first| !first.drafted)
+            !router.has_draft() || first.is_some_and(|first| !first.drafted && first.drafted)
         }
         _ => active.editor_is_free(view),
     }
