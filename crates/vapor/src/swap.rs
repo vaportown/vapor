@@ -34,6 +34,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod turn;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
 
@@ -2704,6 +2705,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     chosen: RefCell<running::Kept>,
     /// The permission mode of the session.
     held: RefCell<mode::Held>,
+    /// What a session of this computer locks while it starts its next client.
+    turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -2770,6 +2773,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
+            turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -2875,6 +2879,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     #[must_use]
     pub fn with_session_approval(mut self, control: SessionApproval) -> Self {
         self.approval_control = control;
+        self
+    }
+
+    /// At a limit, sessions that name the same `file` start their next clients one after
+    /// the other.
+    #[must_use]
+    pub fn with_turns(mut self, file: PathBuf) -> Self {
+        self.turns = Some(file);
         self
     }
 

@@ -3082,6 +3082,105 @@ exit 8
         );
     }
 
+    /// A session reaches its limit while another one of this computer starts its next client,
+    /// which takes that one `other` from then on. Tells how long this session needed to start
+    /// its own, and whether the other one was done by then.
+    fn next_client_beside_another_one(typed: Option<&str>, other: Duration) -> (Duration, bool) {
+        let dir = unique_temp_dir("one-after-the-other");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, id, &profile))
+                .unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, next) = (dir.join("first"), dir.join("next"));
+        let request = if typed.is_some() {
+            format!("cat '{idle}'\nIFS= read -r line || exit 3\n")
+        } else {
+            String::new()
+        };
+        write_executable_script(
+            &first,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\n{request}cat '{limit}'\nexec sleep 60\n"),
+        );
+        write_executable_script(
+            &next,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n"
+            ),
+        );
+        let turns = dir.join("next-client.lock");
+        let lock = vapor_os::private_file::lock(&turns).unwrap();
+        let lock = Arc::new(Mutex::new(Some(lock)));
+        let (freed, seen) = (Arc::clone(&lock), Arc::clone(&lock));
+        let limit_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let limited = Arc::clone(&limit_at);
+        let started = Arc::new(Mutex::new(None::<(std::time::Instant, bool)>));
+        let start = Arc::clone(&started);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let (keys, rx) = mpsc::channel::<Vec<u8>>();
+        if let Some(typed) = typed {
+            keys.send(format!("{typed}\r").into_bytes()).unwrap();
+        }
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_turns(turns)
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::LimitHit { .. }) {
+                    limited
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(std::time::Instant::now);
+                    let freed = Arc::clone(&freed);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(other);
+                        freed.lock().unwrap().take();
+                    });
+                }
+            })
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    let done = seen.lock().unwrap().is_none();
+                    start
+                        .lock()
+                        .unwrap()
+                        .get_or_insert((std::time::Instant::now(), done));
+                    &next
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), Some(rx))
+            .unwrap();
+        drop(keys);
+        let screen = screen.as_string();
+        assert_eq!(outcome.active_account_id.0, "next", "{screen}");
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        let limit_at = limit_at.lock().unwrap().expect("no event for the limit");
+        let (at, done) = started.lock().unwrap().unwrap();
+        (at.duration_since(limit_at), done)
+    }
+
+    fn real_pty_a_session_starts_its_next_client_after_that_of_another_one() {
+        let (_, done) = next_client_beside_another_one(None, Duration::from_millis(900));
+        assert!(done, "two sessions started their next clients at once");
+    }
+
+    /// The person waits for the answer to a message, so this session comes first.
+    fn real_pty_a_person_at_the_pane_waits_for_no_other_session() {
+        let other = Duration::from_secs(300);
+        let (after, _) = next_client_beside_another_one(Some("Ship the patch."), other);
+        assert!(after < Duration::from_secs(20), "it waited {after:?}");
+    }
+
     const LIMITS_ON_SCREEN: [(ProviderKind, &str); 2] = [
         (ProviderKind::Claude, samples::CLAUDE_LIMIT_MENU),
         (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT),
@@ -12338,6 +12437,8 @@ exit 8
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        real_pty_a_session_starts_its_next_client_after_that_of_another_one,
+        real_pty_a_person_at_the_pane_waits_for_no_other_session,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
