@@ -4170,6 +4170,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 at,
                 size: self.size.get(),
                 answering: approver.answering(at),
+                keys: router.input_generation(),
                 input: router.selection().generation,
                 typing: router
                     .selection()

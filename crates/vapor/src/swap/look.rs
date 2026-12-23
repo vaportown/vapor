@@ -36,8 +36,8 @@ pub(super) struct Looks {
     awaited: bool,
     /// The menu in the pane that had its look, and all of it if the look showed that.
     read: Option<(ApprovalRequest, Option<ApprovalRequest>)>,
-    /// The person's input when that was read.
-    input: u64,
+    /// The person's keys when that was read.
+    keys: u64,
     last: Option<(Instant, Duration)>,
 }
 
@@ -114,7 +114,10 @@ pub(super) struct Occasion<'a> {
     pub(super) size: TermSize,
     /// An answer waits for the whole menu.
     pub(super) answering: bool,
-    /// Counts the person's input. Someone who uses the pane needs no look.
+    /// Counts the person's keys. Someone who types needs no look. A pointer that crosses the
+    /// pane must not take away what the person can answer.
+    pub(super) keys: u64,
+    /// Counts the keys and what the pointer did.
     pub(super) input: u64,
     /// Whether they used the keys or the pointer a moment ago.
     pub(super) typing: bool,
@@ -150,10 +153,10 @@ impl LivePty {
                 let settled = whole_frame && stood >= APPROVAL_REDRAW_SETTLE;
                 let went_on = view.at_empty_prompt || at_work(view.classification);
                 let gone = settled && view.approval.is_none() && (went_on || stood >= STANDS);
-                if gone || self.looks.input != now.input {
+                if gone || self.looks.keys != now.keys {
                     self.looks.forget();
                 }
-                self.looks.input = now.input;
+                self.looks.keys = now.keys;
                 let wait = self.looks.wait(at);
                 self.looks.awaited = !now.typing
                     && wait <= APART
@@ -231,6 +234,11 @@ impl LivePty {
                     && whole.as_ref().unwrap_or(part).could_be(&menu)
                 {
                     *part = menu;
+                }
+                // A client that hadn't read the large size yet finds the one it had, and draws
+                // nothing. Vapor goes by a row only when the client drew it for its size.
+                if !left && !self.screen.redrawn() {
+                    self.force_redraw(now.size);
                 }
             }
         }
