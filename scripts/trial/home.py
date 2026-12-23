@@ -294,7 +294,7 @@ class Home:
         self.start_daemon()
         if not new:
             self.vapor("harness", "import")
-            self.act(do="summaries", on=False)
+            self.act(do="set", to={"summarize-sessions": False}, confirm=True)
 
     def ask(self, path, body=None):
         """One request to the daemon. Its answer as text."""
@@ -407,10 +407,11 @@ class Screen:
         self.home.app.paste(words)
 
     def place(self, words, row=0, cols=None):
-        """The column and the row of the middle of these words, where they stand for the time number `row` in the first `cols` columns."""
+        """The column and the row of the middle of these words, where they stand for the time number `row` in the first `cols` columns.
+        The last time is number -1."""
         def look():
             hits = [(line.index(words) + len(words) // 2, y) for y, line in enumerate(self.tape.read().lines()) if words in line[:cols]]
-            return hits[row] if len(hits) > row else None
+            return hits[row] if hits and len(hits) > row else None
         return until(look, f"no “{words}” to tap on the {self.name}")
 
     def tap(self, words, row=0, cols=None):

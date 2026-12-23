@@ -80,6 +80,27 @@ def one_week(home):
         me.end()
 
 
+@journey("settings.now", limit=90)
+def settings(home):
+    """In a pane of 80 by 24 the whole list is in view. The person changes two of its rows, and Vapor has both at once."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.size(80, 24)
+    me.tap("Settings")
+    me.sees("Model quality", "limits sooner.", "[✓] Renew sign-ins")
+    me.picture("settings")
+    me.tap("Renew sign-ins")
+    me.sees("[ ] Renew sign-ins")
+    me.key("home", "right")
+    me.sees("last longer.")
+    me.picture("changed")
+    said = home.vapor("settings")
+    home.check("on renew-sign-ins" not in " ".join(said.split()) and "Balanced" in said, f"`vapor settings` says {said}")
+    me.key("esc")
+    me.sees("Claude ana", "Add a login…")
+
+
 @journey("usage.actions", limit=150)
 def free_reset(home):
     """The person has turned off that Vapor claims resets. Vapor asks before the week is used up, and one tap claims the reset."""
