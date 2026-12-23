@@ -17414,7 +17414,9 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             ..Default::default()
         };
         crate::rex::recovery::apply(&mut config, &saved).unwrap();
-        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login.clone()).unwrap();
+        let runner = PtySessionRunner::new(config, store);
         runner.remember_what_it_resumes();
         let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
         let runs = running::Kept::of(provider, &argv);

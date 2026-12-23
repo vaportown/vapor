@@ -629,7 +629,7 @@ fn second_look_a_worker_without_a_program_does_not_wait_for_usage() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
     let old = "#!/bin/sh\necho vapor 0.0.1\n";
-    vapor_test_support::write_executable(&bed.home.path().join("vapor"), old, 0o755);
+    vapor_test_support::write_executable(bed.home.path().join("vapor"), old, 0o755);
     bed.stand.world().checks_program = true;
     bed.clients([says("w1 has it.", T0 + DAY, hire())]);
     bed.wait(120);
