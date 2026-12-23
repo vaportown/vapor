@@ -2925,16 +2925,28 @@ fn nobody_speaks_into_a_queue_without_the_highlight() {
 /// In a low pane the heading is out of view, and the last row says that somebody listens.
 #[test]
 fn a_low_pane_shows_that_the_voice_is_on() {
-    let down = || Act::Key(Key::plain(Code::Down));
-    let acts = [
+    let key = |code| Act::Key(Key::plain(code));
+    let taps = [
         Act::Resize(34, 9),
         Act::Feed(vec![(0, 0), (2, 1)]),
-        down(),
-        down(),
+        key(Code::Down),
+        key(Code::Down),
         Act::Wait(400),
         Act::Tap(0),
     ];
-    assert_eq!(follow((80, 24), &acts), Ok(Vec::new()));
+    assert_eq!(follow((80, 24), &taps), Ok(Vec::new()));
+    let presses = [
+        key(Code::Enter),
+        Act::Feed(vec![(2, 1)]),
+        Act::Wait(400),
+        Act::Resize(24, 9),
+        key(Code::Down),
+        key(Code::Enter),
+        key(Code::Down),
+        key(Code::Up),
+        key(Code::F2),
+    ];
+    assert_eq!(follow((80, 24), &presses), Ok(Vec::new()));
 }
 
 #[test]
@@ -3218,7 +3230,12 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             What::Bar { .. } | What::Curve(_) | What::Mark(_) => false,
         };
         if open(voice.now().state) && !spots.any(|spot| sign(&spot.what)) {
-            return Err(format!("nobody sees that it listens after {act:?}"));
+            let rows = screen.frame().rows.iter().map(|row| format!("{row:?}"));
+            let rows: Vec<_> = rows.collect();
+            return Err(format!(
+                "nobody sees that it listens after {act:?} in\n{}",
+                rows.join("\n")
+            ));
         }
         let since = |word: String| {
             let at = there.get(&word).copied().unwrap_or(ms);

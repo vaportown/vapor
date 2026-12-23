@@ -99,6 +99,11 @@ jobs:
         run: |
           cargo test --locked --workspace --all-targets --no-run
           sync
+          # The tests write many small files, which took a tenth of the time on a slow disk.
+          # Without the second variable, git words an error differently in a folder of its own
+          # file system, and a test reads that error.
+          mkdir /dev/shm/tests
+          export TMPDIR=/dev/shm/tests GIT_DISCOVERY_ACROSS_FILESYSTEM=1
           python3 -I - <<'PY'
           import json, subprocess, time
 

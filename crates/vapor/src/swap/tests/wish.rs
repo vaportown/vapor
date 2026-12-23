@@ -401,6 +401,7 @@ fn a_session_in_auto_mode_never_gets_a_client_that_may_do_more() {
     assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
 }
 
+// [approvals.person]
 /// Claude Code's auto mode allows by itself what is routine, so what it asks isn't. Vapor's
 /// review goes on in the other modes, and on a login that has no auto mode.
 #[test]
@@ -681,6 +682,7 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
     }
 }
 
+// [sessions.options]
 /// Antigravity has one choice of a model for all sessions, and `/model` in any of them changes
 /// it. So each session goes on with the model of its own last answers, whether Vapor saw them
 /// arrive or finds them in the record later. The turn that Vapor runs once on Opus at Gemini's
@@ -1069,6 +1071,51 @@ impl Walk {
             assert_eq!(said.len(), count, "stop {at}: {name}");
             assert_eq!(*said.last().unwrap(), self.runner.runs(&login));
         }
+    }
+}
+
+/// Claude Code asks about each folder of `--add-dir` that its login doesn't trust, at every
+/// start. Seen in 2.1.357, also for a folder that the person had allowed in the conversation.
+#[test]
+fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    for folder in ["app/docs", "known/library", "new"] {
+        fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let claude = login(&app, ProviderKind::Claude, "one");
+    let profile = PathBuf::from(claude.config_dir.as_deref().unwrap());
+    fs::create_dir_all(&profile).unwrap();
+    let known = dir.join("known").to_string_lossy().into_owned();
+    let trusts = serde_json::json!({"projects": {known: {"hasTrustDialogAccepted": true}}});
+    fs::write(profile.join(".claude.json"), trusts.to_string()).unwrap();
+    for (typed, goes_along) in [
+        ("--add-dir ../known/library docs", None),
+        ("--add-dir=docs", None),
+        ("--add-dir ../new", Some("")),
+        ("--add-dir=../new", Some("")),
+        ("--add-dir=../not-there", Some("")),
+        (
+            "--add-dir ../new ../known/library",
+            Some("--add-dir ../known/library"),
+        ),
+    ] {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, app.to_string_lossy());
+        config.extra_args = words(&format!("--ide {typed} --verbose"));
+        let runner = Walk::runner(config, &Arc::default());
+        let start = |first| {
+            let start = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
+            let argv = start.0.argv.join(" ");
+            let (_, after) = argv.split_once("--ide").unwrap();
+            let (folders, _) = after.split_once(" --verbose").unwrap();
+            (folders.trim().to_owned(), start.2)
+        };
+        // The person sees what the first client asks.
+        assert_eq!(start(true), (typed.to_owned(), None));
+        let notice = goes_along.map(|_| super::mode::LEFT_OUT);
+        let folders = goes_along.unwrap_or(typed).to_owned();
+        assert_eq!(start(false), (folders, notice), "{typed}");
     }
 }
 
@@ -1472,6 +1519,7 @@ fn a_session_that_opens_away_from_home_still_has_its_home() {
     ]);
 }
 
+// [sessions.options]
 /// The person closes a session anywhere and opens it again, perhaps a week later. It runs what
 /// they chose last, whatever the last login made of that.
 #[test]
