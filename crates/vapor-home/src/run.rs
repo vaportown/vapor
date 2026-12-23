@@ -2143,9 +2143,10 @@ mod tests {
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 keys((10_000, "\x1b[Z")),
                 keys((11_000, "\x13")),
+                // The first request asks what goes on in the session in view.
                 (
                     11_010,
-                    Event::Daemon(0, FromDaemon::Reply(1, HomeReply::Done)),
+                    Event::Daemon(0, FromDaemon::Reply(2, HomeReply::Done)),
                 ),
             ];
             events.extend(last.iter().copied().map(keys));

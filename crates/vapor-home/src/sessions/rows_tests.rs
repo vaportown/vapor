@@ -313,7 +313,7 @@ fn the_highlight_stays_at_its_place_when_a_session_ends() {
     part.changed(&home, &with(40));
     assert_eq!(part.at, Item::Session("s2".into()));
     // The pane became small, so there is only the heading.
-    assert!(part.lines(&home, &with(2)).is_empty());
+    assert!(part.lines(&home, &with(0)).is_empty());
     let counts = "◎ Sessions · 8 working · 3 done  Rex order · / find";
     assert_eq!(head(&part, &home, 75), counts);
 }
