@@ -10367,6 +10367,7 @@ mod key_hooks {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::input::{HostInput, TurnKeys};
     use super::*;
 
     mod approval_input;

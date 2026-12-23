@@ -2834,6 +2834,282 @@ exit 8
         weekly_menu_beside_a_workflow(true);
     }
 
+    /// What Claude Code and Codex ask of the terminal at their start: the mouse with every
+    /// movement, and the focus.
+    const REPORTS_ON: &str = r"printf '\033[?1000h\033[?1002h\033[?1003h\033[?1004h\033[?1006h'";
+
+    /// Runs a session whose client reaches its limit. While the next client starts, the
+    /// terminal sends `report`. Nobody types a key. Returns what went wrong, if anything did.
+    fn report_during_a_move(
+        provider: ProviderKind,
+        limit: &str,
+        report: &'static [u8],
+    ) -> Option<String> {
+        let dir = unique_temp_dir("report-during-move");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, id, &profile);
+            account.provider = provider;
+            store.upsert_account(account).unwrap();
+        }
+        let (idle, working) = if provider == ProviderKind::Claude {
+            (samples::CLAUDE_IDLE, samples::CLAUDE_WORKING)
+        } else {
+            (samples::CODEX_IDLE, samples::CODEX_WORKING)
+        };
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        // Every read ends after five quiet seconds, and the next client waits at most one for
+        // the report.
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
+                 dd bs=64 count=1 of=reported 2>/dev/null\n\
+                 dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
+                frame_file(&dir, "limit", limit)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf x >> starts\nstty raw -echo\n{REPORTS_ON}\nn=0\n\
+                 while [ ! -s reported ] && [ \"$n\" -lt 50 ]; do n=$((n + 1)); sleep 0.02; done\n\
+                 cat '{}'\n\
+                 perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\ncat '{}'\n",
+                frame_file(&dir, "idle", idle),
+                frame_file(&dir, "working", working)
+            ),
+        );
+        let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        config.cols = 54;
+        config.rows = 32;
+        config.pace = fast_pace();
+        config.pin_initial_provider = true;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    if !sent.swap(true, Ordering::SeqCst) {
+                        tx.send(report.to_vec()).unwrap();
+                    }
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), Some(rx))
+            .unwrap();
+        let starts = fs::read(dir.join("starts")).unwrap_or_default().len();
+        let screen = screen.as_string();
+        if outcome.active_account_id.0 != "next" {
+            Some(format!(
+                "{provider:?} stayed on the full login for good:\n{screen}"
+            ))
+        } else if starts != 1 {
+            Some(format!(
+                "{provider:?} started the next client {starts} times"
+            ))
+        } else {
+            None
+        }
+    }
+
+    const LIMITS_ON_SCREEN: [(ProviderKind, &str); 2] = [
+        (ProviderKind::Claude, samples::CLAUDE_LIMIT_MENU),
+        (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT),
+    ];
+
+    /// Looking at a pane is not an answer to the limit in it. The terminal reports the focus to
+    /// both clients whenever the person comes to the pane or leaves it.
+    fn real_pty_looking_at_the_pane_during_a_move_changes_nothing() {
+        let wrong: Vec<_> = LIMITS_ON_SCREEN
+            .into_iter()
+            .filter_map(|(provider, limit)| report_during_a_move(provider, limit, b"\x1b[I"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A mouse on its way across the pane is no answer either, and neither is its wheel, which
+    /// shows what stands above, or a click that chooses the pane. A click that answers the
+    /// client's menu changes the screen, and that ends the move.
+    fn real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing() {
+        let reports: [(&str, &[u8]); 3] = [
+            ("a movement", b"\x1b[<35;10;5M"),
+            ("the wheel", b"\x1b[<64;10;5M"),
+            ("a click", b"\x1b[<0;10;5M\x1b[<0;10;5m"),
+        ];
+        let mut wrong = Vec::new();
+        for (what, report) in reports {
+            for (provider, limit) in LIMITS_ON_SCREEN {
+                if let Some(error) = report_during_a_move(provider, limit, report) {
+                    wrong.push(format!("after {what}, {error}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Runs a session at its limit while no other login has room. Once Vapor says that it
+    /// waits, the terminal sends `report`, and then another login gets room. Nobody types a
+    /// key. Returns what went wrong, if anything did.
+    fn report_while_waiting(
+        provider: ProviderKind,
+        limit: &str,
+        report: &'static [u8],
+    ) -> Option<String> {
+        let dir = unique_temp_dir("report-while-waiting");
+        let [full, next] = ["first", "next"].map(|id| {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, id, &profile);
+            account.provider = provider;
+            account
+        });
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(full).unwrap();
+        let idle = if provider == ProviderKind::Claude {
+            samples::CLAUDE_IDLE
+        } else {
+            samples::CODEX_IDLE
+        };
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        // The first client stays for five quiet seconds after the report.
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
+                 dd bs=64 count=1 of=part 2>/dev/null\nmv part reported\n\
+                 dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
+                frame_file(&dir, "limit", limit)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n",
+                frame_file(&dir, "idle", idle)
+            ),
+        );
+        let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [("No login has room. Vapor will try again", report)].into(),
+            tx,
+            signal: None,
+        };
+        let pool = ChangingPool::new(store, dir.join("reported"), next);
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+        (outcome.active_account_id.0 != "next").then(|| {
+            format!(
+                "{provider:?} stayed on the full login for good:\n{}",
+                screen.as_string()
+            )
+        })
+    }
+
+    /// A session that waits for room goes on waiting while the mouse crosses its pane, turns
+    /// its wheel, or clicks into it to choose the pane. No menu stands there to click on.
+    fn real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait() {
+        let crossed: &[u8] = b"\x1b[<35;10;5M";
+        let codex = (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT);
+        let claude = (ProviderKind::Claude, samples::CLAUDE_LIMIT_WAIT);
+        let cases: [(&str, (ProviderKind, &str), &'static [u8]); 4] = [
+            ("a movement", codex, crossed),
+            ("a movement", claude, crossed),
+            ("the wheel", codex, b"\x1b[<64;10;5M"),
+            ("a click", codex, b"\x1b[<0;10;5M\x1b[<0;10;5m"),
+        ];
+        let wrong: Vec<String> = std::thread::scope(|scope| {
+            cases
+                .map(|(what, (provider, limit), report)| {
+                    scope.spawn(move || {
+                        report_while_waiting(provider, limit, report)
+                            .map(|error| format!("after {what}, {error}"))
+                    })
+                })
+                .into_iter()
+                .filter_map(|case| case.join().unwrap())
+                .collect()
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The client that takes the session over swallows the first Enter, as both clients do
+    /// while they start. The mouse crosses the pane before the next one, and that is no reason
+    /// to leave the handoff unsent in the editor.
+    fn real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent() {
+        let dir = unique_temp_dir("mouse-over-handoff");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 50
+{REPORTS_ON}
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  print $idle;
+  {PASTED_LINE}
+  my $draft = $idle;
+  $line =~ s/(.{{64}})/$1\r\n  /g;
+  $draft =~ s/❯ /❯ $line/;
+  print $draft;
+  {SEPARATE_ENTER}
+  my $keys = "";
+  until ($keys =~ /\r/) {{
+    sysread(STDIN, my $more, 65536) or exit 5;
+    $keys .= $more;
+    $keys =~ s/\e\[<[\d;]*[Mm]//g;
+  }}
+  print $working, "\r\nSECOND_ENTER";
+' '{idle}' '{working}'
+"#
+            ),
+        );
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let captured = run_blocked_handoff(
+            &dir,
+            ProviderKind::Claude,
+            QUICK_STEP,
+            Some(rx),
+            move |event| {
+                if matches!(event, PoolEvent::HandoffCommitted(_)) {
+                    tx.send(b"\x1b[<35;10;5M".to_vec()).unwrap();
+                }
+            },
+        );
+        assert!(captured.contains("SECOND_ENTER"), "{captured}");
+    }
+
     fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
         use std::process::{Command, Stdio};
         use vapor::host_tty::TermSize;
@@ -11266,6 +11542,10 @@ exit 8
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
+        real_pty_looking_at_the_pane_during_a_move_changes_nothing,
+        real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
+        real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
+        real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_off_a_held_account,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
