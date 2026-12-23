@@ -312,16 +312,30 @@ mod imp {
         }
     }
 
+    /// Sends `signal` to a child of this process that nobody has waited for.
+    fn send(signal: libc::c_int, pid: libc::pid_t) -> io::Result<()> {
+        // SAFETY: `kill` takes plain integers and touches no memory of this process.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     impl ChildKiller for AdoptedChild {
+        /// Ends the child as portable-pty ends one that it started: a hangup, a moment, then
+        /// for good.
         fn kill(&mut self) -> io::Result<()> {
-            if self.status.is_some() {
+            if self.try_wait()?.is_some() {
                 return Ok(());
             }
-            // SAFETY: signals this process's own child.
-            if unsafe { libc::kill(self.pid, libc::SIGHUP) } != 0 {
-                return Err(io::Error::last_os_error());
+            send(libc::SIGHUP, self.pid)?;
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if self.try_wait()?.is_some() {
+                    return Ok(());
+                }
             }
-            Ok(())
+            send(libc::SIGKILL, self.pid)
         }
 
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -349,11 +363,7 @@ mod imp {
 
     impl ChildKiller for Killer {
         fn kill(&mut self) -> io::Result<()> {
-            // SAFETY: signals the child this killer was cloned from.
-            if unsafe { libc::kill(self.0, libc::SIGHUP) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            send(libc::SIGHUP, self.0)
         }
 
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {

@@ -364,6 +364,10 @@ const ORPHANS_EVERY: Duration = Duration::from_secs(60);
 /// together reach it as no change at all.
 const REDRAW_NUDGE_GAP: Duration = Duration::from_millis(100);
 
+/// How long the old client has to end after a move. Claude Code gives the shells that it
+/// started a second and a half. Stopped before that, it leaves them running without an owner.
+const END_GRACE: Duration = Duration::from_secs(2);
+
 /// Writer half of a child PTY, shared between the session loop and the host-input thread.
 type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -2116,6 +2120,36 @@ impl LivePty {
     fn kill_and_reap(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// Ends the client out of sight, within [`END_GRACE`]. What it prints then, and how it
+    /// ends, is no part of the session.
+    fn end(self) {
+        let Self {
+            mut child,
+            rx,
+            writer,
+            master,
+            ..
+        } = self;
+        if matches!(child.try_wait(), Ok(None)) {
+            // This killer only hangs up.
+            let _ = child.clone_killer().kill();
+        }
+        std::thread::spawn(move || {
+            let until = Instant::now() + END_GRACE;
+            while matches!(child.try_wait(), Ok(None)) {
+                if Instant::now() >= until {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.wait();
+            // Its output needs a reader until here, or it could wait forever to print. And a
+            // terminal that closes sends an Enter, which a client could still take.
+            drop((rx, writer, master));
+        });
     }
 
     /// Takes back what Vapor left in this harness's profile for a launch the switch passed
@@ -6394,20 +6428,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         attached_at: Instant,
         host_out: &mut impl Write,
     ) -> Result<(), String> {
-        // Stop Child A and reset any private/keyboard modes it could not tear
-        // down after SIGKILL, print the swap banner on the primary screen so it
-        // lands in host scrollback, then restore the exact modes Child B enabled
-        // before painting Child B's screen.
-        if !active.eof_seen {
-            active.kill_and_reap();
-        }
+        // Stop Child A and reset any private/keyboard modes that it set, print
+        // the swap banner on the primary screen so it lands in host scrollback,
+        // then restore the exact modes Child B enabled before painting Child
+        // B's screen.
+        let old = std::mem::replace(active, replacement);
+        active.skip_handoff = old.skip_handoff;
+        let (previous, modes) = (old.provider, old.modes.reset_bytes());
+        old.end();
         host_out
-            .write_all(&active.modes.reset_bytes())
+            .write_all(&modes)
             .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
-        let skipped = active.skip_handoff;
-        let previous = active.provider;
-        *active = replacement;
-        active.skip_handoff = skipped;
         self.keep_conversation_files();
         // The conversation is written here from now on, so a later launch takes it from here.
         if let Some(id) = active.resumed.clone().filter(|_| !active.forks) {
@@ -14261,6 +14292,8 @@ mod tests {
             "native working",
             "native question",
             "native cycle",
+            "title during the look",
+            "half a frame",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (mut active, original, written, pace) = idle_handoff_client();
@@ -14286,8 +14319,16 @@ mod tests {
             fs::write(&path, "{}\n").unwrap();
             // The session takes the menu for the limit before it asks for a replacement.
             assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
-            // Background work reports on beside that menu, and the session still moves.
-            let moves = matches!(progress, "none" | "native working" | "native cycle");
+            // Background work reports on beside that menu, and the session still moves. So it
+            // does when the client prints while Vapor looks at it, and the menu stands.
+            let moves = matches!(
+                progress,
+                "none"
+                    | "native working"
+                    | "native cycle"
+                    | "title during the look"
+                    | "half a frame"
+            );
             let failures = FailureReader::new(&active, dir.path().to_str().unwrap());
             let source_path = agy.then(|| failures.active_path()).flatten();
             let mark = if agy {
@@ -14299,8 +14340,21 @@ mod tests {
             };
             let (mut rep, next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
-            let current = FakeChild::default();
+            let mut current = FakeChild::default();
             let exited = Arc::clone(&current.exited);
+            let later = original.clone();
+            current.on_poll = match progress {
+                "title during the look" => Some(&b"\x1b]0;still here\x07"[..]),
+                "half a frame" => Some(&b"\x1b[?2026l"[..]),
+                _ => None,
+            }
+            .map(|rest| -> Arc<dyn Fn() + Send + Sync> {
+                let later = Mutex::new(later);
+                Arc::new(move || {
+                    let rest = PtyEvent::Output(rest.to_vec());
+                    later.lock().unwrap().send(rest).unwrap();
+                })
+            });
             active.child = Box::new(current.clone());
             let candidate = FakeChild::default();
             rep.child = Box::new(candidate.clone());
@@ -14333,6 +14387,10 @@ mod tests {
                 }
                 if progress == "end of output" {
                     redraw.send(PtyEvent::Eof).unwrap();
+                } else if progress == "half a frame" {
+                    redraw
+                        .send(PtyEvent::Output(b"\x1b[?2026h".to_vec()))
+                        .unwrap();
                 } else if progress == "native working" {
                     redraw
                         .send(PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()))
