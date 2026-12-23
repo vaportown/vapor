@@ -161,7 +161,13 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Piece> {
         return vec![Piece::new(Tone::Dim, age(cx.now, mission.updated))];
     }
     let workers = open_workers(mission, home).len();
-    let doing = doing(mission.state, workers, cx.now, cx.utc_offset);
+    let doing = match mission.state {
+        // The mark says already that it waits for usage, and the title needs the room.
+        MissionState::WaitingForUsage { until: Some(at) } if cx.narrow() => {
+            Some(format!("until {}", when(at, cx.now, cx.utc_offset)))
+        }
+        state => doing(state, workers, cx.now, cx.utc_offset),
+    };
     let check = mission
         .next_check
         .map(|at| format!("check {}", when(at, cx.now, cx.utc_offset)));
@@ -189,6 +195,10 @@ fn status(mission: &Mission) -> &str {
         .find(|l| !l.trim().is_empty())
         .unwrap_or_default()
         .trim()
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn open_session(id: &str) -> Did {
@@ -278,6 +288,18 @@ impl Missions {
         *self = Self::default();
     }
 
+    fn items(&self, missions: &[&Mission], home: &Home, cx: &Cx) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for (n, mission) in missions.iter().enumerate() {
+            // What can be done with the open one stands apart from the next one.
+            if n > 0 && self.shows_more(missions[n - 1]) {
+                lines.push(Line::blank());
+            }
+            lines.extend(self.item(mission, home, cx));
+        }
+        lines
+    }
+
     fn item(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
         let more = self.shows_more(mission);
         let id = mission.id.as_str();
@@ -331,9 +353,12 @@ impl Missions {
                 .push(Piece::new(Tone::Dim, age(cx.now, session.updated)));
             under(line);
         }
-        for entry in &mission.log {
+        // The newest entry often is the status, which stands above.
+        let newest = mission.log.first().map(|entry| one_line(&entry.text));
+        let known = newest.is_some_and(|text| text == one_line(status));
+        for entry in mission.log.iter().skip(known.into()) {
             let (ago, by) = (age(cx.now, entry.at), cut(&entry.by, 9));
-            let text = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = one_line(&entry.text);
             let tone = match entry.kind {
                 LogKind::Problem => Tone::Low,
                 _ => Tone::Text,
@@ -391,9 +416,7 @@ impl Part for Missions {
             return lines;
         }
         lines.push(Line::blank());
-        for mission in in_order(home, false) {
-            lines.extend(self.item(mission, home, cx));
-        }
+        lines.extend(self.items(&in_order(home, false), home, cx));
         let archived = in_order(home, true);
         if archived.is_empty() {
             return lines;
@@ -405,8 +428,8 @@ impl Part for Missions {
         heading.stick = Stick::Heading;
         heading.tap = Some(Tap("archived".into()));
         lines.push(heading);
-        for mission in archived.into_iter().filter(|_| self.archived) {
-            lines.extend(self.item(mission, home, cx));
+        if self.archived {
+            lines.extend(self.items(&archived, home, cx));
         }
         lines
     }
