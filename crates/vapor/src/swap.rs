@@ -10322,6 +10322,7 @@ mod tests {
     mod continuity;
     mod inbox;
     mod replies;
+    mod second_look;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
