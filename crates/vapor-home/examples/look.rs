@@ -539,16 +539,14 @@ impl Shot {
             };
             parts[Which::Setup as usize] = Box::new(setup);
         }
-        if let Some(voice) = voice(&self.state) {
-            let prompt = Prompt::default().with_voice(voice, true);
-            parts[Which::Prompt as usize] = Box::new(prompt);
-        }
+        // As on a Mac, where both have a voice.
+        let spoken = voice(&self.state).unwrap_or_else(Voice::pretend);
+        let prompt = Prompt::default().with_voice(spoken, true);
+        parts[Which::Prompt as usize] = Box::new(prompt);
         let voice = Voice::pretend();
+        let queue = Queue::default().with_voice(voice.clone(), true);
+        parts[Which::Queue as usize] = Box::new(queue);
         let heard = heard(&self.state);
-        if !heard.is_empty() {
-            let queue = Queue::default().with_voice(voice.clone(), true);
-            parts[Which::Queue as usize] = Box::new(queue);
-        }
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
