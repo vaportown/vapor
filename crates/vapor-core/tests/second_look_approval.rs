@@ -44,7 +44,7 @@ const READERS: &[(&str, &str)] = &[
         "runs any shell line",
     ),
     (
-        "rg --hostname-bin ./tools/host --hyperlink-format 'x://{host}{path}' needle",
+        "rg --color always --hostname-bin ./tools/host --hyperlink-format default needle",
         "runs a program of the project",
     ),
     (
