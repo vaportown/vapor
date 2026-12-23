@@ -1942,13 +1942,11 @@ impl LivePty {
     // refusal may fall between erase and repaint. Wait for visible text
     // because the next rows may ask the person a question.
     fn transcript_limit_frame(&self) -> bool {
-        self.native_activity() == SessionActivity::Idle
-            && self
-                .screen
-                .grid()
-                .iter()
-                .flatten()
-                .any(|c| !c.is_whitespace())
+        self.native_activity() == SessionActivity::Idle && self.has_text()
+    }
+
+    fn has_text(&self) -> bool {
+        (self.screen.grid().iter().flatten()).any(|c| !c.is_whitespace())
     }
 
     fn transcript_limit_current(&self, at_ms: u64) -> bool {
@@ -6489,7 +6487,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         misses.push((label, miss));
     }
 
-    fn admit_replacement(&self, rep: &mut LivePty) -> AdmissionResult {
+    fn admit_replacement(
+        &self,
+        rep: &mut LivePty,
+        wanted: impl FnMut() -> bool,
+    ) -> AdmissionResult {
         let folders = allowed_folders(rep.provider, &self.config.cwd);
         wait_for_replacement_admission(
             rep,
@@ -6501,6 +6503,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Instant::now(),
                 self.config.pace,
             ),
+            wanted,
         )
     }
 
@@ -6938,12 +6941,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
-                    let admission = self.admit_replacement(&mut rep);
+                    // The old client goes on in the pane meanwhile. Typing there ends the start.
+                    let admission = self.admit_replacement(&mut rep, || {
+                        active
+                            .drain_before_key(host_out, self.config.answer_status_query)
+                            .is_ok()
+                            && router.input_current(input)
+                    });
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account, now_secs());
                     }
                     let miss = match admission {
-                        AdmissionResult::Admitted | AdmissionResult::SwitchingOff => None,
+                        AdmissionResult::Admitted | AdmissionResult::Unwanted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
@@ -6976,7 +6985,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             reason,
                         },
                         AdmissionResult::Exited
-                        | AdmissionResult::SwitchingOff
+                        | AdmissionResult::Unwanted
                         | AdmissionResult::TimedOut
                         | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
                             now_secs: now_secs(),
@@ -15365,6 +15374,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::Limited(_)));
 
@@ -15376,6 +15386,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
     }
@@ -15407,6 +15418,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         client.join().unwrap();
         assert!(matches!(result, AdmissionResult::Admitted));
@@ -15421,6 +15433,7 @@ mod tests {
             Duration::from_millis(200),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert_eq!(written.text(), "\x1b");
@@ -15513,6 +15526,7 @@ mod tests {
                     Duration::from_secs(1),
                     &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
+                    || true,
                 );
                 assert_eq!(
                     matches!(result, AdmissionResult::Admitted),
@@ -18658,6 +18672,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 Duration::from_secs(1),
                 &SessionApproval::new(true),
                 FolderAnswerer::finished(Instant::now()),
+                || true,
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);

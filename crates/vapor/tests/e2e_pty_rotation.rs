@@ -3082,6 +3082,83 @@ exit 8
         );
     }
 
+    /// A session at its limit, and a next client that runs `next`. The old client echoes what
+    /// the person types. `typed` goes to it as soon as the next client runs.
+    fn slow_next_client(next: &str, typed: Option<&str>) -> (String, String, Duration) {
+        let dir = unique_temp_dir("slow-next-client");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, id, &profile))
+                .unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("next"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{limit}'\n\
+                 dd bs=1 count=1 2>/dev/null >/dev/null\nprintf 'A KEY CAME'\nexit 0\n"
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\n{next}"),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.admission_timeout = Duration::from_millis(400);
+        config.handoff_dir = dir.join("handoffs");
+        let (keys, rx) = mpsc::channel::<Vec<u8>>();
+        let typed = Mutex::new(typed.map(|typed| typed.as_bytes().to_vec()));
+        let started = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let start = Arc::clone(&started);
+        let drew = dir.join("drew");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_callback(move |_, _, account, _| {
+                // Vapor opens again what it was told last.
+                assert!(account.0 == "first" || drew.exists(), "told too early");
+            })
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    start
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(std::time::Instant::now);
+                    if let Some(typed) = typed.lock().unwrap().take() {
+                        let _ = keys.send(typed);
+                    }
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), Some(rx))
+            .unwrap();
+        let ran = started.lock().unwrap().unwrap().elapsed();
+        (outcome.active_account_id.0, screen.as_string(), ran)
+    }
+
+    /// A computer that is busy with other sessions needs longer than usual to start a client.
+    fn real_pty_a_next_client_that_starts_slowly_still_takes_over() {
+        let next = "sleep 1\n: > drew\ncat idle.frame\nIFS= read -r line || exit 3\n";
+        let (login, screen, _) = slow_next_client(next, None);
+        assert_eq!(login, "next", "{screen}");
+    }
+
+    fn real_pty_typing_while_the_next_client_starts_keeps_the_old_one() {
+        let (login, screen, ran) = slow_next_client("exec sleep 60\n", Some("x"));
+        assert_eq!(login, "first", "{screen}");
+        assert!(screen.contains("A KEY CAME"), "{screen}");
+        assert!(ran < Duration::from_secs(10), "the pane stood for {ran:?}");
+    }
+
     /// A session reaches its limit while another one of this computer starts its next client,
     /// which takes that one `other` from then on. Tells how long this session needed to start
     /// its own, and whether the other one was done by then.
@@ -12437,6 +12514,8 @@ exit 8
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        real_pty_a_next_client_that_starts_slowly_still_takes_over,
+        real_pty_typing_while_the_next_client_starts_keeps_the_old_one,
         real_pty_a_session_starts_its_next_client_after_that_of_another_one,
         real_pty_a_person_at_the_pane_waits_for_no_other_session,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
