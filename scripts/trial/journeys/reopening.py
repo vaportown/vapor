@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Closed sessions, and sessions that ended with Rex, come back with their conversations."""
-import time
+import re, time
 
 from home import choice, comes, until
 from journeys import journey
@@ -39,6 +39,7 @@ def closed(home):
         again = until(lambda: next((c for c in home.clients() if c["pid"] != first["pid"]), None), f"{client} doesn't come back")
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")
         home.front(title, "Done.", picture=f"again-{client}")
+        opened = home.app.front_tab()
         home.check(choice(again["args"]) == choice(first["args"]), f"it had {choice(first['args'])} and has {choice(again['args'])}", finding=66 if client == "claude" else None)
         me.misses(f"{listed} closed")
         if listed == 1:
@@ -46,7 +47,7 @@ def closed(home):
         if "Find in titles" in me.text():
             me.key("esc")
         me.sees("1 done")
-        home.app.close(*home.app.front_tab())
+        home.app.close(*opened)
         me.key("esc")
 
 

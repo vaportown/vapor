@@ -72,7 +72,7 @@ def out(o):
 
 
 MODELS = {
-    "claude": [("default", "claude-opus-5-6"), ("fable", "claude-fable-5-3"), ("opus", "claude-opus-5-6[1m]"), ("sonnet", "claude-sonnet-5-2")],
+    "claude": {"default": "claude-opus-5-6", "fable": "claude-fable-5-2", "opus": "claude-opus-5-6[1m]", "sonnet": "claude-sonnet-5-6", **LOGIN.get("models", {})},
     "codex": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-terra"],
     "agy": ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"],
 }
@@ -133,7 +133,7 @@ def claude_quiet():
             if q.get("type") == "control_request":
                 out({"type": "control_response", "response": {"subtype": "success", "request_id": q["request_id"], "response": {
                     "models": [{"value": v, "resolvedModel": m, "displayName": v.title(), "supportedEffortLevels": LEVELS["claude"]}
-                               for v, m in MODELS["claude"]]}}})
+                               for v, m in MODELS["claude"].items()]}}})
                 return 0
         return 0
     if opt("--input-format") == "stream-json":
@@ -398,7 +398,7 @@ class Client:
             row = {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id,
                    "version": "2.1.206", "gitBranch": "", "type": who, "uuid": str(uuid.uuid4()), "timestamp": stamp()}
             row["message"] = {"role": "user", "content": text} if who == "user" else {
-                "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": dict(MODELS["claude"]).get(self.model, self.model).replace("[1m]", ""),
+                "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
                 "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
             rows = [row]
@@ -495,7 +495,7 @@ class Client:
             }[what]()
             first = str(uuid.uuid4())
             rows = [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": dict(MODELS["claude"]).get(self.model, self.model).replace("[1m]", ""),
+                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
                         "content": [{"type": "tool_use", "id": call, "name": name, "input": given}], "stop_reason": "tool_use",
                         "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}},
                     {**both, "parentUuid": first, "type": "user", "uuid": str(uuid.uuid4()), "timestamp": stamp(), "toolUseResult": full,
@@ -532,7 +532,7 @@ class Client:
         self.called = {**both, "parentUuid": first}
         given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
         self.keep(self.record(), [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": dict(MODELS["claude"]).get(self.model, self.model).replace("[1m]", ""),
+            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
             "content": [{"type": "tool_use", "id": self.call, "name": "Bash", "input": given}], "stop_reason": "tool_use",
             "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}}])
 
@@ -600,23 +600,26 @@ class Client:
         if self.limited:
             return lines + self.at_limit(w)
         work = self.state == "work"
-        # A long draft goes on in the next line, as in the real clients. Vapor compares what the box shows with its message.
-        typed = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.typed.split("\n")), [])
         if NAME == "claude":
             if work:
                 lines += [f"✽ {self.words or 'Thinking'}… ({secs}s · ↓ 1.2k tokens)", ""]
-            lines += [rule, "❯ " + typed[0]] + ["  " + t for t in typed[1:]] + [rule, "  esc to interrupt" if work else "  ? for shortcuts"]
+            lines += [rule, *self.box(w), rule, "  esc to interrupt" if work else "  ? for shortcuts"]
         elif NAME == "codex":
             if work:
                 lines += [f"• {self.words or 'Working'} ({secs}s • esc to interrupt)", ""]
-            lines += ["› " + (typed[0] or "Ask Codex to do anything")] + ["  " + t for t in typed[1:]] + [
-                "", f"  GPT-6.2-{self.model.rsplit('-', 1)[-1].title()} high · {CWD.replace(HOME, '~')}", "  ← for agents · ? for shortcuts"]
+            lines += [*self.box(w), "", f"  GPT-6.2-{self.model.rsplit('-', 1)[-1].title()} high · {CWD.replace(HOME, '~')}", "  ← for agents · ? for shortcuts"]
         else:
             if work:
                 lines += [f"{'⣾⣽⣻⢿⡿⣟⣯⣷'[secs % 8]}  Generating..."]
             left = "esc to cancel" if work else "? for shortcuts"
-            lines += [rule, ("> " + typed[0]).rstrip()] + ["  " + t for t in typed[1:]] + [rule, f"{left}{'auto · Gemini 4 Carbon · medium':>{max(33, min(w, 60) - len(left))}}"]
+            lines += [rule, *self.box(w), rule, f"{left}{'auto · Gemini 4 Carbon · medium':>{max(33, min(w, 60) - len(left))}}"]
         return lines
+
+    def box(self, w):
+        """The draft. A long one goes on in the next line, as in the real clients: Vapor compares what the box shows with its message."""
+        first, *more = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.typed.split("\n")), [])
+        mark = {"claude": "❯ ", "codex": "› ", "agy": ("> " if first else ">")}[NAME]
+        return [mark + (first or ("Ask Codex to do anything" if NAME == "codex" else ""))] + ["  " + t for t in more]
 
     def choices(self):
         what = self.menu["command"].split()[0]
@@ -646,7 +649,7 @@ class Client:
         if NAME == "claude":
             if self.pointer < 0:
                 unasked = [f"∷ Usage limit reached · set to continue automatically at {clock}", ""] if "hit your" in self.said[-1][1] else []
-                return unasked + ["─" * w, "❯ " + self.typed, "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
+                return unasked + ["─" * w, *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
                                   f"    Continuing automatically at {clock} · esc to cancel · /usage-credits to continue now"]
             rows = ["Stop and wait for limit to reset", f"Wait here, then continue automatically at {clock}", "Switch to usage credits"]
             return ["▔" * w, "  What do you want to do?", ""] + [f"  {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
@@ -655,11 +658,11 @@ class Client:
             day = f"{at:%b} {at.day}{'th' if 10 < at.day < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(at.day % 10, 'th')}, {at.year} " if self.limited - time.time() > 43200 else ""
             return textwrap.wrap("■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at "
                                  f"{day}{at.strftime('%I:%M %p').lstrip('0')}.", max(20, w - 1)) + [
-                "", "› " + (self.typed or "Ask Codex to do anything"), "", "  GPT-6.2-Astra high · ~/work", "  ← for agents · ? for shortcuts"]
+                "", *self.box(w), "", "  GPT-6.2-Astra high · ~/work", "  ← for agents · ? for shortcuts"]
         left = max(0, int(self.limited - time.time()))
         return textwrap.wrap("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "
                              f"Resets in {left // 3600}h{left // 60 % 60}m{left % 60}s.", max(20, w - 1)) + [
-            "Error ID: 11111111-2222-4333-8444-555555555555-1234", "", "─" * w, ">", "─" * w, "? for shortcuts           auto · Gemini 4 Neon · xhigh"]
+            "Error ID: 11111111-2222-4333-8444-555555555555-1234", "", "─" * w, *self.box(w), "─" * w, "? for shortcuts           auto · Gemini 4 Neon · xhigh"]
 
     def draw(self):
         try:
