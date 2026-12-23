@@ -1156,7 +1156,9 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
         {
             continue;
         }
-        return record_interval(&row["created_at"]).is_some_and(|time| time.start <= seen_ms);
+        return record_interval(&row["created_at"]).is_some_and(|time| {
+            time.start <= seen_ms && !(time.end > seen_ms && vapor_proto::off("agy-second"))
+        });
     }
     false
 }
@@ -1418,7 +1420,12 @@ pub fn handoff_progress(
                 }
                 // Behind a prompt the client tells the agent about the folder, the date, and
                 // its tools. Only a message that waited in the queue is somebody's words.
-                Some("attachment") if row["attachment"]["type"] != "queued_command" => continue,
+                Some("attachment")
+                    if row["attachment"]["type"] != "queued_command"
+                        && !vapor_proto::off("surroundings") =>
+                {
+                    continue;
+                }
                 Some("user" | "attachment") => crate::claude::request_text(&row)
                     .as_deref()
                     .map_or(Unknown, request),
@@ -1489,9 +1496,17 @@ pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
         };
         match agy_handoff_step(&row) {
             Some(AgyStep::Tool) => worked = true,
-            Some(AgyStep::Request(text)) if text.starts_with(CONTINUE_PROMPT) => worked = true,
+            Some(AgyStep::Request(text))
+                if text.starts_with(CONTINUE_PROMPT) && !vapor_proto::off("agy-go-on") =>
+            {
+                worked = true;
+            }
             Some(AgyStep::Request(text)) => return worked && text == prompt,
-            None if crate::completed_turn::agy_news(&row).is_some() => worked = true,
+            None if crate::completed_turn::agy_news(&row).is_some()
+                && !vapor_proto::off("agy-woken") =>
+            {
+                worked = true;
+            }
             Some(AgyStep::Answer) if !worked => return false,
             None if row["type"] == "USER_INPUT" => return false,
             Some(AgyStep::Ignore | AgyStep::Answer) | None => {}
@@ -1525,7 +1540,9 @@ pub(crate) fn agy_checkpoint(step: &Value) -> bool {
 
 /// The model's answer that an error cut off. The error has a step of its own behind it.
 fn agy_cut_off(step: &Value) -> bool {
-    step["type"] == "PLANNER_RESPONSE" && step["status"] == "ERROR"
+    step["type"] == "PLANNER_RESPONSE"
+        && step["status"] == "ERROR"
+        && !vapor_proto::off("agy-cut-off")
 }
 
 pub(crate) fn agy_refusal(step: &Value) -> bool {

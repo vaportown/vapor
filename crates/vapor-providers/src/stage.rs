@@ -499,6 +499,9 @@ impl HandoffHistory {
     /// The agent ran a tool. When nothing was left open before the news it was
     /// told, that news has become its task. Returns whether this tool made it one.
     pub fn ran_tool(&mut self) -> bool {
+        if vapor_proto::off("ran-tool") {
+            return false;
+        }
         let ended = self.ended();
         match self.newest(&[Kind::News]) {
             Some(i) if self.asked() <= ended && Some(i) > ended => {
@@ -661,7 +664,9 @@ impl HandoffSource<'_> {
     /// handoff typed into the conversation is still known, and with it what the work was. Returns
     /// what the next agent is told about it.
     pub(crate) fn unread(&mut self, history: &mut HandoffHistory) -> String {
-        self.action = HandoffAction::Recap;
+        if !vapor_proto::off("unread") {
+            self.action = HandoffAction::Recap;
+        }
         if let Some(previous) = self.previous {
             let text = vapor_core::typed_input::join_lines(&previous.continuation_prompt);
             let role = "user".into();

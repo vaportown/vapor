@@ -409,7 +409,8 @@ impl TurnTail {
     /// Whether the last answer waits for other agents. They end with their client, and what they
     /// were doing is then cut off.
     pub fn waits_for_agents(&self) -> bool {
-        self.provider == ProviderKind::Claude
+        !vapor_proto::off("waits-for-agents")
+            && self.provider == ProviderKind::Claude
             && (crate::claude::interrupted_background(&self.records).iter())
                 .any(crate::claude::BackgroundWork::is_agent)
     }

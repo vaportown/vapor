@@ -4661,7 +4661,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // a question to the person, and a recap that was itself cut off.
                 let asks_person = window.as_ref().is_some_and(|w| w.asks_person());
                 let mut prior = None;
-                let action = if asks_person {
+                let action = if asks_person || unknown_start && vapor_proto::off("unknown-start") {
                     stage::HandoffAction::Recap
                 } else if let Some(pending) = pending
                     && let Some((action, source)) = pending.carry(

@@ -214,6 +214,9 @@ const RECORD_LIMIT: usize = 2 * 1024 * 1024;
 /// Cut a picture or a sound that stands in a record. It says nothing about what
 /// was asked or done, and a few of them outweigh the rest of a long turn.
 fn drop_media(value: &mut Value) -> bool {
+    if vapor_proto::off("pictures") {
+        return false;
+    }
     match value {
         Value::String(text) => {
             const MARK: &str = ";base64,";

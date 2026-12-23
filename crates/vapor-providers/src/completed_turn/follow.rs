@@ -60,6 +60,12 @@ struct State {
 /// second happens only if the caller doesn't `wait`. `UnexpectedEof` says that the last row
 /// is unfinished.
 pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Result<String> {
+    if vapor_proto::off("whole-file") {
+        let (tail, whole) = crate::interrupted::read_tail_window(path, 2 * 1024 * 1024)?;
+        let mut state = State::new(provider);
+        (tail.lines().filter(|_| whole)).for_each(|line| state.kept.push(line));
+        return Ok(state.kept.text());
+    }
     let followed = followed(provider, path);
     let mut state = if wait {
         followed
@@ -339,7 +345,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(48))]
+        #![proptest_config(ProptestConfig::with_cases(if vapor_proto::off("many") { 20_000 } else { 48 }))]
 
         #[test]
         fn following_a_file_in_pieces_gives_what_one_read_gives(

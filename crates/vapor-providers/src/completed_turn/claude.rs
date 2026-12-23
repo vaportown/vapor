@@ -105,7 +105,7 @@ impl KeptRows for Fold {
     /// The kept rows in the file's order.
     fn text(&self) -> String {
         let jobs: Vec<_> = (self.jobs.running().iter())
-            .filter(|job| !self.left.contains(&job.id))
+            .filter(|job| !self.left.contains(&job.id) || vapor_proto::off("server"))
             .collect();
         let waiting = self.inbox.waiting();
         let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
@@ -146,7 +146,9 @@ impl Fold {
             // the model. It waits for the next one, like a message in the queue.
             Some("user") if arrived(row).is_some() => {
                 self.open = false;
-                self.wait(row, "");
+                if !vapor_proto::off("job-waits") {
+                    self.wait(row, "");
+                }
             }
             Some("user") => self.user(row, line),
             Some("attachment") if row["attachment"]["type"] == "prompt_snapshot" => {}
@@ -240,10 +242,17 @@ impl Fold {
         self.requests.push(kept);
         // The person's next request takes back every question before it, and leaves the servers
         // of the last one alone.
-        if request.is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text)) {
+        if request.is_some_and(|text| {
+            !vapor_core::followup::is_vapor_automated_prompt(&text)
+                || vapor_proto::off("go-on-asks")
+        }) {
             self.forms.clear();
             self.asked.clear();
-            let left = self.jobs.running().iter().filter(|job| !job.is_agent());
+            let left = self
+                .jobs
+                .running()
+                .iter()
+                .filter(|job| !job.is_agent() || vapor_proto::off("server-only"));
             self.left.extend(left.map(|job| job.id.clone()));
         }
     }

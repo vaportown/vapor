@@ -1008,7 +1008,10 @@ impl BackgroundTracker {
             self.end(id);
         }
         // A message wakes an agent up that had ended.
-        if let Some(id) = result["resumedAgentId"].as_str() {
+        if let Some(id) = result["resumedAgentId"]
+            .as_str()
+            .filter(|_| !vapor_proto::off("woken"))
+        {
             self.ended.remove(id);
             self.start(BackgroundWork {
                 kind: BackgroundWorkKind::Agent,
@@ -1099,7 +1102,11 @@ impl BackgroundTracker {
                     // A client that opens a conversation again names all the shells that ended
                     // with the earlier one in a single notice.
                     let ids = note.split("<status>").next().unwrap_or_default();
-                    for id in ids.split("<task-id>").skip(1) {
+                    for id in ids
+                        .split("<task-id>")
+                        .skip(1)
+                        .take(if vapor_proto::off("every-id") { 1 } else { 99 })
+                    {
                         self.end(id.split('<').next().unwrap_or_default().trim());
                     }
                 }

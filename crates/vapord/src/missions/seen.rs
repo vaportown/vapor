@@ -131,6 +131,7 @@ impl Eyes {
             // Antigravity writes each step to a second file, too. An answer counts when both
             // have it.
             let full = file.with_file_name("transcript_full.jsonl").metadata().ok();
+            let full = full.filter(|_| !vapor_proto::off("agy-full-file"));
             let size = meta.len() + full.as_ref().map_or(0, |full| full.len());
             let newest = (meta.modified().ok()).max(full.and_then(|full| full.modified().ok()));
             Some((size, newest))
