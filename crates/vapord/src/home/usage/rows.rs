@@ -18,7 +18,7 @@ use vapor_proto::{
     ProviderKind, QuotaWindow, UsageReading,
 };
 use vapor_providers::model_cache::client;
-use vapor_providers::onboarding::duplicate_readiness;
+use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
 
 /// What each login's limits read over the last week.
 pub(super) type History = BTreeMap<AccountId, Vec<UsageReading>>;
@@ -174,6 +174,7 @@ fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
     };
     match &row.readiness {
         AccountReadiness::SignedOut => return LoginState::SignedOut,
+        readiness if *readiness == signed_out_of_codex() => return LoginState::SignedOut,
         AccountReadiness::Held { reason } => return on_hold(None, reason),
         AccountReadiness::Limited {
             resets_at_secs: until,

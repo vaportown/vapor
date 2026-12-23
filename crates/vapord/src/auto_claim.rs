@@ -137,7 +137,8 @@ while IFS= read -r line; do
             printf '{"id":%s,"result":{"account":{"type":"chatgpt","accountId":"seat","email":"%s@example.test","planType":"pro","workspaceName":"%s"}}}\n' "$id" "$email" "$workspace"
             continue
         fi
-        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}' ;;
+        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}'
+        [ -f "$root/signed_out" ] && reply='"result":{"account":null,"requiresOpenaiAuth":true}' ;;
     *'"method":"account/rateLimits/read"'*)
         if [ -f "$root/reads" ]; then echo 1 >> "$root/reads"; fi
         if [ -f "$root/restored" ]; then used=0; else setting used 100; used=$value; fi
@@ -365,6 +366,32 @@ done
         fixture.set("used", "100");
         fixture.probe(&state).await;
         assert_eq!((fixture.consumed(), listed()), (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/long-tests.sh)"]
+    async fn nothing_uses_a_codex_login_while_nobody_is_signed_in_to_it() {
+        use vapor_proto::home::LoginState;
+        for used in ["10", "100"] {
+            let fixture = Fixture::new();
+            fixture.set("used", used);
+            fixture.set("no_credit", "");
+            let state = fixture.state().await;
+            let login = || crate::home::usage::read(&state).logins.remove(0);
+            fixture.probe(&state).await;
+            let before = login();
+            fixture.set("signed_out", "");
+            fixture.probe(&state).await;
+            let out = login();
+            assert_eq!(out.state, LoginState::SignedOut, "{used}");
+            assert_eq!(out.windows, before.windows, "its last numbers stay");
+            let row = state.snapshot().await.accounts.remove(0);
+            assert_ne!(row.readiness, AccountReadiness::Ready);
+            fs::remove_file(fixture.home.join("signed_out")).unwrap();
+            fixture.probe(&state).await;
+            fixture.probe(&state).await;
+            assert_eq!(login().state, before.state, "{used}");
+        }
     }
 
     // Each case has its own home, mock, and daemon state, so the cases run at once.

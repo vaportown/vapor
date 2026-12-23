@@ -34,7 +34,7 @@ use vapor_providers::antigravity::{
     FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
 };
 use vapor_providers::claude_usage::{ClaudeUsageReport, SummaryWindows, probe_claude_usage_sync};
-use vapor_providers::codex_rpc::{no_reading, probe_codex_usage_sync};
+use vapor_providers::codex_rpc::{SIGNED_OUT, no_reading, probe_codex_usage_sync};
 
 /// A client usually answers in one to three seconds, and in over ten on a Mac that builds and
 /// tests in other windows.
@@ -414,36 +414,45 @@ pub(crate) async fn probe_observations(
                     usage.map(|u| (u, identity))
                 }
                 ProviderKind::Codex => {
-                    probe_codex_usage_native(&bin, account.config_dir.as_deref(), now_secs)
-                        .await
-                        .map_err(|why| failed(&why))
-                        .ok()
-                        .map(|r| {
-                            let identity = if collect_identity
-                                && unique_profile
-                                && profile.is_some_and(|p| p.is_absolute() && p.is_dir())
-                            {
-                                crate::trail::codex_identity(&r)
-                            } else {
-                                None
-                            };
-                            if r.verified_chatgpt
-                                && r.ordinary_usage_allowed
-                                && !r.rate_limit_reached
-                                && stale_codex_session_limit(
-                                    &account.readiness,
-                                    account.usage.as_ref(),
-                                    &r.usage,
-                                    now_secs,
-                                )
-                            {
-                                account.readiness = vapor_proto::AccountReadiness::Ready;
-                                readiness_changed = true;
-                            }
-                            let credits = r.available_credits.iter();
-                            banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
-                            (r.usage, identity)
-                        })
+                    let folder = account.config_dir.as_deref();
+                    let read = probe_codex_usage_native(&bin, folder, now_secs).await;
+                    let signed_out = read.as_ref().is_err_and(|why| why == SIGNED_OUT);
+                    if signed_out
+                        && unique_profile
+                        && *vapor_core::lease::provider_readiness(&account)
+                            == vapor_proto::AccountReadiness::Ready
+                    {
+                        failed(SIGNED_OUT);
+                        account.usage = None;
+                        account.readiness = vapor_providers::onboarding::signed_out_of_codex();
+                        return Some((idx, Observation::without_meter(account)));
+                    }
+                    read.map_err(|why| failed(&why)).ok().map(|r| {
+                        let identity = if collect_identity
+                            && unique_profile
+                            && profile.is_some_and(|p| p.is_absolute() && p.is_dir())
+                        {
+                            crate::trail::codex_identity(&r)
+                        } else {
+                            None
+                        };
+                        if r.verified_chatgpt
+                            && r.ordinary_usage_allowed
+                            && !r.rate_limit_reached
+                            && stale_codex_session_limit(
+                                &account.readiness,
+                                account.usage.as_ref(),
+                                &r.usage,
+                                now_secs,
+                            )
+                        {
+                            account.readiness = vapor_proto::AccountReadiness::Ready;
+                            readiness_changed = true;
+                        }
+                        let credits = r.available_credits.iter();
+                        banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
+                        (r.usage, identity)
+                    })
                 }
                 ProviderKind::Antigravity => probe_antigravity_usage(&bin, now_secs)
                     .await

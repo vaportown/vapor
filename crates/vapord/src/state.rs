@@ -2903,11 +2903,23 @@ impl DaemonState {
                         && account.usage.as_ref().is_some_and(|usage| {
                             crate::probe::antigravity_windows_renewed(current, usage, now)
                         });
+                    let codex_out = vapor_providers::onboarding::signed_out_of_codex();
+                    let left = account.provider == ProviderKind::Codex
+                        && account.readiness == codex_out
+                        && current.readiness == before.readiness;
+                    let came_back =
+                        native && *vapor_core::lease::provider_readiness(current) == codex_out;
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
-                    let mut updated = update_claude_readiness
+                    if left {
+                        // Nobody gets the login back by waiting for its limit to end.
+                        ledger.confirm_account_quota_reset(&account.id);
+                    }
+                    let mut updated = (update_claude_readiness || left)
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
+                    // It can be the login of another profile.
+                    needs_seat_comparison |= came_back;
                     if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
                         updated = ledger.confirm_account_quota_reset(&account.id);
                     }

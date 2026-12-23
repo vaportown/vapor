@@ -17,9 +17,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use vapor_core::usage_outlook::{day, day_and_time};
-use vapor_notify::{
-    AnswerPath, Content, How, Kind, Need, Origin, Refs, Request, RequestAction, Urgency,
-};
+use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
     PoolEvent, ProviderKind, UsageSnapshot,
@@ -201,8 +199,7 @@ fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content 
     };
     let claim = claim.then(|| action(CLAIM, "Claim it"));
     Content {
-        kind: Kind::NeedsYou,
-        need: Some(Need::Limit),
+        need: Need::Limit,
         origin: Origin {
             how: How::Declared,
             signal: "daemon".into(),
@@ -218,8 +215,6 @@ fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content 
                 .chain([action("dismiss", "Dismiss")])
                 .collect(),
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,
