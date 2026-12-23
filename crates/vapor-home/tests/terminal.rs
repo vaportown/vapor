@@ -173,7 +173,13 @@ impl Window {
                     self.screen.feed(&bytes);
                     self.seen.extend(bytes);
                 }
-                Err(_) => panic!("{what} never came. {:#?}", self.screen.visible_lines()),
+                // The picture alone can't say that the program is gone, because this terminal
+                // has no second screen to go back from.
+                Err(_) => panic!(
+                    "{what} never came. Ended: {:?}. {:#?}",
+                    self.child.try_wait(),
+                    self.screen.visible_lines()
+                ),
             }
         }
     }
