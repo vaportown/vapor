@@ -498,6 +498,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let client = client.with_bearer_token(Some("person".into()));
         let empty = serde_json::to_string(&PoolSnapshot::default()).unwrap();
         let signed_out = serde_json::to_string(&PoolSnapshot {
             accounts: vec![harness("local", AccountReadiness::SignedOut)],
@@ -570,6 +571,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let client = client.with_bearer_token(Some("person".into()));
         const READ: &str = "GET /v1/snapshot ";
         const IMPORT: &str = "POST /v1/accounts/import ";
         let empty = serde_json::to_string(&PoolSnapshot::default()).unwrap();

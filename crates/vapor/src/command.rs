@@ -1,7 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient, spawn_session_task};
+use crate::client::{
+    DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient, only_the_person, spawn_session_task,
+};
 use crate::daemon::{
     DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, restart_daemon, start_daemon,
     status_daemon, stop_daemon, uninstall_daemon,
@@ -1764,6 +1766,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::PoolSwitch { account_id } => {
+            only_the_person("switch the active login", &format!("switch {account_id}"))?;
             let client = VaporClient::from_env()?;
             println!("Switching exclusive login slot to `{account_id}` via Vapor Browser...");
             let resp = client.activate_slot(&AccountId(account_id)).await?;
@@ -1884,6 +1887,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::PoolRm { account_id, force } => {
+            let force_too = if force { " --force" } else { "" };
+            only_the_person("remove a login", &format!("rm {account_id}{force_too}"))?;
             let client = VaporClient::from_env()?;
             let resp = client
                 .remove_account(&AccountId(account_id.clone()), force)
@@ -1954,6 +1959,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::PoolClaimReset { account_id } => {
+            only_the_person("spend a free reset", &format!("claim-reset {account_id}"))?;
             let client = VaporClient::from_env()?;
             let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;
             println!(
