@@ -97,6 +97,7 @@ impl Seen {
     /// The button may lose its date when Claude disables it, even between a look and a press.
     fn retry_page(self, problem: Problem, ends: Option<u64>, now: u64) -> (u64, Option<Problem>) {
         match problem {
+            Problem::NoBrowser => (0, Some(problem)),
             Problem::Blocked(at) => {
                 let end = at.or(self.blocked_end().filter(|end| *end > now)).or(ends);
                 (retry_at(now, end, TRY_AGAIN), Some(Problem::Blocked(end)))
@@ -398,18 +399,21 @@ impl DaemonState {
         if (seen.look <= now && (!at_limit || seen.unread.is_some()))
             || (!at_limit && nearly_empty && !seen.nearly_empty && seen.unread.is_none())
         {
-            let ends = self.usage_notes().offer(id, now).and_then(|(ends, _)| ends);
+            let offer = self.usage_notes().offer(id, now);
+            let ends = offer.and_then(|(ends, _)| ends);
             let found = self.look(&row, bin).await;
             let (look, unread) = match &found {
                 Ok(offers) => match offers.first() {
                     Some(offer) if !offer.known => {
                         seen.retry_page(Problem::OtherWords, offer.ends, now)
                     }
-                    _ => (now + LOOK_EVERY, None),
+                    Some(_) => (now + LOOK_EVERY, None),
+                    None => (now + HOUR, None),
                 },
-                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
-                    (retry_at(now, ends, HOUR), None)
-                }
+                // The daemon can start before Vapor Browser. Try again on the next
+                // pass without asking the person about a reset we haven't seen.
+                Err(Stop::Page(Problem::NoBrowser)) if offer.is_none() => (0, None),
+                Err(Stop::Page(Problem::SignedOut)) => (retry_at(now, ends, HOUR), None),
                 Err(Stop::Page(problem)) => {
                     self.usage_notes().leave(id);
                     seen.retry_page(*problem, ends, now)
