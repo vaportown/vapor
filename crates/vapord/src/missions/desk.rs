@@ -6,34 +6,38 @@
 //! Everything here blocks, and nothing here reads the clock. So a test can run a whole week in
 //! a moment. `super::keep` calls it from the daemon.
 
-#![allow(dead_code)] // Nothing starts the loop so far.
-
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
 use crate::home::No;
 use crate::home::actions::{NewSession, Settled};
 use crate::state::DaemonState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::missions::{
-    Do, Folder, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Step, Turn, View,
-    Worker, group,
+    Do, Folder, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage, Step, Turn,
+    View, Worker, group,
 };
 use vapor_core::naming::title_from_intent;
-use vapor_proto::TaskRecord;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Act, MissionRecord, Status};
+use vapor_proto::{LandingPhase, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
-use vapor_providers::model_cache;
+use vapor_providers::{mission_receipts, model_cache};
 use vapor_store::VaporStore;
 use vapor_store::missions::{Managed, MissionStep, NewEntry, NewQuestion};
 
 /// How many entries of the log a turn reads at least.
 const LOG: usize = 40;
+/// How many managers think at the same time.
+const THINKERS: usize = 3;
+/// How often Vapor looks for worktrees that nobody needs.
+const TIDY: Duration = Duration::from_secs(600);
+/// How long the file stays that let a session's client start only once.
+const STARTS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A look goes on while something changes. More rounds than this mean a mistake in the rules.
 const ROUNDS: usize = 32;
 
@@ -50,6 +54,8 @@ pub(super) enum Task {
         turn: u64,
         stop: Arc<AtomicBool>,
     },
+    /// Removes worktrees of workers that ended.
+    Tidy,
 }
 
 /// What came of a task.
@@ -75,6 +81,7 @@ impl Task {
     /// Two tasks with the same key never run at the same time.
     pub(super) fn key(&self) -> String {
         match self {
+            Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
                 Do::Open { key, .. } | Do::OpenChat { key, .. } => key.clone(),
@@ -86,8 +93,9 @@ impl Task {
     }
 }
 
-/// A turn that runs.
+/// A turn that runs, or waits for others to end.
 struct Running {
+    mission: String,
     turn: u64,
     stop: Arc<AtomicBool>,
     begun: bool,
@@ -97,8 +105,11 @@ pub(super) struct Desk {
     pub(super) state: DaemonState,
     hands: Arc<dyn Hands>,
     eyes: Mutex<Eyes>,
-    /// By mission.
-    turns: Mutex<HashMap<String, Running>>,
+    /// One for each mission at most. Whoever comes first begins first.
+    turns: Mutex<Vec<Running>>,
+    /// When Vapor last looked for worktrees to remove.
+    tidied: Mutex<Option<Duration>>,
+    copying: Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,11 +141,14 @@ impl Desk {
     pub(super) fn new(state: DaemonState, hands: Arc<dyn Hands>) -> Self {
         // A daemon that stopped in the middle of a turn left its folder.
         let _ = std::fs::remove_dir_all(folder_of(&state).join("turns"));
+        let _ = mission_receipts::sweep(&state.effective_home_dir(), STARTS);
         Self {
             state,
             hands,
             eyes: Mutex::default(),
             turns: Mutex::default(),
+            tidied: Mutex::default(),
+            copying: Mutex::default(),
         }
     }
 
@@ -172,17 +186,32 @@ impl Desk {
             }));
         }
         lock(&self.eyes).keep(&sessions);
-        for (mission, running) in lock(&self.turns).iter_mut().filter(|(_, r)| !r.begun) {
+        let mut turns = lock(&self.turns);
+        let mut thinkers = turns.iter().filter(|r| r.begun).count();
+        let most = if self.state.mission_memory().held() {
+            0
+        } else {
+            THINKERS
+        };
+        for running in turns.iter_mut().filter(|r| !r.begun) {
+            if thinkers >= most {
+                break;
+            }
+            thinkers += 1;
             running.begun = true;
             tasks.push(Task::Think {
-                mission: mission.clone(),
+                mission: running.mission.clone(),
                 turn: running.turn,
                 stop: running.stop.clone(),
             });
         }
-        self.state
-            .mission_memory()
-            .note(active, lock(&self.turns).len());
+        self.state.mission_memory().note(active, thinkers);
+        drop(turns);
+        let mut tidied = lock(&self.tidied);
+        if tidied.is_none_or(|at| clock.awake >= at + TIDY) {
+            *tidied = Some(clock.awake);
+            tasks.push(Task::Tidy);
+        }
         Ok(tasks)
     }
 
@@ -251,19 +280,19 @@ impl Desk {
     /// that would take it for one that a stopped daemon left.
     fn follow(&self, mission: &str, turn: Option<u64>) {
         let mut turns = lock(&self.turns);
-        if turns.get(mission).map(|running| running.turn) == turn {
+        if turn_of(&turns, mission) == turn {
             return;
         }
-        if let Some(old) = turns.remove(mission) {
+        for old in turns.extract_if(.., |running| running.mission == mission) {
             old.stop.store(true, Ordering::Relaxed);
         }
         if let Some(turn) = turn {
-            let new = Running {
+            turns.push(Running {
+                mission: mission.into(),
                 turn,
                 stop: Arc::default(),
                 begun: false,
-            };
-            turns.insert(mission.into(), new);
+            });
         }
     }
 
@@ -279,7 +308,7 @@ impl Desk {
         let active = mission.status == Status::Active;
         let seen = Seen {
             sessions: self.sessions(mission, &manager, clock),
-            turn: lock(&self.turns).get(&mission.id).map(|r| r.turn),
+            turn: turn_of(&lock(&self.turns), &mission.id),
             room: if active {
                 self.hands.room(&manager, clock.now)
             } else {
@@ -342,8 +371,12 @@ impl Desk {
 
     // ---- Carrying out ----
 
-    pub(super) fn carry_out(&self, task: &Task) -> News {
+    pub(super) fn carry_out(&self, task: &Task, clock: Clock) -> News {
         match task {
+            Task::Tidy => {
+                self.tidy();
+                News::Nothing
+            }
             Task::Do { mission, what } => self.act(mission, what),
             Task::Think {
                 mission,
@@ -352,7 +385,7 @@ impl Desk {
             } => News::Thought {
                 mission: mission.clone(),
                 turn: *turn,
-                outcome: self.think(mission, *turn, stop),
+                outcome: self.think(mission, *turn, stop, clock),
             },
         }
     }
@@ -431,6 +464,7 @@ impl Desk {
         let folder = Path::new(&mission.folder);
         let copy = if git::repository(folder).is_some() && git::has_commit(folder) {
             let state = folder_of(&self.state);
+            let _copying = lock(&self.copying);
             Some(git::copy(&state, folder, &mission.id, &worker.name).map_err(failed)?)
         } else {
             None
@@ -457,19 +491,19 @@ impl Desk {
     }
 
     /// Runs one turn of the manager, and returns what came of it.
-    fn think(&self, mission: &str, turn: u64, stop: &AtomicBool) -> Option<Outcome> {
+    fn think(&self, mission: &str, turn: u64, stop: &AtomicBool, clock: Clock) -> Option<Outcome> {
         let stopped = || stop.load(Ordering::Relaxed);
         let managed = self.db().and_then(|db| db.managed_mission(mission));
         let managed = match managed {
             Ok(managed) => managed?,
             Err(why) => return Some(Outcome::Failed(why)),
         };
-        let known = self.know(managed, Clock::read());
+        let known = self.know(managed, clock);
         let turn = known.manager.turn.clone().filter(|t| t.id == turn)?;
         let dir = folder_of(&self.state).join("turns");
         let dir = dir.join(format!("{mission}-{}", turn.id));
         let outcome = self
-            .ready(&known, &turn, &dir)
+            .ready(&known, &turn, &dir, clock)
             .map(|call| call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped));
         let _ = std::fs::remove_dir_all(&dir);
         match outcome {
@@ -479,7 +513,7 @@ impl Desk {
     }
 
     /// Writes down what a turn has to know, and gets a client ready to read it.
-    fn ready(&self, known: &Known, turn: &Turn, dir: &Path) -> Result<Call, String> {
+    fn ready(&self, known: &Known, turn: &Turn, dir: &Path, clock: Clock) -> Result<Call, String> {
         let (mission, manager) = (&known.managed.mission, &known.manager);
         let db = self.db()?;
         let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
@@ -529,7 +563,7 @@ impl Desk {
             sessions: &shown.sessions.into_iter().filter(near).collect::<Vec<_>>(),
             models: &shown.models,
             logins: &shown.usage.logins,
-            now: DaemonState::now_secs(),
+            now: clock.now,
             clock: local_time,
         };
         let failed = |e: std::io::Error| format!("Vapor couldn't write the turn's folder: {e}");
@@ -566,10 +600,7 @@ impl Desk {
                     self.changes(&mission, clock, |view| view.ended(turn, outcome.clone()));
                 }
                 // If the record still has it, the next look takes it out and starts another.
-                let mut turns = lock(&self.turns);
-                if turns.get(&mission).is_some_and(|r| r.turn == turn) {
-                    turns.remove(&mission);
-                }
+                lock(&self.turns).retain(|r| r.mission != mission || r.turn != turn);
             }
         }
     }
@@ -588,10 +619,49 @@ impl Desk {
 
     /// Stops every turn. Nothing of them has happened, so the next daemon runs them again.
     pub(super) fn stop(&self) {
-        for running in lock(&self.turns).values() {
+        for running in lock(&self.turns).iter() {
             running.stop.store(true, Ordering::Relaxed);
         }
     }
+
+    /// Removes the worktrees of workers that ended, once all they made is merged.
+    fn tidy(&self) {
+        for kept in git::kept(&folder_of(&self.state)) {
+            // No worker starts in a worktree while it goes away.
+            let _copying = lock(&self.copying);
+            let managed = self.db().and_then(|db| db.managed_mission(&kept.mission));
+            let Ok(Some(managed)) = managed else { continue };
+            let (manager, lost) = Manager::read(&managed.manager, 0);
+            let worker = manager.workers.iter().find(|w| w.name == kept.worker);
+            let needed = |w: &Worker| !matches!(w.stage, Stage::Ended { closing: false, .. });
+            let inside = |task: &TaskRecord| {
+                let over = matches!(task.state, TaskState::Exited | TaskState::Failed);
+                !over && Path::new(&task.cwd).starts_with(&kept.at)
+            };
+            if lost.is_some() || worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
+                continue;
+            }
+            let merged = worker.and_then(|worker| self.merged(worker));
+            let folder = Path::new(&managed.mission.folder);
+            git::tidy(folder, &kept, merged.as_deref());
+        }
+    }
+
+    /// The commit that was merged from a worker's pull request.
+    fn merged(&self, worker: &Worker) -> Option<String> {
+        let landing = self.state.get_task(worker.session.as_ref()?)?.landing()?;
+        let merged = matches!(landing.phase, LandingPhase::Merged | LandingPhase::Advisory);
+        let host = &self.state.host_id().0;
+        let row = self.db().ok()?;
+        let row = row.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
+        row.head_sha.filter(|_| merged)
+    }
+}
+
+/// The turn of a mission that runs, or waits to run.
+fn turn_of(turns: &[Running], mission: &str) -> Option<u64> {
+    let its = turns.iter().find(|running| running.mission == mission)?;
+    Some(its.turn)
 }
 
 /// A step as the store takes it.
