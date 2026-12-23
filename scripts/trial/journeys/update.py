@@ -111,7 +111,12 @@ def rex_quits(home):
     screen.end()
     saved = home.root / ".local/state/vapor/rex-recovery"
     until(lambda: sum(len(file.name) == 36 for file in saved.iterdir()) == 4, lambda: f"not every session can come back: {sorted(file.name for file in saved.iterdir())}", 60)
-    was = {c["id"]: c["session"] for c in home.clients()}
+
+    def records():
+        """The row in the list for each conversation that runs. It stays, although each new wrapper has an ID of its own."""
+        rows = me.get("/v1/tasks")
+        return sorted((c["id"], *sorted(t["id"] for t in rows if c["session"] in (t.get("session_id"), t["id"].removeprefix("session-")))) for c in home.clients())
+    was = records()
     home.run("rex", "server", "stop")
     until(lambda: not home.clients(), "clients live on without Rex")
     home.stop("rex")
@@ -120,45 +125,43 @@ def rex_quits(home):
     began = time.monotonic()
     for tab in tabs:
         home.app.show(*tab)
-    until(lambda: {c["id"] for c in home.clients()} >= set(was), lambda: f"these came back: {[(c['client'], c['first']) for c in home.clients()]}. In front: {home.app.text()[-300:]}", 60)
+    until(lambda: records() == was, lambda: f"these were there: {was}. These came back: {records()}. In front: {home.app.text()[-300:]}", 60)
     home.say(f"all are back after {time.monotonic() - began:.1f} s")
-    now = home.clients()
-    home.check(sorted((c["id"], c["session"]) for c in now) == sorted(was.items()), f"these were there: {was}. These came back: {[(c['id'], c['session']) for c in now]}")
-    me.has(*(Session(c["client"], None, c) for c in now))
+    me.has(*(Session(c["client"], None, c) for c in home.clients()))
     screen = me.open()
-    screen.sees("Write the text", "Say hello")
+    listed = me.feed()["sessions"]
+    home.check(len(listed) == 4, f"the list has {len(listed)} sessions, not four")
     screen.picture("after-rex")
     home.say("typed by Vapor after that:", [call["prompt"] for call in home.calls("prompt")[typed:]])
     me.all_well()
 
 
-@journey("approvals.off", "limit.other-client", "limit.switch", "sessions.reopen", limit=290)
+@journey("approvals.off", "limit.wait", "limit.switch", "sessions.reopen", limit=290)
 def other_sessions(home):
-    """One session has no automatic approvals, one is at its limit, one has a program in the background, and one is over. After the
-    update another one reaches its limit."""
+    """One session has no automatic approvals, one waits at its limit, one has a program in the background, and one is over. After the
+    update there is a second login, and both sessions that need it go on with it."""
     home.approvals("auto")
     home.plan(**{
         "Clean up": [["run", "rm -rf build", "Remove the old build"], ["say", "Cleaned."], ["wait"]],
-        "Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 7200]],
-        "Paint the wall": [["work", 1], ["say", "The first coat is on."], ["limit", 7200]],
+        "Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "five", 7200]],
         "Serve the page": [["shell", "nohup sleep 900 >/dev/null 2>&1 & echo $!"], ["say", "It runs."], ["wait"]],
         "Say goodbye": [["say", "Goodbye."], ["wait"]]})
-    me = Person(home, clients=("claude", "codex"))
+    me = Person(home, clients=("claude",))
     mine = me.session("mine", "Clean up", "claude", "--approvals", "off")
     server = me.session("server", "Serve the page")
     # One that ends in the person's own terminal leaves the list, in both versions. One that Vapor started stays there as closed.
     me.act_old("/v1/dispatch", prompt="Say goodbye", cwd=str(home.root / "work"), provider="claude")
     over = Session("over", None, home.client("Say goodbye", 40))
-    full = me.session("full", "Fix the upload", "codex")
     talk = me.client(over)["id"]
     server_pid = int(until(lambda: ended(home, server), "the program in the background doesn't start")[0][1])
-    until(lambda: me.client(full)["state"] == "limit", "it reaches no limit")
     me.over(over)
+    full = me.session("full", "Fix the upload")
+    until(lambda: (me.client(full) or {}).get("state") == "limit", "it reaches no limit")
     screen = me.update()
     screen.sees("Waiting for you to approve a command", "Open")
     screen.picture("other-sessions")
     home.picture("feed", json.dumps(me.feed(), indent=1))
-    me.has(mine, server)
+    me.has(mine, server, full)
     judged = [call for call in home.calls("manager turn") if "whether Vapor approves a coding agent" in call["prompt"]]
     home.check(not judged, "a judge looked at the request of a session with approvals off")
     screen.tap("Open")
@@ -176,17 +179,19 @@ def other_sessions(home):
         client = until(found, lambda: f"{session.name} doesn't go on: {session.tab.text()[-300:]}", 90)
         session.tab.picture(f"goes-on-{session.name}")
         return client
-    # The only login of its client has no room, so this one goes on in another client.
-    home.check(goes_on(full)["client"] == "claude", "the session at its limit goes on in its own client, which has no room")
-    # With a second login, a session goes on in its own client, with its conversation, and still without automatic approvals.
+    me.has(full)
+    was = {session.name: me.client(session)["id"] for session in (mine, full)}
     bea = home.login("claude", "bea@example.com", ".claude-bea")
     home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
-    its = me.client(mine)["id"]
+    now = goes_on(full)
+    home.check((now["login"], now["id"]) == ("bea@example.com", was["full"]), f"“full” goes on as {now['login']} with the conversation {now['id']}, not {was['full']}")
+    # The next prompt of this one meets the same limit. It goes on, too, and still has no automatic approvals.
     mine.tab.type("Paint the wall")
     mine.tab.key("enter")
     now = goes_on(mine)
-    home.check((now["client"], now["login"], now["id"]) == ("claude", "bea@example.com", its), f"it goes on in {now['client']} as {now['login']}, with the conversation {now['id']} and not {its}")
+    home.check((now["login"], now["id"]) == ("bea@example.com", was["mine"]), f"“mine” goes on as {now['login']} with the conversation {now['id']}, not {was['mine']}")
     mine = Session("mine", mine.tab, now)
+    until(lambda: me.client(mine)["state"] == "idle", "“mine” doesn't end its turn", 30)
     home.tell(mine.id, "steps", steps=[["run", "rm -rf dist", "Remove the old files"], ["say", "The files are gone."], ["wait"]])
     screen.sees("rm -rf dist", "Allow once")
     screen.tap("Allow once")
@@ -346,7 +351,7 @@ mode = "auto"
 @journey("usage.login", "usage.actions", limit=290)
 def settings(home):
     """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
-    home.approvals("off")
+    home.approvals("review")
     config, approvals = (home.root / ".config/vapor" / name for name in ("config.toml", "approvals.json"))
     config.write_text(CONFIG)
     files = config.read_bytes(), approvals.read_bytes()
@@ -488,7 +493,8 @@ def missions(home):
     screen.picture("a-new-mission")
     home.act(do="mission", id=new, act="archive")
     until(lambda: new not in now_missions(me) or now_missions(me)[new][0] == "archived", lambda: f"after “Archive” it is {now_missions(me)[new]}")
-    home.check(all("Keep the suite green" in call["prompt"] for call in home.calls("manager turn")), "a manager looked at a mission from the old version")
+    others = [call["prompt"][:200] for call in home.calls("manager turn") if not any(title in call["prompt"] for title in ("Keep the suite green", "Order the cake"))]
+    home.check(not others, f"a manager looked at a mission from the old version that nobody resumed: {others[:1]}")
     me.all_well()
 
 
