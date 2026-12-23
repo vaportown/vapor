@@ -132,6 +132,10 @@ pub trait Host {
 pub fn run(link: Box<dyn Link>, options: Options) -> io::Result<Exit> {
     let mut tty = Tty::open()?;
     let ended = drive(&mut tty, &*link, &options);
+    // A cancelled write can end the loop before it hears the signal from the listener.
+    let ended = tty
+        .signal()
+        .map_or(ended, |signal| Ok(Ended::Signal(signal)));
     drop(tty);
     match ended? {
         Ended::Exit(exit) => Ok(exit),
