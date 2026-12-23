@@ -1394,6 +1394,44 @@ mod tests {
         assert_eq!(db.needs_you_count().unwrap(), 2);
     }
 
+    // Second look: `/clear` retires what waits for the earlier conversation, so that the new one
+    // isn't told of things it knows nothing about. The answer to an earlier question still is.
+    #[tokio::test]
+    async fn second_look_a_fresh_conversation_is_not_told_an_answer_to_the_one_before() {
+        use tower::ServiceExt;
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let ask = json!({"request_id": "a", "title": "Delete the old branch?", "session": "s1"});
+        let request = axum::http::Request::post("/notifications")
+            .body(axum::body::Body::from(ask.to_string()))
+            .unwrap();
+        let router = routes()
+            .layer(Extension(Writer::Person))
+            .layer(Extension(HostRule::Socket))
+            .with_state(state.clone());
+        let reply = router.oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let row = rows(&state, false).remove(0);
+
+        // The person types `/clear`, starts something else, and then answers what is in the queue.
+        state.reset_session_inbox("s1").unwrap();
+        let given = Given {
+            action: "reply".into(),
+            value: None,
+            text: Some("Yes, delete it.".into()),
+        };
+        let step = Step::Answer { given, seen: None };
+        // Taking the question back at `/clear` would be right too: then this is refused.
+        let _ = person_step(&state, &db, &row, &step).unwrap();
+        tick(&state, Timestamp::from_millis(now().millis() + 30_000)).unwrap();
+        let lines = db.inbox(&record).unwrap();
+        assert!(
+            lines.is_empty(),
+            "typed into the new one: {}",
+            lines[0].text
+        );
+    }
+
     #[tokio::test]
     async fn a_request_from_another_host_answers_nothing() {
         use tower::ServiceExt;
