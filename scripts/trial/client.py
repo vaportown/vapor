@@ -6,7 +6,8 @@ clients keep, and never talks to anybody.
 
 What it does with a prompt comes from ~/.trial/plan.json. The first key that the prompt contains gives a list of steps, and
 without one it works for three seconds and says "Done.".
-  ["work", seconds, "words"]  ["say", "words"]  ["wait"]  ["end", exit code]  ["limit", seconds until the reset]
+  ["work", seconds, "words"]  ["say", "words"]  ["wait"]  ["end", exit code]
+  ["limit"] at the end of the five hours that run, or ["limit", seconds until the reset, "five" or "week"]
   ["run", "command", "why", "output"]  ["ask", "question", ["a", "b"]]  ["shell", "command"]
   ["did", "read" | "search" | "ran" | "edit", …]  one step of its work, see `did`
 `Home.tell` replaces the steps while it runs.
@@ -637,9 +638,11 @@ class Client:
     def at_limit(self, w):
         at = datetime.datetime.fromtimestamp(self.limited)
         clock = at.strftime("%I:%M%p").lstrip("0").lower().replace(":00", "")
+        if self.limited - time.time() > 43200:
+            clock = f"{at:%b} {at.day} at {clock}"
         if NAME == "claude":
             if self.pointer < 0:
-                return ["─" * w, "❯ ", "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}", f"    Continuing automatically at {clock} · Esc to cancel"]
+                return ["─" * w, "❯ " + self.typed, "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}", f"    Continuing automatically at {clock} · Esc to cancel"]
             rows = ["Stop and wait for limit to reset", f"Wait here, then continue automatically at {clock}", "Switch to usage credits"]
             return [" You've hit your limit for this model.", ""] + [f" {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
                 "", " Enter to confirm · Esc to cancel"]
@@ -683,9 +686,19 @@ class Client:
         self.first = self.first or prompt
         self.said.append(("user", prompt))
         self.write("user", prompt)
+        # Somebody may have signed in or claimed a reset since this client came up.
+        login = read(f"{CFG}/trial.json", {})
+        full = [login[key + "_resets"] for key in ("five", "week") if login.get(key, 0) >= 100 and login.get(key + "_resets", 0) > time.time()]
+        if full:
+            return self.refuse(max(full))
         plans = read(f"{X}/plan.json", {})
         self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
         self.next()
+
+    def refuse(self, until):
+        self.limited, self.pointer = until, 0
+        self.write("assistant", "You've hit your usage limit.", limit=True)
+        self.go("limit")
 
     def next(self):
         self.menu = self.limited = None
@@ -720,12 +733,11 @@ class Client:
             self.child = subprocess.Popen(more[0], shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.go("work", "Running")
         elif what == "limit":
-            self.limited, self.pointer = time.time() + (more[0] if more else 7200), 0
-            self.write("assistant", "You've hit your usage limit.", limit=True)
+            key = more[1] if len(more) > 1 else "five"
             # From now on, the login's own numbers say so, too.
-            LOGIN.update({"five": 100, "five_resets": int(self.limited)})
+            LOGIN.update({key: 100, **({key + "_resets": int(time.time() + more[0])} if more else {})})
             json.dump(LOGIN, open(f"{CFG}/trial.json", "w"))
-            self.go("limit")
+            self.refuse(LOGIN[key + "_resets"])
         elif what == "end":
             self.code = more[0] if more else 0
         elif what == "wait":
@@ -827,7 +839,10 @@ class Client:
             elif text:
                 self.steps.append(["work", 2])
         elif k == "esc":
-            if self.state == "work":
+            if NAME == "claude" and self.limited:
+                self.steps = []
+                self.next()
+            elif self.state == "work":
                 self.steps = []
                 self.said.append(("agent", "Interrupted."))
                 self.next()

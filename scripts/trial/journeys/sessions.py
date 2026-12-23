@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
+import time
+
 from home import Miss, comes
 from journeys import journey
 
@@ -51,6 +53,7 @@ def chapters(home):
     home.login("claude")
     home.begin()
     home.act(do="summaries", on=True)
+    time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
     home.plan(**{"Fix the upload": [["work", 2], ["say", "The retry starts before the lock is released."]]})
     me = home.screen()
     me.size(156, 60)
@@ -58,10 +61,8 @@ def chapters(home):
     me.sees("1 done")
     if not comes(lambda: home.calls("summary"), 90):
         trail = str(next(home.bin.glob("vapor-trail*")))
-        for name, command in (("trail", (trail, "chapters", "--from-session", "claude:" + home.client("Fix the upload")["id"], "--expand", "1")),
-                              ("status", ("vapor", "history", "auto-summaries", "status")), ("check", ("vapor", "history", "auto-summaries", "check"))):
-            told = home.run(*command)
-            home.picture(name, told.stdout + told.stderr)
+        told = home.run(trail, "list")
+        home.picture("trail", told.stdout + told.stderr)
         raise Miss("nobody asks for a summary")
     home.say("summary", home.calls("summary")[-1]["answer"])
     me.sees("Work on", within=40)

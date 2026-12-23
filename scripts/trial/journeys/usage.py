@@ -77,3 +77,22 @@ def one_week(home):
         if name == "expires":
             home.check(left and int(left[1]) <= 100 - used, f"it says {left and left[0]}, and only {100 - used}% are left", finding=69)
         me.end()
+
+
+@journey("usage.actions", limit=150)
+def free_reset(home):
+    """The person has turned off that Vapor claims resets. Vapor asks before the week is used up, and one tap claims the reset."""
+    home.free_reset(home.login("claude", week=99, week_resets=60))
+    home.begin()
+    home.vapor("settings", "claim-resets", "off")
+    home.stop("vapord")
+    home.start_daemon()
+    me = home.screen()
+    me.sees("has a free reset until", "Claim it", "Dismiss", within=60)
+    me.picture("asks")
+    home.check(not home.calls("reset claimed"), "it claimed the reset without asking")
+    me.tap("Claim it", row=1)
+    me.misses("has a free reset", within=60)
+    me.sees("Claude ana", "100%", within=60)
+    me.picture("claimed")
+    home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")

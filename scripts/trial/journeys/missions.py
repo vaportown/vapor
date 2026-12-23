@@ -34,6 +34,7 @@ def from_brief_to_archive(home):
     me.sees("The screen test is fixed.", within=90)
     home.check(comes(lambda: re.search(r"check (in )?\d", me.text()), 20), "it doesn't say when the next check is")
     me.picture("after-its-worker")
+    me.tap("1 mission active")
     me.tap("Keep the suite green")
     me.sees("Open", "Pause", "Archive")
     me.picture("opened")

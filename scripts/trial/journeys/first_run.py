@@ -74,10 +74,10 @@ def one_client(home):
     me.sees("Fix the upload")
     me.picture("one-client")
     me.tap("Add Codex")
-    for question in ("Should Vapor write a short summary", "Should Cmd+J"):
-        me.sees(question, "Fix the upload")
-        me.tap("No")
-    me.misses("Should Cmd+J")
+    # Claude writes the summaries, so nobody is asked about them before it is signed in.
+    me.sees("Should Cmd+J", "Fix the upload")
+    me.tap("No")
+    me.misses("Should Cmd+J", "Should Vapor write a short summary")
     me.sees("Fix the upload", "Add a login…")
     me.picture("ready")
     me.key("enter")
