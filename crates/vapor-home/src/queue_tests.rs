@@ -3066,6 +3066,27 @@ fn act() -> impl Strategy<Value = Act> {
     ]
 }
 
+/// Someone speaks, and goes on before the last words are there. Keys that come one by one hardly
+/// ever get this far.
+fn speaks() -> impl Strategy<Value = Vec<Act>> {
+    let next = proptest::sample::select(vec![
+        Code::Up,
+        Code::Down,
+        Code::Left,
+        Code::Right,
+        Code::Enter,
+        Code::Esc,
+    ]);
+    let next = proptest::collection::vec(next, 1..5);
+    (0_usize..40, next).prop_map(|(place, next)| {
+        let key = |code| Act::Key(Key::plain(code));
+        let first = [Act::Wait(400), Act::Tap(place), key(Code::F2)];
+        let voice = [LISTENS, DRAFT].map(Act::Hear);
+        let next = next.into_iter().map(key);
+        first.into_iter().chain(voice).chain(next).collect()
+    })
+}
+
 /// An item whose words and answers occur nowhere else.
 fn unique(id: usize, version: usize) -> Need {
     let name = format!("{id}v{version}");
@@ -3231,7 +3252,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
         }
         let is = open(voice.now().state);
-        if cancels || is && !was {
+        if cancels && (was || comes) || is && !was {
             // The next words have to be sent, too.
             spoken.clear();
         }
@@ -3465,8 +3486,12 @@ fn walk(cases: u32) {
     };
     proptest!(config, |(
         size in proptest::sample::select(vec![(80, 24), (160, 50)]),
-        acts in proptest::collection::vec(act(), 1..60),
+        acts in proptest::collection::vec(
+            prop_oneof![19 => act().prop_map(|act| vec![act]), 1 => speaks()],
+            1..60,
+        ),
     )| {
+        let acts = acts.concat();
         let followed = follow(size, &acts).map(drop);
         prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
     });
