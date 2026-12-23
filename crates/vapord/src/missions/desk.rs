@@ -201,9 +201,14 @@ impl Desk {
         self.group(&db, clock)?;
         let mut tasks = Vec::new();
         let mut sessions = Vec::new();
-        for managed in db.managed_missions()? {
-            let Some(known) = self.know(managed, clock) else {
-                continue;
+        let mut problems = BTreeMap::new();
+        for managed in db.managed_with_problems(&mut problems)? {
+            let known = match self.try_know(managed, clock) {
+                Ok(known) => known,
+                Err((id, why)) => {
+                    problems.insert(id, why.into());
+                    continue;
+                }
             };
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
@@ -214,6 +219,14 @@ impl Desk {
                 folder: (known.managed.mission.folder.clone(), known.seen.folder),
             }));
             tasks.extend(self.left(&known.manager));
+        }
+        for id in problems.keys() {
+            self.follow(id, None);
+        }
+        match db.mission_read_warnings(&self.state.host_id().0, clock.now, &problems) {
+            Ok(true) => crate::home::touch(&self.state),
+            Ok(false) => {}
+            Err(why) => eprintln!("vapord: can't update mission warnings: {why}"),
         }
         tasks.extend(lock(&self.leavings).drain(..).map(Task::Clear));
         lock(&self.eyes).keep(&sessions);
@@ -359,11 +372,15 @@ impl Desk {
 
     /// Reads a mission's manager, and sees what is around it.
     fn know(&self, managed: Managed, clock: Clock) -> Option<Known> {
+        self.try_know(managed, clock)
+            .inspect_err(|(id, _)| self.follow(id, None))
+            .ok()
+    }
+
+    fn try_know(&self, managed: Managed, clock: Clock) -> Result<Known, (String, &'static str)> {
         let mission = &managed.mission;
-        let Ok(mut manager) = super::keep::manager(&self.state, &managed, clock.now) else {
-            self.follow(&mission.id, None);
-            return None;
-        };
+        let mut manager = super::keep::manager(&self.state, &managed, clock.now)
+            .map_err(|why| (mission.id.clone(), why))?;
         let active = mission.status == Status::Active;
         let mut sessions = self.sessions(mission.chat.as_deref(), &manager, clock);
         let folder = self.folders(mission, &mut sessions, clock);
@@ -400,7 +417,7 @@ impl Desk {
                 }
             }
         }
-        Some(Known {
+        Ok(Known {
             managed,
             manager,
             seen,
