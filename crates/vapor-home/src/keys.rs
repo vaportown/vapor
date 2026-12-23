@@ -48,16 +48,14 @@ const LONGEST_SEQUENCE: usize = 64 * 1024;
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const KITTY_ESC: &[u8] = b"\x1b[27u";
-pub(crate) const ASK_STATUS: &[u8] = b"\x1b[5n";
-const STATUS_OK: &[u8] = b"\x1b[0n";
 
 #[derive(Debug, Default)]
 pub struct Parser {
     /// The start of a sequence that hasn't ended.
     part: Vec<u8>,
     paste: Option<Vec<u8>>,
-    /// Where the terminal's reply would begin if no more input was pending.
-    status_at: Option<usize>,
+    /// A marker and the number of its bytes seen before the timeout.
+    late: Option<(&'static [u8], usize)>,
 }
 
 /// What the start of the bytes turned out to be.
@@ -73,17 +71,17 @@ enum Step {
 impl Parser {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
         self.part.extend_from_slice(bytes);
-        if let Some(at) = self.status_at {
-            let next = &self.part[at..];
-            if next.len() < STATUS_OK.len() && STATUS_OK.starts_with(next) {
+        if let Some((marker, seen)) = self.late {
+            let rest = &marker[seen..];
+            if self.part.len() < rest.len() && rest.starts_with(&self.part) {
                 return;
             }
-            self.status_at = None;
-            if next.starts_with(STATUS_OK) {
-                let rest = self.part.split_off(at + STATUS_OK.len());
-                self.part.truncate(at);
-                self.settle(out);
-                self.part = rest;
+            self.late = None;
+            if self.part.starts_with(rest) {
+                self.part.drain(..rest.len());
+                if marker == PASTE_START {
+                    self.paste = Some(Vec::new());
+                }
             }
         }
         let mut bytes = std::mem::take(&mut self.part);
@@ -134,9 +132,9 @@ impl Parser {
         }
     }
 
-    /// Something began that hasn't ended. A status reply needs no further timer.
+    /// Something began that hasn't ended. Call [`Parser::settle`] when nothing follows.
     pub fn waiting(&self) -> bool {
-        self.status_at.is_none() && (!self.part.is_empty() || self.pasting())
+        !self.part.is_empty() || self.pasting()
     }
 
     /// Pasted text is still arriving, which may take longer than one key.
@@ -147,26 +145,26 @@ impl Parser {
     /// Escape in a block of pasted text belongs to the text. Only a separate key can
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
-        (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
+        self.late.is_some()
+            || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
             || (self.part.len() > 1 && PASTE_START.starts_with(&self.part))
-    }
-
-    /// Silence alone can't distinguish Esc from the first byte of a paste. The terminal
-    /// queues its status reply behind the bytes it already sent. Only a reply that
-    /// comes next can confirm an interruption. Without a reply, keep the prefix.
-    pub(crate) fn idle(&mut self, out: &mut Vec<Input>) -> bool {
-        if self.pasting() || (!self.part.is_empty() && PASTE_START.starts_with(&self.part)) {
-            self.status_at = Some(self.part.len());
-            true
-        } else {
-            self.settle(out);
-            false
-        }
     }
 
     /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
-        self.status_at = None;
+        if self.late.take().is_some() {
+            // The next keys looked like the rest of the marker but never finished it.
+            self.feed(&[], out);
+            return;
+        }
+        let marker = if self.pasting() {
+            PASTE_END
+        } else {
+            PASTE_START
+        };
+        if !self.part.is_empty() && marker.starts_with(&self.part) {
+            self.late = Some((marker, self.part.len()));
+        }
         if self.pasting() {
             self.part.clear();
             self.end_paste(out);
@@ -534,35 +532,34 @@ mod tests {
     }
 
     #[test]
-    fn even_a_pause_after_every_byte_keeps_the_whole_paste_together() {
+    fn a_split_closing_marker_can_follow_a_separate_escape() {
         let (mut parser, mut out) = (Parser::default(), Vec::new());
-        for byte in "\x1b[200~one\r\n鍵\x1b[31m\rtwo\x1b[201~".bytes() {
+        parser.feed(b"\x1b[200~one\r\ntwo", &mut out);
+        for &byte in PASTE_END {
             parser.feed(&[byte], &mut out);
-            if parser.waiting() {
-                parser.idle(&mut out);
+            if parser.waiting() && !parser.wait_for_paste(&[byte]) {
+                parser.settle(&mut out);
             }
         }
-        assert_eq!(out, [Input::Paste("one\n鍵[31m\ntwo".into())]);
+        parser.feed(b"z", &mut out);
+        assert_eq!(
+            out,
+            [Input::Paste("one\ntwo".into()), pressed(Code::Char('z'), 0)]
+        );
     }
 
     #[test]
-    fn a_status_reply_can_itself_be_split() {
-        for (start, expected) in [
-            (&b"\x1b"[..], vec![pressed(Code::Esc, 0)]),
-            (b"\x1b[", vec![]),
-            (b"\x1b[200~draft", vec![Input::Paste("draft".into())]),
-        ] {
-            let (mut parser, mut out) = (Parser::default(), Vec::new());
-            parser.feed(start, &mut out);
-            assert!(parser.idle(&mut out));
-            for b in b"\x1b[0" {
-                parser.feed(&[*b], &mut out);
-                assert!(out.is_empty());
-            }
-            parser.feed(b"nz", &mut out);
-            assert_eq!(out.pop(), Some(pressed(Code::Char('z'), 0)));
-            assert_eq!(out, expected);
-        }
+    fn a_cut_marker_never_waits_forever_for_the_terminal() {
+        let (mut parser, mut out) = (Parser::default(), Vec::new());
+        parser.feed(b"\x1b[", &mut out);
+        assert!(parser.wait_for_paste(b"\x1b["));
+        parser.settle(&mut out);
+        assert!(!parser.waiting());
+        assert!(out.is_empty());
+        parser.feed(b"2", &mut out);
+        parser.settle(&mut out);
+        assert_eq!(out, [pressed(Code::Char('2'), 0)]);
+        assert!(!parser.waiting());
     }
 
     #[test]
