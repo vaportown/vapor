@@ -392,7 +392,7 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
         ];
         (left, vec![state(mission, cx).cells(STATE).ends()])
     };
-    fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
+    fit::table(missions.iter().map(row).collect(), cx.width)
 }
 
 /// The first of two rows: the title, and what the mission does. That has shorter words before

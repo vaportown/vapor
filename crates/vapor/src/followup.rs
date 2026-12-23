@@ -182,7 +182,11 @@ enum PasteStep {
 /// Words that Vapor typed, and since when all of them have stood in the editor.
 struct Typed {
     line: String,
+    /// The person has pressed a key since when this isn't the newest number.
+    selection_generation: u64,
     since: Option<Instant>,
+    /// Whether the client has drawn them at all.
+    drawn: bool,
 }
 
 struct PendingPaste {
@@ -225,6 +229,16 @@ pub(crate) struct AutoFollowup {
 }
 
 impl AutoFollowup {
+    /// Vapor typed `line`, a retry or a follow-up, and it still needs its Enter.
+    pub(crate) fn watch(&mut self, line: &str, selection_generation: u64) {
+        self.typed = Some(Typed {
+            line: line.to_owned(),
+            selection_generation,
+            since: None,
+            drawn: false,
+        });
+    }
+
     /// Whether all of the words that Vapor typed have waited in the editor for a while.
     pub(crate) fn text_waits(&self, now: Instant) -> bool {
         (self.typed.as_ref())
@@ -522,6 +536,27 @@ impl AutoFollowup {
             screen_epoch,
         } = frame;
 
+        // The screen says whether the client has taken the words, whatever became of the retry
+        // or the follow-up. A person who types has seen them.
+        self.typed
+            .take_if(|typed| typed.selection_generation != selection_generation);
+        if let Some(typed) = &mut self.typed {
+            if seen.working {
+                typed.since = None;
+            } else if screen_settled && draft_shown(&typed.line) {
+                typed.since.get_or_insert(seen.now);
+                typed.drawn = true;
+            } else if screen_settled {
+                typed.since = None;
+                if seen.at_empty_prompt && typed.drawn {
+                    self.typed = None;
+                }
+            }
+        }
+        let stands = screen_settled
+            && (self.typed.as_ref().zip(self.pending_paste.as_ref()))
+                .is_some_and(|(typed, paste)| typed.since.is_some() && typed.line == paste.line);
+
         if !self.enabled {
             return FollowupAction::Nothing;
         }
@@ -541,26 +576,6 @@ impl AutoFollowup {
             }
             Some(_) => false,
         };
-
-        // The screen says whether the client has taken the words, whatever became of the
-        // follow-up. A person who types has seen them.
-        if person_intervened {
-            self.typed = None;
-        }
-        if let Some(typed) = &mut self.typed {
-            if seen.working {
-                typed.since = None;
-            } else if screen_settled && draft_shown(&typed.line) {
-                typed.since.get_or_insert(seen.now);
-            } else if screen_settled {
-                typed.since = None;
-                if seen.at_empty_prompt && self.pending_paste.is_none() {
-                    self.typed = None;
-                }
-            }
-        }
-        let stands =
-            screen_settled && (self.typed.as_ref()).is_some_and(|typed| typed.since.is_some());
 
         if !policy.enabled {
             self.policy_changed(seen.now_ms);
@@ -823,10 +838,7 @@ impl AutoFollowup {
             self.consecutive = self.consecutive.saturating_add(1);
             self.last_followup_ms = Some(seen.now_ms);
             self.human_typed_idle = false;
-            self.typed = Some(Typed {
-                line: line.clone(),
-                since: None,
-            });
+            self.watch(&line, selection_generation);
             self.pending_paste = Some(PendingPaste {
                 line: line.clone(),
                 transcript,

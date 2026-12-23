@@ -748,6 +748,35 @@ async fn another_model_stands_in_while_the_default_has_no_room() {
     assert_eq!(instead(), None);
 }
 
+// [prompt.default] [usage.same-files]
+#[tokio::test]
+async fn a_separate_login_never_stands_in_for_the_default() {
+    let place = Place::new();
+    let state = &place.1;
+    let now = DaemonState::now_secs();
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("codex:home", "astra", "gpt-6.3-astra"),
+        ("codex:work", "astra", "gpt-6.3-astra"),
+    ]);
+    let late = now + 90 * 3_600;
+    place.week("claude:a", BasisPoints::FULL, late).await;
+    let (codex, half) = (ProviderKind::Codex, BasisPoints(5_000));
+    place.week_for("codex:home", codex, half, late).await;
+    place
+        .week_for("codex:work", codex, half, now + 3 * 3_600)
+        .await;
+    let takes_it = || board(state).1.instead?.choice.login;
+    assert_eq!(takes_it().as_deref(), Some("codex:work"));
+    // Nobody chose Codex, so it doesn't matter that it has no other login in the end.
+    for (id, next) in [("codex:work", Some("codex:home")), ("codex:home", None)] {
+        let id = AccountId(id.into());
+        let separate = vapor_proto::Sharing::Separate;
+        state.set_sharing(&id, separate).await.unwrap();
+        assert_eq!(takes_it().as_deref(), next);
+    }
+}
+
 // [prompt.default]
 #[tokio::test]
 async fn fable_is_the_default_only_where_nothing_else_is_there() {

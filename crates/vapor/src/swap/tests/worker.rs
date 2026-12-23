@@ -223,9 +223,11 @@ fn a_worker_opens_again_on_a_subscription_that_came_later() {
     assert_eq!(opens(&plan, &["codex:plan"], true), "codex:paid");
     let mut out = plan.clone();
     out.readiness = AccountReadiness::SignedOut;
+    let mut separate = plan.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
     let mut elsewhere = login("claude:plan", Some(0));
     elsewhere.provider = ProviderKind::Claude;
-    for other in [out, elsewhere, login("codex:small", Some(0))] {
+    for other in [out, separate, elsewhere, login("codex:small", Some(0))] {
         assert_eq!(opens(&other, &[], true), "codex:paid");
     }
 }

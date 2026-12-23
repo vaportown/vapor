@@ -18,8 +18,8 @@ use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::order::{self, Offered, Step};
 use vapor_core::ranking::{
-    RESERVE, RESERVE_ENDS_SECS, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess,
-    per_token, rank_key,
+    RESERVE, RESERVE_ENDS_SECS, for_new_work, kept_apart, leaves_reserve, lifts_at,
+    limit_is_a_guess, per_token, rank_key,
 };
 use vapor_core::strength::{self, Fit};
 use vapor_core::usage_outlook::clock;
@@ -268,13 +268,14 @@ impl Shelf {
                 && !per_token(login);
             fits.then_some(found.runs)
         };
-        let able = self.logins.iter();
+        let mut kinds = self.logins.iter().map(|login| login.provider);
+        let home = kinds.find(|kind| model_cache::client(*kind) == wish.family.client())?;
+        let is_apart = kept_apart(&self.logins, None, home, state.host_id(), &[]);
+        let able = self.logins.iter().filter(|login| !is_apart(login));
         let able: Vec<_> = able.filter_map(|l| Some((l, runs(l)?))).collect();
         let logins = able.iter();
         let logins = logins.map(|(login, runs)| describe(login, Some(runs.family), self.now));
         let logins: Vec<_> = logins.collect();
-        let mut kinds = self.logins.iter().map(|login| login.provider);
-        let home = kinds.find(|kind| model_cache::client(*kind) == wish.family.client())?;
         let session = order::Session {
             login: AccountId(String::new()),
             client: home,

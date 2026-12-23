@@ -302,6 +302,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let could = |login: &AccountRecord| {
             let pin = login.pinned_host.as_ref();
             login.provider == own.provider
+                && login.takes_session_from(Some(own))
                 && pin.is_none_or(|pin| pin == &self.config.host_id)
                 && !tried.contains(&login.id)
                 && !ranking::per_token(login)
