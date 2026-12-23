@@ -652,7 +652,7 @@ fn body<T: serde::de::DeserializeOwned>(
 fn on_this_host(rule: HostRule) -> Result<(), Refused> {
     match rule {
         HostRule::Loopback(_) | HostRule::Socket => Ok(()),
-        HostRule::Remote => Err(refuse(
+        HostRule::Remote | HostRule::Relay => Err(refuse(
             StatusCode::FORBIDDEN,
             "notifications change only through a request made on this host",
         )),

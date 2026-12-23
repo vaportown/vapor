@@ -56,7 +56,6 @@ pub mod codex;
 pub mod command_output;
 #[cfg(not(unix))]
 pub mod console;
-pub mod embedding_power;
 pub mod host;
 pub mod import_file;
 pub mod keep_awake;
