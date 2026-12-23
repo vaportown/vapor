@@ -148,19 +148,6 @@ pub fn load_preferences(home: &Path) -> Result<MissionRoutingPreferences, String
     MissionRoutingPreferences::parse(&bytes)
 }
 
-pub fn save_preferences(home: &Path, prefs: &MissionRoutingPreferences) -> Result<(), String> {
-    write_preferences(home, None, prefs).map(|_| ())
-}
-
-pub fn save_reviewed_preferences(
-    home: &Path,
-    expected: &MissionRoutingPreferences,
-    prefs: &MissionRoutingPreferences,
-) -> Result<bool, String> {
-    expected.validate()?;
-    write_preferences(home, Some(expected), prefs)
-}
-
 struct PreferenceLock(File);
 
 impl PreferenceLock {
@@ -181,11 +168,13 @@ impl Drop for PreferenceLock {
     }
 }
 
-fn write_preferences(
+/// Saves the edited orders, unless another client changed them since `expected` was read.
+pub fn save_reviewed_preferences(
     home: &Path,
-    expected: Option<&MissionRoutingPreferences>,
+    expected: &MissionRoutingPreferences,
     prefs: &MissionRoutingPreferences,
 ) -> Result<bool, String> {
+    expected.validate()?;
     prefs.validate()?;
     let path = preference_path(home);
     if path.is_symlink() {
@@ -193,12 +182,10 @@ fn write_preferences(
     }
     let dir = path.parent().expect("preferences directory");
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    // Take the same lock in both writers. The preference file itself is
-    // replaced by rename, so a lock on that inode would not protect a retry.
+    // The preference file itself is replaced by rename, so a lock on that inode would not
+    // protect a retry.
     let _lock = PreferenceLock::acquire(dir)?;
-    if let Some(expected) = expected
-        && load_preferences(home)? != *expected
-    {
+    if load_preferences(home)? != *expected {
         return Ok(false);
     }
     let tmp = dir.join(format!(".mission-routing-{:032x}", rand::random::<u128>()));
