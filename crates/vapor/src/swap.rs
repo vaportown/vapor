@@ -6626,11 +6626,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .for_trusted(trusted.flatten())
     }
 
-    /// Which of the repositories around the session's folder the person trusts on a login of
-    /// this client, as the client itself keeps it. Nothing comes if they said no to one of
-    /// them or to the folder, or if nobody can tell. Nothing comes either if the session moved
-    /// to a folder that they trust nowhere. The logins and their records are read on a thread
-    /// of their own. `None` when there is nothing to look up.
+    /// Which of the repositories around the session's folder the person trusts on a login, as
+    /// its client keeps it. A yes to one client counts for the others, because they all ask
+    /// about the same files. Nothing comes if the person told this client no, about one of them
+    /// or about the folder, or if nobody can tell. Nothing comes either if the session moved to
+    /// a folder that they trust nowhere. The logins and their records are read on a thread of
+    /// their own. `None` when there is nothing to look up.
     fn trusted_elsewhere(
         &self,
         provider: ProviderKind,
@@ -6657,26 +6658,31 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(_) if provider == ProviderKind::Codex => return,
                 Err(_) => Vec::new(),
             };
-            // `None` is the folder that the client finds by itself.
-            let mut folders: Vec<Option<PathBuf>> = logins
-                .iter()
-                .filter(|login| login.provider == provider)
-                .map(|login| login.config_dir.as_deref().filter(|dir| !dir.is_empty()))
-                .map(|dir| dir.map(PathBuf::from))
-                .collect();
-            folders.push(None);
-            folders.sort();
-            folders.dedup();
             let home = vapor_os::paths::local_client_home();
-            if let Some(roots) = vapor_providers::folder_trust::trusted(
-                provider,
-                &folders,
-                home.as_deref(),
-                &own,
-                &roots,
-            ) && !(needs_one && roots.is_empty())
-            {
-                let _ = found.send(roots);
+            let on_logins_of = |client| {
+                // `None` is the folder that the client finds by itself.
+                let mut folders: Vec<Option<PathBuf>> = logins
+                    .iter()
+                    .filter(|login| login.provider == client)
+                    .map(|login| login.config_dir.as_deref().filter(|dir| !dir.is_empty()))
+                    .map(|dir| dir.map(PathBuf::from))
+                    .collect();
+                folders.push(None);
+                folders.sort();
+                folders.dedup();
+                let home = home.as_deref();
+                vapor_providers::folder_trust::trusted(client, &folders, home, &own, &roots)
+            };
+            let Some(mut trusted) = on_logins_of(provider) else {
+                return;
+            };
+            for other in [ProviderKind::Claude, ProviderKind::Codex] {
+                if other != provider {
+                    trusted.extend(on_logins_of(other).into_iter().flatten());
+                }
+            }
+            if !(needs_one && trusted.is_empty()) {
+                let _ = found.send(trusted);
             }
         });
         Some(trusted)
@@ -9015,8 +9021,8 @@ struct SessionFolders {
     folders: Vec<String>,
     /// The folder once more, for a client that calls it a repository.
     roots: Vec<String>,
-    /// Repositories around it. An answer needs a login of the same client that trusts the
-    /// root. Work in the folder is no reason: a client also works after a person's no.
+    /// Repositories around it. An answer needs a login that trusts the root. Work in the folder
+    /// is no reason: a client also works after a person's no.
     other_roots: Vec<String>,
     /// `/cd`, a worktree, or a conversation from elsewhere took the session here. An answer
     /// needs a login that trusts the folder too, unless the first one is the repository around
@@ -13004,82 +13010,37 @@ mod tests {
         let [yes, no] = [true, false];
         let [repo, tree, below, other] = [&repo, &tree, &below, &other].map(PathBuf::as_path);
         let mut wrong = Vec::new();
-        for (client, first, works_in, root, said, answers) in [
+        for (client, [first, works_in], said, answers) in [
             // The person started it here, so nobody has to look.
-            (Codex, repo, repo, None, vec![], true),
-            (Codex, repo, tree, Some(repo), vec![], true),
+            (Codex, [repo, repo], vec![], true),
+            (Codex, [repo, tree], vec![], true),
             // The first client asked about the repository around it.
-            (
-                Codex,
-                tree,
-                tree,
-                Some(repo),
-                vec![(Claude, repo, yes)],
-                true,
-            ),
-            (
-                Codex,
-                below,
-                below,
-                Some(repo),
-                vec![(Claude, repo, yes)],
-                true,
-            ),
-            (
-                Claude,
-                tree,
-                tree,
-                Some(repo),
-                vec![(Codex, repo, yes)],
-                true,
-            ),
+            (Codex, [tree, tree], vec![(Claude, repo, yes)], true),
+            (Codex, [below, below], vec![(Claude, repo, yes)], true),
+            (Claude, [tree, tree], vec![(Codex, repo, yes)], true),
             // The session moved there in the first client.
-            (Codex, repo, other, None, vec![(Claude, other, yes)], true),
-            (
-                Antigravity,
-                repo,
-                other,
-                None,
-                vec![(Claude, other, yes)],
-                true,
-            ),
+            (Codex, [repo, other], vec![(Claude, other, yes)], true),
+            (Antigravity, [repo, other], vec![(Claude, other, yes)], true),
             // Nobody said yes about it.
-            (Codex, tree, tree, Some(repo), vec![], false),
-            (
-                Codex,
-                tree,
-                tree,
-                Some(repo),
-                vec![(Claude, tree, yes)],
-                false,
-            ),
-            (
-                Claude,
-                tree,
-                tree,
-                Some(repo),
-                vec![(Codex, repo, no)],
-                false,
-            ),
+            (Codex, [tree, tree], vec![], false),
+            (Codex, [tree, tree], vec![(Claude, tree, yes)], false),
+            (Claude, [tree, tree], vec![(Codex, repo, no)], false),
             // A no to the client that asks counts more than a yes to the other one.
             (
                 Codex,
-                repo,
-                repo,
-                None,
+                [repo, repo],
                 vec![(Claude, repo, yes), (Codex, repo, no)],
                 false,
             ),
             (
                 Codex,
-                tree,
-                tree,
-                Some(repo),
+                [tree, tree],
                 vec![(Claude, repo, yes), (Codex, repo, no)],
                 false,
             ),
         ] {
-            let found = answers_for(client, [first, works_in], root, &said);
+            let around = [tree, below].contains(&works_in).then_some(repo);
+            let found = answers_for(client, [first, works_in], around, &said);
             if found.0 != answers {
                 wrong.push((client, first, works_in, said, found));
             }
