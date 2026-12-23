@@ -29,9 +29,7 @@ pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line 
         }
         SessionState::Working => now(session, live, home),
         SessionState::Done | SessionState::Closed => {
-            // A pull request goes on, or ends, after the session has stopped.
-            let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
-            let mut left: Vec<_> = pulls.flat_map(|live| told(live, 0)).collect();
+            let mut left = pulls(live);
             if !session.summary.is_empty() {
                 left.push(words(&session.summary));
             }
@@ -44,6 +42,24 @@ pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line 
         left
     };
     fit::line(left, right, width)
+}
+
+/// The same in a tile, which has another row for the summary. So the summary keeps its place
+/// while the words above it change.
+pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> {
+    let live = home.live(&session.id);
+    let (left, right) = match session.state {
+        SessionState::Working => now(session, live, home),
+        SessionState::Done | SessionState::Closed => (pulls(live), Vec::new()),
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => return None,
+    };
+    (!left.is_empty()).then(|| fit::line(left, right, width))
+}
+
+/// A pull request goes on, or ends, after the session has stopped.
+fn pulls(live: &[Live]) -> Vec<Token> {
+    let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
+    pulls.flat_map(|live| told(live, 0)).collect()
 }
 
 /// What the client and the daemon say now. A change of the session itself stands alone.
