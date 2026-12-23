@@ -753,7 +753,7 @@ fn a_menu_that_gets_a_name_stays_one_wait() {
         said,
         [
             "Waiting for your answer",
-            "Asking whether to work in this folder",
+            "Trust the folder /tmp/vapor-fixture/project? Files here can run code without asking.",
             "Waiting for your answer"
         ]
     );
