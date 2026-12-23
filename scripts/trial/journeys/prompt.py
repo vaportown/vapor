@@ -16,7 +16,7 @@ def board(home):
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "Claude Opus high")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "Claude Opus max")  # The choice of the last one was for that one alone.
         me.key("tab")
         me.sees("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder")
         me.picture(f"board-{client}")

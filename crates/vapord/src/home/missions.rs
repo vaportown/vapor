@@ -279,6 +279,7 @@ pub(crate) async fn start(
             let choice = Choice {
                 target: Target::Mission,
                 effort: None,
+                ultra: false,
                 folder: Some(new.folder),
             };
             models::started(&daemon, &choice);
@@ -425,7 +426,8 @@ pub(crate) async fn fresh_chat(
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),
         family: usual_model(state, &mission.models),
-        effort: models::choices(state).default.effort,
+        effort: None,
+        ultra: false,
         folder: mission.folder,
         mission: Some((mission.id, Role::Chat)),
     };
