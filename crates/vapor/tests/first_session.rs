@@ -193,14 +193,19 @@ impl Daemon {
 
     fn state(&self) -> wire::Home {
         let logins = self.home.logins();
-        let Some((id, name, _)) = logins.first() else {
-            return sample::first_run();
+        let mut state = if logins.is_empty() {
+            sample::first_run()
+        } else {
+            sample::quiet()
         };
-        let mut state = sample::quiet();
+        // The daemon knows it before the screen opens, also while there is no login.
+        state.choices.typed.clone_from(&self.typed.lock().unwrap());
+        let Some((id, name, _)) = logins.first() else {
+            return state;
+        };
         state.usage.logins.retain(|l| l.client == Client::Claude);
         state.usage.logins.truncate(1);
         (state.usage.logins[0].id, state.usage.logins[0].name) = (id.clone(), name.clone());
-        state.choices.typed.clone_from(&self.typed.lock().unwrap());
         let session = |_| Session {
             id: "first".into(),
             title: PROMPT.into(),
