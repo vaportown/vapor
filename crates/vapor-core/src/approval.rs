@@ -2421,9 +2421,9 @@ fn scan_segments(command: &str) -> Vec<Cow<'_, str>> {
     out
 }
 
-/// Words of one command, with quotes removed.
+/// Words of one command, with quotes removed and redirects on their own.
 fn words(segment: &str) -> Vec<String> {
-    if !segment.contains(['\'', '"', '\\']) {
+    if !segment.contains(['\'', '"', '\\', '<', '>']) {
         return segment.split_whitespace().map(str::to_owned).collect();
     }
     scan_words(segment)
@@ -2452,6 +2452,23 @@ fn scan_words(segment: &str) -> Vec<String> {
             None if ch == '\'' || ch == '"' => {
                 quote = Some(ch);
                 any = true;
+            }
+            // No space is required before a redirect. Keep the option in
+            // `--force>log`, and keep operators like `2>&1`, `&>` and `>>` intact.
+            None if matches!(ch, '<' | '>')
+                && !current.ends_with(['<', '>'])
+                && !current.bytes().all(|b| b.is_ascii_digit() || b == b'&') =>
+            {
+                let both = ch == '>' && current.ends_with('&');
+                if both {
+                    current.pop();
+                }
+                out.push(std::mem::take(&mut current));
+                if both {
+                    current.push('&');
+                }
+                current.push(ch);
+                any = false;
             }
             None if ch.is_whitespace() => {
                 if any || !current.is_empty() {
@@ -3018,6 +3035,16 @@ mod tests {
                 vec!["cat"],
                 vec![(false, "a"), (false, "b"), (true, "c")],
             ),
+            (
+                "git>out push origin main>>log 2>&1",
+                vec!["git", "push", "origin", "main"],
+                vec![(false, "out"), (false, "log")],
+            ),
+            (
+                r#"echo "a>b" 'c<d' e\>f<in"#,
+                vec!["echo", "a>b", "c<d", "e>f"],
+                vec![(true, "in")],
+            ),
             ("cat < >next 2>", vec!["cat"], vec![(true, ">next")]),
         ] {
             let (command, redirects) = split_redirects(words(line));
@@ -3167,6 +3194,7 @@ mod tests {
             "git push origin feature/x",
             "git push",
             "git push origin main",
+            "git push origin main>log",
             "git push origin HEAD:main",
             "git push --follow-tags origin feature/x",
             "git push origin :",
@@ -3638,6 +3666,12 @@ mod tests {
             for command in [
                 "git push -f",
                 "git push --force-with-lease",
+                "git push origin topic --force>log",
+                "git push --force-with-lease>>log origin topic",
+                "git>log push origin +topic",
+                "git push<in origin :refs/tags/v1",
+                "git push&>log -f origin topic",
+                "git tag --delete>log v1",
                 "git push --force-with-lease origin feature/x",
                 "git push origin HEAD:feature/x --force-with-lease=feature/x:abc",
                 "git push -uf origin feature/x",
