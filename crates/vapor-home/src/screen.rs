@@ -180,6 +180,7 @@ impl Screen {
             frame: Frame {
                 margins: Margins::of(80),
                 rows: Vec::new(),
+                thumb: 0..0,
             },
             targets: Targets::default(),
             stale: true,

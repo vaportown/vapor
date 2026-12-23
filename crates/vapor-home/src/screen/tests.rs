@@ -291,7 +291,7 @@ impl Stage {
             .grid
             .text()
             .lines()
-            .map(str::to_owned)
+            .map(|row| row.trim_end_matches('▕').trim_end().to_owned())
             .collect()
     }
 
