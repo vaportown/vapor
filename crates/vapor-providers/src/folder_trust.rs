@@ -335,6 +335,7 @@ mod tests {
     }
 
     /// The login that a session moves to knows nothing of what the person said on another.
+    // [approvals.judge]
     #[test]
     fn a_no_on_one_codex_login_counts_on_all() {
         let (_dir, at) = place("no");

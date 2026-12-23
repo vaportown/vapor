@@ -642,7 +642,7 @@ fn only_login_weeks_with_a_reading_before_reset_count() {
     );
 }
 
-// [usage.history]
+// [usage.actions]
 #[test]
 fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
     let mut home = busy();

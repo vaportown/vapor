@@ -1004,6 +1004,9 @@ exec perl -e '
         assert_eq!(input_flags(), original);
         // Bracketed paste was the client's; the new copy turned it off on exit.
         wait_for("\x1b[?2004l", 0);
+        // The new copy takes over a session at rest, so its pane never shows work for that.
+        let works = vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "Running on Work");
+        assert_eq!(shown().matches(&works).count(), 1, "{:?}", shown());
         // The new copy printed nothing of its own startup.
         assert_eq!(
             shown().matches("\nvapor: ").count() + usize::from(shown().starts_with("vapor: ")),
@@ -8901,6 +8904,61 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         assert_eq!(person.join().unwrap(), ids);
     }
 
+    /// Home starts Codex with a prompt. The client opens its record a moment later, and nobody
+    /// presses Enter. The regular look comes only after 15 seconds.
+    fn real_pty_a_codex_session_knows_its_conversation_after_a_few_seconds() {
+        const ID: &str = "0f8e6c1a-aaaa-4bbb-8ccc-000000000001";
+        let dir = unique_temp_dir("codex-names");
+        let cwd = dir.to_string_lossy().into_owned();
+        let meta = serde_json::json!({"type": "session_meta", "payload":
+            {"id": ID, "cwd": cwd, "source": "cli", "model_provider": "openai"}});
+        fs::write(dir.join("row"), format!("{meta}\n")).unwrap();
+        let client = dir.join("client.sh");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\nsleep 1\nday=\"$CODEX_HOME/sessions/2026/12/22\"\n\
+                 mkdir -p \"$day\"\nexec 3>>\"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl\"\ncat row >&3\n\
+                 cat '{}'\nIFS= read -r line\n[ \"$line\" = bye ] || exit 4\n",
+                frame_file(&dir, "idle", samples::CODEX_IDLE)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let profile = dir.join("a");
+        fs::create_dir_all(&profile).unwrap();
+        let mut login = make_claude_account("codex:a", "A", &profile);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.extra_args = vec!["Fix the pricing table on phones".into()];
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (tx, typed) = mpsc::channel();
+        let (tell, told) = mpsc::channel::<Option<String>>();
+        let person = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let id = told.iter().flatten().next().expect("no conversation");
+            tx.send(b"bye\r".to_vec()).unwrap();
+            (id, began.elapsed())
+        });
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                let _ = tell.send(native.map(str::to_owned));
+            })
+            .run_with_writer(screen.clone(), Some(typed))
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+        let (id, took) = person.join().unwrap();
+        assert_eq!(id, ID);
+        assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+
     /// `vapor sessions resume`, "Open" on a closed session, and `vapor rex restore` all start
     /// the client with `--resume`. When Vapor doesn't know the login, the person answers whether
     /// to copy the conversation, and Claude Code goes on in a new one.
@@ -15058,6 +15116,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit,
         real_pty_a_session_follows_the_conversation_that_claude_names,
+        real_pty_a_codex_session_knows_its_conversation_after_a_few_seconds,
         real_pty_a_resumed_session_follows_the_copy_that_the_person_allowed,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,

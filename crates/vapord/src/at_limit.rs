@@ -4,11 +4,15 @@
 //! What only the daemon knows about each login when a session is at its limit: how many sessions
 //! work there, and the free reset that Vapor may claim or is claiming.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use vapor_core::order::FreeReset;
-use vapor_proto::{AccountId, AccountRecord, Lease, PoolSnapshot, ProviderKind, TaskState};
-use vapor_providers::at_limit::Notes;
+use vapor_core::lease::{LeaseSelection, PoolLedger};
+use vapor_core::order::{FreeReset, has_room};
+use vapor_proto::{
+    AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, TaskState,
+};
+use vapor_providers::at_limit::{Notes, describe};
 use vapor_providers::codex_rpc::automatic_claim_blocked;
 
 use crate::auto_claim::unattended_allowed;
@@ -55,6 +59,46 @@ impl DaemonState {
         }
     }
 
+    /// Leases a login of the request's own client, else of another one, and of Antigravity last,
+    /// because one login serves all of its sessions. Of those that can carry one more session
+    /// for a while, the pool takes the one that resets first. After them, each session gets
+    /// about as much as the others. So many sessions don't crowd on one login.
+    pub(crate) fn lease_in_order(
+        &self,
+        ledger: &mut PoolLedger,
+        req: &AcquireLeaseRequest,
+        now: u64,
+        selection: LeaseSelection<'_>,
+    ) -> Option<Lease> {
+        let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
+        let at_work = self.at_work(&leases.cloned().collect::<Vec<_>>());
+        // Below, each place leaves out all other logins. The pool would take that for the
+        // person's choice of a separate login, so this looks at the request as it came.
+        let (apart, rows): (Vec<_>, Vec<_>) = {
+            let is_apart = ledger.kept_apart(req, now);
+            ledger.accounts().partition(|row| is_apart(row))
+        };
+        let apart: Vec<_> = apart.into_iter().map(|row| row.id.clone()).collect();
+        let mut places = BTreeMap::<_, Vec<AccountId>>::new();
+        for row in rows {
+            let mut login = describe(row, None, now);
+            login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
+            let limits = login.five_hour.iter().chain(&login.week);
+            let left = limits.map(|limit| u32::from(limit.used.remaining())).min();
+            let share = left.unwrap_or(0) / (login.at_work + 1);
+            let little = (!has_room(&login, now)).then_some(Reverse(share));
+            let last = row.provider == ProviderKind::Antigravity;
+            let place = (row.provider != req.provider, last, little);
+            places.entry(place).or_default().push(row.id.clone());
+        }
+        places.values().find_map(|place| {
+            let mut only = req.clone();
+            let others = places.values().flatten().filter(|id| !place.contains(id));
+            only.exclude_accounts.extend(others.chain(&apart).cloned());
+            ledger.acquire_with_selection(&only, now, self.policy(), selection)
+        })
+    }
+
     /// The sessions in a turn on each login. One that has just come hasn't said what it does
     /// yet, and it came to work.
     fn at_work(&self, leases: &[Lease]) -> BTreeMap<AccountId, u32> {
@@ -99,6 +143,120 @@ mod tests {
     use super::*;
     use crate::missions::bench::task;
     use vapor_proto::{LeaseToken, ModelTier, SessionId};
+
+    // [limit.switch] [limit.other-client] Many sessions reach a limit at once.
+    #[tokio::test]
+    async fn a_session_goes_where_it_can_work_for_a_while() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        // What is left of the week, and the hours until it resets.
+        let logins = [
+            ("claude:full", 0, 116),
+            ("claude:first", 14, 60),
+            ("claude:next", 40, 70),
+            ("antigravity:local", 94, 74),
+            ("codex:first", 23, 84),
+            ("codex:next", 17, 89),
+            ("codex:last", 30, 90),
+        ];
+        for (id, left, hours) in logins {
+            let week = serde_json::json!({
+                "used": 10_000 - left * 100, "resets_at_secs": now + hours * 3_600,
+                "window_secs": 604_800,
+            });
+            let login = serde_json::json!({
+                "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
+                "readiness": "ready", "active_sessions": 0, "active_frontier_sessions": 0,
+                "supports_images": true,
+                "usage": {
+                    "observed_at_secs": now, "weekly": week, "groups": [],
+                    "earned_reset_available": false,
+                },
+            });
+            let login = serde_json::from_value(login).unwrap();
+            state.ledger().write().await.upsert_account(login);
+        }
+        let mut sessions = 0;
+        let mut go = async |many: usize, out: &[&str]| {
+            let mut went = Vec::new();
+            for _ in 0..many {
+                sessions += 1;
+                let out = out.iter().chain(&["claude:full"]);
+                let request = AcquireLeaseRequest {
+                    session_id: SessionId(format!("session-{sessions}")),
+                    host_id: state.host_id().clone(),
+                    provider: ProviderKind::Claude,
+                    tier: ModelTier::Standard,
+                    exclude_accounts: out.map(|id| AccountId((*id).into())).collect(),
+                    allow_model_fallback: false,
+                    allow_cross_provider: true,
+                    has_queued_images: false,
+                    ttl_secs: 600,
+                };
+                let lease = state.acquire_lease(request).await.unwrap().unwrap();
+                went.push(lease.account_id.0);
+            }
+            went
+        };
+        // Each needs 2.5 points for an hour, and a tenth stays free.
+        assert_eq!(go(2, &[]).await, ["claude:first"; 2]);
+        assert_eq!(go(1, &[]).await, ["claude:next"]);
+        // The own client goes first, also when little is left there.
+        assert_eq!(go(1, &["claude:next"]).await, ["claude:first"]);
+        let claude = ["claude:first", "claude:next"];
+        assert_eq!(go(6, &claude).await, ["codex:first"; 6]);
+        assert_eq!(go(3, &claude).await, ["codex:next"; 3]);
+        assert_eq!(go(8, &claude).await, ["codex:last"; 8]);
+        // Then little is left everywhere, and the next one goes where its share is largest.
+        let shares = ["codex:next", "codex:next", "codex:last", "codex:first"];
+        assert_eq!(go(4, &claude).await, shares);
+        let others = [&claude[..], &shares[1..]].concat();
+        assert_eq!(go(1, &others).await, ["antigravity:local"]);
+    }
+
+    // [usage.same-files]
+    #[tokio::test]
+    async fn a_new_session_stays_off_a_separate_login_that_has_more_room() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = |id: &str, left: u64| -> AccountRecord {
+            let login = serde_json::json!({
+                "id": id, "provider": "claude", "label": id, "readiness": "ready",
+                "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+                "usage": {
+                    "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                    "weekly": {
+                        "used": 10_000 - left * 100, "resets_at_secs": now + 216_000,
+                        "window_secs": 604_800,
+                    },
+                },
+            });
+            serde_json::from_value(login).unwrap()
+        };
+        let mut work = login("claude:work", 90);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        for login in [work, login("claude:home", 3)] {
+            state.ledger().write().await.upsert_account(login);
+        }
+        let goes = async |session: &str, out: &[&str]| {
+            let request = AcquireLeaseRequest {
+                session_id: SessionId(session.into()),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: out.iter().map(|id| AccountId((*id).into())).collect(),
+                allow_model_fallback: false,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 600,
+            };
+            let lease = state.acquire_lease(request).await.unwrap().unwrap();
+            lease.account_id.0
+        };
+        assert_eq!(goes("new", &[]).await, "claude:home");
+        // Whoever leaves out all others means this one.
+        assert_eq!(goes("named", &["claude:home"]).await, "claude:work");
+    }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
     #[tokio::test]

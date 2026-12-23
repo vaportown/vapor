@@ -677,9 +677,10 @@ impl PoolLedger {
         self.grant(req, chosen, now_secs)
     }
 
-    /// A session's live lease says where it runs. Without one it is new, and a request that
-    /// leaves only a separate login names it.
-    fn kept_apart(
+    /// Whether the person keeps a login apart from the session that asks. Its live lease says
+    /// where it runs. Without one it is new, and a request that leaves only a separate login
+    /// names it.
+    pub fn kept_apart(
         &self,
         req: &AcquireLeaseRequest,
         now_secs: u64,

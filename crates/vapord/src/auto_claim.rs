@@ -671,6 +671,7 @@ esac
     }
 
     // models.md, part 4: a full five-hour limit alone never uses a reset up.
+    // [limit.claim]
     #[test]
     fn five_full_hours_alone_use_no_reset_up() {
         let fixture = Fixture::new();
