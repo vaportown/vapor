@@ -1560,7 +1560,23 @@ mod tests {
                 vec![build(), tool(), asked("Test it, too."), tool()],
                 "Build it.\n\nTest it, too.",
             ),
-            // An answer is no end when news of a task wakes the agent up again.
+            // Words are no end when the agent works on, or goes on after a server error.
+            (
+                vec![build(), said(), tool(), asked("Test it, too."), tool()],
+                "Build it.\n\nTest it, too.",
+            ),
+            (
+                vec![
+                    build(),
+                    said(),
+                    failed("Deadline exceeded"),
+                    asked(CONTINUE_PROMPT),
+                    asked("Test it, too."),
+                    tool(),
+                ],
+                "Build it.\n\nTest it, too.",
+            ),
+            // Nor when news of a task wakes the agent up again.
             (vec![build(), tool(), said(), news()], "Build it."),
             (
                 vec![

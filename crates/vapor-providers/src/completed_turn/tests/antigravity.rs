@@ -452,6 +452,17 @@ fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
         assert_eq!(turn.user_prompt.as_deref(), user["content"].as_str());
         assert_eq!(turn.assistant_response, answer["content"]);
     }
+    // The same goes for a request that the person added to before it was done.
+    let more = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":4,"created_at":"2026-12-13T01:00:01Z","content":"Test it, too."});
+    let mut last = answer.clone();
+    last["step_index"] = json!(5);
+    let compact = lines(&[prompt, more.clone(), last.clone()]);
+    assert!(antigravity_completed_turn(&compact, None).is_none());
+    let full = lines(&[user.clone(), more.clone(), last]);
+    let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
+    assert_eq!(turn.user_prompt.as_deref(), more["content"].as_str());
+    assert_eq!(turn.earlier_requests, [user["content"].as_str().unwrap()]);
     let compact = lines(&[user.clone(), result]);
     for (key, value) in [
         ("step_index", json!(1)),

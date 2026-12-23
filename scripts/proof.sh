@@ -23,17 +23,8 @@ without() { # which tests, repairs...
 }
 : > "$out"
 case "$part" in
-  test-providers)
-    without units frame middle middle-count earlier-middle request-middle so-far shortened-request go-on tool-open woken \
-      ended named unread log-paths
-    # Thousands of made-up conversations show what the usual hundred can miss.
-    VAPOR_OFF=many cargo test "${which[@]}" --lib -- the_kept_steps_tell \
-      > "$RUNNER_TEMP/logs/proof-many.log" 2>&1
-    grep -hE '^test .*(ok|FAILED)$|minimal failing|finished in' "$RUNNER_TEMP/logs/proof-many.log" | cut -c1-600 | tee -a "$out" ;;
-  test-vapor)
-    without units frame middle
-    without terminal frame named recap-stays ;;
-  test-vapord) echo "nothing to prove here" | tee -a "$out" ;;
+  test-providers) without units earlier-middle go-on tool-open ;;
+  *) echo "nothing to prove here" | tee -a "$out" ;;
 esac
 # A run like this one must never count as passed.
 exit 1
