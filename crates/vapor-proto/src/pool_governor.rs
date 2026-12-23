@@ -241,16 +241,6 @@ pub struct HealthComparisonReport {
     pub pool_horizon: PoolFuelHorizon,
 }
 
-/// Request payload for `POST /v1/accounts/{id}/health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordHealthSignalRequest {
-    pub kind: HarnessHealthEventKind,
-    #[serde(default)]
-    pub value: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at_secs: Option<u64>,
-}
-
 /// Response payload for `POST /v1/accounts/{id}/activate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchSlotResponse {

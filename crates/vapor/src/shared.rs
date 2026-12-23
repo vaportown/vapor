@@ -124,7 +124,7 @@ where
 
 /// A daemon restart forgets the token a running session started with, and a
 /// child's environment can't change, so ask the wrapper for its newest one first.
-async fn token(client: &VaporClient) -> Result<String, String> {
+pub(crate) async fn token(client: &VaporClient) -> Result<String, String> {
     use crate::client::session_access::{LINK_ENV, for_delivery};
     let endpoint = client.endpoint().filter(|e| e.is_local());
     if let Some(endpoint) = endpoint

@@ -386,26 +386,61 @@ pub(crate) fn record_reset_claimed_by_person(
     state: &DaemonState,
     response: &vapor_proto::ClaimResetResponse,
 ) {
-    if let Some((subject, refs)) = harness_target(&response.account_id.0) {
-        let draft = Draft {
-            event_type: "harness.reset.claimed",
-            subject,
-            refs,
-            time: None,
-            data: serde_json::json!({
-                "by": "person",
-                "source": response.source,
-                "status": response.status,
-            }),
-        };
-        append_drafts(
-            state,
-            vec![draft],
-            Origin::INTERNAL,
-            Some(&state.event_log().deadline()),
-            None,
-        );
-    }
+    let data = serde_json::json!({
+        "by": "person",
+        "source": response.source,
+        "status": response.status,
+    });
+    record_harness(
+        state,
+        "harness.reset.claimed",
+        &response.account_id,
+        None,
+        data,
+    );
+}
+
+/// Records what the person or a session changed about a harness.
+pub(crate) fn record_harness_changed(
+    state: &DaemonState,
+    event_type: &'static str,
+    id: &AccountId,
+    by: &Writer,
+) {
+    let (session, data) = match by {
+        Writer::Person => (None, serde_json::json!({ "by": "person" })),
+        Writer::Wrapper { session } | Writer::Session { session } => (
+            state.task_id_for_session(session),
+            serde_json::json!({ "by": "session", "wrapper_session": session }),
+        ),
+    };
+    record_harness(state, event_type, id, session, data);
+}
+
+/// Records that a harness was removed from the pool.
+pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
+    record_harness(state, "harness.removed", id, None, serde_json::json!({}));
+}
+
+fn record_harness(
+    state: &DaemonState,
+    event_type: &'static str,
+    id: &AccountId,
+    session: Option<String>,
+    data: serde_json::Value,
+) {
+    let Some((subject, refs)) = harness_target(&id.0) else {
+        return;
+    };
+    let draft = Draft {
+        event_type,
+        subject,
+        refs: vapor_events::Refs { session, ..refs },
+        time: None,
+        data,
+    };
+    let deadline = state.event_log().deadline();
+    append_drafts(state, vec![draft], Origin::INTERNAL, Some(&deadline), None);
 }
 
 /// Records a `harness.limit.reset` event for each usage window reset in `marks`.
@@ -421,26 +456,6 @@ pub(crate) fn record_limit_resets(state: &DaemonState, marks: &[vapor_proto::Har
         Some(&state.event_log().deadline()),
         None,
     );
-}
-
-/// Records that a harness was removed from the pool.
-pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
-    if let Some((subject, refs)) = harness_target(&id.0) {
-        let draft = Draft {
-            event_type: "harness.removed",
-            subject,
-            refs,
-            time: None,
-            data: serde_json::json!({}),
-        };
-        append_drafts(
-            state,
-            vec![draft],
-            Origin::INTERNAL,
-            Some(&state.event_log().deadline()),
-            None,
-        );
-    }
 }
 
 /// Compares the harnesses and sessions the daemon loaded with the last state the
