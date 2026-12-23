@@ -365,6 +365,9 @@ pub struct Recent {
     pub seq: u64,
     /// Oldest first, at most [`MOMENTS`]. Empty when the client recorded nothing yet.
     pub moments: Vec<Moment>,
+    /// Older moments may follow soon and stand before these. The preview leaves them room.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

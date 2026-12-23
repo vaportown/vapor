@@ -245,7 +245,6 @@ fn scoped_router(
                 crate::prompt_history::routes()
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
-                    .merge(crate::state::rex_panes::routes())
                     .route("/v1/tasks/{id}/archive", post(archive_selected)),
                 state.clone(),
                 rule,
@@ -1258,7 +1257,7 @@ mod tests {
                 request = request.header(*name, *value);
             }
             let request = request.body(Body::empty()).unwrap();
-            let app = scoped_router(state, None, rule != HostRule::Relay, rule);
+            let app = scoped_router(state, None, true, rule);
             app.oneshot(request).await.unwrap().status()
         }
 
@@ -1293,8 +1292,7 @@ mod tests {
             }
         }
 
-        // Programs still get an answer: directly, through a tunnel, over the socket, and
-        // from the relay agent in this process.
+        // Programs still get an answer: directly, through a tunnel, and over the socket.
         for host in [
             "127.0.0.1:7845",
             "localhost:7845",
@@ -1305,9 +1303,8 @@ mod tests {
             let got = status(here, "GET /v1/snapshot", &[("host", host)]).await;
             assert_eq!(got, StatusCode::OK, "{host}");
         }
-        for rule in [HostRule::Socket, HostRule::Relay] {
-            assert_eq!(status(rule, "GET /v1/snapshot", &[]).await, StatusCode::OK);
-        }
+        let got = status(HostRule::Socket, "GET /v1/snapshot", &[]).await;
+        assert_eq!(got, StatusCode::OK);
     }
 
     #[tokio::test]

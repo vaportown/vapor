@@ -8,14 +8,9 @@ homepage.workspace = true
 repository.workspace = true
 description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
-[features]
-# Requires an explicit local opt-in as well as the actor executor.
-mission-limit-preview = []
-
 [dependencies]
 sha2.workspace = true
 tokio-rustls.workspace = true
-webpki-roots.workspace = true
 base64.workspace = true
 vapor-store.workspace = true
 ring.workspace = true
@@ -32,9 +27,7 @@ vapor-update = { workspace = true }
 axum = { workspace = true, features = ["query"] }
 hyper = { version = "1", features = ["client","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-vapor-app-core = { workspace = true, features = ["native-session"] }
-tokio = { workspace = true,features=["io-std"] }
-tokio-tungstenite = { workspace = true }
+tokio = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }
 tower = { workspace = true }
@@ -51,7 +44,6 @@ vapor-vt.workspace = true
 vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
-vapor-files.workspace = true
 vapor-store = { workspace = true, features = ["test-template"] }
 vapor-os = { workspace = true, features = ["test-store"] }
 rusqlite = "0.41"

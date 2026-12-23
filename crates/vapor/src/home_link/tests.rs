@@ -18,6 +18,7 @@ fn link(at: SocketAddr) -> Daemon {
         reply_within: PATIENCE,
         line_limit: 4096,
         tries: u8::MAX,
+        feed_limit: FeedLimit::default(),
     }
 }
 
@@ -162,6 +163,27 @@ fn the_feed_carries_the_person_token_and_each_event() {
         next(&from),
         FromDaemon::Event(HomeEvent::Change(_))
     ));
+}
+
+#[test]
+fn a_terminal_that_stops_reading_closes_the_busy_feed() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    link(at).listen(into);
+    let (mut socket, ..) = accept(&listener);
+    let body = all() + &change().repeat(100);
+    answer(&mut socket, 200, &body);
+    // Leave both ends open. Only a reader that has stopped will drop its sender.
+    let mut count = 0;
+    while let Ok(message) = from.recv_timeout(PATIENCE) {
+        assert!(matches!(message, FromDaemon::Event(_)));
+        count += 1;
+    }
+    assert!((1..101).contains(&count));
+    assert_eq!(
+        from.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
 }
 
 #[test]

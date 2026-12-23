@@ -23,7 +23,7 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 
 ## What happens without you
 
-The manager is a small program in `vapord`. When a worker finishes, something goes wrong, you answer, or the next check is due, it wakes a model on one of your logins. The model reads the log, each worker's last answer, and the folder. It can't change a file. One turn takes at most ten minutes, and a mission gets at most six an hour.
+The manager is a small program in `vapord`. When a worker finishes, something goes wrong, you answer, or the next check is due, it wakes a model on one of your logins. The model reads the log, each worker's last answer, and the changes on its branch. On Claude Code it can also open files in the folders of the mission and its workers. It can't run a command, change a file, or open a web page, even when a file or a worker asks for that. One turn takes at most ten minutes, and a mission gets at most six an hour.
 
 - A worker that crashes opens again with its conversation. If it crashes a second time before it finishes, the manager decides what to do.
 - In a Git repository, each worker gets a branch of its own and a worktree in `~/.local/state/vapor/worktrees`. Vapor removes the worktree after the work is merged. In any other folder, one worker works at a time.

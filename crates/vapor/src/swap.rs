@@ -1018,9 +1018,6 @@ pub struct RunnerConfig {
     pub host_id: HostId,
     pub cwd: String,
     pub model: Option<String>,
-    /// Nothing sets these two. They go when `rex/recovery/recorder.rs` stops reading them.
-    pub mission_run_id: Option<String>,
-    pub private_mailbox: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch.
@@ -1092,8 +1089,6 @@ impl RunnerConfig {
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
-            mission_run_id: None,
-            private_mailbox: false,
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
@@ -1492,6 +1487,7 @@ impl LivePty {
             program: self.cwd_program.0.clone(),
             cwd: self.cwd.clone(),
             home: self.cwd_program.1.clone(),
+            config_dir: self.account.config_dir.clone(),
             started_at_ms: unix_ms(self.started_at),
             model: self.launch.model.clone(),
             explicit_id: self.launch.explicit_id.clone(),
@@ -1577,7 +1573,6 @@ impl LivePty {
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -1602,7 +1597,6 @@ impl LivePty {
                     .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(&profile)
                             .unwrap_or_default(),
@@ -3540,7 +3534,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         handed: &handover::Handover,
     ) -> Result<(vapor_proto::Lease, LivePty), String> {
-        let account = self.find_account(&handed.account_id)?;
+        // The client runs whether or not Vapor can say which login it has.
+        let account = self
+            .find_account(&handed.account_id)
+            .unwrap_or_else(|_| handed.login());
         self.limited.replace(handed.limited.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
@@ -3563,6 +3560,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The new screen model starts blank. A size change makes the client draw it all.
         pty.force_redraw(self.size.get());
         Ok((handed.lease.clone(), pty))
+    }
+
+    /// This program itself, once Vapor lists the login that it didn't know when it took the
+    /// session over. As it takes the session over again, it finds the client's records.
+    fn login_is_back(&self, login: &AccountRecord) -> Option<PathBuf> {
+        if login.config_dir.as_deref() != Some(handover::UNKNOWN_FOLDER) {
+            return None;
+        }
+        self.find_account(&login.id).ok()?;
+        std::env::current_exe().ok()
     }
 
     fn lease_and_spawn(&self) -> Result<(vapor_proto::Lease, LivePty), String> {
@@ -5035,6 +5042,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     vapor_os::pty_handover::master_fd(active.master.as_ref()),
                     active.child.process_id(),
                 ) && let Some(program) = handover::target(env!("CARGO_PKG_VERSION"))
+                    .or_else(|| self.login_is_back(&active.account))
                     && active.drain_before_key(&mut host_out, self.config.answer_status_query)?
                     && active.output_current()
                 {
