@@ -119,3 +119,32 @@ def free_reset(home):
     home.check(comes(lambda: "100%" in me.text(), 45), "the login has no numbers after the claimed reset, because Claude’s week keeps its end")
     me.picture("claimed")
     home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")
+
+
+@journey("usage.actions", limit=150, new=True)
+def one_sign_in(home):
+    """A sign-in waits for the person while Vapor's service starts again. The same button goes on with it and opens no second one."""
+    home.login("claude")
+    home.begin()
+    home.meter("claude", signed_in=False)
+    home.act(do="login", id="claude:ana-example", act="read_again")
+    me = home.screen()
+
+    def press():
+        me.sees(" ana ", "signed out", within=40)
+        if "Sign in again…" not in me.text():
+            me.tap(" ana ", row=-1)
+        me.tap("Sign in again…")
+        home.front("Paste code here", within=30)
+        return home.app.front_tab()
+    waits = press()
+    home.stop("vapord")
+    me.sees("The daemon isn't running")
+    home.start_daemon()
+    me.misses("The daemon isn't running")
+    home.check(press() == waits, "the second press brought another tab forward")
+    tabs = [name for _, _, tabs in home.app.tree() for _, name, _ in tabs if name.startswith("Sign in to")]
+    home.check(len(tabs) == 1, f"the sign-ins in Rex are {tabs}")
+    home.app.key("enter")
+    home.check(comes(lambda: home.app.front_tab() != waits, 15), "the finished sign-in stays open")
+    me.misses("signed out", within=60)
