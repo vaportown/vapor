@@ -803,6 +803,37 @@ fn a_long_request_stands_beside_its_answers() {
 }
 
 #[test]
+fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
+    let mut home = script();
+    home.needs[0].from = "Rotate the signing keys on every host that uses the old ones, \
+        tell the teams that sign with them, and remove the old keys from the vault afterwards, \
+        together with every copy of them"
+        .into();
+    let queue = entered(&home);
+    let cx = column(40);
+    let list = drawn(queue.lines(&home, &cx));
+    assert_eq!(list.lines().nth(1), Some("   set -eu"));
+    let (width, rows) = cx.beside.unwrap();
+    let at = |now| Cx {
+        rows,
+        now,
+        ..self::cx(width)
+    };
+    let name = key(&home.needs[0]);
+    let lines = queue.preview(&name, &home, &at(NOW));
+    let title = " ◆ Rotate the signing keys on every host that uses the |4m
+   old ones, tell the teams that sign with them, and
+   remove the old keys from the vault afterwards,…
+";
+    assert!(drawn(lines.clone()).starts_with(title));
+    // Someone who answers has seen all of it, and a longer wait moves none of it.
+    assert!(lines[..3].iter().all(|line| line.asks));
+    let later = queue.preview(&name, &home, &at(NOW + 40_000_000));
+    let left = lines[..3].iter().map(|line| &line.left);
+    assert!(left.eq(later[..3].iter().map(|line| &line.left)));
+}
+
+#[test]
 fn the_preview_answers_the_item_that_it_shows() {
     let home = home([keys(), store(), name()]);
     let cx = column(40);

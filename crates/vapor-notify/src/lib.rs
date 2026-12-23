@@ -5,7 +5,7 @@
 //! passes, its lifecycle as one state machine, and the answer rules. `vapor-store` keeps
 //! the rows and `vapord` serves them under `/v2/notifications`.
 //!
-//! A notification is one record with a key, a kind, and a lifecycle. While a record
+//! A notification is one record with a key, a need, and a lifecycle. While a record
 //! is unresolved, its key names no other unresolved record, so a need reported
 //! again updates the record it opened.
 
@@ -15,8 +15,8 @@ pub mod record;
 
 pub use machine::{Command, Effect, Lifecycle, Refusal, Resolution};
 pub use record::{
-    Answer, AnswerKind, AnswerPath, BrowserTab, Content, Given, How, Kind, Need, Origin, Purpose,
-    QuoteRef, Reason, Refs, Request, RequestAction, State, Urgency,
+    Answer, AnswerKind, AnswerPath, Content, Given, How, Need, Origin, Reason, Refs, Request,
+    RequestAction, State, Urgency,
 };
 
 /// The feature a daemon that serves notification records lists at `GET /v2/meta`.
@@ -48,6 +48,10 @@ pub fn detected_title(need: Need) -> &'static str {
 
 /// Where an answer came from: Vapor's own screen.
 pub const TERMINAL: &str = "terminal";
+
+/// What an agent hears that runs the removed `vapor report`, from the command and, for a session
+/// that Vapor 0.7.84 started, from the daemon.
+pub const REPORT_GONE: &str = "`vapor report` is gone. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
 
 #[cfg(test)]
 mod tests {

@@ -240,7 +240,6 @@ fn completion(
             cache_creation_input_tokens: 0,
             cache_creation: None,
         }),
-        api_ms: None,
         digest,
         turn_only,
     })

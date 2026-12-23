@@ -33,6 +33,14 @@ release = (ROOT / ".github/workflows/release.yml").read_text()
 assert "workflow_dispatch:" not in release and "workflow_call:" not in release
 assert "environment:" not in WORKFLOW and not re.search(r"(?m)^\s*[\w-]+: write\s*$", WORKFLOW)
 
+# A pushed tag must not reach everybody: Vapor updates itself to the highest release that is
+# neither a draft nor a prerelease. A draft first, because a published release takes no files here.
+create = release.split("      - name: Create GitHub Release\n", 1)[1].split("\n      - name:", 1)[0]
+assert "\n          draft: true\n" in create and "\n          prerelease: true\n" in create
+commands = [line.strip() for line in release.splitlines() if re.match(r"(?!\s*#).*(?<![\w-])gh\s", line)]
+assert commands == ['run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease']
+assert "make_latest" not in release
+
 
 def named_step(name):
     return WORKFLOW.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]

@@ -802,7 +802,7 @@ exec perl -e '
             let status = wrapper.wait().unwrap();
             assert_ne!(status.code(), Some(0), "{}", shown());
             assert_eq!(input_flags(), original, "{:?}", shown());
-            assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+            wait_for("\x1b[?2004l", 0);
             assert!(!shown().contains("REDRAW"), "{:?}", shown());
             drop(shell);
             return;
@@ -6757,6 +6757,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         config.pace.rewalk_floor = Duration::from_secs(60);
         config.handoff_dir = dir.join("handoffs");
         let (host_tx, host_rx) = std::sync::mpsc::channel();
+        let (events, sink) = event_log();
         let host = SharedBuf::default();
         let client = vapor::client::VaporClient::standalone(store);
         let output = AddAfterNotice {
@@ -6788,12 +6789,89 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
+                sink(event);
             })
             .run_with_writer(output, Some(host_rx))
             .unwrap();
         assert_eq!(result.active_account_id, AccountId("claude:a".into()));
         assert!(result.handoff_receipts.is_empty());
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
+        // The session is no longer at work, and the person hears why it stays.
+        let told = needs_you_kinds(&events.lock().unwrap());
+        assert_eq!(told.last(), Some(&AttentionKind::Limit), "{told:?}");
+    }
+
+    /// Claude takes a digit as an answer without Enter. It leaves no draft behind, so the
+    /// session moves on at its next limit.
+    fn real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit() {
+        let dir = unique_temp_dir("digit");
+        let frame = |name, screen| frame_file(&dir, name, screen);
+        let first = dir.join("first.sh");
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{asks}'\n\
+                 while [ ! -f told ]; do sleep 0.01; done\nprintf '\\033]0;TOLD\\007'\n\
+                 [ \"$(dd bs=1 count=1 2>/dev/null)\" = 1 ] || exit 3\n\
+                 cat '{works}'\nwhile [ ! -f worked ]; do sleep 0.01; done\n\
+                 cat '{limit}'\nsleep 30\n",
+                asks = frame("asks", samples::CLAUDE_COMMAND_APPROVAL),
+                works = frame("works", samples::CLAUDE_WORKING),
+                limit = frame("limit", samples::CLAUDE_LIMIT_MENU),
+            ),
+        );
+        let second = dir.join("second.sh");
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{}'\nIFS= read -r line || exit 3\n",
+                frame("idle", samples::CLAUDE_IDLE)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        for id in ["claude:a", "claude:b"] {
+            let login = make_claude_account(id, id, &dir.join(id));
+            store.upsert_account(login).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-digit".into());
+        config.pace = fast_pace();
+        config.approvals.mode = ApprovalMode::Off;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let (tx, typed) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [("TOLD", b"1".as_slice())].into(),
+            tx,
+            signal: None,
+        };
+        let (told, worked) = (dir.join("told"), dir.join("worked"));
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |login, mut spec| {
+                let script = if login.id.0 == "claude:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(move |event| {
+                let PoolEvent::SessionStatus { activity, .. } = event else {
+                    return;
+                };
+                // The client goes on when the session was seen in each state.
+                match activity {
+                    SessionActivity::NeedsYou => fs::write(&told, "").unwrap(),
+                    SessionActivity::Working if told.exists() => fs::write(&worked, "").unwrap(),
+                    _ => {}
+                }
+            })
+            .run_with_writer(host, Some(typed))
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+        assert_eq!(outcome.active_account_id.0, "claude:b");
     }
 
     // [limit.wait]
@@ -9817,12 +9895,6 @@ perl -0777 -e '
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
-        real_pty_a_session_moves_with_only_what_it_was_handed,
-        real_pty_a_moved_session_looks_for_its_login_again,
-        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
-        real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
-        real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_a_model_limit_never_moves_to_a_harness_whose_meter_for_that_model_is_full,
         real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter,
         real_pty_a_model_limit_moves_to_a_harness_with_room_on_that_model,
@@ -9854,6 +9926,12 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
+        real_pty_a_session_moves_with_only_what_it_was_handed,
+        real_pty_a_moved_session_looks_for_its_login_again,
+        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
+        real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
+        real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
@@ -9935,6 +10013,7 @@ perl -0777 -e '
         real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
         real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
+        real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_a_missing_folder_keeps_the_original_client_in_charge,
