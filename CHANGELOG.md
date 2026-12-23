@@ -13,7 +13,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - “Use them”, in the question about a login's own instructions or settings, gave that login the `settings.json` of your first one. If that file keeps conversations for a shorter time, Claude Code deleted the login's older ones at its next start. A login that keeps them longer keeps its own `settings.json`, with the hooks that this file names. If you chose “Use them” in 0.8.0 or 0.8.1, such a login gets its file back before its next session starts.
 - A session that waits for its next try forgot it when Vapor's service restarted in between. It goes on once the service is back.
 - If you spoke an answer, chose another one, and pressed Enter while your last words still came in, Vapor sent the words. It sends the answer that is highlighted.
-- If you spoke in the prompt and pressed Enter in an open list before your last words had come, the prompt started. Enter chooses from the list.
+- If you spoke in the prompt and pressed Enter in the list of files, commands, or folders before your last words had come, the prompt started. Enter takes what is highlighted.
 - A question about a folder, or about the copy of a conversation, waited for you when Vapor's service was away at that moment, or the session went on in a new conversation. Vapor answers it once the service is back.
 - A reply that you send from Vapor's screen could be refused, or wait in the session's editor, because the client drew something in the moment of the key. Vapor types it again.
 - In Claude Code's classic renderer, a session with a stashed draft could move to another login and leave the draft behind. It stays with its draft.
