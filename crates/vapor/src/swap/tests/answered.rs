@@ -148,18 +148,27 @@ fn settings_that_come_late_refuse_nothing() {
     let mut answerer = FolderAnswerer::new(true, folder, Instant::now(), Pace::default());
 
     let mut output = None;
-    assert_eq!(pty.allows(&mut output, |_| true), None);
+    assert_eq!(pty.allows(&mut output, |_| true), Allowed::Unknown);
     assert!(output.is_none());
     assert!(!pty.check_launch_settings(&view, &mut answerer, &mut output));
     pty.wake_tx.send(PtyEvent::Output(b"x".to_vec())).unwrap();
-    assert_eq!(pty.allows(&mut output, |_| true), None);
+    assert_eq!(pty.allows(&mut output, |_| true), Allowed::Unknown);
     assert!(output.is_some());
     assert!(!pty.check_launch_settings(&view, &mut answerer, &mut output));
     assert_eq!(answerer.left_to_person(), None);
 
+    // The words for a client that has just opened stay with Vapor, which tries again.
+    let (mut opened, _output, written, _) = idle_handoff_client();
+    opened.settings = pty.settings.clone();
+    let (host, wait) = (&mut Vec::new(), Duration::ZERO);
+    let delivery =
+        opened.deliver_prompt_with_timing(CONTINUE_PROMPT, host, wait, wait, false, || false);
+    assert_eq!(delivery, Ok(PromptDelivery::Withheld { typed: false }));
+    assert!(written.text().is_empty() && opened.blocked_handoff.is_none());
+
     // Nobody reads them any more, so the person decides.
     drop(unanswered);
-    assert_eq!(pty.allows(&mut None, |_| true), Some(false));
+    assert_eq!(pty.allows(&mut None, |_| true), Allowed::No);
     assert!(pty.check_launch_settings(&view, &mut answerer, &mut None));
     assert!(answerer.left_to_person().is_some());
 }

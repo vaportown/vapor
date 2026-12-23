@@ -627,6 +627,61 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
     }
 }
 
+/// Antigravity has one choice of a model for all sessions, and `/model` in any of them changes
+/// it. So each session goes on with the model of its own last answers, whether Vapor saw them
+/// arrive or finds them in the record later. The turn that Vapor runs once on Opus at Gemini's
+/// limit is nobody's choice, and the record doesn't tell it from others.
+#[test]
+fn an_antigravity_session_goes_on_with_its_own_model() {
+    let dir = unique_temp_dir("agy-model");
+    let one = login(&dir, ProviderKind::Antigravity, "one");
+    let record = Path::new(one.config_dir.as_deref().unwrap()).join(format!(
+        "brain/{CONVERSATION}/.system_generated/logs/transcript.jsonl"
+    ));
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let runner = |resume: bool| {
+        let mut config = RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy());
+        config.primer = false;
+        config.resume = resume.then(|| ResumeConversation {
+            id: CONVERSATION.into(),
+            account: one.id.clone(),
+        });
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(one.clone()).unwrap();
+        PtySessionRunner::new(config, store)
+    };
+    let runs = |runner: &PtySessionRunner<LocalPoolStore>| {
+        let argv = runner.build_spawn_spec(&one, false).unwrap().argv;
+        given(ProviderKind::Antigravity, &argv)
+    };
+    let (gemini, opus) = ("gemini-4-neon-high", "claude-opus-5-5-high");
+    let running = runner(false);
+    let mut rows = String::new();
+    for (words, model, after) in [
+        ("Export it.", gemini, format!("{gemini} high")),
+        (CONTINUE_PROMPT, opus, format!("{gemini} high")),
+        ("Go on.", gemini, format!("{gemini} high")),
+        ("Use this one.", opus, format!("{opus} high")),
+    ] {
+        // As version 1.6.3 writes them.
+        let content = format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>");
+        for row in [
+            serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+                "content":content}),
+            serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+                "model":model,"content":"Done."}),
+        ] {
+            rows.push_str(&format!("{row}\n"));
+            fs::write(&record, &rows).unwrap();
+            running.follow(&one, CONVERSATION, super::running::STEP);
+        }
+        assert_eq!(runs(&running), after, "it runs, after {words:?}");
+        let again = runner(true);
+        again.remember_what_it_resumes();
+        assert_eq!(runs(&again), after, "it opens again, after {words:?}");
+    }
+}
+
 /// Claude Code prefers each of these to the login in its folder, and the level in the shell to
 /// the one that its options name. The commands that the agent runs have all of them.
 #[test]

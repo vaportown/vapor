@@ -107,7 +107,10 @@ impl Stand {
 fn login(id: &str) -> Login {
     Login {
         id: AccountId(id.into()),
-        client: Client::Claude,
+        client: match id.starts_with("codex") {
+            true => Client::Codex,
+            false => Client::Claude,
+        },
     }
 }
 
@@ -122,7 +125,10 @@ impl Hands for Stand {
             facets: Default::default(),
             id: AccountId((*id).into()),
             label: (*id).into(),
-            provider: ProviderKind::Claude,
+            provider: match login(id).client {
+                Client::Codex => ProviderKind::Codex,
+                _ => ProviderKind::Claude,
+            },
             host_id: None,
             pinned_host: None,
             config_dir: None,
@@ -317,7 +323,7 @@ fn ends_with(answer: &Value) -> String {
 
 /// A client at its limit. It says so in the place of its answer, and calls that an error.
 fn at_its_limit() -> String {
-    ends_with(&json!("You've hit your limit · resets 5pm")).replace(
+    ends_with(&json!("You've hit your weekly limit · resets 5pm")).replace(
         "\"type\":\"result\"",
         "\"type\":\"result\",\"is_error\":true",
     )
@@ -796,6 +802,25 @@ fn a_manager_raises_only_the_level_after_two_repairs() {
         manager_start(&neon, Quality::Best, &offer(Family::Opus), 0).effort,
         Some(Effort::Max)
     );
+}
+
+// [missions.wait] The last readings of all three logins of Claude Code still showed room. Three
+// failures would stop the manager for an hour.
+#[test]
+fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
+    let bed = Bed::new();
+    let more = [("claude:c", None), ("codex:a", None)];
+    bed.stand.world().logins.extend(more);
+    let id = bed.start("Uploads");
+    let looked = says("Looked at it.", T0 + DAY, json!([]));
+    bed.clients([at_its_limit(), at_its_limit(), at_its_limit(), looked]);
+    bed.wait(120);
+    assert_eq!(bed.turns(), ["claude:a", "claude:b", "claude:c", "codex:a"]);
+    let model = bed.stand.world().manager_args[1].clone();
+    assert!(model.contains("astra"), "{model}");
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Looked at it.");
+    assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
 #[test]
@@ -2182,8 +2207,18 @@ fn a_worker_looks_on_every_client_before_accepting_less() {
         pick(&[ready(Family::Opus, Effort::High), neon], &[]),
         Family::Neon
     );
+    // The rows have Codex before Antigravity.
+    let gemini = ready(Family::Neon, Effort::Xhigh);
+    assert_eq!(pick(&[astra.clone(), gemini.clone()], &[]), Family::Astra);
+    // It never gets a smaller model, or less effort elsewhere, unless the person listed it.
+    let less = ready(Family::Astra, Effort::High);
+    assert_eq!(pick(&[less.clone(), gemini], &[]), Family::Neon);
+    assert_eq!(pick(&[less], &[]), Family::Opus);
     astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
-    assert_eq!(pick(&[sonnet.clone(), astra], &[]), Family::Sonnet);
+    let rows = [sonnet.clone(), astra, ready(Family::Sol, Effort::Max)];
+    assert_eq!(pick(&rows, &[]), Family::Opus);
+    let listed = [Family::Opus, Family::Sonnet];
+    assert_eq!(pick(&rows, &listed), Family::Sonnet);
     // Waiting for Opus is the only choice the person left.
     assert_eq!(pick(&[sonnet], &[Family::Opus]), Family::Opus);
     let excluded = [
@@ -2213,7 +2248,17 @@ fn a_mission_names_a_login_billed_per_token() {
 fn a_weaker_worker_explains_itself_in_the_list_and_once_in_chat() {
     let mut bed = Bed::new();
     bed.stand.world().models = vec![ready(Family::Sonnet, Effort::Max)];
-    let id = bed.works("Uploads");
+    let id = bed.start("Uploads");
+    let listed = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Opus, Family::Sonnet]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &listed, Author::Person, None, bed.now())
+        .unwrap();
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
     let worker = bed.worker(&id);
     assert_eq!(worker.model, Family::Sonnet);
     let task = bed

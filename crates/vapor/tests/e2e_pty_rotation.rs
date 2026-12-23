@@ -1004,6 +1004,9 @@ exec perl -e '
         assert_eq!(input_flags(), original);
         // Bracketed paste was the client's; the new copy turned it off on exit.
         wait_for("\x1b[?2004l", 0);
+        // The new copy takes over a session at rest, so its pane never shows work for that.
+        let works = vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "Running on Work");
+        assert_eq!(shown().matches(&works).count(), 1, "{:?}", shown());
         // The new copy printed nothing of its own startup.
         assert_eq!(
             shown().matches("\nvapor: ").count() + usize::from(shown().starts_with("vapor: ")),
@@ -1554,6 +1557,10 @@ esac
         antigravity_quota_to_codex(AgyTurn::FullWriter, b"");
     }
 
+    fn real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read() {
+        antigravity_quota_to_codex(AgyTurn::Unreadable, b"");
+    }
+
     fn real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing() {
         antigravity_quota_to_codex(AgyTurn::LatePreview, b"");
     }
@@ -1661,6 +1668,7 @@ esac
         LongWork,
         RecapOnly,
         Completed,
+        Unreadable,
         ShortAnswer,
         QuotaAfterShortAnswer,
         FullAnswerFirst,
@@ -1751,6 +1759,7 @@ esac
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::Unreadable
                     | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
@@ -1784,7 +1793,11 @@ esac
         } else {
             r#""private answer""#
         };
-        let quota = if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
+        let unreadable = matches!(turn, AgyTurn::Unreadable);
+        let transcript = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs/transcript.jsonl");
+        let quota = if unreadable {
+            format!("\nchmod 000 '{}'", transcript.display())
+        } else if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
             format!(
                 "\nprintf '{{\"step_index\":2,\"created_at\":\"%s\",\"type\":\"ERROR_MESSAGE\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"error\":\"quota exceeded\"}}\\n' \"$({STAMP})\" >&3"
             )
@@ -2000,16 +2013,30 @@ perl -MTime::HiRes=sleep -e '
             host: output.clone(),
             cues: [(cue, keys)].into(),
             tx,
-            signal: wait_for_preview.then(|| {
+            signal: (wait_for_preview || unreadable).then(|| {
+                let what = if unreadable {
+                    "conversation file"
+                } else {
+                    "preview"
+                };
                 (
                     vapor_vt::encode_osc_7501(
                         vapor_vt::ProgramStatus::Blocked,
-                        "Waiting for the Antigravity preview before switching",
+                        &format!("Waiting for the Antigravity {what} before switching"),
                     ),
                     signal_fifo(&dir.join("observed.fifo")),
                 )
             }),
         };
+        if unreadable {
+            // The file can be read again once Vapor has said what it waits for.
+            let said = fs::File::open(dir.join("observed.fifo")).unwrap();
+            std::thread::spawn(move || {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = io::BufRead::read_line(&mut io::BufReader::new(said), &mut String::new());
+                let _ = fs::set_permissions(transcript, fs::Permissions::from_mode(0o600));
+            });
+        }
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
@@ -2066,6 +2093,7 @@ perl -MTime::HiRes=sleep -e '
             AgyTurn::Interrupted
             | AgyTurn::RecapOnly
             | AgyTurn::Completed
+            | AgyTurn::Unreadable
             | AgyTurn::ShortAnswer
             | AgyTurn::QuotaAfterShortAnswer
             | AgyTurn::LateHistory => &[],
@@ -6856,7 +6884,8 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
-    /// second for one key, and reports the key it got. After a key it shows its prompt
+    /// second for one key, and reports the key it got. A key that comes within 50 ms of the
+    /// question is lost, as it is in Claude Code. After a key it shows its prompt
     /// for a moment before it clears the screen to report, as a client that runs on
     /// does: a request is settled approved only once Vapor sees the client move on. Once `stop` exists it listens for
     /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
@@ -6872,7 +6901,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -icanon -echo min 0 time 1
-perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
+perl -0777 -MIO::Select -MTime::HiRes=sleep,time -e '
     use strict;
     $| = 1;
     my $stop = shift;
@@ -6884,12 +6913,14 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     # As one frame, as Claude Code draws it: the choices without the row under them are a menu
     # that nobody knows, and the terminal would hear at once that it waits for the person.
     print "\033[?2026h$question\033[?2026l";
+    my $asked = time;
     while ($left-- > 0) {{
         for (1 .. $ticks) {{
             print "\033[?2026h\033[?2026l" if $ticks > 1;
             next unless $input->can_read(0.1 / $ticks);
             sysread(STDIN, $key, 1) == 1 or exit 3;
-            last;
+            last if time - $asked >= 0.05;
+            $key = "";
         }}
         last if length $key;
         $left = {STOP_GRACE_TENTHS} if -f $stop && $left > {STOP_GRACE_TENTHS};
@@ -8831,6 +8862,61 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             .unwrap();
         assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
         assert_eq!(person.join().unwrap(), ids);
+    }
+
+    /// Home starts Codex with a prompt. The client opens its record a moment later, and nobody
+    /// presses Enter. The regular look comes only after 15 seconds.
+    fn real_pty_a_codex_session_knows_its_conversation_after_a_few_seconds() {
+        const ID: &str = "0f8e6c1a-aaaa-4bbb-8ccc-000000000001";
+        let dir = unique_temp_dir("codex-names");
+        let cwd = dir.to_string_lossy().into_owned();
+        let meta = serde_json::json!({"type": "session_meta", "payload":
+            {"id": ID, "cwd": cwd, "source": "cli", "model_provider": "openai"}});
+        fs::write(dir.join("row"), format!("{meta}\n")).unwrap();
+        let client = dir.join("client.sh");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\nsleep 1\nday=\"$CODEX_HOME/sessions/2026/12/22\"\n\
+                 mkdir -p \"$day\"\nexec 3>>\"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl\"\ncat row >&3\n\
+                 cat '{}'\nIFS= read -r line\n[ \"$line\" = bye ] || exit 4\n",
+                frame_file(&dir, "idle", samples::CODEX_IDLE)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let profile = dir.join("a");
+        fs::create_dir_all(&profile).unwrap();
+        let mut login = make_claude_account("codex:a", "A", &profile);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.extra_args = vec!["Fix the pricing table on phones".into()];
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (tx, typed) = mpsc::channel();
+        let (tell, told) = mpsc::channel::<Option<String>>();
+        let person = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let id = told.iter().flatten().next().expect("no conversation");
+            tx.send(b"bye\r".to_vec()).unwrap();
+            (id, began.elapsed())
+        });
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                let _ = tell.send(native.map(str::to_owned));
+            })
+            .run_with_writer(screen.clone(), Some(typed))
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+        let (id, took) = person.join().unwrap();
+        assert_eq!(id, ID);
+        assert!(took < Duration::from_secs(12), "{took:?}");
     }
 
     /// `vapor sessions resume`, "Open" on a closed session, and `vapor rex restore` all start
@@ -12478,6 +12564,142 @@ cat handoffs/* >> received 2>/dev/null || :
         assert!(!given.contains(TAKEN_BACK), "{start}");
     }
 
+    /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
+    /// that turn ends, and the next answer is paid for. Escape stops that answer, and no key may
+    /// come before. Then the client reads one message, and the turn of that one goes on. `room`
+    /// says whether another login can take the session.
+    fn paid_session(label: &str, room: bool) -> (vapor::SessionOutcome, String, Vec<PoolEvent>) {
+        let dir = unique_temp_dir(label);
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"].into_iter().take(1 + usize::from(room)) {
+            let profile = dir.join(id);
+            fs::create_dir_all(profile.join("projects").join(&slug)).unwrap();
+            fs::create_dir_all(profile.join("sessions")).unwrap();
+            let account = make_claude_account(id, id, &profile);
+            store.upsert_account(account).unwrap();
+        }
+        let screen = |status: &str, turn: &str, hint: &str| {
+            let rule = "─".repeat(60);
+            let above = "Now using usage credits";
+            format!(
+                "\x1b]7501;state={status}:app=claude-code\x07\x1b[2J\x1b[H{turn}\r\n{above:>58}\r\n\
+                 {rule}\r\n❯ \r\n{rule}\r\n  {hint}"
+            )
+        };
+        let works = "✽ Marinating… (8s · ↓ 20 tokens)";
+        let works = screen("working", works, "esc to interrupt");
+        let works = frame_file(&dir, "works", &works);
+        let stopped = "  ⎿  Interrupted · What should Claude do instead?";
+        let stopped = screen("idle", stopped, "? for shortcuts");
+        let stopped = frame_file(&dir, "stopped", &stopped);
+        let (first, next) = (dir.join("first.sh"), dir.join("next.sh"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+[ "$1" = "--session-id" ] || exit 2
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+row() {{ printf '{{"type":"%s","timestamp":"%s","sessionId":"%s","message":%s}}\n' "$1" "$({STAMP})" "$id" "$2" >> "$log"; }}
+answers() {{ row assistant '{{"id":"'"$1"'","role":"assistant","model":"claude-opus-5-6","content":[{{"type":"tool_use","id":"'"$1"'","name":"Bash","input":{{}}}}]}}'; }}
+ends() {{ row user '{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"'"$1"'","content":"ok"}}]}}'; }}
+key() {{ dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'; }}
+says() {{ echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"'"$1"'"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"; }}
+says busy
+row user '{{"role":"user","content":"Ship the patch."}}'
+answers a
+stty -icanon -echo min 0 time 15
+cat '{works}'
+early=$(key)
+[ -z "$early" ] || {{ echo "A_KEY_BESIDE_THE_TOOL $early"; exit 5; }}
+stty min 1 time 0
+ends a
+stop=$(key)
+[ "$stop" = 1b ] || {{ echo "NOT_STOPPED $stop"; exit 6; }}
+row user '{{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]"}}]}}'
+stty icanon
+says idle
+cat '{stopped}'
+IFS= read -r line || exit 7
+says busy
+row user '{{"role":"user","content":"'"$line"'"}}'
+stty -icanon min 0 time 45
+cat '{works}'
+# An answer from after the start of this turn, and no key of the person for three seconds.
+sleep 0.5
+answers b
+ends b
+again=$(key)
+[ -z "$again" ] || {{ echo "STOPPED_AGAIN $again"; exit 8; }}
+printf '\033[2J\033[HWENT_ON=[%s]\r\n' "$line"
+"#
+            ),
+        );
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        write_executable_script(
+            &next,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+cat '{idle}'
+IFS= read -r line || exit 3
+printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
+"#
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let says: (&str, &[u8]) = ("No login has room. Vapor will try again", b"Go on anyway\r");
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [says].into(),
+            tx,
+            signal: None,
+        };
+        let (events, sink) = event_log();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    &next
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        (outcome, screen.as_string(), events)
+    }
+
+    fn real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits() {
+        let (outcome, screen, events) = paid_session("paid-move", true);
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert_eq!(outcome.active_account_id.0, "next", "{screen}");
+        let typed = format!("NEXT=[{CONTINUE_PROMPT}]");
+        assert!(screen.contains(&typed), "{screen}");
+        assert_eq!(missed(&events), []);
+    }
+
+    fn real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit() {
+        let (outcome, screen, events) = paid_session("paid-wait", false);
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(screen.contains("WENT_ON=[Go on anyway]"), "{screen}");
+        let told = "Your next message uses paid credits.";
+        assert_eq!(screen.matches(told).count(), 1, "{screen}");
+        assert_eq!(missed(&events), [("first", SwitchMissedWhy::NoRoom)]);
+    }
+
     /// The second login can reach its limit too, before its client writes a word of what Vapor
     /// typed. The third one goes on with the work that the first limit stopped.
     fn real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first() {
@@ -14827,6 +15049,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_replacement_that_reports_only_its_folder_question_takes_over,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits,
+        real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit,
         real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
         real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so,
         real_pty_a_next_client_that_starts_slowly_still_takes_over,
@@ -14971,6 +15195,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit,
         real_pty_a_session_follows_the_conversation_that_claude_names,
+        real_pty_a_codex_session_knows_its_conversation_after_a_few_seconds,
         real_pty_a_resumed_session_follows_the_copy_that_the_person_allowed,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
@@ -15056,6 +15281,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
         real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
+        real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read,
         real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing,
         real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives,
         real_pty_antigravity_quota_progress_during_a_preview_wait_keeps_the_original,
