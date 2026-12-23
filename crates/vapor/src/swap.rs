@@ -7794,7 +7794,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && account.provider != ProviderKind::Claude
         {
             // Say so here: a client given an unknown id can start a new conversation.
-            if !conversation_saved(account, &resume.id) {
+            if verified_conversation(&self.config, account, resume).is_none() {
                 return Err(format!(
                     "This harness has no saved conversation {}, so nothing was started.",
                     resume.id
@@ -9963,37 +9963,88 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
     }
 }
 
-/// The directory a client keeps its conversations under for `account`.
-/// Whether a Codex or Antigravity harness holds the conversation `id`.
-fn conversation_saved(account: &AccountRecord, id: &str) -> bool {
-    fn holds(dir: &Path, depth: usize, suffix: &str) -> bool {
-        std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    depth > 0 && holds(&entry.path(), depth - 1, suffix)
-                } else {
-                    entry.file_name().to_string_lossy().ends_with(suffix)
+/// Codex receives only the id. If two rollouts have it, we cannot tell which
+/// one Codex will open. Check the contents of the single candidate in recovery.
+fn saved_rollout(profile: &Path, id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{id}.jsonl");
+    let mut found = None;
+    let mut dirs = vec![PathBuf::from("sessions")];
+    while let Some(dir) = dirs.pop() {
+        let path = profile.join(&dir);
+        if !path.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        for entry in path.read_dir().ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if entry.file_type().ok()?.is_dir() {
+                // sessions/<year>/<month>/<day>
+                if dir.components().count() < 4 {
+                    dirs.push(dir.join(name));
                 }
-            })
-        })
+            } else if name
+                .to_str()
+                .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(&suffix))
+                && found.replace(dir.join(name)).is_some()
+            {
+                return None;
+            }
+        }
     }
-    if account.provider == ProviderKind::Antigravity {
-        return account
-            .config_dir
-            .as_deref()
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".gemini/antigravity-cli"))
-            })
-            .is_some_and(|dir| dir.join("conversations").join(format!("{id}.db")).is_file());
-    }
-    // sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl
-    provider_config_dir(account, account.provider)
-        .is_some_and(|dir| holds(&dir.join("sessions"), 3, &format!("-{id}.jsonl")))
+    found
 }
 
+fn verified_conversation(
+    config: &RunnerConfig,
+    account: &AccountRecord,
+    resume: &ResumeConversation,
+) -> Option<()> {
+    // Antigravity inherits HOME. Its adapter never passes the login's config_dir.
+    let profile = match account.provider {
+        ProviderKind::Antigravity => {
+            vapor_os::paths::local_client_home()?.join(".gemini/antigravity-cli")
+        }
+        ProviderKind::Codex => provider_config_dir(account, account.provider)?,
+        ProviderKind::Claude => return None,
+    };
+    if !profile.is_absolute() {
+        return None;
+    }
+    let profile_key = vapor_providers::trail::profile_key(&profile)?;
+    let relative_file = match account.provider {
+        ProviderKind::Antigravity => Path::new("conversations").join(format!("{}.db", resume.id)),
+        ProviderKind::Codex => saved_rollout(&profile, &resume.id)?,
+        ProviderKind::Claude => return None,
+    };
+    // Recovery takes a checkpoint to verify the login, profile, and file together.
+    // This one never leaves the call. There is no Rex pane or child to restore.
+    let item = vapor_providers::rex_recovery::Checkpoint {
+        host: config.host_id.clone(),
+        session: config.session_id.clone(),
+        cwd: config.cwd.clone(),
+        account: resume.account.clone(),
+        provider: config.provider,
+        profile_key,
+        conversation: resume.id.clone(),
+        relative_file,
+        generation: String::new(),
+        block: String::new(),
+        server: None,
+        replacement: None,
+        wrapper: 0,
+        wrapper_birth: String::new(),
+        child: 0,
+        child_birth: String::new(),
+        saved: 0,
+        cwd_key: String::new(),
+        working: false,
+        earlier_terminal: None,
+        options: Default::default(),
+    };
+    crate::rex::recovery::verify_account(&item, account).ok()
+}
+
+/// The directory a client keeps its conversations under for `account`.
 pub(crate) fn provider_config_dir(
     account: &AccountRecord,
     provider: ProviderKind,
@@ -14656,40 +14707,111 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         );
     }
 
+    // [sessions.reopen]
     #[test]
-    fn a_reopened_codex_or_antigravity_session_resumes_on_its_first_launch_only() {
+    fn a_resume_requires_the_saved_conversation_in_the_clients_profile() {
+        // Give Antigravity its own home without changing the other tests' environment.
+        const TEST: &str =
+            "swap::tests::a_resume_requires_the_saved_conversation_in_the_clients_profile";
+        const CHILD: &str = "VAPOR_TEST_REOPEN_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let dir = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env(CHILD, dir.path())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && out.contains("1 passed"),
+                "{out}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        };
+        let home = PathBuf::from(home);
         let id = "0198f0aa-1111-7222-8333-444455556666";
-        for (provider, file, command) in [
+        let cwd = home.to_str().unwrap();
+        for (provider, profile, file, command) in [
             (
                 ProviderKind::Codex,
+                home.join("codex"),
                 format!("sessions/2026/12/22/rollout-2026-12-22T00-00-00-{id}.jsonl"),
                 "resume",
             ),
             (
                 ProviderKind::Antigravity,
+                home.join(".gemini/antigravity-cli"),
                 format!("conversations/{id}.db"),
                 "--conversation",
             ),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let saved = dir.path().join(file);
-            std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
-            let mut account = codex_account("login:a", "A", dir.path(), false);
+            let saved = profile.join(&file);
+            fs::create_dir_all(saved.parent().unwrap()).unwrap();
+            let mut account = codex_account("login:a", "A", &profile, false);
             account.provider = provider;
-            let mut config = RunnerConfig::new(provider, "/fixture");
+            let mut config = RunnerConfig::new(provider, cwd);
+            config.primer = false;
             config.resume = Some(ResumeConversation {
                 id: id.into(),
                 account: account.id.clone(),
             });
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-            let missing = runner.build_spawn_spec(&account, true).unwrap_err();
-            assert!(missing.contains("no saved conversation"), "{missing}");
+            let refused = |login: &AccountRecord| {
+                let error = runner.build_spawn_spec(login, true).unwrap_err();
+                assert!(error.contains("no saved conversation"), "{error}");
+            };
+            refused(&account);
+            fs::write(&saved, "").unwrap();
+            refused(&account);
+            if provider == ProviderKind::Codex {
+                let header = |thread: &str, folder: &str| {
+                    serde_json::json!({
+                        "type": "session_meta",
+                        "payload": {"id": thread, "cwd": folder, "model_provider": "openai"}
+                    })
+                    .to_string()
+                };
+                for unrelated in [header("another", cwd), header(id, "/another")] {
+                    fs::write(&saved, unrelated).unwrap();
+                    refused(&account);
+                }
+                let other = saved.with_file_name(format!("notes-{id}.jsonl"));
+                fs::rename(&saved, &other).unwrap();
+                fs::write(&other, header(id, cwd)).unwrap();
+                refused(&account);
+                fs::rename(&other, &saved).unwrap();
+                let duplicate =
+                    saved.with_file_name(format!("rollout-2026-12-22T00-01-00-{id}.jsonl"));
+                fs::copy(&saved, &duplicate).unwrap();
+                refused(&account);
+                fs::remove_file(duplicate).unwrap();
+            } else {
+                fs::write(&saved, "conversation").unwrap();
+                let other = home.join("other");
+                fs::create_dir_all(other.join("conversations")).unwrap();
+                fs::copy(&saved, other.join(&file)).unwrap();
+                let mut mismatched = account.clone();
+                mismatched.config_dir = Some(other.to_string_lossy().into_owned());
+                refused(&mismatched);
+                let mut implicit = account.clone();
+                implicit.config_dir = None;
+                assert!(runner.build_spawn_spec(&implicit, true).is_ok());
+            }
 
-            std::fs::write(&saved, "x").unwrap();
             let first = runner.build_spawn_spec(&account, true).unwrap().argv;
             assert!(first.windows(2).any(|w| w == [command, id]), "{first:?}");
             let later = runner.build_spawn_spec(&account, false).unwrap().argv;
             assert!(!later.iter().any(|a| a == id), "{later:?}");
+
+            let moved = saved.with_extension("moved");
+            fs::rename(&saved, &moved).unwrap();
+            match vapor_os::update::symlink(&moved, &saved) {
+                Ok(()) => refused(&account),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+            }
         }
     }
 
