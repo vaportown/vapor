@@ -1,0 +1,184 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The program that keeps missions going.
+//!
+//! It moves to `crate::missions` when the old passes are gone from there.
+
+use super::desk::{Desk, News, Task};
+use super::git::Copy;
+use super::hands::Real;
+use super::seen::Clock;
+use crate::state::DaemonState;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc};
+use vapor_core::missions::{Folder, Manager, Room, Seen, Worker};
+use vapor_proto::home::Family;
+use vapor_proto::missions::{Act, Author, MissionRecord};
+use vapor_store::missions::Managed;
+
+/// The clock is compared this often, not counted down. So a computer that slept notices what
+/// it missed.
+const LOOK: Duration = Duration::from_secs(30);
+/// Sessions report in bursts.
+const SOON: Duration = Duration::from_secs(1);
+const AGAIN: Duration = Duration::from_secs(15);
+/// How many managers think at the same time.
+const THINKERS: usize = 3;
+
+/// What other parts of the daemon ask about missions.
+#[derive(Debug, Default)]
+pub(crate) struct Memory {
+    active: AtomicBool,
+    turns: AtomicUsize,
+}
+
+impl Memory {
+    pub(super) fn note(&self, active: bool, turns: usize) {
+        self.active.store(active, Ordering::Relaxed);
+        self.turns.store(turns, Ordering::Relaxed);
+    }
+}
+
+/// Whether any mission goes on. Only then does Vapor hold usage back for managers.
+pub(crate) fn any_active(state: &DaemonState) -> bool {
+    state.mission_memory().active.load(Ordering::Relaxed)
+}
+
+/// How many managers think now. The daemon may restart when there are none.
+pub(crate) fn turns(state: &DaemonState) -> usize {
+    state.mission_memory().turns.load(Ordering::Relaxed)
+}
+
+/// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the
+/// name of a worker that starts. It blocks.
+pub(crate) fn act(
+    state: &DaemonState,
+    mission: &str,
+    by: &Author,
+    act: &Act,
+) -> Result<Option<String>, String> {
+    let _ = (state, mission, by, act);
+    todo!("read the mission, `View::act`, store, wake")
+}
+
+/// Ends every turn when the daemon stops.
+struct Stop(Arc<Desk>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+pub(super) async fn keep(state: DaemonState) {
+    let hands = Real(state.clone(), tokio::runtime::Handle::current());
+    let desk = Arc::new(Desk::new(state.clone(), Arc::new(hands)));
+    let _stop = Stop(desk.clone());
+    let few = Arc::new(Semaphore::new(THINKERS));
+    let (tell, mut news) = mpsc::unbounded_channel::<(String, News)>();
+    let mut changes = state.home_signal().subscribe();
+    let mut busy = HashSet::new();
+    loop {
+        let at = desk.clone();
+        let looked = crate::blocking::run(move || at.look(Clock::read())).await;
+        let tasks = match looked {
+            Ok(Ok(tasks)) => tasks,
+            Ok(Err(why)) => {
+                eprintln!("vapord: can't look at the missions: {why}");
+                Vec::new()
+            }
+            Err(why) => {
+                eprintln!("vapord: a look at the missions stopped: {why}");
+                Vec::new()
+            }
+        };
+        for task in tasks {
+            let key = task.key();
+            if busy.insert(key.clone()) {
+                carry_out(desk.clone(), few.clone(), task, key, tell.clone());
+            }
+        }
+        let first = tokio::select! {
+            news = news.recv() => news,
+            () = state.mission_wake().notified() => None,
+            _ = changes.changed() => {
+                tokio::time::sleep(SOON).await;
+                changes.mark_unchanged();
+                None
+            }
+            () = tokio::time::sleep(LOOK) => None,
+        };
+        let more = std::iter::from_fn(|| news.try_recv().ok());
+        let all: Vec<_> = first.into_iter().chain(more).collect();
+        for (key, _) in &all {
+            busy.remove(key);
+        }
+        if !all.is_empty() {
+            let at = desk.clone();
+            let hear = move || {
+                for (_, news) in all {
+                    at.hear(news, Clock::read());
+                }
+            };
+            let _ = crate::blocking::run(hear).await;
+        }
+    }
+}
+
+fn carry_out(
+    desk: Arc<Desk>,
+    few: Arc<Semaphore>,
+    task: Task,
+    key: String,
+    tell: mpsc::UnboundedSender<(String, News)>,
+) {
+    crate::spawn_background(async move {
+        let _place = match task {
+            Task::Think { .. } => few.acquire_owned().await.ok(),
+            Task::Do { .. } => None,
+        };
+        let news = crate::blocking::run(move || desk.carry_out(&task)).await;
+        let news = news.unwrap_or(News::Again);
+        if matches!(news, News::Again) {
+            tokio::time::sleep(AGAIN).await;
+        }
+        let _ = tell.send((key, news));
+    });
+}
+
+/// What a worker reads first.
+pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Copy>) -> String {
+    let place = match copy {
+        Some(copy) => format!(
+            "You work in a git worktree of your own, on the branch {}, which starts at commit \
+             {} of {}. Changes there that aren't committed aren't in it. Commit your work to \
+             this branch.",
+            copy.branch, copy.from, mission.folder
+        ),
+        None => format!(
+            "You work in {}, and no other worker works there now.",
+            mission.folder
+        ),
+    };
+    format!(
+        "You are {name}, a worker of the Vapor mission \"{title}\". Do the work below and \
+         nothing else. {place}\n\n\
+         When you are done, or can't go on, write what you did, how you checked it, and what is \
+         left into the mission's log. The manager reads it and decides what happens next:\n\n\
+         \x20   vapor mission log --result \"TEXT\"\n\
+         \x20   vapor mission log --problem \"TEXT\"\n\n\
+         Put a long report into a file, and name the file in the log. `vapor mission show` has \
+         the brief of the whole mission and its log. Nobody watches this session, so don't wait \
+         here for an answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on \
+         with what doesn't depend on it. Vapor Forum and checkpoints are gone. If the work \
+         below names them, use the log.\n\n\
+         Your work:\n\n{brief}",
+        name = worker.name,
+        title = mission.title,
+        brief = worker.brief,
+    )
+}

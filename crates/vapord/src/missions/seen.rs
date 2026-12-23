@@ -1,0 +1,204 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What a mission's sessions do, as its rules want to know it.
+
+use super::git;
+use crate::home::actions::{Ended, ended};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+use vapor_core::missions::{Doing, How, SeenSession};
+use vapor_proto::dispatch::Started;
+use vapor_proto::home::{Client, Secs};
+use vapor_proto::{
+    AccountRecord, AttentionKind, LandingPhase, NATIVE_SESSION_FACET, TaskRecord, TaskState,
+};
+use vapor_providers::completed_turn::read_completed_turn;
+use vapor_providers::manager_turn::transcript;
+
+/// How long to wait before looking again for a conversation that wasn't there.
+const MISSING: Duration = Duration::from_secs(60);
+
+/// The time, and a clock that stands still while the computer sleeps.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Clock {
+    pub(super) now: Secs,
+    pub(super) awake: Duration,
+}
+
+impl Clock {
+    pub(super) fn read() -> Self {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        Self {
+            now: crate::DaemonState::now_secs(),
+            awake: START.get_or_init(Instant::now).elapsed(),
+        }
+    }
+}
+
+/// How a file was when it was read last.
+type Stamp = (u64, Option<SystemTime>);
+
+/// What the program remembers of a session between two looks. After a restart it starts over,
+/// so a silent session then has 20 minutes more.
+struct Noted {
+    state: (TaskState, bool),
+    since: Secs,
+    sign: (Secs, Option<Stamp>),
+    alive: Duration,
+    read: Option<Stamp>,
+    turn: Option<(String, String)>,
+}
+
+/// Where a conversation is, or when it wasn't found.
+type Found = Result<PathBuf, Duration>;
+
+#[derive(Default)]
+pub(super) struct Eyes {
+    sessions: HashMap<String, Noted>,
+    files: HashMap<String, Found>,
+    /// Folders that git can copy, and when it was asked about the others.
+    folders: HashMap<PathBuf, Result<(), Duration>>,
+}
+
+impl Eyes {
+    pub(super) fn session(
+        &mut self,
+        task: &TaskRecord,
+        home: &Path,
+        login: impl Fn(&TaskRecord) -> Option<AccountRecord>,
+        clock: Clock,
+    ) -> SeenSession {
+        let file = self.file(task, home, login, clock);
+        let stamp = file.as_ref().and_then(|file| {
+            let meta = file.metadata().ok()?;
+            Some((meta.len(), meta.modified().ok()))
+        });
+        let state = (task.state, task.attention.is_some());
+        let sign = (task.updated_at_secs, stamp);
+        let noted = self.sessions.entry(task.id.clone()).or_insert(Noted {
+            state,
+            since: task.updated_at_secs.min(clock.now),
+            sign,
+            alive: clock.awake,
+            read: None,
+            turn: None,
+        });
+        if noted.state != state {
+            (noted.state, noted.since) = (state, clock.now);
+        }
+        if noted.sign != sign {
+            (noted.sign, noted.alive) = (sign, clock.awake);
+        }
+        let doing = doing(task, noted.since);
+        let over = matches!(doing, Doing::Idle { .. } | Doing::Closed(_));
+        if over && opencode(task) {
+            // Vapor can't read its conversations, so its rest stands for a finished turn.
+            noted.turn = Some((format!("rest/{}", noted.since), String::new()));
+        } else if over && stamp.is_some() && noted.read != stamp {
+            let turn = file.and_then(|file| read_completed_turn(task.provider, &file));
+            noted.turn = turn.map(|turn| (turn.id, turn.assistant_response));
+            noted.read = stamp;
+        }
+        SeenSession {
+            doing,
+            turn: noted.turn.clone(),
+            silent: clock.awake.saturating_sub(noted.alive).as_secs(),
+            landing: landing(task),
+        }
+    }
+
+    /// The file with a session's conversation. Finding Codex's costs a walk through all of
+    /// them, so its place is remembered.
+    fn file(
+        &mut self,
+        task: &TaskRecord,
+        home: &Path,
+        login: impl Fn(&TaskRecord) -> Option<AccountRecord>,
+        clock: Clock,
+    ) -> Option<PathBuf> {
+        let id = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
+        match self.files.get(id) {
+            Some(Ok(file)) => return Some(file.clone()),
+            Some(Err(at)) if clock.awake < *at + MISSING => return None,
+            _ => {}
+        }
+        let login = login(task).filter(|login| login.provider == task.provider);
+        let found = login.and_then(|login| transcript(&login, home, &task.cwd, id));
+        self.files
+            .insert(id.to_owned(), found.clone().ok_or(clock.awake));
+        found
+    }
+
+    /// Whether git can make worktrees of this folder. Asking git starts a program.
+    pub(super) fn has_commit(&mut self, folder: &Path, clock: Clock) -> bool {
+        if git::repository(folder).is_none() {
+            return false;
+        }
+        match self.folders.get(folder) {
+            Some(Ok(())) => return true,
+            Some(Err(at)) if clock.awake < *at + MISSING => return false,
+            _ => {}
+        }
+        let has = git::has_commit(folder);
+        let known = if has { Ok(()) } else { Err(clock.awake) };
+        self.folders.insert(folder.to_owned(), known);
+        has
+    }
+
+    /// Forgets everything but these sessions.
+    pub(super) fn keep(&mut self, sessions: &[String]) {
+        self.sessions.retain(|id, _| sessions.contains(id));
+    }
+}
+
+fn opencode(task: &TaskRecord) -> bool {
+    Started::of(task).is_some_and(|started| started.family.client() == Client::OpenCode)
+}
+
+fn doing(task: &TaskRecord, since: Secs) -> Doing {
+    let how = match (ended(task), task.state) {
+        (Some(Ended::Closed), _) => How::Person,
+        (Some(Ended::GroupClosed), _) => How::Group,
+        (Some(Ended::Lost), _) => How::Lost,
+        (_, TaskState::Failed) => {
+            let why = task.headline.trim().trim_end_matches('.');
+            How::Crashed(match why {
+                "" => "its client ended with an error".into(),
+                why => why.into(),
+            })
+        }
+        (Some(Ended::Exited), _) | (None, TaskState::Exited) => How::Quit,
+        (None, state) => {
+            return match (task.attention.as_ref().map(|a| a.kind), state) {
+                (Some(AttentionKind::Limit), _) => Doing::WaitingForUsage,
+                // Nobody has to answer an error. It counts as silence, which wakes the manager.
+                (Some(AttentionKind::Error), _) => Doing::Idle { since },
+                (Some(_), _) | (None, TaskState::Waiting) => Doing::Asking,
+                (None, TaskState::Launching) => Doing::Opening,
+                (None, TaskState::Idle) => Doing::Idle { since },
+                (None, _) => Doing::Working,
+            };
+        }
+    };
+    Doing::Closed(how)
+}
+
+/// A name for the newest failed check or merge of a session's pull request, and what to say.
+fn landing(task: &TaskRecord) -> Option<(String, String)> {
+    let landing = task.landing()?;
+    let what = match landing.phase {
+        LandingPhase::Failed => "a check failed on",
+        LandingPhase::Abandoned => "Vapor stopped watching",
+        _ if landing.merge_refused => "the merge was refused for",
+        _ => return None,
+    };
+    let (pr, detail) = (&landing.url, landing.detail.trim());
+    let phase = landing.phase.as_str();
+    let mut text = format!("{what} {pr}");
+    if !detail.is_empty() {
+        text = format!("{text}: {detail}");
+    }
+    Some((format!("{pr}/{phase}/{detail}"), text))
+}
