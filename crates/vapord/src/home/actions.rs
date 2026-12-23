@@ -42,6 +42,8 @@ pub(crate) struct NewSession {
     pub(crate) title: Option<String>,
     pub(crate) family: Family,
     pub(crate) effort: Option<Effort>,
+    /// Splitting large tasks among agents, where the model can.
+    pub(crate) ultra: bool,
     /// An absolute path.
     pub(crate) folder: String,
     /// The mission it works for. It opens in the Missions group.
@@ -159,6 +161,7 @@ pub(crate) async fn start(
         title: None,
         family,
         effort: choice.effort,
+        ultra: choice.ultra,
         folder,
         mission: None,
     };
@@ -192,7 +195,8 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
         });
         let choice = Choice {
             target: vapor_proto::home::Target::Model(family),
-            effort: wanted.and_then(|s| s.effort),
+            effort: wanted.as_ref().and_then(|s| s.effort),
+            ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
             folder: Some(task.cwd),
         };
         return Ok(HomeReply::Draft {
@@ -359,7 +363,9 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
         return Err(No::new(Refusal::Failed, "Type a prompt first."));
     }
     check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
-    let started = Started::new(new.family, new.effort);
+    let effort = new.effort.or_else(|| models::usual(state, new.family));
+    let mut started = Started::new(new.family, effort);
+    started.ultra = started.ultra.or(new.ultra.then_some(true));
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));

@@ -50,13 +50,19 @@ pub fn start(client: Client, quality: Quality) -> Option<Started> {
 /// steps.
 pub fn level(want: Effort, offered: &[Effort]) -> Option<Effort> {
     let steps = || offered.iter().copied().filter(|e| e.is_step());
-    steps().filter(|e| *e <= want).max().or_else(|| steps().min())
+    steps()
+        .filter(|e| *e <= want)
+        .max()
+        .or_else(|| steps().min())
 }
 
 /// One step up, and from the highest back to the lowest.
 pub fn raise(from: Effort, offered: &[Effort]) -> Option<Effort> {
     let steps = || offered.iter().copied().filter(|e| e.is_step());
-    steps().filter(|e| *e > from).min().or_else(|| steps().min())
+    steps()
+        .filter(|e| *e > from)
+        .min()
+        .or_else(|| steps().min())
 }
 
 /// How strong a login's answer to a wish is.
@@ -155,7 +161,11 @@ pub fn words(starts: &[Started]) -> String {
         .map(|(level, names)| format!("{} {}", list(names), level.name()))
         .collect();
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();
-    if single { list(&parts) } else { parts.join(", ") }
+    if single {
+        list(&parts)
+    } else {
+        parts.join(", ")
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +191,11 @@ mod tests {
 
     fn say(start: &Started) -> String {
         let level = start.effort.map_or("its own", Effort::name);
-        let ultra = if start.ultra == Some(true) { " Ultra" } else { "" };
+        let ultra = if start.ultra == Some(true) {
+            " Ultra"
+        } else {
+            ""
+        };
         let open = if start.persistent { " persistent" } else { "" };
         format!("{} {level}{ultra}{open}", start.family.name())
     }
@@ -204,22 +218,78 @@ mod tests {
             format!("{claude}, {codex}, {agy}")
         };
         for (family, effort, runs) in [
-            (Family::Opus, Some(Max), "Opus max, Astra max =, Neon xhigh ="),
-            (Family::Opus, Some(Xhigh), "Opus xhigh, Astra xhigh =, Neon xhigh ="),
-            (Family::Opus, Some(High), "Opus high, Astra high =, Neon high ="),
-            (Family::Opus, Some(Medium), "Opus medium, Astra medium =, Neon medium ="),
-            (Family::Opus, Some(Low), "Opus low, Astra medium =, Neon medium ="),
+            (
+                Family::Opus,
+                Some(Max),
+                "Opus max, Astra max =, Neon xhigh =",
+            ),
+            (
+                Family::Opus,
+                Some(Xhigh),
+                "Opus xhigh, Astra xhigh =, Neon xhigh =",
+            ),
+            (
+                Family::Opus,
+                Some(High),
+                "Opus high, Astra high =, Neon high =",
+            ),
+            (
+                Family::Opus,
+                Some(Medium),
+                "Opus medium, Astra medium =, Neon medium =",
+            ),
+            (
+                Family::Opus,
+                Some(Low),
+                "Opus low, Astra medium =, Neon medium =",
+            ),
             (Family::Opus, None, "Opus max, Astra max =, Neon xhigh ="),
-            (Family::Fable, Some(Max), "Fable max, Astra max =, Neon xhigh ="),
-            (Family::Sonnet, Some(High), "Sonnet high, Astra high =, Neon high ="),
-            (Family::Astra, Some(Max), "Opus max =, Astra max, Neon xhigh ="),
-            (Family::Astra, Some(Ultra), "Opus max Ultra =, Astra max Ultra, Neon xhigh ="),
-            (Family::Astra, Some(Persistent), "Opus max =, Astra max persistent, Neon xhigh ="),
-            (Family::Terra, Some(Low), "Opus medium =, Terra low, Neon medium ="),
-            (Family::Neon, Some(Xhigh), "Opus max =, Astra max =, Neon xhigh"),
-            (Family::Neon, Some(High), "Opus high =, Astra high =, Neon high"),
+            (
+                Family::Fable,
+                Some(Max),
+                "Fable max, Astra max =, Neon xhigh =",
+            ),
+            (
+                Family::Sonnet,
+                Some(High),
+                "Sonnet high, Astra high =, Neon high =",
+            ),
+            (
+                Family::Astra,
+                Some(Max),
+                "Opus max =, Astra max, Neon xhigh =",
+            ),
+            (
+                Family::Astra,
+                Some(Ultra),
+                "Opus max Ultra =, Astra max Ultra, Neon xhigh =",
+            ),
+            (
+                Family::Astra,
+                Some(Persistent),
+                "Opus max =, Astra max persistent, Neon xhigh =",
+            ),
+            (
+                Family::Terra,
+                Some(Low),
+                "Opus medium =, Terra low, Neon medium =",
+            ),
+            (
+                Family::Neon,
+                Some(Xhigh),
+                "Opus max =, Astra max =, Neon xhigh",
+            ),
+            (
+                Family::Neon,
+                Some(High),
+                "Opus high =, Astra high =, Neon high",
+            ),
             (Family::Carbon, None, "Opus max =, Astra max =, Carbon high"),
-            (Family::Carbon, Some(High), "Opus high =, Astra high =, Carbon high"),
+            (
+                Family::Carbon,
+                Some(High),
+                "Opus high =, Astra high =, Carbon high",
+            ),
         ] {
             assert_eq!(row(family, effort), runs, "{family:?} {effort:?}");
         }
@@ -240,13 +310,31 @@ mod tests {
         let opus = Started::new(Family::Opus, Some(Max));
         let some = |words: &str, fit| Some((words.to_owned(), fit));
         // The client's strongest model at the same level is no loss.
-        assert_eq!(on(&fable, &[(Family::Opus, &STEPS)]), some("Opus high", Fit::Equal));
-        assert_eq!(on(&opus, &[(Family::Sonnet, &STEPS)]), some("Sonnet max", Fit::Weaker));
-        assert_eq!(on(&opus, &[(Family::Opus, &[Low, High])]), some("Opus high", Fit::Weaker));
-        assert_eq!(on(&opus, &[(Family::Astra, &[Low, High])]), some("Astra high", Fit::Weaker));
-        assert_eq!(on(&opus, &[(Family::Sol, &STEPS)]), some("Sol max", Fit::Weaker));
+        assert_eq!(
+            on(&fable, &[(Family::Opus, &STEPS)]),
+            some("Opus high", Fit::Equal)
+        );
+        assert_eq!(
+            on(&opus, &[(Family::Sonnet, &STEPS)]),
+            some("Sonnet max", Fit::Weaker)
+        );
+        assert_eq!(
+            on(&opus, &[(Family::Opus, &[Low, High])]),
+            some("Opus high", Fit::Weaker)
+        );
+        assert_eq!(
+            on(&opus, &[(Family::Astra, &[Low, High])]),
+            some("Astra high", Fit::Weaker)
+        );
+        assert_eq!(
+            on(&opus, &[(Family::Sol, &STEPS)]),
+            some("Sol max", Fit::Weaker)
+        );
         // A model without levels sets its own, and nobody starts Fable or OpenCode unasked.
-        assert_eq!(on(&opus, &[(Family::Opus, &[])]), some("Opus its own", Fit::Same));
+        assert_eq!(
+            on(&opus, &[(Family::Opus, &[])]),
+            some("Opus its own", Fit::Same)
+        );
         assert_eq!(on(&opus, &[(Family::Fable, &STEPS)]), None);
         assert_eq!(on(&opus, &[(Family::DeepSeek, &[])]), None);
         assert_eq!(on(&opus, &[]), None);
@@ -273,8 +361,14 @@ mod tests {
             let starts: Vec<_> = clients.iter().filter_map(|c| start(*c, quality)).collect();
             words(&starts)
         };
-        assert_eq!(says(Quality::Best, &clients), "Opus and Astra max, Neon xhigh");
-        assert_eq!(says(Quality::Best, &clients[1..]), "Astra max and Neon xhigh");
+        assert_eq!(
+            says(Quality::Best, &clients),
+            "Opus and Astra max, Neon xhigh"
+        );
+        assert_eq!(
+            says(Quality::Best, &clients[1..]),
+            "Astra max and Neon xhigh"
+        );
         assert_eq!(says(Quality::Best, &clients[..1]), "Opus at max");
         assert_eq!(
             says(Quality::Balanced, &clients),

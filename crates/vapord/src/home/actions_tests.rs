@@ -35,6 +35,7 @@ fn session(key: &str, prompt: &str) -> NewSession {
         title: None,
         family: Family::Fable,
         effort: Some(Effort::High),
+        ultra: false,
         folder: "/".into(),
         mission: None,
     }
@@ -242,6 +243,7 @@ async fn the_screen_hears_the_new_session() {
         let choice = Choice {
             target: vapor_proto::home::Target::Model(Family::Fable),
             effort: None,
+            ultra: false,
             folder: Some("/".into()),
         };
         let prompt = "Look around".into();
@@ -602,6 +604,7 @@ async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() 
             choice: Choice {
                 target: vapor_proto::home::Target::Model(Family::Fable),
                 effort: Some(Effort::High),
+                ultra: false,
                 folder: Some("/".into())
             },
         }
@@ -1285,6 +1288,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
     let choice = Choice {
         target: vapor_proto::home::Target::Model(Family::Fable),
         effort: Some(Effort::High),
+        ultra: false,
         folder: Some("/".into()),
     };
     let prompt = "Check the build".to_owned();

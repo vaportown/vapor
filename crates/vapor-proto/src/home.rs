@@ -224,11 +224,12 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn order_for(&self, effort: Option<Effort>) -> &[String] {
-        self.by_effort
-            .iter()
-            .find(|(level, _)| Some(*level) == effort)
-            .map_or(&self.order, |(_, ids)| ids)
+    /// The logins that would take a start at this level, the first one first.
+    pub fn order_for(&self, effort: Option<Effort>, ultra: bool) -> &[String] {
+        let at = |wanted: Effort| self.by_effort.iter().find(|(level, _)| *level == wanted);
+        let ultra = ultra.then(|| at(Effort::Ultra)).flatten();
+        let found = ultra.or_else(|| effort.and_then(at));
+        found.map_or(&self.order, |(_, ids)| ids)
     }
 }
 

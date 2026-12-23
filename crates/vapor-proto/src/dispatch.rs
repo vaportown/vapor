@@ -251,6 +251,21 @@ impl Started {
             _ => self.effort,
         }
     }
+
+    /// `Opus high`, `Astra max with Ultra`, or only the model when it sets its own level.
+    pub fn words(&self) -> String {
+        let mut words = self.family.name().to_owned();
+        let level = self.effort.filter(|_| !self.persistent);
+        let level = level.or(self.persistent.then_some(Effort::Persistent));
+        if let Some(level) = level {
+            words.push(' ');
+            words.push_str(level.name());
+        }
+        if self.ultra == Some(true) {
+            words.push_str(" with Ultra");
+        }
+        words
+    }
 }
 
 /// What the wrapper actually started. The request stays in [`Started`].

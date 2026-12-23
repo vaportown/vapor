@@ -20,8 +20,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use vapor_core::choice::{self, release};
+use vapor_core::choice::release;
 use vapor_core::ranking::{limit_is_a_guess, window_limited};
+use vapor_core::strength;
 use vapor_os::private_file;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, Room, Secs};
@@ -46,10 +47,18 @@ pub struct Offer {
 }
 
 impl Offer {
-    /// The client's options for this model. A level that the model lacks becomes the next
+    /// The client's options for this start. A level that the model lacks becomes the next
     /// lower one. Without a level, the client uses its own.
-    pub fn args(&self, effort: Option<Effort>) -> Vec<String> {
-        let level = effort.and_then(|want| choice::fit(&self.efforts, want));
+    ///
+    /// Claude Code takes its Ultra switch from its settings, so it isn't among these.
+    pub fn args(&self, start: &Started) -> Vec<String> {
+        // Codex names both of its switches where its levels stand.
+        let switch = start
+            .word()
+            .filter(|word| !word.is_step() && self.efforts.contains(word));
+        // Where the login has no open turn, its deepest level comes closest.
+        let want = start.effort.or(start.persistent.then_some(Effort::Max));
+        let level = switch.or_else(|| strength::level(want?, &self.efforts));
         let model = |id: &str| vec!["--model".to_owned(), id.to_owned()];
         let mut args = model(&self.release);
         match (self.family.client(), level) {
@@ -64,7 +73,7 @@ impl Offer {
             }
             (Client::Antigravity, _) => {
                 // Each level is a model of its own here, so one has to be named.
-                let level = level.or_else(|| choice::fit(&self.efforts, choice::USUAL));
+                let level = level.or_else(|| strength::level(Effort::Max, &self.efforts));
                 if let Some(level) = level.map(Effort::name) {
                     args = model(&format!("{}-{level}", self.release));
                     args.extend(["--effort", level].map(String::from));
@@ -227,9 +236,19 @@ impl Lists {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for login in logins.filter(|l| room(l, started.family, now) == Room::Ready) {
             if let Some(offer) = self.offer(&login.id, started.family) {
-                let level = started.effort.and_then(|e| choice::fit(&offer.efforts, e));
+                let level = started
+                    .effort
+                    .and_then(|want| strength::level(want, &offer.efforts));
+                let switch = started
+                    .word()
+                    .is_none_or(|word| word.is_step() || offer.efforts.contains(&word));
                 // A level above the wanted one means that the model has nothing lower.
-                let rank = (version(&offer.release), level <= started.effort, level);
+                let rank = (
+                    version(&offer.release),
+                    level <= started.effort,
+                    level,
+                    switch,
+                );
                 groups.entry(Reverse(rank)).or_default().push(offer.login);
             }
         }
@@ -588,7 +607,7 @@ mod tests {
     fn each_client_gets_the_model_and_the_effort_in_its_own_words() {
         let args = |family, effort| {
             let offer = Lists::default().offer(&id("x"), family).unwrap();
-            offer.args(effort).join(" ")
+            offer.args(&Started::new(family, effort)).join(" ")
         };
         let high = Some(Effort::High);
         assert_eq!(args(Family::Opus, high), "--model opus --effort high");
@@ -600,15 +619,29 @@ mod tests {
             args(Family::Helium, high),
             "--model gemini-helium-high --effort high"
         );
-        // A level that the model lacks, and none at all.
+        // Codex has a word for its switches in place of the level. Claude Code takes its
+        // switch from its settings.
+        assert_eq!(
+            args(Family::Sol, Some(Effort::Ultra)),
+            "--model gpt-6.2-sol -c model_reasoning_effort=\"ultra\""
+        );
+        assert_eq!(
+            args(Family::Astra, Some(Effort::Persistent)),
+            "--model gpt-6.3-astra -c model_reasoning_effort=\"persistent\""
+        );
         assert_eq!(
             args(Family::Opus, Some(Effort::Ultra)),
             "--model opus --effort max"
         );
+        // A turn that stays open, on a model that can't, and no level at all.
+        assert_eq!(
+            args(Family::Sol, Some(Effort::Persistent)),
+            "--model gpt-6.2-sol -c model_reasoning_effort=\"max\""
+        );
         assert_eq!(args(Family::Sol, None), "--model gpt-6.2-sol");
         assert_eq!(
             args(Family::Neon, None),
-            "--model gemini-4-neon-high --effort high"
+            "--model gemini-4-neon-xhigh --effort xhigh"
         );
         assert_eq!(
             args(Family::DeepSeek, high),

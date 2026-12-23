@@ -128,6 +128,8 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
             fixed: None,
             best: "strongest choice".into(),
             balanced: "usual choice".into(),
+            saved: None,
+            note: None,
         }));
         let at = stand_in::serve(move |asked| {
             if asked.what == format!("POST {}", wire::ACT) {
@@ -185,6 +187,8 @@ fn quality_shows_why_it_is_fixed_on_read_and_write() {
         fixed: Some(reason.into()),
         best: String::new(),
         balanced: String::new(),
+        saved: None,
+        note: None,
     }));
     let at = stand_in::serve(move |asked| {
         if asked.what.starts_with("GET ") {

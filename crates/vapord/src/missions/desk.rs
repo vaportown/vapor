@@ -763,6 +763,7 @@ impl Desk {
             title: Some(format!("{}: {title}", worker.name)),
             family: worker.model,
             effort: worker.effort,
+            ultra: false,
             folder: copy.map_or(mission.folder.clone(), |copy| {
                 copy.folder.to_string_lossy().into_owned()
             }),
@@ -881,7 +882,7 @@ impl Desk {
         self.hands
             .client(&Job {
                 login: &login,
-                model: &offer.args(Some(Effort::High)),
+                model: &offer.args(&Started::new(turn.model, Some(Effort::High))),
                 dir,
                 folders: &folders,
                 prompt: &prompt,

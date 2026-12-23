@@ -293,6 +293,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         title: None,
         family: Family::Opus,
         effort: None,
+        ultra: false,
         folder: "/".into(),
         mission: Some((mission.into(), Role::Chat)),
     }

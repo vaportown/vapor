@@ -43,7 +43,7 @@ pub(super) fn capture(
         .as_ref()
         .and_then(|(home, started)| {
             let offer = model_cache::offer(home, login, started.family)?;
-            Some(offer.args(started.effort))
+            Some(offer.args(started))
         })
         .unwrap_or_default();
     let mut args = picked.iter().chain(&config.extra_args).map(String::as_str);
@@ -184,7 +184,10 @@ mod tests {
         let mut config = RunnerConfig::new(Claude, "/work");
         config.started = Some((
             home.path().to_owned(),
-            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, Some(vapor_proto::home::Effort::High)),
+            vapor_proto::dispatch::Started::new(
+                vapor_proto::home::Family::Opus,
+                Some(vapor_proto::home::Effort::High),
+            ),
         ));
         let options = capture(&config, Claude, &AccountId("a".into()), None).unwrap();
         assert_eq!(

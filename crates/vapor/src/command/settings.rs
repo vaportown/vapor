@@ -129,7 +129,7 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             Quality::LABEL,
             row.value.label(),
             Quality::NAME,
-            row.fixed.as_deref(),
+            row.fixed.as_deref().or(row.note.as_deref()),
         );
     };
     match action {

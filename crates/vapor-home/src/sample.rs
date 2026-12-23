@@ -199,6 +199,7 @@ pub fn quiet() -> Home {
     .map(|(family, effort)| Choice {
         target: Target::Model(family),
         effort: Some(effort),
+        ultra: false,
         folder: None,
     })
     .collect();
@@ -841,7 +842,9 @@ fn models() -> Vec<ModelRow> {
                         (_, Family::Astra) => {
                             vec![Low, Medium, High, Xhigh, Persistent, Max, Ultra]
                         }
-                        _ => vec![Low, Medium, High, Xhigh, Max],
+                        (_, Family::Carbon) => vec![Low, Medium, High],
+                        (Client::Antigravity, _) => vec![Low, Medium, High, Xhigh],
+                        _ => vec![Low, Medium, High, Xhigh, Max, Ultra],
                     },
                     room: if client == Client::Antigravity {
                         Room::UsedUp {
