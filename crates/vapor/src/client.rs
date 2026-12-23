@@ -114,7 +114,6 @@ const RESET_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 fn request_io_timeout(method: &str, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
-        ("POST", "/v1/routing/preview") => ROUTING_PREVIEW_TIMEOUT,
         ("POST", "/v1/dispatch") if path.contains("?beside=") => Duration::from_secs(60),
         ("POST", route)
             if route.starts_with("/v1/accounts/") && route.ends_with("/claim-reset") =>
@@ -137,9 +136,6 @@ fn reset_claim_waits_for_the_provider_without_changing_other_response_deadlines(
     );
     assert_eq!(request_io_timeout("GET", "/v1/snapshot"), IO_TIMEOUT);
 }
-
-// Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
-const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
@@ -172,7 +168,6 @@ fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<Stri
         "/v1/history/auto-summaries/models" | "/v1/history/auto-summaries/selection" => {
             "summary model selection"
         }
-        "/v1/routing/review" => "routing review",
         _ => return None,
     };
     let message = match status {
@@ -184,7 +179,6 @@ fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<Stri
             }).unwrap_or("unknown version");
             format!("The running host ({running}) doesn’t offer {feature}. This CLI is {}. Check `vapor daemon status`. If an update is pending, run `vapor daemon restart` when sessions and jobs are idle.", env!("CARGO_PKG_VERSION"))
         }
-        409 if path == "/v1/routing/review" => "Routing changed or is managed on this host. Run `vapor routing review` before editing.".to_owned(),
         409 => "The summary settings changed or the selected model or effort is unavailable. Check `vapor history auto-summaries status` and `vapor history auto-summaries models`.".to_owned(),
         _ => format!("The host couldn’t confirm {feature}. Check the host and review the settings before trying again."),
     };
@@ -3429,7 +3423,6 @@ impl From<MissionFailure> for String {
 
 const MISSION_COMMANDS: &str = "/v1/missions/commands";
 const REVIEWED_MISSION_COMMANDS: &str = "/v1/missions/commands?reviewed_cwd=true";
-const ROUTING_PREVIEW: &str = "/v1/routing/preview";
 
 // Older hosts return a sentence for a rejected directory. Match known replies
 // exactly and keep arbitrary host or proxy text out of the terminal.
@@ -3439,10 +3432,7 @@ fn mission_project_hint(
     response: &HttpResponse,
 ) -> Option<&'static str> {
     if method != "POST"
-        || !matches!(
-            resource,
-            MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS | ROUTING_PREVIEW
-        )
+        || !matches!(resource, MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS)
         || !matches!(response.status, 400 | 412)
     {
         return None;
@@ -3450,28 +3440,6 @@ fn mission_project_hint(
     #[derive(serde::Deserialize)]
     struct Rejection<'a> {
         error: &'a str,
-    }
-    if resource == ROUTING_PREVIEW {
-        // Earlier hosts answer a rejected preview directory with this plain text.
-        let error = match serde_json::from_slice::<Rejection<'_>>(&response.body) {
-            Ok(rejection) => rejection.error,
-            Err(_) if response.body == b"Select a project on this host" => {
-                "Select a project and its matching directory on this host."
-            }
-            Err(_) => return None,
-        };
-        return match (response.status, error) {
-            (400, "Select a project and its matching directory on this host.") => Some(
-                "Run `vapor routing preview taste` from a Git project directly under ~/src or a folder open in Rex, or pass `--project NAME --cwd PATH` for one.",
-            ),
-            (400, "Choose an absolute project directory.") => {
-                Some("Pass `--project NAME --cwd PATH` with an absolute folder path on the host.")
-            }
-            (400, "The project directory is unavailable." | "Choose a project directory.") => {
-                Some("The project folder is unavailable. Check the `--cwd` path on the host.")
-            }
-            _ => None,
-        };
     }
     let rejection: Rejection<'_> = serde_json::from_slice(&response.body).ok()?;
     match (response.status, rejection.error) {
@@ -4159,11 +4127,6 @@ exit 1
                 .unwrap()
                 .contains("status")
         );
-        assert!(
-            settings_error("/v1/routing/review", 409, None)
-                .unwrap()
-                .contains("routing review")
-        );
         assert!(settings_error("/v2/missions", 404, None).is_none());
     }
 
@@ -4791,7 +4754,6 @@ exit 1
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let command = "/v1/missions/commands";
         let reviewed = "/v1/missions/commands?reviewed_cwd=true";
-        let preview = "/v1/routing/preview";
         let mismatch = r#"{"error":"Select a project and its matching directory on this host."}"#;
         let changed = r#"{"error":"The Mission project directory changed."}"#;
         let generic = "The host could not complete the Mission request.";
@@ -4833,32 +4795,6 @@ exit 1
             (command, 412, mismatch, generic),
             ("/v1/fuel-pools/commands", 400, mismatch, generic),
             (command, 409, mismatch, "Read its current state"),
-            (preview, 400, mismatch, "--project NAME --cwd PATH"),
-            (
-                preview,
-                400,
-                "Select a project on this host",
-                "--project NAME --cwd PATH",
-            ),
-            (
-                preview,
-                400,
-                r#"{"error":"Choose an absolute project directory."}"#,
-                "absolute",
-            ),
-            (
-                preview,
-                400,
-                r#"{"error":"The project directory is unavailable."}"#,
-                "--cwd",
-            ),
-            (
-                preview,
-                400,
-                "Select a project on this host /private/untrusted",
-                generic,
-            ),
-            (preview, 412, mismatch, generic),
         ] {
             let serve = async {
                 let mut stream = accept_tcp_bounded(&listener).await;
@@ -4925,53 +4861,6 @@ exit 1
                 )
             );
             assert!(result.unwrap_err().contains(expected));
-        }
-    }
-
-    #[tokio::test]
-    async fn slow_routing_preview_outlasts_an_ordinary_relay_request() {
-        use tokio::io::AsyncBufReadExt;
-
-        for (method, resource, should_complete) in [
-            ("POST", "/v1/routing/preview", true),
-            ("GET", "/v1/routing/preferences", false),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/api/relay", listener.local_addr().unwrap());
-            let client = VaporClient::new(&url, None).unwrap();
-            let call = tokio::spawn(async move {
-                client
-                    .mission_request::<bool>(method, resource, Some("studio"), None)
-                    .await
-            });
-            let mut stream = accept_tcp_bounded(&listener).await;
-            let mut first_line = String::new();
-            tokio::io::BufReader::new(&mut stream)
-                .read_line(&mut first_line)
-                .await
-                .unwrap();
-            assert_eq!(
-                first_line,
-                format!("{method} /api/relay{resource}?host_id=studio HTTP/1.1\r\n")
-            );
-
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(23)).await;
-            tokio::task::yield_now().await;
-            tokio::time::resume();
-            if should_complete {
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
-                    .await
-                    .unwrap();
-            }
-            drop(stream);
-            let result = call.await.unwrap();
-            if should_complete {
-                assert!(result.unwrap());
-            } else {
-                assert!(result.unwrap_err().contains("timed out"));
-            }
         }
     }
 

@@ -19,23 +19,26 @@ pub struct Canvas {
     pub grid: Grid,
     pub pictures: Vec<Shown>,
     pub cursor: Option<(u16, u16)>,
+    /// The terminal has to say where the pointer is, because a preview follows it.
+    pub follows: bool,
 }
 
 impl Canvas {
     pub fn new(frame: &Frame, rows: u16, theme: &Theme) -> Self {
-        let cols = frame.margins.cols;
         let mut canvas = Self {
-            grid: Grid::new(cols, rows),
+            grid: Grid::new(frame.cols, rows),
             pictures: Vec::new(),
             cursor: None,
+            follows: frame.previews,
         };
-        for y in frame.thumb.clone() {
-            let (x, line) = (cols.saturating_sub(1), Safe::new("▕"));
-            canvas.grid.put(x, y as u16, &line, theme.edge());
+        for (x, rows) in &frame.thumbs {
+            for y in rows.clone() {
+                canvas.grid.put(*x, y, &Safe::new("▕"), theme.edge());
+            }
         }
         let main = frame.main();
         for (i, row) in frame.rows.iter().enumerate() {
-            let y = i as u16;
+            let y = row.y;
             let mark = if main == Some(i) {
                 canvas.cursor = row.cursor.map(|x| (x, y));
                 Some(('▎', theme.mark()))
@@ -46,7 +49,7 @@ impl Canvas {
             };
             if let Some((c, look)) = mark {
                 let mark = Safe::new(&c.to_string());
-                canvas.grid.put(frame.margins.mark(), y, &mark, look);
+                canvas.grid.put(row.margins.mark(), y, &mark, look);
             }
             for spot in &row.spots {
                 canvas.put(spot, y, theme);
@@ -145,6 +148,7 @@ impl Painter {
     /// An empty screen, and the bytes that make it one.
     fn wipe(&mut self, (cols, rows): (u16, u16), out: &mut String) -> Canvas {
         out.push_str("\x1b[0m\x1b[2J\x1b[?25l");
+        out.push_str(CLICKS);
         if self.theme.depth == Depth::Full {
             let Rgb([r, g, b]) = ACCENT;
             let _ = write!(out, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x07");
@@ -154,6 +158,7 @@ impl Painter {
             grid: Grid::new(cols, rows),
             pictures: Vec::new(),
             cursor: None,
+            follows: false,
         }
     }
 
@@ -200,7 +205,7 @@ impl Painter {
     /// The bytes that turn what the terminal shows into this frame. There are none when
     /// nothing changed.
     pub fn draw(&mut self, frame: &Frame, rows: u16, ms: u64) -> String {
-        let size = (frame.margins.cols, rows);
+        let size = (frame.cols, rows);
         let new = Canvas::new(frame, rows, &self.theme);
         let mut out = String::new();
         let old = match self.shown.take() {
@@ -210,6 +215,9 @@ impl Painter {
         new.grid.changes(&old.grid, &mut out);
         if new.pictures != old.pictures {
             self.album.changes(&new.pictures, self.cell, &mut out);
+        }
+        if new.follows != old.follows {
+            out.push_str(if new.follows { MOVES } else { CLICKS });
         }
         // A ripple that has faded can't be seen, so it goes when something else changes.
         if let Some((id, end)) = self.ripple
@@ -238,6 +246,12 @@ impl Painter {
         together(&out)
     }
 }
+
+/// The terminal says when the pointer comes to another cell.
+const MOVES: &str = "\x1b[?1003h";
+/// It reports only clicks and the wheel. Some terminals know one of the two modes at a time,
+/// so clicks have to be asked for again.
+const CLICKS: &str = "\x1b[?1003l\x1b[?1000h";
 
 /// The terminal shows everything between these two at once.
 fn together(bytes: &str) -> String {
@@ -303,6 +317,23 @@ mod tests {
         both.rows[3].marked = true;
         let both = Canvas::new(&both, 6, &theme()).grid.text();
         assert_eq!(both, "\n▎ Fix\n\n▸ 9 working\n\n\n");
+    }
+
+    // [screen.pointer]
+    #[test]
+    fn the_terminal_says_where_the_pointer_is_only_while_a_preview_follows_it() {
+        let mut painter = Painter::new(theme());
+        let mut frame = frame("Fix", true);
+        assert!(!painter.draw(&frame, 6, 0).contains(MOVES));
+        frame.previews = true;
+        assert!(painter.draw(&frame, 6, 0).contains(MOVES));
+        assert_eq!(painter.draw(&frame, 6, 0), "");
+        // An editor had the terminal in between, so it has to be asked again.
+        painter.forget();
+        assert!(painter.draw(&frame, 6, 0).contains(MOVES));
+        frame.previews = false;
+        let narrow = painter.draw(&frame, 6, 0);
+        assert!(narrow.contains(CLICKS) && !narrow.contains(MOVES));
     }
 
     #[test]

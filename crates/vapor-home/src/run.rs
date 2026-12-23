@@ -252,8 +252,11 @@ fn drive_by(
                     Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
                     Input::Pictures => own.pictures = options.pictures,
                     input => {
+                        // Where the pointer is doesn't matter for the next start.
+                        if !matches!(input, Input::Point { .. }) {
+                            keep_due = keep_due.or(Some(ms + KEEP));
+                        }
                         screen.input(input, ms);
-                        keep_due = keep_due.or(Some(ms + KEEP));
                     }
                 }
             }
@@ -707,6 +710,24 @@ mod tests {
         assert!(shown.contains("Claude  Opus  xhigh"), "{shown}");
     }
 
+    #[test]
+    fn a_request_whose_answer_got_lost_is_back_after_ten_seconds() {
+        let shown = |until| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::Bytes(b"\x1b[B".into())),
+                (6_000, Event::Bytes(b"\r".into())),
+            ];
+            play(events, until).shown.contains("3 more need you")
+        };
+        // Enter leaves two more at once. No reply comes, and no further key.
+        assert_eq!(
+            [5_999, 6_001, 15_999, 16_001].map(shown),
+            [true, false, false, true]
+        );
+    }
+
     // [screen.fast]
     #[test]
     fn a_quiet_hour_writes_nothing_and_wakes_once_a_minute() {
@@ -714,6 +735,18 @@ mod tests {
         let hour = play(Vec::new(), 3_600_000);
         assert_eq!(hour.written, start.written);
         assert_eq!((start.wakes, hour.wakes), (0, 60));
+    }
+
+    // [screen.pointer]
+    #[test]
+    fn a_pointer_that_moves_over_one_column_writes_nothing() {
+        let moves = (0..100).map(|n| {
+            let bytes = format!("\x1b[<35;{};{}M", n % 70 + 1, n % 20 + 1);
+            (1_000 + 10 * n, Event::Bytes(bytes.into()))
+        });
+        let (rests, moved) = (play(Vec::new(), 50_000), play(moves.collect(), 50_000));
+        assert_eq!(moved.written, rests.written);
+        assert_eq!((rests.wakes, moved.wakes), (0, 100));
     }
 
     #[test]

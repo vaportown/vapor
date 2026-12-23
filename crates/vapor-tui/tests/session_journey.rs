@@ -116,7 +116,6 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     panel.update(Step::Routing {
         ready: vec![ProviderKind::Codex; 2],
         unavailable: 0,
-        preferences: Some(Default::default()),
     });
     let routing = support::surface(30, "first-run-routing.svg", |f| panel.draw(f));
     for phrase in [
@@ -125,17 +124,10 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
         "2 harnesses",
         "vapor codex",
         "Enter Summaries",
-        "d Details",
     ] {
         assert!(routing.contains(phrase), "{routing}");
     }
     assert!(!routing.contains("Mission") && !routing.contains("Fable"));
-    assert_eq!(panel.key(KeyCode::Char('d')), None);
-    let details = support::surface(100, "first-run-details.svg", |f| panel.draw(f));
-    for phrase in ["Fable", "Astra", "Routine", "Esc Back"] {
-        assert!(details.contains(phrase), "{details}");
-    }
-    assert_eq!(panel.key(KeyCode::Esc), None);
     assert_eq!(panel.key(KeyCode::Esc), None);
     assert_eq!(panel.key(KeyCode::Char('f')), Some(Action::Import));
     panel.update(Step::Retry("The service stopped during import."));
@@ -150,7 +142,6 @@ fn first_run_needs_consent_for_service_and_import_and_can_recover() {
     panel.update(Step::Routing {
         ready: vec![ProviderKind::Claude, ProviderKind::Codex],
         unavailable: 0,
-        preferences: Some(Default::default()),
     });
     assert_eq!(panel.key(KeyCode::Enter), Some(Action::SummaryStatus));
     panel.update(Step::Summaries(SummarySetup::new(
