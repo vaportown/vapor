@@ -21,7 +21,11 @@ Vapor waits for approval only when GitHub requires it. If a reviewer requests ch
 
 Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
 
-Use `vapor land --cancel` to stop a watch. Cancelling cannot undo a completed merge. To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
+Each session registers for itself. If two sessions request a merge of the same pull request, both get the result. Mission sessions can watch checks with `--no-merge`. Missions currently have no permission to merge.
+
+Use `vapor land --cancel` to stop watching in this session. Other callers keep their watches and merge requests. A merge already queued on GitHub can still go through. To cancel for everyone, run `vapor land --cancel <url>` from your own shell outside the session. Cancelling cannot undo a completed merge.
+
+To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
 
 ## Check a mission worker’s branch
 
