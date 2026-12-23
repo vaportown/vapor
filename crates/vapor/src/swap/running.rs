@@ -561,6 +561,13 @@ mod tests {
         assert!(!border_says_ultracode(&[BORDER.to_owned()]));
     }
 
+    /// The rule also holds the session's name, which often is the person's first prompt.
+    #[test]
+    fn a_name_with_the_word_does_not_turn_ultracode_on() {
+        let named = "\u{2500}".repeat(40) + " Explain what ultracode costs \u{2500}";
+        assert!(!border_says_ultracode(&screen(&named)));
+    }
+
     #[test]
     fn what_the_client_ran_with_replaces_what_it_was_started_with() {
         let mut args = words("--model opus --verbose --effort=low -- --model x");
