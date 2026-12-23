@@ -28,5 +28,6 @@ def journey(*says, limit=60, new=False, classic=False):
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
 
-for n in range(3):  # Only on this branch.
-    JOURNEYS[f"day.claude-full-{n}"] = JOURNEYS["day.claude-full"]
+for n in range(20):  # Only on this branch: does it pass twenty times in a row?
+    for name in "limits.free-reset", "limits.free-reset-silent":
+        JOURNEYS[f"{name}-{n}"] = JOURNEYS[name]
