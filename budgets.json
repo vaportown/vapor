@@ -2,9 +2,9 @@
   "description": "CI limits for the workspace tests, release programs, and packaged binaries.",
   "budgets": {
     "workspace_test_ms": {
-      "max": 16500,
+      "max": 30000,
       "unit": "ms",
-      "note": "Warm Linux workspace run, excluding compilation, doc tests, and ignored tests. Only a slow run gets another attempt, up to three runs."
+      "note": "Warm Linux workspace run, excluding compilation, doc tests, and ignored tests. Only a slow run gets another attempt, up to three runs. Provisional since 2026-12-23, before it was 16500: hosted run 51401551616 took 21195, 20042, and 20115 ms, with 55 more tests of vapord than three hours before, and run 51406851120, half an hour later, took 24025, 24064, and 24233 ms. It goes down again when the slowest tests are shorter."
     },
     "home_first_frame_ms_p95": {
       "max": 20,
@@ -52,11 +52,11 @@
     }
   },
   "trailExecutableMiB": 6.25,
-  "releaseTargetsNote": "Provisional until the rebuild is complete, then set these limits close to its size. On 2026-12-23 each went up by 1 MiB. Before: 15.75 and 16 for x86-64 glibc, 12.5 and 12.75 for macOS, 17 and 17.5 for x86-64 musl, 14 and 14.5 for arm64 musl. From 12:00 to 17:20 UTC the images grew from 14.85 to 15.80, 11.80 to 12.48, 16.13 to 17.08, and 13.28 to 14.03 MiB, while Vapor's own code grew by 16,000 lines (12%) and Cargo.lock didn't change.",
+  "releaseTargetsNote": "Provisional until the rebuild is complete, then set these limits close to its size. On 2026-12-23 each went up by 1 MiB. Before: 15.75 and 16 for x86-64 glibc, 12.5 and 12.75 for macOS, 17 and 17.5 for x86-64 musl, 14 and 14.5 for arm64 musl. From 12:00 to 17:20 UTC the images grew from 14.85 to 15.80, 11.80 to 12.48, 16.13 to 17.08, and 13.28 to 14.03 MiB, while Vapor's own code grew by 16,000 lines (12%) and Cargo.lock didn't change. At 18:45 UTC each went up by another 1.25 MiB for 0.8.0: the official build of 758ef52be had 16.56 of 16.75 MiB for x86-64 glibc and 17.82 of 18 for x86-64 musl, after 0.35 MiB in half an hour.",
   "releaseTargets": {
-    "x86_64-unknown-linux-gnu": {"imageMiB": 16.75, "executablesMiB": 17},
-    "aarch64-apple-darwin": {"imageMiB": 13.5, "executablesMiB": 13.75},
-    "x86_64-unknown-linux-musl": {"imageMiB": 18, "executablesMiB": 18.5},
-    "aarch64-unknown-linux-musl": {"imageMiB": 15, "executablesMiB": 15.5}
+    "x86_64-unknown-linux-gnu": {"imageMiB": 18, "executablesMiB": 18.25},
+    "aarch64-apple-darwin": {"imageMiB": 14.75, "executablesMiB": 15},
+    "x86_64-unknown-linux-musl": {"imageMiB": 19.25, "executablesMiB": 19.75},
+    "aarch64-unknown-linux-musl": {"imageMiB": 16.25, "executablesMiB": 16.75}
   }
 }

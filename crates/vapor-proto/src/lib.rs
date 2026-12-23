@@ -8,7 +8,7 @@ pub mod chapters;
 pub mod dispatch;
 pub mod home;
 mod login;
-pub use login::{NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
+pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;
@@ -691,6 +691,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    Compacting,
 }
 
 impl LiveActivity {
@@ -703,6 +704,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::Compacting => "Compacting the conversation",
         }
     }
 }

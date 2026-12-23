@@ -58,6 +58,8 @@ async fn db<T: Send + 'static>(
 fn changed(state: &DaemonState) {
     super::touch(state);
     state.mission_wake().notify_one();
+    // A new mission gets its letters.
+    state.used().wake.notify_one();
 }
 
 /// Check for changes made during a rollback before scheduling any work.
@@ -101,7 +103,14 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .partition(|m| m.mission.status == Status::Archived);
     open.into_iter()
         .chain(archived.into_iter().take(ARCHIVED))
-        .map(|listed| on_the_screen(listed, sessions, needs, title))
+        .map(|listed| {
+            let used = state.used().of(&listed.mission.id);
+            Mission {
+                code: used.code,
+                fuel: used.fuel,
+                ..on_the_screen(listed, sessions, needs, title)
+            }
+        })
         .collect()
 }
 
@@ -290,6 +299,7 @@ pub(crate) async fn start(
                 effort: None,
                 ultra: false,
                 folder: Some(new.folder),
+                login: None,
             };
             models::started(&daemon, &choice);
         }
@@ -439,6 +449,7 @@ pub(crate) async fn fresh_chat(
         effort: choice.effort,
         ultra: choice.ultra == Some(true),
         folder: mission.folder,
+        login: None,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await

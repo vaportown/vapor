@@ -620,15 +620,212 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     assert!(written.text().is_empty());
 }
 
+const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission("Waiting for your answer"));
+
+/// A recording of Claude Code 2.1.357. The person opens the pane in two other sizes while
+/// its request waits, and allows it from Vapor's screen, once too early and once in time.
 #[test]
-fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
+fn an_answer_is_pressed_once_after_the_pane_changed_its_size_twice() {
+    use crate::approvals::{ApprovalMode, answers::Answers};
+    use vapor_notify::menu::Answer;
+    let recording =
+        include_bytes!("../../../../vapor-vt/tests/fixtures/claude-tall-request-80x24.raw");
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    let answers = Answers::default();
+    let reports = answers.subscribe();
+    let mut approver =
+        Approver::new(ApprovalMode::Off, SessionId("s".into()), pace).with_answers(answers.clone());
+    let start = Instant::now();
+    let mut now = 0;
+    // The session loop reads each write of the client by itself, and looks twice.
+    let mut show = |pty: &mut LivePty, approver: &mut Approver, bytes: &[u8]| {
+        pty.reads.fetch_add(1, Ordering::Release);
+        LimitTurns::default().absorb_output(pty, bytes, false, approver);
+        for _ in 0..2 {
+            now += 20;
+            let at = start + Duration::from_millis(now);
+            terminal_step(approver, pty, at);
+            let view = ScreenView::read(pty);
+            let frame = pty.approval_frame(&view, at);
+            if let Some(key) = approver.person_key(|| Some(now), frame, true, &pty.modes) {
+                let sent = pty.send_keys_if(key, || approver.person_key_current(|| Some(now)));
+                approver.person_key_written(sent);
+            }
+        }
+        now
+    };
+    let offered = || reports.borrow().menu.as_ref().map(|menu| menu.id);
+    let took = || reports.borrow().took.map(|took| (took.id, took.pressed));
+
+    let mut drawn = 4625;
+    pty.resize(TermSize { rows: 24, cols: 80 });
+    show(&mut pty, &mut approver, &recording[..drawn]);
+    assert_eq!(offered(), None, "only the end of the request can be seen");
+    let mut early = None;
+    for (cols, rows, until) in [(80, 60, 9127), (120, 60, 14606)] {
+        approver.withdraw_offer();
+        pty.resize(TermSize { rows, cols });
+        let half = drawn + (until - drawn) / 2;
+        show(&mut pty, &mut approver, &recording[drawn..half]);
+        assert_eq!((offered(), written.text().as_str()), (None, ""));
+        assert_eq!(took(), early.map(|id| (id, false)));
+        let now = show(&mut pty, &mut approver, &recording[half..until]);
+        drawn = until;
+        // The next size comes before the loop can press this one.
+        let id = offered().expect("the whole request has answers");
+        answers.give(Answer::new(id, true, now));
+        early = Some(id);
+    }
+    assert_eq!(written.text(), "");
+    for _ in 0..3 {
+        show(&mut pty, &mut approver, b"");
+        assert_eq!(written.text(), "\r");
+    }
+    assert_eq!((offered(), took()), (None, early.map(|id| (id, true))));
+}
+
+/// `menu` in a pane that has room only for its rows from `from` on.
+fn cut(menu: &str, from: &str) -> String {
+    let (_, end) = menu.split_once(from).unwrap();
+    format!("\x1b[2J\x1b[H{from}{end}")
+}
+
+// [queue.unsure]
+#[test]
+fn a_menu_that_no_reader_can_name_waits_for_the_person() {
+    use vapor_vt::samples;
+    let plan = "\x1b[2J\x1b[H   Step 39: count the parts.\r\n\r\n   Would you like to proceed?\r\n\r\n   ❯ 1. Yes, and use auto mode\r\n     2. Yes, manually approve edits\r\n     3. No, keep planning\r\n\r\n   ctrl-g to edit in Vim · ~/plans/parts.md";
+    let hooks = "\x1b[2J\x1b[H  Hooks need review\r\n\r\n› 1. Review hooks\r\n  2. Continue without trusting them\r\n\r\n  Press enter to confirm or esc to go back";
+    for (provider, menu) in [
+        (ProviderKind::Claude, plan.to_owned()),
+        (
+            ProviderKind::Claude,
+            cut(samples::CLAUDE_FOLDER_QUESTION, " ❯ No, exit"),
+        ),
+        (
+            ProviderKind::Claude,
+            cut(samples::CLAUDE_ACCOUNT_COPY_QUESTION, "  ❯ Exit"),
+        ),
+        (ProviderKind::Codex, hooks.to_owned()),
+        (
+            ProviderKind::Codex,
+            cut(samples::CODEX_FOLDER_QUESTION, "› 1. Trust"),
+        ),
+        (
+            ProviderKind::Antigravity,
+            cut(samples::ANTIGRAVITY_FOLDER_QUESTION, "> Yes, I trust"),
+        ),
+    ] {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = provider;
+        pty.draw(menu.as_bytes());
+        // Only a report that names the wait makes these words superfluous.
+        for (report, expected) in [
+            ("", UNNAMED),
+            ("\x1b]7501;state=working:app=tool\x07", UNNAMED),
+            // "dialog open"
+            (
+                "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07",
+                UNNAMED,
+            ),
+            ("\x1b]7501;state=blocked:app=tool:kind=permission\x07", None),
+        ] {
+            pty.draw(report.as_bytes());
+            let view = ScreenView::read(&pty);
+            assert!(view.menu && view.asks(), "{provider:?}\n{menu}");
+            let question = pty.pending_question(&view, false);
+            assert_eq!(question, expected, "{report:?}\n{menu}");
+            assert_eq!(pty.pending_question(&view, true), None, "Vapor answers");
+        }
+        assert!(written.text().is_empty());
+    }
+}
+
+#[test]
+fn a_screen_that_a_reader_can_name_is_no_unknown_menu() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    use vapor_vt::samples::*;
+    for (provider, screen) in [
+        (Claude, CLAUDE_IDLE),
+        (Claude, CLAUDE_WORKING),
+        (Claude, CLAUDE_LIMIT_WAIT),
+        (Claude, CLAUDE_LIMIT_MENU),
+        (Claude, CLAUDE_FOLDER_QUESTION),
+        (Claude, CLAUDE_COMMAND_APPROVAL),
+        (Claude, CLAUDE_ACCOUNT_COPY_QUESTION),
+        (Claude, CLAUDE_ACCOUNT_COPY_CONFIRM),
+        (Codex, CODEX_IDLE),
+        (Codex, CODEX_WORKING),
+        (Codex, CODEX_RATE_WARNING),
+        (Codex, CODEX_USAGE_LIMIT),
+        (Codex, CODEX_FOLDER_QUESTION),
+        (Antigravity, ANTIGRAVITY_IDLE),
+        (Antigravity, ANTIGRAVITY_WORKING),
+        (Antigravity, ANTIGRAVITY_USAGE_LIMIT),
+        (Antigravity, ANTIGRAVITY_PRO_LIMIT),
+        (Antigravity, ANTIGRAVITY_FOLDER_QUESTION),
+        (Antigravity, ANTIGRAVITY_COMMAND_APPROVAL),
+    ] {
+        let (mut pty, _reader, _, _) = idle_handoff_client();
+        pty.provider = provider;
+        pty.draw(screen.as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(!view.menu, "{screen}");
+        assert_ne!(pty.pending_question(&view, false), UNNAMED, "{screen}");
+    }
+}
+
+/// The pane grows until the question shows its top, and gets smaller again. The daemon
+/// keeps one item for one kind of wait.
+// [queue.unsure]
+#[test]
+fn a_menu_that_gets_a_name_stays_one_wait() {
+    let whole = vapor_vt::samples::CLAUDE_FOLDER_QUESTION.to_owned();
+    let end = cut(&whole, " ❯ No, exit");
+    let (mut pty, _reader, _, _) = idle_handoff_client();
+    let start = Instant::now();
+    let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+    let mut last = None;
+    let mut output = Vec::new();
+    let mut said = Vec::new();
+    for (second, frame) in (0..).zip([&end, &end, &whole, &whole, &end, &end]) {
+        pty.draw(frame.as_bytes());
+        let view = ScreenView::read(&pty);
+        if let Some(base) = pty.supervision_status(&view) {
+            tracker.set_base(base);
+        }
+        let question = pty.pending_question(&view, false);
+        pty.sync_permission(&mut tracker, question, None, &mut output, &mut last)
+            .unwrap();
+        match tracker.poll(start + Duration::from_secs(second), second, false) {
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                attention: Some(why),
+                ..
+            }) => {
+                assert_eq!(why.kind, AttentionKind::Permission);
+                said.push(why.message);
+            }
+            other => assert_eq!(other, None),
+        }
+    }
+    assert_eq!(
+        said,
+        [
+            "Waiting for your answer",
+            "Asking whether to work in this folder",
+            "Waiting for your answer"
+        ]
+    );
+}
+
+#[test]
+fn approval_notice_for_an_unknown_menu_ends_with_the_menu() {
     use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
     let (mut pty, _reader, written, _) = idle_handoff_client();
     pty.provider = ProviderKind::Antigravity;
-    let incomplete = MENU.replace(
-        "Requesting permission for:",
-        "────────────────────────────────────────\r\nRequesting permission for:",
-    );
+    // Only its end says that the client waits. No approval has this first choice.
+    let unknown = MENU.replace("Yes, run command", "Run it");
     for replace in [false, true] {
         let start = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
@@ -658,8 +855,9 @@ fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
                     _ => panic!("expected session status"),
                 })
         };
-        pty.draw(incomplete.as_bytes());
-        assert!(ScreenView::read(&pty).approval.is_none());
+        pty.draw(unknown.as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_none() && view.menu);
         assert_eq!(poll(&mut pty, 0, &mut output), None);
         assert_eq!(
             poll(&mut pty, 1, &mut output),

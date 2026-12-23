@@ -808,6 +808,8 @@ impl TaskStore {
 /// The lines a closed session shows, from `DaemonState`.
 pub const CLOSED_IN_REX: &str = "Closed in Rex";
 pub const CLOSED_FROM_VAPOR: &str = "Closed from Vapor";
+/// Rex started the program of a session again, and its client isn't there yet.
+pub(crate) const REOPENING: &str = "Reopening in Rex";
 
 /// Whether a person closed this session's pane (in Rex or from Vapor).
 pub fn is_closed(task: &TaskRecord) -> bool {

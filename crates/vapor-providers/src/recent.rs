@@ -9,10 +9,13 @@
 mod antigravity;
 mod claude;
 mod codex;
+mod doing;
 mod tail;
 
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
+use doing::Calls;
+pub use doing::Doing;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -21,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tail::{LINE, Tail, Take};
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
+use vapor_core::secrets::redact_secrets;
 use vapor_os::private_file::open_regular;
 use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
 use vapor_proto::{AccountRecord, ProviderKind};
@@ -96,10 +100,10 @@ impl Record {
         }
     }
 
-    /// Reads what is new, or older moments while there are few, and says whether one came or
-    /// changed.
-    pub fn read(&mut self) -> io::Result<bool> {
-        let read = self.tail.read(&mut self.shelf, self.take);
+    /// Reads what is new, and says whether a moment came or changed. While there are few, a
+    /// `deep` look goes back to older ones. What the client does now is always near the end.
+    pub fn read(&mut self, deep: bool) -> io::Result<bool> {
+        let read = self.tail.read(&mut self.shelf, self.take, deep);
         self.shelf.trim();
         read.map(|()| std::mem::take(&mut self.shelf.changed))
     }
@@ -137,15 +141,24 @@ impl Record {
         Ok(None)
     }
 
-    /// Whether the next look goes further back. What it finds stands before these moments.
+    /// What the client does, or what it did last.
+    pub fn doing(&self) -> Option<Doing> {
+        self.shelf.calls.doing()
+    }
+
+    /// Whether the next deep look goes further back. What it finds stands before these moments.
     pub fn more(&self) -> bool {
         self.tail.more()
     }
 
-    /// The newest moments, oldest first.
-    pub fn moments(&self) -> impl Iterator<Item = Moment> {
-        self.shelf.entries.iter().map(|entry| {
-            let moment = &entry.moment;
+    /// The newest moments, oldest first. Anybody can look over the person's shoulder, so their
+    /// passwords and keys are replaced, once in each text.
+    pub fn moments(&mut self) -> Vec<Moment> {
+        let entries = self.shelf.entries.iter_mut().map(|entry| {
+            let moment = &mut entry.moment;
+            if !std::mem::replace(&mut entry.public, true) {
+                hide_secrets(moment);
+            }
             if !moment.open {
                 return moment.clone();
             }
@@ -157,7 +170,8 @@ impl Record {
                 removed: None,
                 ..*moment
             }
-        })
+        });
+        entries.collect()
     }
 }
 
@@ -165,6 +179,7 @@ impl Record {
 #[derive(Default)]
 struct Shelf {
     entries: VecDeque<Entry>,
+    calls: Calls,
     /// When the row was written that is being read.
     now: Secs,
     changed: bool,
@@ -176,6 +191,8 @@ struct Entry {
     /// The call behind the moment. Its result names the same one.
     call: String,
     moment: Moment,
+    /// Whether a screen can have it as it is. A new or changed one can hold a secret.
+    public: bool,
 }
 
 /// Keep the brief or task from a mission opening, before a long log can crowd it out.
@@ -218,6 +235,7 @@ impl Shelf {
                 added: None,
                 removed: None,
             },
+            public: false,
         });
         let last = self.entries.len() - 1;
         &mut self.entries[last]
@@ -230,7 +248,8 @@ impl Shelf {
         if entry.moment.open && !finished {
             return None;
         }
-        (self.changed, entry.moment.open) = (true, false);
+        self.changed = true;
+        (entry.moment.open, entry.public) = (false, false);
         Some(&mut entry.moment)
     }
 
@@ -283,6 +302,17 @@ impl Shelf {
         let newest = self.entries.iter().rev().take(MOMENTS);
         let kept = newest.take_while(fits).count();
         self.entries.drain(..self.entries.len() - kept);
+    }
+}
+
+/// Puts `[redacted]` in place of what looks like a secret. A private key takes several lines, so
+/// all of them are looked at together.
+fn hide_secrets(moment: &mut Moment) {
+    moment.text = redact_secrets(&moment.text);
+    let lines: Vec<_> = moment.lines.iter().map(|line| &line.text[..]).collect();
+    let lines = redact_secrets(&lines.join("\n"));
+    for (line, text) in moment.lines.iter_mut().zip(lines.split('\n')) {
+        text.clone_into(&mut line.text);
     }
 }
 
@@ -386,6 +416,10 @@ fn clean(text: &str, most: usize) -> String {
         out.push('\n');
     }
     out.truncate(out.trim_end().len());
+    if out.chars().nth(most).is_some() {
+        // Half a key is harder to recognize than a whole one.
+        out = redact_secrets(&out);
+    }
     if let Some((end, _)) = out.char_indices().nth(most) {
         out.truncate(end);
         out.push('…');

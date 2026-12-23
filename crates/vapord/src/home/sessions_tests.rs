@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
 use vapor_proto::home::Effort;
 use vapor_proto::{
-    AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionId, SwapEpoch, TaskAttention,
-    missions,
+    AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionActivity, SessionId, SwapEpoch,
+    TaskAttention, missions,
 };
 use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
 
@@ -190,6 +190,7 @@ fn a_session_says_only_what_its_mark_does_not() {
     for (headline, says) in [
         ("Working", false),
         ("Reading files", false),
+        ("Compacting the conversation", false),
         ("Ready", false),
         ("Running on claude:one", false),
         ("Switching harness: Codex usage limit reached", true),
@@ -201,6 +202,25 @@ fn a_session_says_only_what_its_mark_does_not() {
         let summary = &open(&state, None).1[0].summary;
         assert_eq!(summary, if says { headline } else { "" });
     }
+}
+
+/// A wrapper can be newer than its daemon.
+#[test]
+fn a_status_that_the_daemon_does_not_know_is_work() {
+    let state = daemon();
+    let mut task = task("a");
+    task.session_id = Some(SessionId("wrapper".into()));
+    task.state = TaskState::Idle;
+    put(&state, &task);
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("wrapper".into()),
+        activity: SessionActivity::Working,
+        attention: None,
+        detail: Some("Sleeping".into()),
+    });
+    let session = &open(&state, None).1[0];
+    assert_eq!(session.state, SessionState::Working);
+    assert_eq!(session.summary, "Sleeping");
 }
 
 #[test]
@@ -218,6 +238,7 @@ fn a_session_in_the_queue_waits_for_the_person() {
             detail: None,
             held: None,
             care: false,
+            failed: false,
             reply: vapor_proto::home::Reply::Text,
             since,
             until: None,

@@ -11,6 +11,7 @@
 //! choices that outlives the client. A caller that moves or resumes a session reads them
 //! here and gives them to the client it starts.
 
+use crate::mode::Mode;
 use crate::trail;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -38,6 +39,24 @@ pub struct Running {
     /// Whether ultracode was last turned on: by the record Claude Code writes when a turn
     /// starts with it or it ends, or by a later command's output.
     pub ultracode: Option<bool>,
+    /// The permission mode of the last prompt, or the one that a later row names.
+    pub mode: Option<Mode>,
+    /// What the rows so far say about the next ones. Whoever reads a record in parts gives it
+    /// to the next part.
+    pub aside: Aside,
+}
+
+/// What the client did by itself for a while. The replies of that time say what ran, and it
+/// was nobody's choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aside {
+    /// The model that the client put another one in the place of: after a message that the
+    /// safeguards flagged, or when the login didn't have it at that moment.
+    model: Option<String>,
+    /// The prompt has the word `ultrathink`, which raises the level for its replies alone.
+    level: bool,
+    /// The picked model has no ultracode, so the client ends it until the next one.
+    ultracode: bool,
 }
 
 /// The longest transcript line that is parsed. A reply or a command's output is far
@@ -53,6 +72,16 @@ const ULTRACODE_ROW: &str = "\"ultra_effort_";
 /// usage limit.
 const MODEL_ROW: &str = "\"modelId\"";
 const EFFORT_SET: &str = "Set effort level to ";
+/// Claude Code names its permission mode in the row of each prompt, and in a row of type
+/// `permission-mode` near both ends of a turn and when it ends. The last one is the mode
+/// that a resumed conversation comes back in.
+const PERMISSION_MODE: &str = "\"permissionMode\"";
+/// Claude Code writes a `system` row with this when it goes on with another model by itself.
+const REPLACED_ROW: &str = "\"originalModel\"";
+/// An attachment row of this type stands between a prompt with that word and its replies.
+const ULTRATHINK_ROW: &str = "\"ultrathink_effort\"";
+/// Claude Code says this about a model that has no ultracode.
+const NOT_HERE: &str = " for this model";
 
 /// A JSON string, or nothing for any other value. Another value is passed over without
 /// being built, so a long reply costs one pass over its bytes and its nesting has no
@@ -113,6 +142,10 @@ struct Row {
     api_error: Value,
     #[serde(default)]
     effort: Text,
+    #[serde(default, rename = "permissionMode")]
+    mode: Text,
+    #[serde(default, rename = "originalModel")]
+    replaced: Text,
     /// The output of a command in a `system` row.
     #[serde(default)]
     content: Text,
@@ -152,11 +185,13 @@ pub(crate) fn effort_word(text: &str) -> bool {
 ///
 /// Claude Code writes `Ultracode on (this session only): ...`, `Ultracode off. Effort
 /// stays max`, and appends `· Ultracode on` or `· Ultracode off for this model` to the
-/// output of `/effort` and `/model`.
+/// output of `/effort` and `/model`. The last of these isn't about what the person wants.
 fn ultracode_said(output: &str) -> Option<bool> {
     let said = |words: &str| {
         output.rmatch_indices(words).map(|(at, _)| at).find(|at| {
-            !output[at + words.len()..].starts_with(|next: char| next.is_ascii_alphanumeric())
+            let rest = &output[at + words.len()..];
+            !rest.starts_with(|next: char| next.is_ascii_alphanumeric())
+                && !rest.starts_with(NOT_HERE)
         })
     };
     match (said("Ultracode on"), said("Ultracode off")) {
@@ -175,7 +210,15 @@ impl Running {
         if line.len() > LONGEST_LINE {
             return;
         }
-        let said = ["\"assistant\"", OUTPUT, ULTRACODE_ROW, MODEL_ROW];
+        let said = [
+            "\"assistant\"",
+            OUTPUT,
+            ULTRACODE_ROW,
+            MODEL_ROW,
+            PERMISSION_MODE,
+            REPLACED_ROW,
+            ULTRATHINK_ROW,
+        ];
         if !said.iter().any(|mark| line.contains(mark)) {
             return;
         }
@@ -186,6 +229,12 @@ impl Running {
         if row.sidechain == true || !row.agent.is_null() {
             return;
         }
+        if let (Some("user" | "permission-mode"), Some(word)) =
+            (row.kind.0.as_deref(), row.mode.0.as_deref())
+        {
+            self.mode = Mode::claude(word);
+            self.aside.level &= row.kind.0.as_deref() != Some("user");
+        }
         match (row.kind.0.as_deref(), row.subtype.0.as_deref()) {
             (Some("attachment"), _) => {
                 let Some(attachment) = row.attachment else {
@@ -193,12 +242,15 @@ impl Running {
                 };
                 match attachment.kind.0.as_deref() {
                     Some("ultra_effort_enter") => self.ultracode = Some(true),
-                    Some("ultra_effort_exit") => self.ultracode = Some(false),
+                    Some("ultra_effort_exit")
+                        if !self.aside.ultracode && self.aside.model.is_none() =>
+                    {
+                        self.ultracode = Some(false);
+                    }
+                    Some("ultrathink_effort") => self.aside.level = true,
                     Some("model") => {
                         let named = attachment.identity.and_then(|identity| identity.model.0);
-                        if let Some(model) = named.filter(|id| trail::model_id(id)) {
-                            self.model = Some(model);
-                        }
+                        self.runs(named);
                     }
                     _ => {}
                 }
@@ -209,11 +261,10 @@ impl Running {
                 }
                 // A reply Claude Code wrote itself names the model `<synthetic>`.
                 let named = row.message.and_then(|message| message.model.0);
-                let Some(model) = named.filter(|id| trail::model_id(id)) else {
-                    return;
-                };
-                self.model = Some(model);
-                if let Some(effort) = row.effort.0.filter(|word| effort_word(word)) {
+                if self.runs(named)
+                    && !self.aside.level
+                    && let Some(effort) = row.effort.0.filter(|word| effort_word(word))
+                {
                     self.effort = Some(effort);
                 }
             }
@@ -229,27 +280,51 @@ impl Running {
                     self.command_said(&text);
                 }
             }
+            (Some("system"), _) => {
+                if let Some(model) = row.replaced.0.filter(|id| trail::model_id(id)) {
+                    self.aside.model = Some(model.clone());
+                    self.model = Some(model);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Takes the model of a turn or a reply. Says whether it's the session's own, and not one
+    /// that the client put in its place.
+    fn runs(&mut self, model: Option<String>) -> bool {
+        let Some(model) = model.filter(|id| trail::model_id(id)) else {
+            return false;
+        };
+        if self.aside.model.as_ref().is_some_and(|own| *own != model) {
+            return false;
+        }
+        self.aside.model = None;
+        self.model = Some(model);
+        true
     }
 
     fn command_said(&mut self, content: &str) {
         let Some(text) = content.trim_start().strip_prefix(OUTPUT) else {
             return;
         };
-        // Before the next turn, /model only records the display name, such as Sonnet 5.6.
+        // Before the next turn, /model only records the display name, such as Sonnet 5.6. For
+        // a model that is newer than the program, that is its ID.
         if let Some((name, _)) = text
             .strip_prefix("Set model to `")
             .and_then(|rest| rest.split_once('`'))
             && name.starts_with(|c: char| c.is_ascii_alphabetic())
             && name.len() <= 160
         {
-            let id = format!(
-                "claude-{}",
-                name.to_ascii_lowercase().replace([' ', '.'], "-")
-            );
+            let id = match name.starts_with("claude-") {
+                true => name.to_owned(),
+                false => {
+                    let name = name.to_ascii_lowercase().replace([' ', '.'], "-");
+                    format!("claude-{name}")
+                }
+            };
             if trail::model_id(&id) {
-                self.model = Some(id);
+                (self.aside.model, self.model) = (None, Some(id));
             }
         }
         if let Some(effort) = text
@@ -259,6 +334,7 @@ impl Running {
         {
             self.effort = Some(effort.to_owned());
         }
+        self.aside.ultracode = text.contains(&format!("Ultracode off{NOT_HERE}"));
         if let Some(on) = ultracode_said(text) {
             self.ultracode = Some(on);
         }
@@ -428,9 +504,14 @@ mod tests {
             read(&[output(&format!("{MAX} · Ultracode on"))]).ultracode,
             Some(true)
         );
+        // The person picked a model without it, and has it again in the next one.
         let switched = "Set model to `Sonnet 5.6` and saved as your default for new sessions \
             · Ultracode off for this model";
-        assert_eq!(read(&[output(on), output(switched)]).ultracode, Some(false));
+        let exit = ultracode_row("ultra_effort_exit");
+        assert_eq!(
+            read(&[output(on), output(switched), exit]).ultracode,
+            Some(true)
+        );
         // Output that says nothing about it leaves the earlier statement in place.
         assert_eq!(read(&[output(on), output(MAX)]).ultracode, Some(true));
         assert_eq!(
@@ -528,7 +609,7 @@ mod tests {
         let switched = "Set model to `Sonnet 5.6` · Ultracode off for this model";
         let said = read(&[output("Ultracode on"), system(switched)]);
         assert_eq!(said.model.as_deref(), Some("claude-sonnet-5-6"));
-        assert_eq!(said.ultracode, Some(false));
+        assert_eq!(said.ultracode, Some(true));
         // A system row of another kind that quotes the words changes nothing.
         let mut other: Value = serde_json::from_str(&system("Ultracode on")).unwrap();
         other["subtype"] = "informational".into();
@@ -550,6 +631,86 @@ mod tests {
         assert_eq!(said.effort.as_deref(), Some("high"));
         rows.push(reply("claude-sonnet-5-6", Some("low")));
         assert_eq!(read(&rows).model.as_deref(), Some("claude-sonnet-5-6"));
+        // Claude Code shows the ID itself for a model whose name it doesn't know.
+        rows.push(output(
+            "Set model to `claude-opus-5-9` and saved as your default for new sessions",
+        ));
+        assert_eq!(read(&rows).model.as_deref(), Some("claude-opus-5-9"));
+    }
+
+    fn prompt(text: &str) -> String {
+        serde_json::json!({
+            "isSidechain": false, "type": "user", "permissionMode": "auto", "sessionId": "s",
+            "message": {"role": "user", "content": text},
+        })
+        .to_string()
+    }
+
+    /// One prompt can ask for more thought. The next one is answered at the session's own
+    /// level again, and so is every login that comes later.
+    #[test]
+    fn a_prompt_with_ultrathink_changes_no_level() {
+        let thinks = serde_json::json!({
+            "isSidechain": false, "type": "attachment", "sessionId": "s",
+            "attachment": {"type": "ultrathink_effort"},
+        })
+        .to_string();
+        let mut rows = vec![
+            prompt("Do it."),
+            reply("claude-opus-5-6", Some("medium")),
+            prompt("ultrathink and do it."),
+            thinks,
+            reply("claude-opus-5-6", Some("xhigh")),
+            reply("claude-opus-5-6", Some("xhigh")),
+        ];
+        assert_eq!(read(&rows).effort.as_deref(), Some("medium"));
+        rows.extend([prompt("Go on."), reply("claude-opus-5-6", Some("high"))]);
+        assert_eq!(read(&rows).effort.as_deref(), Some("high"));
+    }
+
+    /// Recorded from Claude Code 2.1.357. After a flagged message it stays on an older Opus, and
+    /// a model that the login lacks for a moment is another one for that reply.
+    #[test]
+    fn a_model_that_the_client_picked_by_itself_is_nobodys_choice() {
+        let replaced = |kind: &str, trigger: &str| {
+            serde_json::json!({
+                "isSidechain": false, "type": "system", "subtype": kind, "level": "warning",
+                "content": "Switched to another model.", "trigger": trigger, "isMeta": false,
+                "originalModel": "claude-opus-5-6",
+            })
+            .to_string()
+        };
+        for row in [
+            replaced("model_refusal_fallback", "refusal"),
+            replaced("model_fallback", "model_not_found"),
+        ] {
+            let mut rows = vec![
+                reply("claude-opus-5-6", Some("max")),
+                row,
+                reply("claude-opus-4-8", Some("high")),
+                prompt("Go on."),
+                model_row("claude-opus-4-8"),
+                reply("claude-opus-4-8", Some("high")),
+            ];
+            let said = read(&rows);
+            assert_eq!(said.model.as_deref(), Some("claude-opus-5-6"));
+            assert_eq!(said.effort.as_deref(), Some("max"));
+            // The same model is a choice when the person names it.
+            rows.push(output("Set model to `Opus 4.8`"));
+            rows.push(reply("claude-opus-4-8", Some("high")));
+            let said = read(&rows);
+            assert_eq!(said.model.as_deref(), Some("claude-opus-4-8"));
+            assert_eq!(said.effort.as_deref(), Some("high"));
+        }
+        // It's over as soon as the session's own model replies.
+        let said = read(&[
+            replaced("model_fallback", "model_not_found"),
+            reply("claude-opus-5-5", Some("max")),
+            reply("claude-opus-5-6", Some("high")),
+            reply("claude-sonnet-5-6", Some("low")),
+        ]);
+        assert_eq!(said.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(said.effort.as_deref(), Some("low"));
     }
 
     fn model_row(id: &str) -> String {
@@ -621,6 +782,7 @@ mod tests {
                 model: Some("claude-opus-5-6".into()),
                 effort: Some("max".into()),
                 ultracode: Some(true),
+                ..Running::default()
             }
         );
         // With the end of the line written, the last row counts.
@@ -684,7 +846,7 @@ mod tests {
                 None => {}
             }
             let read = read(&[output(&text)]);
-            prop_assert_eq!(read.ultracode, state);
+            prop_assert_eq!(read.ultracode, state.filter(|on| *on));
             prop_assert_eq!(read.model, None);
             if let Some(effort) = read.effort {
                 prop_assert!(effort_word(&effort));
