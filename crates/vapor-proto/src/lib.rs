@@ -428,6 +428,10 @@ pub struct ScreenRedrawn {
     pub account_id: AccountId,
     pub provider: ProviderKind,
     pub why: ScreenDoubt,
+    /// The last control since the redraw before that Vapor's screen model didn't know, such as
+    /// `CSI ?6h`. It never has the text or the numbers that came with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
     /// Whether the two agreed after that.
     pub helped: bool,
     pub at_secs: u64,
