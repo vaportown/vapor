@@ -163,6 +163,7 @@ impl Second {
             (1047, _) => self.show(usize::from(on)),
             (1048, true) => self.save(),
             (1048, false) => self.restore(),
+            (1049, _) if self.shown == usize::from(on) => {}
             (1049, true) => {
                 self.save();
                 self.show(1);

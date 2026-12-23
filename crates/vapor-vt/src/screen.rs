@@ -733,6 +733,8 @@ impl VtScreen {
             }
             1048 if on => self.save_cursor(),
             1048 => self.restore_cursor(),
+            // Asking twice for the same screen changes nothing.
+            1049 if on == self.alternate => {}
             1049 if on => {
                 self.save_cursor();
                 self.show_alternate(true);
@@ -1421,6 +1423,10 @@ mod tests {
             assert_eq!(s.visible_lines(), ["shell", "$", ""], "{off:?}");
             assert_eq!(s.cursor(), (1, 2));
         }
+        // A client can leave a screen that it never entered.
+        s.feed(b"\x1b[3;4H\x1b[?1049l");
+        assert_eq!(s.cursor(), (2, 3));
+        s.feed(b"\x1b[2;3H");
         // The main screen has nothing drawn for a width that came while it was hidden.
         s.feed(b"\x1b[?1049h");
         s.resize(3, 12);
