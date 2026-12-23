@@ -624,7 +624,7 @@ impl Manager {
     /// Only a manager read in full may decide anything or release a folder.
     pub fn decode(json: &str) -> Result<Self, &'static str> {
         const WHY: &str = "Vapor can't read this mission's saved worker records. \
-                           The mission is paused. Its workers may still be running.";
+                           Vapor will keep trying. Its workers may still be running.";
         // Serde also accepts a positional array for a struct with default fields.
         if !json.trim_start().starts_with('{') {
             return Err(WHY);
