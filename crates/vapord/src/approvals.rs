@@ -830,10 +830,12 @@ async fn review_hook(
         .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
     let approval_id = format!("{wrapper_session}/{seq}");
     let effective_branch = checked_out_branch(std::path::Path::new(&effective_cwd));
+    let disk = vapor_providers::links::Disk::default();
     let effective_facts = FloorFacts {
         cwd: &effective_cwd,
         home: home_str,
         branch: effective_branch.as_deref(),
+        links: Some(&disk),
     };
     let task_branch = if effective_cwd == task_cwd {
         effective_branch.clone()
@@ -844,6 +846,7 @@ async fn review_hook(
         cwd: task_cwd,
         home: home_str,
         branch: task_branch.as_deref(),
+        links: Some(&disk),
     };
 
     // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,

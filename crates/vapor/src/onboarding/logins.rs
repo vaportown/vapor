@@ -193,9 +193,9 @@ impl Place {
         self.client == other.client && real(self) == real(other)
     }
 
-    /// Asks the client who is signed in here. This waits for the client, and Codex also asks
-    /// its service, so never call it on the thread that draws.
-    pub(crate) fn read(&self, program: &Path, home: &Path) -> Reading {
+    /// Asks the client who is signed in here. This waits for the client, so never call it on
+    /// the thread that draws. With `subject`, Codex also asks its service.
+    pub(crate) fn read(&self, program: &Path, home: &Path, subject: bool) -> Reading {
         let files = self.files(home);
         // A client that never ran has no login, and asking would make its first files.
         let started = files.is_dir()
@@ -223,7 +223,7 @@ impl Place {
                 }
             }
             ProviderKind::Codex => {
-                match codex_rpc::onboarding_login(program, &files, true, READ_WITHIN) {
+                match codex_rpc::onboarding_login(program, &files, subject, READ_WITHIN) {
                     Ok(Some(login)) => account(login.email, login.identity),
                     Ok(None) => Reading::SignedOut,
                     Err(_) => Reading::Unknown,
@@ -328,7 +328,7 @@ pub(crate) async fn shell_login(
         return Ok(None);
     }
     let (asked, at) = (place.clone(), home.to_owned());
-    let reading = tokio::task::spawn_blocking(move || asked.read(&program, &at)).await;
+    let reading = tokio::task::spawn_blocking(move || asked.read(&program, &at, false)).await;
     let Ok(Reading::SignedIn(account)) = reading else {
         return Ok(None);
     };
