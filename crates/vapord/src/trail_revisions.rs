@@ -7,10 +7,12 @@ use serde_json::json;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub(crate) struct SourceRevision {
     pub exchange_id: String,
     pub expected_revision: String,
+    #[serde(skip)]
+    pub digest_revision: u64,
 }
 
 // Exchange IDs can survive rewrites. Bind all displayed prose to one protected
@@ -42,7 +44,9 @@ pub(crate) async fn verify(bin: &Path, sid: &str, rows: &[SourceRevision]) -> bo
     verify_turn(bin, sid, &row.exchange_id, &row.expected_revision).await
 }
 
-async fn verify_turn(bin: &Path, sid: &str, exchange: &str, revision: &str) -> bool {
+/// A single completed turn can follow an undigested gap. Prefix verification
+/// starts at turn one, so use the individual exchange and its content revision.
+pub(crate) async fn verify_turn(bin: &Path, sid: &str, exchange: &str, revision: &str) -> bool {
     let query = json!({"session_id":sid,"exchange_id":exchange,
         "expected_revision":revision});
     let Ok(body) = serde_json::to_vec(&query) else {

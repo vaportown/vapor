@@ -11,7 +11,7 @@ use axum::{
     extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -20,10 +20,16 @@ use vapor_search::history;
 
 #[path = "automatic_summaries.rs"]
 pub(crate) mod automatic;
+#[path = "chapter_reads.rs"]
+pub(crate) mod chapter_reads;
+#[path = "chapter_history.rs"]
+mod chapters;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .merge(automatic::routes())
+        .route("/v1/history/chapters", get(chapters::read))
+        .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/forget", post(forget))
 }
 
@@ -391,7 +397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_approval_is_offered_only_on_this_machine() {
+    async fn hook_capability_and_history_are_advertised_on_the_local_transport_only() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         for (router, expected) in [
             (crate::http::router(state.clone()), true),
@@ -423,6 +429,16 @@ mod tests {
                 .await
                 .unwrap();
             let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+            assert_eq!(
+                meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),
+                expected
+            );
+            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
+            assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
+            assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
+            assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
+            assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected
@@ -442,6 +458,10 @@ mod tests {
                     feature.name == vapor_proto::session_approval::FEATURE
                         && feature.levels.iter().any(|level| level == "native-hook-v1")
                 }),
+                expected
+            );
+            assert_eq!(
+                meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
             );
         }

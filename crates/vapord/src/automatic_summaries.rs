@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A local, person-controlled consumer of the host's public session events.
-use super::{DaemonState, Guard, Origin, refusal};
+use super::{DaemonState, Guard, Origin, chapters, refusal};
 use crate::{http::PrivateJson, trail::revisions::pipe};
 use axum::{
     Extension, Json, Router,
@@ -13,11 +13,11 @@ use axum::{
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use vapor_proto::chapters::{FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
+use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
 use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
-    ChapterBinding, VaporStore,
+    VaporStore,
     summaries::{
         automatic::{Approval, Choice, Fallback, Policy, Progress, Settings, Work},
         digest,
@@ -518,21 +518,16 @@ pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
 }
 
 pub(crate) async fn bound(state: &DaemonState, approval: &Approval) -> bool {
-    binding(state, &approval.job.record)
-        .await
-        .is_some_and(|(row, sid)| row == approval.binding && sid == approval.session)
-}
-
-/// The conversation that a session has open, with the id Trail gives it.
-async fn binding(state: &DaemonState, task: &str) -> Option<(ChapterBinding, String)> {
-    let db = state.vapor_store().ok()?;
-    let (host, task) = (state.host_id().0.clone(), task.to_owned());
-    let row = crate::blocking::run(move || db.task_chapter_binding(&host, &task))
-        .await
-        .ok()?
-        .ok()??;
-    let sid = crate::trail::trail_session_id(&row.provider, row.native.as_deref()?)?;
-    Some((row, sid))
+    let q = ChapterQuery {
+        host_id: approval.job.host.clone(),
+        task_id: approval.job.record.clone(),
+        session_id: approval.binding.wrapper.clone(),
+        expand: None,
+        completion_only: false,
+        timeline: None,
+        earlier: None,
+    };
+    matches!(chapters::binding(state,&q).await,Ok(Some((row,sid))) if row==approval.binding && sid==approval.session)
 }
 
 /// Trail verifies local status positions without returning any content.
@@ -614,7 +609,16 @@ async fn advance(
     local_only: bool,
     earlier: &EarlierSessions,
 ) -> Option<Progress> {
-    let (binding, sid) = binding(state, &w.record).await?;
+    let q = ChapterQuery {
+        host_id: w.host.clone(),
+        task_id: w.record.clone(),
+        session_id: None,
+        expand: None,
+        completion_only: false,
+        timeline: None,
+        earlier: None,
+    };
+    let (binding, sid) = chapters::binding(state, &q).await.ok()??;
     use vapor_proto::chapters::SummaryObservation;
     let Some(wrapper) = binding.wrapper.as_deref() else {
         return Some(Progress::Done);

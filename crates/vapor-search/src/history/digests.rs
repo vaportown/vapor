@@ -479,6 +479,7 @@ pub struct DigestTurn {
     pub exchange_id: String,
     pub source_revision: String,
     pub revision: u64,
+    pub previous_revision: u64,
     pub starts_chapter: bool,
     pub started_at_secs: u64,
     pub short_turn: String,
@@ -606,6 +607,7 @@ impl SearchIndex {
                         exchange_id: id,
                         source_revision: row.get_string(2),
                         revision: previous,
+                        previous_revision: row.get_u64(4),
                         starts_chapter: row.get_u64(5) == turn,
                         started_at_secs: row.get_u64(6),
                         short_turn,
@@ -1006,7 +1008,8 @@ mod tests {
         assert_eq!(lane.len(), 3);
         assert_eq!(lane[0].chapter_so_far, "Describe the sky");
         assert!(lane[0].chapter_title.is_none());
-        assert_eq!([lane[0].revision, lane[1].revision], [ra, rb]);
+        assert_eq!(lane[1].previous_revision, ra);
+        assert_eq!(lane[2].previous_revision, rb);
         assert_eq!(found(&db, "étoile"), 0);
         assert_eq!(found(&db, "observations"), 1);
 

@@ -48,6 +48,14 @@ fn a_conversation_has_the_id_that_trail_gives_it() {
     }
 }
 
+/// Only for excerpts from a verified exchange. Preserve the original reply
+/// and the summary helper input, even when a terminal cannot show the media.
+pub(crate) fn prefer_attachment_caption(sid: &str, reply: &str, has_attachments: bool) -> bool {
+    let text = reply.trim();
+    has_attachments
+        && (text.is_empty() || (sid.starts_with("codex:") && text == "Unable to render here."))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
     pub key: String,

@@ -107,6 +107,9 @@ const RESET_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
+        // The host may take 15 seconds each to project and verify a chapter prefix.
+        ("GET", "/v1/history/chapters") => Duration::from_secs(40),
+        ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // The catalog's four workers share one 20-second discovery deadline.
         ("GET", "/v1/history/auto-summaries/models")
         | ("POST", "/v1/history/auto-summaries" | "/v1/history/auto-summaries/selection") => {
@@ -1545,6 +1548,28 @@ impl VaporClient {
                     format!("Could not reach vapord: {err}. Start it with `vapor daemon start`.")
                 })?;
         Ok((response.status, response.body))
+    }
+
+    pub(crate) async fn session_summaries(
+        &self,
+        query: &vapor_proto::chapters::SessionSummaryQuery,
+        home: &std::path::Path,
+    ) -> Result<vapor_proto::chapters::SessionSummaries, String> {
+        let body = serde_json::to_vec(query).map_err(|_| "Invalid session summary query")?;
+        let bytes = self
+            .actor_response(
+                "POST",
+                "/v1/history/session-summaries",
+                Some(&body),
+                None,
+                None,
+                Box::new(|| crate::shared::write_token(None, None, Some(home))),
+            )
+            .await?;
+        serde_json::from_slice(&bytes)
+            .ok()
+            .filter(|batch| query.accepts(batch))
+            .ok_or_else(|| "Invalid session summaries".into())
     }
 
     /// A mission command or receipt is local and always authenticates the issuer.
@@ -3058,6 +3083,19 @@ exit 1
                 .contains("status")
         );
         assert!(settings_error("/v2/missions", 404, None).is_none());
+    }
+
+    #[test]
+    fn history_reads_wait_for_the_host_to_verify_the_requested_chapters() {
+        assert!(
+            actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
+                >= Duration::from_secs(36)
+        );
+        assert_eq!(
+            actor_io_timeout("POST", "/v1/history/session-summaries"),
+            Duration::from_secs(10)
+        );
+        assert_eq!(actor_io_timeout("POST", "/v1/history/chapters"), IO_TIMEOUT);
     }
 
     #[cfg(unix)]

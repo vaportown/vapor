@@ -2,7 +2,50 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
+use std::io::Read;
+use vapor_proto::chapters::ChapterQuery;
 use vapor_search::history;
+
+fn input(cap: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cannot read history request")?;
+    if bytes.len() as u64 > cap {
+        return Err("History request is too large".into());
+    }
+    Ok(bytes)
+}
+
+fn chapter_path(bytes: &[u8]) -> Result<String, &'static str> {
+    const INVALID: &str = "Invalid chapter query";
+    let query: ChapterQuery = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    if !query.valid() {
+        return Err(INVALID);
+    }
+    let mut pairs = form_urlencoded::Serializer::new(String::new());
+    pairs
+        .append_pair("host_id", &query.host_id)
+        .append_pair("task_id", &query.task_id);
+    for (key, value) in [
+        ("session_id", query.session_id),
+        ("timeline", query.timeline),
+        ("earlier", query.earlier),
+    ] {
+        if let Some(value) = value {
+            pairs.append_pair(key, &value);
+        }
+    }
+    if let Some(first) = query.expand {
+        pairs.append_pair("expand", &first.to_string());
+    }
+    if query.completion_only {
+        pairs.append_pair("completion_only", "true");
+    }
+    Ok(format!("/v1/history/chapters?{}", pairs.finish()))
+}
 
 // The order is part of the person’s choice. Never guess an intended
 // destination from a misspelling, an empty value or a reordered list.
@@ -147,8 +190,14 @@ async fn session_check() -> Result<String, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (chapters|session-summaries) --query-stdin | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args.as_slice() == ["chapters", "--help"] {
+        println!(
+            "vapor history chapters --query-stdin\n\nRead the selected session on this computer. Send one JSON object with host_id, task_id and session_id.\n\nTo include earlier chapters after a switch, set timeline to the current trail_session_id. The host must offer history-session-timeline-v1.\n\nTo read a chapter's turns, set expand to its first turn number. For an earlier chapter, also set earlier to the trail_session_id that came with that chapter. Each conversation numbers its turns from one."
+        );
+        return Ok(0);
+    }
     if args.as_slice() == ["auto-summaries", "check"] {
         println!("{}", session_check().await?);
         return Ok(0);
@@ -158,6 +207,22 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let person = || crate::shared::write_token(None, None, Some(&home));
     let answer = match args.as_slice() {
         ["auto-summaries", options @ ..] => automatic(&client, &home, options).await?,
+        ["session-summaries", "--query-stdin"] => {
+            let query: vapor_proto::chapters::SessionSummaryQuery =
+                serde_json::from_slice(&input(32768)?)
+                    .map_err(|_| "Invalid session summary query")?;
+            if !query.valid() {
+                return Err("Invalid session summary query".into());
+            }
+            serde_json::to_value(client.session_summaries(&query, &home).await?)
+                .map_err(|_| "Invalid session summaries")?
+        }
+        ["chapters", "--query-stdin"] => {
+            let path = chapter_path(&input(8192)?)?;
+            client
+                .actor_request("GET", &path, None, None, None, person)
+                .await?
+        }
         ["forget", session] if history::valid_session(session) => {
             let body = serde_json::to_vec(&serde_json::json!({"session_id":session}))
                 .map_err(|_| "Invalid history session")?;
@@ -184,6 +249,24 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unambiguous_chapter_query_can_choose_the_request_path() {
+        let path =
+            chapter_path(br#"{"host_id":"h","task_id":"t","session_id":"s","expand":2}"#).unwrap();
+        assert_eq!(
+            path,
+            "/v1/history/chapters?host_id=h&task_id=t&session_id=s&expand=2"
+        );
+        for bad in [
+            r#"{"host_id":"h","task_id":"t","task_id":"other"}"#,
+            r#"{"host_id":"h","task_id":"t","turn":1}"#,
+            r#"{"host_id":"h","task_id":"t","attachment_id":"photo"}"#,
+            r#"{"host_id":"h","task_id":"t","expand":0}"#,
+        ] {
+            assert!(chapter_path(bad.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn a_session_check_can_only_print_the_two_known_labels() {

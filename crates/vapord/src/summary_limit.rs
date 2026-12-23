@@ -246,6 +246,7 @@ mod tests {
             exchange_id: "first".into(),
             source_revision: "a".repeat(64),
             revision: 2,
+            previous_revision: 0,
             starts_chapter: true,
             started_at_secs: 12,
             short_turn: "Published changes.".into(),
