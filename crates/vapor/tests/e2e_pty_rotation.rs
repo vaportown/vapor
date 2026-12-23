@@ -3082,6 +3082,182 @@ exit 8
         );
     }
 
+    /// A session at its limit, and a next client that runs `next`. The old client echoes what
+    /// the person types. `typed` goes to it as soon as the next client runs.
+    fn slow_next_client(next: &str, typed: Option<&str>) -> (String, String, Duration) {
+        let dir = unique_temp_dir("slow-next-client");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, id, &profile))
+                .unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("next"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{limit}'\n\
+                 dd bs=1 count=1 2>/dev/null >/dev/null\nprintf 'A KEY CAME'\nexit 0\n"
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\n{next}"),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.admission_timeout = Duration::from_millis(400);
+        config.handoff_dir = dir.join("handoffs");
+        let (keys, rx) = mpsc::channel::<Vec<u8>>();
+        let typed = Mutex::new(typed.map(|typed| typed.as_bytes().to_vec()));
+        let started = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let start = Arc::clone(&started);
+        let drew = dir.join("drew");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_callback(move |_, _, account, _| {
+                // Vapor opens again what it was told last.
+                assert!(account.0 == "first" || drew.exists(), "told too early");
+            })
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    start
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(std::time::Instant::now);
+                    if let Some(typed) = typed.lock().unwrap().take() {
+                        let _ = keys.send(typed);
+                    }
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), Some(rx))
+            .unwrap();
+        let ran = started.lock().unwrap().unwrap().elapsed();
+        (outcome.active_account_id.0, screen.as_string(), ran)
+    }
+
+    /// A computer that is busy with other sessions needs longer than usual to start a client.
+    fn real_pty_a_next_client_that_starts_slowly_still_takes_over() {
+        let next = "sleep 1\n: > drew\ncat idle.frame\nIFS= read -r line || exit 3\n";
+        let (login, screen, _) = slow_next_client(next, None);
+        assert_eq!(login, "next", "{screen}");
+    }
+
+    fn real_pty_typing_while_the_next_client_starts_keeps_the_old_one() {
+        let (login, screen, ran) = slow_next_client("exec sleep 60\n", Some("x"));
+        assert_eq!(login, "first", "{screen}");
+        assert!(screen.contains("A KEY CAME"), "{screen}");
+        assert!(ran < Duration::from_secs(10), "the pane stood for {ran:?}");
+    }
+
+    /// A session reaches its limit while another one of this computer starts its next client,
+    /// which takes that one `other` from then on. Tells how long this session needed to start
+    /// its own, and whether the other one was done by then.
+    fn next_client_beside_another_one(typed: Option<&str>, other: Duration) -> (Duration, bool) {
+        let dir = unique_temp_dir("one-after-the-other");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, id, &profile))
+                .unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, next) = (dir.join("first"), dir.join("next"));
+        let request = if typed.is_some() {
+            format!("cat '{idle}'\nIFS= read -r line || exit 3\n")
+        } else {
+            String::new()
+        };
+        write_executable_script(
+            &first,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\n{request}cat '{limit}'\nexec sleep 60\n"),
+        );
+        write_executable_script(
+            &next,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n"
+            ),
+        );
+        let turns = dir.join("next-client.lock");
+        let lock = vapor_os::private_file::lock(&turns).unwrap();
+        let lock = Arc::new(Mutex::new(Some(lock)));
+        let (freed, seen) = (Arc::clone(&lock), Arc::clone(&lock));
+        let limit_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let limited = Arc::clone(&limit_at);
+        let started = Arc::new(Mutex::new(None::<(std::time::Instant, bool)>));
+        let start = Arc::clone(&started);
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let (keys, rx) = mpsc::channel::<Vec<u8>>();
+        if let Some(typed) = typed {
+            keys.send(format!("{typed}\r").into_bytes()).unwrap();
+        }
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_turns(turns)
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::LimitHit { .. }) {
+                    limited
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(std::time::Instant::now);
+                    let freed = Arc::clone(&freed);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(other);
+                        freed.lock().unwrap().take();
+                    });
+                }
+            })
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    let done = seen.lock().unwrap().is_none();
+                    start
+                        .lock()
+                        .unwrap()
+                        .get_or_insert((std::time::Instant::now(), done));
+                    &next
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), Some(rx))
+            .unwrap();
+        drop(keys);
+        let screen = screen.as_string();
+        assert_eq!(outcome.active_account_id.0, "next", "{screen}");
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        let limit_at = limit_at.lock().unwrap().expect("no event for the limit");
+        let (at, done) = started.lock().unwrap().unwrap();
+        (at.duration_since(limit_at), done)
+    }
+
+    fn real_pty_a_session_starts_its_next_client_after_that_of_another_one() {
+        let (_, done) = next_client_beside_another_one(None, Duration::from_millis(900));
+        assert!(done, "two sessions started their next clients at once");
+    }
+
+    /// The person waits for the answer to a message, so this session comes first.
+    fn real_pty_a_person_at_the_pane_waits_for_no_other_session() {
+        let other = Duration::from_secs(300);
+        let (after, _) = next_client_beside_another_one(Some("Ship the patch."), other);
+        assert!(after < Duration::from_secs(20), "it waited {after:?}");
+    }
+
     const LIMITS_ON_SCREEN: [(ProviderKind, &str); 2] = [
         (ProviderKind::Claude, samples::CLAUDE_LIMIT_MENU),
         (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT),
@@ -8371,7 +8547,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &b,
             &if recover {
                 format!(
-                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: > second-input\ndd bs=1 count=1 of=second-input 2>/dev/null\nexit 17\n"
+                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: > second-input\nprintf Starting\n\
+                     dd bs=1 count=1 of=second-input 2>/dev/null\nexit 17\n"
                 )
             } else {
                 format!(
@@ -9537,13 +9714,14 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                 refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
             RolloutLimit::TypedDuringAdmission => {
-                // B cannot present its editor until A has received the draft.
-                // A stays alive on retired.fifo through the last routing decision.
+                // B cannot present its editor until A has received the draft. The draft ends
+                // B's start, so A must not wait for B to read. A stays alive on retired.fifo
+                // through the last routing decision.
                 drop(signal_fifo(&dir.join("typed.fifo")));
                 format!(
                     "stty raw -echo\ncat '{}'\n\
                      dd bs=1 count=5 of=person-input 2>/dev/null\n\
-                     printf 'typed\\n' > typed.fifo",
+                     exec 7<>typed.fifo\nprintf 'typed\\n' >&7",
                     frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
                 )
             }
@@ -11679,6 +11857,36 @@ printf '%s' "$line" > received
         assert!(stayed.is_empty(), "{}", stayed.join("\n"));
     }
 
+    /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
+    /// to that folder's project. The limit that stops a turn there leaves work to go on with,
+    /// and the next login gets it.
+    fn real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request() {
+        const REQUEST: &str = "Move the export to the new interface.";
+        let history = claude_turn(REQUEST, 1);
+        let (given, _) = AtLimit {
+            folder: Some(".claude/worktrees/export"),
+            screen: samples::CLAUDE_LIMIT_WAIT,
+            takes: r#"stty -echo
+cat idle
+IFS= read -r line || exit 3
+{
+  printf '%s\n' "$line"
+  cat handoffs/*.json
+  last=
+  for option; do
+    [ "$last" != --resume ] || cat "$CLAUDE_CONFIG_DIR"/projects/*/"$option.jsonl"
+    last=$option
+  done
+} > received 2>/dev/null || :
+"#,
+            ..AtLimit::after(&history)
+        }
+        .run("claude-other-folder");
+        let start: String = given.chars().take(3000).collect();
+        assert!(given.contains(REQUEST), "{start}");
+        assert!(!given.contains("Stop after the recap"), "{start}");
+    }
+
     /// Claude Code opens the conversation of another login as a copy with its own ID, and the
     /// original stops growing. The login after that one has to open the copy, or what was said
     /// in between is lost. Only the client knows which copy is its own: here it works in a
@@ -12460,6 +12668,10 @@ exit 8
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        real_pty_a_next_client_that_starts_slowly_still_takes_over,
+        real_pty_typing_while_the_next_client_starts_keeps_the_old_one,
+        real_pty_a_session_starts_its_next_client_after_that_of_another_one,
+        real_pty_a_person_at_the_pane_waits_for_no_other_session,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
@@ -12478,6 +12690,7 @@ exit 8
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
+        real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,

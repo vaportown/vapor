@@ -2195,11 +2195,21 @@ impl DaemonState {
         self.save_account(account, false).await.map(|(row, _)| row)
     }
 
-    /// Returns the current login and whether this request wrote it.
+    /// Retrying a sign-in must not rename a login that another screen saved.
     pub(crate) async fn save_account(
+        &self,
+        account: AccountRecord,
+        allocate: bool,
+    ) -> io::Result<(AccountRecord, bool)> {
+        self.save_login(account, allocate, !allocate).await
+    }
+
+    /// Returns the saved login and whether it was new, under the same write lock.
+    pub(crate) async fn save_login(
         &self,
         mut account: AccountRecord,
         allocate: bool,
+        relabel: bool,
     ) -> io::Result<(AccountRecord, bool)> {
         use vapor_providers::onboarding::Addition;
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
@@ -2221,18 +2231,32 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
-            let (addition, added) = self.prepare_login(ledger, &mut account, allocate).await?;
+            let known = !allocate && ledger.get_account(&account.id).is_some();
+            let label = (allocate && relabel).then(|| account.label.clone());
+            let (addition, mut added) = self.prepare_login(ledger, &mut account, allocate).await?;
             let promoted = match addition {
                 Addition::Existing(mut saved) => {
-                    only_shown(&mut saved);
-                    return Ok((saved, false));
+                    if label.as_ref().is_none_or(|name| *name == saved.label) {
+                        only_shown(&mut saved);
+                        return Ok((saved, false));
+                    }
+                    account = saved;
+                    added = false;
+                    None
                 }
                 Addition::New { promoted } => promoted,
             };
+            // Matching an existing Antigravity registration can replace the input row too.
+            if let Some(label) = label {
+                account.label = label;
+            }
             let account_id = account.id.clone();
             if let Some(saved) = ledger.get_account(&account_id)
                 && saved.provider == account.provider
             {
+                if !relabel {
+                    account.label.clone_from(&saved.label);
+                }
                 account.keep_sharing_of(saved);
             }
             // The person or provider may have put this login on hold since the
@@ -2278,7 +2302,7 @@ impl DaemonState {
                 .await
                 .map_err(io::Error::other)??;
             }
-            (stored, revision, promoted, added)
+            (stored, revision, promoted, added && !known)
         };
         if let Some(mut owner) = promoted {
             self.slot_added(&owner, &stored);
