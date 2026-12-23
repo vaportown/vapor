@@ -370,23 +370,14 @@ async fn exchange_with_token(
             "Landings are kept by the daemon on the host the session runs on. Unset VAPOR_DAEMON_URL, or run this command there.".into(),
         );
     }
-    let token = match (method, override_token) {
-        ("GET", _) => client.bearer_token().map(str::to_owned),
-        (_, Some(tok)) => Some(tok.to_owned()),
-        _ => Some(crate::shared::token(client).await?),
-    };
     let body = body.map(Value::to_string);
+    let body = body.as_deref().map(str::as_bytes);
     // A registration waits for the daemon's own read of the pull request.
     let wait = Duration::from_secs(30);
-    let (status, reply) = client
-        .v2_send(
-            method,
-            path,
-            body.as_deref().map(str::as_bytes),
-            token.as_deref(),
-            wait,
-        )
-        .await?;
+    let (status, reply) = match override_token {
+        None => crate::shared::send(client, method, path, body, wait).await?,
+        token => client.v2_send(method, path, body, token, wait).await?,
+    };
     let reply = String::from_utf8_lossy(&reply);
     if (200..300).contains(&status) {
         return serde_json::from_str(&reply)

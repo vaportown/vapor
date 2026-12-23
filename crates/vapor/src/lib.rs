@@ -43,7 +43,6 @@ pub mod session_approval;
 mod shared;
 // Files other lanes own still name the modules these helpers moved out of.
 use shared as sessions_view;
-use shared as trigger_cli;
 mod steering;
 pub mod surface_session;
 pub mod swap;

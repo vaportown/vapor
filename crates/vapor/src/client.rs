@@ -103,8 +103,8 @@ pub(crate) fn spawn_session_task(
 }
 
 pub(crate) use report::{
-    SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, local_token_path,
-    read_token, session_token_from_env, session_token_from_env_strict,
+    SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, has_session_credential_env,
+    local_token_path, read_token, session_token_from_env, session_token_from_env_strict,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -2062,7 +2062,7 @@ impl VaporClient {
                 Some(&body),
                 None,
                 None,
-                Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(home))),
+                Box::new(|| crate::shared::write_token(true, None, None, Some(home))),
             )
             .await?;
         serde_json::from_slice(&bytes)
@@ -2640,13 +2640,7 @@ impl VaporClient {
         if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
             return Err(format!("{label} requires a local vapord"));
         }
-        let token = match method {
-            "GET" => self.bearer_token().map(str::to_owned),
-            _ => Some(crate::trigger_cli::token(self).await?),
-        };
-        let (status, resp_body) = self
-            .v2_send(method, path, body, token.as_deref(), timeout)
-            .await?;
+        let (status, resp_body) = crate::shared::send(self, method, path, body, timeout).await?;
         if !(200..300).contains(&status) {
             let detail = String::from_utf8_lossy(&resp_body);
             return Err(format!(
@@ -2708,11 +2702,9 @@ impl VaporClient {
         if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
             return Err("pull request tracking requires a local vapord".to_owned());
         }
-        let token = crate::trigger_cli::token(self).await?;
         let path = format!("/v1/prs/revivals/{}/ack", encode_path_segment(event_key));
-        let (status, resp_body) = self
-            .v2_send("POST", &path, None, Some(&token), IO_TIMEOUT)
-            .await?;
+        let (status, resp_body) =
+            crate::shared::send(self, "POST", &path, None, IO_TIMEOUT).await?;
         match status {
             204 => Ok(true),
             404 => Ok(false),
@@ -2742,11 +2734,9 @@ impl VaporClient {
         if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
             return Err("pull request tracking requires a local vapord".to_owned());
         }
-        let token = crate::trigger_cli::token(self).await?;
         let path = format!("/v1/prs/{}", encode_path_segment(id));
-        let (status, resp_body) = self
-            .v2_send("DELETE", &path, None, Some(&token), IO_TIMEOUT)
-            .await?;
+        let (status, resp_body) =
+            crate::shared::send(self, "DELETE", &path, None, IO_TIMEOUT).await?;
         match status {
             204 => Ok(true),
             404 => Ok(false),
@@ -3208,7 +3198,7 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
         }
         session_token_from_env().ok_or_else(|| session_access::MISSING.to_owned())
     } else {
-        crate::trigger_cli::write_token(
+        crate::shared::write_token(
             true,
             None,
             std::env::var(AUTH_TOKEN_ENV).ok(),
