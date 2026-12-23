@@ -46,10 +46,9 @@ use vapor_providers::codex_rpc::{no_reading, probe_codex_usage_sync};
 /// A client usually answers in one to three seconds, and in over ten on a Mac that builds and
 /// tests in other windows.
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a pass waits for one login in all. Whoever asked for the pass waits a little
-/// longer, and so gets the new readings of all the others.
-const LOGIN_WITHIN: Duration = Duration::from_secs(25);
-const _: () = assert!(LOGIN_WITHIN.as_secs() < crate::state::PROBE_REPLY_WAIT.as_secs());
+/// How long a pass waits for one login in all. On a Mac that builds in other windows, the two
+/// questions about the sign-in take seven seconds each and the reading eleven.
+const LOGIN_WITHIN: Duration = Duration::from_secs(60);
 const RESET_JITTER_SECS: u64 = 60;
 const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_RESET_CACHE_TTL_OFFER_SECS: u64 = 300;
@@ -213,11 +212,13 @@ impl Payers {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn note(&self, id: &AccountId, payer: Option<String>) {
-        match payer {
-            Some(payer) => self.known().insert(id.clone(), payer),
-            None => self.known().remove(id),
-        };
+    /// Whether another account than before is known to have signed in.
+    pub(crate) fn note(&self, id: &AccountId, payer: Option<String>) -> bool {
+        let last = self.known().remove(id);
+        let Some(payer) = payer else { return false };
+        let switched = last.is_some_and(|last| last != payer);
+        self.known().insert(id.clone(), payer);
+        switched
     }
 
     pub(crate) fn restore(&self, pool: &PoolSnapshot) {
@@ -242,7 +243,7 @@ impl Payers {
 fn payer(status: &Value) -> String {
     let account =
         ["accountId", "orgId", "email", "authMethod", "apiProvider"].map(|part| &status[part]);
-    let account = serde_json::json!(account).to_string();
+    let account = serde_json::json!(account).to_string().to_lowercase();
     vapor_providers::trail::account_key(ProviderKind::Claude, &account)
 }
 
@@ -3718,6 +3719,51 @@ exit 3
         assert_eq!(pass.trouble[&accounts[0].id], TOO_LONG);
     }
 
+    /// On a Mac that builds in other windows, every answer takes many times as long.
+    #[tokio::test]
+    async fn a_slow_login_gets_its_reading() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("claude");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+cd "$CLAUDE_CONFIG_DIR" || exit 2
+: > asked
+tries=0
+while [ ! -f ready ] && [ "$tries" -lt 500 ]; do
+    tries=$((tries + 1))
+    sleep 0.01
+done
+echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
+"#,
+            0o700,
+        );
+        let mut slow = sample_account("claude:slow", "slow", ProviderKind::Claude);
+        slow.config_dir = Some(home.path().to_str().unwrap().into());
+        let accounts = [slow];
+        let pass = probe_observations(
+            &accounts,
+            home.path(),
+            1_700_000_000,
+            "missing-agy",
+            bin.to_str().unwrap(),
+            "missing-codex",
+            ProbeScope::default(),
+        );
+        let time_passes = async {
+            until_exists(&home.path().join("asked")).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(40)).await;
+            tokio::time::resume();
+            fs::write(home.path().join("ready"), "").unwrap();
+        };
+        let (pass, ()) = tokio::join!(pass, time_passes);
+        assert!(pass.trouble.is_empty(), "{:?}", pass.trouble);
+        let usage = pass.observations[0].account.usage.as_ref().unwrap();
+        assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(9_000));
+    }
+
     /// One account used up its five hours. Then another one signed in at the same place, with a
     /// plan that has only a week.
     #[tokio::test]
@@ -3729,10 +3775,10 @@ exit 3
         vapor_test_support::write_executable(&bin, status, 0o700);
         let folder = home.path().join("login");
         fs::create_dir(&folder).unwrap();
-        let sign_in = |organization: &str, five_hour: Value| {
+        let sign_in = |organization: &str, email: &str, five_hour: Value| {
             // Without how they signed in, nothing asks the browser for an offer.
             let status = serde_json::json!({
-                "loggedIn": true, "orgId": organization, "email": "you@example.com",
+                "loggedIn": true, "orgId": organization, "email": email,
             });
             let settings = serde_json::json!({
                 "oauthAccount": {
@@ -3754,42 +3800,55 @@ exit 3
             fs::write(folder.join(".claude.json"), settings.to_string()).unwrap();
         };
         let pool = home.path().join("pool.json");
-        // The daemon starts again before every pass.
-        let read = || async {
-            let host = vapor_proto::HostId("here".into());
-            let state =
-                DaemonState::load_for_host(Default::default(), Some(pool.clone()), None, host)
+        // The daemon starts again before every pass. A session can reach a limit before it.
+        let read = |session: bool| {
+            let (pool, folder, bin, home) = (&pool, &folder, &bin, home.path());
+            async move {
+                let host = vapor_proto::HostId("here".into());
+                let state =
+                    DaemonState::load_for_host(Default::default(), Some(pool.clone()), None, host)
+                        .unwrap();
+                if state.snapshot().await.accounts.is_empty() {
+                    let mut row = sample_account("claude:a", "a", ProviderKind::Claude);
+                    row.config_dir = Some(folder.to_str().unwrap().into());
+                    state.upsert_account(row).await.unwrap();
+                }
+                if session {
+                    let (id, now) = (AccountId("claude:a".into()), DaemonState::now_secs());
+                    let mut ledger = state.ledger().write().await;
+                    ledger.note_account_limit(&id, now + 3_600, now).unwrap();
+                }
+                let bin = bin.to_str().unwrap();
+                let pass = state
+                    .probe_local_usage_with_home_and_bins(home, "missing", bin, "missing")
+                    .await
                     .unwrap();
-            if state.snapshot().await.accounts.is_empty() {
-                let mut row = sample_account("claude:a", "a", ProviderKind::Claude);
-                row.config_dir = Some(folder.to_str().unwrap().into());
-                state.upsert_account(row).await.unwrap();
+                let row = &pass.accounts[0];
+                let five_hours = row.usage.as_ref().unwrap().five_hour.is_some();
+                (
+                    five_hours,
+                    row.readiness != vapor_proto::AccountReadiness::Ready,
+                )
             }
-            let bin = bin.to_str().unwrap();
-            let pass = state
-                .probe_local_usage_with_home_and_bins(home.path(), "missing", bin, "missing")
-                .await
-                .unwrap();
-            let row = &pass.accounts[0];
-            let limited = row.usage.as_ref().unwrap().five_hour.is_some();
-            assert_eq!(
-                row.readiness == vapor_proto::AccountReadiness::Ready,
-                !limited
-            );
-            limited
         };
         let resets_at = vapor_update::rfc3339(DaemonState::now_secs() + 3_600);
         sign_in(
             "first",
+            "you@example.com",
             serde_json::json!({"utilization_precise": 100, "resets_at": resets_at}),
         );
-        assert!(read().await);
-        // The client can leave a limit out. That alone doesn't end it.
-        sign_in("first", Value::Null);
-        assert!(read().await);
-        assert!(read().await);
-        sign_in("second", Value::Null);
-        assert!(!read().await);
+        assert_eq!(read(false).await, (true, true));
+        // The client can leave a limit out, or write the address differently. That alone doesn't
+        // end the limit.
+        sign_in("first", "You@Example.com", Value::Null);
+        assert_eq!(read(false).await, (true, true));
+        assert_eq!(read(false).await, (true, true));
+        sign_in("second", "you@example.com", Value::Null);
+        assert_eq!(read(false).await, (false, false));
+        assert_eq!(read(true).await, (false, true));
+        assert_eq!(read(false).await, (false, true));
+        sign_in("third", "you@example.com", Value::Null);
+        assert_eq!(read(false).await, (false, false));
     }
 
     #[test]
