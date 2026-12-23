@@ -215,19 +215,25 @@ mod device {
                 .filter(|&s| s != 0)
         }
 
-        /// Cleanup must never wait for space in the terminal.
-        pub fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
-            (&self.output).write_all(bytes)
+        /// A cancelled frame may have filled the queue. Give each reset one short
+        /// wait for space, even after a signal, in case the reader is still there.
+        pub fn write_cleanup(&self, bytes: &[u8]) -> io::Result<()> {
+            self.send(bytes, true)
         }
 
         /// A signal closes the screen even if the terminal stops reading mid-frame.
-        pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+        pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+            self.send(bytes, false)
+        }
+
+        fn send(&self, mut bytes: &[u8], cleanup: bool) -> io::Result<()> {
             const CHECK: Timespec = Timespec {
                 tv_sec: 0,
                 tv_nsec: 50_000_000,
             };
+            let mut waited = false;
             while !bytes.is_empty() {
-                if self.signal().is_some() {
+                if !cleanup && self.signal().is_some() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 match (&self.output).write(bytes) {
@@ -235,6 +241,10 @@ mod device {
                     Ok(n) => bytes = &bytes[n..],
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if cleanup && waited {
+                            return Err(e);
+                        }
+                        waited = true;
                         match poll(
                             &mut [PollFd::new(&self.output, PollFlags::OUT)],
                             Some(&CHECK),
@@ -455,7 +465,7 @@ mod device {
         pub fn write(&self, _bytes: &[u8]) -> io::Result<()> {
             match *self {}
         }
-        pub fn write_now(&self, _bytes: &[u8]) -> io::Result<()> {
+        pub fn write_cleanup(&self, _bytes: &[u8]) -> io::Result<()> {
             match *self {}
         }
         pub fn signal(&self) -> Option<i32> {
