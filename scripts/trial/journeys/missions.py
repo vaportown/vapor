@@ -55,7 +55,7 @@ def from_brief_to_archive(home):
     home.check(len([r for r in home.calls("prompt") if "Fix the screen test" in r["prompt"]]) == 1, "the worker's brief was sent more than once")
 
 
-@journey("missions.limit", limit=400, new=True)
+@journey("missions.limit", limit=400)
 def at_its_limit(home):
     """A mission comes to its limit, and the person types a higher one. Later nobody can count what it used, and the person lets it go on.
     Vapor asks once each time, and no worker starts before the answer."""

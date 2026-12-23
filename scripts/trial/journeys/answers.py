@@ -144,7 +144,7 @@ def long_command(home):
 PARTS = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
 
 
-@journey("queue.show-all", "queue.answer-once", limit=150, new=True)
+@journey("queue.show-all", "queue.answer-once", limit=150)
 def longer_than_its_pane(home):
     """A command that is longer than its pane. The person reads all of it on Vapor's screen, and one answer reaches the client."""
     home.login("claude")
