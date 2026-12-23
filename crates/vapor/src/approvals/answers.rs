@@ -32,12 +32,18 @@ pub(crate) struct Answers(watch::Sender<Exchange>);
 pub(crate) struct Exchange {
     /// The menu on screen, while the person can answer it.
     pub(crate) menu: Option<Arc<Menu>>,
-    /// Their answer, until the loop takes it.
-    answer: Option<Answer>,
+    /// Keep the deadline through redraws and every pointer move.
+    answer: Option<PendingAnswer>,
     /// What came of the last answer, until the daemon knows.
     pub(crate) took: Option<Took>,
     /// Counts every menu of this process, so that an answer can't meet a later one.
     last_id: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingAnswer {
+    choice: Answer,
+    deadline: Instant,
 }
 
 impl Default for Answers {
@@ -60,9 +66,16 @@ impl Answers {
 
     /// The person's answer. One to a menu that has left the screen is refused at once.
     pub(crate) fn give(&self, answer: Answer) {
+        self.give_until(answer, Instant::now() + PRESS_FOR);
+    }
+
+    fn give_until(&self, answer: Answer, deadline: Instant) {
         self.0.send_modify(|now| {
             if now.menu.as_ref().is_some_and(|menu| menu.id == answer.id) {
-                now.answer = Some(answer);
+                now.answer.get_or_insert(PendingAnswer {
+                    choice: answer,
+                    deadline,
+                });
             } else {
                 now.took = Some(Took {
                     id: answer.id,
@@ -103,8 +116,7 @@ pub(super) struct Offers {
 
 #[derive(Debug)]
 struct Press {
-    allow: bool,
-    since: Instant,
+    answer: Answer,
     /// The key that the caller is writing, and how far the pointer is from the answer.
     key: Option<(FolderStep, usize)>,
     /// How far it was before the last arrow that reached the client. The next key waits
@@ -123,11 +135,18 @@ impl Offers {
     /// One pass. It offers the menu on screen, withdraws one that is gone, and returns the
     /// next key of an answer. The caller reports with [`Self::written`] what came of a key.
     pub(super) fn step(&mut self, now: Instant, seen: Seen<'_>) -> Option<FolderStep> {
-        if self
-            .press
-            .as_ref()
-            .is_some_and(|press| now.saturating_duration_since(press.since) >= PRESS_FOR)
+        // Take the answer even during a redraw. A slow client cannot give it more time.
+        if self.offered.is_some()
+            && self.press.is_none()
+            && let Some(pending) = self.answers.0.borrow().answer
         {
+            self.press = Some(Press {
+                answer: pending.choice,
+                key: None,
+                moved_from: None,
+            });
+        }
+        if self.press.is_some() && !self.current(|| now) {
             self.close(false);
         }
         let menu = match seen {
@@ -147,18 +166,8 @@ impl Offers {
             self.offer(menu);
             return None;
         }
-        if self.press.is_none() {
-            // Look without marking the exchange as changed.
-            let allow = self.answers.0.borrow().answer?.allow;
-            self.press = Some(Press {
-                allow,
-                since: now,
-                key: None,
-                moved_from: None,
-            });
-        }
         let press = self.press.as_mut()?;
-        let choice = if press.allow {
+        let choice = if press.answer.allow {
             menu.approve_once
         } else {
             menu.reject()
@@ -170,6 +179,18 @@ impl Offers {
         let key = menu.step_to(choice);
         press.key = Some((key, distance));
         Some(key)
+    }
+
+    fn current(&self, now: impl FnOnce() -> Instant) -> bool {
+        let (Some((id, _)), Some(press)) = (&self.offered, &self.press) else {
+            return false;
+        };
+        let exchange = self.answers.0.borrow();
+        press.answer.id == *id
+            && exchange.menu.as_ref().is_some_and(|menu| menu.id == *id)
+            && exchange
+                .answer
+                .is_some_and(|pending| pending.choice == press.answer && now() < pending.deadline)
     }
 
     /// What came of the key that [`Self::step`] returned. `true` once the answer itself was
@@ -242,6 +263,21 @@ impl Offers {
         if press.is_some() {
             self.spent = Some(menu);
         }
+    }
+}
+
+impl super::Approver {
+    pub(crate) fn offered_menu(&self) -> Option<&ApprovalRequest> {
+        self.offers.offered.as_ref().map(|(_, menu)| menu)
+    }
+
+    pub(crate) fn withdraw_offer(&mut self) {
+        self.offers.withdraw();
+    }
+
+    /// Check again after taking the writer lock, even for a single arrow.
+    pub(crate) fn person_key_current(&self, now: impl FnOnce() -> Instant) -> bool {
+        self.offers.current(now)
     }
 }
 
@@ -416,7 +452,8 @@ mod tests {
         /// The person answers at Vapor's own screen, which may show a menu that is gone.
         fn answer(&mut self, id: u64, allow: bool) {
             assert_eq!(self.given.insert(id, allow), None);
-            self.answers.give(Answer { id, allow });
+            let deadline = self.start + Duration::from_millis(self.ms) + PRESS_FOR;
+            self.answers.give_until(Answer { id, allow }, deadline);
             self.hear();
         }
 
@@ -745,6 +782,44 @@ mod tests {
         assert_eq!(world.heard, BTreeMap::from([(earlier, false)]));
         assert!(world.finish().is_empty());
         assert_eq!(world.offer(), Some(later), "it still waits for an answer");
+    }
+
+    #[test]
+    fn an_unfinished_redraw_cannot_extend_an_answer() {
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, true);
+        world.pass(Glitch::HalfDrawn);
+        world.ms += 7_000;
+        world.pass(Glitch::HalfDrawn);
+        assert_eq!(world.heard.get(&id), Some(&false));
+        assert!(world.finish().is_empty());
+        assert_eq!(world.offer(), None);
+    }
+
+    #[test]
+    fn an_answer_can_expire_while_waiting_for_the_writer() {
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, true);
+        let at = world.start + Duration::from_millis(world.ms);
+        let Screen::Menu(request) = &world.screen else {
+            unreachable!()
+        };
+        let key = world.approver.person_key(
+            at,
+            ApprovalFrame::Visible(request, Duration::from_secs(1)),
+            true,
+            &world.facts,
+            &TermModes::default(),
+        );
+        assert_eq!(key, Some(ENTER));
+        assert!(world.approver.person_key_current(|| at));
+        assert!(!world.approver.person_key_current(|| at + PRESS_FOR));
+        world.approver.person_key_written(Ok(false));
+        world.ms += 3_000;
+        assert!(world.finish().is_empty());
+        assert_eq!(world.heard.get(&id), Some(&false));
     }
 
     #[test]
