@@ -374,14 +374,9 @@ async fn exchange_with_token(
     let body = body.as_deref().map(str::as_bytes);
     // A registration waits for the daemon's own read of the pull request.
     let wait = Duration::from_secs(30);
-    let token = match method {
-        "GET" => client.bearer_token(),
-        _ => override_token,
-    };
-    let (status, reply) = if method == "GET" || token.is_some() {
-        client.v2_send(method, path, body, token, wait).await?
-    } else {
-        crate::shared::send(client, method, path, body, wait).await?
+    let (status, reply) = match override_token {
+        None => crate::shared::send(client, method, path, body, wait).await?,
+        token => client.v2_send(method, path, body, token, wait).await?,
     };
     let reply = String::from_utf8_lossy(&reply);
     if (200..300).contains(&status) {

@@ -66,7 +66,8 @@ const REJOIN: Duration = Duration::from_secs(3);
 const NO_ACCESS: &str =
     "Vapor restarted, and this session has no access yet. Run the command again in a few seconds.";
 
-/// Sends a request to this machine's daemon with [`token`], and returns the status and the body.
+/// Sends a request to this machine's daemon, and returns the status and the body. A change needs
+/// the newest [`token`].
 pub(crate) async fn send(
     client: &VaporClient,
     method: &str,
@@ -74,6 +75,10 @@ pub(crate) async fn send(
     body: Option<&[u8]>,
     wait: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
+    if method == "GET" {
+        let token = client.bearer_token();
+        return client.v2_send(method, path, body, token, wait).await;
+    }
     let newest = || token(client);
     let send = |token: String| async move {
         let token = Some(token.as_str());
