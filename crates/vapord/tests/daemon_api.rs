@@ -1195,6 +1195,11 @@ struct MockRexState {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    /// Holds the next question about a pane.
+    inspect_receipt: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     /// Blocks Rex has, when a test asks for pane presence; `None` answers "cannot say".
     live_blocks: Option<Vec<String>>,
     /// Each key press as (block, key).
@@ -1444,6 +1449,11 @@ impl RexClient for MockRexClient {
         Ok(self.inner.lock().unwrap().block_pid)
     }
     fn block_exists(&self, block_id: &str) -> Result<Option<bool>, String> {
+        let pause = self.inner.lock().unwrap().inspect_receipt.take();
+        if let Some((started, finish)) = pause {
+            started.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
         let st = self.inner.lock().unwrap();
         Ok(st
             .live_blocks
