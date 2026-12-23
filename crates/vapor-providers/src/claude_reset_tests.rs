@@ -261,6 +261,7 @@ fn the_list_says_until_when_a_reset_is_there() {
 // Exercise the actual reader on a local page with the Linux runner's Chrome.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "starts Chrome (scripts/long-tests.sh)"]
 fn the_reset_reader_keeps_the_screen_reader_text_for_the_parser() {
     let chrome = Path::new("/usr/bin/google-chrome");
     if !chrome.is_file() {

@@ -112,7 +112,7 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
         session.branch = branch(state, &session.folder);
         story.fill(session, &mut chapters);
     }
-    say_until(state, sessions.iter_mut().zip(&sources));
+    say_until(state, sessions.iter_mut());
     (
         groups(layout, &sessions),
         sessions,
@@ -186,10 +186,7 @@ fn matching_in(
             && (project.is_empty() || Path::new(&session.folder).ends_with(project))
     });
 
-    say_until(
-        state,
-        rows.iter_mut().map(|(session, source)| (session, &*source)),
-    );
+    say_until(state, rows.iter_mut().map(|(session, _)| session));
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
     for some in rows.chunks(16) {
@@ -552,7 +549,6 @@ impl Kept {
 /// What the chapters of a session are found by.
 struct Source {
     session: String,
-    reopened: bool,
     wrapper: Option<String>,
     conversation: Option<String>,
 }
@@ -561,7 +557,6 @@ impl Source {
     fn of(task: &TaskRecord) -> Self {
         Self {
             session: task.id.clone(),
-            reopened: task.facets.contains_key(vapor_proto::RESUME_FACET),
             wrapper: task.session_id.as_ref().map(|wrapper| wrapper.0.clone()),
             conversation: conversation(task),
         }
@@ -909,7 +904,7 @@ pub(super) fn started(task: &TaskRecord) -> Option<Started> {
         let effort = vapor_proto::home::Effort::ALL
             .into_iter()
             .find(|e| saved["effort"] == e.name());
-        Some(Started { family, effort })
+        Some(Started::new(family, effort))
     })
 }
 
@@ -1014,12 +1009,12 @@ pub(super) fn family(model: &str, client: Client) -> Option<Family> {
 
 /// Use the same resets as the screen, without reading chapters or asking Rex for a layout.
 pub(crate) fn reset_times(state: &DaemonState, tasks: &[TaskRecord]) -> impl Iterator<Item = Secs> {
-    let (mut waiting, sources): (Vec<_>, Vec<_>) = tasks
+    let mut waiting: Vec<_> = tasks
         .iter()
         .filter(|task| state_of(task) == WAITS)
-        .map(|task| (session(task, &Panes(None)), Source::of(task)))
-        .unzip();
-    say_until(state, waiting.iter_mut().zip(&sources));
+        .map(|task| session(task, &Panes(None)))
+        .collect();
+    say_until(state, waiting.iter_mut());
     waiting
         .into_iter()
         .filter_map(|session| match session.state {
@@ -1028,11 +1023,8 @@ pub(crate) fn reset_times(state: &DaemonState, tasks: &[TaskRecord]) -> impl Ite
         })
 }
 
-/// A resumed conversation stays with its client, even when other sessions may move.
-fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Session, &'a Source)>) {
-    let mut waiting = rows
-        .filter(|(session, _)| session.state == WAITS)
-        .peekable();
+fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = &'a mut Session>) {
+    let mut waiting = rows.filter(|session| session.state == WAITS).peekable();
     if waiting.peek().is_none() {
         return;
     }
@@ -1040,7 +1032,7 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
     let switch = crate::settings::is_on(state, Setting::SwitchLogins);
     let cross = switch && crate::settings::is_on(state, Setting::OtherClients);
     let resets = super::models::resets(state);
-    for (session, source) in waiting {
+    for session in waiting {
         let allowed = |reset: &&super::models::Reset| {
             if !switch && session.login.as_ref() != Some(&reset.login.0) {
                 return false;
@@ -1048,7 +1040,7 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
             if reset.family.client() == session.client {
                 session.family.is_none_or(|own| own == reset.family)
             } else {
-                cross && !source.reopened && session.client != Client::OpenCode
+                cross && session.client != Client::OpenCode
             }
         };
         // If a retry can come first, no meter can tell us when work will resume.
