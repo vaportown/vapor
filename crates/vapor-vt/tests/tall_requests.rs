@@ -426,46 +426,59 @@ fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
     }
 }
 
-/// Recordings of a request that is too long for 80x24, in a pane that is resized while it
-/// waits: Claude Code 2.1.357, Codex 0.179.0, and Antigravity 1.6.3. After a new size, Codex
-/// and Antigravity erase the screen. Claude Code erases row by row.
+/// A client whose request is too long for 80x24, in a pane that is resized while it waits.
+struct Resized {
+    provider: ProviderKind,
+    recording: &'static [u8],
+    /// Where the screens at 80x24, 80x60, 120x60, and 80x24 again are complete.
+    screens: [usize; 4],
+    starts: &'static str,
+    ends: &'static str,
+}
+
+/// Claude Code 2.1.357, Codex 0.179.0, and Antigravity 1.6.3. After a new size, Codex and
+/// Antigravity erase the screen, and Claude Code erases row by row.
+const RESIZED: [Resized; 3] = [
+    Resized {
+        provider: ClaudeCode,
+        recording: include_bytes!("fixtures/claude-tall-request-80x24.raw"),
+        screens: [4_625, 9_127, 14_606, 16_502],
+        starts: "python3 - <<'EOF'\n",
+        ends: "\nEOF",
+    },
+    Resized {
+        provider: Codex,
+        recording: include_bytes!("fixtures/codex-tall-request-80x24.raw"),
+        screens: [17_272, 20_495, 24_660, 26_745],
+        starts: "python3 - <<'EOF'\n",
+        ends: "\nEOF",
+    },
+    Resized {
+        provider: Antigravity,
+        recording: include_bytes!("fixtures/antigravity-tall-request-80x24.raw"),
+        screens: [8_071, 12_673, 18_559, 21_777],
+        starts: "wc -w menu/part-1.txt",
+        ends: "menu/part-35.txt > made-up.txt",
+    },
+];
+
 #[test]
 fn every_client_shows_the_whole_request_in_a_pane_that_grew() {
-    let recordings: [(ProviderKind, &[u8], [usize; 4], &str, &str); 3] = [
-        (
-            ClaudeCode,
-            include_bytes!("fixtures/claude-tall-request-80x24.raw"),
-            [4_625, 9_127, 14_606, 16_502],
-            "python3 - <<'EOF'\n",
-            "\nEOF",
-        ),
-        (
-            Codex,
-            include_bytes!("fixtures/codex-tall-request-80x24.raw"),
-            [17_272, 20_495, 24_660, 26_745],
-            "python3 - <<'EOF'\n",
-            "\nEOF",
-        ),
-        (
-            Antigravity,
-            include_bytes!("fixtures/antigravity-tall-request-80x24.raw"),
-            [8_071, 12_673, 18_559, 21_777],
-            "wc -w menu/part-1.txt",
-            "menu/part-35.txt > made-up.txt",
-        ),
-    ];
-    for (provider, recording, ends, first, last) in recordings {
+    for client in RESIZED {
+        let provider = client.provider;
         let read = |screen: &VtScreen| read_approval_request(provider, screen);
         let mut screen = VtScreen::new(24, 80, 0);
-        let mut drawn = ends[0];
-        screen.feed(&recording[..drawn]);
+        let mut drawn = client.screens[0];
+        screen.feed(&client.recording[..drawn]);
         let small = read(&screen).unwrap_or_else(|| panic!("{provider:?} waits"));
-        assert!(small.part.is_some() && small.once_choice().is_none());
-        for ((cols, rows), until) in [(80, 60), (120, 60), (80, 24)].into_iter().zip(&ends[1..]) {
+        assert!(small.part.is_some(), "{provider:?}: {small:?}");
+        assert_eq!(small.once_choice(), None, "{provider:?}");
+        let sizes = [(80, 60), (120, 60), (80, 24)];
+        for ((cols, rows), until) in sizes.into_iter().zip(&client.screens[1..]) {
             let at = format!("{provider:?} at {cols}x{rows}");
             screen.resize(rows, cols);
             assert_eq!(read(&screen), None, "{at} has drawn nothing");
-            screen.feed(&recording[drawn..*until]);
+            screen.feed(&client.recording[drawn..*until]);
             drawn = *until;
             let seen = read(&screen).unwrap_or_else(|| panic!("{at} waits"));
             if rows == 24 {
@@ -475,12 +488,10 @@ fn every_client_shows_the_whole_request_in_a_pane_that_grew() {
             assert!(seen.once_choice().is_some(), "{at}: {seen:?}");
             assert!(seen.part.is_none() && small.could_be(&seen), "{at}");
             let text = seen.shown.expect("the whole text").text;
-            assert!(
-                text.starts_with(first) && text.ends_with(last),
-                "{at}: {text}"
-            );
+            assert!(text.starts_with(client.starts), "{at}: {text}");
+            assert!(text.ends_with(client.ends), "{at}: {text}");
         }
-        assert_eq!(drawn, recording.len());
+        assert_eq!(drawn, client.recording.len());
     }
 }
 
