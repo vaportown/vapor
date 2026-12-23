@@ -223,10 +223,10 @@ impl LivePty {
 
     /// The caller gives the client the size of the pane.
     pub(super) fn look_ends(&mut self, now: Instant) {
-        if matches!(self.looks.on, Some(Look::Large { .. })) {
+        if let Some(Look::Large { undrawn, .. }) = &self.looks.on {
             self.looks.on = Some(Look::Back {
                 until: now + LIMIT,
-                held: Vec::new(),
+                held: undrawn.begun(),
             });
             self.looks.awaited = true;
         }
