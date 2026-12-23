@@ -625,7 +625,7 @@ fn drive_loop<'a>(
             }
         }
         screen.settle(ms);
-        let mut started = false;
+        let (mut started, mut flash) = (false, None);
         loop {
             // What is on screen can call for something, too.
             screen.prepare();
@@ -661,6 +661,7 @@ fn drive_loop<'a>(
                         }
                     }
                     Effect::Started => started = true,
+                    Effect::Flash(from, cells) => flash = Some((from, cells)),
                     Effect::End(Exit::Restart) => restart = true,
                     Effect::End(exit) => break 'ended Ended::Exit(exit),
                 }
@@ -686,6 +687,8 @@ fn drive_loop<'a>(
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
+        } else if let Some((from, cells)) = flash {
+            bytes += &painter.flash(from, cells, ms);
         }
         if !bytes.is_empty()
             && let Err(e) = host.write(bytes.as_bytes())
@@ -1548,9 +1551,29 @@ mod tests {
         voice.say(r#"{"is":"draft","text":"then test"}"#);
         edits.hush(&mut screen);
         assert!(edits.at > at);
-        let last = edits.save(screen.save(None), None);
-        let text = &last.screen.parts["prompt"]["field"]["text"];
-        assert_eq!(text, "Fix it. then test");
+        let text = |edits: &Edits, screen: &mut Screen| {
+            let last = edits.save(screen.save(None), None);
+            last.screen.parts["prompt"]["field"]["text"].clone()
+        };
+        assert_eq!(text(&edits, &mut screen), "Fix it. then test");
+
+        // Nor does it lose what was typed after an Enter that still waits for the last words.
+        voice.say(r#"{"is":"over"}"#);
+        edits.learned(&mut screen, 800);
+        for (code, ms) in [
+            (crate::view::Code::F2, 1_000),
+            (crate::view::Code::Enter, 2_000),
+            (crate::view::Code::Char('N'), 2_100),
+        ] {
+            if code == crate::view::Code::Enter {
+                voice.say(r#"{"is":"listening"}"#);
+                edits.learned(&mut screen, 1_100);
+                screen.frame();
+            }
+            screen.input(Input::Key(crate::view::Key::plain(code)), ms);
+        }
+        edits.hush(&mut screen);
+        assert_eq!(text(&edits, &mut screen), "Fix it. then test\nN");
     }
 
     // [screen.letters]

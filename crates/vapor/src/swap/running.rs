@@ -294,7 +294,6 @@ impl Kept {
         self.effort.as_deref() == Some(Effort::Persistent.name())
     }
 
-    #[cfg(test)]
     pub(super) fn has_ultracode(&self) -> bool {
         self.ultracode.or(self.switch) == Some(true)
     }

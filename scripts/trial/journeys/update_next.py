@@ -103,7 +103,7 @@ def waits(home):
     me.all_well()
 
 
-@journey("queue.answer-once", "queue.person-answers", limit=290, new=True)
+@journey("queue.answer-once", "queue.person-answers", limit=290)
 def questions(home):
     """Two questions are open during the update: one whose `vapor ask` waits, and one that no program waits for. The person answers the first
     after the update and the second after the way back. Each answer arrives once."""

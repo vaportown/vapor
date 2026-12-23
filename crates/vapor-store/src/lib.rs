@@ -11,6 +11,7 @@ pub mod harness_health;
 pub mod harness_quota_history;
 mod history;
 pub mod landings;
+pub mod locks;
 pub mod missions;
 pub mod notifications;
 mod schema;
@@ -31,7 +32,7 @@ mod wrappers;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -41,6 +42,7 @@ use vapor_proto::{HlcStamp, TaskRecord};
 
 pub use events::{Deadline, EventFilter, HarnessChange, SystemClock, WaitClock};
 pub use history::ChapterBinding;
+use locks::{Mutex, MutexGuard};
 pub use scrub::{scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vapor_os::paths::default_vapor_db_path;

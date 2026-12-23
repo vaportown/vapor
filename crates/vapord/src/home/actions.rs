@@ -29,7 +29,7 @@ use vapor_proto::{
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
 use vapor_providers::rex_recovery::Options;
-use vapor_providers::session_options::FACET as OPTIONS;
+use vapor_providers::session_options::{FACET as OPTIONS, LEFT_OUT, Saved};
 use vapor_search::history::scrub;
 
 /// A session to start in the background.
@@ -357,7 +357,7 @@ async fn begin_from(
         if let Some(from) = from {
             let mut original = state.get_task(&from).ok_or_else(unknown)?;
             recover_limits(&state, &mut original, None).await?;
-            inherit_limits(&mut task, &original)?;
+            inherit_limits(&mut task, &original);
         }
         if let Some((default, shown)) = &stands_in {
             let login = models::stands_in(&state, default, shown)?;
@@ -531,17 +531,20 @@ async fn recover_limits(
 
 /// After editing a returned request the person may choose another model. Keep the
 /// restrictions without overriding that new choice or passing flags to another client.
-fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) -> Result<(), No> {
+fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) {
     // OpenCode has no automatic approvals. Its "off" says nothing about the
     // person's choice for a client that offers them.
     if original.session_id.is_none() || super::sessions::client(original) == Client::OpenCode {
-        return Ok(());
+        return;
     }
     let Some(saved) = saved_options(original) else {
-        return Ok(());
+        return;
     };
-    let mut options: Options =
-        serde_json::from_value(saved.clone()).map_err(|_| unreadable_limits())?;
+    // The request must not wait for a release that knows every option of the session.
+    let Saved {
+        mut options,
+        left_out,
+    } = Saved::from(saved.clone());
     options.model = None;
     options.effort = None;
     if original.provider != task.provider {
@@ -550,7 +553,9 @@ fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) -> Result<(), No
         options.sandbox = None;
     }
     task.facets.insert(OPTIONS.into(), json!(options));
-    Ok(())
+    if !left_out.is_empty() {
+        task.facets.insert(LEFT_OUT.into(), json!(left_out));
+    }
 }
 
 /// Nothing starts in a folder that isn't there.

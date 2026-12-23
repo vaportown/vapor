@@ -42,7 +42,9 @@ struct Host(BufWriter, Option<mpsc::Sender<Vec<u8>>>);
 impl Write for Host {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.0.write(buf)?;
-        if self.0.text().contains("will try again")
+        let text = self.0.text();
+        let waits = ["will try again", "goes on after that"];
+        if waits.iter().any(|words| text.contains(words))
             && let Some(keys) = self.1.take()
         {
             keys.send(b"\x1b[I".to_vec()).unwrap();
@@ -436,6 +438,33 @@ fn a_refusal_that_names_a_day_a_time_zone_and_spent_credits_is_a_limit_with_its_
     }
 }
 
+// [limit.claim] Codex's words when the week is used up, in a wide pane and in a narrow one.
+#[test]
+fn a_refusal_of_codex_names_the_day_on_which_its_limit_ends() {
+    let refused_at = 1_798_050_000; // 23 December 2026
+    let more = "Visit https://chatgpt.com/settings/usage to purchase more credits or";
+    for (said, days) in [
+        ("try again at Dec 27th, 2026 10:24 AM.", Some(3..5)),
+        ("try again at Dec\r\n27th, 2026 10:24 AM.", Some(3..5)),
+        ("try again at Dec 27th, 2025 10:24 AM.", None),
+    ] {
+        let mut screen = VtScreen::new(24, 120, 0);
+        let said = format!("{more}\r\n{said}");
+        let frame = vapor_vt::samples::CODEX_USAGE_LIMIT.replace("Try again at 3:13 PM.", &said);
+        screen.feed(frame.as_bytes());
+        let state = classify(vapor_vt::ProviderKind::Codex, &screen);
+        assert!(is_limit_state(state).is_some(), "{said}: {state:?}");
+        let left = own_login::reset_time(&screen, refused_at).map(|at| (at - refused_at) / 86_400);
+        match days {
+            Some(days) => assert!(
+                left.is_some_and(|left| days.contains(&left)),
+                "{said}: {left:?}"
+            ),
+            None => assert_eq!(left, None, "{said}"),
+        }
+    }
+}
+
 #[test]
 fn repainting_the_same_refusal_after_a_reset_is_not_another_refusal() {
     let (mut client, _tx, _, pace) = idle_handoff_client();
@@ -573,7 +602,8 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
     let mut request = asks(&config);
     let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
     let mut own = codex_account("codex:a", "A", dir.path(), false);
-    let spare = codex_account("codex:b", "B", dir.path(), false);
+    let mut spare = codex_account("codex:b", "B", dir.path(), false);
+    spare.usage.as_mut().unwrap().weekly = Some(window(0, None));
     let now = now_secs();
     own.usage = Some(UsageSnapshot {
         observed_at_secs: now,
@@ -588,7 +618,10 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
             .own_wait
             .replace(Some(own_login::OwnWait::new(&own, refused, None, 0)));
         let lease = runner
-            .acquire(request.clone(), Some((&mut Default::default(), false)))
+            .acquire(
+                request.clone(),
+                Some((&own.id, &mut Default::default(), false)),
+            )
             .unwrap();
         assert_eq!(lease.map(|lease| lease.account_id), expected);
     }

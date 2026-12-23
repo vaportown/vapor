@@ -426,6 +426,35 @@ fn claude_says_below_the_editor_that_it_pays_in_its_classic_renderer() {
         assert!(resting.claude_rests_on_credits(), "{cols}");
     }
 
+    // It says last, in the last row, that the person put a draft aside.
+    let reads = |turn: &str, draft: &str, below: &[String]| {
+        let screen = screen(156, turn, draft, below);
+        (pays(&screen), screen.claude_draft_put_aside())
+    };
+    let effort = [until(MODE, "◐ medium · /effort · draft stashed", 154)];
+    assert_eq!(reads(done, "", &effort), (false, Some(true)));
+    // The next prompt is typed.
+    assert_eq!(reads(done, "Go on", &effort), (false, Some(true)));
+    let alone = [until(MODE, "draft stashed", 154)];
+    assert_eq!(reads(done, "", &alone), (false, Some(true)));
+    let one = [until(
+        &works,
+        "Now using usage credits · draft stashed",
+        154,
+    )];
+    assert_eq!(reads(turn, "", &one), (true, Some(true)));
+    let two = [
+        until(&works, SAYS, 138),
+        until("", "draft restored · draft stashed", 154),
+    ];
+    assert_eq!(reads(turn, "", &two), (true, Some(true)));
+    // It is back in the editor.
+    let back = [until(&works, "draft restored", 154)];
+    assert_eq!(reads(turn, "Go on", &back), (false, None));
+    let quoted = format!("⏺ Read(notes.txt)\r\n{}", until("", "draft stashed", 154));
+    let modes = [works.clone()];
+    assert_eq!(reads(&quoted, "", &modes), (false, Some(false)));
+
     // Everywhere else the same words are somebody's text: in a file that the agent shows, also one
     // with the picture of such a client, in a draft, and in the person's own status line.
     let row = until(&works, SAYS, 154);

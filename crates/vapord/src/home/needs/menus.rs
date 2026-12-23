@@ -17,13 +17,13 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Reply, Report};
 use vapor_proto::TaskState;
 use vapor_proto::session_approval::valid_instance;
+use vapor_store::locks::{Mutex, MutexGuard};
 
 /// JSON writes a quote or a line break as two bytes.
 pub(crate) const MAX_BODY: usize = 2 * MAX_TEXT + 4096;

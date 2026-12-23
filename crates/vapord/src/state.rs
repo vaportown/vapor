@@ -24,8 +24,8 @@ mod trail_lease_tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -41,6 +41,7 @@ use vapor_proto::{
     HostId, ImportAccountsResponse, Lease, LeaseToken, PoolEvent, PoolSnapshot, ProjectInfo,
     ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
+use vapor_store::locks::{Mutex as StdMutex, RwLock as StdRwLock};
 
 use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
@@ -895,7 +896,7 @@ impl DaemonState {
     }
 
     /// The lock one wrapper report holds while it is checked and applied.
-    pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn report_lock(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         self.inner
             .runtime
             .reports
@@ -1187,7 +1188,7 @@ impl DaemonState {
 
     /// Holds the session table's write lock, as a persist of it does. For tests.
     #[cfg(test)]
-    pub(crate) fn hold_tasks(&self) -> std::sync::RwLockWriteGuard<'_, TaskStore> {
+    pub(crate) fn hold_tasks(&self) -> vapor_store::locks::RwLockWriteGuard<'_, TaskStore> {
         self.inner.tasks.write().unwrap()
     }
 
@@ -1197,7 +1198,7 @@ impl DaemonState {
         self.inner.tasks.try_read().is_ok()
     }
 
-    fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn publish_order(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         self.event_log()
             .order
             .lock()
@@ -1472,6 +1473,7 @@ impl DaemonState {
     }
 
     /// Reads the session table without copying it. `read` must not lock the table again.
+    #[track_caller]
     pub(crate) fn with_tasks<T>(&self, read: impl FnOnce(&TaskStore) -> T) -> Option<T> {
         self.inner.tasks.read().ok().map(|tasks| read(&tasks))
     }
@@ -2931,6 +2933,7 @@ impl DaemonState {
 
     /// Keep the live task identity fixed through a session-control handoff or settings
     /// transaction. Reattachment uses the write side of this same lock.
+    #[track_caller]
     pub(crate) fn with_approval_task<T>(
         &self,
         id: &str,
@@ -4220,7 +4223,20 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, use_reserve, false).await
+        self.acquire_next(req, local, use_reserve, None).await
+    }
+
+    /// For a move. Grants nothing when more than `at_work` sessions work on the login that it
+    /// goes to. Another one was faster then, and the session has to look again.
+    pub(crate) async fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+        use_reserve: bool,
+        at_work: Option<u32>,
+    ) -> io::Result<Option<Lease>> {
+        self.acquire_by(req, local, use_reserve, false, at_work)
+            .await
     }
 
     /// For a session that opens again while no login of its client has room.
@@ -4229,7 +4245,7 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, false, true).await
+        self.acquire_by(req, local, false, true, None).await
     }
 
     async fn acquire_by(
@@ -4238,18 +4254,17 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
         at_limit: bool,
+        at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
-        if local
-            && req.allow_cross_provider
-            && !self.usage_notes().same_client()
-            && self.inner.policy.allow_cross_provider
-            && !req.exclude_accounts.is_empty()
-        {
-            self.probe_before_cross_provider(&req).await;
+        if local && !req.exclude_accounts.is_empty() {
+            let mut moves = req.clone();
+            moves.allow_cross_provider &= !self.usage_notes().same_client();
+            self.probe_before_move(&moves).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let closed = crate::missions::closed_to(self, &req.session_id).await;
         req.exclude_accounts.extend(closed);
+        let resting = self.resting();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
@@ -4294,7 +4309,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                self.lease_in_order(&mut ledger, &req, now, selection)
+                self.lease_in_order(&mut ledger, &req, now, selection, &resting, at_work)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
@@ -4440,7 +4455,7 @@ impl DaemonState {
     /// A wrapper report, legacy exit, and dead-process sweep can arrive together.
     /// Take the order before changing history and keep it through the Trail queue,
     /// event log, and live send. Never hold the history or task table across I/O.
-    fn approval_order(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn approval_order(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         #[cfg(test)]
         self.event_log().note_wait("approval order");
         self.inner

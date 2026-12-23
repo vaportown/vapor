@@ -8,7 +8,7 @@
 //! it took. Nothing is sent while telemetry is off or the first-run notice is unshown.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use vapor_proto::{PoolEvent, ProviderKind};
+use vapor_store::locks::Mutex;
 use vapor_telemetry::{self as telemetry, App, Event, Harness, Off, Recorder, State};
 
 /// How long after start the first send waits.

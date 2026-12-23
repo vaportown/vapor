@@ -592,8 +592,30 @@ async fn an_opencode_draft_does_not_turn_off_help_in_another_client() {
     // OpenCode and Claude have the same provider in the store.
     let mut draft = record(&state, "two".into(), session("two", "Check")).unwrap();
     assert_eq!(draft.provider, old.provider);
-    inherit_limits(&mut draft, &old).unwrap();
+    inherit_limits(&mut draft, &old);
     assert!(!draft.facets.contains_key(OPTIONS));
+}
+
+/// A later release can have saved more. The person's request starts all the same, with every
+/// limit that this release can read.
+#[tokio::test]
+async fn an_unknown_option_does_not_stop_a_returned_request() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut old = record(&state, "one".into(), session("one", "Fix the build")).unwrap();
+    old.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    let options = Options {
+        mode: Some("plan".into()),
+        permissions: "off".into(),
+        ..Default::default()
+    };
+    let mut saved = json!(options);
+    saved["colour"] = "green".into();
+    old.facets.insert(OPTIONS.into(), saved);
+    let mut draft = record(&state, "two".into(), session("two", "Check")).unwrap();
+    inherit_limits(&mut draft, &old);
+    assert_eq!(draft.facets[OPTIONS], json!(options));
+    assert_eq!(draft.facets[LEFT_OUT], json!(["colour"]));
 }
 
 // [sessions.options] [approvals.off]
@@ -645,7 +667,7 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         (Family::Opus, Some(Effort::Xhigh))
     );
     let mut draft = record(&state, "draft".into(), session("draft", "Check")).unwrap();
-    inherit_limits(&mut draft, &task).unwrap();
+    inherit_limits(&mut draft, &task);
     assert_eq!(draft.facets[FACET]["permissions"], "off");
     assert!(draft.facets[FACET]["model"].is_null());
     assert_eq!(Started::of(&draft).unwrap().family, Family::Fable);
