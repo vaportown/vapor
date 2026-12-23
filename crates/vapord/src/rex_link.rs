@@ -1156,6 +1156,7 @@ async fn a_full_group_keeps_its_tabs_and_reports_its_current_name() {
         effort: None,
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: None,
     };
     // Rex may not have reported the new group's label yet.

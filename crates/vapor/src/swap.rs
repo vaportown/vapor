@@ -493,6 +493,9 @@ pub struct RunnerConfig {
     pub allow_cross_provider: bool,
     /// Start on the explicitly selected provider. Later swaps follow rotation policy.
     pub pin_initial_provider: bool,
+    /// Start on this login, and never on another one in its place. Later swaps follow the
+    /// usual policy.
+    pub first_login: Option<AccountId>,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -569,6 +572,7 @@ impl RunnerConfig {
             allow_model_fallback: true,
             allow_cross_provider: true,
             pin_initial_provider: false,
+            first_login: None,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -3164,6 +3168,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
+    /// The login that the person chose for this session's start. A conversation that opens
+    /// again goes to its own login instead.
+    fn only_login(&self) -> Option<AccountId> {
+        let first = self.config.first_login.clone();
+        first.filter(|_| self.opens().is_none())
+    }
+
     fn no_login_to_start(&self) -> String {
         let mut accounts = self.transport.list_accounts().unwrap_or_default();
         let signed_out = self.signed_out_claude.borrow();
@@ -3176,7 +3187,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let now = now_secs();
         let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
-        no_eligible_harness_error(self.config.provider, &accounts, now, offset)
+        let mut chosen = String::new();
+        if let Some(only) = self.only_login() {
+            accounts.retain(|login| login.id == only);
+            let name = accounts
+                .first()
+                .map_or(&*only.0, |login| login.display_name());
+            chosen = format!("You chose {name} for this session. ");
+        }
+        let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
+        chosen + &why
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -7147,11 +7167,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // own login first, and goes on as every session does at one. All Antigravity
         // sessions of a Mac share one login.
         let opens = self.opens().filter(|_| initial);
-        req.allow_cross_provider &= opens.is_none();
+        // The person chose the login for this start, so it starts there or not at all.
+        let only = self.only_login().filter(|_| initial);
+        req.allow_cross_provider &= opens.is_none() && only.is_none();
         let own_login = opens
             .as_ref()
             .map(|resume| resume.account.clone())
-            .filter(|_| self.config.provider != ProviderKind::Antigravity);
+            .filter(|_| self.config.provider != ProviderKind::Antigravity)
+            .or_else(|| only.clone());
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
@@ -7180,6 +7203,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
             };
             let Some(lease) = lease else {
+                if only.is_some() {
+                    return Ok(None);
+                }
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
                 }
@@ -7967,6 +7993,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .map(|(_, v)| std::ffi::OsString::from(v))
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
+        // The primer looks at the settings that this brings up to date.
+        vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
             vapor_providers::primer::apply(
                 account.provider,
@@ -16441,6 +16469,41 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    #[test]
+    fn what_a_login_shares_keeps_the_metering_and_the_conversation_id() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let hook = format!("{}/hooks.json:stop:0:0", first.display());
+        let settings = format!("[hooks.state.{hook:?}]\ntrusted_hash = \"sha256:a\"\n");
+        let servers = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+        std::fs::write(first.join("config.toml"), settings).unwrap();
+        std::fs::write(first.join(".claude.json"), servers).unwrap();
+        for mut login in [
+            claude_account("claude:b", &second, AccountReadiness::Ready),
+            codex_account("codex:b", "B", &second, false),
+        ] {
+            let client = login.provider;
+            let start = |login: &AccountRecord| {
+                let config = RunnerConfig::new(client, "/fixture/project");
+                let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                let argv = runner.build_spawn_spec(login, true).unwrap().argv;
+                let options = crate::trail::launch_options_without_vapor_flags(client, &argv);
+                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
+                (argv.len(), options)
+            };
+            let (words, options) = start(&login);
+            vapor_providers::sharing::share(client, &second, &first).unwrap();
+            login.set_sharing(Sharing::With(first.to_str().unwrap()));
+            let (more, same) = start(&login);
+            assert!(more > words, "{client:?}");
+            assert_eq!(same, options);
+        }
+    }
+
     /// A picked model and effort stand before Vapor's own options. A Claude session without its
     /// conversation ID could not be opened again.
     #[test]
@@ -17016,6 +17079,39 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(lease.account_id.0, "codex:b");
         assert_eq!(active.launch.model.as_deref(), Some("gpt-6.1-terra"));
         assert!(runner.transport.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn a_session_starts_on_the_chosen_login_or_not_at_all() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        let sol = |id| (id, "sol", "gpt-6.2-sol", &[][..]);
+        offers(home.path(), &["codex:a", "codex:b", "codex:c"].map(sol));
+        let session = |first: &str| {
+            let store = LocalPoolStore::in_memory();
+            for id in ["codex:a", "codex:b", "codex:c"] {
+                store
+                    .upsert_account(codex_account(id, id, home.path(), false))
+                    .unwrap();
+            }
+            let mut config = picked_codex(home.path(), Family::Sol);
+            config.first_login = Some(AccountId(first.into()));
+            PtySessionRunner::new(config, store)
+        };
+        for id in ["codex:a", "codex:b", "codex:c"] {
+            let runner = session(id);
+            let lease = runner.acquire(asks(&runner.config), None).unwrap().unwrap();
+            assert_eq!(lease.account_id.0, id);
+        }
+        let runner = session("codex:b");
+        let held = AccountId("codex:b".into());
+        runner.transport.hold_account(&held, "x".into()).unwrap();
+        assert_eq!(runner.acquire(asks(&runner.config), None).unwrap(), None);
+        let why = runner.lease_and_spawn().err().unwrap();
+        assert!(
+            why.starts_with("You chose codex:b for this session. ") && why.contains("(1 held)"),
+            "{why}"
+        );
     }
 
     /// Saves what these logins of one client answered: the family, the release, and the levels.

@@ -1545,6 +1545,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             effort: Some(Effort::Max),
             ultra: false,
             folder: Some("/work".into()),
+            login: None,
         };
         let draft = || HomeReply::Draft {
             prompt: "Check @opus".into(),
@@ -1585,6 +1586,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                 effort: Some(Effort::High),
                 ultra: false,
                 folder: Some("/work".into()),
+                login: None,
             },
         };
         t.prompt.reply_to(&open, draft, &t.home, &t.cx);
@@ -2059,6 +2061,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             effort: Some(vapor_proto::home::Effort::Max),
             ultra: true,
             folder: None,
+            login: None,
         };
         assert_eq!(t.sent, [HomeRequest::SetDefault { choice }]);
         t.reply(HomeReply::Done);
