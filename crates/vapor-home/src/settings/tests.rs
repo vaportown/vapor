@@ -52,6 +52,7 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: 0,
         utc_offset: 0,
+        pictures: false,
     }
 }
 

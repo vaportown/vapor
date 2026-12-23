@@ -9,7 +9,7 @@ use crate::layout::{Frame, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
-use crate::view::{CellWidth, FIELD, Form, Ground, Tone};
+use crate::view::{CellWidth, FIELD, Form, Ground, Mark, Tone};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
@@ -106,19 +106,23 @@ impl Canvas {
                 self.pictures.push(Shown { x, y, picture });
             }
         };
+        let look = |tone: Tone| {
+            let mut look = paper.look(tone);
+            if matches!(row.form, Form::Rule | Form::Title) {
+                // Only the heading above the highlight stands out.
+                match tone {
+                    Tone::Name | Tone::Title if row.lit => look.bold = true,
+                    Tone::Name | Tone::Title | Tone::Text if !row.lit => {
+                        look = paper.look(Tone::Dim);
+                    }
+                    _ => {}
+                }
+            }
+            look
+        };
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                let mut look = paper.look(*tone);
-                if matches!(row.form, Form::Rule | Form::Title) {
-                    // Only the heading above the highlight stands out.
-                    match tone {
-                        Tone::Name | Tone::Title if row.lit => look.bold = true,
-                        Tone::Name | Tone::Title | Tone::Text if !row.lit => {
-                            look = paper.look(Tone::Dim);
-                        }
-                        _ => {}
-                    }
-                }
+                let look = look(*tone);
                 if *tone == Tone::Name {
                     put(0, &Safe::new(&text.as_str().to_uppercase()), look);
                 } else {
@@ -173,17 +177,23 @@ impl Canvas {
                     put(x, &Safe::new(&words), look);
                 }
             }
-            (What::Mark(client), Some(colors)) => {
-                let color = colors.ink;
-                show(
-                    spot.x,
-                    Picture::Mark {
-                        client: *client,
-                        color,
-                    },
-                );
+            (What::Mark(mark), art) => {
+                let look = look(match mark {
+                    Mark::Vapor => Tone::Title,
+                    Mark::Client(_) => Tone::Dim,
+                });
+                if let Some(colors) = art {
+                    let color = match look.ink {
+                        Some(Paint::Rgb(color)) => color,
+                        _ => colors.ink,
+                    };
+                    let picture = Picture::Mark { mark: *mark, color };
+                    let beside = (picture.cells() - mark.cells()) / 2;
+                    show(spot.x.saturating_sub(beside), picture);
+                } else if *mark == Mark::Vapor {
+                    put(0, &Safe::new(Mark::SIGN), look);
+                }
             }
-            (What::Mark(_), None) => {}
         }
     }
 }
@@ -634,7 +644,7 @@ mod tests {
         let row = Line::new(
             "s",
             vec![
-                Piece::Mark(Client::Claude),
+                Piece::Mark(Mark::Client(Client::Claude)),
                 Piece::new(Tone::Working, " ● "),
                 Piece::new(Tone::On, " Opus "),
                 Piece::new(Tone::Dim, " Fable "),
@@ -712,6 +722,39 @@ mod tests {
             ..with_pictures()
         };
         assert!(row(few).1.is_empty());
+    }
+
+    #[test]
+    fn vapors_own_mark_stands_where_its_sign_would() {
+        use crate::fit::Token;
+        use crate::view::Head;
+
+        for (tall, y, sign) in [(false, 0, 3), (true, 1, 1)] {
+            let canvas = |theme: Theme| {
+                let head = Head::of(Which::Prompt).left(vec![Token::new(Tone::Title, "Claude")]);
+                let stack = Stack {
+                    head: head.rows(40, tall, true),
+                    tall,
+                    ..Stack::default()
+                };
+                let frame = stack.place(40, 6, &mut Scroll::default());
+                Canvas::new(&frame, 6, &theme)
+            };
+            let row = |canvas: &Canvas| canvas.grid.text().lines().nth(y).unwrap().to_owned();
+            let words = canvas(theme());
+            assert!(words.pictures.is_empty());
+            let at = row(&words).chars().position(|c| c == '≋');
+            assert_eq!(at, Some(sign), "{}", row(&words));
+
+            // The picture is a little wider than the sign. All words stay where they are.
+            let drawn = canvas(with_pictures());
+            assert_eq!(row(&drawn), row(&words).replace('≋', " "));
+            let [mark] = &drawn.pictures[..] else {
+                panic!("{:?}", drawn.pictures);
+            };
+            let middle = usize::from(mark.x + mark.picture.cells() / 2);
+            assert_eq!((middle, usize::from(mark.y)), (sign, y));
+        }
     }
 
     #[test]

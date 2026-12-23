@@ -7,10 +7,9 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Form, Ground, Line, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Form, Ground, Line, Mark, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
-use vapor_proto::home::Client;
 
 /// Beyond this width the eye loses the row on the way to a number at the right.
 const WIDEST: u16 = 100;
@@ -103,7 +102,7 @@ pub enum What {
     Words(Safe, Tone),
     Bar { left: u8, pace: Option<u8> },
     Curve(Slice),
-    Mark(Client),
+    Mark(Mark),
 }
 
 /// One row of a column.
@@ -465,7 +464,7 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     let width = usize::from(slice.cells);
                     (What::Curve(slice), width, None)
                 }
-                Piece::Mark(client) => (What::Mark(client), crate::view::MARK, None),
+                Piece::Mark(mark) => (What::Mark(mark), mark.cells().into(), None),
             };
             Spot {
                 x: 0,
@@ -889,6 +888,7 @@ mod tests {
     use crate::columns::Height;
     use crate::view::Group;
     use proptest::prelude::*;
+    use vapor_proto::home::Client;
 
     fn words(text: &str) -> Piece {
         Piece::new(Tone::Text, text)
@@ -1395,7 +1395,8 @@ mod tests {
                 cells,
                 pace: None
             }),
-            Just(Piece::Mark(Client::Codex)),
+            Just(Piece::Mark(Mark::Client(Client::Codex))),
+            Just(Piece::Mark(Mark::Vapor)),
         ];
         let side = proptest::collection::vec(piece, 0..4);
         let stick = prop_oneof![Just(Stick::No), Just(Stick::Top), Just(Stick::Heading)];

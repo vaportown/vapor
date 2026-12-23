@@ -433,6 +433,7 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    screen.show_pictures(painter.theme.draws());
     if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
         screen.draft_lost();
     }
@@ -537,6 +538,7 @@ fn drive_loop<'a>(
                 edits.note(before, &screen, read_at);
             }
             painter.theme = own.theme(options);
+            screen.show_pictures(painter.theme.draws());
             event = if ms < drawn_by {
                 events.try_recv().ok()
             } else {

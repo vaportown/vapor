@@ -721,6 +721,7 @@ pub(crate) mod tests {
         focused: true,
         now: crate::sample::NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,

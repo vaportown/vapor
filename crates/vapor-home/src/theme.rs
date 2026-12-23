@@ -198,6 +198,11 @@ impl Theme {
         self.colors.filter(|_| self.depth == Depth::Full)
     }
 
+    /// Pictures are drawn. They need the colors of the text around them.
+    pub fn draws(&self) -> bool {
+        self.pictures && self.shades().is_some()
+    }
+
     /// The terminal's own background.
     pub fn paper(&self) -> Paper {
         self.paper_of(|c| c.paper)

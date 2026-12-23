@@ -24,6 +24,7 @@ fn cx(rows: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
     }
 }
 

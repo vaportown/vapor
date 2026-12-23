@@ -217,6 +217,8 @@ pub struct Screen {
     rows: u16,
     now: Secs,
     utc_offset: i32,
+    /// The terminal shows pictures.
+    pictures: bool,
     ms: u64,
 
     said: Option<Said>,
@@ -314,6 +316,7 @@ impl Screen {
             rows: 24,
             now: 0,
             utc_offset: 0,
+            pictures: false,
             ms: 0,
             said: None,
             paste_notice: None,
@@ -359,6 +362,13 @@ impl Screen {
             screen.ask(Which::Prompt, request);
         }
         screen
+    }
+
+    /// The terminal shows pictures. That is known before the first frame, unless this is the
+    /// first start in it.
+    pub fn show_pictures(&mut self, on: bool) {
+        self.stale |= on != self.pictures;
+        self.pictures = on;
     }
 
     /// The time on the wall. The parts count in seconds with it, so the loop tells it before
@@ -507,6 +517,7 @@ impl Screen {
             focused: self.focus == which,
             now: self.now,
             utc_offset: self.utc_offset,
+            pictures: self.pictures,
         }
     }
 

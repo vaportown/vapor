@@ -498,6 +498,7 @@ impl Shot {
             pictures: !self.plain && !self.color,
             motion: true,
         };
+        screen.show_pictures(theme.draws());
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
     }
 }

@@ -1271,6 +1271,7 @@ mod tests {
                     focused: true,
                     now: NOW,
                     utc_offset: 0,
+                    pictures: false,
                     room: None,
                     tall: false,
                     tiles: false,
