@@ -16621,7 +16621,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let meta = serde_json::json!({"type":"session_meta","payload":{
             "id":"client", "cwd":&*dir, "source":"cli", "thread_source":"user"
         }});
-        fs::write(&rollout, format!("{meta}\n")).unwrap();
+        // The limit cuts off a turn that the conversation records.
+        let started = serde_json::json!({"type":"event_msg","payload":{
+            "type":"task_started", "turn_id":"one"
+        }});
+        let asked = serde_json::json!({"type":"event_msg","payload":{
+            "type":"user_message", "turn_id":"one", "message":"Build it."
+        }});
+        fs::write(&rollout, format!("{meta}\n{started}\n{asked}\n")).unwrap();
         let (frame, hold) = match provider {
             ProviderKind::Codex => (
                 vapor_vt::samples::CODEX_USAGE_LIMIT,
@@ -16641,6 +16648,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                  case \" $* \" in *' resume '*|*' --resume '*)\n\
                  printf \"\\033[2J\\033[HContinuing after reset\\r\\n\"; exit 0;; esac\n\
                  {hold}\n\
+                 stty -echo -icanon\n\
                  printf '%s' \"$(< '{limit}')\"\n\
                  while read -r -n 1; do :; done\n",
                 starts = starts.display(),
