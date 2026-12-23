@@ -1262,6 +1262,63 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
 }
 
 #[test]
+fn the_launch_request_survives_a_second_limit_without_replacing_a_recorded_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
+    let next = codex_account("codex:next", "Next", dir.path(), false);
+    let action = stage::HandoffAction::Resume;
+    let mut bundle = claude::ClaudeAdapter::build_session_handoff(
+        &SessionId("fixture".into()),
+        dir.path().to_str().unwrap(),
+        &source,
+        &next,
+        "Limit reached",
+        dir.path(),
+        stage::HandoffSource {
+            path: None,
+            action,
+            previous: None,
+        },
+    )
+    .unwrap();
+    let request = "Review the tests.";
+    let mut answered = bundle.clone();
+    answered.recent_turns.push(vapor_proto::PublicTurn {
+        role: "assistant".into(),
+        text: "Tests passed.".into(),
+    });
+    answered.last_final_answer_index = Some(0);
+    assert!(!recap::keep_launch_request(&mut answered, Some(request), dir.path()).unwrap());
+    assert!(answered.active_prompt.is_none());
+
+    let mut recorded = bundle.clone();
+    recorded.active_prompt = Some("A later request".into());
+    assert!(!recap::keep_launch_request(&mut recorded, Some(request), dir.path()).unwrap());
+    assert_eq!(recorded.active_prompt.as_deref(), Some("A later request"));
+    assert!(recorded.background_note.is_none());
+
+    let mut private = bundle.clone();
+    private.source_provider = ProviderKind::Antigravity;
+    let with_path = "Review the tests.\n.system_generated/logs/transcript.jsonl";
+    assert!(recap::keep_launch_request(&mut private, Some(with_path), dir.path()).unwrap());
+    let public = private.active_prompt.unwrap();
+    assert!(public.contains(request));
+    assert!(!public.contains("transcript.jsonl"));
+
+    assert!(recap::keep_launch_request(&mut bundle, Some(request), dir.path()).unwrap());
+    let forwarded = action.forward(&bundle, &source, dir.path()).unwrap();
+    assert_eq!(forwarded.active_prompt.as_deref(), Some(request));
+    assert!(
+        forwarded
+            .background_note
+            .as_deref()
+            .unwrap()
+            .contains("unanswered")
+    );
+    assert!(!forwarded.continuation_prompt.contains(request));
+}
+
+#[test]
 fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
     let mut config = RunnerConfig::new(ProviderKind::Codex, ".");
     config.initial_prompt = Some("x".repeat(19_001));
@@ -1284,6 +1341,7 @@ fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
     context.titles.feed(b"\x1b]2;New task\x07");
     context.facts.task = context.take_title(Some(Instant::now()));
     assert_eq!(context.followup_goal(), Some("New task"));
+    assert!(context.initial_goal.is_none());
 }
 
 #[test]
@@ -1304,6 +1362,7 @@ fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
     for tick in [Some(Instant::now()), None] {
         let mut context = ConversationContext::new(&config);
         assert!(context.facts.task.is_none());
+        assert!(context.initial_goal.is_none());
         context.titles.feed(b"\x1b]2;Private title\x07");
         assert!(context.take_title(tick).is_none());
     }

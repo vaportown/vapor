@@ -60,26 +60,26 @@ pub(crate) fn codex_identity(
     Identity::new(ProviderKind::Codex, &subject, reading.plan.as_deref())
 }
 
+/// `claude auth status` takes a second, and up to seven on a Mac that builds and tests in
+/// other windows.
+const STATUS_WITHIN: Duration = Duration::from_secs(15);
+
 pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
     let bin = bin.to_owned();
     let path = profile.to_owned();
-    crate::blocking::run(move || {
-        vapor_providers::claude_auth::status(&bin, &path, Duration::from_secs(3))
-    })
-    .await
-    .ok()
-    .flatten()
+    crate::blocking::run(move || vapor_providers::claude_auth::status(&bin, &path, STATUS_WITHIN))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The sign-in of the profile a Claude harness with no directory uses.
 pub(crate) async fn claude_default_status(bin: &str) -> Option<Value> {
     let bin = bin.to_owned();
-    crate::blocking::run(move || {
-        vapor_providers::claude_auth::default_status(&bin, Duration::from_secs(3))
-    })
-    .await
-    .ok()
-    .flatten()
+    crate::blocking::run(move || vapor_providers::claude_auth::default_status(&bin, STATUS_WITHIN))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity> {

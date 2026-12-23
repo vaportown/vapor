@@ -40,7 +40,7 @@ pub(crate) fn write_token(
     home: Option<&Path>,
 ) -> Result<String, String> {
     if !local {
-        return Err("Triggers are written only on their own host, and the local token never leaves it. Unset VAPOR_DAEMON_URL, or run this command on that host.".into());
+        return Err("This command works only on the host that it changes, and the local token never leaves that host. Unset VAPOR_DAEMON_URL, or run this command on that host.".into());
     }
     if let Some(token) = session {
         return Ok(token);
@@ -59,8 +59,18 @@ pub(crate) fn write_token(
         })
 }
 
-pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
-    let local = client.endpoint().is_some_and(|e| e.is_local());
+///
+/// A daemon restart forgets the token a running session started with, and a
+/// child's environment can't change, so ask the wrapper for its newest one first.
+pub(crate) async fn token(client: &VaporClient) -> Result<String, String> {
+    use crate::client::session_access::{LINK_ENV, for_delivery};
+    let endpoint = client.endpoint().filter(|e| e.is_local());
+    if let Some(endpoint) = endpoint
+        && std::env::var_os(LINK_ENV).is_some()
+    {
+        return for_delivery(endpoint).await.map(|token| token.to_string());
+    }
+    let local = endpoint.is_some();
     let home = vapor_os::paths::local_client_home();
     let session = crate::client::session_token_from_env_strict()?;
     write_token(
@@ -353,6 +363,43 @@ pub(crate) async fn print_sessions(client: &VaporClient, personal: bool) -> Resu
 mod tests {
     use super::*;
     use vapor_proto::missions::local::KeptMission;
+
+    #[tokio::test]
+    async fn after_a_daemon_restart_a_session_writes_with_its_wrappers_new_token() {
+        use crate::client::session_access::{LINK_ENV, Prepared};
+        const CHILD: &str = "VAPOR_TEST_RESTARTED_SESSION";
+        const TEST: &str =
+            "shared::tests::after_a_daemon_restart_a_session_writes_with_its_wrappers_new_token";
+        let fixture = |c: &str| format!("vapor-session-{}.{}", "1".repeat(16), c.repeat(64));
+        let url = "http://127.0.0.1:7845";
+        let client = VaporClient::new(url, None).unwrap();
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(token(&client).await.unwrap(), fixture("b"));
+            return;
+        }
+        let endpoint = client.endpoint().unwrap();
+        let Some((link, marker)) = Prepared::prepare("session", endpoint) else {
+            return;
+        };
+        let new = fixture("b");
+        let _link = link
+            .serve(
+                std::process::id(),
+                std::sync::Arc::new(move || Some(new.clone())),
+            )
+            .unwrap();
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env(LINK_ENV, marker.as_str())
+            .env(crate::swap::SESSION_ID_ENV, "session")
+            .env("VAPOR_SESSION_TOKEN", fixture("a"))
+            .env_remove("VAPOR_SESSION_CREDENTIAL")
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
 
     fn missions() -> (MissionList, KeptPage) {
         let row = serde_json::from_value(serde_json::json!({
