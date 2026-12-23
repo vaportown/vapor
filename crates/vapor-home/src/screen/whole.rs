@@ -873,6 +873,68 @@ fn a_late_tap_on_the_stopped_paste_notice_changes_nothing() {
     }
 }
 
+// [screen.letters] [screen.tap]
+#[test]
+fn a_refusal_waits_until_the_paste_notice_has_left_the_screen() {
+    let key = |code| Input::Key(Key::plain(code));
+    let text = |screen: &mut Screen| {
+        Canvas::new(screen.frame(), 20, &Theme::default())
+            .grid
+            .text()
+    };
+    let reason = "That request is gone.";
+    for cols in [40, 60, 80] {
+        for late in [false, true] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 20);
+            let all = HomeEvent::All(Box::new(sample::quiet()));
+            screen.daemon(FromDaemon::Event(all), 0);
+            screen.ask(Which::Queue, HomeRequest::Later { need: "a".into() });
+            let Some(Effect::Ask(number, _)) = screen.effects().pop() else {
+                panic!();
+            };
+            screen.input(Input::PasteStopped("draft".into()), 10_000);
+            if late {
+                screen.input(Input::PasteEnd, 11_000);
+            }
+            let refused = HomeReply::Refused {
+                why: Refusal::Gone,
+                say: reason.into(),
+            };
+            screen.daemon(FromDaemon::Reply(number, refused), 12_000);
+            assert!(!text(&mut screen).contains(reason));
+            // The next letter either dismisses the confirmation or belongs to the paste.
+            screen.input_at(key(Code::Char('a')), 15_000, 15_000);
+            if !late {
+                let row = screen
+                    .frame()
+                    .rows
+                    .iter()
+                    .find(|r| r.key == END_PASTE)
+                    .unwrap();
+                let tap = Input::Tap {
+                    col: row.start,
+                    row: row.y,
+                };
+                screen.input_at(tap, 16_000, 16_000);
+            }
+            // More input can arrive before the terminal takes the first frame with the reply.
+            screen.input_at(key(Code::Char('b')), 18_000, 18_000);
+            screen.prepare();
+            screen.shown(20_000);
+            screen.input(key(Code::Char('c')), 20_000 + READ - 1);
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains(reason) && shown.contains("draftabc"),
+                "{shown}"
+            );
+            screen.input(key(Code::Char('d')), 20_000 + READ);
+            assert!(!text(&mut screen).contains(reason));
+        }
+    }
+}
+
 // [screen.letters] [queue.person-answers]
 #[test]
 fn a_late_escape_only_dismisses_the_notice_above_a_finished_answer() {

@@ -156,8 +156,8 @@ struct Look {
 struct Said {
     key: &'static str,
     words: String,
-    /// The next key takes them away, but not before this time.
-    until: u64,
+    /// A reply needs time to read. Other words go with the next key.
+    reply: Option<Since>,
 }
 
 struct PasteNotice {
@@ -533,6 +533,19 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        // A paste notice can cover the reply for as long as the paste takes.
+        if !self.stale
+            && self.paste_notice.is_none()
+            && let Some(said) = &mut self.said
+            && let Some(since) = &mut said.reply
+            && self
+                .frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.key == said.key)
+        {
+            since.show(ms);
+        }
         if let Some(notice) = &mut self.paste_notice
             && notice.stopped
             && !self.stale
@@ -1210,7 +1223,7 @@ impl Screen {
             _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
             _ if ctrl('c') => {
                 self.quitting = true;
-                self.say("Press Ctrl+C again to quit.".into(), 0);
+                self.say("Press Ctrl+C again to quit.".into(), None);
             }
             Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
             Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
@@ -1350,7 +1363,7 @@ impl Screen {
             self.said = Some(Said {
                 key: queue::FINISHED,
                 words: queue::NOTICE.into(),
-                until: 0,
+                reply: None,
             });
         }
         true
@@ -1479,7 +1492,7 @@ impl Screen {
                 let did = self.parts[part as usize].edited(text, &self.home, &cx);
                 self.done(part, did);
             }
-            Err(words) => self.say(words, 0),
+            Err(words) => self.say(words, None),
         }
     }
 
@@ -1624,7 +1637,7 @@ impl Screen {
             return;
         }
         if let Did::And(Then::Say(words)) = did {
-            self.say(words, self.ms + READ);
+            self.say(words, Some(Since::Pending));
             self.keep_focus();
         } else {
             self.done(part, did);
@@ -1638,7 +1651,7 @@ impl Screen {
             Did::Pass | Did::Done => {}
             Did::And(Then::Ask(request)) => self.ask(part, request),
             Did::And(Then::Focus(which)) => self.move_to(which),
-            Did::And(Then::Say(words)) => self.say(words, 0),
+            Did::And(Then::Say(words)) => self.say(words, None),
             Did::And(Then::Edit(text)) => self.effects.push(Effect::Edit(part, text)),
             Did::And(Then::Quit) => self.effects.push(Effect::End(Exit::Quit)),
         }
@@ -1675,16 +1688,27 @@ impl Screen {
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
-    fn say(&mut self, words: String, until: u64) {
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
+    fn say(&mut self, words: String, reply: Option<Since>) {
         self.said = Some(Said {
             key: CHOICE,
             words,
-            until,
+            reply,
         });
     }
 
     fn hush(&mut self) {
-        self.said.take_if(|said| self.ms >= said.until);
+        self.said.take_if(|said| match said.reply {
+            None => true,
+            Some(Since::Pending) => false,
+            Some(Since::Shown(at)) => self.ms.saturating_sub(at) >= READ,
+        });
     }
 
     fn move_to(&mut self, which: Which) {
