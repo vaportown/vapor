@@ -16,7 +16,10 @@ use vapor_os::{
 use vapor_proto::{AccountReadiness, PoolSnapshot, ProviderKind};
 use vapor_tui::onboarding::{Action, Step, SummarySetup};
 
+pub(crate) mod computer;
 pub(crate) mod logins;
+#[cfg(test)]
+pub(crate) mod stand_in;
 
 pub(crate) fn eligible(client: &VaporClient, personal: bool, daemon: &str) -> bool {
     personal

@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vapor_core::ranking::timed_hold;
 use vapor_os::private_file;
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, PoolSnapshot, ProviderKind};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
+    PoolSnapshot, ProviderKind,
+};
 use vapor_providers::{claude, claude_auth, codex_rpc, host_identity, import};
 
 /// A client answers in about a second. This only ends one that hangs.
@@ -249,7 +252,7 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
 
 /// The address a saved login belongs to, as far as Vapor knows without asking the client.
 pub(crate) fn address(row: &AccountRecord) -> Option<String> {
-    vapor_proto::ExclusiveSlotMeta::email_for(row)
+    ExclusiveSlotMeta::email_for(row)
         .or_else(|| claude_auth::address_in_name(&row.label).map(str::to_ascii_lowercase))
 }
 
@@ -277,6 +280,13 @@ pub(crate) fn needed_sign_in(readiness: &AccountReadiness) -> bool {
     }
 }
 
+/// A login in the folder that the person's shell names for Claude Code.
+pub(crate) enum Shell {
+    /// Vapor 0.7 saved it without its folder. This is the record with the folder.
+    Known(AccountRecord),
+    New(AccountRecord),
+}
+
 /// Saves the login in the folder that the person's shell names for Claude Code, and returns
 /// what changed. Only a command that the person runs can do this, because the daemon doesn't
 /// see their shell.
@@ -284,6 +294,21 @@ pub(crate) async fn save_shell_folder(
     client: &VaporClient,
     home: &Path,
 ) -> Result<Option<AccountRecord>, String> {
+    match shell_login(client, home).await? {
+        Some(Shell::Known(row)) => {
+            client.upsert_account(&row).await?;
+            Ok(Some(row))
+        }
+        Some(Shell::New(row)) => add(client, &row).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The login that [`save_shell_folder`] has to save.
+pub(crate) async fn shell_login(
+    client: &VaporClient,
+    home: &Path,
+) -> Result<Option<Shell>, String> {
     let (Some(folder), Some(program)) = (
         claude_auth::inherited_profile(),
         program(ProviderKind::Claude, home),
@@ -313,20 +338,19 @@ pub(crate) async fn save_shell_folder(
             && address(row).is_none_or(|address| address.eq_ignore_ascii_case(&account.email))
     };
     let new = record(&place, &account);
-    match rows.iter().position(theirs) {
+    Ok(Some(match rows.iter().position(theirs) {
         Some(index) => {
             let mut row = rows.swap_remove(index);
             row.config_dir = new.config_dir;
-            client.upsert_account(&row).await?;
-            Ok(Some(row))
+            Shell::Known(row)
         }
-        None => add(client, &new).await.map(Some),
-    }
+        None => Shell::New(new),
+    }))
 }
 
 /// The record of a new login. Its address is its name.
 pub(crate) fn record(place: &Place, account: &Account) -> AccountRecord {
-    AccountRecord {
+    let mut row = AccountRecord {
         facets: Default::default(),
         id: import::default_harness_id(place.client, &account.email).unwrap_or_else(|| {
             AccountId(format!(
@@ -347,7 +371,19 @@ pub(crate) fn record(place: &Place, account: &Account) -> AccountRecord {
         active_sessions: 0,
         active_frontier_sessions: 0,
         supports_images: place.client != ProviderKind::Antigravity,
+    };
+    if place.client == ProviderKind::Antigravity {
+        // Somebody is signed in to it, so this is the login that Antigravity uses.
+        ExclusiveSlotMeta {
+            state: ExclusiveSlotState::Active,
+            email: Some(account.email.to_ascii_lowercase()),
+            browser_profile: None,
+            last_active_at_secs: None,
+            last_switch_error: None,
+        }
+        .apply_to_record(&mut row);
     }
+    row
 }
 
 /// Saves a new login. A lost answer can mean that it was saved, so this looks before it
