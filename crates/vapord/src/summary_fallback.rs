@@ -276,7 +276,7 @@ fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     }
 }
 
-fn capacity_may_return(
+pub(super) fn capacity_may_return(
     account: &AccountRecord,
     host: &vapor_proto::HostId,
     waiting: &[ProviderKind],

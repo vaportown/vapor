@@ -14,6 +14,8 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# HTTPServer looks up its own name, which takes 35 seconds on some Macs.
+socket.getfqdn = lambda name: name
 binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
 requests = []
 routes = {}
