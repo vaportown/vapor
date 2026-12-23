@@ -12,6 +12,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
+use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family, MissionAct};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
@@ -159,11 +160,19 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            // Its conversation, with the login that has it.
-            let conversation = format!("00000000-0000-4000-8000-{:012x}", self.world().said.len());
-            let conversation = json!({"id": conversation, "account_id": "claude:a"});
-            task.facets
-                .insert(NATIVE_SESSION_FACET.into(), conversation);
+            let started = Started {
+                family: new.family,
+                effort: new.effort,
+            };
+            task.facets.insert(Started::FACET.into(), json!(started));
+            if new.family.client() != Client::OpenCode {
+                // Its conversation, with the login that has it.
+                let number = self.world().said.len();
+                let conversation = format!("00000000-0000-4000-8000-{number:012x}");
+                let conversation = json!({"id": conversation, "account_id": "claude:a"});
+                task.facets
+                    .insert(NATIVE_SESSION_FACET.into(), conversation);
+            }
             self.tokio.block_on(self.state.add_session(task)).unwrap();
             self.world().said.push((id.clone(), new.prompt));
             self.pane(&id, &id);
@@ -526,6 +535,39 @@ fn a_worker_that_crashes_goes_on_with_its_conversation() {
     bed.wait(60);
     assert_eq!(bed.log(&id, EntryKind::Result), ["The test passes."]);
     assert_eq!(bed.mission(&id).0.status_line, "The upload test is fixed.");
+}
+
+// [missions.recover] [missions.any-client]
+#[test]
+fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let hire = json!([{
+        "do": "start", "client": "opencode", "model": "local", "brief": "Fix uploads."
+    }]);
+    bed.clients([says("w1 has it.", T0 + DAY, hire)]);
+    bed.wait(120);
+    bed.wait(30);
+    let worker = bed.worker(&id).session.unwrap();
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Idle);
+    bed.run();
+    bed.wait(60);
+    assert!(bed.worker(&id).owes);
+
+    bed.crash(&worker);
+    bed.run();
+    assert!(bed.log(&id, EntryKind::Result).is_empty());
+    assert_eq!(bed.panes().len(), 2);
+    assert_eq!(bed.worker(&id).failed, 1);
+
+    assert!(bed.stand.world().running.remove(&worker));
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Exited);
+    bed.run();
+    assert!(!bed.worker(&id).owes);
+    assert_eq!(bed.worker(&id).failed, 0);
+    assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
 }
 
 #[test]
