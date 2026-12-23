@@ -246,6 +246,27 @@ fn a_command_under_a_title_keeps_its_lines() {
 }
 
 #[test]
+fn a_long_title_goes_on_where_a_summary_is_missing() {
+    let home = rough();
+    let new = home.session("s0").unwrap();
+    let rows = |height| text(&tile(new, None, &home, &cx(49, height)));
+    let title = [
+        "● Find out why the nightly export of the  2m",
+        "customer list stops after the first",
+        "thousand rows, and add a test that…",
+    ];
+    assert_eq!(rows(3), title);
+    assert_eq!(rows(12)[..3], title);
+    // One that fits has its row, as ever.
+    let short = Session {
+        summary: String::new(),
+        ..session(SessionState::Working)
+    };
+    let rows = text(&tile(&short, None, &home, &cx(49, 3)));
+    assert_eq!(rows, ["● Fix the flaky upload test  2m", "", ""]);
+}
+
+#[test]
 fn the_title_of_a_closed_session_is_dim_in_a_list_only() {
     let title = |state, rows| {
         let tile = tile(&session(state), None, &busy(), &cx(49, rows));

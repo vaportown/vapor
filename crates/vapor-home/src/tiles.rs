@@ -49,14 +49,17 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
         SessionState::Closed if height < 2 => Tone::Dim,
         _ => Tone::Title,
     };
-    let name = vec![Piece::new(tone, &*session.title)];
-    let about = subtitle(
-        session,
-        home,
-        cx,
-        height.saturating_sub(1).min(2),
-        Tone::Dim,
-    );
+    let room = height.saturating_sub(1).min(2);
+    let mut name = session.title.clone();
+    let mut about = subtitle(session, home, cx, room, Tone::Dim);
+    // A new session has no summary yet, so a long title can go on there.
+    if about.is_empty() && room > 0 {
+        let width = under(cx).saturating_sub(AGE);
+        let mut rows = start(&name, width, room + 1).into_iter();
+        name = rows.next().unwrap_or_default();
+        about = rows.map(|row| vec![Piece::new(tone, row)]).collect();
+    }
+    let name = vec![Piece::new(tone, name)];
     if height < LOWEST {
         return low(session, name, about, cx);
     }
