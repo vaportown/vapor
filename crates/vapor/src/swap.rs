@@ -7728,6 +7728,45 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
     let mut codex_subcommand: Option<CodexSubcommand> = None;
     while i < args.len() {
         let arg = &args[i];
+        if provider == ProviderKind::Claude {
+            i += 1;
+            // Any other word is the first prompt, which would start the task again.
+            if !arg.starts_with('-') {
+                continue;
+            }
+            out.push(arg.clone());
+            let words = args[i..].iter().take_while(|a| !a.starts_with('-')).count();
+            let taken = match arg.as_str() {
+                "--add-dir" | "--allowedTools" | "--allowed-tools" | "--betas"
+                | "--disallowedTools" | "--disallowed-tools" | "--file" | "--mcp-config"
+                | "--tools" => words,
+                "--allow-account-switch"
+                | "--allow-dangerously-skip-permissions"
+                | "--ax-screen-reader"
+                | "--bare"
+                | "--brief"
+                | "--chrome"
+                | "-c"
+                | "--continue"
+                | "--dangerously-skip-permissions"
+                | "--disable-slash-commands"
+                | "--exclude-dynamic-system-prompt-sections"
+                | "--fork-session"
+                | "--ide"
+                | "--no-chrome"
+                | "--restricted"
+                | "--safe-mode"
+                | "--strict-mcp-config"
+                | "--verbose" => 0,
+                // `--option=value` already holds its value. An option this list
+                // does not know keeps one word, so its value is never lost.
+                name if name.contains('=') => 0,
+                _ => words.min(1),
+            };
+            out.extend_from_slice(&args[i..i + taken]);
+            i += taken;
+            continue;
+        }
         if provider == ProviderKind::Antigravity {
             if arg == "--prompt-interactive" || arg == "-i" {
                 i += 2;
@@ -16332,6 +16371,38 @@ esac
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         let strip_cli_initial_prompt =
             |provider, args: &[String]| replacement_cli_args(provider, args).unwrap();
+        // Claude takes the prompt as a bare word, before or after its options.
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Claude,
+                &s(&[
+                    "do it",
+                    "--verbose",
+                    "again",
+                    "--model",
+                    "opus",
+                    "--effort=high",
+                    "and again",
+                    "--add-dir",
+                    "a",
+                    "b",
+                    "--permission-mode",
+                    "plan",
+                    "last",
+                ])
+            ),
+            s(&[
+                "--verbose",
+                "--model",
+                "opus",
+                "--effort=high",
+                "--add-dir",
+                "a",
+                "b",
+                "--permission-mode",
+                "plan",
+            ])
+        );
         assert_eq!(
             strip_cli_initial_prompt(
                 ProviderKind::Codex,
