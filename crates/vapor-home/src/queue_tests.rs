@@ -11,7 +11,9 @@ use crate::screen::{self, Effect, Screen};
 use crate::view::Which;
 use proptest::prelude::*;
 use std::collections::HashSet;
-use vapor_proto::home::{Answer, Client, HomeEvent, MomentKind, Outlook, Recent, Refusal};
+use vapor_proto::home::{
+    Answer, Client, HomeEvent, MomentKind, Outlook, Recent, Refusal, SessionState,
+};
 
 const NOW: Secs = 1_797_962_400;
 /// The space between the margins of a pane with 80 columns, and with 40.
