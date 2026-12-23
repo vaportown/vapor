@@ -22,6 +22,7 @@ use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
+use vapor_home::link::FromDaemon;
 use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
 use vapor_home::sample;
@@ -32,7 +33,8 @@ use vapor_home::view::{Code, Key, Which};
 use vapor_proto::home::{Client, Home, LoginState, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|queue|first-run|sign-in|no-rex|summaries|key]
+     [--state busy|many|rough|morning|quiet|low|queue|offline]
+     [--state first-run|sign-in|no-rex|summaries|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
@@ -118,6 +120,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("key", "key", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("queue-open", "busy", "more need you", "", ""),
+        ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
         ("names", "busy", "", "space @ s", ""),
@@ -249,7 +252,7 @@ impl Shot {
 
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
-            "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
+            "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
@@ -279,6 +282,10 @@ impl Shot {
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
+        if self.state == "offline" {
+            let words = "The daemon isn't running. Run `vapor daemon start`.".into();
+            screen.daemon(FromDaemon::Offline { words, stuck: true }, 1_000);
+        }
         // Long enough after each other that no key counts as a repeat.
         let mut ms = 10_000;
         let mut give = |screen: &mut Screen, input| {
