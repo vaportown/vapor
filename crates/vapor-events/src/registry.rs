@@ -267,7 +267,7 @@ pub const FAMILIES: &[Family] = &[
         types: &[
             live(fact("notification.opened")),
             live(fact("notification.updated")),
-            live(fact("notification.delivered")),
+            fact("notification.delivered"),
             live(fact("notification.acknowledged")),
             live(fact("notification.snoozed")),
             live(fact("notification.reminded")),

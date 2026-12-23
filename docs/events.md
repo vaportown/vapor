@@ -82,8 +82,8 @@ Run `vapor event types` to see the registry for your daemon. A reserved name can
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hits a limit or has a reset to claim |
 | `harness.limit.reset` | A usage window of a harness starts over. `data` has the window, use before and after in basis points, the scheduled and observed times, and `early_by_secs` for an early reset. `vapor harness resets` reads the same resets for 400 days |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
-| `notification.opened`, `notification.updated`, `notification.delivered` | The host opens, changes, or delivers a notification |
-| `notification.acknowledged`, `notification.snoozed`, `notification.reminded` | Someone marks a record seen, pauses reminders, or the host issues a reminder |
+| `notification.opened`, `notification.updated` | The host opens a record, or its content changes |
+| `notification.acknowledged`, `notification.snoozed`, `notification.reminded` | Someone marks a record seen or puts it off, or the time it was put off for ends |
 | `notification.answered`, `notification.resolved` | The host accepts an answer or closes the record. An answer can produce both events |
 
 Older logs can contain these names. When reading a saved log, use its own event registry to interpret them.
@@ -93,6 +93,7 @@ Older logs can contain these names. When reading a saved log, use its own event 
 | `mission.started`, `mission.ending`, `mission.ended`, `mission.moved` | Mission lifecycle |
 | `file.added`, `file.available`, `file.trashed`, `file.restored`, `file.removed` | File availability |
 | `files.purge.paused`, `files.quota.changed` | Storage policy |
+| `notification.delivered` | The host showed a notification on a device |
 | `trigger.created`, `trigger.updated`, `trigger.removed` | A saved rule changed |
 | `trigger.fired`, `trigger.suppressed` | A rule ran or reached a limit |
 | `trigger.action.finished`, `trigger.action.failed` | A rule recorded an outcome |
