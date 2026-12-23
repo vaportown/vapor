@@ -90,9 +90,12 @@ fn it_shows_only_the_next_thing() {
     let mut missing = found.clone();
     missing.rex = Rex::NotInstalled;
     assert_eq!(steps(&without(Rex::Connecting), missing), get);
-    let look = (3, "> Look again".to_owned());
-    for rex in [Rex::NotRunning, Rex::TooOld] {
-        assert_eq!(steps(&without(rex), found.clone()), look);
+    // Vapor sees by itself when these are done.
+    for (rex, then) in [
+        (Rex::NotRunning, "Open Rex, and run `vapor` in it."),
+        (Rex::TooOld, "Update Rex, and open it again."),
+    ] {
+        assert_eq!(steps(&without(rex), found.clone()), (2, then.to_owned()));
     }
 
     // With a login, only the service can be missing.
@@ -154,12 +157,39 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
     }
 }
 
-/// A computer that does what a test says. Each call waits for its answer.
+#[test]
+fn tab_goes_around_and_leaves_a_single_button_to_the_prompt() {
+    let home = sample::first_run();
+    let mut part = FirstRun::showing(here(SignedIn, SignedOut, NotInstalled));
+    let mut press = |shift| {
+        let key = Key {
+            shift,
+            ..Key::plain(Code::Tab)
+        };
+        assert_eq!(part.key(key, &home, &WIDE), Did::Done);
+        let rows = rows(&part, &home);
+        rows.iter().position(|row| row.starts_with('>')).unwrap()
+    };
+    assert_eq!([(); 5].map(|()| press(false)), [2, 3, 4, 1, 2]);
+    assert_eq!([(); 3].map(|()| press(true)), [1, 4, 3]);
+
+    let without_service = Here {
+        service: false,
+        ..here(SignedIn, SignedOut, NotInstalled)
+    };
+    let mut part = FirstRun::showing(without_service);
+    let did = part.key(Key::plain(Code::Tab), &sample::quiet(), &WIDE);
+    assert_eq!(did, Did::Pass);
+}
+
+/// A computer that does what a test says. Each call waits for its answer, and so does each
+/// look after the first.
 #[derive(Debug)]
 struct Fake {
     here: Mutex<Here>,
     calls: Mutex<Sender<String>>,
     answers: Mutex<Receiver<Result<(), String>>>,
+    pauses: Mutex<Sender<Sender<()>>>,
 }
 
 impl Fake {
@@ -172,9 +202,19 @@ impl Fake {
 }
 
 impl Computer for Fake {
-    fn look(&self, report: &mut dyn FnMut(Here)) {
-        let here = self.here.lock().unwrap().clone();
-        report(here);
+    fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+        loop {
+            let here = self.here.lock().unwrap().clone();
+            if !report(here) {
+                return;
+            }
+            let (end, ended) = channel();
+            let _ = self.pauses.lock().unwrap().send(end);
+            // The test has no more use for this look.
+            if ended.recv().is_err() {
+                return;
+            }
+        }
     }
 
     fn add(&self, clients: &[Client]) -> Result<(), String> {
@@ -197,34 +237,49 @@ struct Stage {
     calls: Receiver<String>,
     answers: Sender<Result<(), String>>,
     woken: Receiver<()>,
+    pauses: Receiver<Sender<()>>,
+    /// Ends the pause after the last look.
+    pause: Option<Sender<()>>,
 }
 
 impl Stage {
     fn new(home: Home, here: Here) -> Self {
         let ((call, calls), (answers, answer), (wake, woken)) = (channel(), channel(), channel());
+        let (rest, pauses) = channel();
         let computer = Arc::new(Fake {
             here: Mutex::new(here),
             calls: Mutex::new(call),
             answers: Mutex::new(answer),
+            pauses: Mutex::new(rest),
         });
         let part = FirstRun::new(computer.clone(), move || {
             let _ = wake.send(());
         });
-        let stage = Self {
+        let mut stage = Self {
             part,
             home,
             computer,
             calls,
             answers,
             woken,
+            pauses,
+            pause: None,
         };
         stage.wait();
         stage
     }
 
     /// Waits until a look has reported.
-    fn wait(&self) {
+    fn wait(&mut self) {
         self.woken.recv_timeout(PATIENCE).expect("nobody looked");
+        let left = !self.computer.here.lock().unwrap().is_ready();
+        self.pause = left.then(|| self.pauses.recv_timeout(PATIENCE).unwrap());
+    }
+
+    /// The pause is over, and nobody pressed anything.
+    fn later(&mut self) {
+        self.pause.take().unwrap().send(()).unwrap();
+        self.wait();
     }
 
     fn finds(&self, here: Here) {
@@ -283,16 +338,11 @@ fn signing_in_and_installing_say_what_to_do_next() {
     let nothing = here(NotInstalled, NotInstalled, NotInstalled);
     let mut stage = Stage::new(sample::first_run(), nothing);
     assert_eq!(stage.does(Ok(())), "page of Client(Claude)");
-    assert_eq!(stage.row(1), "> Claude Code  not installed  Look again");
-    let next = "Install Claude Code as its page says, then press Enter here.";
+    let next = "Install Claude Code as its page says, then come back here.";
     assert_eq!(stage.last(), next);
-    // It isn't there, so the page is one press away again.
-    stage.enter();
-    stage.wait();
-    assert_eq!(stage.row(1), "> Claude Code  not installed  Install");
 
     stage.finds(here(SignedOut, NotInstalled, NotInstalled));
-    stage.does(Ok(()));
+    stage.later();
     assert_eq!(stage.row(1), "> Sign in to Claude Code");
     assert_eq!(stage.does(Ok(())), "sign in to Claude Code");
     let next = "Sign in to Claude Code in the pane that opened.";
@@ -302,6 +352,41 @@ fn signing_in_and_installing_say_what_to_do_next() {
     stage.part.enter(From::Above, &stage.home, &WIDE);
     stage.wait();
     assert_eq!(stage.row(1), "> Sign in to Claude Code");
+    assert_eq!(stage.last(), next);
+
+    // The daemon has the login, and the next question is about something else.
+    let mut home = sample::quiet();
+    home.summaries = Summaries::NotAsked;
+    stage.part.changed(&home, &WIDE);
+    let rows = rows(&stage.part, &home);
+    assert_eq!(rows.last().unwrap(), "> Write summaries    No");
+}
+
+#[test]
+fn the_list_follows_what_the_person_does_elsewhere() {
+    let nothing = here(NotInstalled, NotInstalled, NotInstalled);
+    let mut stage = Stage::new(sample::first_run(), nothing);
+    stage.part.key(Key::plain(Code::Down), &stage.home, &WIDE);
+    let failed = "Open https://example.com in your browser.";
+    assert_eq!(stage.does(Err(failed)), "page of Client(Codex)");
+    // The words stay for as long as they are true.
+    stage.later();
+    assert_eq!(stage.last(), failed);
+
+    // A button comes above the highlighted row, and the row keeps the highlight.
+    stage.finds(here(NotInstalled, SignedOut, NotInstalled));
+    stage.later();
+    let list = [
+        "Add a harness to start your first session.",
+        "Sign in to Codex",
+        "Claude Code  not installed  Install",
+        "> Codex        not signed in  Sign in",
+        "Antigravity  not installed  Install",
+    ];
+    assert_eq!(rows(&stage.part, &stage.home), list);
+    stage.finds(here(NotInstalled, SignedIn, NotInstalled));
+    stage.later();
+    assert_eq!(stage.row(3), "> Codex        signed in  Add");
 }
 
 #[test]
