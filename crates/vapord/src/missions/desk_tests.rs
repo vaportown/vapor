@@ -187,7 +187,7 @@ impl Hands for Stand {
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No> {
         let task = self.state.get_task(session).unwrap();
         if ended(&task).is_some() {
-            if mission_receipts::runs(&self.state.effective_home_dir(), session) {
+            if !mission_receipts::allow(&self.state.effective_home_dir(), session).unwrap() {
                 return Err(No::new(Refusal::Failed, "This session is still closing."));
             }
             self.change(session, |task| {
@@ -205,6 +205,7 @@ impl Hands for Stand {
         if self.world().running.contains(session) {
             return Settled::Started(session.into());
         }
+        mission_receipts::fence(&self.state.effective_home_dir(), session);
         self.change(session, |task| task.state = TaskState::Failed);
         Settled::Never
     }
@@ -639,6 +640,110 @@ fn a_pause_archive_or_stop_cancels_a_pending_worker() {
     }
 }
 
+// [missions.stop]
+#[test]
+fn archiving_waits_for_the_opening_before_settling_it_and_closes_a_late_pane() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    bed.db()
+        .set_mission(
+            &bed.desk.state.host_id().0,
+            &id,
+            MissionAct::Archive,
+            bed.now(),
+        )
+        .unwrap();
+
+    // Checkout is still running. There is no session to settle yet.
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    let settle = tasks
+        .iter()
+        .find(|task| {
+            matches!(
+                task,
+                Task::Do {
+                    what: Do::Settle { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        settle.key(),
+        start.key(),
+        "the scheduler must keep settlement waiting"
+    );
+
+    // A request that was already on its way comes back after the archive.
+    let session = bed
+        .stand
+        .begin(NewSession {
+            mission: Some((id.clone(), Role::Worker)),
+            ..chat(&id, &start.key())
+        })
+        .unwrap();
+    let late = News::Pane {
+        mission: id.clone(),
+        key: start.key(),
+        pane: Pane::Asked(session.clone()),
+    };
+    bed.desk.hear(late, bed.clock());
+    bed.run();
+    assert!(!bed.stand.world().running.contains(&session));
+    assert!(matches!(
+        bed.worker(&id).stage,
+        Stage::Ended { closing: false, .. }
+    ));
+}
+
+// [missions.chat]
+#[tokio::test]
+async fn a_paused_mission_can_open_and_reopen_its_chat() {
+    use crate::home::{actions, missions};
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = actions::tests::daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let db = state.vapor_store().unwrap();
+    let new = NewMission {
+        key: "uploads".into(),
+        title: "Uploads".into(),
+        brief: "Fix uploads.".into(),
+        folder: "/".into(),
+        by: Author::Person,
+    };
+    let id = db.create_mission(&new, T0).unwrap().0.id;
+    // A worker can hold this lock for as long as Rex takes to reply.
+    let turn = state.session_turn().lock().await;
+    let pause = missions::act(&state, id.clone(), MissionAct::Pause);
+    tokio::time::timeout(Duration::from_secs(10), pause)
+        .await
+        .expect("pausing waited for Rex")
+        .unwrap();
+    drop(turn);
+    let session = missions::chat(&state, id.clone()).await.unwrap();
+    state
+        .change_session(&session, |task| {
+            closed(task);
+            task.rex_block = None;
+        })
+        .await;
+    let key = format!("{id}-chat-2");
+    actions::reopen(&state, &session, &key, None).await.unwrap();
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Paused
+    );
+    let asked = rex.lock().unwrap();
+    let opened = actions::tests::opens(&asked);
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[1]["key"], key);
+}
+
 #[test]
 fn only_the_current_opening_can_send_while_mission_writes_wait() {
     use crate::missions::hands::dispatch;
@@ -651,7 +756,7 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     let db = SqliteConn::open_file(&path).unwrap();
     let writer = SqliteConn::open_file(&path).unwrap();
     let send = |key: &str| {
-        dispatch(&db, &id, Role::Worker, key, || {
+        dispatch(&db, &id, key, || {
             assert!(
                 writer.try_immediate().is_err(),
                 "a pause could slip through"
@@ -710,7 +815,7 @@ async fn settling_a_mission_closes_the_unclaimed_pane_only() {
 #[test]
 fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
     for (started, early) in [(false, true), (true, true), (false, false), (true, false)] {
-        let bed = Bed::new();
+        let mut bed = Bed::new();
         let id = bed.start("Uploads");
         let start = bed.pending_start();
         bed.stand.world().stuck = !started;
@@ -732,10 +837,41 @@ fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
         if !early {
             pause();
         }
+        if !early && !started {
+            let settle = bed
+                .desk
+                .look(bed.clock())
+                .unwrap()
+                .into_iter()
+                .find(|task| {
+                    matches!(
+                        task,
+                        Task::Do {
+                            what: Do::Settle { .. },
+                            ..
+                        }
+                    )
+                })
+                .expect("settle the paused opening");
+            let _lost = bed.desk.carry_out(&settle, bed.clock());
+            bed.restart();
+        }
         bed.run();
         assert_eq!(bed.stand.world().running.contains(&start.key()), started);
         let stage = if started { Stage::Open } else { Stage::Queued };
         assert_eq!(bed.worker(&id).stage, stage);
+        assert_eq!(bed.worker(&id).failed, 0, "a pause isn't a failed start");
+        bed.db()
+            .set_mission(
+                &bed.desk.state.host_id().0,
+                &id,
+                MissionAct::Resume,
+                bed.now(),
+            )
+            .unwrap();
+        bed.run();
+        assert_eq!(bed.worker(&id).stage, Stage::Open);
+        assert_eq!(bed.panes().len(), 1);
     }
 }
 
@@ -954,6 +1090,34 @@ fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {
     }
 }
 
+#[tokio::test]
+async fn reopening_waits_for_a_writable_receipt_before_asking_rex() {
+    use crate::home::actions::{reopen, tests::opens};
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let mut session = task("docs");
+    closed(&mut session);
+    state.add_session(session).await.unwrap();
+
+    let home = state.effective_home_dir();
+    let receipt = folder_of(&state).join("starts/docs");
+    std::fs::create_dir_all(&receipt).unwrap();
+    let error = mission_receipts::allow(&home, "docs").unwrap_err();
+    let no = reopen(&state, "docs", "again", None).await.unwrap_err();
+    assert_eq!(no.1, mission_receipts::start_error(&error));
+    assert!(ended(&state.get_task("docs").unwrap()).is_some());
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+
+    std::fs::remove_dir(receipt).unwrap();
+    reopen(&state, "docs", "again", None).await.unwrap();
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
 #[test]
 fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     let bed = Bed::new();
@@ -961,9 +1125,11 @@ fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     let start = bed.pending_start();
     let receipt = folder_of(&bed.desk.state).join("starts").join(start.key());
     std::fs::create_dir_all(&receipt).unwrap();
+    let error = mission_receipts::prepare(bed.home.path(), &start.key()).unwrap_err();
+    let reason = mission_receipts::start_error(&error);
     for _ in 0..2 {
         let news = bed.desk.carry_out(&start, bed.clock());
-        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if !why.is_empty()));
+        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if why == &reason));
         bed.desk.hear(news, bed.clock());
     }
     assert!(bed.panes().is_empty());

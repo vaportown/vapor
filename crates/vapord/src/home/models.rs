@@ -19,7 +19,7 @@ use vapor_core::choice::{self, FOLDERS};
 use vapor_core::ranking::{RESERVE, RESERVE_ENDS_SECS, leaves_reserve};
 use vapor_proto::home::{
     Choice, Choices, Client, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room, Secs,
-    Target,
+    Target, TypedIn,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::{AccountId, AccountRecord};
@@ -305,6 +305,16 @@ pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
 pub(crate) fn started(state: &DaemonState, choice: &Choice) {
     // The session runs. Losing this only costs the person a few keys next time.
     if change(state, |saved| choice::remember(&mut saved.choices, choice)).is_ok() {
+        super::touch(state);
+    }
+}
+
+/// The person typed `vapor` in this folder, so what they write next most likely belongs there.
+pub(crate) fn typed_in(state: &DaemonState, folder: String) {
+    let at = DaemonState::now_secs();
+    let typed = Some(TypedIn { folder, at });
+    // The screen opens all the same. Losing this only costs the person a few keys.
+    if change(state, |saved| saved.choices.typed = typed).is_ok() {
         super::touch(state);
     }
 }

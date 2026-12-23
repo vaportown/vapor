@@ -415,6 +415,9 @@ pub(crate) fn record_harness_changed(
         ),
     };
     record_harness(state, event_type, id, session, data);
+    // The login's details show it.
+    state.usage_notes().read_changes_again();
+    crate::home::touch(state);
 }
 
 /// Records that a harness was removed from the pool.
