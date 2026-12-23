@@ -157,23 +157,28 @@ impl Piece {
         }
     }
 
+    /// The sign before a session, the same in every list. The last row writes it out.
     pub fn session(session: &Session) -> Self {
-        if session.cut_off && session.state != SessionState::NeedsYou {
+        let (tone, mark) = match session.state {
+            SessionState::NeedsYou => (Tone::NeedsYou, "!"),
             // As a closed one, it goes on where it was.
-            Self::new(Tone::Low, "↺")
-        } else {
-            Self::state(session.state)
-        }
+            _ if session.cut_off => (Tone::Low, "↺"),
+            SessionState::Closed => (Tone::Dim, "↺"),
+            SessionState::Working => (Tone::Working, "●"),
+            SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
+            SessionState::Done => (Tone::Done, "○"),
+        };
+        Self::new(tone, mark)
     }
 
-    /// The mark before the title of a session. A mission uses the same ones.
+    /// The mark of a question or a mission.
     pub fn state(state: SessionState) -> Self {
         let (tone, mark) = match state {
             SessionState::Working => (Tone::Working, "●"),
-            SessionState::NeedsYou => (Tone::NeedsYou, "!"),
-            SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
+            SessionState::NeedsYou => (Tone::NeedsYou, "◆"),
+            SessionState::WaitingForUsage { .. } => (Tone::Dim, "◇"),
             SessionState::Done => (Tone::Done, "○"),
-            SessionState::Closed => (Tone::Dim, "↺"),
+            SessionState::Closed => (Tone::Text, " "),
         };
         Self::new(tone, mark)
     }

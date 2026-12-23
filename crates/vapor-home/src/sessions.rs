@@ -331,7 +331,7 @@ impl Sessions {
                 token = token.or(3, pill(&format!("{working} work")));
             }
             if on && !here {
-                token = token.or(6, "");
+                token = token.or(if show == Show::All { 1 } else { 6 }, "");
             }
             let to = if here { Show::All } else { show };
             tokens.push(token.gap(gap).tap(format!("show {}", to as usize)));
@@ -367,11 +367,16 @@ impl Sessions {
             true => ("newest first", "newest"),
             false => ("Rex order", "Rex"),
         };
+        // The counts say what the filter does, so they keep their words before these do.
+        let filters = self.show != Show::All;
+        let (order_goes, find_goes) = if filters { (2, 2) } else { (4, 5) };
         let order = Token::new(Tone::Dim, long)
             .or(1, short)
-            .or(4, "")
+            .or(order_goes, "")
             .tap("sort");
-        let find = Token::new(Tone::Dim, "/ find").or(5, "").tap("find");
+        let find = Token::new(Tone::Dim, "/ find")
+            .or(find_goes, "")
+            .tap("find");
         match (self.open, self.searches()) {
             (_, true) => Vec::new(),
             (true, _) => vec![order],
