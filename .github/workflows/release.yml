@@ -165,13 +165,25 @@ jobs:
         with:
           subject-path: dist/*.tar.gz
 
+      # Releases here are immutable: a published one takes no more files. So this one stays a
+      # draft until it has them all.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
+          draft: true
+          prerelease: true
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
             dist/vapor-release.json
             dist/vapor-release.json.sig
+
+      # A pushed tag must not reach everybody. Installed copies update themselves to the highest
+      # release that is neither a draft nor a prerelease. After trying this one, a person runs
+      # `gh release edit <tag> --prerelease=false --latest`.
+      - name: Publish it as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
