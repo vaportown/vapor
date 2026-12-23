@@ -7,8 +7,7 @@ use super::{No, Reply, models, needs::lost};
 use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
-use crate::trail::trail_session_id;
-use crate::untracked;
+use crate::untracked::{self, Live};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -227,6 +226,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             &rex_link::random(),
             None,
             mission_of(&task).is_none(),
+            None,
         )
         .await?;
         let Some(block) = state.get_task(&id).and_then(|task| task.rex_block) else {
@@ -860,7 +860,7 @@ pub(crate) async fn reopen(
     key: &str,
     prompt: Option<String>,
 ) -> Result<String, No> {
-    reopen_inner(state, session, key, prompt, false).await
+    reopen_inner(state, session, key, prompt, false, None).await
 }
 
 async fn reopen_inner(
@@ -869,6 +869,7 @@ async fn reopen_inner(
     key: &str,
     prompt: Option<String>,
     needs_conversation: bool,
+    live: Option<Live>,
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
@@ -881,6 +882,14 @@ async fn reopen_inner(
         }
         let old = leaves(&state, &id).await;
         let program = session_program(&state).await;
+        let claude = |task: &TaskRecord| task.provider == ProviderKind::Claude;
+        let known = state.get_task(&id);
+        let known = known.filter(|task| claude(task) && ended(task).is_some());
+        let known = known.and_then(|task| Some(conversation(&task)?.0.to_owned()));
+        let live = match (live, known) {
+            (None, Some(known)) => goes_on(&state, &known, false).await,
+            (live, _) => live,
+        };
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
         let again = task.facets.get(OPENING).is_some_and(|last| *last == *key);
@@ -897,6 +906,14 @@ async fn reopen_inner(
                 "The session changed. Open it again from Closed.",
             ));
         }
+        // The session can have got another conversation since.
+        let recorded = conversation(&task).map(|(id, _)| id.to_owned());
+        let live = live.filter(|live| recorded.as_ref().is_some_and(|id| live.ids.contains(id)));
+        let holders = live.iter().flat_map(|live| live.ids.iter().rev());
+        let mut holders = holders.filter_map(|id| holder(&state, id));
+        if let Some(other) = holders.find(|other| other.id != id && ended(other).is_none()) {
+            return Ok(other.id);
+        }
         lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
         let program = match program {
@@ -912,6 +929,13 @@ async fn reopen_inner(
         let run = state.saved_run(&task).await;
         let checkpoint = run.as_ref().map(|run| run.options.clone());
         recover_limits(&state, &mut next, checkpoint).await?;
+        if let Some(live) = live
+            && let (Some(now), Some(login)) = (live.ids.last(), live.login)
+            && recorded.as_ref() != Some(now)
+        {
+            let now = json!({"provider": task.provider, "id": now, "account_id": login.0});
+            next.facets.insert(NATIVE_SESSION_FACET.into(), now);
+        }
         open_again(&mut next, &key, prompt);
         lost::remember(&task, &mut next);
         let task = state.save_opening(task, next).await.map_err(|_| {
@@ -943,25 +967,17 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
     logins
 }
 
-/// The session that had this conversation until Claude Code copied it for another login, and
-/// that goes on with the copy. The original stops growing then, so opening it would lose what
-/// came after. What came before `/clear` is complete, and opens by itself.
-async fn copied_in(state: &DaemonState, conversation: &str) -> Option<TaskRecord> {
-    let sid = trail_session_id(ProviderKind::Claude.as_str(), conversation)?;
+/// Where a Claude conversation goes on. Claude Code opens the conversation of another login as
+/// a copy with its own ID, and the original stops growing. Vapor kept the ID of the original
+/// up to 0.7.85. A branch that the person made counts when they typed the ID, or when no other
+/// session has it.
+async fn goes_on(state: &DaemonState, id: &str, typed: bool) -> Option<Live> {
     let logins = logins_here(state).await;
-    let (state, id) = (state.clone(), conversation.to_owned());
+    let (state, id) = (state.clone(), id.to_owned());
     let find = move || {
-        let db = state.vapor_store().ok()?;
-        let past = db.sessions_past_chapter_source(&state.host_id().0, &sid);
-        let home = state.effective_home_dir();
-        let copied = |task: &TaskRecord| {
-            let now = task.facets.get(NATIVE_SESSION_FACET);
-            let now = now.and_then(|known| known["id"].as_str());
-            now.is_some_and(|now| untracked::is_copy(&home, &logins, now, &id))
-        };
-        let past = past.ok()?.into_iter().filter_map(|id| state.get_task(&id));
-        past.filter(copied)
-            .max_by_key(|task| (ended(task).is_none(), task.updated_at_secs))
+        let follow =
+            |copy: &str, other_login: bool| typed || other_login || holder(&state, copy).is_none();
+        untracked::goes_on(&state.effective_home_dir(), &logins, &id, follow)
     };
     crate::blocking::run(find).await.ok()?
 }
@@ -969,10 +985,22 @@ async fn copied_in(state: &DaemonState, conversation: &str) -> Option<TaskRecord
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    let known = match holder(state, id) {
-        None if is_conversation_id(id) => copied_in(state, id).await,
-        known => known,
+    let held = holder(state, id);
+    let live = match &held {
+        // It has this conversation open.
+        Some(task) if ended(task).is_none() => None,
+        _ if is_conversation_id(id) => goes_on(state, id, held.is_none()).await,
+        _ => None,
     };
+    let ids = live.as_ref().map(|live| live.ids.clone());
+    let ids = ids.unwrap_or_else(|| vec![id.to_owned()]);
+    // A session that has the newest part comes before one that kept an older ID.
+    let known = ids.iter().rev().find_map(|id| holder(state, id));
+    // When no login has the newest part, it becomes a session of its own, with one that takes it.
+    let nobody = live.as_ref().is_some_and(|live| live.login.is_none());
+    let known = known.filter(|task| {
+        !nobody || ended(task).is_none() || runs_conversation(task, &ids[ids.len() - 1])
+    });
     if let Some(task) = known {
         if conversation(&task).is_none() && ended(&task).is_some() {
             return Err(No::new(
@@ -980,13 +1008,17 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
                 "This session has no saved conversation, so review its request in Closed on the Vapor screen.",
             ));
         }
-        let opened = reopen_inner(state, &task.id, &rex_link::random(), None, true).await;
+        let key = rex_link::random();
+        let opened = reopen_inner(state, &task.id, &key, None, true, live).await;
         return opened.map(Some);
     }
     if !is_conversation_id(id) {
         return Ok(None);
     }
-    let (state, id) = (state.clone(), id.to_owned());
+    let (state, id) = (
+        state.clone(),
+        ids.last().map_or(id, String::as_str).to_owned(),
+    );
     // The files that this puts in place belong to the new pane, also when nobody waits for it.
     let adopted = crate::spawn_background(async move { adopt(&state, &id).await });
     let failed = |_| {

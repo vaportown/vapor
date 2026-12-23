@@ -291,3 +291,88 @@ async fn a_change_to_a_login_carries_the_token_of_whoever_makes_it() {
     }
     server.abort();
 }
+
+/// The daemon shows a question to the person, whose token changes at each start, and to the
+/// session that asked, which it knows by its programs.
+#[tokio::test]
+async fn a_question_is_read_with_the_newest_token_of_the_person_and_without_it_in_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "before\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if socket.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let Some((call, headers)) = head.split_once(" HTTP/1.1\r\n") else {
+                continue;
+            };
+            let mut reply = ("200 OK", r#"{"features":[{"name":"notifications"}]}"#);
+            if call != "GET /v2/meta" {
+                let token = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Authorization: Bearer "))
+                    .unwrap_or_default();
+                seen.lock()
+                    .unwrap()
+                    .push((call.to_owned(), token.to_owned()));
+                reply = ("200 OK", "{}");
+                if token == "before" {
+                    // An update started this daemon while the command ran.
+                    std::fs::write(&local_token_path, "after\n").unwrap();
+                    reply = ("403 Forbidden", "{}");
+                }
+            }
+            let (status, body) = reply;
+            let length = body.len();
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let mut wrong = vec![];
+    for (session, words, sent) in [
+        (
+            false,
+            "ls --all",
+            vec![("?all=true", "before"), ("?all=true", "after")],
+        ),
+        (false, "show ntf_1", vec![("/ntf_1", "after")]),
+        (true, "show ntf_1", vec![("/ntf_1", "")]),
+        (true, "status", vec![("?count_only=1", "")]),
+        (true, "ls", vec![("?session=session-1", "")]),
+        (true, "ls --all", vec![("?all=true&session=session-1", "")]),
+        (
+            true,
+            "ls --session session-2",
+            vec![("?session=session-2", "")],
+        ),
+    ] {
+        let mut command = vapor_cmd(home.path());
+        command.env("VAPOR_DAEMON_URL", &url).arg("notification");
+        if session {
+            command
+                .env("VAPOR_SESSION_ID", "session-1")
+                .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-fixture");
+        }
+        let output = command.args(words.split(' ')).output().await.unwrap();
+        let read = std::mem::take(&mut *reads.lock().unwrap());
+        let sent = sent.into_iter().map(|(path, token)| {
+            let call = format!("GET /v2/notifications{path}");
+            (call, token.to_owned())
+        });
+        if !output.status.success() || read != sent.collect::<Vec<_>>() {
+            wrong.push((session, words, read));
+        }
+    }
+    server.abort();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
