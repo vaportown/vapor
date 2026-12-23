@@ -108,12 +108,43 @@ pub(super) fn is_empty(login: &Login) -> bool {
     login.state == LoginState::Empty && gone && (login.to_claim == 0 || login.claims_itself)
 }
 
+/// Vapor would pick this login next.
+fn is_next(login: &Login, clients: &[ClientUse]) -> bool {
+    let mut own = clients.iter().filter(|of| of.client == login.client);
+    own.any(|of| of.next.as_ref() == Some(&login.id))
+}
+
+/// How much the row of these logins matters where not all of them fit. The lowest comes first.
+pub(super) fn level(group: &[Login], clients: &[ClientUse]) -> u8 {
+    let Some(login) = group.first() else {
+        return u8::MAX;
+    };
+    match login.state {
+        _ if group.iter().any(|login| login.sessions > 0) => 0,
+        _ if is_next(login, clients) => 1,
+        // The person can do something about these.
+        LoginState::SignedOut | LoginState::Unknown => 2,
+        LoginState::Empty if !is_empty(login) => 2,
+        LoginState::Ready => 3,
+        LoginState::Kept | LoginState::OnHold { .. } | LoginState::Parked => 4,
+        LoginState::Empty => 5,
+    }
+}
+
 /// The five hours of a login that can work, when they end before their reset or have little
 /// left. At the limit itself, the login's own row says it and until when.
 fn tight(login: &Login, now: Secs) -> Option<Limit<'_>> {
     let five = five_hours(login).filter(|_| is_usable(login))?;
     let limit = forecast::limit(login, five, now);
     (five.left < SHORT || matches!(limit.lasts, Lasts::Until(_))).then_some(limit)
+}
+
+/// The rows of a group in the list: its own, and one for a tight five hours.
+pub(super) fn count(group: &[Login], now: Secs) -> usize {
+    match group {
+        [login] => 1 + usize::from(tight(login, now).is_some()),
+        _ => 1,
+    }
 }
 
 /// What a row says after its bar and its percentage.
@@ -302,10 +333,7 @@ pub(super) fn list(
             Some(before) if before == login.client => "",
             _ => client(login.client, cells),
         };
-        let next = clients
-            .iter()
-            .any(|of| of.client == login.client && of.next.as_ref() == Some(&login.id));
-        let mut says = Says::of(login, next, cx.now);
+        let mut says = Says::of(login, is_next(login, clients), cx.now);
         let mut letters = code(login);
         if !others.is_empty() {
             letters = format!("{}×0", group.len());

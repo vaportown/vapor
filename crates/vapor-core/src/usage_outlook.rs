@@ -9,7 +9,7 @@
 //! the time come in as arguments, so the same history always gives the same line.
 
 use crate::ranking::RESERVE_ENDS_SECS;
-use vapor_proto::home::{Client, Login, LoginState, Outlook, Secs};
+use vapor_proto::home::{Client, Outlook, Secs};
 use vapor_proto::{BasisPoints, QuotaWindow, UsageReading};
 
 pub mod curves;
@@ -259,22 +259,6 @@ pub fn login_name<'a>(
     } else {
         format!("{client} {show}")
     }
-}
-
-/// Percent left over all of a client's logins that are signed in and not on hold, each
-/// counted by the tightest limit that every model shares.
-pub fn client_left(logins: &[Login], client: Client) -> Option<u8> {
-    let left: Vec<u32> = logins
-        .iter()
-        .filter(|l| l.client == client)
-        .filter(|l| !matches!(l.state, LoginState::SignedOut | LoginState::OnHold { .. }))
-        .filter_map(|l| {
-            let shared = l.windows.iter().filter(|w| w.only.is_none());
-            shared.map(|w| u32::from(w.left)).min()
-        })
-        .collect();
-    let count = u32::try_from(left.len()).ok().filter(|n| *n > 0)?;
-    u8::try_from(left.iter().sum::<u32>() / count).ok()
 }
 
 fn percent(used: BasisPoints) -> f64 {
