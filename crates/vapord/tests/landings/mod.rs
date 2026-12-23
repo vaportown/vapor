@@ -85,6 +85,7 @@ fn view(sha: &str) -> PrView {
         head_sha: sha.into(),
         labels: Vec::new(),
         auto_merge: false,
+        in_merge_queue: false,
         conflicting: false,
         review: None,
     }
@@ -1531,6 +1532,69 @@ fn auto_merge(world: &World) -> bool {
 }
 
 #[tokio::test]
+async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
+    for merged in [false, true] {
+        let mut world = World::new("merge-queue").await;
+        let record = world.session("w1").await;
+        let id = world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world.tick().await;
+        let mut queued = view(SHA_A);
+        queued.in_merge_queue = true;
+        if merged {
+            // The request enters the queue between the disable call and its verification.
+            world.forge.set(|a| a.after_recall = Some(Ok(queued)));
+        } else {
+            world.forge.set(|a| a.pr = Ok(queued));
+            world.tick().await;
+        }
+        let path = format!("/v1/landings/{id}");
+        assert_eq!(world.call("DELETE", &path, None).await.0, 202);
+        world.tick().await;
+        world.now += 8 * 3600;
+        world.tick().await;
+        let db = world.state.vapor_store().unwrap();
+        let row = db.landing(&id).unwrap().unwrap();
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(row.recall_failures, 0);
+        assert!(row.next_poll.is_some() && row.cancel_requested.is_some());
+        let (status, body) = world.call("DELETE", &path, None).await;
+        assert_eq!(status, 202);
+        let pending: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            pending["detail"],
+            "GitHub's merge queue already has this pull request. Take it out of the queue there to stop the merge."
+        );
+        assert!(pending["merge_recall"].is_null());
+        assert_eq!(world.forge.recalls().len(), usize::from(merged));
+        world.forge.set(|a| {
+            let pr = a.pr.as_mut().unwrap();
+            pr.in_merge_queue = false;
+            if merged {
+                pr.state = PrState::Merged;
+            }
+        });
+        world.tick().await;
+        assert!(db.landing(&id).unwrap().unwrap().next_poll.is_none());
+        assert_eq!(
+            world.phase(&record).0,
+            if merged {
+                LandingPhase::Merged
+            } else {
+                LandingPhase::Abandoned
+            }
+        );
+    }
+}
+
+// The caller has already made one failed attempt. Stop just before the last.
+async fn fail_another_118_times(world: &World, first: u64) {
+    for retry in 1..=118 {
+        world.state.landing_tick(first + retry * 30).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_recall_timeout_survives_restart_and_warns_the_person_without_a_session() {
     let mut world = World::on_disk("recall-timeout").await;
     world.session("w1").await;
@@ -1544,13 +1608,14 @@ async fn a_recall_timeout_survives_restart_and_warns_the_person_without_a_sessio
     let world = world.restart().await;
     let db = world.state.vapor_store().unwrap();
     let key = format!("landing-recall/{id}/{first}");
-    world.state.landing_tick(first + 3570).await.unwrap();
+    fail_another_118_times(&world, first).await;
+    assert_eq!(db.landing(&id).unwrap().unwrap().recall_failures, 119);
     assert!(db.unresolved_notification(&key).unwrap().is_none());
     assert_eq!(
         db.landing(&id).unwrap().unwrap().next_poll,
-        Some(first + 3600)
+        Some(first + 3570)
     );
-    world.state.landing_tick(first + 3600).await.unwrap();
+    world.state.landing_tick(first + 3570).await.unwrap();
     assert_eq!(db.landing(&id).unwrap().unwrap().next_poll, None);
     let notice = db.unresolved_notification(&key).unwrap().unwrap();
     assert!(notice.content.title.contains("may still merge"));
@@ -1575,7 +1640,8 @@ async fn a_missing_or_unreadable_request_never_triggers_a_withdrawal() {
         if result == "failed" {
             let db = world.state.vapor_store().unwrap();
             assert!(db.landing(&id).unwrap().unwrap().next_poll.is_some());
-            world.state.landing_tick(world.now + 3600).await.unwrap();
+            fail_another_118_times(&world, world.now).await;
+            world.state.landing_tick(world.now + 3570).await.unwrap();
         }
         assert!(world.forge.recalls().is_empty());
         let (status, body) = world.call("DELETE", &path, None).await;
@@ -1805,7 +1871,8 @@ async fn a_recall_is_judged_by_the_pull_request_and_always_ends_the_landing() {
         if recall == "failed" {
             assert!(world.inbox(&record).is_empty());
             world.forge.set(|a| a.pr = Err("unavailable".into()));
-            world.state.landing_tick(world.now + 3600).await.unwrap();
+            fail_another_118_times(&world, world.now).await;
+            world.state.landing_tick(world.now + 3570).await.unwrap();
         }
         assert_eq!(world.phase(&record), (phase, detail.into()), "{label}");
         let (status, body) = world.call("DELETE", &path, None).await;

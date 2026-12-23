@@ -265,6 +265,7 @@ impl Daemon {
             role: None,
             login: None,
             launch: None,
+            cut_off: false,
             branch: None,
         };
         state.sessions = self.started.lock().unwrap().iter().map(session).collect();

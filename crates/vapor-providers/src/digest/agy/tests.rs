@@ -286,6 +286,59 @@ fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
     assert!(!home.join("removed").exists());
 }
 
+// The client saves a conversation as soon as it starts, before any request.
+#[test]
+fn trials_and_withdrawn_summaries_leave_no_conversation() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    for input in [None, Some(&INPUT)] {
+        let result = saved_turn(home, "", OWN).execute(input, || false);
+        assert_eq!(result.is_some(), input.is_none());
+        assert!(!home.join("dispatched").exists());
+        forget::hold()();
+        assert!(!brain.join(OWN).exists(), "withdrawn: {}", input.is_some());
+        assert!(brain.join(OTHER).is_dir());
+    }
+    let removed = fs::read_to_string(home.join("removed")).unwrap();
+    assert_eq!(
+        removed,
+        format!("conversations clean --yes {OWN}\n").repeat(2)
+    );
+}
+
+#[test]
+fn a_startup_warning_allows_cleanup_only_for_a_verified_agent() {
+    for verified in [false, true] {
+        let dir = PrivateTempDir::create().unwrap();
+        let home = dir.path();
+        let helper = fixture(
+            home,
+            |init| {
+                init["conversation_id"] = json!(OWN);
+                if !verified {
+                    init["init"]["agent"] = json!("default");
+                }
+            },
+            &format!(
+                r#"mkdir -p "$HOME/.gemini/antigravity-cli/brain/{OWN}"
+echo warning >&2"#
+            ),
+            "",
+        );
+        assert!(helper.execute(Some(&INPUT), || true).is_none());
+        forget::hold()();
+        assert!(!home.join("dispatched").exists());
+        assert_eq!(home.join("removed").exists(), verified);
+        assert_eq!(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(OWN)
+                .exists(),
+            !verified
+        );
+    }
+}
+
 #[test]
 fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     let dir = PrivateTempDir::create().unwrap();

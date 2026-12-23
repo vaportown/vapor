@@ -45,8 +45,9 @@ pub const NO_CHECKS_SECS: u64 = 300;
 pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;
 /// How long to wait before retrying a failed landing step.
 pub const RETRY_SECS: u64 = 30;
-/// Give GitHub an hour to confirm a withdrawal, including across restarts.
-pub const RECALL_LIMIT_SECS: u64 = 3600;
+/// Time asleep or stopped consumes no withdrawal attempts.
+pub const RECALL_LIMIT: u64 = 120;
+pub const MERGE_QUEUE_WARNING: &str = "GitHub's merge queue already has this pull request. Take it out of the queue there to stop the merge.";
 /// The longest a merged pull request is watched for checks that still run.
 pub const ADVISORY_SECS: u64 = 3 * 60 * 60;
 /// How many times one head commit's merge is queued before the landing gives up on it.
@@ -183,6 +184,9 @@ pub struct PrView {
     /// The forge already holds a queued merge for this pull request.
     #[serde(default)]
     pub auto_merge: bool,
+    /// GitHub can clear autoMergeRequest when the merge queue takes over.
+    #[serde(default)]
+    pub in_merge_queue: bool,
     /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
     #[serde(default)]
     pub conflicting: bool,
@@ -204,6 +208,7 @@ impl PrView {
     pub fn can_recall(&self, saved: Option<&str>, current: Option<&str>) -> bool {
         self.state != PrState::Merged
             && self.auto_merge
+            && !self.in_merge_queue
             && saved.is_some_and(|id| !id.is_empty())
             && saved == current
     }
@@ -531,6 +536,9 @@ pub struct LandingState {
     /// from what it stored when the forge answered.
     #[serde(default)]
     pub merge_queued: bool,
+    /// A cancellation must check the queue even if Vapor never held an enable event.
+    #[serde(default)]
+    pub in_merge_queue: bool,
     /// What became of that merge when the landing was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall: Option<MergeRecall>,
@@ -604,6 +612,7 @@ impl LandingState {
             merge,
             merge_method: MergeMethod::default(),
             merge_queued: false,
+            in_merge_queue: false,
             recall: None,
             recalling: false,
             phase: LandingPhase::Checking,
@@ -703,6 +712,7 @@ impl LandingState {
         out: &mut Vec<Effect>,
     ) {
         self.recalling = false;
+        self.in_merge_queue = false;
         self.recall = Some(outcome);
         match outcome {
             MergeRecall::Merged => {
@@ -817,6 +827,7 @@ impl LandingState {
         if pr.head_sha != self.head_sha {
             self.new_head(pr.head_sha.clone(), now);
         }
+        self.in_merge_queue = pr.in_merge_queue && pr.state == PrState::Open;
         // Every read of this head adds to its required names, whatever comes of it.
         self.required_seen
             .extend(required.into_iter().filter(|name| !name.is_empty()));
@@ -889,7 +900,7 @@ impl LandingState {
         }
         let ready = self.ready(checks);
         self.required_ready = ready;
-        if self.phase == LandingPhase::Merging || pr.auto_merge {
+        if self.phase == LandingPhase::Merging || pr.auto_merge || pr.in_merge_queue {
             self.phase = LandingPhase::Merging;
             self.detail = pr.review.map_or("", ReviewBlock::detail).to_owned();
             return;
@@ -1268,7 +1279,12 @@ pub fn verify_step(
                 if *sha != pr.head_sha || *sha != after.head_sha || sha.is_empty() {
                     return Err("a merge was queued for a stale head commit".into());
                 }
-                if pr.state != PrState::Open || pr.draft || held || pr.auto_merge || pr.conflicting
+                if pr.state != PrState::Open
+                    || pr.draft
+                    || held
+                    || pr.auto_merge
+                    || pr.in_merge_queue
+                    || pr.conflicting
                 {
                     return Err("a merge was queued for a pull request that takes none".into());
                 }
@@ -1459,6 +1475,7 @@ mod tests {
             head_sha: sha.into(),
             labels: Vec::new(),
             auto_merge: false,
+            in_merge_queue: false,
             conflicting: false,
             review: None,
         }
