@@ -1139,7 +1139,7 @@ mod tests {
                 assert!(version().is_none());
                 std::fs::remove_file(&path).unwrap();
             }
-            std::fs::copy(&aside, &path).unwrap();
+            std::fs::write(&path, std::fs::read(&aside).unwrap()).unwrap();
             assert_ne!(version(), first);
             std::fs::rename(&aside, &path).unwrap();
             src.profile_key = "replacement".into();
