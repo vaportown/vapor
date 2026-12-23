@@ -97,7 +97,9 @@
                   "kind": "plain",
                   "text": "        Ok(())"
                 }
-              ]
+              ],
+              "added": 2,
+              "removed": 2
             },
             {
               "at": 1798125480,
