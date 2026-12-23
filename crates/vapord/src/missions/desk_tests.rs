@@ -1402,6 +1402,26 @@ fn nothing_runs_while_every_login_is_empty_and_whoever_waits_longest_goes_first(
 }
 
 #[test]
+fn a_question_withdrawn_in_the_same_turn_never_reaches_the_person() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let actions = json!([
+        {"do": "ask", "key": "release", "question": "Release today?", "choices": []},
+        {"do": "ask", "key": "docs", "question": "Publish the guide?", "choices": []},
+        {"do": "withdraw", "key": "release"}
+    ]);
+    bed.clients([says("Waiting for the guide.", T0 + DAY, actions)]);
+    bed.wait(120);
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].key, "docs");
+    assert_eq!(
+        bed.log(&id, EntryKind::Question),
+        ["Asked the person (docs): Publish the guide?"]
+    );
+}
+
+#[test]
 fn broken_answers_change_nothing_and_the_person_gets_one_item() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
