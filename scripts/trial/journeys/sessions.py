@@ -56,6 +56,12 @@ def price(home, provider, release):
     return json.loads(receipt.stdout)["microfuel"]
 
 
+def begin_chapters(home):
+    # Start wide enough to show the chapter. An immediate resize can race the first pane size.
+    home.window = (156, 60)
+    home.begin()
+
+
 @journey("sessions.chapters", limit=200)
 def chapters(home):
     """Sonnet writes a chapter even when Trail only has a price for an earlier Sonnet."""
@@ -75,7 +81,7 @@ def chapters(home):
         raise Miss("The trial needs a Sonnet release without a price")
 
     home.login("claude", models={"sonnet": model})
-    home.begin()
+    begin_chapters(home)
     database = home.root / ".local/share/vapor/vapor.db"
     # An older screen can say yes without naming any other reader.
     home.act(do="set", to={"summarize-sessions": True})
@@ -95,7 +101,7 @@ def chapters(home):
     time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
     home.plan(**{"Fix the upload": [["work", 2], ["say", "The retry starts before the lock is released."]]})
     me = home.screen()
-    me.size(156, 60)
+    me.size(*home.window)
     home.start_session("Fix the upload", "opus")
     me.sees("1 done")
     summaries = comes(lambda: home.calls("summary"), 90)
@@ -126,7 +132,7 @@ def codex_chapter(home):
     # Distinct titles tell us which login wrote the chapter.
     home.login("codex", chapter_title="Upload tests", week_resets=30)
     ben = home.login("codex", "ben@example.com", ".codex-ben", chapter_title="Upload checks")
-    home.begin()
+    begin_chapters(home)
     home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
     me = home.screen()
     me.size(80, 24)

@@ -187,13 +187,17 @@ mod tests {
 
         db.set_auto_summary(host, "off", 0, 0, 192).unwrap();
         session_event(&db, host, "session.updated", "working", 193);
-        db.set_auto_summary(host, "all", 20, 2, 194).unwrap();
+        // The old default covered only Claude Code. A turn posted since that
+        // choice is still queued when the person accepts all three clients.
+        db.set_auto_summary(host, "claude", 20, 2, 194).unwrap();
         session_event(&db, host, "session.updated", "working", 195);
         db.configure_summary_destinations(host, settings(4), writers, 196)
             .unwrap();
         let pending = db.next_summary(host, 196).unwrap().unwrap();
         assert_eq!(pending.policy.since, 194);
         assert_eq!(pending.policy.revision(), 5);
+        assert!(pending.policy.allows_provider("codex"));
+        assert!(pending.policy.allows_provider("antigravity"));
     }
 
     /// 0.7.85 opens the list only for `routed`. With `all` it can still use
