@@ -281,21 +281,22 @@ impl WalkEvidence<'_> {
     }
 }
 
-/// How many walks at this limit found a login with room whose client did not take over. Lives on
-/// the original limit latch, across redraws and pool changes. A retry always re-enters normal
-/// selection and admission. It cannot send input to a previous replacement or claim a second
-/// reset.
+/// How many walks at this limit missed a login that can have room. Lives on the original limit
+/// latch, across redraws and pool changes. A retry always re-enters normal selection and
+/// admission. It cannot send input to a previous replacement or claim a second reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StartupRetry(u32);
 
 impl StartupRetry {
     #[cfg(test)]
     pub(super) const NONE: Self = Self(0);
-    /// How soon a client that ended at its first start gets its second one.
+    /// How soon the first retry follows a client that ended at its start, or a pool that did
+    /// not answer.
     pub(super) const QUICK: Duration = Duration::from_secs(3);
 
-    /// When to try the logins again that had room and did not take over. They have it still, so
-    /// no change in the pool wakes the session for them. Each time it waits twice as long.
+    /// When to try again after a walk that missed a login for another reason than its limit.
+    /// Such a login has its room still, so no change in the pool wakes the session for it. Each
+    /// time it waits twice as long.
     pub(super) fn after(
         &mut self,
         misses: &[(String, SwitchMiss)],
@@ -308,7 +309,7 @@ impl StartupRetry {
         let before = self.0;
         self.0 = before.saturating_add(1);
         if before == 0
-            && any(|miss| *miss == SwitchMiss::StartupFailed)
+            && any(|miss| matches!(miss, SwitchMiss::StartupFailed | SwitchMiss::NoAnswer))
             && !any(|miss| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
         {
             return Some(Self::QUICK);

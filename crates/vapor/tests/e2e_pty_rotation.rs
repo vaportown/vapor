@@ -9011,6 +9011,39 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_new_capacity(NewCapacity::LateOnce);
     }
 
+    /// The login has room before and after here too.
+    fn real_pty_asks_again_when_the_pool_refused_the_request_for_a_login() {
+        check_new_capacity(NewCapacity::RefusedOnce);
+    }
+
+    /// Lists its logins as always, and refuses the first request for a replacement.
+    struct RefusesOnce {
+        pool: vapor::client::VaporClient,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl vapor_core::contracts::PoolTransport for RefusesOnce {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            let replaces = !req.exclude_accounts.is_empty();
+            if replaces && self.refuse.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("The pool is closing.".into());
+            }
+            vapor_core::contracts::PoolTransport::acquire_lease(&self.pool, req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            vapor_core::contracts::PoolTransport::renew_lease(&self.pool, token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            vapor_core::contracts::PoolTransport::release_lease(&self.pool, token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            vapor_core::contracts::PoolTransport::list_accounts(&self.pool)
+        }
+    }
+
     enum NewCapacity<'a> {
         /// The second harness joins the pool when the terminal shows this.
         AddedAfter(&'a str),
@@ -9018,6 +9051,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         SecondStart,
         /// Its client doesn't reach its prompt at its first start.
         LateOnce,
+        /// The pool refuses the first request for it.
+        RefusedOnce,
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
@@ -9026,6 +9061,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             NewCapacity::AddedAfter(text) => (Some(text), ""),
             NewCapacity::SecondStart => (None, "exit 18"),
             NewCapacity::LateOnce => (None, "exec sleep 30"),
+            NewCapacity::RefusedOnce => (None, ":"),
         };
         let late = matches!(new, NewCapacity::LateOnce);
         let dir = unique_temp_dir("park-added");
@@ -9087,7 +9123,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             config.pace.rewalk_floor = Duration::from_millis(200);
         }
         let (events, emit) = event_log();
-        let outcome = PtySessionRunner::new(config, client)
+        let pool = RefusesOnce {
+            pool: client,
+            refuse: matches!(new, NewCapacity::RefusedOnce).into(),
+        };
+        let outcome = PtySessionRunner::new(config, pool)
             .with_event_callback(emit)
             .with_spawn_customizer(move |account, mut spec| {
                 let path = if account.id.0 == "codex:a" {
@@ -9106,11 +9146,18 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let notice = match new {
             NewCapacity::AddedAfter(_) => "No login has room. Vapor will try again",
             NewCapacity::SecondStart => "A replacement failed to start",
-            NewCapacity::LateOnce => "codex:b did not reach its prompt. Vapor will try again",
+            NewCapacity::LateOnce => "codex:b did not reach its prompt. Vapor keeps trying.",
+            NewCapacity::RefusedOnce => {
+                "Vapor could not ask for another login. Vapor will check again in a few seconds."
+            }
         };
-        // On a busy machine the second start can be late too.
-        let notices = captured.matches(notice).count();
-        assert!(notices == 1 || late && notices > 1, "{captured}");
+        assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        // The other login had room the whole time.
+        assert_eq!(
+            captured.contains("No login has room"),
+            add_after.is_some(),
+            "{captured}"
+        );
         assert!(
             !captured.contains("Press Enter to try the mission reserve."),
             "{captured}"
@@ -13114,6 +13161,7 @@ exit 8
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_moves_to_a_new_harness_after_a_single_startup_exit,
         real_pty_moves_to_a_harness_whose_client_was_late_once,
+        real_pty_asks_again_when_the_pool_refused_the_request_for_a_login,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         real_pty_limit_menu_yields_to_input_with_an_available_replacement,

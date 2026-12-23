@@ -1365,7 +1365,7 @@ mod tests {
     /// limit waits for its reset.
     #[test]
     fn a_login_with_room_is_tried_again_after_ever_longer_waits() {
-        use SwitchMiss::{Asks, CodexRefused, DidNotStart, Limited, StartupFailed};
+        use SwitchMiss::{Asks, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed};
         let asks = Asks(StartQuestion::Hooks, "codex".into());
         let pace = Pace::default();
         let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
@@ -1375,11 +1375,14 @@ mod tests {
         let mut retry = StartupRetry::default();
         assert_eq!(retry.after(&[], pace), None);
         assert_eq!(retry.after(&misses(&[Limited, Limited]), pace), None);
-        // Only a client that ended by itself gets its second start at once, and only one.
+        // A client that ended by itself, or a pool that did not answer, gets one try at once.
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
         let ended = misses(&[Limited, StartupFailed]);
-        assert_eq!(retry.after(&ended, pace), Some(StartupRetry::QUICK));
-        let minutes = |n| Some(Duration::from_secs(n * 60));
-        assert_eq!(retry.after(&ended, pace), minutes(2));
+        for quick in [&ended, &misses(&[NoAnswer])] {
+            let mut retry = StartupRetry::default();
+            assert_eq!(retry.after(quick, pace), Some(StartupRetry::QUICK));
+            assert_eq!(retry.after(quick, pace), minutes(2));
+        }
         for late in [
             vec![DidNotStart],
             vec![asks.clone()],
