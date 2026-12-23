@@ -49,6 +49,10 @@ use vapor_vt::{
 pub struct Pace {
     /// The client must have been silent this long, so a question is not still being drawn.
     pub output_quiet: Duration,
+    /// A menu must have been on the screen this long before Vapor presses a key in it. Claude
+    /// Code loses every key of the first 150 ms, so that somebody who is typing doesn't answer
+    /// a menu by accident.
+    pub menu_ready: Duration,
     /// A reading of the folder question must have stood this long before it is acted on.
     pub settle: Duration,
     /// Extra patience per arrow key already sent, for a client that redraws slowly.
@@ -78,6 +82,9 @@ pub struct Pace {
     /// than a live message lasts. The daemon can offer a claimed message again at any
     /// time. The remembered ids keep it from being typed twice, not this wait.
     pub echo_wait: Duration,
+    /// How long text that Vapor typed may stand in the editor before the session asks for the
+    /// person.
+    pub text_waits: Duration,
     /// The least time between two reports of the client's window title to the daemon.
     pub title_report_pause: Duration,
     /// How often the profile is read for the conversation a copy made, after the client
@@ -98,12 +105,16 @@ pub struct Pace {
     /// After this long without a key, the person has left the pane. Until then a limit is
     /// theirs to answer, and their session waits for no other one.
     pub person_left: Duration,
+    /// How long the client of an interrupted turn waits for the daemon's word before it opens.
+    /// A word that comes later is typed.
+    pub launch_word: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
         Self {
             output_quiet: Duration::from_millis(200),
+            menu_ready: Duration::from_millis(300),
             settle: Duration::from_millis(250),
             settle_per_move: Duration::from_millis(300),
             settle_cap: Duration::from_millis(1200),
@@ -115,6 +126,7 @@ impl Default for Pace {
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
             echo_wait: Duration::from_secs(30),
+            text_waits: Duration::from_secs(60),
             title_report_pause: Duration::from_secs(2),
             copy_watch_every: Duration::from_millis(500),
             rewalk_floor: Duration::from_secs(60),
@@ -122,6 +134,7 @@ impl Default for Pace {
             rewalk_ceiling: Duration::from_secs(6 * 3600),
             limit_background_grace: Duration::from_secs(5),
             person_left: Duration::from_secs(60),
+            launch_word: Duration::from_secs(3),
         }
     }
 }
@@ -149,6 +162,7 @@ impl Pace {
         let factor = factor.max(1);
         Self {
             output_quiet: self.output_quiet / factor,
+            menu_ready: self.menu_ready / factor,
             settle: self.settle / factor,
             settle_per_move: self.settle_per_move / factor,
             settle_cap: self.settle_cap / factor,
@@ -160,6 +174,8 @@ impl Pace {
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
             echo_wait: self.echo_wait / factor,
+            // The pauses between two Enters stay as they are, too.
+            text_waits: self.text_waits,
             title_report_pause: self.title_report_pause / factor,
             copy_watch_every: self.copy_watch_every / factor,
             rewalk_floor: self.rewalk_floor / factor,
@@ -167,9 +183,18 @@ impl Pace {
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
             person_left: self.person_left / factor,
+            launch_word: self.launch_word / factor,
         }
     }
 }
+
+/// The pause before the next Enter when the client has left the text in its editor.
+pub(crate) fn enter_pause(enters: usize) -> Duration {
+    Duration::from_secs([1, 3, 10, 30].get(enters).copied().unwrap_or(60))
+}
+
+pub(crate) const TEXT_WAITS: &str =
+    "Text that Vapor typed waits in the editor. Press Enter to send it.";
 
 // ---------------------------------------------------------------------------
 // Terminal modes the child has switched on
@@ -487,7 +512,8 @@ pub enum LeftToPerson {
     /// repository that the session may not answer for, or an account other than the one the
     /// profile is signed in to.
     OtherFolder,
-    /// The person said no to the folder on a login of this client, or nobody can tell.
+    /// The person said no to the folder on a login of this client, or nobody can tell. Or the
+    /// session moved there, and they trust it on no login.
     Declined,
     /// The pointer never reached the accepting choice.
     Stuck,
@@ -732,7 +758,9 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             return None;
         }
         let pace = self.pace;
-        let settle = (pace.settle + pace.settle_per_move * self.moves).min(pace.settle_cap);
+        let settle = (pace.settle + pace.settle_per_move * self.moves)
+            .min(pace.settle_cap)
+            .max(pace.menu_ready);
         if quiet_for < pace.output_quiet || now.duration_since(self.reading_since) < settle {
             return None;
         }
@@ -1108,6 +1136,13 @@ fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivit
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
     use vapor_proto::ProviderKind;
     let mut above_queue = false;
+    // A short conversation leaves the rows below it empty.
+    let filled = |row: &Vec<char>| row.iter().any(|c| !c.is_whitespace());
+    let end = grid.iter().rposition(filled).map_or(0, |last| last + 1);
+    let grid = match provider {
+        ProviderKind::Codex => &grid[..end],
+        _ => above_prompt(&grid[..end]),
+    };
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
         let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');
@@ -1186,6 +1221,18 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     LiveActivity::Working
 }
 
+/// The rows above the two rules around the prompt. Claude Code lists its agents under them, and
+/// each has a mark in front, too.
+fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
+    let mut rules = (0..grid.len())
+        .rev()
+        .filter(|at| grid[*at].first() == Some(&'─'));
+    match (rules.next(), rules.next()) {
+        (Some(_), Some(top)) => &grid[..top],
+        _ => grid,
+    }
+}
+
 /// A menu read off the screen. An answer is never an authorization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
@@ -1261,6 +1308,19 @@ impl StatusTracker {
 
     pub(crate) fn notice(&mut self) -> &mut Option<Status> {
         &mut self.notice
+    }
+
+    /// Says that text of Vapor waits in the editor, or takes that back. Another notice stays.
+    pub(crate) fn text_waits(&mut self, waits: bool) {
+        if waits {
+            (self.notice)
+                .get_or_insert_with(|| Status::needs_you(AttentionKind::Error, TEXT_WAITS));
+        } else {
+            let says_so = |notice: &mut Status| {
+                (notice.attention.as_ref()).is_some_and(|(_, message)| message == TEXT_WAITS)
+            };
+            self.notice.take_if(says_so);
+        }
     }
 
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
@@ -2399,6 +2459,8 @@ mod tests {
         assert_eq!(pace.idle_settle, IDLE_SETTLE);
         assert_eq!(pace.idle_recheck, IDLE_RECHECK);
         assert_eq!(pace.enter_delay, ENTER_DELAY);
+        // Twice as long as Claude Code loses keys.
+        assert_eq!(pace.menu_ready, Duration::from_millis(300));
         assert_eq!(pace.echo_wait, Duration::from_secs(30));
         // The copy watch reads the profile twice a second in production.
         assert_eq!(pace.copy_watch_every, Duration::from_millis(500));
@@ -2652,6 +2714,24 @@ mod tests {
             c.tick(idle(later, failed_at + 600_000), &modes, &mut read),
             ContinueAction::Nothing
         );
+    }
+
+    #[test]
+    fn a_question_gets_no_key_while_its_client_would_lose_it() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let pace = Pace {
+            output_quiet: Duration::ZERO,
+            settle: Duration::ZERO,
+            ..Pace::default()
+        };
+        let mut a = FolderAnswerer::new(true, vec!["/work/app".to_string()], start, pace);
+        let asked = question(0, 0);
+        let mut at = |now| a.observe(now, Some(&asked), QUIET, false, &modes);
+        assert_eq!(at(start), None);
+        let ready = start + pace.menu_ready;
+        assert_eq!(at(ready - Duration::from_millis(1)), None);
+        assert_eq!(at(ready), Some(b"\r".as_slice()));
     }
 
     #[test]
@@ -2920,6 +3000,7 @@ mod tests {
         assert!(!a.engaged());
     }
 
+    // [approvals.judge]
     #[test]
     fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
         let start = Instant::now();
@@ -3116,6 +3197,11 @@ mod tests {
                 "• Running old\n• Working (1m · esc to interrupt)\n› Thinking…",
                 "Working",
             ),
+            (
+                Claude,
+                "✻ Compacting conversation… (12s)\n\n───\n❯\n───\n  auto mode on\n\n  ⏺ main\n  ◯ general-purpose  Sort the menu",
+                "Compacting the conversation",
+            ),
         ] {
             let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
             let status = Status::working().with_working_frame(provider, &grid);
@@ -3126,6 +3212,10 @@ mod tests {
             );
             tracker.set_base(status);
             assert!(tracker.poll(start, 100, false).is_none());
+            let mut tall = grid.clone();
+            tall.resize(grid.len() + 30, vec![' '; 40]);
+            let same = Status::working().with_working_frame(provider, &tall);
+            assert_eq!(same.detail.map(|label| label.label()), Some(expected));
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()

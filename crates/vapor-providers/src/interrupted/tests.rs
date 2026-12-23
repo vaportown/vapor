@@ -31,6 +31,50 @@ fn lines(rows: &[Value]) -> String {
         .collect()
 }
 
+/// The two forms in which Codex 0.180 passes on this answer: over HTTP, and over its socket.
+#[test]
+fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error() {
+    let answer = |code: &str| {
+        json!({"message":"The encrypted content could not be verified. Reason: Encrypted content \
+                          could not be decrypted or parsed.",
+               "type":"invalid_request_error","param":null,"code":code})
+    };
+    let row = |message: String| {
+        let mut row = failed(1_000, json!("other"));
+        row["payload"]["error"]["message"] = json!(message);
+        row
+    };
+    let read = |rows: &[Value]| codex_turn_failure(&lines(rows));
+    let code = "invalid_encrypted_content";
+    for body in [
+        json!({"error":answer(code)}),
+        json!({"type":"error","status":400,"error":answer(code)}),
+    ] {
+        for message in [
+            body.to_string(),
+            serde_json::to_string_pretty(&body).unwrap(),
+        ] {
+            let row = row(message);
+            let failure = read(std::slice::from_ref(&row)).unwrap();
+            well_formed(&failure);
+            assert_eq!(failure.kind, FailureKind::ConversationRefused);
+            assert!(failure.kind.can_move() && !failure.kind.login_blocked());
+            assert!(matches!(
+                decide(&failure, &[], None, NOW_MS),
+                LeaveToPerson(_)
+            ));
+            assert_eq!(read(&[row, started(0)]), None);
+        }
+    }
+    for message in [
+        json!({"error":answer("unsupported_value")}).to_string(),
+        format!("The tool said {code}"),
+        format!("{{\"note\":\"{code}\"}}"),
+    ] {
+        assert_eq!(read(&[row(message)]), None);
+    }
+}
+
 #[test]
 fn unfamiliar_failures_only_report_the_clients_redacted_words_until_work_resumes() {
     use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
@@ -2543,6 +2587,24 @@ fn antigravity_progress_requires_a_dated_step_from_the_client_or_model() {
     ] {
         assert_eq!(progress(ambiguous), Unknown);
     }
+}
+
+#[test]
+fn what_antigravity_did_in_the_second_of_its_start_came_after_it() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    let request = step(0, T, "USER_INPUT", "USER_EXPLICIT");
+    let request = with(request, "content", json!("Handoff."));
+    let tool = with(step(1, T, "GENERIC", "MODEL"), "content", json!("Edited."));
+    let rows = [request, tool];
+    let progress = |rows: &[Value], start| {
+        let antigravity = vapor_proto::ProviderKind::Antigravity;
+        handoff_progress(antigravity, &lines(rows), "Handoff.", start)
+    };
+    for start in [T * 1000, T * 1000 + 999] {
+        assert_eq!(progress(&rows[..1], start), PromptOnly);
+        assert_eq!(progress(&rows, start), Advanced);
+    }
+    assert_eq!(progress(&rows, (T + 1) * 1000), Unknown);
 }
 
 #[test]

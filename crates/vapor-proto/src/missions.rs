@@ -285,6 +285,22 @@ impl Limit {
     pub fn raises(self, old: Option<u32>) -> bool {
         old.is_some_and(|old| self.fuel().is_none_or(|new| new > old))
     }
+
+    /// What a mission's log says when somebody sets this limit.
+    pub fn logged(self) -> String {
+        match self {
+            Self::Off => Self::TOOK_AWAY.into(),
+            Self::Fuel(fuel) => format!("{}{fuel} fuel in seven days.", Self::SET),
+        }
+    }
+
+    /// Whether an entry of the log says so, maybe among other changes.
+    pub fn is_logged(text: &str) -> bool {
+        text.contains(Self::SET) || text.contains(Self::TOOK_AWAY)
+    }
+
+    const SET: &str = "Set the limit to ";
+    const TOOK_AWAY: &str = "Took the limit away.";
 }
 
 /// What to change about a mission. Absent means unchanged.

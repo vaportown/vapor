@@ -627,6 +627,40 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     assert_eq!(claim(), None);
 }
 
+// [missions.limit] Another worker can reach the limit before a wrapper asks for its text.
+#[test]
+fn text_that_waits_for_a_wrapper_waits_for_the_limit_too() {
+    let db = store();
+    let mission = start(&db, "a");
+    let key = format!("mission/{}/1", mission.id);
+    let save = |full: serde_json::Value| {
+        let mut pending = step(&db.mission_record(&mission.id).unwrap().unwrap());
+        pending.manager = serde_json::json!({
+            "limit": {"full": full},
+            "workers": [{
+                "name": "w1", "session": "worker", "stage": "open", "owes": true,
+                "tell": {"key": key, "at": NOW, "text": "Check the download."}
+            }]
+        })
+        .to_string();
+        assert!(db.step_mission(HOST, &pending, NOW).unwrap());
+    };
+    let put = crate::landings::InboxPut {
+        id: &key,
+        session: "worker",
+        wrapper_session: "wrapper",
+        text: "Check the download.",
+        source: "mission",
+    };
+    save(serde_json::Value::Null);
+    assert!(db.inbox_put(&put, NOW).unwrap());
+    save(serde_json::json!({"limit": 500, "until": NOW + 60}));
+    assert_eq!(db.inbox_claim("wrapper", NOW).unwrap(), None);
+    save(serde_json::Value::Null);
+    let text = Some((key.clone(), put.text.into()));
+    assert_eq!(db.inbox_claim("wrapper", NOW).unwrap(), text);
+}
+
 // Looking at an old mission must not start anything.
 #[test]
 fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {

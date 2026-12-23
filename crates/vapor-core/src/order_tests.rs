@@ -800,20 +800,6 @@ fn twenty_sessions_spread_over_the_logins_with_room() {
     assert_eq!((logins[1].at_work, logins[2].at_work), (12, 8));
 }
 
-#[test]
-fn a_login_has_turns_until_what_is_left_counts_as_nothing() {
-    let has = |left, resets_in, sessions| {
-        let login = week("A", left, resets_in).at_work(sessions);
-        login.has_turns(NOW)
-    };
-    assert!(has(2.0, 40.0, 0) && !has(1.0, 40.0, 0));
-    // Several sessions at work use up more between two readings.
-    assert!(has(4.0, 40.0, 1) && !has(2.0, 40.0, 1));
-    // The reset has passed, and the reading is older.
-    assert!(has(0.0, -1.0, 3));
-    assert!(!week("A", 50.0, 40.0).five(0.0, 2.0).has_turns(NOW));
-}
-
 /// Often no time, or one near now, because the rules change there.
 fn some_time(until: u64) -> impl Strategy<Value = Option<u64>> {
     prop_oneof![

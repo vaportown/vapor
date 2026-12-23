@@ -121,10 +121,8 @@ pub(super) struct Selection {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
-    /// For a session that runs on `own`.
     pub(super) fn select_replacement(
         &self,
-        own: AccountId,
         req: AcquireLeaseRequest,
         use_reserve: bool,
         mut before: availability::Snapshot,
@@ -137,11 +135,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let access = self.local_access.clone();
         let recovery = self.rex_recovery;
         // The person can have picked another model in the client since the start.
-        let kept = self.kept.clone();
+        let (kept, home) = (self.kept.clone(), self.home.clone());
         let limited = self.limited.clone();
         let own_wait = self.own_wait.clone();
         let chosen = self.chosen.clone();
-        let claim = self.on_claim_reset.clone();
         #[cfg(test)]
         let check = self.claude_auth_check.clone();
         move |reply| {
@@ -155,19 +152,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             worker.local_access = access;
             worker.rex_recovery = recovery;
             worker.kept = kept;
+            worker.home = home;
             worker.limited = limited;
             worker.own_wait = own_wait;
             worker.chosen = chosen;
-            worker.on_claim_reset = claim;
             #[cfg(test)]
             {
                 worker.claude_auth_check = check;
             }
             let (accept, accepted) = mpsc::channel();
             let result = worker
-                .acquire_while(req, Some((&own, &mut before, use_reserve)), || {
-                    reply.wanted()
-                })
+                .acquire_while(req, Some((&mut before, use_reserve)), || reply.wanted())
                 .and_then(|lease| {
                     let Some(lease) = lease else { return Ok(None) };
                     let account = match worker.find_account(&lease.account_id) {

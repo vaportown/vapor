@@ -32,12 +32,20 @@ pub(super) async fn record(
     }
     crate::blocking::run(move || {
         observe_current(&state, peer, &receipt, || {
-            matches!(guard.authenticated_writer(&headers, peer), Ok(Writer::Wrapper {session: s}) if s == session)
+            still_its_token(&guard, &headers, &session)
         })
     })
     .await
     .unwrap_or(Err(Error::SERVICE_UNAVAILABLE))
     .unwrap_or_else(|status| status)
+}
+
+/// Whether the request's token is still the wrapper's own. This runs while the table of the
+/// sessions is locked for reading, and must not lock it again: a change that waits between the
+/// two would stop both, and then everybody else.
+fn still_its_token(guard: &Guard, headers: &HeaderMap, session: &str) -> bool {
+    let peer = Some(Peer::Process(std::process::id()));
+    matches!(guard.authenticated_writer(headers, peer), Ok(Writer::Wrapper { session: s }) if s == session)
 }
 
 fn observe_current(
@@ -247,6 +255,72 @@ mod tests {
             Err(Error::FORBIDDEN)
         );
         assert_eq!(emit(pid, Phase::Presented), Ok(Error::NO_CONTENT));
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_recorded_while_a_change_to_the_sessions_waits() {
+        use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
+        let pid = std::process::id();
+        if vapor_os::peer::process_birth(pid).is_none() {
+            return;
+        }
+        let session = SessionId("fixture-wrapper".into());
+        let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);
+        state
+            .adopt_session(AdoptSessionRequest {
+                pid,
+                host_id: Some(state.host_id().clone()),
+                session_id: session.clone(),
+                account_id: AccountId("fixture-harness".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/fixture".into(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let request = Synchronize {
+            sequence: 1,
+            session_id: session.0.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: vapor_proto::session_approval::PermissionMode::Off,
+                launch_questions: true,
+                transient_retries: false,
+            },
+            applied_revision: None,
+        };
+        let peer = Some(Peer::Process(pid));
+        synchronize(&state, peer, &request, true).unwrap();
+        let (token, _) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let guard = Guard::new(state.clone(), crate::events_v2::HostRule::Socket, None);
+        assert!(guard.authenticated_writer(&headers, peer).is_ok());
+        let receipt = LaunchChoiceReceipt {
+            session_id: session.0.clone(),
+            instance: request.instance.clone(),
+            ordinal: 1,
+            kind: LaunchChoiceKind::FolderTrust,
+            phase: Phase::Presented,
+        };
+        let (done, recorded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = observe_current(&state, peer, &receipt, || {
+                let changes = state.clone();
+                std::thread::spawn(move || drop(changes.hold_tasks()));
+                // Nobody else may read once the change waits.
+                while state.tasks_can_be_read() {
+                    std::thread::yield_now();
+                }
+                still_its_token(&guard, &headers, &session.0)
+            });
+            let _ = done.send(result);
+        });
+        let recorded = recorded.recv_timeout(std::time::Duration::from_secs(20));
+        let recorded = recorded.expect("the receipt waits for a lock that it holds");
+        assert_eq!(recorded, Ok(Error::NO_CONTENT));
     }
 
     #[test]

@@ -202,30 +202,6 @@ fn limits(login: &Login) -> impl Iterator<Item = (&QuotaWindow, u64)> {
     five_hour.chain(weeks.map(|limit| (limit, HOUR_OF_WEEK)))
 }
 
-/// What is left of a limit. All of it, once its reset has passed.
-fn left(limit: &QuotaWindow, now: u64) -> u64 {
-    match limit.resets_at_secs {
-        Some(at) if at <= now => ALL,
-        _ => limit.used.remaining().into(),
-    }
-}
-
-/// How little of a limit counts as nothing.
-fn nothing(login: &Login, on: impl Fn(Rule) -> bool) -> u64 {
-    match login.at_work {
-        1.. if on(Rule::SeveralTurns) => SEVERAL_TURNS,
-        _ if on(Rule::OneTurn) => ONE_TURN,
-        _ => 0,
-    }
-}
-
-impl Login {
-    /// Whether its limits leave a turn. Its door can be closed all the same.
-    pub fn has_turns(&self, now: u64) -> bool {
-        limits(self).all(|(limit, _)| left(limit, now) > nothing(self, |_| true))
-    }
-}
-
 fn offer_ends(login: &Login) -> Option<u64> {
     login.reset.and_then(|reset| reset.ends)
 }
@@ -235,12 +211,21 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         self.off != Some(rule)
     }
 
+    /// What is left of a limit. All of it, once its reset has passed.
     fn left(&self, limit: &QuotaWindow) -> u64 {
-        left(limit, self.now)
+        match limit.resets_at_secs {
+            Some(at) if at <= self.now => ALL,
+            _ => limit.used.remaining().into(),
+        }
     }
 
     fn is_full(&self, login: &Login, limit: &QuotaWindow) -> bool {
-        self.left(limit) <= nothing(login, |rule| self.on(rule))
+        let nothing = match login.at_work {
+            1.. if self.on(Rule::SeveralTurns) => SEVERAL_TURNS,
+            _ if self.on(Rule::OneTurn) => ONE_TURN,
+            _ => 0,
+        };
+        self.left(limit) <= nothing
     }
 
     /// From when the login takes turns. `None` when nobody knows.

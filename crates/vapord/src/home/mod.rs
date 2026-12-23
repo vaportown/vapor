@@ -21,6 +21,8 @@ pub(crate) mod sessions;
 pub(crate) mod usage;
 pub(crate) mod used;
 
+pub(crate) use live::sight;
+
 use crate::events_v2::Guard;
 use crate::state::DaemonState;
 use axum::{
@@ -38,6 +40,7 @@ use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Tar
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
     looks: recent::Looks,
+    sights: live::Sights,
 }
 
 impl Signal {
@@ -57,7 +60,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
     let usage = usage::read(state);
-    let models = models::read(state);
+    let (models, choices) = models::board(state);
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -70,7 +73,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         needs,
         missions,
         usage,
-        choices: models::choices_for(state, &models),
+        choices,
         models,
         recent: Vec::new(),
         live: Vec::new(),
@@ -119,9 +122,11 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             prompt,
             choice,
             from,
-            instead_of: _,
+            instead_of,
         } => match choice.target {
-            Target::Model(family) => actions::start(state, key, prompt, family, choice, from).await,
+            Target::Model(family) => {
+                actions::start(state, key, prompt, (family, choice), from, instead_of).await
+            }
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
         },
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {

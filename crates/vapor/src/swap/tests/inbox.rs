@@ -546,7 +546,7 @@ fn the_mission_reserve_blocks_automatic_turns_but_not_answers() {
 
 #[test]
 fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
-    struct ReserveOnly(AccountRecord);
+    struct ReserveOnly;
     impl PoolTransport for ReserveOnly {
         fn acquire_lease(
             &self,
@@ -562,7 +562,7 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
             Ok(Some(renewal::test_renewal(None).lease))
         }
         fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-            Ok(vec![self.0.clone()])
+            Ok(vec![])
         }
         fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
             unreachable!()
@@ -572,10 +572,8 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
         }
     }
 
-    let mut spare = codex_account("codex:a", "A", Path::new("/work"), false);
-    spare.facets.insert("mission_reserve".into(), true.into());
-    let config = RunnerConfig::new(ProviderKind::Codex, "/work");
-    let runner = PtySessionRunner::new(config, ReserveOnly(spare.clone()));
+    let runner =
+        PtySessionRunner::new(RunnerConfig::new(ProviderKind::Codex, "/work"), ReserveOnly);
     let (mut pty, _reader, written, _) = idle_handoff_client();
     pty.provider = ProviderKind::Codex;
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
@@ -583,23 +581,24 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     let router = InputRouter::new(Arc::clone(&pty.writer));
     router.set_at_limit(true);
     let mut before = availability::Snapshot::default();
-    let mut empty = runner.park_at_limit(&pty.account, false, 0, &before);
+    let (mut empty, _) = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(!empty.offer_reserve(&view, &pty, router.typing()));
 
+    let mut spare = codex_account("codex:a", "A", Path::new("/work"), false);
+    spare.facets.insert("mission_reserve".into(), true.into());
     spare.usage.as_mut().unwrap().five_hour = Some(vapor_proto::QuotaWindow {
         used: vapor_proto::BasisPoints(9_500),
         resets_at_secs: Some(18_000),
         window_secs: 18_000,
     });
     before.accounts.push(spare);
-    let mut park = runner.park_at_limit(&pty.account, false, 0, &before);
+    let (mut park, _) = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(park.offer_reserve(&view, &pty, router.typing()));
-    let mut menu = runner.park_at_limit(&pty.account, false, 0, &before);
-    let mut lost = runner.park_at_limit(&pty.account, false, 0, &before);
+    let (mut menu, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    let (mut lost, _) = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(lost.offer_reserve(&view, &pty, router.typing()));
     lost.watch.reserve = false;
     assert!(!lost.offer_reserve(&view, &pty, router.typing()));
-    let empty = AccountId("codex:empty".into());
     let mut ask = || {
         let reserve = park.reserve_enter(&view, &pty, router.typing());
         let req = AcquireLeaseRequest {
@@ -607,15 +606,13 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
             host_id: HostId("local".into()),
             provider: ProviderKind::Codex,
             tier: ModelTier::Frontier,
-            exclude_accounts: vec![empty.clone()],
+            exclude_accounts: vec![AccountId("codex:empty".into())],
             allow_cross_provider: false,
             allow_model_fallback: false,
             has_queued_images: false,
             ttl_secs: 300,
         };
-        runner
-            .acquire(req, Some((&empty, &mut before, reserve)))
-            .unwrap()
+        runner.acquire(req, Some((&mut before, reserve))).unwrap()
     };
     assert!(ask().is_none());
     router.forward(b"\x1b[I");

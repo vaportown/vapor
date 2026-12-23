@@ -4,12 +4,6 @@
 //! Resume the interrupted turn in the editor that still owns the conversation.
 
 use super::*;
-use vapor_core::order::{CLAIM_SECS, Door, Login};
-use vapor_proto::{BasisPoints, LimitKind, QuotaWindow};
-use vapor_providers::at_limit::describe;
-
-const FIVE_HOURS: u64 = 5 * 60 * 60;
-const WEEK: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy)]
 enum WaitFor {
@@ -22,32 +16,13 @@ enum WaitFor {
 #[derive(Clone)]
 pub(super) struct OwnWait {
     account: AccountId,
-    /// The limit cut off a turn, which goes on once the login has room.
-    pub(super) turn: bool,
     waiting_for: WaitFor,
     refused: u64,
-    /// The limit that the client named.
-    pub(super) limit: Option<LimitKind>,
-    /// The free resets that the session asked for since then. The worker that asks can outlive
-    /// the refusal.
-    claims: Arc<Mutex<BTreeMap<AccountId, Claim>>>,
-    /// When the client said that the limit ends.
-    ends: Option<u64>,
-    /// The same, until a later reading knows better.
     reset: Option<u64>,
     after: Option<Instant>,
     available: bool,
     blocked: bool,
     pub(super) ready_since: Option<Instant>,
-}
-
-/// A free reset that the session asked for.
-#[derive(Clone, Copy)]
-pub(super) struct Claim {
-    /// What the daemon said to it, once it did.
-    answer: Option<ClaimResetStatus>,
-    /// Another claim would do no more before this time.
-    again: u64,
 }
 
 impl OwnWait {
@@ -59,12 +34,8 @@ impl OwnWait {
     ) -> Self {
         Self {
             account: login.id.clone(),
-            turn: true,
             waiting_for: WaitFor::Usage,
             refused,
-            limit: None,
-            claims: Arc::default(),
-            ends: reset,
             // A second refusal needs a newer reading even after the displayed reset.
             reset: reset.filter(|_| failures == 0),
             after: delay(failures).map(|delay| Instant::now() + delay),
@@ -77,57 +48,6 @@ impl OwnWait {
     pub(super) fn require_recovery(&mut self) {
         self.waiting_for = WaitFor::Unavailable;
         self.reset = None;
-    }
-
-    /// The person can take the session over before the daemon answers.
-    pub(super) fn note_claim(&self, login: &AccountId, answer: Option<ClaimResetStatus>) {
-        let wait = match answer {
-            None | Some(ClaimResetStatus::Restored | ClaimResetStatus::Submitted) => CLAIM_SECS,
-            // Each question has the daemon read the login anew.
-            Some(_) => 30 * 60,
-        };
-        let again = now_secs() + wait;
-        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
-        claims.insert(login.clone(), Claim { answer, again });
-    }
-
-    /// The last claim on this login, for as long as another one would do no more.
-    pub(super) fn claim_of(&self, login: &AccountId, now: u64) -> Option<Claim> {
-        let claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
-        claims.get(login).copied().filter(|claim| now < claim.again)
-    }
-
-    /// What the daemon said to a claim on the session's own login a moment ago.
-    fn own_claim(&self, now: u64) -> Option<ClaimResetStatus> {
-        self.claim_of(&self.account, now)?.answer
-    }
-
-    /// Whether Vapor has just claimed the free reset of the session's own login.
-    pub(super) fn claimed(&self) -> bool {
-        let done = [ClaimResetStatus::Restored, ClaimResetStatus::Submitted];
-        let answer = self.own_claim(now_secs());
-        answer.is_some_and(|answer| done.contains(&answer))
-    }
-
-    /// A reading from before the refusal can show room. The limit that it is about is full.
-    pub(super) fn fill(&self, login: &mut Login, read: Option<u64>) {
-        if read.is_some_and(|at| at > self.refused) {
-            return;
-        }
-        let far = self.ends.is_some_and(|at| at > self.refused + FIVE_HOURS);
-        let (limit, window_secs) = match self.limit {
-            Some(LimitKind::Model) => (&mut login.model, WEEK),
-            Some(LimitKind::Week) => (&mut login.week, WEEK),
-            Some(LimitKind::Session) => (&mut login.five_hour, FIVE_HOURS),
-            None if far => (&mut login.week, WEEK),
-            None => return,
-        };
-        let limit = limit.get_or_insert(QuotaWindow {
-            used: BasisPoints::FULL,
-            resets_at_secs: self.ends,
-            window_secs,
-        });
-        limit.used = BasisPoints::FULL;
     }
 
     fn ready(&self, now: u64, at: Instant) -> bool {
@@ -180,8 +100,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !vapor_core::ranking::account_limit(login, now))
             || availability::reserved(login);
         let provider = login.provider;
-        let model = self.model_in(provider).map(|started| started.family);
-        let full = model.map_or_else(
+        let full = self.model_in(provider).map_or_else(
             || {
                 // Any full meter can be the one of a model that Vapor doesn't know.
                 login.usage.as_ref().is_some_and(|usage| {
@@ -189,11 +108,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .any(|w| ranking::window_limited(w, usage.observed_at_secs, now))
                 })
             },
-            |model| model_cache::room(login, model, now) != Room::Ready,
+            |model| model_cache::room(login, model.family, now) != Room::Ready,
         );
-        // A client can refuse a turn while the meter still shows one percent.
-        let model = model.map(|model| model.name().to_ascii_lowercase());
-        let full = full || !describe(login, model.as_deref(), now).has_turns(now);
         let reading = login
             .usage
             .as_ref()
@@ -216,13 +132,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         wait.available = eligible
             && !full
             && match wait.waiting_for {
-                WaitFor::Usage => {
-                    // The reading that confirms a claim has the time at which that began.
-                    let confirmed = wait.own_claim(now) == Some(ClaimResetStatus::Restored);
-                    reading.is_some_and(|at| {
-                        at <= now && (at > wait.refused || confirmed && at == wait.refused)
-                    })
-                }
+                WaitFor::Usage => reading.is_some_and(|at| at > wait.refused && at <= now),
                 WaitFor::Unavailable => false,
                 WaitFor::Restored => login.readiness == AccountReadiness::Ready,
             };
@@ -236,18 +146,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         wait.ready(now, Instant::now())
     }
 
-    /// Whether the login that the session runs on takes its turns, after it refused one.
-    pub(super) fn own_door(&self, accounts: &[AccountRecord], now: u64) -> Door {
-        let back = self.own_login_returned(accounts, now);
-        match &*self.own_wait.borrow() {
-            Some(_) if back => Door::Open,
-            Some(wait) if wait.blocked || !matches!(wait.waiting_for, WaitFor::Usage) => Door::Shut,
-            Some(wait) => Door::Refused(wait.ends),
-            // Nothing was cut off here, so nothing waits for this login.
-            None => Door::Refused(None),
-        }
-    }
-
     pub(super) fn own_ready(&self, now: Instant) -> bool {
         self.own_wait
             .borrow()
@@ -256,29 +154,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
-/// The limit that the client's refusal names. Codex names none.
-pub(super) fn named_limit(active: &LivePty) -> Option<LimitKind> {
-    if active.provider == ProviderKind::Claude && claude_limited_model(&active.screen).is_some() {
-        return Some(LimitKind::Model);
-    }
-    let lines = active.screen.visible_lines();
-    let refusal = lines
-        .iter()
-        .rev()
-        .find_map(|line| line.split_once("hit your "));
-    let (_, limit) = refusal?;
-    if limit.starts_with("weekly limit") {
-        Some(LimitKind::Week)
-    } else if limit.starts_with("session limit") || limit.starts_with("5-hour limit") {
-        Some(LimitKind::Session)
-    } else {
-        None
-    }
-}
-
 /// A timestamp printed by a client can outlive the connection to the service.
 /// Read only the refusal's rows, never an arbitrary date in a conversation.
 pub(super) fn reset_time(screen: &VtScreen, refused_at: u64) -> Option<u64> {
+    const WEEK: u64 = 7 * 24 * 60 * 60;
     if !screen.frame_complete() || !screen.drawn_since_resize() {
         return None;
     }
@@ -378,6 +257,11 @@ impl Attempts {
         self.sent.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_sent_at(&mut self, at_ms: u64) {
+        self.sent.as_mut().unwrap().at_ms = at_ms;
+    }
+
     pub(super) fn submitted(&mut self, client: &LivePty, generation: u64) {
         let now = Instant::now();
         self.sent = Some(Sent {
@@ -417,7 +301,8 @@ impl Attempts {
                 .read_fresh_usage_limit(client.last_change)
                 .is_some_and(|failure| failure.at_ms >= sent.at_ms);
             worked = matches!(reader.read_completed_turn(client.last_change),
-                CompletedTurnRead::Found(turn) if turn.at_ms >= sent.at_ms
+                CompletedTurnRead::Found(turn)
+                    if vapor_providers::completed_turn::can_follow(turn.at_ms, sent.at_ms)
                     && turn.user_prompt.as_deref() == Some(CONTINUE_PROMPT)
                     && !turn.assistant_response.trim().is_empty());
         }
@@ -540,9 +425,12 @@ impl LivePty {
         let epoch = self.screen.screen_epoch();
         let progress = self.turn_progress();
         let delay = config.pace.enter_delay;
-        if !self.handoff_allowed(host, config.answer_status_query)? {
+        let allowed = self.handoff_allowed(host, config.answer_status_query)?;
+        if allowed == Allowed::No {
             self.blocked_handoff =
                 PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+        }
+        if allowed != Allowed::Yes {
             return Ok(false);
         }
         if !self
@@ -598,9 +486,12 @@ impl LivePty {
         {
             return Ok(false);
         }
-        if !self.handoff_allowed(host, config.answer_status_query)? {
+        let allowed = self.handoff_allowed(host, config.answer_status_query)?;
+        if allowed == Allowed::No {
             self.blocked_handoff =
                 PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
+        }
+        if allowed != Allowed::Yes {
             return Ok(false);
         }
         Ok(self

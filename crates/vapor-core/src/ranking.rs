@@ -290,7 +290,7 @@ pub fn is_account_eligible(
 }
 
 /// Whether `account` could run the session if it had room.
-pub fn admits(
+pub(crate) fn admits(
     account: &AccountRecord,
     host_id: &HostId,
     exclude: &[AccountId],

@@ -6,11 +6,12 @@
 use super::super::renderer::{CLASSIC, FULLSCREEN, patience};
 use super::*;
 
-/// Claude Code 2.1.357 while it starts on a busy Mac: its note, and its answer to a hangup.
+/// Claude Code 2.1.357 while it starts: its note, and its answer to a hangup. On a busy Mac that
+/// takes a while, which a test gives in seconds.
 const STARTS: &str = r#"#!/bin/sh
 note="$CLAUDE_CONFIG_DIR/starting"
 [ -n "$CLAUDE_CODE_NO_FLICKER$CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN" ] || : > "$note"
-trap 'sleep 0.5; rm -f "$note"; exit 0' HUP
+trap 'sleep "${ENDS_AFTER:-0}"; rm -f "$note"; exit 0' HUP
 : > "$CLAUDE_CONFIG_DIR/ready"
 while :; do sleep 0.02; done
 "#;
@@ -46,16 +47,18 @@ fn starts(dir: &Path, env: &[(&str, &str)]) -> LivePty {
 
 #[test]
 fn a_client_that_ends_while_it_starts_takes_its_note_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let note = dir.path().join("starting");
-    // A login that the move passes over.
-    let mut passed_over = starts(dir.path(), &[]);
-    assert!(note.exists());
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let notes = dirs.each_ref().map(|dir| dir.path().join("starting"));
+    let clients = dirs
+        .each_ref()
+        .map(|dir| starts(dir.path(), &[("ENDS_AFTER", "0.5")]));
+    assert!(notes.iter().all(|note| note.exists()));
+    // The session's own client, once the next one is there, and a login that the move passes over.
+    let [own, mut passed_over] = clients;
+    own.end();
     passed_over.kill_and_reap();
-    assert!(!note.exists(), "the client was killed");
-    // The session's own client, once the next one is there.
-    starts(dir.path(), &[]).end();
-    eventually("the old client was killed", || !note.exists());
+    assert!(!notes[1].exists(), "the client was killed");
+    eventually("the old client was killed", || !notes[0].exists());
 }
 
 #[test]

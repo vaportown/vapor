@@ -730,7 +730,7 @@ impl Manager {
         self.workers.iter().any(|w| w.uses_folder(sessions))
     }
 
-    /// The logins to use only when nothing else has room.
+    /// The logins to use only when nothing else has room. The one that failed last comes last.
     pub fn avoid(&self) -> &[AccountId] {
         &self.trouble.logins
     }
@@ -778,6 +778,8 @@ fn weaker(wish: &Started, quality: Quality, start: &Started, allowed: &[Family])
 
 /// Only a new worker may move to another model. Check all the clients before
 /// settling for less, and leave the original request waiting if all are full.
+/// Nobody chose a smaller model that the mission doesn't list, or less effort
+/// in another client. The worker waits instead.
 pub fn available_worker(
     wish: &Started,
     quality: Quality,
@@ -812,12 +814,22 @@ pub fn available_worker(
                 .or_else(|| strength::level(level, &model.efforts));
         }
         let less = weaker(wish, quality, &start, allowed);
+        if less && other && !allowed.contains(&family) {
+            return None;
+        }
         let elsewhere = family.client() != wanted.family.client();
         Some(((less, other, rank, elsewhere), start))
     });
-    candidates
-        .min_by_key(|(order, _)| *order)
-        .map_or_else(|| wanted.clone(), |(_, start)| start)
+    if let Some((_, start)) = candidates.min_by_key(|(order, _)| *order) {
+        return start;
+    }
+    // The list can be another one since the worker was asked for.
+    match allowed.first() {
+        Some(first) if !allowed.contains(&wanted.family) => {
+            worker_start(wish, quality, *first, wanted.effort)
+        }
+        _ => wanted.clone(),
+    }
 }
 
 /// Record what the worker should ask for before a particular login's limits
@@ -2148,9 +2160,8 @@ impl<'a> Work<'a> {
         trouble.failed += 1;
         // An edit that arrived during this attempt still needs its first try.
         trouble.read = turn.read;
-        if !trouble.logins.contains(&turn.login) {
-            trouble.logins.push(turn.login.clone());
-        }
+        trouble.logins.retain(|login| *login != turn.login);
+        trouble.logins.push(turn.login.clone());
         trouble.why = why;
         if trouble.failed >= FAILURES {
             let hours = (1u64 << (trouble.failed - FAILURES).min(3)).min(6);

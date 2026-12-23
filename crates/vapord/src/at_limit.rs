@@ -4,7 +4,8 @@
 //! What only the daemon knows about each login when a session is at its limit: how many sessions
 //! work there, and the free reset that Vapor may claim or is claiming.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
@@ -58,10 +59,10 @@ impl DaemonState {
         }
     }
 
-    /// Leases a login in the order of the list at a limit. The request's own client goes first,
-    /// and Antigravity last, because one login serves all of its sessions. A login that can't
-    /// carry one more session for a while comes after the others, so that many sessions don't
-    /// crowd on one. Of several, the pool takes the one that resets first.
+    /// Leases a login of the request's own client, else of another one, and of Antigravity last,
+    /// because one login serves all of its sessions. Of those that can carry one more session
+    /// for a while, the pool takes the one that resets first. After them, each session gets
+    /// about as much as the others. So many sessions don't crowd on one login.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
@@ -75,8 +76,12 @@ impl DaemonState {
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
+            let limits = login.five_hour.iter().chain(&login.week);
+            let left = limits.map(|limit| u32::from(limit.used.remaining())).min();
+            let share = left.unwrap_or(0) / (login.at_work + 1);
+            let little = (!has_room(&login, now)).then_some(Reverse(share));
             let last = row.provider == ProviderKind::Antigravity;
-            let place = (row.provider != req.provider, !has_room(&login, now), last);
+            let place = (row.provider != req.provider, last, little);
             places.entry(place).or_default().push(row.id.clone());
         }
         places.values().find_map(|place| {
@@ -88,17 +93,21 @@ impl DaemonState {
     }
 
     /// The sessions in a turn on each login. One that has just come hasn't said what it does
-    /// yet, and it came to work.
+    /// yet, and it came to work, also when it still waits at the limit of another login.
     fn at_work(&self, leases: &[Lease]) -> BTreeMap<AccountId, u32> {
         let resting = self.with_tasks(|tasks| {
             let rests = |state| matches!(state, TaskState::Waiting | TaskState::Idle);
             let tasks = tasks.records().filter(|task| rests(task.state));
-            let sessions = tasks.filter_map(|task| task.session_id.clone());
-            sessions.collect::<BTreeSet<_>>()
+            let on = tasks.filter_map(|t| Some((t.session_id.clone()?, t.account_id.clone())));
+            on.collect::<BTreeMap<_, _>>()
         });
         let resting = resting.unwrap_or_default();
+        let rests = |lease: &Lease| {
+            let on = resting.get(&lease.session_id);
+            on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
+        };
         let mut at_work = BTreeMap::new();
-        for lease in leases.iter().filter(|l| !resting.contains(&l.session_id)) {
+        for lease in leases.iter().filter(|lease| !rests(lease)) {
             *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
         }
         at_work
@@ -195,9 +204,11 @@ mod tests {
         assert_eq!(go(6, &claude).await, ["codex:first"; 6]);
         assert_eq!(go(3, &claude).await, ["codex:next"; 3]);
         assert_eq!(go(8, &claude).await, ["codex:last"; 8]);
-        assert_eq!(go(1, &claude).await, ["antigravity:local"]);
-        let none = [claude[0], claude[1], "antigravity:local"];
-        assert_eq!(go(1, &none).await, ["codex:first"]);
+        // Then little is left everywhere, and the next one goes where its share is largest.
+        let shares = ["codex:next", "codex:next", "codex:last", "codex:first"];
+        assert_eq!(go(4, &claude).await, shares);
+        let others = [&claude[..], &shares[1..]].concat();
+        assert_eq!(go(1, &others).await, ["antigravity:local"]);
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
@@ -211,10 +222,11 @@ mod tests {
         }))
         .unwrap();
         let sessions = [
-            ("works", Some(TaskState::Working)),
-            ("starts", Some(TaskState::Launching)),
-            ("rests", Some(TaskState::Idle)),
-            ("asks", Some(TaskState::Waiting)),
+            ("works", Some((TaskState::Working, "codex:a"))),
+            ("starts", Some((TaskState::Launching, "codex:a"))),
+            ("rests", Some((TaskState::Idle, "codex:a"))),
+            ("asks", Some((TaskState::Waiting, "codex:a"))),
+            ("waited-elsewhere", Some((TaskState::Waiting, "codex:b"))),
             ("has-just-come", None),
         ];
         let lease = |(at, (id, _)): (usize, &(&str, _))| Lease {
@@ -229,9 +241,10 @@ mod tests {
         };
         let leases = sessions.iter().enumerate().map(lease).collect();
         for (id, session) in sessions {
-            let Some(session) = session else { continue };
+            let Some((does, on)) = session else { continue };
             let mut task = task(id);
-            (task.state, task.session_id) = (session, Some(SessionId(id.into())));
+            (task.state, task.session_id) = (does, Some(SessionId(id.into())));
+            task.account_id = Some(AccountId(on.into()));
             state.hold_tasks().upsert(task);
         }
         {
@@ -240,7 +253,7 @@ mod tests {
             ledger.restore_leases(leases, now);
         }
         let row = state.local_snapshot().await.accounts.remove(0);
-        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (5, 3));
+        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (6, 4));
         // Another machine doesn't hear of it.
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());

@@ -40,6 +40,7 @@ class Screen:
             self.clear()
             for y, row in enumerate(old[:rows]):
                 self.grid[y][:min(cols, len(row))] = row[:cols]
+            self.x, self.y = min(self.x, cols), min(self.y, rows - 1)
         if xp and yp:
             self.cw, self.ch = xp / cols, yp / rows
 
@@ -384,7 +385,9 @@ class Recording:
     def __init__(self, path):
         self.path, self.at, self.held = path, 0, b""
         self.screen = Screen()
-        self.changed = 0  # when a whole frame last changed the text, in nanoseconds of the clock that all parts share
+        # When a whole frame last changed the text, in nanoseconds of the clock that all parts share. The signs of sessions that work move
+        # all the time, and they don't count.
+        self.changed = 0
         self.over = None  # how the program ended
 
     def read(self, each=None):
@@ -405,6 +408,9 @@ class Recording:
         self.at += i
         return self.screen
 
+    def still(self):
+        return [re.sub("[⢣⡱⡜⢎]", "●", line) for line in self.screen.lines()]
+
     def take(self, kind, ns, data, each):
         screen = self.screen
         if kind == b"r":
@@ -417,14 +423,14 @@ class Recording:
         elif kind == b"x":
             self.over = int(data)
         elif kind == b"o":
-            before = screen.lines()
+            before = self.still()
             self.held += data
             try:
                 text, self.held = self.held.decode(), b""
             except UnicodeDecodeError as e:
                 text, self.held = self.held[:e.start].decode(), self.held[e.start:]
             ended = screen.feed(text)
-            if screen.lines() != before:
+            if self.still() != before:
                 self.changed = ns
             if ended and each:
                 each(ns, screen)
