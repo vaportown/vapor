@@ -553,6 +553,7 @@ fn a_daemon_brings_the_old_missions_over_when_it_opens_the_database() {
     // The program starts nothing before that time: no turn of the manager, and nobody else for
     // the work that goes on.
     let works = SeenSession {
+        elsewhere: None,
         doing: Doing::Working,
         turn: None,
         silent: 0,

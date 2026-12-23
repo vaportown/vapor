@@ -426,6 +426,29 @@ fn a_schedule_keeps_its_rhythm_through_checks_and_pauses() {
 }
 
 #[test]
+fn closing_panes_and_late_reports_do_not_restart_the_archive_week() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let archived = db
+        .set_mission(HOST, id, MissionAct::Archive, NOW + 60)
+        .unwrap();
+    assert_eq!(archived.updated, NOW + 60);
+    assert!(db.step_mission(HOST, &step(&archived), NOW + 90).unwrap());
+    let report = line(Author::Worker, EntryKind::Result, "Finished.");
+    db.add_to_mission(id, &report, NOW + 120).unwrap();
+    let after = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(after.updated, archived.updated);
+    assert!(after.revision > archived.revision);
+    db.set_mission(HOST, id, MissionAct::Pause, NOW + 150)
+        .unwrap();
+    let again = db
+        .set_mission(HOST, id, MissionAct::Archive, NOW + 180)
+        .unwrap();
+    assert_eq!(again.updated, NOW + 180);
+}
+
+#[test]
 fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     let db = store();
     let mission = start(&db, "a");
@@ -521,8 +544,20 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     }
     assert_eq!(claim(), None);
     set(MissionAct::Resume);
+    let delivery = |session: &str, key: &str| db.mission_delivery(session, key, NOW).unwrap();
+    assert_eq!(delivery("worker", &key), Delivery::Unconfirmed);
     assert_eq!(claim(), Some((key.clone(), put.text.into())));
+    assert_eq!(delivery("worker", &key), Delivery::Claimed);
+    let expired = NOW + crate::landings::INBOX_CLAIM_SECS;
+    assert_eq!(
+        db.mission_delivery("worker", &key, expired).unwrap(),
+        Delivery::Unconfirmed
+    );
     assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+    assert_eq!(delivery("worker", &key), Delivery::Delivered);
+    assert_eq!(delivery("other", &key), Delivery::Unconfirmed);
+    assert_eq!(delivery("worker", &next), Delivery::Unconfirmed);
+    assert_eq!(delivery("worker", "msg/1"), Delivery::Unconfirmed);
     assert_eq!(claim(), None);
 
     // An archive can close the worker and move the words to its next prompt.
@@ -713,10 +748,9 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     .unwrap();
 
     assert!(db.managed_mission(&owner.id).is_err());
-    assert_eq!(
-        db.other_mission_managers(&neighbor).unwrap(),
-        [working.manager]
-    );
+    let others = db.other_mission_managers(&neighbor).unwrap();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0].manager, working.manager);
     let elsewhere = Edit {
         folder: Some("/src/elsewhere".into()),
         ..Edit::default()
@@ -724,7 +758,10 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     let moved = db
         .edit_mission(&neighbor.id, &elsewhere, Author::Person, None, NOW)
         .unwrap();
-    assert!(db.other_mission_managers(&moved).unwrap().is_empty());
+    // Only the daemon knows where each worker actually runs.
+    let others = db.other_mission_managers(&moved).unwrap();
+    assert_eq!(others[0].folder, owner.folder);
+    assert_eq!(others[0].manager, working.manager);
 }
 
 #[test]
@@ -747,7 +784,7 @@ fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
     );
     assert_eq!(db.list_missions(None, 1).unwrap().len(), 2);
     assert_eq!(db.managed_mission(&good.id).unwrap().unwrap().mission, good);
-    assert_eq!(db.other_mission_managers(&good).unwrap(), [""]);
+    assert_eq!(db.other_mission_managers(&good).unwrap()[0].manager, "");
     db.read_missions(|conn| {
         let rows = conn.query(
             "SELECT hex(manager) FROM missions WHERE id=?1",

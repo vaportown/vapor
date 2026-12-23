@@ -30,7 +30,7 @@ const SHORT: usize = 6;
 const START: usize = 2;
 /// Rows of what the agent said last, in the preview of a request that came without a reason.
 const WHY: usize = 6;
-/// In a wide pane, a title has a mark before it. What belongs to it begins where its words do.
+/// The mark before a request title and the space after it.
 const INDENT: u16 = 2;
 /// Cells for the wait at the right end of a title. They are the same for a long and a short one,
 /// so that no row changes while the person reads.
@@ -243,7 +243,7 @@ fn thumbs(cx: &Cx) -> bool {
     cx.narrow() && cx.room.is_none()
 }
 
-/// How far in everything stands that belongs to a title.
+/// In a column the answers line up with the title. In a small pane they use the full width.
 fn indent(cx: &Cx) -> u16 {
     if cx.room.is_some() { INDENT } else { 0 }
 }
@@ -365,20 +365,22 @@ fn waits(need: &Need, brief: bool, cx: &Cx) -> Vec<Piece> {
 /// Whether there is only room for how long. A title matters more than who waits, and in a
 /// column all of them have the same at the right end.
 fn brief<'a>(needs: impl IntoIterator<Item = &'a Need>, cx: &Cx) -> bool {
+    // The title has the full row, including any indent taken out by `under`.
+    let width = usize::from(cx.width) + usize::from(indent(cx));
     let over = |need: &Need| {
         let right = waits(need, false, cx);
         let right: usize = right.iter().map(Piece::width).sum();
-        need.from.width() + 2 + right > usize::from(cx.width)
+        usize::from(INDENT) + need.from.width() + 2 + right > width
     };
-    thumbs(cx) || cx.room.is_some() && needs.into_iter().any(over)
+    thumbs(cx) || needs.into_iter().any(over)
 }
 
 fn title(need: &Need, name: &str, brief: bool, cx: &Cx) -> Line {
-    let mut left = vec![Piece::new(Tone::Title, name)];
-    if cx.room.is_some() {
-        let mark = Piece::state(SessionState::NeedsYou);
-        left.splice(0..0, [mark, Piece::new(Tone::Text, " ")]);
-    }
+    let left = vec![
+        Piece::state(SessionState::NeedsYou),
+        Piece::new(Tone::Text, " "),
+        Piece::new(Tone::Title, name),
+    ];
     Line {
         tap: Some(item(need)),
         asks: true,
