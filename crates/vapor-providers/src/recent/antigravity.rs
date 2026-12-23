@@ -3,7 +3,7 @@
 
 //! Antigravity writes a row for each step, and the results of a step's calls right after it.
 
-use super::{Shelf, came_back, edited, printed};
+use super::{Shelf, came_back, edited, printed, whole};
 use crate::completed_turn::agy_step_text;
 use serde_json::Value;
 use vapor_proto::home::{LineKind, Moment, MomentKind};
@@ -38,28 +38,23 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
 
 fn call(shelf: &mut Shelf, id: &str, call: &Value) {
     let args = &call["args"];
-    let path = shelf.file(&words(&args["Path"]));
+    let text = |key: &str| args[key].as_str().unwrap_or_default();
+    let path = shelf.file(text("Path"));
     match call["name"].as_str().unwrap_or_default() {
-        "run_command" => shelf.add(id, MomentKind::Ran, &words(&args["CommandLine"])),
+        "run_command" => shelf.add(id, MomentKind::Ran, text("CommandLine")),
         "read_file" => shelf.add(id, MomentKind::Read, &path),
         "edit_file" => {
+            // One edit has no list around it.
             let one = std::slice::from_ref(args);
             let edits = args["Edits"].as_array().map_or(one, |edits| &edits[..]);
-            let edits = edits
-                .iter()
-                .map(|edit| [&edit["Target"], &edit["Replacement"]]);
-            let edits: Vec<_> = edits.map(|edit| edit.map(words)).collect();
             let entry = shelf.add(id, MomentKind::Edited, &path);
-            let lines = edits.iter().flat_map(|[old, new]| replaced(old, new));
-            edited(&mut entry.moment, lines);
+            edited(&mut entry.moment, edits.iter().flat_map(replaced));
             entry.open = true;
             entry
         }
         "write_file" => {
-            let content = words(&args["Content"]);
             let entry = shelf.add(id, MomentKind::Edited, &path);
-            let lines = content.lines().map(|line| (LineKind::Added, line));
-            edited(&mut entry.moment, lines);
+            edited(&mut entry.moment, whole(LineKind::Added, &args["Content"]));
             // Nothing says how many lines the file had before.
             if args["Overwrite"] == true {
                 (entry.moment.added, entry.moment.removed) = (None, None);
@@ -71,17 +66,12 @@ fn call(shelf: &mut Shelf, id: &str, call: &Value) {
     };
 }
 
-/// The shorter one of the two records keeps each argument as JSON inside a string.
-fn words(arg: &Value) -> String {
-    let text = arg.as_str().unwrap_or_default();
-    serde_json::from_str(text).unwrap_or_else(|_| text.to_owned())
-}
-
 /// The lines that went and came, without the ones that both texts begin and end with. An agent
 /// repeats those to say where the edit belongs.
-fn replaced<'a>(old: &'a str, new: &'a str) -> Vec<(LineKind, &'a str)> {
-    let mut old: Vec<_> = old.lines().collect();
-    let mut new: Vec<_> = new.lines().collect();
+fn replaced(edit: &Value) -> Vec<(LineKind, &str)> {
+    let lines = |key: &str| edit[key].as_str().unwrap_or_default().lines();
+    let mut old: Vec<_> = lines("Target").collect();
+    let mut new: Vec<_> = lines("Replacement").collect();
     let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
     old.drain(..same);
     new.drain(..same);

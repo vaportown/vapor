@@ -49,11 +49,8 @@ impl Record {
             ProviderKind::Claude => claude::take,
             ProviderKind::Codex => codex::take,
             ProviderKind::Antigravity => {
-                // The usual file shortens long texts. The one beside it doesn't.
-                let full = path.with_file_name("transcript_full.jsonl");
-                if full.is_file() {
-                    path = full;
-                }
+                // This one shortens long texts. The one beside it doesn't.
+                path.set_file_name("transcript_full.jsonl");
                 antigravity::take
             }
         };
@@ -100,11 +97,6 @@ struct Entry {
 }
 
 impl Shelf {
-    fn at(&self, call: &str) -> Option<usize> {
-        let same = |entry: &Entry| !call.is_empty() && entry.call == call;
-        self.entries.iter().rposition(same)
-    }
-
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
         self.entries.push_back(Entry {
@@ -125,10 +117,10 @@ impl Shelf {
 
     /// The moment whose result came.
     fn result(&mut self, call: &str) -> Option<&mut Moment> {
-        let at = self.at(call)?;
-        self.changed = true;
-        self.entries[at].open = false;
-        Some(&mut self.entries[at].moment)
+        let its = |entry: &&mut Entry| !call.is_empty() && entry.call == call;
+        let entry = self.entries.iter_mut().rev().find(its)?;
+        (self.changed, entry.open) = (true, false);
+        Some(&mut entry.moment)
     }
 
     /// What the person or the agent wrote. Vapor types into sessions, too, and that is neither.
