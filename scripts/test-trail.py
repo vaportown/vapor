@@ -29,7 +29,10 @@ def request(sock, method, path, body=None, expected=200):
     connection = UnixHTTP(sock)
     try:
         data = None if body is None else json.dumps(body)
-        connection.request(method, path, body=data, headers={"Content-Type": "application/json"})
+        # The daemon keeps the person's token beside its state.
+        token = (Path(sock).parent / "local-token").read_text()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        connection.request(method, path, body=data, headers=headers)
         response = connection.getresponse()
         raw = response.read()
         assert response.status == expected, (path, response.status, raw)

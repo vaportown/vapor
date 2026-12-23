@@ -37,7 +37,10 @@ def request(sock, method, path, payload=None):
     connection.sock.connect(str(sock))
     try:
         body = json.dumps(payload) if payload is not None else None
-        connection.request(method, path, body, {"Content-Type": "application/json"})
+        # The daemon keeps the person's token beside its state.
+        token = (Path(sock).parent / "local-token").read_text()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        connection.request(method, path, body, headers)
         response = connection.getresponse()
         data = response.read()
         assert response.status == 200, (response.status, data)
