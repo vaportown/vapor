@@ -5,16 +5,17 @@
 //! session, and nothing brings them back unless the person turned recovery on.
 //!
 //! A session that is lost gets a mark, the time when its wrapper began, unless the recovery has
-//! saved it. The mark goes when there is nothing left to ask: the session is open again, it
-//! ended alone, the person closed it or dismissed the item, or its mission brings it back.
+//! saved it. A refusal from Rex marks the session with the reason instead. The mark goes
+//! when the session opens, ends alone, or the person closes it or dismisses the item.
 
 use super::{No, actions};
 use crate::state::DaemonState;
 use crate::{claude_login, rex_link};
+use std::collections::{BTreeMap, BTreeSet};
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::home::Given;
 use vapor_proto::missions::mission_of;
-use vapor_proto::{LOST_FACET, TaskRecord};
+use vapor_proto::{LOST_FACET, SessionId, TaskRecord};
 use vapor_providers::rex_recovery::{Recovery, reference};
 
 const KEY: &str = "rex/ended-sessions";
@@ -25,8 +26,86 @@ pub(crate) const BEGAN: &str = "began";
 /// When Rex goes down, its sessions may end this many seconds before the link says so.
 const ENDING: u64 = 10;
 
-/// The sessions that the item names. Absent when the daemon has yet to compare it with them.
-pub(crate) type Named = tokio::sync::Mutex<Option<Vec<String>>>;
+/// A refusal proves the run still needs a pane, even if Rex itself never restarted.
+const REASON: &str = "reason";
+pub(crate) const RETRY: &str = "vapor.reopen_if_refused";
+
+/// The daemon may restart after saving the opening key and before Rex answers.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Retry {
+    session: SessionId,
+    block: String,
+    window: Option<String>,
+    lost: serde_json::Map<String, serde_json::Value>,
+}
+
+pub(crate) fn remember(task: &TaskRecord, next: &mut TaskRecord) {
+    next.facets.remove(RETRY);
+    if mission_of(task).is_none()
+        && let Some(lost) = task.facets.get(LOST_FACET).and_then(|f| f.as_object())
+        && let Some(block) = actions::lost_pane(task)
+        && let Some(session) = &task.session_id
+    {
+        let retry = Retry {
+            session: session.clone(),
+            block: block.into(),
+            window: task.rex_window.clone(),
+            lost: lost.clone(),
+        };
+        next.facets.insert(RETRY.into(), serde_json::json!(retry));
+    }
+}
+
+pub(crate) fn refused(task: &mut TaskRecord, reason: &str) -> bool {
+    let Some(saved) = task.facets.remove(RETRY) else {
+        return false;
+    };
+    let Ok(mut retry) = serde_json::from_value::<Retry>(saved) else {
+        return false;
+    };
+    retry.lost.remove("rex_recovery");
+    retry.lost.insert(REASON.into(), reason.into());
+    task.facets.insert(LOST_FACET.into(), retry.lost.into());
+    task.session_id = Some(retry.session);
+    task.rex_block = Some(retry.block);
+    task.rex_window = retry.window;
+    true
+}
+
+/// Keep a missing folder out of the session record. The person can put it back and retry
+/// with the original checkpoint.
+#[derive(Default)]
+pub(crate) struct Item {
+    named: Option<BTreeMap<SessionId, String>>,
+    waiting: BTreeMap<SessionId, String>,
+}
+
+pub(crate) type Named = tokio::sync::Mutex<Item>;
+
+impl Item {
+    pub(crate) fn waiting(&self, task: &TaskRecord) -> bool {
+        task.session_id
+            .as_ref()
+            .is_some_and(|id| self.waiting.contains_key(id))
+            && task
+                .facets
+                .get(LOST_FACET)
+                .is_some_and(|lost| lost["rex_recovery"] == true)
+    }
+
+    pub(crate) fn wait(&mut self, run: SessionId, reason: String) {
+        self.waiting.insert(run, reason);
+    }
+}
+
+pub(crate) fn folder(state: &DaemonState, cwd: &str) -> Result<(), No> {
+    actions::exists(cwd).map(|_| ()).map_err(|mut no| {
+        if let Ok(path) = std::path::Path::new(cwd).strip_prefix(state.effective_home_dir()) {
+            no.1 = format!("There is no folder ~/{}.", path.display());
+        }
+        no
+    })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum End {
@@ -56,7 +135,11 @@ fn mark(task: &TaskRecord) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn marked(task: &TaskRecord) -> bool {
-    mark(task).is_some()
+    mark(task).is_some() || reason(task).is_some()
+}
+
+fn reason(task: &TaskRecord) -> Option<&str> {
+    task.facets.get(LOST_FACET)?[REASON].as_str()
 }
 
 /// Takes the mark away, so no item names the session again.
@@ -65,58 +148,97 @@ pub(crate) fn forget(task: &mut TaskRecord) {
         && let Some(lost) = lost.as_object_mut()
     {
         lost.remove(BEGAN);
+        lost.remove(REASON);
+        lost.remove("rex_recovery");
     }
 }
 
-fn all_marked(state: &DaemonState) -> Vec<TaskRecord> {
-    let here = |task: &&TaskRecord| task.host_id.as_ref() == Some(state.host_id()) && marked(task);
+async fn forget_run(state: &DaemonState, task: &TaskRecord) {
+    state
+        .change_session(&task.id, |current| {
+            if current.session_id == task.session_id {
+                forget(current);
+            }
+        })
+        .await;
+}
+
+fn all_marked(state: &DaemonState, item: &Item) -> Vec<TaskRecord> {
+    let here = |task: &&TaskRecord| {
+        task.host_id.as_ref() == Some(state.host_id()) && (marked(task) || item.waiting(task))
+    };
     let found = state.with_tasks(|tasks| tasks.records().filter(here).cloned().collect());
     found.unwrap_or_default()
 }
 
 /// The sessions to offer. Every other one loses its mark, or waits for the next look. Absent
 /// while Rex isn't there.
-async fn offered(state: &DaemonState) -> Option<Vec<String>> {
+async fn offered(state: &DaemonState, item: &mut Item) -> Option<BTreeMap<SessionId, String>> {
     let started = rex_link::started(state)?;
-    let lost = all_marked(state);
+    let lost = all_marked(state, item);
     let files = Recovery::new(&state.effective_home_dir());
     let on = move || files.settings().is_some();
     let recovers = !lost.is_empty() && crate::blocking::run(on).await.ok()?;
-    let mut offered = Vec::new();
+    let mut offered = BTreeMap::new();
     for task in lost {
-        let Some((began, at)) = mark(&task) else {
+        let Some(run) = &task.session_id else {
             continue;
         };
-        let reopens = !recovers
+        let failure = item
+            .waiting
+            .get(run)
+            .map(String::as_str)
+            .or_else(|| reason(&task));
+        let reopens = (failure.is_some() || !recovers)
             && mission_of(&task).is_none()
             && actions::lost_pane(&task).is_some()
             && actions::conversation(&task).is_some()
             && actions::successor(state, &task).is_none();
-        match end(began, at, started, DaemonState::now_secs()) {
-            End::WithRex if reopens => offered.push(task.id),
-            End::Unsure if reopens => {}
-            _ => state.change_session(&task.id, forget).await,
+        let ended = mark(&task).map(|(began, at)| end(began, at, started, DaemonState::now_secs()));
+        if reopens && (failure.is_some() || ended == Some(End::WithRex)) {
+            offered.insert(run.clone(), failure.unwrap_or_default().to_owned());
+        } else if !reopens || ended != Some(End::Unsure) {
+            forget_run(state, &task).await;
         }
     }
+    item.waiting.retain(|run, _| offered.contains_key(run));
     Some(offered)
 }
 
 /// Opens the item, changes its number, or takes it away.
 pub(crate) async fn look(state: &DaemonState) {
     // An answer holds this until every session is open.
-    let Ok(mut named) = state.ended_with_rex().try_lock() else {
+    let Ok(mut item) = state.ended_with_rex().try_lock() else {
         return;
     };
-    let Some(offered) = offered(state).await else {
+    let Some(offered) = offered(state, &mut item).await else {
         return;
     };
-    if named.as_ref() == Some(&offered) {
+    if item.named.as_ref() == Some(&offered) {
         return;
     }
-    let next = (!offered.is_empty()).then(|| content(offered.len()));
+    let next = (!offered.is_empty()).then(|| {
+        let mut next = content(offered.len());
+        let reasons: BTreeSet<_> = offered
+            .values()
+            .map(String::as_str)
+            .filter(|why| !why.is_empty())
+            .collect();
+        if !reasons.is_empty() {
+            let words = reasons.into_iter().collect::<Vec<_>>().join("\n");
+            next.body = Some(
+                words
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .take(vapor_notify::record::MAX_BODY)
+                    .collect(),
+            );
+        }
+        next
+    });
     let state = state.clone();
     let write = move || {
-        let title = next.as_ref().map(|next| next.title.clone());
+        let expected = next.clone();
         match next {
             Some(next) => claude_login::tell(&state, KEY, next),
             None => claude_login::settle(&state, KEY),
@@ -126,11 +248,11 @@ pub(crate) async fn look(state: &DaemonState) {
             .ok()?
             .unresolved_notification(KEY)
             .ok()?;
-        Some(there.map(|there| there.content.title) == title)
+        Some(there.map(|there| there.content) == expected)
     };
     let saved = crate::blocking::run(write).await.ok().flatten();
     // Otherwise the next look tries again.
-    *named = (saved == Some(true)).then_some(offered);
+    item.named = (saved == Some(true)).then_some(offered);
 }
 
 fn content(count: usize) -> Content {
@@ -181,25 +303,28 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     crate::spawn_background(async move {
         let mut last = state.ended_with_rex().lock().await;
         // This makes the next look compare the item with what is left.
-        let named = match last.take() {
+        let named = match last.named.take() {
             Some(named) => Some(named),
             // The daemon has started since the item came.
-            None => offered(&state).await,
+            None => offered(&state, &mut last).await,
         };
-        for task in all_marked(&state) {
-            let other = |named: &Vec<_>| !named.contains(&task.id);
-            if named.as_ref().is_some_and(other) {
+        for task in all_marked(&state, &last) {
+            let Some(run) = &task.session_id else {
+                continue;
+            };
+            if named.as_ref().is_some_and(|list| !list.contains_key(run)) {
                 continue;
             }
-            if reopen && let Some(run) = &task.session_id {
+            last.waiting.remove(run);
+            if reopen {
                 // The key that the recovery uses for this run. Whoever comes second opens nothing.
                 let key = reference(run);
                 if let Err(no) = actions::reopen(&state, &task.id, &key, None).await {
-                    eprintln!("vapord: session {} didn't open again: {}", task.id, no.1);
+                    last.wait(run.clone(), no.1);
                     continue;
                 }
             }
-            state.change_session(&task.id, forget).await;
+            forget_run(&state, &task).await;
         }
     });
 }

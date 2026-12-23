@@ -337,8 +337,10 @@ impl DaemonState {
     }
 
     pub(super) fn recover_lost_sessions(&self) -> Option<tokio::task::JoinHandle<()>> {
-        let lost =
-            |task: &&TaskRecord| task.host_id.as_ref() == Some(self.host_id()) && pending(task);
+        let item = self.ended_with_rex().try_lock().ok()?;
+        let lost = |task: &&TaskRecord| {
+            task.host_id.as_ref() == Some(self.host_id()) && pending(task) && !item.waiting(task)
+        };
         let lost = self.with_tasks(|tasks| {
             let lost = tasks.records().filter(lost);
             lost.map(|task| task.id.clone()).collect::<Vec<_>>()
@@ -390,10 +392,14 @@ impl DaemonState {
                 let key = reference(&run.session);
                 let prompt = goes_on.then(|| CONTINUE_PROMPT.to_owned());
                 if let Err(no) = actions::reopen(self, id, &key, prompt).await {
-                    eprintln!(
-                        "vapord: session {id} is lost, and didn't open again: {}",
-                        no.1
-                    );
+                    if actions::exists(&task.cwd).is_err() {
+                        self.ended_with_rex().lock().await.wait(run.session, no.1);
+                    } else {
+                        eprintln!(
+                            "vapord: session {id} is lost, and didn't open again: {}",
+                            no.1
+                        );
+                    }
                 }
             }
             _ => {}
@@ -694,5 +700,87 @@ mod tests {
         });
         let task = state.get_task("original").unwrap();
         assert_eq!(task.facets[RESUME_FACET], resume);
+    }
+
+    // [sessions.reopen] Recovery hands a refused session back to the person.
+    #[tokio::test]
+    async fn a_lost_session_that_rex_refuses_to_open_is_not_forgotten() {
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let shell = seen(&server("local", "first"), Some(true));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        let run = lose(&state);
+        let mut tries = 0;
+        let rex = fake.serve(groups(), move |ask| {
+            tries += usize::from(ask["run"] == "open");
+            if ask["run"] == "open" && tries == 1 {
+                // The group has as many tabs as Rex takes.
+                return Some(json!({"no": "too many windows code=conflict status=409"}));
+            }
+            willing(ask)
+        });
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        state.reload_tasks();
+        assert!(state.recover_lost_sessions().is_none());
+        crate::home::needs::lost::look(&state).await;
+        let task = state.get_task("original").unwrap();
+        assert!(task.facets[LOST_FACET].get("rex_recovery").is_none());
+        assert_eq!(task.session_id.as_ref(), Some(&run.session));
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+        let needs = crate::home::needs::read(&state);
+        assert_eq!(needs.len(), 1);
+        assert!(needs[0].text.starts_with("1 session ended with Rex.\n"));
+        actions::reopen(&state, "original", &reference(&run.session), None)
+            .await
+            .unwrap();
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 2);
+        let task = state.get_task("original").unwrap();
+        assert_eq!(task.facets[RESUME_FACET]["options"], json!(run.options));
+        assert!(task.facets[RESUME_FACET].get("prompt").is_none());
+    }
+
+    // [sessions.reopen] Keep the checkpoint until the person can restore the folder.
+    #[tokio::test]
+    async fn a_missing_folder_leaves_recovery_to_the_item() {
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let shell = seen(&server("local", "first"), Some(true));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        let mut run = lose(&state);
+        let home = state.effective_home_dir();
+        let folder = home.join("code/shop-fix");
+        run.cwd = folder.to_string_lossy().into_owned();
+        Recovery::new(&home).save(&run).unwrap();
+        let mut task = state.get_task("original").unwrap();
+        task.cwd.clone_from(&run.cwd);
+        state.hold_tasks().upsert(task);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        let before = state.get_task("original").unwrap();
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        crate::home::needs::lost::look(&state).await;
+        let needs = crate::home::needs::read(&state);
+        assert_eq!(needs.len(), 1);
+        assert_eq!(
+            needs[0].text,
+            "1 session ended with Rex.\nThere is no folder ~/code/shop-fix."
+        );
+        assert_eq!(state.get_task("original").unwrap(), before);
+        assert_eq!(state.saved_run(&before).await.as_ref(), Some(&run));
+        std::fs::create_dir_all(folder).unwrap();
+        assert!(state.recover_lost_sessions().is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        let answer = vapor_proto::home::Given::One("approve".into());
+        crate::home::needs::answer(&state, needs[0].id.clone(), needs[0].seen.clone(), answer)
+            .await
+            .unwrap();
+        let mut events = state.subscribe();
+        while state.get_task("original").unwrap().rex_block.as_deref() != Some("b-new") {
+            events.recv().await.unwrap();
+        }
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
     }
 }
