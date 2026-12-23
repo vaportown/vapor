@@ -292,8 +292,6 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         "history-auto-summaries-v1",
         "history-auto-summaries-v2",
         "routing-review-v1",
-        vapor_proto::rex_grid::FEATURE,
-        vapor_proto::rex_grid::MOVE_FEATURE,
         "paired-session-decisions-v1",
         vapor_proto::dispatch::MODEL_SELECTION_FEATURE,
         "confirmed-session-archive",
