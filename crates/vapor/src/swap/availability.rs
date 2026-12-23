@@ -161,6 +161,11 @@ impl Snapshot {
         })
     }
 
+    /// The logins as they are once a lease is there. One can have joined meanwhile.
+    pub(super) fn again(&self, transport: &impl PoolTransport) -> Result<Self, String> {
+        Self::read(transport, None, self.same_client, None)
+    }
+
     // Run on the selection worker, after waiting for the pool.
     fn refresh_switching(&mut self, reader: Option<&settings::Reader>) {
         self.own_only = reader.is_some_and(|reader| {
