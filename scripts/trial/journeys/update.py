@@ -277,7 +277,8 @@ def questions(home):
     screen.sees("Which side?", "hinge left")
     screen.tap("hinge left")
     screen.misses("Which side?")
-    typed = until(lambda: prompts(home, hanger)[1:], "the session that doesn't wait didn't hear of its answer")[0]
+    # Right after an update that took 11 to 15 seconds on every machine.
+    typed = until(lambda: prompts(home, hanger)[1:], "the session that doesn't wait didn't hear of its answer", 45)[0]
     home.check("Which side?" in typed and "hinge left" in typed, f"the session got: {typed}")
     screen.sees("Which size?")
     until(lambda: not me.feed()["needs"], "a question whose time is over stays in the queue", within=max(1, end - time.time()) + 40)

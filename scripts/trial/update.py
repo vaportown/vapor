@@ -206,7 +206,7 @@ print(json.dumps(answer))'
         if comes(lambda: "Add the key" in screen.text(), 2):
             time.sleep(0.6)  # A new row takes no tap for 400 ms.
             # A session above it may have “No usage left”.
-            rows = [line for line in screen.text().splitlines() if "No" in line]
+            rows = [line for line in screen.rows() if "No" in line]
             screen.tap("No", row=next(row for row, line in enumerate(rows) if "Add the key" in line))
             screen.misses("Add the key")
         return screen
