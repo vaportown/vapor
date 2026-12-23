@@ -1241,6 +1241,57 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
     false
 }
 
+/// First timestamp of an actual reply in the active writer. Exclude copied
+/// history, the wrapper's own prompt, and synthetic refusals.
+pub fn first_answer_ms(
+    provider: vapor_proto::ProviderKind,
+    tail: &str,
+    since_ms: u64,
+) -> Option<u64> {
+    use vapor_proto::ProviderKind;
+    let words = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    tail.split_terminator('\n').find_map(|line| {
+        let row = serde_json::from_str::<Value>(line).ok()?;
+        let at = record_ms(match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        })?;
+        if at < since_ms {
+            return None;
+        }
+        let message = &row["message"];
+        let item = &row["payload"];
+        let answered = match provider {
+            ProviderKind::Claude => {
+                row["type"] == "assistant"
+                    && row["isSidechain"] != true
+                    && !claude_failed(&row)
+                    && message["model"] != "<synthetic>"
+                    && message["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p["type"] == "text" && words(&p["text"]))
+                    })
+            }
+            ProviderKind::Codex => match row["type"].as_str() {
+                Some("response_item") => {
+                    item["type"] == "message"
+                        && item["role"] == "assistant"
+                        && item["content"].as_array().is_some_and(|parts| {
+                            parts
+                                .iter()
+                                .any(|p| p["type"] == "output_text" && words(&p["text"]))
+                        })
+                }
+                Some("event_msg") => item["type"] == "agent_message" && words(&item["message"]),
+                _ => false,
+            },
+            ProviderKind::Antigravity => matches!(agy_handoff_step(&row), Some(AgyStep::Answer)),
+        };
+        answered.then_some(at)
+    })
+}
+
 /// What a replacement recorded after a handoff. A log header or a
 /// working indicator alone cannot establish that the request ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
