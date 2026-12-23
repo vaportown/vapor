@@ -4568,6 +4568,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     suppressed_limit_epoch = Some(screen_epoch);
                     continue;
                 }
+                // The seal belongs to what the window has read. From an earlier look, a message
+                // that came between the two would wait twice.
+                let source_revision = (window.as_ref())
+                    .map(|w| w.revision().clone())
+                    .or(source_revision);
+                let source_watermark = source_revision.as_ref().map(|r| r.watermark.clone());
                 let turn = window.as_ref().and_then(|w| w.for_automation());
                 let unknown_start = active.provider != ProviderKind::Antigravity
                     && active_conversation.is_some()

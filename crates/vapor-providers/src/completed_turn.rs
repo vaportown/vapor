@@ -375,6 +375,7 @@ pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
 /// file and names the request.
 pub struct TurnTail {
     provider: ProviderKind,
+    revision: crate::stage::TranscriptRevision,
     records: String,
     start_known: bool,
     clipped_codex: Option<crate::stage::TranscriptRevision>,
@@ -382,6 +383,12 @@ pub struct TurnTail {
 }
 
 impl TurnTail {
+    /// The state of the file that all of this was read from. Whoever counts on from here has
+    /// to begin at its end.
+    pub fn revision(&self) -> &crate::stage::TranscriptRevision {
+        &self.revision
+    }
+
     /// Inspect the latest records for a refusal or progress after it.
     pub fn records(&self) -> &str {
         &self.records
@@ -488,9 +495,11 @@ pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<T
 fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
     if provider != ProviderKind::Codex {
+        let (records, revision) = follow::read_at(provider, path, false)?;
         return Ok(TurnTail {
             provider,
-            records: follow::read(provider, path, false)?,
+            revision,
+            records,
             start_known: true,
             clipped_codex: None,
             local: std::sync::OnceLock::new(),
@@ -508,6 +517,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
         }
         Ok(TurnTail {
             provider,
+            revision: original.clone(),
             records,
             start_known,
             // Keep the same validation when the second read happened
@@ -621,6 +631,40 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// Claude Code can write between two looks at its file. The next client gets each message
+    /// once, so the seal has to be of the state that the window has read.
+    #[test]
+    fn a_message_that_came_between_two_looks_waits_once() {
+        use crate::stage::TranscriptRevision;
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let queued = |text: &str| {
+            let row = json!({"type": "queue-operation", "operation": "enqueue", "content": text});
+            format!("{row}\n")
+        };
+        let add = |rows: &str| {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(rows.as_bytes()).unwrap();
+        };
+        let asked = json!({"type": "user", "message": {"role": "user", "content": "Build it."}});
+        fs::write(&path, format!("{asked}\n{}", queued("One"))).unwrap();
+        let earlier = TranscriptRevision::read(&path).unwrap();
+        add(&queued("Two"));
+        let window = read_limit_tail(ProviderKind::Claude, &path).unwrap();
+        add(&queued("Three"));
+        let left = |look: &TranscriptRevision| -> Vec<String> {
+            (look
+                .for_switch()
+                .waiting(&window.waiting(), None)
+                .into_iter())
+            .map(|message| message.text)
+            .collect()
+        };
+        assert_eq!(left(&earlier), ["One", "Two", "Two", "Three"]);
+        assert_eq!(left(window.revision()), ["One", "Two", "Three"]);
     }
 
     fn assert_form_context(turns: &[PublicTurn]) {
