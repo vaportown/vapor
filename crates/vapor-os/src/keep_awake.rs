@@ -7,9 +7,6 @@
 
 use std::io;
 
-/// The platforms where the old terminal screen has its own switch for this.
-pub const TERMINAL_CONTROL: bool = cfg!(any(target_os = "linux", windows));
-
 pub struct IdleInhibitor(platform::Guard);
 
 impl IdleInhibitor {

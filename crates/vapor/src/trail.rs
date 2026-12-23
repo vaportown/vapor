@@ -407,7 +407,20 @@ impl Observation {
 /// unavailable. Only a file identity survives between observations.
 #[derive(Default)]
 pub(crate) struct MetadataIndex {
-    last: Option<(std::path::PathBuf, vapor_os::import_file::FileVersion)>,
+    last: Option<(std::path::PathBuf, FileVersion)>,
+}
+
+/// Device and inode, size, and the time of the last change. A file that has the same ones
+/// as before still has the same bytes.
+type FileVersion = ((u64, u64), u64, Option<(i64, i64)>);
+
+/// The version of a regular file of at most 128 MiB that no link below the profile leads to.
+fn file_version(profile: &std::path::Path, path: &std::path::Path) -> Option<FileVersion> {
+    use vapor_os::private_file::{file_change_time, file_identity, open_regular_below};
+    let file = open_regular_below(profile, path.strip_prefix(profile).ok()?).ok()?;
+    let meta = file.metadata().ok()?;
+    let version = (file_identity(&meta)?, meta.len(), file_change_time(&meta));
+    (meta.len() <= 128 * 1024 * 1024).then_some(version)
 }
 
 impl MetadataIndex {
@@ -455,7 +468,7 @@ impl MetadataIndex {
         {
             return None;
         }
-        let Ok(version) = vapor_os::import_file::file_version(&path, 128 * 1024 * 1024) else {
+        let Some(version) = file_version(&profile, &path) else {
             return Some(id);
         };
         if self
@@ -1120,6 +1133,19 @@ mod tests {
             seen.observe_with(&src, helper, |_| false);
             seen.observe_with(&src, helper, inspect);
             assert_eq!(calls.get(), 2);
+            // The same bytes at a link, or in another file, are another version.
+            let version = || file_version(&profile, &path);
+            let (first, aside) = (version(), path.with_extension("aside"));
+            std::fs::rename(&path, &aside).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&aside, &path).unwrap();
+                assert!(version().is_none());
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::fs::copy(&aside, &path).unwrap();
+            assert_ne!(version(), first);
+            std::fs::rename(&aside, &path).unwrap();
             src.profile_key = "replacement".into();
             writeln!(file, "{{}}").unwrap();
             assert!(seen.observe_with(&src, helper, inspect).is_none());
