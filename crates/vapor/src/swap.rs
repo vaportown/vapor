@@ -1214,6 +1214,8 @@ struct LivePty {
     screen_reset: bool,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    /// Only the active client follows renewals. A replacement starts on its own grant.
+    heartbeat: Option<Arc<renewal::Shared>>,
     /// Enters Vapor has written to this client.
     enters_written: std::cell::Cell<u64>,
     /// Answers Claude Code's questions about a conversation another account started.
@@ -1642,6 +1644,7 @@ impl LivePty {
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
+            heartbeat: None,
             enters_written: std::cell::Cell::new(0),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
@@ -2226,7 +2229,8 @@ impl LivePty {
     }
 
     fn send_turn_if(&self, bytes: &[u8], allowed: impl FnOnce() -> bool) -> io::Result<bool> {
-        let sent = self.send_keys_if(bytes, allowed)?;
+        // Leave can arrive after a paste, before the writer accepts Enter.
+        let sent = self.send_keys_if(bytes, || !self.reserved() && allowed())?;
         if sent && submits(bytes) {
             self.enters_written.set(self.enters_written.get() + 1);
         }
@@ -3663,6 +3667,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let adopted = handover.is_some();
         drop(handover);
 
+        active.heartbeat = Some(Arc::clone(&heartbeat.shared));
+        let mut reserve_notice = renewal::ReserveNotice::default();
         let mut pending_pty: Option<LivePty> = None;
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status = None;
@@ -4757,6 +4763,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    active.heartbeat = Some(Arc::clone(&heartbeat.shared));
+                    reserve_notice = renewal::ReserveNotice::default();
                     agy_limit = AntigravityLimit::default();
                     if let Some(recorder) = &mut recovery {
                         recorder.follow(
@@ -4905,6 +4913,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let typed_ago = router.since_last_typed();
             if let Some(carry) = &self.report_carry
                 && handover_at <= now
+                && !active.reserved()
                 && rotation.phase() == RotationPhase::Running
                 && pending_pty.is_none()
                 && pending_handoff.is_none()
@@ -5477,6 +5486,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let last_typed_ms = typed_ago.map(|ago| {
                 now_ms.saturating_sub(u64::try_from(ago.as_millis()).unwrap_or(u64::MAX))
             });
+            // Keep watching the current turn and its questions. Only the next
+            // automatic turn needs room, including a side message while busy.
+            let reserved = active.reserved();
             let seen = Observed {
                 now,
                 now_ms,
@@ -5492,6 +5504,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running,
             };
+            reserve_notice
+                .update(
+                    reserved,
+                    seen.clear_to_submit && active.output_current(),
+                    &active.screen,
+                    &mut host_out,
+                )
+                .map_err(|e| format!("failed to show the mission reserve: {e}"))?;
             // An idle screen can outlive the write that proves the last
             // turn finished or failed. Share one sample across both readers.
             if at_empty_prompt
@@ -5531,6 +5551,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let seen = Observed {
                     at_empty_prompt: seen.at_empty_prompt && !inbox.holding(),
                     clear_to_submit: seen.clear_to_submit
+                        && !reserved
                         && !inbox.typing()
                         && !approver.engaged()
                         && view.approval.is_none()
@@ -5597,7 +5618,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !at_work(view.classification)
                 && !tracker.is_working()
                 && typed_ago.is_none();
-            let inbox_no_dialogs_base = !verifying_handoff
+            let inbox_no_dialogs_base = !reserved
+                && !verifying_handoff
                 && !router.has_draft()
                 && !answering
                 && view.inbox_open(&tracker, &approver)
@@ -5805,7 +5827,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         seen,
                         policy,
                         selection_generation: followup_selection.generation,
-                        blocked: followup_blocked,
+                        blocked: reserved || followup_blocked,
                         idle_non_modal,
                         screen_settled,
                         screen_epoch: active.screen.screen_epoch(),
@@ -5961,8 +5983,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     SessionDeliveryState::from_u8(previous)
                 });
                 // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
-                let poll_ready = poll_ready
-                    || (link.inbox_recipient.is_some() && !inbox.holding() && !followup.typing());
+                let poll_ready = !reserved
+                    && (poll_ready
+                        || (link.inbox_recipient.is_some()
+                            && !inbox.holding()
+                            && !followup.typing()));
                 if link.idle.load(Ordering::Relaxed) != poll_ready {
                     link.idle.store(poll_ready, Ordering::Relaxed);
                 }
@@ -8712,7 +8737,7 @@ impl FailureReader {
 /// Renews the session's lease off the terminal thread while its last grant holds.
 #[derive(Default)]
 struct LeaseHeartbeat {
-    shared: Arc<(Mutex<HeartbeatState>, Condvar)>,
+    shared: Arc<renewal::Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -11680,6 +11705,7 @@ mod tests {
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
+            heartbeat: None,
             enters_written: Cell::new(0),
             copier: AccountCopier::new(false, None, now, Pace::default()),
             copy_watch: None,
