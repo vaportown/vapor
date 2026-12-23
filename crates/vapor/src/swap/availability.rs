@@ -17,7 +17,7 @@ pub(super) struct Refusal {
     pub(super) usage: Option<UsageSnapshot>,
 }
 
-fn windows(usage: &UsageSnapshot) -> impl Iterator<Item = (Option<&str>, &QuotaWindow)> {
+pub(super) fn windows(usage: &UsageSnapshot) -> impl Iterator<Item = (Option<&str>, &QuotaWindow)> {
     let shared = usage
         .five_hour
         .iter()
@@ -545,6 +545,42 @@ mod tests {
         assert!(unknown.renewed(&other, now));
         other.usage = Some(reading(now, 600, old));
         assert!(!unknown.renewed(&other, now));
+    }
+
+    // [limit.wait] Claude confirmed a free reset before it showed the new numbers.
+    #[test]
+    fn only_a_fresh_claude_reset_can_end_the_wait_without_meters() {
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let mut own = account("own");
+            own.provider = provider;
+            let mut runner = runner();
+            runner.config.provider = provider;
+            runner
+                .own_wait
+                .replace(Some(own_login::OwnWait::new(&own, 100, None, 0)));
+            let returned =
+                |login: &AccountRecord| runner.own_login_returned(std::slice::from_ref(login), 102);
+            assert!(!returned(&own));
+            for at in [100, 103, 101] {
+                own.usage = Some(UsageSnapshot {
+                    observed_at_secs: at,
+                    ..Default::default()
+                });
+                own.readiness = AccountReadiness::Limited {
+                    reason: "weekly limit".into(),
+                    resets_at_secs: Some(500),
+                };
+                assert!(!returned(&own));
+                own.readiness = AccountReadiness::Ready;
+                let ready = provider == ProviderKind::Claude && at == 101;
+                assert_eq!(returned(&own), ready, "{provider:?} at {at}");
+                assert_eq!(runner.own_ready(Instant::now()), ready);
+            }
+        }
     }
 
     #[test]

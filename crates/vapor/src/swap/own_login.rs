@@ -84,12 +84,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .usage
             .as_ref()
             .filter(|usage| {
-                usage.five_hour.is_some()
-                    || usage.weekly.is_some()
-                    || usage
-                        .groups
-                        .iter()
-                        .any(|g| g.five_hour.is_some() || g.weekly.is_some())
+                // A confirmed Claude reset can arrive as just the receipt time.
+                (provider == ProviderKind::Claude && usage.groups.is_empty())
+                    || availability::windows(usage).next().is_some()
             })
             .map(|usage| usage.observed_at_secs);
         wait.available =
