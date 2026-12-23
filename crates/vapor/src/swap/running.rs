@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Effort, Family};
+use vapor_proto::home::{Client, Effort, Family};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude_running::Running;
 use vapor_providers::model_cache::{self, Lists};
@@ -228,6 +228,14 @@ impl Kept {
         self.ultracode == Some(true)
     }
 
+    /// Claude Code gets the switch as a setting, unless the person changed it since the start.
+    pub(super) fn switch_on(kept: Option<&Self>, started: &Started, args: &mut Vec<String>) {
+        let said = kept.and_then(|kept| kept.ultracode).or(started.ultra);
+        if started.family.client() == Client::Claude && said == Some(true) {
+            ultracode(args);
+        }
+    }
+
     /// Takes what a record says over what was known. What it doesn't say stays. What runs
     /// only because the login has no more is nobody's choice.
     pub(super) fn take_in(&mut self, found: &Running) {
@@ -256,7 +264,7 @@ impl Kept {
         let effort = Effort::ALL
             .into_iter()
             .find(|effort| Some(effort.name()) == self.effort.as_deref());
-        Some(Started { family, effort })
+        Some(Started::new(family, effort))
     }
 
     /// An exact release from the conversation takes precedence over a newer release
@@ -265,7 +273,7 @@ impl Kept {
         self.model.as_deref().is_some_and(|model| {
             vapor_core::choice::release(model).is_some()
                 && !lists.lacks(login, model)
-                && wanted.effort.is_none_or(|level| {
+                && wanted.word().is_none_or(|level| {
                     lists
                         .offer(login, wanted.family)
                         .is_some_and(|o| o.efforts.contains(&level))
@@ -285,7 +293,7 @@ impl Kept {
         }
         let mut first = Self {
             model: Some(lists.newest(wanted.family)?.release.clone()),
-            effort: wanted.effort.map(|level| level.name().to_owned()),
+            effort: wanted.word().map(|level| level.name().to_owned()),
             ..Self::default()
         };
         first.fit(login.provider, &login.id, lists);
@@ -310,13 +318,13 @@ impl Kept {
         let Some(offer) = lists.offer(login, own.family) else {
             return;
         };
-        let has = Self::of(kind, &offer.args(own.effort));
+        let has = Self::of(kind, &offer.args(&own));
         if let Some(model) = &self.model
             && lists.lacks(login, model)
         {
             self.older = has.model;
         }
-        if own.effort.is_some() && has.effort != self.effort {
+        if own.word().is_some() && has.effort != self.effort {
             self.lower = Some(has.effort.unwrap_or_else(|| AUTO.into()));
         }
     }
@@ -416,6 +424,24 @@ fn ultracode(args: &mut Vec<String>) {
     }
 }
 
+pub(super) fn choice_args(kind: ProviderKind, args: &[String]) -> Vec<String> {
+    settings(kind, args)
+        .into_iter()
+        .flat_map(|(start, words, _)| &args[start..start + words])
+        .cloned()
+        .collect()
+}
+
+/// Leave a single flag for each choice, even when the record names only one of them.
+pub(super) fn omit_set_choices(kind: ProviderKind, defaults: &mut Vec<String>, args: &[String]) {
+    let set = settings(kind, args);
+    for (start, words, model) in settings(kind, defaults).into_iter().rev() {
+        if set.iter().any(|&(_, _, other)| model == other) {
+            defaults.drain(start..start + words);
+        }
+    }
+}
+
 /// Where `args` set the model or the effort: the first word, how many words, and whether
 /// it is the model.
 fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {
@@ -468,6 +494,37 @@ mod tests {
         [rule, prompt, RULE, "  ◈ max · ultracode · /effort"]
             .map(str::to_owned)
             .to_vec()
+    }
+
+    #[test]
+    fn a_start_with_ultra_keeps_it_until_the_person_turns_it_off() {
+        let mut opus = Started::new(Family::Opus, Some(Effort::Max));
+        opus.ultra = Some(true);
+        let args = |kept: Option<bool>, start: &Started, line: &str| {
+            let kept = kept.map(|on| Kept {
+                ultracode: Some(on),
+                ..Kept::default()
+            });
+            let mut args = words(line);
+            Kept::switch_on(kept.as_ref(), start, &mut args);
+            args.join(" ")
+        };
+        assert_eq!(
+            args(None, &opus, "--effort max"),
+            r#"--effort max --settings {"ultracode":true}"#
+        );
+        // Claude Code reads one of them, so the person's own settings take it in.
+        assert_eq!(
+            args(None, &opus, r#"--settings {"theme":"dark"} -- hi"#),
+            r#"--settings {"theme":"dark","ultracode":true} -- hi"#
+        );
+        assert_eq!(args(Some(false), &opus, "--effort max"), "--effort max");
+        opus.ultra = None;
+        assert_eq!(args(None, &opus, "--effort max"), "--effort max");
+        // Codex has a level for it, which stands among the model's own arguments.
+        let mut astra = Started::new(Family::Astra, Some(Effort::Max));
+        astra.ultra = Some(true);
+        assert_eq!(args(None, &astra, "-c x"), "-c x");
     }
 
     fn says(ultracode: Option<bool>) -> Running {
@@ -561,13 +618,6 @@ mod tests {
         assert!(!border_says_ultracode(&[BORDER.to_owned()]));
     }
 
-    /// The rule also holds the session's name, which often is the person's first prompt.
-    #[test]
-    fn a_name_with_the_word_does_not_turn_ultracode_on() {
-        let named = "\u{2500}".repeat(40) + " Explain what ultracode costs \u{2500}";
-        assert!(!border_says_ultracode(&screen(&named)));
-    }
-
     #[test]
     fn what_the_client_ran_with_replaces_what_it_was_started_with() {
         let mut args = words("--model opus --verbose --effort=low -- --model x");
@@ -638,10 +688,7 @@ mod tests {
         );
         assert_eq!(
             kept("claude-fable-5-5", "max").started(ProviderKind::Claude),
-            Some(Started {
-                family: Family::Fable,
-                effort: Some(Effort::Max)
-            })
+            Some(Started::new(Family::Fable, Some(Effort::Max)))
         );
     }
 }

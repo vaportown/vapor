@@ -3,7 +3,7 @@
 
 //! What Vapor does by itself, and where the person keeps each choice.
 
-use crate::home::{self, No, Reply, sessions, usage};
+use crate::home::{self, No, Reply, models, sessions, usage};
 use crate::state::{DaemonState, save_snapshot_atomic};
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
@@ -12,9 +12,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
+use vapor_core::strength;
 use vapor_notify::{Need, Reason};
 use vapor_proto::home::{HomeReply, Refusal};
-use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings};
+use vapor_proto::settings::{
+    Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
+};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
 #[derive(Debug, Default)]
@@ -130,7 +133,7 @@ impl<'a> Current<'a> {
             .map_err(Clone::clone)
     }
 
-    fn value(&self, setting: Setting) -> Result<Option<bool>, String> {
+    fn value(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
         if let Some(why) = disabled_by(setting, self.env) {
             return Err(why);
         }
@@ -184,22 +187,94 @@ impl<'a> Current<'a> {
     }
 
     /// Only summaries have a third state. Suggest yes, but wait for the answer.
-    fn stored(&self, setting: Setting) -> Result<Option<bool>, String> {
-        match setting {
-            Setting::ApprovePermissions => Ok(Some(self.approvals()?.0)),
-            Setting::SummarizeSessions => sessions::summary_choice(self.state)
-                .map_err(|_| "Vapor couldn't read the summary setting in vapor.db.".into()),
-            Setting::OtherClients if !self.state.policy().allow_cross_provider => {
-                Err("The Vapor service only allows the same client.".into())
+    fn stored(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
+        let on = match setting {
+            Setting::ApprovePermissions => self.approvals()?.0,
+            Setting::SummarizeSessions => {
+                let state = self.state;
+                let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
+                let db = state.vapor_store().map_err(|_| unreadable)?;
+                let (policy, issue) = db
+                    .summary_setting(&state.host_id().0, DaemonState::now_secs())
+                    .map_err(|_| unreadable)?;
+                let on = (policy.revision() != 0).then_some(policy.enabled);
+                let note = policy.enabled.then(|| match issue {
+                    Some(reason) => summary_note(&reason),
+                    None => summary_notice(&policy),
+                });
+                return Ok((on, note));
             }
-            Setting::OtherClients => Ok(Some(!self.state.usage_notes().same_client())),
-            _ => Ok(self.saved()?.is_on(setting)),
-        }
+            Setting::OtherClients if !self.state.policy().allow_cross_provider => {
+                return Err("The Vapor service only allows the same client.".into());
+            }
+            Setting::OtherClients => !self.state.usage_notes().same_client(),
+            _ => return Ok((self.saved()?.is_on(setting), None)),
+        };
+        Ok((Some(on), None))
     }
 }
 
+fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
+    use vapor_store::summaries::automatic::Fallback;
+    let cents = policy.daily_microfuel / 1_000_000;
+    let unit = if cents == 1 { "cent" } else { "cents" };
+    if policy.source == "claude" {
+        return format!(
+            "Text of Claude Code sessions goes to Claude, at most {cents} {unit} a day."
+        );
+    }
+    if cents == u64::from(vapor_proto::home::SUMMARY_FUEL) {
+        if policy.fallbacks.is_empty() {
+            return SummaryReaders::Claude.notice().into();
+        }
+        if policy.fallbacks == Fallback::SESSION_WRITERS {
+            return SummaryReaders::ClaudeCodexAntigravity.notice().into();
+        }
+    }
+
+    // Earlier versions let the person choose individual backups and a budget.
+    let mut readers = String::from("Claude");
+    for (index, fallback) in policy.fallbacks.iter().enumerate() {
+        if policy.fallbacks.len() > 1 {
+            readers.push(',');
+        }
+        readers.push_str(if index + 1 == policy.fallbacks.len() {
+            " or "
+        } else {
+            " "
+        });
+        readers.push_str(match fallback {
+            Fallback::Codex => "Codex",
+            Fallback::Agy | Fallback::Helium => "Antigravity",
+            Fallback::Opencode => "local OpenCode",
+        });
+    }
+    format!("Session text goes to {readers}, at most {cents} {unit} a day.")
+}
+
+fn summary_note(issue: &str) -> String {
+    let reason = match issue {
+        "budget" => "Too little of the daily budget remains.",
+        "overrun" => "A summary cost more than its limit.",
+        "estimate" => "The cost estimate is missing.",
+        "turn-limit" => "The estimate exceeds the turn limit.",
+        "price" => "Trail has no price for this model family.",
+        "login" => "Vapor needs a ready Claude login.",
+        "meter" => "Vapor needs a current usage reading.",
+        "model" => "No login offers this model and effort.",
+        "capacity" => "No idle login has enough usage left.",
+        "unavailable" => "Vapor couldn't verify the last summary.",
+        _ => "Vapor needs a completed turn.",
+    };
+    let retry = match issue {
+        "budget" | "overrun" => "at 00:00 UTC",
+        _ => "every minute",
+    };
+    format!("{reason} Vapor retries {retry}.")
+}
+
 pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
-    Current::new(state).value(setting) == Ok(Some(true))
+    matches!(Current::new(state).value(setting), Ok((Some(true), _)))
 }
 
 pub(crate) fn report(state: &DaemonState) {
@@ -210,29 +285,49 @@ pub(crate) fn read(state: &DaemonState) -> Settings {
     list(&Current::new(state))
 }
 
+/// How strong new sessions start. A file that can't be read, or a word from a later Vapor,
+/// means the usual one, because no quality is off.
+pub(crate) fn quality(state: &DaemonState) -> Quality {
+    let current = Current::new(state);
+    let saved = current.saved().ok().and_then(Saved::quality);
+    saved.unwrap_or_default()
+}
+
 fn list(current: &Current<'_>) -> Settings {
-    let (confirmed, value, fixed) = match current.saved() {
+    let (confirmed, value, later, fixed) = match current.saved() {
         Ok(file) => (
             file.confirmed.is_some(),
-            file.model_quality.unwrap_or_default(),
+            file.quality().unwrap_or_default(),
+            matches!(file.model_quality, Some(Word::Later(_))),
             None,
         ),
-        Err(why) => (false, Quality::default(), Some(why)),
+        Err(why) => (false, Quality::default(), false, Some(why)),
+    };
+    let clients = models::clients(current.state);
+    let means = |quality| {
+        let starts = clients.iter().filter_map(|c| strength::start(*c, quality));
+        strength::words(&starts.collect::<Vec<_>>())
     };
     let quality = QualityRow {
         value,
         fixed,
-        best: String::new(),
-        balanced: String::new(),
+        best: means(Quality::Best),
+        balanced: means(Quality::Balanced),
+        saved: models::saved_start(current.state).map(|start| start.words()),
+        note: later.then(|| LATER.to_owned()),
     };
     let rows = Setting::ALL
         .into_iter()
         .map(|setting| {
-            let value = current.value(setting);
+            let (on, note, fixed) = match current.value(setting) {
+                Ok((on, note)) => (on.unwrap_or(!confirmed), note, None),
+                Err(why) => (false, None, Some(why)),
+            };
             Row {
                 setting,
-                on: value.as_ref().is_ok_and(|on| on.unwrap_or(!confirmed)),
-                fixed: value.err(),
+                on,
+                note,
+                fixed,
             }
         })
         .collect();
@@ -242,6 +337,8 @@ fn list(current: &Current<'_>) -> Settings {
         quality: Some(quality),
     }
 }
+
+const LATER: &str = "This Vapor doesn't know the saved word, so it uses Best.";
 
 fn failed(why: impl Into<String>) -> No {
     No::new(Refusal::Failed, why)
@@ -278,7 +375,7 @@ fn prepare(
             }
             continue;
         }
-        if current.stored(setting).map_err(failed)? == Some(on) {
+        if current.stored(setting).map_err(failed)?.0 == Some(on) {
             continue;
         }
         match setting {
@@ -313,11 +410,14 @@ fn prepare(
     }
     if confirm || quality.is_some() {
         let before = current.saved().map_err(failed)?;
-        if let Some(value) = quality
-            && value != before.model_quality.unwrap_or_default()
-        {
-            let file = changes.saved.get_or_insert_with(|| before.clone());
-            file.model_quality = Some(value);
+        if let Some(value) = quality {
+            let word = Some(Word::Known(value));
+            // Best is there from the beginning, so choosing it writes nothing.
+            let usual = before.model_quality.is_none() && value == Quality::default();
+            if !usual && before.model_quality != word {
+                let file = changes.saved.get_or_insert_with(|| before.clone());
+                file.model_quality = word;
+            }
         }
         if confirm && before.confirmed.is_none() {
             let file = changes.saved.get_or_insert_with(|| before.clone());
@@ -347,10 +447,17 @@ fn prepare(
 
 async fn change(
     state: &DaemonState,
-    to: BTreeMap<Setting, bool>,
+    mut to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
     confirm: bool,
 ) -> Reply {
+    // Reject conflicting answers before writing any part of the list.
+    // Older screens also send confirm, so that alone cannot add readers.
+    let approved = match to.remove(&Setting::SummarizeWithClaudeCodexAntigravity) {
+        None => false,
+        Some(true) if to.insert(Setting::SummarizeSessions, true).is_none() => true,
+        Some(_) => return Err(failed("Check the summary setting and try again.")),
+    };
     let _writer = state.usage_notes().settings.writer.lock().await;
     let reader = state.clone();
     let changes =
@@ -360,7 +467,9 @@ async fn change(
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
-    if let Some(on) = changes.summaries {
+    if approved {
+        sessions::save_summaries(state, Some(SummaryReaders::ClaudeCodexAntigravity)).await?;
+    } else if let Some(on) = changes.summaries {
         sessions::set_summaries(state, on).await?;
     }
     // If anything failed, ask again on the next visit.
@@ -369,6 +478,16 @@ async fn change(
         crate::blocking::run(move || save(&path, &saved))
             .await
             .map_err(|_| failed("Vapor couldn't save the settings. Try again."))??;
+    }
+    if quality.is_some() {
+        // Last, so that a refusal above leaves the saved models alone.
+        let writer = state.clone();
+        let forgot = crate::blocking::run(move || models::forget_levels(&writer)).await;
+        if !matches!(forgot, Ok(Ok(()))) {
+            return Err(failed(
+                "Vapor saved the setting but couldn't let go of the models saved before. Try again.",
+            ));
+        }
     }
     Ok(HomeReply::Done)
 }
@@ -433,6 +552,301 @@ mod tests {
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
     }
 
+    #[test]
+    fn the_summary_notice_names_the_readers_and_the_shared_limit() {
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        assert!(notice.is_ascii() && notice.len() <= 80);
+        for reader in ["Claude", "Codex", "Antigravity"] {
+            assert!(notice.contains(reader));
+        }
+        let cents = vapor_proto::home::SUMMARY_FUEL;
+        assert!(notice.contains(&format!("at most {cents} cents a day")));
+    }
+
+    #[tokio::test]
+    async fn the_summary_answer_on_the_wire_identifies_the_notice() {
+        let dir = crate::TempDir::new("summary-answer");
+        let state = daemon(&dir);
+        let send = |line| home::carry_out(&state, serde_json::from_str(line).unwrap());
+        let notice = || {
+            read(&state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+        let old = r#"{"do":"set","to":{"summarize-sessions":true},"confirm":true}"#;
+        assert_eq!(send(old).await, HomeReply::Done);
+        assert_eq!(notice(), SummaryReaders::Claude.notice());
+        for invalid in [
+            r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":false}}"#,
+            r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true,"summarize-sessions":false}}"#,
+        ] {
+            assert!(matches!(send(invalid).await, HomeReply::Refused { .. }));
+            assert_eq!(notice(), SummaryReaders::Claude.notice());
+        }
+        let yes = r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true}}"#;
+        assert_eq!(send(yes).await, HomeReply::Done);
+        assert_eq!(notice(), SummaryReaders::ClaudeCodexAntigravity.notice());
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_to_the_new_notice_allows_another_summary_reader() {
+        use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+        let dir = crate::TempDir::new("summary-readers");
+        let state = daemon(&dir);
+        let policy = |state: &DaemonState| {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+        };
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, true));
+        let readers = SummaryReaders::ClaudeCodexAntigravity;
+        let notice = |state: &DaemonState| {
+            read(state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+        // An older screen also confirms the whole list.
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+        assert_eq!(notice(&state), SummaryReaders::Claude.notice());
+        set(&state, [(ClaimResets, false)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        let accepted = choices.map(|(setting, on)| (setting.answer(on, readers.notice()), on));
+        set(&state, accepted.into(), true).await.unwrap();
+        let approved = policy(&state);
+        assert_eq!(approved.vendors(), [Claude, Codex, Antigravity]);
+        assert_eq!(notice(&state), readers.notice());
+        assert_eq!(
+            (approved.daily_microfuel, approved.per_turn_microfuel),
+            (20_000_000, 2_000_000)
+        );
+        drop(state);
+        let state = daemon(&dir);
+        set(&state, accepted.into(), true).await.unwrap();
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).revision(), approved.revision());
+        assert_eq!(notice(&state), readers.notice());
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!policy(&state).enabled);
+        assert!(policy(&state).fallbacks.is_empty());
+        set(&state, [(SummarizeSessions, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        let db = state.vapor_store().unwrap();
+        let custom = db
+            .set_auto_summary(&state.host_id().0, "claude", 10, 1, 1)
+            .unwrap();
+        set(&state, accepted.into(), true).await.unwrap();
+        assert_eq!(policy(&state).revision(), custom.revision());
+        assert_eq!(
+            notice(&state),
+            "Text of Claude Code sessions goes to Claude, at most 10 cents a day."
+        );
+        use vapor_store::summaries::automatic::{Fallback, Settings};
+        db.configure_summary_destinations(
+            &state.host_id().0,
+            Settings {
+                source: "all",
+                daily: 1,
+                turn: 1,
+                choice: Default::default(),
+                expected_revision: Some(custom.revision()),
+            },
+            Some(&[Fallback::Codex]),
+            DaemonState::now_secs(),
+        )
+        .unwrap();
+        assert_eq!(
+            notice(&state),
+            "Session text goes to Claude or Codex, at most 1 cent a day."
+        );
+    }
+
+    /// Someone who has had summaries for a while accepts the longer list of readers. Their running
+    /// sessions began before that answer, and still get their titles and chapters: the worker
+    /// leaves out every session that began before `since`.
+    #[tokio::test]
+    async fn second_look_more_readers_keep_the_sessions_that_are_being_summarized() {
+        let dir = crate::TempDir::new("summary-readers-since");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "all", 20, 2, 1).unwrap();
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let after = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(after.vendors().len(), 3);
+        assert_eq!(after.since, before.since);
+    }
+
+    /// Second look at digest. The setup of 0.7.75 to 0.7.85 had "Claude Code only" chosen
+    /// beforehand, with the limits of today. Whoever took it as it was then says yes to a sentence
+    /// that names three readers and leaves out no session.
+    #[tokio::test]
+    async fn second_look_the_usual_yes_of_an_older_release_gets_what_the_new_sentence_says() {
+        let dir = crate::TempDir::new("summary-older-yes");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "claude", 20, 2, 1).unwrap();
+        // An older screen can confirm the list without naming the other readers.
+        let old = Setting::FIRST_RUN.map(|setting| (setting, true));
+        set(&state, old.into(), true).await.unwrap();
+        let kept = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(kept.revision(), before.revision());
+        assert!(!kept.allows_provider("codex") && !kept.allows_provider("antigravity"));
+
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let policy = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        let sessions = ["claude", "codex", "antigravity"].map(|of| policy.allows_provider(of));
+        assert_eq!((sessions, policy.vendors().len()), ([true; 3], 3));
+        assert_eq!(policy.revision(), before.revision() + 1);
+        assert_eq!(read(&state).row(SummarizeSessions).unwrap().says(), notice);
+        // The Claude Code sessions that already run still get their chapters.
+        assert_eq!(policy.since, 1);
+    }
+
+    /// Until that yes, the setting must not look as if it held for every session.
+    #[tokio::test]
+    async fn second_look_the_setting_says_that_only_claude_code_sessions_are_summarized() {
+        let dir = crate::TempDir::new("summary-claude-code-only");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "claude", 20, 2, 1)
+            .unwrap();
+        let settings = read(&state);
+        let note = settings.row(SummarizeSessions).unwrap().says();
+        assert_eq!(
+            note,
+            "Text of Claude Code sessions goes to Claude, at most 20 cents a day."
+        );
+    }
+
+    #[test]
+    fn summary_cost_delays_name_the_limit_and_the_retry_time() {
+        for (issue, reason, retry) in [
+            ("estimate", "missing", "every minute"),
+            ("turn-limit", "exceeds", "every minute"),
+            ("budget", "daily", "00:00 UTC"),
+            ("overrun", "cost more", "00:00 UTC"),
+        ] {
+            let note = summary_note(issue);
+            assert!(note.contains(reason) && note.contains(retry), "{note}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_delay_explains_the_retry_and_leaves_the_switch_editable() {
+        let dir = crate::TempDir::new("summary-setting");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "all", 20, 2, 1)
+            .unwrap();
+        let raw =
+            vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+        raw.execute_batch(
+            "UPDATE automatic_summary_options SET last_issue='price';
+             INSERT INTO automatic_summary_queue(host,task,seq,due,queued)
+             SELECT host,'task',1,120,60 FROM automatic_summaries;",
+        )
+        .unwrap();
+        let settings = read(&state);
+        let row = settings.row(SummarizeSessions).unwrap();
+        assert!(row.on && row.fixed.is_none());
+        assert_eq!(
+            row.says(),
+            "Trail has no price for this model family. Vapor retries every minute."
+        );
+        raw.execute_batch("DELETE FROM automatic_summary_queue")
+            .unwrap();
+        assert_eq!(
+            read(&state).row(SummarizeSessions).unwrap().says(),
+            SummaryReaders::Claude.notice()
+        );
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        let settings = read(&state);
+        let row = settings.row(SummarizeSessions).unwrap();
+        assert!(!row.on && row.note.is_none());
+        assert_eq!(row.says(), SummarizeSessions.says());
+    }
+
+    #[tokio::test]
+    async fn choosing_a_quality_forgets_the_models_saved_before() {
+        use vapor_proto::home::{Choice, Client, Effort, Family, HomeRequest, Target};
+
+        let dir = crate::TempDir::new("settings-saved-model");
+        let state = daemon(&dir);
+        let start = |target, effort| Choice {
+            target,
+            effort,
+            ultra: false,
+            folder: None,
+        };
+        let sonnet = start(Target::Model(Family::Sonnet), Some(Effort::Low));
+        models::set_default(&state, sonnet).await.unwrap();
+        let astra = start(Target::Model(Family::Astra), Some(Effort::High));
+        models::set_default(&state, astra).await.unwrap();
+        let row = read(&state).quality.unwrap();
+        assert_eq!(row.value, Quality::Best);
+        assert_eq!(row.saved.as_deref(), Some("Astra high"));
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Low));
+
+        // The same word again also counts, because the saved models went before it.
+        let best = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(Quality::Best),
+            confirm: false,
+        };
+        assert_eq!(home::carry_out(&state, best).await, HomeReply::Done);
+        assert_eq!(read(&state).quality.unwrap().saved, None);
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Max));
+        let choices = models::choices(&state);
+        // Codex stays the person's client. Only its model and level follow the setting.
+        assert_eq!(
+            choices.default,
+            start(Target::Model(Family::Astra), Some(Effort::Max))
+        );
+        let first = |client| vapor_core::choice::first_model(&choices, client);
+        assert_eq!(first(Client::Claude), Family::Opus);
+
+        // A change of other settings keeps what was saved.
+        let mission = start(Target::Mission, None);
+        models::set_default(&state, mission.clone()).await.unwrap();
+        set(&state, [(ClaimResets, false)].into(), true)
+            .await
+            .unwrap();
+        assert_eq!(models::choices(&state).default, mission);
+        set_choices(&state, BTreeMap::new(), Some(Quality::Balanced), false)
+            .await
+            .unwrap();
+        assert_eq!(models::choices(&state).default, mission);
+        assert_eq!(models::usual(&state, Family::Opus), Some(Effort::Medium));
+    }
+
     #[tokio::test]
     async fn quality_survives_restart_and_a_broken_file_refuses_even_the_default() {
         use vapor_proto::home::HomeRequest;
@@ -468,7 +882,21 @@ mod tests {
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.rest["later"], 42);
 
-        let broken = r#"{"model-quality":"unknown"}"#;
+        // A word from a later Vapor changes nothing else, and it goes when they choose again.
+        fs::write(&path, r#"{"model-quality":"deepest","claim-resets":false}"#).unwrap();
+        let row = read(&state).quality.unwrap();
+        assert_eq!((row.value, row.fixed), (Quality::Best, None));
+        assert_eq!(row.note.as_deref(), Some(LATER));
+        assert!(!is_on(&state, ClaimResets));
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Done
+        );
+        let row = read(&state).quality.unwrap();
+        assert_eq!((row.value, row.note), (Quality::Best, None));
+        assert!(!is_on(&state, ClaimResets));
+
+        let broken = r#"{"model-quality":"best""#;
         fs::write(&path, broken).unwrap();
         let reason = read(&state).quality.unwrap().fixed.unwrap();
         assert!(reason.contains("settings.json"));
@@ -834,7 +1262,7 @@ mod tests {
         assert_eq!(pending.quality.unwrap().value, Quality::Best);
         assert_eq!(home::carry_out(&state, change).await, HomeReply::Done);
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.model_quality, Some(Quality::Balanced));
+        assert_eq!(saved.model_quality, Some(Word::Known(Quality::Balanced)));
         assert_eq!(saved.claim_resets, Some(false));
         assert!(saved.confirmed.is_some());
     }

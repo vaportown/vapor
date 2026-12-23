@@ -41,7 +41,6 @@
   return JSON.stringify({
     url: location.origin + location.pathname,
     title: document.title,
-    loaded: Boolean((document.body?.innerText || '').trim()),
     text: text.slice(0, 8000),
     disabled: buttons.length > enabled.length,
     rows: enabled.map(around).filter(Boolean),

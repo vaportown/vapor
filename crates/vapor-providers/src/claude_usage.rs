@@ -12,6 +12,7 @@
 //! [`written`] has what the client wrote down by itself. Ask that first.
 
 use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS};
+use crate::model_cache::FRESH_SECS;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -102,8 +103,6 @@ pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
 }
 
 const CLAUDE_MODEL_GROUPS: [&str; 3] = ["fable", "opus", "sonnet"];
-const FRESH_SECS: u64 = 15 * 60;
-const REFUSED: &str = "vapor.claude.refused";
 
 /// Only known family names go into a wrapper report, never arbitrary screen text.
 pub fn model_limit_reason(name: &str) -> Option<&'static str> {
@@ -129,31 +128,14 @@ pub fn note_model_refusal(account: &mut AccountRecord, reason: &str, now: u64) -
     else {
         return false;
     };
-    let reports = account
-        .facets
-        .entry(REFUSED.into())
-        .or_insert_with(|| serde_json::json!({}));
-    let Some(reports) = reports.as_object_mut() else {
-        return false;
-    };
-    reports.insert(name.into(), Value::from(now));
-    true
+    crate::model_cache::record_refusal(account, name, now)
 }
 
-/// The next reading takes over. Without one, use the same freshness bound as an undated meter.
-pub(crate) fn model_refused(account: &AccountRecord, family: Option<&str>, now: u64) -> bool {
+fn model_refused(account: &AccountRecord, family: Option<&str>, now: u64) -> bool {
     account.provider == ProviderKind::Claude
-        && account.facets.get(REFUSED).is_some_and(|reports| {
-            CLAUDE_MODEL_GROUPS.into_iter().any(|name| {
-                family.is_none_or(|f| f.eq_ignore_ascii_case(name))
-                    && reports[name].as_u64().is_some_and(|at| {
-                        now.checked_sub(at).is_some_and(|age| age <= FRESH_SECS)
-                            && account
-                                .usage
-                                .as_ref()
-                                .is_none_or(|usage| usage.observed_at_secs <= at)
-                    })
-            })
+        && CLAUDE_MODEL_GROUPS.into_iter().any(|name| {
+            family.is_none_or(|f| f.eq_ignore_ascii_case(name))
+                && crate::model_cache::refused(account, name, now)
         })
 }
 

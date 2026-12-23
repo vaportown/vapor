@@ -94,12 +94,13 @@ impl Fake {
             return json!({
                 "url": "https://claude.ai/login",
                 "title": "Sign in or create an account | Claude.ai",
-                "loaded": true, "text": "", "rows": [], "dialogs": [],
+                "text": "", "rows": [], "dialogs": [],
             });
         };
         let menu = "Settings Account Billing Usage Appearance Privacy Plugins Code Settings";
         let rows = self.rows.lock().unwrap().clone();
         let text = match (page, rows.is_empty()) {
+            ("account", _) if org == SLOW => String::new(),
             ("account", _) => format!(
                 "{menu} Account Profile Profile photo B Full name Organization ID {org} Two-step \
                  verification"
@@ -121,7 +122,6 @@ impl Fake {
         json!({
             "url": "https://claude.ai/new",
             "title": "New session - Claude",
-            "loaded": org != SLOW,
             "text": format!("{text} {}", self.notice),
             "rows": if page == "usage" && !self.changed { rows } else { Vec::new() },
             "dialogs": dialogs,
@@ -261,6 +261,7 @@ fn the_list_says_until_when_a_reset_is_there() {
 // Exercise the actual reader on a local page with the Linux runner's Chrome.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "starts Chrome (scripts/long-tests.sh)"]
 fn the_reset_reader_keeps_the_screen_reader_text_for_the_parser() {
     let chrome = Path::new("/usr/bin/google-chrome");
     if !chrome.is_file() {
@@ -445,6 +446,45 @@ fn a_press_needs_a_profile_that_is_signed_in_to_the_logins_organization() {
     }
 }
 
+// Each member of an organization has limits and resets of their own.
+#[test]
+fn two_logins_of_one_organization_each_use_their_own_profile() {
+    let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
+    browser.profiles = vec![("claude:a", Some(ORG)), ("claude:b", Some(ORG))];
+    for login in ["claude:a", "claude:b"] {
+        let mut visit = scene.visit(&browser, now());
+        visit.login = login;
+        assert_eq!(visit.look(), Ok(vec![known(ends())]));
+        let own = [format!("account {login}"), format!("usage {login}")];
+        assert_eq!(browser.log(), own, "{login}");
+    }
+}
+
+#[test]
+fn a_slow_profile_never_spends_another_members_reset() {
+    let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
+    browser.profiles = vec![("claude:a", Some(ORG)), ("claude:b", Some(SLOW))];
+    assert_eq!(scene.visit(&browser, now()).look(), Ok(vec![known(ends())]));
+    assert_eq!(browser.log(), ["account claude:a", "usage claude:a"]);
+
+    let claim = |browser: &Fake| {
+        let mut visit = scene.visit(browser, now());
+        visit.login = "claude:b";
+        visit.claim(&scene.journal(), None, ClaimRequester::Unattended, None)
+    };
+    assert_eq!(claim(&browser), Err(NOT_LOADED));
+    assert_eq!(browser.log(), ["account claude:b"]);
+    assert!(!scene.journal().exists());
+
+    browser.profiles[1].1 = Some(ORG);
+    assert!(claim(&browser).unwrap().confirmed);
+    let press = format!("press {ROW}");
+    assert_eq!(
+        browser.log(),
+        ["account claude:b", "usage claude:b", &press]
+    );
+}
+
 #[test]
 fn vapor_presses_once_for_an_offer() {
     use ClaimRequester::{Person, Unattended};
@@ -615,26 +655,29 @@ fn the_note_that_vapor_0_7_wrote_counts() {
 }
 
 #[test]
-fn a_page_that_doesnt_load_or_has_changed_is_no_sign_out() {
-    for (org, problem) in [(SLOW, NOT_LOADED), (CHANGED, Problem::OtherWords)] {
+fn an_incomplete_account_page_is_no_sign_out() {
+    for org in [SLOW, CHANGED] {
         let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
         browser.profiles = vec![("claude:b", Some(org))];
         let visit = scene.visit(&browser, now());
-        assert_eq!(visit.look(), Err(problem));
-        assert_eq!(visit.look(), Err(problem));
+        assert_eq!(visit.look(), Err(NOT_LOADED));
+        assert_eq!(
+            scene.claim(&browser, now(), ClaimRequester::Unattended),
+            Err(NOT_LOADED)
+        );
         // Vapor asks this profile again each time.
         assert_eq!(browser.log(), ["account claude:b", "account claude:b"]);
     }
 }
 
 #[test]
-fn a_usage_page_without_the_list_is_for_the_person() {
+fn a_usage_page_without_the_list_is_still_loading() {
     let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
     browser.changed = true;
     let look = scene.visit(&browser, now()).look();
-    assert_eq!(look, Err(Problem::OtherWords));
+    assert_eq!(look, Err(NOT_LOADED));
     let claimed = scene.claim(&browser, now(), ClaimRequester::Unattended);
-    assert_eq!(claimed, Err(Problem::OtherWords));
+    assert_eq!(claimed, Err(NOT_LOADED));
     assert!(!browser.log().iter().any(|did| did.starts_with("press")));
     assert!(!scene.journal().exists(), "nothing was tried");
 }

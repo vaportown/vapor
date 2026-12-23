@@ -17,8 +17,9 @@
 //! default. Nothing the daemon sends is ever written to the terminal.
 //!
 //! Each call waits through at most one timeout. A timed-out `/v2/meta` probe
-//! pauses further probes for [`PROBE_PAUSE`]. Only immediate failures such as
-//! a reset connection or HTTP 503 get quick retries within the call.
+//! pauses further probes for [`PROBE_PAUSE`]. One-off events get quick retries
+//! on immediate failures such as a reset connection or HTTP 503. The session
+//! sender schedules its own retries of the latest state.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -702,8 +703,18 @@ impl Reports {
     }
 
     #[cfg(test)]
-    async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
-        self.send_with_id(ep, event, &mut None).await
+    pub(super) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
+        self.send_progress(ep, event, None).await
+    }
+
+    pub(super) async fn send_progress(
+        &self,
+        ep: &DaemonEndpoint,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Sent {
+        self.send_with_id(ep, event, &mut None, &self.retries, progress)
+            .await
     }
 
     /// A lost reply can follow a successful write. Keep the ID the daemon saw
@@ -713,6 +724,8 @@ impl Reports {
         ep: &DaemonEndpoint,
         event: &PoolEvent,
         retry_id: &mut Option<String>,
+        retries: &[Duration],
+        progress: Option<&vapor_proto::LimitProgress>,
     ) -> Sent {
         if !reported(event) {
             return Sent::UseV1;
@@ -833,7 +846,7 @@ impl Reports {
         }
         let mut body = None;
         let mut refused = false;
-        let mut retries = self.retries.iter();
+        let mut retries = retries.iter();
         loop {
             let (token, kind) = match self.token(&state, session) {
                 Ok(found) => found,
@@ -853,7 +866,12 @@ impl Reports {
                     id = attempt.reserve();
                 }
                 *retry_id = Some(id.clone());
-                json!({ "id": id, "type": event_type, "event": event }).to_string()
+                let mut report = json!({ "id": id, "type": event_type, "event": event });
+                // Older daemons ignore extra fields inside a lifecycle event.
+                if let Some(progress) = progress {
+                    report["event"]["limit_progress"] = json!(progress);
+                }
+                report.to_string()
             });
             let answer = http_request_async_with_auth(
                 ep,
@@ -1301,7 +1319,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_later_attempt_keeps_the_report_id_until_the_daemon_acknowledges_it() {
-        let answers = Mutex::new([503, 500, 1, 200, 200].into_iter());
+        let answers = Mutex::new([503, 500, 1, 200, 200, 503, 200].into_iter());
         let (ep, seen) = mock(Arc::new(move |request: &Seen| {
             meta(request).unwrap_or_else(|| {
                 assert!(request.line.starts_with("POST /v2/events/reports "));
@@ -1314,7 +1332,12 @@ mod tests {
             endpoint: Some(ep),
             fallback: None,
             bearer_token: None,
-            reports: Arc::new(Reports::new(Some(file.path()), false, None, vec![])),
+            reports: Arc::new(Reports::new(
+                Some(file.path()),
+                false,
+                None,
+                vec![Duration::ZERO],
+            )),
         };
         let status = PoolEvent::SessionStatus {
             session_id: SessionId("s1".into()),
@@ -1323,6 +1346,8 @@ mod tests {
             detail: None,
         };
         let mut id = None;
+        // Even with quick retries enabled, give the sender a chance to
+        // replace an obsolete status after each failure.
         for expected in [Sent::Retry, Sent::Retry, Sent::Retry, Sent::Accepted] {
             assert_eq!(
                 client.report_event(&status, &mut id).await.unwrap(),
@@ -1333,11 +1358,14 @@ mod tests {
             client.report_event(&status, &mut None).await.unwrap(),
             Sent::Accepted
         );
+        // A one-off event has no sender waiting to retry it.
+        client.emit_event(&started("s2")).await.unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.len(), 8);
         assert!(seen[1].body["id"].is_string());
         assert!(seen[2..=4].iter().all(|r| r.body == seen[1].body));
         assert_ne!(seen[5].body["id"], seen[1].body["id"]);
+        assert_eq!(seen[6].body, seen[7].body);
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ def board(home):
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "Claude Opus high")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "Claude Opus max")  # The choice of the last one was for that one alone.
         me.key("tab")
         me.sees("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder")
         me.picture(f"board-{client}")
@@ -77,10 +77,10 @@ def two_enters(home):
     me.type("Then write the notes")
     me.key("tab")
     me.tap("Sonnet")
-    me.sees("Sonnet")
+    me.sees("Claude Sonnet high")  # The board lists Sonnet before the tap has arrived, too.
     me.end()
     again = home.screen("again")
-    again.sees("Then write the notes", "Sonnet")
+    again.sees("Then write the notes", "Claude Sonnet high")
     again.picture("after-restart")
 
 
@@ -95,5 +95,5 @@ def preview(home):
         me.type(prompt)
         me.key("enter")
         me.sees("Started")
-        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”", finding=54)
+        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”")
         me.picture("started")

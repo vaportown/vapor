@@ -39,10 +39,10 @@
       "unit": "MB/s"
     },
     "static_perf_budgets_ms": {
-      "max": 6000,
+      "max": 2500,
       "unit": "ms",
       "runner": "linux-static",
-      "note": "Wall time of the x86-64 musl performance test, excluding compilation. The better of two attempts counts since 2026-12-23. The same code took 2978 ms on one runner and 7189 ms on another, with the same 95th percentile for each write."
+      "note": "Wall time of the x86-64 musl performance test with its files in memory, excluding compilation. Provisional: 21 readings on three runners took 1055 to 1420 ms on 2026-12-23. The limit was 6000 ms while the files were on the disk, where the same code took 2198 to 7189 ms, because some runners have a slow one."
     },
     "static_perf_mmap_calls": {
       "max": 75000,
@@ -52,10 +52,11 @@
     }
   },
   "trailExecutableMiB": 6.25,
+  "releaseTargetsNote": "Provisional until the rebuild is complete, then set these limits close to its size. On 2026-12-23 each went up by 1 MiB. Before: 15.75 and 16 for x86-64 glibc, 12.5 and 12.75 for macOS, 17 and 17.5 for x86-64 musl, 14 and 14.5 for arm64 musl. From 12:00 to 17:20 UTC the images grew from 14.85 to 15.80, 11.80 to 12.48, 16.13 to 17.08, and 13.28 to 14.03 MiB, while Vapor's own code grew by 16,000 lines (12%) and Cargo.lock didn't change.",
   "releaseTargets": {
-    "x86_64-unknown-linux-gnu": {"imageMiB": 15.75, "executablesMiB": 16},
-    "aarch64-apple-darwin": {"imageMiB": 12.5, "executablesMiB": 12.75},
-    "x86_64-unknown-linux-musl": {"imageMiB": 17, "executablesMiB": 17.5},
-    "aarch64-unknown-linux-musl": {"imageMiB": 14, "executablesMiB": 14.5}
+    "x86_64-unknown-linux-gnu": {"imageMiB": 16.75, "executablesMiB": 17},
+    "aarch64-apple-darwin": {"imageMiB": 13.5, "executablesMiB": 13.75},
+    "x86_64-unknown-linux-musl": {"imageMiB": 18, "executablesMiB": 18.5},
+    "aarch64-unknown-linux-musl": {"imageMiB": 15, "executablesMiB": 15.5}
   }
 }

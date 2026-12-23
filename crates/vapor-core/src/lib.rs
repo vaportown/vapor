@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod approval;
 pub mod choice;
+pub mod codes;
 #[allow(clippy::large_enum_variant)]
 pub mod contracts;
 pub mod dispatch;
@@ -23,6 +24,7 @@ pub mod ranking;
 pub mod rotation;
 pub mod secrets;
 pub mod shepherd;
+pub mod strength;
 pub mod typed_input;
 pub mod usage_outlook;
 

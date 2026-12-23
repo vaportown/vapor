@@ -198,7 +198,7 @@ pub(crate) async fn claim(
         // daemons can adopt an ordinary session in its original pane.
         None => restore_with_earlier_host(client, &claim, item, config).await?,
     };
-    Ok(may_continue && item.working && config.auto_continue)
+    Ok(may_continue && config.auto_continue)
 }
 
 async fn restore_with_earlier_host(
@@ -261,7 +261,8 @@ async fn restore_with_earlier_host(
             },
         )
         .await?;
-    Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
+    let working = task.state == TaskState::Working && task.attention.is_none();
+    Ok(settings.continue_work && item.working && working)
 }
 
 /// Registration and the Rex recorder both save the session's launch choices.
@@ -350,12 +351,9 @@ pub(crate) fn kept_options(task: &TaskRecord) -> Result<Option<Options>, String>
 }
 
 pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<Permissions, String> {
-    config.extra_args = client_options::arguments(config.provider, opts)
+    let args = client_options::arguments(config.provider, opts)
         .ok_or("Vapor cannot verify the saved client options.")?;
-    if opts.model.is_some() {
-        // The client may have changed its model since the person picked one for the launch.
-        config.started = None;
-    }
+    config.use_saved_args(args);
     config.pin_initial_provider = true;
     config.native_auto_review &= opts.native_review;
     config.auto_approve_folder &= opts.launch_questions;
@@ -567,10 +565,7 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Claude, "/");
         config.started = Some((
             "/".into(),
-            vapor_proto::dispatch::Started {
-                family: vapor_proto::home::Family::Fable,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Fable, None),
         ));
         config.approvals.mode = ApprovalMode::Auto;
         config.auto_approve_folder = true;
@@ -578,7 +573,10 @@ mod tests {
         apply(&mut config, &kept_options(&task).unwrap().unwrap()).unwrap();
         let args = ["--model", "claude-opus-9", "--permission-mode", "plan"];
         assert_eq!(config.extra_args, args);
-        assert!(config.started.is_none(), "it names two models");
+        assert_eq!(
+            config.started.unwrap().1.family,
+            vapor_proto::home::Family::Fable
+        );
         assert_eq!(config.approvals.mode, ApprovalMode::Off);
         assert!(!config.auto_approve_folder && !config.auto_continue);
     }

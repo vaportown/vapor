@@ -40,12 +40,15 @@ struct World {
     stuck: bool,
     /// No login has room for a new session.
     used_up: bool,
+    /// The program of a new session is checked first, as the daemon does.
+    checks_program: bool,
     /// The logins, and when an empty one resets.
     logins: Vec<(&'static str, Option<Secs>)>,
     /// A change since the last choice of login.
     readiness: Option<AccountReadiness>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    refused: Vec<(AccountId, Family)>,
     /// The sessions whose pane Vapor cleared.
     cleared: Vec<String>,
     /// The folders that the newest turn may read.
@@ -131,7 +134,7 @@ impl Hands for Stand {
         known.chain(world.real.clone()).collect()
     }
 
-    fn room(&self, manager: &Manager, now: Secs) -> Room {
+    fn room(&self, manager: &Manager, _: u32, now: Secs) -> Room {
         let mut world = self.world();
         if let Some(real) = &world.real {
             let client = match real.provider {
@@ -158,9 +161,10 @@ impl Hands for Stand {
             .unwrap_or(Room::Empty { until })
     }
 
-    fn empty(&self, login: &AccountId) {
+    fn empty(&self, login: &AccountId, model: Family) {
         let until = *lock(&self.now) + 5 * 60 * 60;
         let mut world = self.world();
+        world.refused.push((login.clone(), model));
         let mut logins = world.logins.iter_mut();
         logins.find(|(id, _)| *id == login.0).unwrap().1 = Some(until);
     }
@@ -171,6 +175,11 @@ impl Hands for Stand {
 
     fn begin(&self, new: NewSession) -> Result<String, No> {
         let id = new.key;
+        if self.world().checks_program {
+            let program = crate::rex_client::session_program(&self.state);
+            let program = self.tokio.block_on(program);
+            program.map_err(|why| No::new(Refusal::Failed, why))?;
+        }
         if self.world().used_up {
             return Err(No::new(Refusal::UsedUp, "No login has room for Opus."));
         }
@@ -181,10 +190,7 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            let started = Started {
-                family: new.family,
-                effort: new.effort,
-            };
+            let started = Started::new(new.family, new.effort);
             task.facets.insert(Started::FACET.into(), json!(started));
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.
@@ -289,6 +295,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         title: None,
         family: Family::Opus,
         effort: None,
+        ultra: false,
         folder: "/".into(),
         mission: Some((mission.into(), Role::Chat)),
     }
@@ -592,11 +599,67 @@ fn a_worker_that_crashes_goes_on_with_its_conversation() {
     assert_eq!(bed.mission(&id).0.status_line, "The upload test is fixed.");
 }
 
+/// Second look at start-fixes. While an update waits for the daemon's restart, the daemon
+/// refuses every start. That says nothing about the worker.
+#[test]
+fn second_look_a_worker_waits_for_the_daemons_restart_after_an_update() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let program = bed.home.path().join("vapor");
+    let install = |version: &str| {
+        let script = format!("#!/bin/sh\necho vapor {version}\n");
+        vapor_test_support::write_executable(&program, script, 0o755);
+    };
+    install("0.0.1");
+    bed.stand.world().checks_program = true;
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
+    let worker = bed.worker(&id);
+    assert_eq!(worker.stage, Stage::Queued);
+    assert_eq!(worker.failed, 0);
+    assert!(!worker.no_usage);
+    // The daemon restarts, and the two fit again.
+    install(env!("CARGO_PKG_VERSION"));
+    bed.wait(60);
+    let problems = bed.log(&id, EntryKind::Problem);
+    assert_eq!(bed.worker(&id).stage, Stage::Open, "{problems:?}");
+}
+
+// [missions.wait] The wrapper is missing, but both logins have room.
+#[test]
+fn second_look_a_worker_without_a_program_does_not_wait_for_usage() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.stand.world().checks_program = true;
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
+    let (mission, manager) = bed.mission(&id);
+    let state = vapor_core::missions::shown(&mission, &manager, false, |_| None);
+    let problems = bed.log(&id, EntryKind::Problem);
+    assert!(
+        problems.iter().any(|line| line.contains("vapor update")),
+        "{problems:?}"
+    );
+    assert!(
+        !matches!(state, MissionState::WaitingForUsage { .. }),
+        "{state:?}"
+    );
+}
+
 // [missions.recover] [missions.any-client]
 #[test]
 fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
+    let edit = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Local]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
     let hire = json!([{
         "do": "start", "client": "opencode", "model": "local", "brief": "Fix uploads."
     }]);
@@ -647,7 +710,7 @@ fn a_queued_manager_chooses_again_without_spending_a_turn() {
         if removed {
             bed.stand.world().logins.remove(0);
         } else {
-            bed.stand.empty(&queued.login);
+            bed.stand.empty(&queued.login, queued.model);
         }
         let news = bed.desk.carry_out(think, bed.clock());
         bed.desk.hear(news, bed.clock());
@@ -703,6 +766,10 @@ fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     ]);
     bed.wait(120);
     assert_eq!(bed.turns(), ["claude:a", "claude:b"]);
+    assert_eq!(
+        bed.stand.world().refused,
+        [(AccountId("claude:a".into()), Family::Opus)]
+    );
     let (mission, manager) = bed.mission(&id);
     assert_eq!(mission.status_line, "Looked at it.");
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));

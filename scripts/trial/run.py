@@ -48,8 +48,9 @@ def keep(root, out):
 
 
 def together(names, programs, out):
-    """Runs these journeys side by side, each in its own process and home. They mostly wait, so two fit on a core. Returns how many failed."""
-    room, running, failed = (os.cpu_count() or 2) * 2, {}, 0
+    """Runs these journeys side by side, each in its own process and home. Returns how many failed."""
+    # They mostly wait, so three fit on a core. GitHub's Mac is slower: with three, `git init` took a minute there.
+    room, running, failed = (os.cpu_count() or 2) * (2 if sys.platform == "darwin" else 3), {}, 0
     result = open(out / "result.txt", "w")
     while names or running:
         while names and len(running) < room:

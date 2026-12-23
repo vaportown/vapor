@@ -5,9 +5,18 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum WaitFor {
+    Usage,
+    // The first pool snapshot can still predate the wrapper's report.
+    Unavailable,
+    Restored,
+}
+
 #[derive(Clone)]
 pub(super) struct OwnWait {
     account: AccountId,
+    waiting_for: WaitFor,
     refused: u64,
     reset: Option<u64>,
     after: Option<Instant>,
@@ -25,6 +34,7 @@ impl OwnWait {
     ) -> Self {
         Self {
             account: login.id.clone(),
+            waiting_for: WaitFor::Usage,
             refused,
             // A second refusal needs a newer reading even after the displayed reset.
             reset: reset.filter(|_| failures == 0),
@@ -33,6 +43,11 @@ impl OwnWait {
             blocked: false,
             ready_since: None,
         }
+    }
+
+    pub(super) fn require_recovery(&mut self) {
+        self.waiting_for = WaitFor::Unavailable;
+        self.reset = None;
     }
 
     fn ready(&self, now: u64, at: Instant) -> bool {
@@ -52,6 +67,13 @@ fn delay(failures: usize) -> Option<Duration> {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// The model that the session runs in this client, as far as Vapor knows it.
+    pub(super) fn model_in(&self, client: ProviderKind) -> Option<vapor_proto::dispatch::Started> {
+        self.used(client)
+            .started(client)
+            .or_else(|| self.picked().filter(|_| client == self.config.provider))
+    }
+
     pub(super) fn own_login_returned(&self, accounts: &[AccountRecord], now: u64) -> bool {
         let mut wait = self.own_wait.borrow_mut();
         let Some(wait) = wait.as_mut() else {
@@ -72,12 +94,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !vapor_core::ranking::account_limit(login, now))
             || availability::reserved(login);
         let provider = login.provider;
-        let model = self
-            .used(provider)
-            .started(provider)
-            .or_else(|| self.picked().filter(|_| provider == self.config.provider));
-        let full = model.map_or_else(
-            || limit_lifts_at(login, now).is_some(),
+        let full = self.model_in(provider).map_or_else(
+            || {
+                // Any full meter can be the one of a model that Vapor doesn't know.
+                login.usage.as_ref().is_some_and(|usage| {
+                    availability::windows(usage)
+                        .any(|w| ranking::window_limited(w, usage.observed_at_secs, now))
+                })
+            },
             |model| model_cache::room(login, model.family, now) != Room::Ready,
         );
         let reading = login
@@ -89,8 +113,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || availability::windows(usage).next().is_some()
             })
             .map(|usage| usage.observed_at_secs);
-        wait.available =
-            eligible && !full && reading.is_some_and(|at| at > wait.refused && at <= now);
+        if matches!(wait.waiting_for, WaitFor::Unavailable) {
+            let readiness = vapor_core::lease::provider_readiness(login);
+            if *readiness == AccountReadiness::SignedOut
+                || vapor_providers::interrupted::account_held(login)
+                || provider == ProviderKind::Codex
+                    && *readiness == vapor_providers::onboarding::signed_out_of_codex()
+            {
+                wait.waiting_for = WaitFor::Restored;
+            }
+        }
+        wait.available = eligible
+            && !full
+            && match wait.waiting_for {
+                WaitFor::Usage => reading.is_some_and(|at| at > wait.refused && at <= now),
+                WaitFor::Unavailable => false,
+                WaitFor::Restored => login.readiness == AccountReadiness::Ready,
+            };
         if wait
             .reset
             .is_some_and(|reset| reading.is_some_and(|at| at >= reset))
@@ -111,13 +150,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
 /// A timestamp printed by a client can outlive the connection to the service.
 /// Read only the refusal's rows, never an arbitrary date in a conversation.
-pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
+pub(super) fn reset_time(screen: &VtScreen, refused_at: u64) -> Option<u64> {
+    const WEEK: u64 = 7 * 24 * 60 * 60;
+    if !screen.frame_complete() || !screen.drawn_since_resize() {
+        return None;
+    }
+    let deadline = |seconds| {
+        (1..=WEEK)
+            .contains(&seconds)
+            .then(|| refused_at.saturating_add(seconds))
+    };
+    let antigravity = screen.antigravity_limit();
+    if let Some(seconds) = antigravity.and_then(|notice| notice.reset_after_secs) {
+        return deadline(seconds);
+    }
     let lines = screen.visible_lines();
     let start = lines.iter().rposition(|line| {
+        // An Antigravity refusal without a delay can still name a clock
+        // time. Stop at its warning even if only an older turn names one.
+        if antigravity.is_some() {
+            return line.starts_with("⚠ ");
+        }
         let row = line.trim_start();
         row.starts_with("⚠ Usage limit reached")
-            || row.starts_with("⚠ Individual quota reached")
-            || row.starts_with("⚠ You've reached your Google AI Pro quota limit")
             || row.starts_with('⎿') && row.contains("hit your")
             || row.starts_with('■') && row.contains("hit your usage limit")
             || row.contains("Wait here, then continue automatically at")
@@ -141,8 +196,7 @@ pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
                 span = rest;
             }
         }
-        return (span.is_empty() && (1..=604800).contains(&seconds))
-            .then(|| now.saturating_add(seconds));
+        return deadline(seconds).filter(|_| span.is_empty());
     }
     let end = time.find("am").into_iter().chain(time.find("pm")).min()? + 2;
     let utc = time[end..].trim_start().starts_with("(utc)")
@@ -154,13 +208,13 @@ pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
             vapor_os::terminal::utc_offset(at).map(i64::from)
         }
     };
-    let local = now.checked_add_signed(offset(now)?)?;
+    let local = refused_at.checked_add_signed(offset(refused_at)?)?;
     let label = format!("{} (UTC)", &time[..end]);
-    let reset = vapor_providers::claude_usage::parse_utc_reset_label(&label, local, 604800)?;
-    let estimate = reset.checked_add_signed(-offset(now)?)?;
+    let reset = vapor_providers::claude_usage::parse_utc_reset_label(&label, local, WEEK)?;
+    let estimate = reset.checked_add_signed(-offset(refused_at)?)?;
     reset
         .checked_add_signed(-offset(estimate)?)
-        .filter(|&at| at > now)
+        .filter(|&at| at > refused_at)
 }
 
 pub(super) const UNSENT: &str = "Vapor couldn't continue the turn. Check the editor.";
@@ -317,8 +371,8 @@ impl LivePty {
         true
     }
 
-    /// Check both writes under the input writer lock. Terminal replies don't
-    /// change the person's selection, even if they arrive between the writes.
+    /// Check both writes under the input writer lock. A look at the pane isn't typing, even
+    /// if it arrives between the writes.
     pub(super) fn continue_the_turn(
         &mut self,
         host: &mut impl Write,
@@ -429,6 +483,62 @@ impl LivePty {
     }
 }
 
+#[test]
+fn antigravity_delays_start_when_the_wrapper_first_saw_the_refusal() {
+    let (_, editor) = vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT
+        .split_once("Error ID:")
+        .unwrap();
+    let refused_at = 12_345;
+    for (notice, delay) in [
+        (
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            Some(44_u64),
+        ),
+        (
+            "⚠ Third-party quota reached. Please switch to Gemini models\r\n\
+             or upgrade your subscription to increase your limits. Resets in 7d.",
+            Some(604_800),
+        ),
+        (
+            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait\r\n\
+             for your limit to reset. Resets in 1h12m3s.",
+            Some(4_323),
+        ),
+        ("⚠ You have exhausted your quota on this model.", None),
+    ] {
+        let mut screen = VtScreen::new(24, 100, 0);
+        // A previous notice cannot supply a missing reset.
+        screen.feed("  ⚠ Usage limit reached · limit resets 10pm (UTC)\r\n\r\n".as_bytes());
+        screen.feed(format!("\x1b[?2026h{notice}\r\nError ID:{editor}").as_bytes());
+        assert_eq!(reset_time(&screen, refused_at), None);
+        screen.feed(b"\x1b[?2026l");
+        assert_eq!(
+            reset_time(&screen, refused_at),
+            delay.map(|s| refused_at + s),
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_accepts_only_delays_from_one_second_through_one_week() {
+    for (span, expected) in [
+        ("0s", None),
+        ("1s", Some(101)),
+        ("7d", Some(604_900)),
+        ("7d1s", None),
+        ("3s1h", None),
+    ] {
+        let mut screen = VtScreen::new(16, 54, 0);
+        screen.feed(
+            vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT
+                .replace("21h4m32s", span)
+                .as_bytes(),
+        );
+        assert_eq!(reset_time(&screen, 100), expected, "{span}");
+    }
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn only_the_first_attempt_can_use_a_deadline_instead_of_a_reading() {
@@ -449,5 +559,43 @@ fn only_the_first_attempt_can_use_a_deadline_instead_of_a_reading() {
         wait.available = true;
         assert!(!wait.ready(111, due - Duration::from_millis(1)));
         assert!(wait.ready(111, due));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
+    for (provider, out) in [
+        ("claude", AccountReadiness::SignedOut),
+        (
+            "claude",
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+            },
+        ),
+        ("codex", vapor_providers::onboarding::signed_out_of_codex()),
+        ("antigravity", AccountReadiness::SignedOut),
+    ] {
+        let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":format!("{provider}:test"), "provider":provider, "label":"Test", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+        }))
+        .unwrap();
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(login.provider, "/work"),
+            crate::client::LocalPoolStore::in_memory(),
+        );
+        let mut wait = OwnWait::new(&login, 100, Some(110), 0);
+        wait.require_recovery();
+        runner.own_wait.replace(Some(wait));
+        let returned =
+            |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);
+        assert!(!returned(&login));
+        login.readiness = out;
+        assert!(!returned(&login));
+        assert!(!runner.own_login_returned(&[], 120));
+        login.readiness = AccountReadiness::Ready;
+        assert!(returned(&login));
     }
 }

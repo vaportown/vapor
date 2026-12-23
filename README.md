@@ -84,9 +84,11 @@ Run `vapor codex --approvals off` to review requests yourself in one session. To
 
 ### At a usage limit
 
-By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client unless you reopened the conversation. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
+By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
 
-A switch can start a new conversation in the same pane. Review the handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
+A Claude Code session opens the same conversation on its next Claude login. If that fails, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
+
+A login can ask a question when it starts, such as whether to trust its hooks. Vapor leaves the answer to you and tries the next login. If none takes over, the session names the question and the command that opens that login.
 
 Reviews of requests, mission managers, and the summaries that you allow run on your own logins and count against their limits.
 

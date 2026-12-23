@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::fit::Token;
 use crate::grid::Safe;
 use crate::layout::{Row, What};
-use crate::view::{Group, Tap};
+use crate::view::{Group, Head, Tap};
 use proptest::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use vapor_proto::home::{HomeChange, Login, LoginState, NeedKind, Recent, Reply};
+use vapor_proto::home::{HomeChange, Live, Login, LoginState, NeedKind, Now, Recent, Reply};
 
 /// A part that shows one row for each item and writes down what reaches it.
 #[derive(Default)]
@@ -31,6 +32,8 @@ struct Fake {
     long: bool,
     /// The preview of an item has what its session did last.
     looks: bool,
+    /// Has this heading above its items.
+    head: Option<Head>,
 }
 
 #[derive(Clone, Default)]
@@ -119,6 +122,10 @@ impl Part for FakePart {
         rows
     }
 
+    fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
+        self.shared.0.borrow().head.clone()
+    }
+
     fn key(&mut self, key: Key, home: &Home, _cx: &Cx) -> Did {
         let last = self.keys(home).len().saturating_sub(1);
         {
@@ -141,6 +148,10 @@ impl Part for FakePart {
             Did::Pass
         };
         self.hear(format!("{:?}", key.code)).unwrap_or(default)
+    }
+
+    fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        self.note(format!("take back {}", asked.is_some()));
     }
 
     fn tap(&mut self, tap: &Tap, _home: &Home, _cx: &Cx) -> Did {
@@ -266,6 +277,7 @@ fn home() -> Home {
         id: "claude-1".into(),
         client: vapor_proto::home::Client::Claude,
         name: "Work".into(),
+        code: "wor".into(),
         plan: None,
         state: LoginState::Ready,
         windows: Vec::new(),
@@ -295,8 +307,11 @@ fn need(id: &str, text: &str) -> vapor_proto::home::Need {
         mission: None,
         text: text.into(),
         detail: None,
+        held: None,
+        care: false,
         reply: Reply::Pane,
         since: 0,
+        until: None,
         seen: "1".into(),
     }
 }
@@ -466,6 +481,32 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
 }
 
+#[test]
+fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
+    let mut stage = Stage::new();
+    let words = |text, short| Token::new(Tone::Text, text).or(10, short);
+    let head = Head::of(Which::Missions)
+        .left(vec![words("1 active", "1")])
+        .right(vec![words("8 archived", "")]);
+    stage.parts[MISSIONS].0.borrow_mut().head = Some(head);
+    stage.screen.resize(60, 24);
+    let row = stage.row("❖ Missions · 1 active  ") as usize;
+    assert!(stage.text()[row].ends_with(" 8 archived"));
+    assert_eq!(stage.text()[row + 1].trim(), "missions");
+
+    // Without a row it can still have the highlight, and Enter still reaches the part.
+    stage.parts[MISSIONS].show(&[]);
+    stage.screen.resize(30, 24);
+    let row = stage.row("❖ Missions") as usize;
+    assert_eq!(stage.text()[row], "  ❖ Missions · 1");
+    stage.press(Code::Down, 2_000);
+    stage.press(Code::Down, 2_000);
+    assert_eq!(stage.screen.focus, Which::Missions);
+    assert_eq!(stage.text()[row], "▎ ❖ Missions · 1");
+    stage.press(Code::Enter, 4_000);
+    assert_eq!(stage.parts[MISSIONS].heard(), ["enter Above", "Enter"]);
+}
+
 // [screen.letters]
 #[test]
 fn letters_and_pasted_text_reach_the_prompt_from_anywhere() {
@@ -489,6 +530,51 @@ fn letters_and_pasted_text_reach_the_prompt_from_anywhere() {
     stage.parts[SESSIONS].answer(Did::Done);
     stage.press(Code::Char('y'), 1_000);
     assert_eq!(stage.screen.focus, Which::Sessions);
+}
+
+// [screen.letters]
+#[test]
+fn a_letter_that_acted_is_taken_back_and_typed_when_a_sentence_follows() {
+    let later = || HomeRequest::Later { need: "a".into() };
+    let mut stage = Stage::new();
+    stage.press(Code::Down, 1_000);
+    stage.parts[SESSIONS].heard();
+    stage.parts[SESSIONS].answer(Did::Letter(Some(Then::Ask(later()))));
+    stage.press(Code::Char('x'), 2_000);
+    stage.parts[SESSIONS].answer(Did::Letter(None));
+    stage.press(Code::Char('x'), 2_500);
+    assert_eq!(stage.screen.focus, Which::Sessions);
+    stage.parts[PROMPT].heard();
+    stage.press(Code::Char('y'), 3_099);
+    let heard = [
+        "Char('x')",
+        "Char('x')",
+        "take back false",
+        "take back true",
+        "leave",
+    ];
+    assert_eq!(stage.parts[SESSIONS].heard(), heard);
+    let typed = ["enter Below", "Char('x')", "Char('x')", "Char('y')"];
+    assert_eq!(stage.parts[PROMPT].heard(), typed);
+    stage.screen.settle(9_000);
+    assert!(stage.screen.effects().is_empty());
+
+    // The prompt can have such a letter, too, while its text is empty.
+    stage.parts[PROMPT].answer(Did::Letter(Some(Then::Say("Ultra".into()))));
+    stage.press(Code::Char('u'), 10_000);
+    assert!(stage.text().iter().any(|row| row.contains("Ultra")));
+    stage.press(Code::Char('p'), 10_100);
+    assert!(!stage.text().iter().any(|row| row.contains("Ultra")));
+    let typed = ["Char('u')", "take back false", "Char('u')", "Char('p')"];
+    assert_eq!(stage.parts[PROMPT].heard(), typed);
+
+    // The daemon hears of it once no sentence can follow.
+    stage.parts[PROMPT].answer(Did::Letter(Some(Then::Ask(later()))));
+    stage.press(Code::Char('u'), 11_000);
+    assert!(stage.screen.effects().is_empty());
+    stage.press(Code::Char('p'), 11_600);
+    assert_eq!(stage.screen.effects(), [Effect::Ask(1, later())]);
+    assert_eq!(stage.parts[PROMPT].heard(), ["Char('u')", "Char('p')"]);
 }
 
 #[test]
@@ -1414,7 +1500,7 @@ fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
         .effects()
         .into_iter()
         .map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions }) => sessions,
+            Effect::Ask(_, HomeRequest::Look { sessions, .. }) => sessions,
             other => panic!("{other:?}"),
         });
     let first = asked.next();
@@ -1461,23 +1547,46 @@ fn the_daemon_reads_only_the_sessions_in_view() {
     assert_eq!(looks(&mut stage, 6_100), Some(Vec::new()));
 }
 
+#[test]
+fn a_row_that_comes_back_into_view_shows_no_old_line() {
+    let mut stage = Stage::full();
+    looks(&mut stage, 1_000).unwrap();
+    let live = vec![Live::Doing("Editing usage.rs".into())];
+    let id = "s1".to_owned();
+    stage.screen.home.live.push(Now { id, live });
+    // The tiles stay in view, and then they don't.
+    assert_eq!(looks(&mut stage, 2_000), None);
+    assert_eq!(stage.screen.home.live("s1").len(), 1);
+    stage.screen.resize(80, 24);
+    looks(&mut stage, 3_000);
+    assert_eq!(looks(&mut stage, 3_100), Some(Vec::new()));
+    assert_eq!(stage.screen.home.live("s1"), []);
+}
+
 // [screen.fast]
 #[test]
 fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
     let mut stage = Stage::full();
     let say = |stage: &mut Stage, ms| {
         stage.version += 1;
-        let recent = Recent {
-            session: "s1".into(),
-            seq: stage.version,
-            moments: Vec::new(),
-            more: false,
-        };
-        let change = HomeChange {
+        let mut change = HomeChange {
             version: stage.version,
-            recent: vec![recent],
             ..HomeChange::default()
         };
+        // What a session did and what it is doing often travel apart.
+        if stage.version.is_multiple_of(2) {
+            change.recent.push(Recent {
+                session: "s1".into(),
+                seq: stage.version,
+                moments: Vec::new(),
+                more: false,
+            });
+        } else {
+            change.live.push(Now {
+                id: "s1".into(),
+                live: vec![Live::Beside(2)],
+            });
+        }
         stage.event(HomeEvent::Change(Box::new(change)), ms);
         (stage.screen.stale, stage.screen.wake_at())
     };
@@ -1490,9 +1599,10 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
     assert!(stage.screen.stale);
     stage.screen.frame();
     assert_eq!(stage.screen.wake_at(), None);
-    assert_eq!(stage.screen.home.recent.len(), 1);
-    assert_eq!(stage.screen.save(None).home.unwrap().recent, []);
-    assert_eq!(stage.screen.home.recent.len(), 1);
+    let saved = stage.screen.save(None).home.unwrap();
+    assert_eq!((saved.recent, saved.live), (Vec::new(), Vec::new()));
+    let kept = &stage.screen.home;
+    assert_eq!((kept.recent.len(), kept.live.len()), (1, 1));
     // The person works in another window for a while, and comes back.
     stage.screen.input(Input::Focus(false), 6_000);
     assert_eq!(say(&mut stage, 6_010), (false, Some(7_250)));

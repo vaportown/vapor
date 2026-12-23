@@ -17,6 +17,7 @@ VIEWS = {
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
     "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
+    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Close"), ("esc",)),
 }
 DAY = {
     "Fix the flaky upload test": [["did", "read", "crates/queue/src/upload.rs"], ["say", "The retry starts before the lock is released."], ["work", 900]],
@@ -51,14 +52,14 @@ def all_sizes(home):
         me.act("looks")
         rest, at = still(me, size[0]), f"at {size[0]}x{size[1]}"
         me.picture("rest")
-        home.check("◆" in me.text(), f"a request has no ◆ {at}", finding=55)
+        home.check("◆" in me.text(), f"a request has no ◆ {at}")
         for name, (open_it, words, more) in VIEWS.items():
             open_it(me)
             if not comes(lambda: all(w in me.text() for w in words), 5):
                 wrong.append(f"{name} {at} has no {[w for w in words if w not in me.text()]}")
             me.picture(name)
             me.key("esc", *more)
-            if not comes(lambda: still(me, size[0]) == rest, 3):
+            if not comes(lambda: still(me, size[0]) == rest, 15):  # A busy Mac needed 8 s to take in the long prompt.
                 wrong.append(f"{name} {at} doesn't go back with Esc")
                 me.picture(f"{name}-after")
                 me.key("esc", "ctrl+u")
@@ -82,4 +83,4 @@ def small_pane(home):
     me.sees("Describe the work", "Allow once")
     me.picture("request")
     first = next(n for n, row in enumerate(me.rows()) if "Clean the build" in row)
-    home.check(not me.rows()[first - 1].strip(), "no blank row stands above the request", finding=56)
+    home.check(not me.rows()[first - 1].strip(), "no blank row stands above the request")

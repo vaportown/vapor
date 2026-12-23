@@ -102,7 +102,7 @@ pub async fn probe_local_usage_with_bins(
 
 /// What one probe pass read of each local Claude profile's sign-in: the harness and
 /// when its sign-in expires, or `None` when it is signed out or does not say.
-pub(crate) type LoginReadings = Vec<(AccountId, Option<u64>)>;
+pub(crate) type LoginReadings = Vec<(AccountId, Option<vapor_providers::claude_login::Expiry>)>;
 
 /// What one probe pass found.
 #[derive(Default)]
@@ -259,7 +259,11 @@ pub(crate) async fn probe_observations(
     });
     let mut jobs = JoinSet::new();
     let end = Instant::now() + LOGIN_WITHIN;
-    let agy_owner = antigravity_meter_owner(accounts.iter());
+    // Only the daemon pairs the host meter with a status line before
+    // committing it. A meter-only caller cannot identify a named login.
+    let agy_owner = antigravity_meter_owner(accounts.iter())
+        .filter(|row| collect_identity || crate::agy_login::registered(row).is_none())
+        .map(|row| &row.id);
     // A helper can consult the OS user's keychain even if given a different home.
     let show_logins = collect_identity
         && (cfg!(test) || std::env::var_os("HOME").is_some_and(|own| Path::new(&own) == home_dir));
@@ -347,7 +351,7 @@ pub(crate) async fn probe_observations(
                     if unique_profile && let Some(status) = before.as_ref() {
                         logins.lock().unwrap_or_else(|e| e.into_inner()).push((
                             account.id.clone(),
-                            vapor_providers::claude_login::expires_at(status),
+                            vapor_providers::claude_login::Expiry::from_status(status),
                         ));
                     }
                     let mut observed = claude_auth::readiness(before.as_ref());
@@ -425,7 +429,17 @@ pub(crate) async fn probe_observations(
                             Err(why) => failed(&why),
                         }
                     }
-                    if owns_login && let Some(next) = claude_auth::updated(&readiness, &observed) {
+                    if owns_login
+                        && !discard
+                        && usage.is_some()
+                        && observed == AccountReadiness::Ready
+                        && vapor_providers::interrupted::account_held(&account)
+                    {
+                        account.readiness = AccountReadiness::Ready;
+                        readiness_changed = true;
+                    } else if owns_login
+                        && let Some(next) = claude_auth::updated(&readiness, &observed)
+                    {
                         account.readiness = next;
                         readiness_changed = true;
                     }
@@ -455,6 +469,17 @@ pub(crate) async fn probe_observations(
                         account.usage = None;
                         account.readiness = vapor_providers::onboarding::signed_out_of_codex();
                         return Some((idx, Observation::without_meter(account)));
+                    }
+                    // The RPC checks the account on both sides of the meter request.
+                    // Neither a sign-in alone nor an empty response lifts a hold.
+                    if vapor_providers::interrupted::account_held(&account)
+                        && read.as_ref().is_ok_and(|r| {
+                            r.verified_chatgpt
+                                && (r.account_id.is_some() || r.email.is_some())
+                                && (r.usage.five_hour.is_some() || r.usage.weekly.is_some())
+                        })
+                    {
+                        account.readiness = vapor_proto::AccountReadiness::Ready;
                     }
                     read.map_err(|why| failed(&why)).ok().map(|r| {
                         let identity = if collect_identity
@@ -566,6 +591,14 @@ async fn read_claude(
     now_secs: u64,
     until: Instant,
 ) -> Result<ClaudeUsageReport, String> {
+    // A cached meter may predate the hold. Require a successful request
+    // from this profile, with the same payer before and after it.
+    if vapor_providers::interrupted::account_held(account) {
+        let answer = probe_claude_usage_native(bin, account.config_dir.as_deref(), now_secs);
+        return timeout_at(until, answer)
+            .await
+            .map_err(|_| TOO_LONG.to_owned())?;
+    }
     let wrote = || claude_wrote(folder, account, status, now_secs);
     if let Some(report) = wrote().await {
         return Ok(report);
@@ -721,9 +754,9 @@ pub(crate) fn claude_session_can_resume(
         })
 }
 
-/// The wrapper reports the refusal it saw on screen even when Antigravity writes
-/// nothing to the transcript. Only a later native reading for that login can
-/// narrow the reported limit to Claude and GPT while Gemini still has room.
+/// A generic refusal can still be narrowed to Claude and GPT by a later
+/// native reading for the same login. An explicit third-party report never
+/// starts the login cooldown in the first place.
 pub(crate) fn antigravity_third_party_only_session_limit(
     current: &AccountRecord,
     fresh: &AccountRecord,
@@ -738,15 +771,15 @@ pub(crate) fn antigravity_third_party_only_session_limit(
         && vapor_providers::antigravity::only_third_party_limit(fresh, now_secs)
 }
 
-/// A single custom enrollment can launch through the native client. Only
-/// a named active slot or the imported local profile can claim its meter.
+/// Which enrollment can ask the host for its meter. The status line
+/// decides which registered login receives the answer.
 pub(crate) fn antigravity_meter_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
-) -> Option<&'a vapor_proto::AccountId> {
+) -> Option<&'a AccountRecord> {
     let row = vapor_providers::antigravity::native_owner(local)?;
     (vapor_providers::import::is_local_antigravity_id(&row.id.0)
         || row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET))
-    .then_some(&row.id)
+    .then_some(row)
 }
 
 /// Antigravity does not identify the refused group in every session.
@@ -1624,6 +1657,62 @@ exit 1
         assert_eq!(usage.five_hour.as_ref().unwrap().used, BasisPoints(2_500));
         assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
+        // A failed request or an empty success cannot lift a provider hold.
+        // The global meter only speaks for the active login.
+        let state = crate::state::DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.to_path_buf())
+            .with_host_id(HostId("local".into()));
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account is blocked due to a Terms of Service violation.".into(),
+        };
+        for slot in ["active", "parked"] {
+            let mut row = sample_account(
+                &format!("antigravity:{slot}"),
+                slot,
+                ProviderKind::Antigravity,
+            );
+            row.facets.insert(
+                vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+                serde_json::json!({"state":slot}),
+            );
+            row.readiness = held.clone();
+            state.upsert_account(row).await.unwrap();
+        }
+        let empty = home.join("empty-agy");
+        vapor_test_support::write_executable(&empty, "#!/bin/sh\necho '{\"buckets\":[]}'\n", 0o755);
+        let failed = home.join("failed-agy");
+        vapor_test_support::write_executable(
+            &failed,
+            r#"#!/bin/sh
+echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}'
+"#,
+            0o755,
+        );
+        for (bin, expected) in [
+            ("missing-agy", held.clone()),
+            (failed.to_str().unwrap(), held.clone()),
+            (empty.to_str().unwrap(), held.clone()),
+            (script.to_str().unwrap(), AccountReadiness::Ready),
+        ] {
+            let snap = state
+                .probe_local_usage_with_home_and_bins(&home, bin, "missing", "missing")
+                .await
+                .unwrap();
+            let active = snap
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == "antigravity:active")
+                .unwrap();
+            let parked = snap
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == "antigravity:parked")
+                .unwrap();
+            assert_eq!(active.readiness, expected);
+            assert_eq!(parked.readiness, held);
+        }
+
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1977,6 +2066,35 @@ fi
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"one"}"#;
         let replacement =
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"two"}"#;
+        // Auth status alone cannot lift a hold. The same profile must also
+        // complete a fresh request without switching payer underneath it.
+        let mut suspended = native.clone();
+        suspended.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+        };
+        state.upsert_account(suspended.clone()).await.unwrap();
+        for (later, expected) in [
+            (None, suspended.readiness.clone()),
+            (Some(replacement), suspended.readiness.clone()),
+            (Some(original), AccountReadiness::Ready),
+        ] {
+            fs::write(profile.join("status"), original).unwrap();
+            if let Some(later) = later {
+                fs::write(profile.join("next"), later).unwrap();
+            }
+            let snap = state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "missing",
+                    bin.to_str().unwrap(),
+                    "missing",
+                )
+                .await
+                .unwrap();
+            let row = snap.accounts.iter().find(|r| r.id == native.id).unwrap();
+            assert_eq!(row.readiness, expected);
+        }
         for (prior, later, expected) in [
             (
                 AccountReadiness::Ready,
@@ -2914,16 +3032,18 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 session: session_id.0.clone(),
             }))
             .with_state(state.clone());
-        let event = PoolEvent::LimitHit {
-            session_id,
-            account_id: id.clone(),
-            provider,
-            reason: "Antigravity usage limit reached".into(),
-            resolved_by_reset: false,
-        };
-        let send_report = async || {
+        const THIRD_PARTY: &str = "Antigravity third-party usage limit reached";
+        const GENERAL: &str = "Antigravity usage limit reached";
+        let send_report = async |report_id: &str, reason: &str| {
+            let event = PoolEvent::LimitHit {
+                session_id: session_id.clone(),
+                account_id: id.clone(),
+                provider,
+                reason: reason.into(),
+                resolved_by_reset: false,
+            };
             let body = serde_json::json!({
-                "id": "refusal", "type": "harness.limit.reached", "event": event
+                "id": report_id, "type": "harness.limit.reached", "event": event
             });
             let request = Request::post("/events/reports")
                 .body(Body::from(body.to_string()))
@@ -2931,8 +3051,21 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             let response = reports.clone().oneshot(request).await.unwrap();
             assert!(response.status().is_success());
         };
-        send_report().await;
+        // The screen names the group even before the first meter reading.
+        let before = state.account(&id).await.unwrap();
+        assert!(before.usage.is_none());
+        send_report("third-party", THIRD_PARTY).await;
+        assert_eq!(state.account(&id).await.unwrap(), before);
+        let history = state.quota_history(Some(&id), 0).unwrap();
+        assert_eq!(history.marks.len(), 1);
+        assert_eq!(history.marks[0].group.as_deref(), Some("3p"));
+        assert_eq!(history.marks[0].window, None);
+        assert_eq!(history.marks[0].scheduled_reset_at_secs, None);
+
+        send_report("refusal", GENERAL).await;
         let limited = state.account(&id).await.unwrap();
+        send_report("another-third-party", THIRD_PARTY).await;
+        assert_eq!(state.account(&id).await.unwrap(), limited);
         // Place the reading relative to the report, independent of how long the test takes.
         let noted = vapor_core::lease::session_limit_noted_at(&limited, 0)
             .flatten()
@@ -2963,12 +3096,32 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             ledger.sync_meter_readiness(&id, now);
         }
         // A lost reply must not put Gemini back on hold after the next reading.
-        send_report().await;
+        send_report("refusal", GENERAL).await;
+        send_report("third-party", THIRD_PARTY).await;
+        assert_eq!(state.quota_history(Some(&id), 0).unwrap().marks.len(), 2);
         let ready = state.account(&id).await.unwrap();
         assert_eq!(ready.readiness, AccountReadiness::Ready);
         assert!(vapor_providers::antigravity::only_third_party_limit(
             &ready, now
         ));
+        // A new report can name the full window, but cannot undo a person's hold.
+        let held = state
+            .hold_account_until(&id, "pause".into(), Some(now + 600))
+            .await
+            .unwrap()
+            .unwrap();
+        send_report("metered", THIRD_PARTY).await;
+        assert_eq!(state.account(&id).await.unwrap(), held);
+        let history = state.quota_history(Some(&id), 0).unwrap();
+        assert_eq!(history.marks.len(), 3);
+        let full = history
+            .marks
+            .iter()
+            .find(|mark| mark.window.is_some())
+            .unwrap();
+        assert_eq!(full.group.as_deref(), Some("3p"));
+        assert_eq!(full.window, Some(vapor_proto::QuotaWindowName::FiveHour));
+        assert_eq!(full.scheduled_reset_at_secs, Some(now + 4323));
     }
 
     #[test]
@@ -3280,7 +3433,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     }
 
     #[test]
-    fn stale_codex_session_limit_needs_a_drop_and_room_on_all_meters() {
+    fn stale_codex_session_limit_needs_a_drop_and_room_on_the_shared_meters() {
         let stale_codex_session_limit = |readiness: &AccountReadiness,
                                          previous: Option<&UsageSnapshot>,
                                          fresh: &UsageSnapshot,
@@ -3440,7 +3593,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             ));
         }
 
-        // Per-model group limits must never be cleared while any group window is full or matches.
         let full_group = UsageSnapshot {
             groups: vec![vapor_proto::QuotaGroup {
                 name: "Codex-Spark".into(),
@@ -3454,12 +3606,22 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             }],
             ..open_other.clone()
         };
-        assert!(!stale_codex_session_limit(
-            &limit_seen,
-            Some(&capped_week),
-            &full_group,
-            now
-        ));
+        // [limit.wait] One model's own limit closes the login only for that model. It can't
+        // keep the login shut, and its end opens nothing.
+        let mut both_capped = capped_week.clone();
+        both_capped.groups.clone_from(&full_group.groups);
+        for (prior, fresh, open) in [
+            (&capped_week, &full_group, true),
+            (&both_capped, &full_group, true),
+            (&both_capped, &open_other, true),
+            (&full_group, &open_other, false),
+        ] {
+            assert_eq!(
+                stale_codex_session_limit(&limit_seen, Some(prior), fresh, now),
+                open,
+                "from {prior:?} to {fresh:?}"
+            );
+        }
 
         // The weekly meter can renew while a different meter remains capped.
         let mut rolling = open_other.clone();
@@ -3479,32 +3641,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 now + 11
             ));
         }
-
-        // A model cap survives even if the ordinary meter also changed.
-        let mut both_capped = capped_week.clone();
-        both_capped.groups.clone_from(&full_group.groups);
-        assert!(!stale_codex_session_limit(
-            &limit_seen,
-            Some(&both_capped),
-            &open_other,
-            now
-        ));
-        let mut reopened = full_group.clone();
-        let primary = reopened.groups[0].five_hour.as_mut().unwrap();
-        primary.used = BasisPoints(9_900);
-        assert!(!stale_codex_session_limit(
-            &limit_seen,
-            Some(&both_capped),
-            &reopened,
-            now
-        ));
-        reopened.groups[0].five_hour.as_mut().unwrap().used = BasisPoints(800);
-        assert!(stale_codex_session_limit(
-            &limit_seen,
-            Some(&both_capped),
-            &reopened,
-            now
-        ));
 
         let full_other = UsageSnapshot {
             weekly: Some(QuotaWindow {
@@ -3629,6 +3765,36 @@ done
             .await
             .unwrap();
         assert_eq!(snap.accounts[0].readiness, AccountReadiness::Ready);
+
+        // A provider hold survives both a failed read and a cached meter.
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account has been deactivated.".into(),
+        };
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger
+                .observe_account_readiness(&account.id, held.clone())
+                .unwrap();
+            ledger.clear_account_usage(&account.id).unwrap();
+        }
+        fs::create_dir_all(home.join(".config/vapor")).unwrap();
+        fs::write(home.join(".config/vapor/usage.json"),
+            r#"{"providers":{"codex":{"accounts":[{"id":"default","five_hour":{"usedPercent":5}}]}}}"#).unwrap();
+        for (bin, expected) in [
+            ("missing-codex", held),
+            (codex_bin.to_str().unwrap(), AccountReadiness::Ready),
+        ] {
+            let snap = state
+                .probe_local_usage_with_home_and_bins(&home, "missing-agy", "missing-claude", bin)
+                .await
+                .unwrap();
+            assert_eq!(snap.accounts[0].readiness, expected);
+            if bin == "missing-codex" {
+                let cached = snap.accounts[0].usage.as_ref().unwrap();
+                assert_eq!(cached.five_hour.as_ref().unwrap().used, BasisPoints(500));
+            }
+        }
 
         let _ = fs::remove_dir_all(&home);
     }

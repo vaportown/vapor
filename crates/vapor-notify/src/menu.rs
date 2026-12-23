@@ -17,7 +17,7 @@ pub const PATH: &str = "/v2/permission-menu/timed";
 /// The most text that a wrapper offers. A longer request has to be read in the client.
 pub const MAX_TEXT: usize = 64 * 1024;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Menu {
     /// Counts the menus of one wrapper. A menu whose words change is another menu.
     pub id: u64,
@@ -26,6 +26,12 @@ pub struct Menu {
     /// What the client says about it, such as why it asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Why Vapor left it to the person: the fixed rule that matched, or its review's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// It is about money, secrets, or a delete that nothing brings back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub care: bool,
 }
 
 // The words are the person's work, secrets included. They belong on their screen only.
@@ -114,7 +120,8 @@ mod tests {
                 "menu": {"id": 3, "text": "Run cargo test", "later": true}}"#,
         )
         .unwrap();
-        assert_eq!(report.menu.unwrap().id, 3);
+        let menu = report.menu.unwrap();
+        assert_eq!((menu.id, menu.held, menu.care), (3, None, false));
         assert_eq!(report.took, None);
         let reply: Reply =
             serde_json::from_str(r#"{"answer": {"id": 3, "allow": true, "expires_at_ms": 15000, "later": 1}, "later": 1}"#)
@@ -129,6 +136,8 @@ mod tests {
             id: 1,
             text: "Run deploy --token abc".into(),
             detail: Some("It needs abc".into()),
+            held: Some("It sends abc".into()),
+            care: true,
         };
         assert!(!format!("{menu:?}").contains("abc"));
     }

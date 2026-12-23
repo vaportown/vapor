@@ -34,16 +34,18 @@ def closed(home):
         me.tap(f"{listed} closed")
         me.sees("Find in titles", title)
         me.picture(f"closed-{client}")
-        home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”", finding=70)
+        home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”")
         me.tap(title)
         again = until(lambda: next((c for c in home.clients() if c["pid"] != first["pid"]), None), f"{client} doesn't come back")
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")
         home.front(title, "Done.", picture=f"again-{client}")
         opened = home.app.front_tab()
-        home.check(choice(again["args"]) == choice(first["args"]), f"it had {choice(first['args'])} and has {choice(again['args'])}", finding=66 if client == "claude" else None)
+        # Vapor may name the release that the conversation ran with where it named the family before.
+        had, has = ((c["model"], choice(c["args"])[1]) for c in (first, again))
+        home.check(has == had, f"it had {had} and has {has}")
         me.misses(f"{listed} closed")
         if listed == 1:
-            home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it", finding=74)
+            home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it")
         if "Find in titles" in me.text():
             me.key("esc")
         me.sees("1 done")

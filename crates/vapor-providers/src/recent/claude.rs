@@ -9,21 +9,11 @@ use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
 /// Rows that look like the person's words and aren't begin like this.
-const NOT_ASKED: [&str; 3] = [
-    "<bash-input>",
-    "<bash-stdout>",
-    "[Request interrupted by user",
-];
+const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STOPPED];
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     if !main_record(row) {
         return;
-    }
-    // Words that the person typed while the agent worked have no other row.
-    let typed = &row["attachment"];
-    if typed["type"] == "queued_command" && typed["commandMode"] == "prompt" && by_person(typed) {
-        let text = extract_text_content(&typed["prompt"]);
-        asked(shelf, &text.unwrap_or_default());
     }
     if let Some(turn) = parse_claude_turn(row) {
         if turn.role == "assistant" {

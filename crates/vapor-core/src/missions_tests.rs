@@ -628,6 +628,7 @@ fn an_answer_that_doesnt_fit_is_refused() {
 fn a_worker_runs_on_any_client() {
     for model in Family::ALL {
         let mut bed = Bed::new();
+        bed.mission.models = vec![model];
         bed.wait(120);
         let start = Act::Start {
             client: model.client(),
@@ -639,6 +640,80 @@ fn a_worker_runs_on_any_client() {
         assert_eq!(bed.worker("w1").model, model);
         assert_eq!(bed.todo(), [open(W1, "w1", None)]);
     }
+}
+
+// A manager decides alone, so it takes nothing weaker than the person's own model.
+#[test]
+fn a_manager_hires_nothing_weaker_than_the_persons_model() {
+    for (model, allowed) in [
+        (Family::Opus, true),
+        (Family::Astra, true),
+        (Family::Neon, true),
+        (Family::Fable, false),
+        (Family::Sonnet, false),
+        (Family::Sol, false),
+        (Family::Terra, false),
+        (Family::Helium, false),
+    ] {
+        let mut bed = Bed::new();
+        assert_eq!(bed.seen.usual, Family::Opus);
+        assert!(bed.mission.models.is_empty());
+        bed.wait(120);
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        let hired = bed.manager.workers.len();
+        assert_eq!(hired, usize::from(allowed), "{model:?}");
+    }
+}
+
+#[test]
+fn a_worker_can_move_up_on_its_client_or_take_the_first_model_elsewhere() {
+    let mut bed = Bed::new();
+    bed.seen.usual = Family::Sol;
+    for (model, allowed) in [
+        (Family::Astra, true),
+        (Family::Sol, true),
+        (Family::Terra, false),
+        (Family::Opus, true),
+        (Family::Sonnet, false),
+        (Family::Neon, true),
+        (Family::Carbon, false),
+    ] {
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        assert_eq!(
+            bed.view().act(&Author::Manager, &start).is_ok(),
+            allowed,
+            "{model:?}"
+        );
+    }
+}
+
+#[test]
+fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
+    let mut bed = Bed::new();
+    bed.seen.usual = Family::DeepSeek;
+    let start = Act::Start {
+        client: Client::OpenCode,
+        model: Family::DeepSeek,
+        effort: None,
+        brief: "Fix it.".into(),
+    };
+    assert_eq!(model_for(&[], Some(bed.seen.usual)), Family::Opus);
+    for by in [Author::Manager, Author::Chat, Author::Person] {
+        assert!(bed.view().act(&by, &start).is_err());
+    }
+    bed.mission.models = vec![Family::Opus, Family::DeepSeek];
+    assert!(bed.view().act(&Author::Manager, &start).is_ok());
 }
 
 #[test]
@@ -1274,6 +1349,82 @@ fn a_finished_turn_is_logged_once_and_wakes_the_manager() {
     bed.answer(bed.now + DAY, false, Vec::new());
     bed.wait(HOUR);
     assert_eq!(bed.count(EntryKind::Result), 1);
+}
+
+/// The filter wouldn't know half of a password, so it comes before each cut.
+#[test]
+fn a_cut_leaves_no_half_password_in_the_log() {
+    let key = "Kf8sQz2LmX9vTb4R";
+    let long = |most: usize| format!("{} {key} ends it.", "x".repeat(most - 10));
+    let mut bed = Bed::checked();
+    let name = bed.act(Author::Chat, start(&long(HEADLINE))).unwrap();
+    bed.open(&name.unwrap());
+    bed.wait(60);
+    bed.finishes(W1, "t1", &long(RESULT));
+    bed.wait(20);
+    assert_eq!(bed.last().text.chars().count(), RESULT);
+    bed.act(Author::Chat, tell("w1", &long(HEADLINE))).unwrap();
+    let half = bed.log.iter().filter(|e| e.text.contains(&key[..6]));
+    let half: Vec<_> = half.collect();
+    assert!(half.is_empty(), "{half:#?}");
+}
+
+/// Every session can read the status of every mission.
+#[test]
+fn a_status_has_no_password() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    let answer = ManagerAnswer {
+        status: "It runs with TOKEN=hunter2.".into(),
+        next_check: String::new(),
+        done: false,
+        actions: Vec::new(),
+    };
+    bed.ends(Outcome::Answer(answer, T0 + DAY));
+    assert_eq!(bed.mission.status_line, "It runs with TOKEN=[redacted].");
+}
+
+/// The store writes a question and its answer as one entry, in the person's name. A worker
+/// wrote the question.
+#[test]
+fn a_model_reads_only_the_passwords_that_the_person_or_the_chat_wrote() {
+    use EntryKind::{Answer, Message, Note};
+    for (author, kind, text) in [
+        (Author::Person, Message, "Use TOKEN=theirs."),
+        (Author::Chat, Note, "Use TOKEN=theirs."),
+        (Author::Worker, Note, "It has TOKEN=hunter2."),
+        (
+            Author::Person,
+            Answer,
+            "Is it TOKEN=hunter2?\n\nAnswer: No, TOKEN=theirs.",
+        ),
+        // The worker's own words look like an answer.
+        (
+            Author::Person,
+            Answer,
+            "Right?\n\nAnswer: TOKEN=hunter2\n\nAnswer: No, TOKEN=theirs.",
+        ),
+        (
+            Author::Person,
+            Answer,
+            "Right?\n\nAnswer: TOKEN=hunter2\n\n\
+             The person closed this question without an answer.",
+        ),
+    ] {
+        let entry = Entry {
+            seq: 1,
+            at: T0,
+            author,
+            kind,
+            text: text.into(),
+            session: None,
+            key: None,
+        };
+        let read = for_a_model(&entry);
+        assert!(!read.contains("hunter2"), "{read}");
+        let theirs = |text: &str| text.contains("TOKEN=theirs");
+        assert_eq!(theirs(&read), theirs(text), "{read}");
+    }
 }
 
 #[test]

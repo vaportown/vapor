@@ -388,18 +388,68 @@ fn quota_refusal(before: &[String], picker_reset: Option<&str>) -> Option<Antigr
     picker_reset.is_none().then(|| usage_limit(notice))?
 }
 
+const SHORT_LIMITS: &[(Scope, &str)] = &[
+    (
+        Scope::Model,
+        "⚠ You have exhausted your quota on this model.",
+    ),
+    (Scope::Individual, "⚠ You've reached your quota limit."),
+    (
+        Scope::Individual,
+        "⚠ You've reached your Google AI Pro quota limit.",
+    ),
+    (
+        Scope::Individual,
+        "⚠ You've reached your Google AI Ultra quota limit.",
+    ),
+    (Scope::Individual, "⚠ 5-hour usage limit reached"),
+    (
+        Scope::Billing,
+        "⚠ Your AI credits balance is too low to continue.",
+    ),
+    (
+        Scope::Billing,
+        "⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+    ),
+    (
+        Scope::Billing,
+        "⚠ your organization's AI spending limit was reached; ask your admin to raise it",
+    ),
+];
+
+const TIMED_LIMITS: &[(Scope, &str)] = &[
+    (
+        Scope::Individual,
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
+    ),
+    (
+        Scope::ThirdParty,
+        "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in",
+    ),
+    (
+        Scope::ThirdParty,
+        "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in",
+    ),
+    (
+        Scope::Model,
+        "⚠ You have exhausted your capacity on this model. Your quota will reset after",
+    ),
+];
+
+/// The first sentence can appear before the reset time or error ID.
+pub(crate) fn limit_openings() -> impl Iterator<Item = &'static str> {
+    SHORT_LIMITS
+        .iter()
+        .chain(TIMED_LIMITS)
+        .map(|&(_, text)| text.split_inclusive('.').next().unwrap_or(text))
+}
+
 fn usage_limit(rows: &[String]) -> Option<AntigravityLimit> {
     let mut words = rows.iter().flat_map(|line| line.split_whitespace());
-    if let Some(scope) = [
-        (Scope::Model, "⚠ You have exhausted your quota on this model."),
-        (Scope::Individual, "⚠ You've reached your quota limit."),
-        (Scope::Individual, "⚠ You've reached your Google AI Pro quota limit."),
-        (Scope::Individual, "⚠ You've reached your Google AI Ultra quota limit."),
-        (Scope::Individual, "⚠ 5-hour usage limit reached"),
-        (Scope::Billing, "⚠ Your AI credits balance is too low to continue."),
-        (Scope::Billing, "⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds."),
-        (Scope::Billing, "⚠ your organization's AI spending limit was reached; ask your admin to raise it"),
-    ].into_iter().find_map(|(scope, text)| eq_norm_words_iter(words.clone(), text).then_some(scope)) {
+    if let Some(&(scope, _)) = SHORT_LIMITS
+        .iter()
+        .find(|(_, text)| eq_norm_words_iter(words.clone(), text))
+    {
         return Some(AntigravityLimit {
             scope,
             reset_after_secs: None,
@@ -407,26 +457,9 @@ fn usage_limit(rows: &[String]) -> Option<AntigravityLimit> {
     }
     let time = words.next_back()?.strip_suffix('.')?;
     let seconds = reset_seconds(time)?;
-    let scope = [
-        (
-            Scope::Individual,
-            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
-        ),
-        (
-            Scope::ThirdParty,
-            "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in",
-        ),
-        (
-            Scope::ThirdParty,
-            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in",
-        ),
-        (
-            Scope::Model,
-            "⚠ You have exhausted your capacity on this model. Your quota will reset after",
-        ),
-    ]
-    .into_iter()
-    .find_map(|(scope, text)| eq_norm_words_iter(words.clone(), text).then_some(scope))?;
+    let &(scope, _) = TIMED_LIMITS
+        .iter()
+        .find(|(_, text)| eq_norm_words_iter(words.clone(), text))?;
     Some(AntigravityLimit {
         scope,
         reset_after_secs: Some(seconds),
@@ -1122,6 +1155,30 @@ mod tests {
             &[],
         ] {
             assert_eq!(read(other), None, "{other:?}");
+        }
+    }
+
+    /// The refusals Antigravity CLI 1.6.3 drew at a used-up quota. The first two are the
+    /// service's words, the last the client's own.
+    #[test]
+    fn every_recorded_quota_refusal_is_a_usage_limit() {
+        for notice in [
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 40s.",
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ You have exhausted your quota on this model.",
+        ] {
+            let rows = screen(&[
+                "> Go on with the next one.",
+                "",
+                notice,
+                "Error ID: 0d370265-b835-4f15-9961-ece82dcae5ca-3",
+                "",
+                RULE,
+                ">",
+                RULE,
+                "? for shortcuts                             Gemini 3.8 Flash · high",
+            ]);
+            assert_eq!(composer(&rows), Some(Composer::UsageLimit), "{notice}");
         }
     }
 

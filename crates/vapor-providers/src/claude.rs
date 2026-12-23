@@ -16,6 +16,10 @@ use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
+mod inbox;
+pub use inbox::Waiting;
+pub(crate) use inbox::{Inbox, arrived};
+
 const MAX_RECENT_TURNS: usize = 20;
 
 /// Provider adapter for Anthropic's Claude Code CLI.
@@ -193,6 +197,21 @@ pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
         args.remove(at);
     }
     true
+}
+
+/// Takes out what names a conversation in a Claude command line: `--resume`, `-r`,
+/// `--session-id`, each with its ID, and `--fork-session`.
+pub fn without_conversation(args: &mut Vec<String>) {
+    while let Some((at, _)) = resume_source(args).or_else(|| pinned_id(args)) {
+        let one_word = ["--resume=", "--session-id="]
+            .iter()
+            .any(|name| args[at].starts_with(name));
+        args.drain(if one_word { at } else { at - 1 }..=at);
+    }
+    let end = options(args).len();
+    if let Some(at) = args[..end].iter().position(|a| a == "--fork-session") {
+        args.remove(at);
+    }
 }
 
 /// The conversation a `--resume <id>` names, whether or not it is forked.
@@ -657,48 +676,58 @@ pub fn place_conversation(
     if !is_conversation_id(id) {
         return Err(format!("`{id}` is not a Claude conversation id"));
     }
-    let from = conversation_path(source, cwd, id);
-    let to = conversation_path(target, cwd, id);
+    place_file(
+        &conversation_path(source, cwd, id),
+        &conversation_path(target, cwd, id),
+        id,
+        now_secs,
+    )
+}
+
+/// Copies the file of conversation `id` from `from` to `to`, as [`place_conversation`] says.
+pub(crate) fn place_file(
+    from: &Path,
+    to: &Path,
+    id: &str,
+    now_secs: u64,
+) -> Result<Placement, String> {
     let modified = |path: &Path| {
         fs::symlink_metadata(path)
             .ok()
             .filter(|m| m.file_type().is_file())
             .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
     };
-    let (have, want) = (modified(&to), modified(&from));
-    let untouched = |path: PathBuf| Placement {
-        path,
+    let (have, want) = (modified(to), modified(from));
+    let mut placement = Placement {
+        path: to.to_owned(),
         wrote: None,
         moved_aside: None,
-        source: from.clone(),
+        source: from.to_owned(),
     };
     if from == to || want.is_none() {
         return have
-            .map(|_| untouched(to))
-            .ok_or_else(|| format!("conversation {id} was not found under {}", source.display()));
+            .map(|_| placement)
+            .ok_or_else(|| format!("conversation {id} was not found at {}", from.display()));
     }
-    let mut moved_aside = None;
-    if let (Some(have), Some(want)) = (have, want) {
-        if have >= want {
-            return Ok(untouched(to));
-        }
-        let kept = to.with_file_name(format!("{id}.jsonl.before-resume-{now_secs}"));
-        fs::rename(&to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
-        moved_aside = Some(kept);
+    if have >= want {
+        return Ok(placement);
     }
-    if let Err(err) = stage_file_atomic(&from, &to) {
+    if have.is_some() {
+        let mut kept = to.as_os_str().to_owned();
+        kept.push(format!(".before-resume-{now_secs}"));
+        let kept = PathBuf::from(kept);
+        fs::rename(to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
+        placement.moved_aside = Some(kept);
+    }
+    if let Err(err) = stage_file_atomic(from, to) {
         // The older copy goes back where it was.
-        if let Some(kept) = &moved_aside {
-            let _ = put_back(kept, &to);
+        if let Some(kept) = &placement.moved_aside {
+            let _ = put_back(kept, to);
         }
         return Err(format!("could not copy conversation {id}: {err}"));
     }
-    Ok(Placement {
-        wrote: FileStamp::of(&to),
-        path: to,
-        moved_aside,
-        source: from,
-    })
+    placement.wrote = FileStamp::of(to);
+    Ok(placement)
 }
 
 /// Kind of background work a Claude client started.
@@ -849,8 +878,9 @@ fn is_handoff_telemetry_type(ty: &str) -> bool {
     )
 }
 
-/// The row in which `completed_turn` keeps the work that is running, for the reader below.
-pub(crate) const BACKGROUND_ROW: &str = "vapor-background";
+/// The row in which `completed_turn` keeps what the client holds at the end of the other rows:
+/// the work that is running, and the messages that wait.
+pub(crate) const HELD_ROW: &str = "vapor-held";
 
 #[derive(Default)]
 pub(crate) struct BackgroundTracker {
@@ -861,7 +891,7 @@ pub(crate) struct BackgroundTracker {
 
 impl BackgroundTracker {
     pub(crate) fn observe(&mut self, record: &Value) {
-        if record["type"] == BACKGROUND_ROW {
+        if record["type"] == HELD_ROW {
             for job in record["jobs"].as_array().into_iter().flatten() {
                 if let Ok(work) = serde::Deserialize::deserialize(job) {
                     self.start(work);
@@ -1179,11 +1209,8 @@ pub(crate) struct AssistantMessage {
 impl AssistantMessage {
     pub fn append(&mut self, row: &Value) {
         let message = &row["message"];
-        self.blocked |= row["isApiErrorMessage"] == true
-            || message["model"] == "<synthetic>"
-            || message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+        self.blocked |=
+            row["isApiErrorMessage"] == true || message["model"] == "<synthetic>" || uses_tool(row);
         self.complete = !self.blocked && final_message(row);
         if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
             if !self.text.is_empty() {
@@ -1207,8 +1234,16 @@ impl AssistantMessage {
                 },
                 value.complete,
             );
+        } else if value.complete {
+            turns.close();
         }
     }
+}
+
+fn uses_tool(row: &Value) -> bool {
+    row["message"]["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
 }
 
 struct PublicHistoryTracker {
@@ -1216,6 +1251,7 @@ struct PublicHistoryTracker {
     partial: AssistantMessage,
     forms: ClaudeForms,
     id: Option<String>,
+    inbox: Inbox,
 }
 
 impl PublicHistoryTracker {
@@ -1225,34 +1261,70 @@ impl PublicHistoryTracker {
             partial: AssistantMessage::default(),
             forms: ClaudeForms::default(),
             id: None,
+            inbox: Inbox::default(),
         }
     }
 
     fn observe(&mut self, val: &Value) {
-        if !main_record(val) {
+        let arrived = arrived(val).is_some();
+        if !arrived && !main_record(val) {
             return;
         }
-        if !same_answer(self.id.as_deref(), val) {
-            self.partial.flush(&mut self.turns);
-            self.id = val["message"]["id"]
-                .as_str()
-                .filter(|_| val["type"] == "assistant")
-                .map(str::to_owned);
+        let turn = parse_claude_turn(val);
+        let speaks = val["type"] == "assistant";
+        if speaks && !same_answer(self.id.as_deref(), val) {
+            self.end_message();
+            self.id = val["message"]["id"].as_str().map(str::to_owned);
+        } else if !speaks && (arrived || turn.is_some() || val["type"] == "user") {
+            // Any other row can stand between two parts of one answer.
+            self.end_message();
+        }
+        let idle = !self.turns.has_open_request();
+        for given in self.inbox.observe(val) {
+            // Where nothing was left to do, what the agent was given is its task.
+            if idle {
+                self.asked(given);
+            }
+        }
+        if arrived {
+            return;
         }
         self.turns.add_replies(self.forms.observe(val));
-        if val["type"] == "assistant" {
+        if speaks {
             self.partial.append(val);
-        } else if let Some(turn) = parse_claude_turn(val) {
+            if uses_tool(val) {
+                self.turns.ran_tool();
+            }
+        } else if let Some(turn) = turn {
             self.turns.push(turn, final_message(val));
         }
     }
 
-    fn finish(mut self) -> (HandoffHistory, bool) {
+    fn asked(&mut self, text: String) {
+        let role = "user".into();
+        self.turns.push(PublicTurn { role, text }, false);
+    }
+
+    fn end_message(&mut self) {
         self.partial.flush(&mut self.turns);
+        self.id = None;
+    }
+
+    fn finish(mut self) -> (HandoffHistory, bool) {
+        self.end_message();
+        for message in std::mem::take(&mut self.inbox).unanswered() {
+            self.asked(message.text);
+        }
         let pending = self.forms.pending();
         self.turns.add_replies(self.forms.replies.take());
         (self.turns, pending)
     }
+}
+
+/// Text attached to a tool result is tool context. Treating it as a request can hide an
+/// unresolved question or reset the retry cap.
+fn has_result(content: &Value) -> bool {
+    (content.as_array()).is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
 }
 
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
@@ -1412,10 +1484,8 @@ pub(crate) fn question_pending(jsonl: &str) -> bool {
     question_context(jsonl).0
 }
 
+/// What the person or Vapor asked in this row.
 pub(crate) fn request_text(row: &Value) -> Option<String> {
-    if row["type"] != "user" {
-        return None;
-    }
     let turn = parse_claude_turn(row)?;
     (turn.role == "user").then_some(turn.text)
 }
@@ -1430,23 +1500,25 @@ pub(crate) fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     {
         return None;
     }
+    let queued = &val["attachment"];
     let role = msg
         .get("role")
         .or_else(|| val.get("type"))
         .and_then(Value::as_str)?;
-
-    if role != "user" && role != "assistant" {
-        return None;
-    }
-
-    let content = msg.get("content")?;
-    // Text attached to a tool result is tool context. Treating it as
-    // a request can hide an unresolved question or reset the retry cap.
-    if role == "user"
-        && content
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
-    {
+    let (role, content) = match role {
+        "user" | "assistant" => (role, msg.get("content")?),
+        // What the person typed while the agent worked has no other row.
+        "attachment"
+            if queued["type"] == "queued_command"
+                && queued["commandMode"] == "prompt"
+                && queued["isMeta"] != true
+                && matches!(queued["origin"]["kind"].as_str(), None | Some("human")) =>
+        {
+            ("user", &queued["prompt"])
+        }
+        _ => return None,
+    };
+    if role == "user" && has_result(content) {
         return None;
     }
     let text = extract_text_content(content)?;
@@ -1797,7 +1869,7 @@ impl ClaudeAdapter {
         }
 
         let mut active_prompt = history.last_request();
-        let inherited = history.inherit(&mut source, &mut active_prompt);
+        let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
         // Prefer the current client's bounded job list when it has one.
         let background = background.or(inherited);
         let (recent_turns, last_final_answer_index) = history.finish();
@@ -2292,6 +2364,27 @@ mod tests {
         assert_eq!(pin_fork(&mut plain, fork), None);
         assert!(!continue_fork(&mut plain, fork));
         assert_eq!(plain, args(&["--resume", id]));
+    }
+
+    #[test]
+    fn a_command_line_loses_the_conversation_it_names_and_nothing_else() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let fork = "0f8e6c1a-9999-4222-8333-444455556666";
+        let one_word = [format!("--resume={id}"), format!("--session-id={id}")];
+        for named in [
+            &["--resume", id][..],
+            &["-r", id],
+            &["--session-id", id],
+            &["--resume", id, "--fork-session", "--session-id", fork],
+            &["--fork-session", "-r", id],
+            &[&one_word[0], "--fork-session"],
+            &[&one_word[1]],
+        ] {
+            let rest = ["--model", "opus", "--", "--resume", id];
+            let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
+            without_conversation(&mut line);
+            assert_eq!(line, args(&rest), "{named:?}");
+        }
     }
 
     #[test]
@@ -3262,9 +3355,11 @@ mod tests {
             r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":"You've hit your Fable limit"}}"#,
             "\n"
         );
-        let turns = extract_public_turns(rows, 2);
+        // The refusal came before the agent could take up the news of its job.
+        let turns = extract_public_turns(rows, 3);
         assert_eq!(turns[0].text, "The build passed.");
         assert_eq!(turns[1].text, "Check the package.");
+        assert!(turns[2].role == "user" && turns[2].text.contains("Completed"));
     }
 
     #[test]
@@ -3285,6 +3380,170 @@ mod tests {
             "Wired the parser.\nTests pending."
         );
         assert_eq!(turns[1].text, "Finish testing.");
+    }
+
+    /// What the next client is told to go on with when a limit ends these rows.
+    fn goes_on_with(rows: &[Value]) -> String {
+        let dir = test_dir();
+        let path = dir.join("conversation.jsonl");
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&path, rows).unwrap();
+        let bundle = ClaudeAdapter::build_session_handoff(
+            &SessionId("session".into()),
+            "/work",
+            &claude_account("claude:src", None),
+            &claude_account("claude:dst", None),
+            "",
+            &dir,
+            HandoffSource {
+                path: Some(&path),
+                action: HandoffAction::Resume,
+                previous: None,
+            },
+        )
+        .unwrap();
+        let typed = &bundle.continuation_prompt;
+        assert!(
+            typed.contains("Resume only the interrupted request"),
+            "{typed}"
+        );
+        bundle.active_prompt.unwrap()
+    }
+
+    #[test]
+    fn a_limit_goes_on_with_the_work_that_it_cut_off_whoever_began_it() {
+        use serde_json::json;
+        let row = |kind: &str, text: &str| json!({"type": "user", "origin": {"kind": kind}, "message": {"role": "user", "content": text}});
+        let person = |text: &str| row("human", text);
+        let notice = |id: &str| {
+            format!("<task-notification>\n<task-id>{id}</task-id>\n</task-notification>")
+        };
+        let job = |id: &str| row("task-notification", &notice(id));
+        let step = |stop: &str, content: Value| json!({"type": "assistant", "message": {"id": content.to_string(), "role": "assistant", "stop_reason": stop, "content": [content]}});
+        let answer = step("end_turn", json!({"type": "text", "text": "All done."}));
+        let silent = step("end_turn", json!({"type": "thinking", "thinking": "Hm."}));
+        let tool = step(
+            "tool_use",
+            json!({"type": "tool_use", "id": "t", "name": "Bash"}),
+        );
+        let refused = json!({"type": "assistant", "isApiErrorMessage": true, "error": "rate_limit", "message": {"model": "<synthetic>", "role": "assistant", "content": "You've hit your limit"}});
+        let queued = |operation: &str, text: &str| json!({"type": "queue-operation", "operation": operation, "content": text});
+        let joined = |kind: &str, mode: &str, text: &str| json!({"type": "attachment", "attachment": {"type": "queued_command", "commandMode": mode, "origin": {"kind": kind}, "prompt": text}});
+        let agent = "Another Claude session sent a message:\nRename the crate.";
+        let mut from_agent = row("peer", agent);
+        from_agent["isMeta"] = json!(true);
+        from_agent["origin"]["body"] = json!("Rename the crate.");
+        let scheduled = json!({"type": "user", "isMeta": true, "scheduledTaskId": "7", "message": {"role": "user", "content": "Check the deploy."}});
+        let summary = json!({"type": "user", "isCompactSummary": true, "message": {"role": "user", "content": "This session is being continued."}});
+        let compacted = json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"});
+        let follow_up = "Vapor follow-up: Run the tests.";
+        let test = person("Add a test.");
+        let both = |second: &str| format!("Add a test.\n\n{second}");
+        for (what, rows, named) in [
+            ("a finished job", vec![job("a"), tool.clone()], notice("a")),
+            ("a job that nobody took up", vec![job("a")], notice("a")),
+            (
+                "two finished jobs",
+                vec![job("a"), job("b"), tool.clone()],
+                format!("{}\n\n{}", notice("a"), notice("b")),
+            ),
+            (
+                "another agent",
+                vec![
+                    queued(
+                        "enqueue",
+                        "<agent-message>Rename the crate.</agent-message>",
+                    ),
+                    queued("dequeue", ""),
+                    from_agent.clone(),
+                ],
+                agent.into(),
+            ),
+            (
+                "a schedule",
+                vec![scheduled, tool.clone()],
+                "Check the deploy.".into(),
+            ),
+            (
+                "a follow-up",
+                vec![person(follow_up), tool.clone()],
+                follow_up.into(),
+            ),
+            (
+                "a request, with a job that ended meanwhile",
+                vec![
+                    test.clone(),
+                    tool.clone(),
+                    queued("enqueue", &notice("a")),
+                    joined("task-notification", "task-notification", &notice("a")),
+                    joined("peer", "prompt", agent),
+                    tool.clone(),
+                ],
+                "Add a test.".into(),
+            ),
+            (
+                "a request that more was added to",
+                vec![
+                    test.clone(),
+                    tool.clone(),
+                    joined("human", "prompt", "And a note."),
+                    tool.clone(),
+                ],
+                both("And a note."),
+            ),
+            (
+                "a request before the conversation was compacted",
+                vec![test.clone(), tool.clone(), compacted, summary, tool.clone()],
+                "Add a test.".into(),
+            ),
+            (
+                "a request after one that ended without words",
+                vec![
+                    person("Delete the branch."),
+                    tool.clone(),
+                    silent,
+                    test.clone(),
+                ],
+                "Add a test.".into(),
+            ),
+            (
+                "a job, after the person stopped the request before it",
+                vec![
+                    test.clone(),
+                    tool.clone(),
+                    person("[Request interrupted by user]"),
+                    job("a"),
+                    tool.clone(),
+                ],
+                notice("a"),
+            ),
+            (
+                "words that still wait",
+                vec![test.clone(), queued("enqueue", "And a note."), tool.clone()],
+                both("And a note."),
+            ),
+            (
+                "words that were taken back",
+                vec![
+                    test.clone(),
+                    queued("enqueue", "And a note."),
+                    queued("remove", "And a note."),
+                    tool.clone(),
+                ],
+                "Add a test.".into(),
+            ),
+        ] {
+            let rows = [
+                vec![person("Fix the parser."), answer.clone()],
+                rows,
+                vec![refused.clone()],
+            ]
+            .concat();
+            assert_eq!(goes_on_with(&rows), named, "{what}");
+        }
+        // The result of a job can come in after the refusal. The next client has to know it.
+        let rows = [test, tool, refused, queued("enqueue", &notice("a"))];
+        assert_eq!(goes_on_with(&rows), both(&notice("a")));
     }
 
     #[test]

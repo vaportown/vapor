@@ -101,8 +101,8 @@ impl TurnSnapshot {
 pub(crate) struct FollowupFrame {
     pub seen: Observed,
     pub policy: Policy,
-    /// Person-only input counter (`router.selection().generation`), unaffected by terminal
-    /// focus reports (`\x1b[I` / `\x1b[O`).
+    /// Counts the person's keys (`router.typing().generation`). A look at the pane, such as
+    /// a mouse movement or a focus report, leaves it alone.
     pub selection_generation: u64,
     /// True when any modal, approval, folder question, account copy, model change,
     /// Codex dialog, blocked handoff, paid-usage prompt, human draft, reminder,
@@ -827,11 +827,11 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        // An automatic status update does not authorize a follow-up.
+        // News of a merge asks for nothing, so its answer leaves nothing open.
         if turn
             .user_prompt
             .as_deref()
-            .is_some_and(|p| p.trim_start().starts_with("Vapor:"))
+            .is_some_and(vapor_core::messaging::is_notice)
         {
             self.clear_review();
             self.remember_evaluated(turn.id);
@@ -844,7 +844,7 @@ impl AutoFollowup {
                     && turn.user_prompt.as_deref() == Some(&recap.prompt)
                     && source.user_prompt.as_deref().is_some_and(|request| {
                         !request.trim().is_empty()
-                            && !request.trim_start().starts_with("Vapor:")
+                            && !vapor_core::messaging::is_notice(request)
                             && !vapor_providers::stage::is_recap_prompt(request)
                     })
                     && !source.has_active_background
@@ -988,6 +988,7 @@ mod tests {
                 clear_to_submit: true,
             },
             policy: Policy {
+                known: true,
                 enabled: true,
                 revision: 1,
             },
@@ -1439,29 +1440,33 @@ mod tests {
     }
 
     #[test]
-    fn review_evidence_never_treats_a_status_notice_as_a_new_request() {
-        let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
-        let mut f = base_frame(Instant::now(), 12_000);
-        af.turn_seen = true;
-        let turn = sample_turn(
-            "notification",
-            12_000,
-            Some("Vapor: Pull request merged."),
-            "Should I publish?",
-        );
-        for _ in 0..4 {
-            assert_eq!(
-                tick_turn(
+    fn a_task_from_vapor_is_checked_for_work_left_and_news_of_a_merge_is_not() {
+        for (line, checked) in [
+            ("Vapor: Pull request example/repo#7 merged.", false),
+            (
+                "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. Fix it and push.",
+                true,
+            ),
+            ("Vapor: [from manager] Move the parser.", true),
+        ] {
+            let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+            let mut f = base_frame(Instant::now(), 12_000);
+            af.turn_seen = true;
+            let turn = sample_turn("message", 12_000, Some(line), "Should I publish?");
+            let mut judged = false;
+            for _ in 0..4 {
+                let action = tick_turn(
                     &mut af,
                     f,
                     &sample_facts(),
                     &TermModes::default(),
                     TurnRead::Ready(turn.clone()),
-                    &mut |_| false
-                ),
-                FollowupAction::Nothing
-            );
-            f.seen.now += Duration::from_secs(2);
+                    &mut |_| false,
+                );
+                judged |= action != FollowupAction::Nothing;
+                f.seen.now += Duration::from_secs(2);
+            }
+            assert_eq!(judged, checked, "{line}");
         }
     }
 
@@ -2604,6 +2609,7 @@ mod tests {
         // Approve is OFF while a turn runs and finishes.
         let mut f = base_frame(t0, 11_000);
         f.policy = Policy {
+            known: true,
             enabled: false,
             revision: 2,
         };
@@ -2630,6 +2636,7 @@ mod tests {
 
         // Approve is turned back ON; the turn from the disabled period must NOT be evaluated.
         f.policy = Policy {
+            known: true,
             enabled: true,
             revision: 3,
         };

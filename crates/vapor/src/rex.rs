@@ -14,7 +14,7 @@ pub(crate) mod settings;
 pub const MACOS_REX_APP_BINARY: &str =
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 
-/// Snapshot of Rex environment variables detected in the current terminal session.
+/// The Rex pane that this program runs in. Outside Rex, nothing is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RexEnv {
     pub session: Option<String>,
@@ -23,32 +23,35 @@ pub struct RexEnv {
 }
 
 impl RexEnv {
-    /// Reads `REX_SESSION`, `REX_SERVER`, and `REX_BLOCK` from the current process environment.
+    /// Reads the variables that Rex sets in each of its panes.
     pub fn detect() -> Self {
         Self::from_lookup(|key| env::var(key).ok())
     }
 
-    /// Reads Rex environment variables using a custom lookup function (testable without mutating env).
-    pub fn from_lookup<F>(mut lookup: F) -> Self
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        let clean =
-            |val: Option<String>| val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    /// A program that was started from a pane, such as an editor or tmux, hands Rex's variables
+    /// to terminals of its own. Those aren't panes, and name themselves in `TERM_PROGRAM`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let read = |name| {
+            let value = lookup(name)?.trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        let block = read("REX_BLOCK").filter(|_| read("TERM_PROGRAM").as_deref() == Some("rex"));
+        if block.is_none() {
+            return Self::default();
+        }
         Self {
-            session: clean(lookup("REX_SESSION")),
-            server: clean(lookup("REX_SERVER")),
-            block: clean(lookup("REX_BLOCK")),
+            session: read("REX_SESSION"),
+            server: read("REX_SERVER"),
+            block,
         }
     }
 
-    /// Returns `true` if any of `REX_SESSION`, `REX_SERVER`, or `REX_BLOCK` is set.
     pub fn is_inside_rex(&self) -> bool {
-        self.session.is_some() || self.server.is_some() || self.block.is_some()
+        self.block.is_some()
     }
 }
 
-/// Returns `true` if the current process is running inside a Rex terminal session.
+/// Whether this program runs in a Rex pane.
 pub fn is_inside_rex() -> bool {
     RexEnv::detect().is_inside_rex()
 }
@@ -89,23 +92,15 @@ pub fn rex_status_summary() -> String {
 
 /// Pure formatting helper for `rex_status_summary`.
 pub fn format_rex_status_summary(rex_env: &RexEnv, binary: Option<&Path>) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "Inside Rex: {}",
-        if rex_env.is_inside_rex() { "yes" } else { "no" }
-    ));
-    lines.push(format!(
-        "REX_SESSION: {}",
-        rex_env.session.as_deref().unwrap_or("(unset)")
-    ));
-    lines.push(format!(
-        "REX_SERVER:  {}",
-        rex_env.server.as_deref().unwrap_or("(unset)")
-    ));
-    lines.push(format!(
-        "REX_BLOCK:   {}",
-        rex_env.block.as_deref().unwrap_or("(unset)")
-    ));
+    let inside = if rex_env.is_inside_rex() { "yes" } else { "no" };
+    let mut lines = vec![format!("Inside Rex: {inside}")];
+    for (name, value) in [
+        ("REX_SESSION:", &rex_env.session),
+        ("REX_SERVER: ", &rex_env.server),
+        ("REX_BLOCK:  ", &rex_env.block),
+    ] {
+        lines.extend(value.iter().map(|value| format!("{name} {value}")));
+    }
     lines.push(format!(
         "Rex binary:  {}",
         binary
@@ -153,19 +148,34 @@ mod tests {
     }
 
     #[test]
-    fn detects_rex_env_vars() {
-        let empty = RexEnv::from_lookup(|_| None);
-        assert!(!empty.is_inside_rex());
-
-        let inside = RexEnv::from_lookup(|k| match k {
-            "REX_SESSION" => Some("sess-42".to_string()),
-            "REX_SERVER" => Some("home".to_string()),
-            _ => None,
-        });
-        assert!(inside.is_inside_rex());
-        assert_eq!(inside.session.as_deref(), Some("sess-42"));
-        assert_eq!(inside.server.as_deref(), Some("home"));
-        assert_eq!(inside.block, None);
+    fn only_a_pane_of_rex_is_inside_rex() {
+        let read = |vars: &[(&str, &str)]| {
+            RexEnv::from_lookup(|name| {
+                let var = vars.iter().find(|(known, _)| *known == name);
+                var.map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let (rex, block, group) = (
+            ("TERM_PROGRAM", "rex"),
+            ("REX_BLOCK", "b"),
+            ("REX_SESSION", "g"),
+        );
+        let pane = read(&[rex, block, group]);
+        assert!(pane.is_inside_rex());
+        assert_eq!(pane.block.as_deref(), Some("b"));
+        assert_eq!(pane.session.as_deref(), Some("g"));
+        for elsewhere in [
+            &[][..],
+            &[rex, group],
+            &[rex, group, ("REX_BLOCK", " ")],
+            // An editor and tmux that were started from a pane.
+            &[block, group, ("TERM_PROGRAM", "vscode")],
+            &[block, group, ("TERM_PROGRAM", "tmux")],
+            &[block, group],
+        ] {
+            assert_eq!(read(elsewhere), RexEnv::default(), "{elsewhere:?}");
+            assert!(!read(elsewhere).is_inside_rex(), "{elsewhere:?}");
+        }
     }
 
     #[test]
@@ -200,7 +210,12 @@ mod tests {
         let summary = format_rex_status_summary(&rex_env, Some(Path::new("/usr/local/bin/rex")));
         assert!(summary.contains("Inside Rex: yes"));
         assert!(summary.contains("REX_SESSION: s1"));
+        assert!(summary.contains("REX_BLOCK:   b9"));
         assert!(summary.contains("/usr/local/bin/rex"));
         assert!(summary.contains("OSC 7501"));
+
+        let elsewhere = format_rex_status_summary(&RexEnv::default(), None);
+        assert!(elsewhere.contains("Inside Rex: no"));
+        assert!(!elsewhere.contains("REX_"), "{elsewhere}");
     }
 }

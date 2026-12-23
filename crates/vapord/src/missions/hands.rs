@@ -5,12 +5,12 @@
 
 use crate::home::actions::{self, NewSession, Settled};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
-use crate::home::{No, missions, models};
+use crate::home::{No, missions};
 use crate::rex_link::{self, NewPane, Opened};
 use crate::state::DaemonState;
 use tokio::runtime::Handle;
 use vapor_core::missions::{Login, Manager, Room, Stage};
-use vapor_proto::home::{Client, Family, Rex, Secs, Target};
+use vapor_proto::home::{Client, Family, Rex, Secs};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
 use vapor_store::sqlite_ffi::SqliteConn;
@@ -82,9 +82,9 @@ pub(super) trait Hands: Send + Sync {
     /// Whether Rex takes requests.
     fn rex(&self) -> bool;
     fn logins(&self) -> Vec<AccountRecord>;
-    fn room(&self, manager: &Manager, now: Secs) -> Room;
-    /// This login has nothing left.
-    fn empty(&self, login: &AccountId);
+    fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room;
+    /// The client refused a turn with this model.
+    fn empty(&self, login: &AccountId, model: Family);
     /// The model of a worker that a schedule starts.
     fn usual(&self) -> Family;
     fn begin(&self, new: NewSession) -> Result<String, No>;
@@ -113,7 +113,7 @@ impl Hands for Real {
         self.1.block_on(self.0.accounts())
     }
 
-    fn room(&self, manager: &Manager, now: Secs) -> Room {
+    fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room {
         const CLIENTS: [ProviderKind; 3] = [
             ProviderKind::Claude,
             ProviderKind::Codex,
@@ -122,7 +122,7 @@ impl Hands for Real {
         let clients = CLIENTS.into_iter().filter(|c| installed(*c));
         let clients: Vec<_> = clients.collect();
         let ask = |avoid: &[AccountId]| {
-            let room = manager_room(&self.0, &clients, avoid);
+            let room = manager_room(&self.0, &clients, avoid, repairs);
             self.1.block_on(room)
         };
         let mut room = ask(manager.avoid());
@@ -148,17 +148,12 @@ impl Hands for Real {
         found.unwrap_or(Room::Empty { until: None })
     }
 
-    fn empty(&self, login: &AccountId) {
-        self.1.block_on(manager_limit(&self.0, login));
+    fn empty(&self, login: &AccountId, model: Family) {
+        self.1.block_on(manager_limit(&self.0, login, model));
     }
 
     fn usual(&self) -> Family {
-        let choices = models::choices(&self.0);
-        let first = choices.models.first().copied();
-        match choices.default.target {
-            Target::Model(family) => family,
-            Target::Mission => first.unwrap_or(Family::Opus),
-        }
+        missions::default_model(&self.0)
     }
 
     fn begin(&self, new: NewSession) -> Result<String, No> {

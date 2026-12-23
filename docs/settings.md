@@ -15,6 +15,14 @@ vapor settings claim-resets off
 
 Use `on` to turn it back on. Add `--json` to print the whole list, including whether you’ve confirmed it. The command needs the local daemon. If it’s stopped, run `vapor daemon start`.
 
+With summaries on, run `vapor settings summarize-sessions` to see which clients may read session text and how much they can use each day. If sessions wait an hour without a new summary, the note explains the delay and when Vapor will try again. You can still turn summaries off.
+
+Turning summaries on with `vapor settings summarize-sessions on` gives Claude permission to read new sessions. To allow Codex and Antigravity too, accept **Summarize sessions** when the screen names all three clients.
+
+If you kept the defaults in 0.7.85, summaries cover only Claude Code sessions until you accept that notice. Accepting it also lets Vapor read Codex and Antigravity sessions that began after you turned summaries on, starting with their first turn. Vapor keeps the chapters it already wrote.
+
+Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries.
+
 ## What each setting controls
 
 After you add a login, Vapor shows **Model quality** and the first five switches once. Press Enter to keep them, or select a row, press Space to change it, and choose **Keep these**. On a new installation, Vapor suggests **Best** and turns on all five switches. It waits for your choice before sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
@@ -27,9 +35,9 @@ After you add a login, Vapor shows **Model quality** and the first five switches
 | **Approve routine permissions** (`approve-permissions`) | Answers the folder question at launch. Rules or a model on one of your logins can check a tool request and allow it once. | Vapor leaves requests to you. | `mode` in `approvals.json` |
 | **Continue incomplete turns** (`continue-turns`) | Retries after an error or limit. A model can read the request and reply and ask the agent to finish work it missed. These turns use your allowance. | Vapor sends no automatic continuation, recap, or follow-up. | `settings.json` and `auto_followup` in `approvals.json` |
 | **Switch logins at usage limits** (`switch-logins`) | Uses another login in the same pane. Vapor can copy the conversation to that login or change Antigravity’s active login. | The session waits for its own login. You can still switch by hand. | `settings.json` |
-| **Summarize sessions** (`summarize-sessions`) | By default, Claude reads session text to write titles and [chapter summaries](prompt-history.md). The daily budget starts at 20 cents of estimated usage. For a Codex login kept in the Mac's keychain, the summary process gets your home folder so that macOS can open the keychain. Every other login gets an empty one. | No new automatic summaries. Your first request still supplies a title. | `auto_summary` in `vapor.db` |
-| **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. Reopened sessions keep their client. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
-| **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) in its last three days. | Vapor warns you and leaves renewal to you. | `settings.json` |
+| **Summarize sessions** (`summarize-sessions`) | Claude reads session text to write titles and [chapter summaries](prompt-history.md). If no Claude login can write, Codex or Antigravity can take its place with your permission. For a Codex login kept in the Mac's keychain, the summary process gets your home folder so that macOS can open the keychain. Every other login gets an empty one. | No new automatic summaries. Your first request still supplies a title. | `automatic_summaries` and `automatic_summary_fallbacks` in `vapor.db` |
+| **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
+| **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) a week before the latest end date or a day before the earliest, whichever comes first. | Vapor warns you and leaves renewal to you. | `settings.json` |
 
 Switch changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
 

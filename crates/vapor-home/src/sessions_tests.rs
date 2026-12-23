@@ -13,6 +13,7 @@ pub(super) fn cx(width: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     }
@@ -148,6 +149,100 @@ fn only_the_recent_count_is_shown_until_enter_or_a_tap() {
     assert!(Sessions::default().lines(&home, &cx(60)).is_empty());
 }
 
+// [screen.way-back] [sessions.reopen]
+#[test]
+fn reopening_the_last_session_closes_the_closed_list() {
+    for width in [40, 60, 80, 240] {
+        let cx = Cx {
+            tiles: width == 240,
+            room: Some(20),
+            ..cx(width)
+        };
+        for tap in [false, true] {
+            let mut home = Home::empty();
+            home.recently_closed = 1;
+            let mut part = Sessions::default();
+            part.tap(&Tap("list".into()), &home, &cx);
+            assert_eq!(part.wants(&home, &cx), Some(closed("")));
+            answer(&mut part, &home, "", &[("s0", "Build")]);
+            if cx.tiles {
+                part.go_to("s0", &home, &cx);
+            }
+            let did = if tap {
+                part.tap(&Tap("open s0".into()), &home, &cx)
+            } else {
+                part.key(Key::plain(Code::Enter), &home, &cx)
+            };
+            let request = asks(&did).unwrap();
+            assert!(matches!(request, HomeRequest::Open { session, .. } if session == "s0"));
+            if tap {
+                part.reply_to(request, HomeReply::Done, &home, &cx);
+            }
+            assert!(part.open(), "the feed still shows no open session");
+            home.recently_closed = 0;
+            let mut session = busy().sessions.remove(0);
+            session.state = SessionState::Done;
+            home.sessions.push(session);
+            part.changed(&home, &cx);
+            if !tap {
+                part.reply_to(request, HomeReply::Done, &home, &cx);
+            }
+            assert!(!part.open());
+            let rows = if cx.tiles {
+                let wall = part.tiles(&home, &cx);
+                assert_eq!(wall.groups[0].items, ["s0"]);
+                wall.head
+            } else {
+                part.lines(&home, &cx)
+            };
+            assert!(rows[0].text().contains("1 done"), "{}", text(&rows));
+            assert!(!rows.iter().any(|row| row.key == "find"));
+        }
+    }
+}
+
+// [screen.letters] [screen.way-back]
+#[test]
+fn a_reopened_session_leaves_another_search_alone() {
+    let mut home = Home::empty();
+    home.recently_closed = 1;
+    let mut next = Home::empty();
+    next.sessions.push(busy().sessions.remove(0));
+    let search = || {
+        let mut part = opened(&home);
+        answer(&mut part, &home, "", &[("s0", "Build")]);
+        part
+    };
+    // Somebody else reopens it while this search is still empty.
+    let mut part = search();
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+
+    let mut part = search();
+    let did = press(&mut part, &home, &[Code::Enter]);
+    let no = HomeReply::Refused {
+        why: vapor_proto::home::Refusal::Failed,
+        say: "Rex is away.".into(),
+    };
+    part.reply_to(asks(&did).unwrap(), no, &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+
+    let mut part = search();
+    press(&mut part, &home, &[Code::Enter]);
+    part.paste("test", &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+    assert_eq!(part.field.text(), "test");
+
+    let mut part = opened(&home);
+    answer(&mut part, &home, "", &[("s0", "Build"), ("older", "Older")]);
+    part.tap(&Tap("open s0".into()), &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+    assert_eq!(titles(&part, &next), ["Older"]);
+}
+
 // [sessions.count]
 #[test]
 fn the_count_opens_the_list() {
@@ -273,9 +368,30 @@ fn an_interrupted_session_keeps_its_mark_away_from_the_highlight() {
         let list = draw(&part, &home, width);
         assert!(list.contains("Cut off  Build"), "{list}");
         assert!(!list.contains("○ Build"), "{list}");
+        home.sessions[1].state = SessionState::NeedsYou;
+        let asking = draw(&part, &home, width);
+        assert!(asking.contains("◆ Build"), "{asking}");
+        home.sessions[1].state = SessionState::Done;
+        assert!(draw(&part, &home, width).contains("Cut off  Build"));
     }
     home.sessions[1].cut_off = false;
     assert!(draw(&part, &home, 40).contains("○ Build"));
+}
+
+/// Second look at start-fixes. The line is for a session that runs something else than the
+/// person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_adds_no_line() {
+    let mut home = busy();
+    let part = opened(&home);
+    let before = draw(&part, &home, 75);
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    assert_eq!(draw(&part, &home, 75), before);
 }
 
 #[test]
@@ -563,57 +679,6 @@ fn chapters_open_under_their_session() {
 }
 
 #[test]
-fn a_yes_to_summaries_needs_a_look_at_what_it_means() {
-    let mut home = busy();
-    home.summaries = Summaries::NotAsked;
-    let mut part = opened(&home);
-    let on = HomeRequest::Summaries { on: true };
-    let offer = Tap("offer".into());
-    let did = part.tap(&offer, &home, &cx(75));
-    assert_ne!(asks(&did), Some(&on));
-    let text = draw(&part, &home, 75);
-    let words: Vec<_> = text.split_whitespace().collect();
-    let means = "your Claude logins pay: at most 20 cents a day at API prices.";
-    assert!(words.join(" ").contains(means), "{text}");
-    let did = part.tap(&offer, &home, &cx(75));
-    assert_eq!(asks(&did), Some(&on));
-    for summaries in [Summaries::Off, Summaries::On] {
-        home.summaries = summaries;
-        assert!(!draw(&part, &home, 75).contains("Chapter summaries are off"));
-    }
-}
-
-#[test]
-fn after_a_no_a_search_that_found_nothing_offers_summaries_again() {
-    let mut home = busy();
-    home.summaries = Summaries::Off;
-    let mut part = opened(&home);
-    let offers = |part: &Sessions, home: &Home| {
-        let list = draw(part, home, 75);
-        (list.contains(OFF), list.contains("20 cents a day"))
-    };
-    say(&mut part, &home, "zebra");
-    assert_eq!(offers(&part, &home), (false, false));
-    answer(&mut part, &home, "zebra", &[]);
-    assert_eq!(offers(&part, &home), (true, false));
-    // Whoever types and presses Enter hasn't read what a yes means.
-    assert_eq!(press(&mut part, &home, &[Code::Enter]), Did::Done);
-    assert_eq!(offers(&part, &home), (true, true));
-    let did = press(&mut part, &home, &[Code::Enter]);
-    assert_eq!(asks(&did), Some(&HomeRequest::Summaries { on: true }));
-    // Other words are another search, and one that finds something needs no summaries.
-    press(&mut part, &home, &[Code::Backspace]);
-    answer(&mut part, &home, "zebr", &[]);
-    assert_eq!(offers(&part, &home), (true, false));
-    answer(&mut part, &home, "zebr", &[("old", "Feed the zebra")]);
-    assert_eq!(offers(&part, &home), (false, false));
-    // Nobody could pay for them.
-    answer(&mut part, &home, "zebr", &[]);
-    home.usage.logins.clear();
-    assert_eq!(offers(&part, &home), (false, false));
-}
-
-#[test]
 fn a_session_that_closes_is_looked_up_again() {
     let mut home = busy();
     let mut part = opened(&home);
@@ -638,6 +703,28 @@ fn a_session_that_closes_is_looked_up_again() {
     home.sessions.push(gone);
     part.changed(&home, &cx(75));
     assert!(part.closed.is_empty());
+}
+
+thread_local! {
+    pub(super) static LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// [sessions.search]
+#[test]
+fn a_search_edit_builds_the_list_only_once() {
+    let home = busy();
+    let mut part = opened(&home);
+    say(&mut part, &home, "lock");
+    press(&mut part, &home, &[Code::Down]);
+    assert_ne!(part.index, 0);
+    for code in [Code::Char(' '), Code::Backspace] {
+        LISTS.set(0);
+        press(&mut part, &home, &[code]);
+        let shown = draw(&part, &home, 75);
+        assert_eq!(LISTS.get(), 1);
+        assert_eq!(part.index, 0);
+        assert!(shown.contains(">● Fix the flaky upload test"), "{shown}");
+    }
 }
 
 // [sessions.search]

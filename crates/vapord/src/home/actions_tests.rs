@@ -35,6 +35,7 @@ fn session(key: &str, prompt: &str) -> NewSession {
         title: None,
         family: Family::Fable,
         effort: Some(Effort::High),
+        ultra: false,
         folder: "/".into(),
         mission: None,
     }
@@ -124,6 +125,46 @@ async fn a_start_that_rex_refused_can_change_before_the_next_try() {
     assert_eq!(opens(&rex.lock().unwrap()).len(), 2);
 }
 
+/// Signal when the wrapper gets --version, even while the test holds the session lock.
+fn watch_version(state: &DaemonState) -> impl Future<Output = ()> {
+    let home = state.effective_home_dir();
+    let check = format!(
+        "#!/bin/sh\ntest \"$1\" = --version || exit 1\n: > \"$0.checked\"\necho vapor {}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    vapor_test_support::write_executable(home.join("vapor"), check, 0o755);
+    let checked = home.join("vapor.checked");
+    async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !checked.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the version check waited for the lock");
+    }
+}
+
+#[tokio::test]
+async fn checking_the_wrapper_does_not_need_the_session_lock() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let checked = watch_version(&state);
+    let turn = state.session_turn().lock().await;
+    let start = begin(&state, session("one", "Fix the build"));
+    tokio::pin!(start);
+    tokio::select! {
+        result = &mut start => panic!("started without the lock: {result:?}"),
+        () = checked => {}
+    }
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    drop(turn);
+    start.await.unwrap();
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
 #[tokio::test]
 async fn an_older_wrapper_never_receives_a_choice() {
     let fake = FakeRex::new();
@@ -202,6 +243,7 @@ async fn the_screen_hears_the_new_session() {
         let choice = Choice {
             target: vapor_proto::home::Target::Model(Family::Fable),
             effort: None,
+            ultra: false,
             folder: Some("/".into()),
         };
         let prompt = "Look around".into();
@@ -342,7 +384,7 @@ async fn a_session_outside_rex_says_so() {
 
 #[tokio::test]
 async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
-    use vapor_providers::rex_recovery::{Recovery, reference};
+    use vapor_providers::rex_recovery::{Checkpoint, Recovery, reference};
 
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeRex::new();
@@ -374,6 +416,8 @@ async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
     .unwrap();
     files.save(&run).unwrap();
     assert_eq!(state.saved_run(&task).await.as_ref(), Some(&run));
+    let (closed, _) = super::super::sessions::search(&state, "");
+    assert!(!closed[0].uses_current_settings);
     let key = reference(&run.session);
     let db = state.vapor_store().unwrap();
     let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
@@ -395,6 +439,26 @@ async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
     assert_eq!(files.get(&key), None);
     let saved = db.get_task("one").unwrap().unwrap();
     assert_eq!(saved.facets[RESUME_FACET]["options"], json!(run.options));
+}
+
+#[tokio::test]
+async fn an_opencode_draft_does_not_turn_off_help_in_another_client() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut old = session("one", "Fix the build");
+    old.family = Family::Local;
+    let mut old = record(&state, "one".into(), old).unwrap();
+    old.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    let options = Options {
+        permissions: "off".into(),
+        ..Default::default()
+    };
+    old.facets.insert(OPTIONS.into(), json!(options));
+    // OpenCode and Claude have the same provider in the store.
+    let mut draft = record(&state, "two".into(), session("two", "Check")).unwrap();
+    assert_eq!(draft.provider, old.provider);
+    inherit_limits(&mut draft, &old).unwrap();
+    assert!(!draft.facets.contains_key(OPTIONS));
 }
 
 // [sessions.options] [approvals.off]
@@ -440,7 +504,7 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
     assert_eq!(Started::of(&draft).unwrap().family, Family::Fable);
     for key in ["one", "two"] {
         task.state = TaskState::Exited;
-        open_again(&mut task, key, None, None);
+        open_again(&mut task, key, None);
         assert_eq!(task.facets[RESUME_FACET]["options"], json!(options));
         task.session_id = Some(vapor_proto::SessionId(key.into()));
     }
@@ -469,8 +533,8 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     // The login that has the conversation, and not the one that ran last.
     let resume = json!({"id": "conversation", "account_id": "codex:a", "prompt": "Go on."});
     assert_eq!(task.facets[RESUME_FACET], resume);
-    // An earlier wrapper left no proof that automatic answers were on.
-    assert_eq!(task.facets[OPTIONS]["permissions"], "off");
+    // With no evidence of earlier limits the wrapper reads the person's settings.
+    assert!(!task.facets.contains_key(OPTIONS));
 
     let asked = rex.lock().unwrap().clone();
     let [pane] = opens(&asked)[..] else {
@@ -495,6 +559,58 @@ async fn a_closed_session_comes_back_with_its_conversation() {
 
 // [sessions.reopen]
 #[tokio::test]
+async fn an_opencode_session_started_by_hand_opens_again_in_opencode() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    task.state = TaskState::Exited;
+    task.provider = ProviderKind::Claude;
+    task.account_id = Some(AccountId("opencode".into()));
+    state.hold_tasks().upsert(task);
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    reopen(&state, "one", "again", None).await.unwrap();
+    let asked = rex.lock().unwrap().clone();
+    let command = opens(&asked)[0]["command"].to_string();
+    assert!(
+        command.contains("\"opencode\",\"--task\",\"one\""),
+        "{command}"
+    );
+}
+
+// [sessions.options]
+#[tokio::test]
+async fn an_older_session_uses_current_settings_unless_the_person_turned_approvals_off() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task.clone());
+    let preview = || super::super::sessions::search(&state, "").0[0].uses_current_settings;
+    assert!(preview());
+    let subject = vapor_proto::session_approval::Subject {
+        host_id: state.host_id().0.clone(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: task.session_id.unwrap().0,
+    };
+    let db = state.vapor_store().unwrap();
+    db.change_session_approval(&subject, 1, false)
+        .unwrap()
+        .unwrap();
+    assert!(!preview());
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    reopen(&state, "one", "again", None).await.unwrap();
+    let task = state.get_task("one").unwrap();
+    let options = &task.facets[RESUME_FACET]["options"];
+    assert_eq!(options["permissions"], "off");
+    assert_eq!(options["retries"], true);
+    assert_eq!(options["primer"], true);
+}
+
+// [sessions.reopen]
+#[tokio::test]
 async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -509,6 +625,7 @@ async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() 
             choice: Choice {
                 target: vapor_proto::home::Target::Model(Family::Fable),
                 effort: Some(Effort::High),
+                ultra: false,
                 folder: Some("/".into())
             },
         }
@@ -913,7 +1030,13 @@ async fn a_start_that_rex_never_answered_goes_on_with_the_next_connection() {
 
     until(&state, Rex::Connecting).await;
     let mut events = state.subscribe();
+    let checked = watch_version(&state);
+    let turn = state.session_turn().lock().await;
     let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    checked.await;
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    drop(turn);
     let task = |id: &str| state.get_task(id).unwrap();
     while task("one").rex_block.is_none() || ended(&task("old")).is_none() {
         events.recv().await.unwrap();
@@ -1164,4 +1287,104 @@ async fn a_conversation_that_rex_refused_leaves_nothing_behind() {
     let task = state.get_task(&id).unwrap();
     assert_eq!((task.state, task.rex_block), (TaskState::Launching, None));
     assert!(copy.is_file());
+}
+
+/// Second look at start-fixes. No client ever ran for this request, so nobody turned anything
+/// off in it.
+#[tokio::test]
+async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut tries = 0;
+    let _rex = fake.serve(groups(), move |ask| {
+        tries += usize::from(ask["run"] == "open");
+        match ask["run"].as_str() {
+            Some("open") if tries == 1 => Some(json!({"no": "code=bad_request"})),
+            _ => willing(ask),
+        }
+    });
+    until(&state, Rex::Connected).await;
+    let first = "0123456789abcdef0123456789abcdef";
+    let second = "fedcba9876543210fedcba9876543210";
+    let choice = Choice {
+        target: vapor_proto::home::Target::Model(Family::Fable),
+        effort: Some(Effort::High),
+        ultra: false,
+        folder: Some("/".into()),
+    };
+    let prompt = "Check the build".to_owned();
+    start(&state, first.into(), prompt, Family::Fable, choice, None)
+        .await
+        .unwrap_err();
+    let reply = open(&state, first.into(), None).await.unwrap();
+    let HomeReply::Draft { prompt, choice } = reply else {
+        panic!("the request didn't come back: {reply:?}")
+    };
+    let from = Some(first.to_owned());
+    start(&state, second.into(), prompt, Family::Fable, choice, from)
+        .await
+        .unwrap();
+    let task = state.get_task(second).unwrap();
+    let options = task.facets.get(OPTIONS);
+    assert!(
+        options.is_none_or(|options| options["permissions"] != "off"),
+        "{options:?}"
+    );
+}
+
+/// Second look at start-fixes. The work of a closed session may already be done, so only Enter
+/// sends its request again.
+#[tokio::test]
+async fn second_look_resuming_a_session_without_a_conversation_sends_nothing_again() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let mut task = working(&state);
+    task.state = TaskState::Exited;
+    task.facets.remove(NATIVE_SESSION_FACET);
+    state.hold_tasks().upsert(task);
+    let said = resume(&state, "one").await;
+    let asked = rex.lock().unwrap().clone();
+    assert!(opens(&asked).is_empty(), "{said:?}: {asked:?}");
+    assert!(said.unwrap_err().1.contains("Closed"));
+}
+
+/// Second look at start-fixes. "Enter starts it again" needs something to start.
+#[tokio::test]
+async fn second_look_closed_never_offers_an_empty_request() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let id = vapor_proto::SessionId("wrapper".into());
+    let login = AccountId("codex:a".into());
+    let request = vapor_proto::AdoptSessionRequest {
+        session_id: id.clone(),
+        pid: 0,
+        host_id: None,
+        provider: ProviderKind::Codex,
+        account_id: login.clone(),
+        cwd: "/".into(),
+        rex_block: None,
+        rex_session: None,
+        // Nobody typed anything, so Codex has no conversation.
+        native_session_id: None,
+    };
+    let task = state.adopt_with_options(request, None).await.unwrap();
+    let end = PoolEvent::SessionEnded {
+        session_id: id,
+        account_id: login,
+        provider: ProviderKind::Codex,
+        cwd: "/".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 5,
+    };
+    state.hold_tasks().apply_pool_event(&end, 1).unwrap();
+    let found = super::super::sessions::find_closed(&state, String::new());
+    let HomeReply::Found { sessions, .. } = found.await.unwrap() else {
+        panic!("no list")
+    };
+    assert!(!sessions.iter().any(|session| session.id == task.id));
+    assert_eq!(super::super::sessions::read(&state, &[]).4, 0);
+    assert!(open(&state, task.id, None).await.is_err());
 }

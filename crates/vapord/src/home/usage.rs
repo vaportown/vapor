@@ -15,16 +15,20 @@ use rows::Facts;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
-use vapor_proto::home::{Change, Changed, Curve, HomeReply, Outlook, Refusal, Secs, Usage};
+use vapor_proto::home::{
+    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage,
+};
 use vapor_proto::missions::Status;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind, UsageSnapshot,
 };
+use vapor_providers::model_cache;
 use vapor_store::VaporStore;
 use vapor_store::missions::Managed;
 
@@ -159,7 +163,6 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 /// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
-    let same_client = !crate::settings::is_on(state, vapor_proto::settings::Setting::OtherClients);
     let facts = state.logins_now(now).map(|mut rows| {
         let latest = vapor_store::usage_readings::latest_reading_time(now);
         for row in &mut rows {
@@ -182,15 +185,14 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             .map(|id| (id.clone(), state.auto_claim_after(id)))
             .collect();
         Facts {
+            trouble: state.login_trouble(&rows),
             rows,
             cooldowns,
-            trouble: state.usage_trouble().all(),
             banked,
             journal,
             changed: changes(state),
             claims: state.claims_resets(),
             reserve: crate::missions::any_active(state),
-            same_client,
         }
     });
     let minute = now / 60;
@@ -228,7 +230,6 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
                 curve: None,
-                same_client,
             };
         }
     };
@@ -350,31 +351,41 @@ pub(crate) async fn manager_room(
     state: &DaemonState,
     clients: &[ProviderKind],
     avoid: &[AccountId],
+    repairs: u32,
 ) -> ManagerRoom {
     let now = DaemonState::now_secs();
     let mut rows = state.accounts().await;
     rows.retain(|row| {
         clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
     });
-    room_for_manager(&rows, state.host_id(), avoid, now)
+    room_for_manager(&rows, state.host_id(), avoid, repairs, now)
 }
 
 fn room_for_manager(
     rows: &[AccountRecord],
     host: &HostId,
     avoid: &[AccountId],
+    repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    let room = |row: &AccountRecord| {
+        let client = model_cache::client(row.provider);
+        manager_model(client, repairs)
+            .map_or(Room::NoLogin, |model| model_cache::room(row, model, now))
+    };
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
     let first = rows
         .iter()
-        .filter(|row| crate::trail::local_ready(row, host, now))
+        .filter(|row| crate::trail::local_ready(row, host, now) && room(row) == Room::Ready)
         .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
         None => {
-            let first = rows.iter().filter_map(|row| room_again(row, now)).min();
+            let first = rows
+                .iter()
+                .filter_map(|row| room_again(row, room(row), now))
+                .min();
             let known = first.filter(|(_, is_a_guess)| !is_a_guess);
             let until = known.map(|(at, _)| at);
             ManagerRoom::Empty { until }
@@ -384,11 +395,19 @@ fn room_for_manager(
 
 /// When a login has room again by itself, and whether that is a guess. `None` when that needs
 /// a person.
-fn room_again(row: &AccountRecord, now: u64) -> Option<(u64, bool)> {
+fn room_again(row: &AccountRecord, room: Room, now: u64) -> Option<(u64, bool)> {
     if ExclusiveSlotMeta::from_record(row)
         .is_some_and(|slot| slot.state != ExclusiveSlotState::Active)
     {
         return None;
+    }
+    match room {
+        Room::UsedUp { until: Some(at) } => return Some((at, false)),
+        Room::UsedUp { until: None } if row.readiness == AccountReadiness::Ready => {
+            // A model refusal without a reset time can clear on the next reading.
+            return Some((now, true));
+        }
+        _ => {}
     }
     let limit = account_limit_until(row, now);
     let at = match &row.readiness {
@@ -398,9 +417,9 @@ fn room_again(row: &AccountRecord, now: u64) -> Option<(u64, bool)> {
     Some((at?, limit_is_a_guess(row, now)))
 }
 
-/// Keeps a login that stopped a manager's turn at its limit out of use until it resets.
-pub(crate) async fn manager_limit(state: &DaemonState, login: &AccountId) {
-    state.note_login_limit(login).await;
+/// Keep the refused model out of the next turn while other models can still run.
+pub(crate) async fn manager_limit(state: &DaemonState, login: &AccountId, model: Family) {
+    state.note_manager_limit(login, model).await;
     if let Err(error) = state.persist_reported_limits().await {
         eprintln!("vapord: could not save that a login reached its limit: {error}");
     }
@@ -443,7 +462,7 @@ mod tests {
 
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
-        room_for_manager(rows, &HostId("here".into()), &avoid, NOW)
+        room_for_manager(rows, &HostId("here".into()), &avoid, 0, NOW)
     }
 
     // Finding 2. [usage.forecast]
@@ -605,18 +624,69 @@ mod tests {
             });
             state.upsert_account(row).await.unwrap();
         }
-        let room = async || manager_room(&state, &[ProviderKind::Claude], &[]).await;
-        let ManagerRoom::Free(refused) = room().await else {
+        let room =
+            async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], repairs).await;
+        // After two repairs the manager would run Fable. Both logins must wait.
+        assert_eq!(
+            room(2).await,
+            ManagerRoom::Empty {
+                until: Some(now + 90_000)
+            }
+        );
+        let ManagerRoom::Free(refused) = room(0).await else {
             panic!("both logins have room")
         };
-        manager_limit(&state, &refused).await;
-        let ManagerRoom::Free(next) = room().await else {
+        manager_limit(&state, &refused, Family::Opus).await;
+        let row = state.account(&refused).await.unwrap();
+        assert_eq!(row.readiness, AccountReadiness::Ready);
+        assert_eq!(
+            model_cache::room(&row, Family::Opus, DaemonState::now_secs()),
+            Room::UsedUp { until: None }
+        );
+        assert_eq!(
+            model_cache::room(&row, Family::Sonnet, DaemonState::now_secs()),
+            Room::Ready
+        );
+        assert_eq!(
+            room(2).await,
+            ManagerRoom::Empty {
+                until: Some(now + 90_000)
+            }
+        );
+        let ManagerRoom::Free(next) = room(0).await else {
             panic!("the other login has room")
         };
         assert_ne!(
             next, refused,
             "the client refused a turn there a moment ago"
         );
+    }
+
+    // [missions.wait] A refusal on a repair must leave the usual model available.
+    #[tokio::test]
+    async fn a_refused_repair_leaves_room_for_an_ordinary_turn() {
+        let dir = crate::TempDir::new("vapord-manager-repair");
+        let state = start(&dir);
+        for (provider, model) in [
+            (ProviderKind::Claude, Family::Fable),
+            (ProviderKind::Codex, Family::Astra),
+            (ProviderKind::Antigravity, Family::Carbon),
+        ] {
+            let mut row = only(5_000, 60);
+            row.provider = provider;
+            row.id = AccountId(format!("{}:a", provider.as_str()));
+            let id = row.id.clone();
+            state.upsert_account(row).await.unwrap();
+            manager_limit(&state, &id, model).await;
+            assert_eq!(
+                manager_room(&state, &[provider], &[], 2).await,
+                ManagerRoom::Empty { until: None }
+            );
+            assert_eq!(
+                manager_room(&state, &[provider], &[], 0).await,
+                ManagerRoom::Free(id)
+            );
+        }
     }
 
     #[test]
@@ -804,7 +874,6 @@ mod tests {
         assert!(moves(&state).await, "off by default");
         set_same_client(&state, true).await.unwrap();
         assert!(!moves(&state).await);
-        assert!(read(&state).same_client);
         let state = start();
         assert!(!moves(&state).await, "it outlives the daemon");
         set_same_client(&state, false).await.unwrap();

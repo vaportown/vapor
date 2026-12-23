@@ -20,8 +20,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use vapor_core::choice::{self, release};
+use vapor_core::choice::release;
 use vapor_core::ranking::{limit_is_a_guess, window_limited};
+use vapor_core::strength;
 use vapor_os::private_file;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, Room, Secs};
@@ -46,10 +47,18 @@ pub struct Offer {
 }
 
 impl Offer {
-    /// The client's options for this model. A level that the model lacks becomes the next
+    /// The client's options for this start. A level that the model lacks becomes the next
     /// lower one. Without a level, the client uses its own.
-    pub fn args(&self, effort: Option<Effort>) -> Vec<String> {
-        let level = effort.and_then(|want| choice::fit(&self.efforts, want));
+    ///
+    /// Claude Code takes its Ultra switch from its settings, so it isn't among these.
+    pub fn args(&self, start: &Started) -> Vec<String> {
+        // Codex names both of its switches where its levels stand.
+        let switch = start
+            .word()
+            .filter(|word| !word.is_step() && self.efforts.contains(word));
+        // Where the login has no open turn, its deepest level comes closest.
+        let want = start.effort.or(start.persistent.then_some(Effort::Max));
+        let level = switch.or_else(|| strength::level(want?, &self.efforts));
         let model = |id: &str| vec!["--model".to_owned(), id.to_owned()];
         let mut args = model(&self.release);
         match (self.family.client(), level) {
@@ -64,7 +73,7 @@ impl Offer {
             }
             (Client::Antigravity, _) => {
                 // Each level is a model of its own here, so one has to be named.
-                let level = level.or_else(|| choice::fit(&self.efforts, choice::USUAL));
+                let level = level.or_else(|| strength::level(Effort::Max, &self.efforts));
                 if let Some(level) = level.map(Effort::name) {
                     args = model(&format!("{}-{level}", self.release));
                     args.extend(["--effort", level].map(String::from));
@@ -99,9 +108,53 @@ pub fn opencode(home: &Path) -> Vec<Family> {
     families
 }
 
+/// Without a newer reading, a refusal lasts as long as an undated full meter.
+pub(crate) const FRESH_SECS: Secs = 15 * 60;
+
+fn refusal_key(provider: ProviderKind) -> &'static str {
+    match provider {
+        // Existing pools already keep Claude session reports here.
+        ProviderKind::Claude => "vapor.claude.refused",
+        ProviderKind::Codex | ProviderKind::Antigravity => "vapor.model.refused",
+    }
+}
+
+/// A manager knows which family ran even when the client only reports a limit.
+pub fn note_refusal(login: &mut AccountRecord, family: Family, now: Secs) -> bool {
+    family.client() == client(login.provider)
+        && record_refusal(login, &family.name().to_ascii_lowercase(), now)
+}
+
+pub(crate) fn record_refusal(login: &mut AccountRecord, name: &str, now: Secs) -> bool {
+    let reports = login
+        .facets
+        .entry(refusal_key(login.provider).into())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(reports) = reports.as_object_mut() else {
+        return false;
+    };
+    reports.insert(name.into(), Value::from(now));
+    true
+}
+
+pub(crate) fn refused(login: &AccountRecord, name: &str, now: Secs) -> bool {
+    login
+        .facets
+        .get(refusal_key(login.provider))
+        .and_then(|reports| reports[name].as_u64())
+        .is_some_and(|at| {
+            now.checked_sub(at).is_some_and(|age| age <= FRESH_SECS)
+                && login
+                    .usage
+                    .as_ref()
+                    .is_none_or(|usage| usage.observed_at_secs <= at)
+        })
+}
+
 /// Whether a login has room for a family, and when it returns if not.
 pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
-    let full = full(login, family, now);
+    let name = family.name().to_ascii_lowercase();
+    let full = full(login, &name, now);
     let mut ends: Vec<_> = full.iter().map(|window| window.resets_at_secs).collect();
     match &login.readiness {
         AccountReadiness::Ready => {}
@@ -110,7 +163,7 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
         AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => ends.push(None),
         AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
     }
-    if ends.is_empty() && claude_usage::model_refused(login, Some(family.name()), now) {
+    if ends.is_empty() && refused(login, &name, now) {
         return Room::UsedUp { until: None };
     }
     if ends.is_empty() {
@@ -124,7 +177,7 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
 }
 
 /// The full meters that stop a family on this login.
-fn full(login: &AccountRecord, family: Family, now: Secs) -> Vec<&QuotaWindow> {
+fn full<'a>(login: &'a AccountRecord, name: &str, now: Secs) -> Vec<&'a QuotaWindow> {
     let Some(usage) = &login.usage else {
         return Vec::new();
     };
@@ -137,11 +190,10 @@ fn full(login: &AccountRecord, family: Family, now: Secs) -> Vec<&QuotaWindow> {
     // for other companies' models.
     let own = login.provider != ProviderKind::Antigravity || usage.groups.is_empty();
     let shared = usage.five_hour.iter().chain(&usage.weekly).filter(|_| own);
-    let name = family.name().to_ascii_lowercase();
     shared
         .chain(gemini)
         .filter(|window| window_limited(window, usage.observed_at_secs, now))
-        .chain(claude_usage::model_limit_window(login, Some(&name), now))
+        .chain(claude_usage::model_limit_window(login, Some(name), now))
         .collect()
 }
 
@@ -230,9 +282,19 @@ impl Lists {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for login in logins.filter(|l| room(l, started.family, now) == Room::Ready) {
             if let Some(offer) = self.offer(&login.id, started.family) {
-                let level = started.effort.and_then(|e| choice::fit(&offer.efforts, e));
+                let level = started
+                    .effort
+                    .and_then(|want| strength::level(want, &offer.efforts));
+                let switch = started
+                    .word()
+                    .is_none_or(|word| word.is_step() || offer.efforts.contains(&word));
                 // A level above the wanted one means that the model has nothing lower.
-                let rank = (version(&offer.release), level <= started.effort, level);
+                let rank = (
+                    version(&offer.release),
+                    level <= started.effort,
+                    level,
+                    switch,
+                );
                 groups.entry(Reverse(rank)).or_default().push(offer.login);
             }
         }
@@ -591,7 +653,7 @@ mod tests {
     fn each_client_gets_the_model_and_the_effort_in_its_own_words() {
         let args = |family, effort| {
             let offer = Lists::default().offer(&id("x"), family).unwrap();
-            offer.args(effort).join(" ")
+            offer.args(&Started::new(family, effort)).join(" ")
         };
         let high = Some(Effort::High);
         assert_eq!(args(Family::Opus, high), "--model opus --effort high");
@@ -603,15 +665,29 @@ mod tests {
             args(Family::Helium, high),
             "--model gemini-helium-high --effort high"
         );
-        // A level that the model lacks, and none at all.
+        // Codex has a word for its switches in place of the level. Claude Code takes its
+        // switch from its settings.
+        assert_eq!(
+            args(Family::Sol, Some(Effort::Ultra)),
+            "--model gpt-6.2-sol -c model_reasoning_effort=\"ultra\""
+        );
+        assert_eq!(
+            args(Family::Astra, Some(Effort::Persistent)),
+            "--model gpt-6.3-astra -c model_reasoning_effort=\"persistent\""
+        );
         assert_eq!(
             args(Family::Opus, Some(Effort::Ultra)),
             "--model opus --effort max"
         );
+        // A turn that stays open, on a model that can't, and no level at all.
+        assert_eq!(
+            args(Family::Sol, Some(Effort::Persistent)),
+            "--model gpt-6.2-sol -c model_reasoning_effort=\"max\""
+        );
         assert_eq!(args(Family::Sol, None), "--model gpt-6.2-sol");
         assert_eq!(
             args(Family::Neon, None),
-            "--model gemini-4-neon-high --effort high"
+            "--model gemini-4-neon-xhigh --effort xhigh"
         );
         assert_eq!(
             args(Family::DeepSeek, high),
@@ -775,7 +851,7 @@ mod tests {
             reason: String::new(),
         };
         let takes = |family, effort| {
-            let groups = lists.takes(logins.iter(), &Started { family, effort }, 1);
+            let groups = lists.takes(logins.iter(), &Started::new(family, effort), 1);
             let name = |login: &AccountId| login.0.replace("claude:", "");
             let words = |group: &Vec<AccountId>| {
                 let names: Vec<_> = group.iter().map(name).collect();

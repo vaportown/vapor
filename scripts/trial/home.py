@@ -131,6 +131,8 @@ class Home:
             with sqlite3.connect(self.root / ".local/share/vapor/vapor.db") as store:
                 rows = store.execute("SELECT record_json, facets_json FROM core_tasks").fetchall()
             (self.out / "last-records.txt").write_text("\n\n".join(f"{record}\n{facets}" for record, facets in rows))
+            asked = (self.ask(f"/v1/tasks/{json.loads(record)['id']}/approvals") for record, _ in rows)
+            (self.out / "last-requests.txt").write_text("\n".join(asked))
             files = (str(f.relative_to(self.root)) for f in self.root.rglob("*") if f.is_file() and "/work/" not in str(f))
             (self.out / "last-files.txt").write_text("\n".join(sorted(files)))
         except Exception as e:
@@ -207,7 +209,7 @@ class Home:
     def calls(self, what=None):
         """What the stand-in clients wrote down: each start, prompt, key, answer, and end."""
         file = self.x / "logs/calls.jsonl"
-        rows = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+        rows = [json.loads(line) for line in file.read_text().split("\n")[:-1]] if file.exists() else []  # The last one may be half written.
         return [r for r in rows if what in (None, r["is"])]
 
     def approvals(self, mode):
@@ -262,11 +264,13 @@ class Home:
         self.app = until(connect, lambda: "Rex didn't start: " + self.log("rex"))
 
     def start_daemon(self):
+        token = self.root / ".local/share/vapor/local-token"
+        old = token.read_text() if token.exists() else None  # It listens a moment before it writes the new one.
         self.start("vapord", "vapord", "--listen", f"127.0.0.1:{self.port}", "--socket", f"{self.x}/d.sock", "--state", f"{self.root}/.config/vapor/pool.json")
 
         def answers():
             with socket.socket(socket.AF_UNIX) as s:
-                return s.connect_ex(f"{self.x}/d.sock") == 0 and (self.root / ".local/share/vapor/local-token").exists()
+                return s.connect_ex(f"{self.x}/d.sock") == 0 and token.exists() and token.read_text() != old
         until(answers, lambda: "The daemon didn't start: " + self.log("vapord"))
 
     def free_reset(self, client_folder, login="claude:ana-example", days=8):
@@ -280,6 +284,11 @@ class Home:
         self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
         self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))
 
+        def listens():
+            with socket.socket() as s:
+                return s.connect_ex(("127.0.0.1", port)) == 0
+        until(listens, lambda: "the stand-in for Vapor Browser doesn't start: " + self.log("browser"))  # Vapor looks for it only once an hour.
+
     def begin(self, new=False):
         """Starts everything but the screen. Vapor knows the clients' logins and has the answers to its first questions, unless it is `new`."""
         if not new:
@@ -290,21 +299,28 @@ class Home:
         self.start_daemon()
         if not new:
             self.vapor("harness", "import")
-            self.act(do="summaries", on=False)
+            self.act(do="set", to={"summarize-sessions": False}, confirm=True)
 
-    def act(self, **what):
-        """Sends the daemon a request that a screen could send. Good for getting somewhere, not for showing that a screen can."""
+    def ask(self, path, body=None):
+        """One request to the daemon. Its answer as text."""
         line = http.client.HTTPConnection("localhost", timeout=20)
         line.sock = socket.socket(socket.AF_UNIX)
         line.sock.connect(f"{self.x}/d.sock")
         token = (self.root / ".local/share/vapor/local-token").read_text().strip()
-        line.request("POST", "/v1/home/act", json.dumps(what), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        line.request("POST" if body else "GET", path, body, {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
         reply = line.getresponse()
         text = reply.read().decode()
         line.close()
         if reply.status != 200 or '"error"' in text[:9]:
-            raise Miss(f"the daemon says {reply.status} {text[:200]} to {what}")
-        return json.loads(text)
+            raise Miss(f"the daemon says {reply.status} {text[:200]} to {body or path}")
+        return text
+
+    def act(self, **what):
+        """What a screen could send. Good for getting somewhere, not for showing that a screen can."""
+        answer = json.loads(self.ask("/v1/home/act", json.dumps(what)))
+        if answer["result"] == "refused":
+            raise Miss(f"Vapor refuses {what}: {answer['say']}")
+        return answer
 
     def start_session(self, prompt, model, effort="high", folder="work"):
         """Starts a session without the prompt line, and returns its ID."""
@@ -399,10 +415,11 @@ class Screen:
         self.home.app.paste(words)
 
     def place(self, words, row=0, cols=None):
-        """The column and the row of the middle of these words, where they stand for the time number `row` in the first `cols` columns."""
+        """The column and the row of the middle of these words, where they stand for the time number `row` in the first `cols` columns.
+        The last time is number -1."""
         def look():
             hits = [(line.index(words) + len(words) // 2, y) for y, line in enumerate(self.tape.read().lines()) if words in line[:cols]]
-            return hits[row] if len(hits) > row else None
+            return hits[row] if hits and len(hits) > row else None
         return until(look, f"no “{words}” to tap on the {self.name}")
 
     def tap(self, words, row=0, cols=None):

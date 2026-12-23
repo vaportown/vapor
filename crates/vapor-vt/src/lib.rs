@@ -15,7 +15,7 @@ pub mod osc7501;
 mod rows;
 pub mod samples;
 pub mod screen;
-mod terminal_replies;
+mod terminal_input;
 
 pub use account_copy::{
     AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
@@ -35,7 +35,7 @@ pub use classify::{
     offers_paid_usage_lines, prompt_echo, prompt_echo_while_working, read_claude_limit_menu,
     shows_draft, shows_draft_lines,
 };
-pub use claude_screen::claude_limit_in_history;
+pub use claude_screen::{ClaudeLimitNotice, claude_limit_in_history};
 pub use codex_screen::{
     CodexEditor, codex_dialog_visible, codex_editor, codex_logo_frame, codex_model_change_lines,
     codex_model_offer, codex_recap_card_lines, codex_reply_ambiguous, codex_working_session,
@@ -49,4 +49,4 @@ pub use osc7501::{
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
 pub use screen::VtScreen;
-pub use terminal_replies::handoff_replies_only;
+pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};

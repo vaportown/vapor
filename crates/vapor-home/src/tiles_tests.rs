@@ -20,6 +20,7 @@ fn cx(width: u16, rows: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: true,
         beside: None,
     }
@@ -70,6 +71,30 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.options]
+#[test]
+fn the_preview_explains_missing_settings_before_reopening() {
+    let mut closed = session(SessionState::Closed);
+    for width in [40, 60, 80] {
+        for missing in [true, false] {
+            closed.uses_current_settings = missing;
+            let rows = preview(&closed, None, &[], &busy(), &cx(width, 12));
+            let words = text(&rows)
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                words.contains(
+                    "Runs with your settings. Vapor 0.7.85 didn't keep this session's own."
+                ),
+                missing,
+                "{words}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     let rows = upload_tile(15);
@@ -95,6 +120,23 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     );
     let open = Some(Tap("open s0".into()));
     assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
+}
+
+/// Second look at start-fixes. A tile keeps both lines about its work when the session runs what
+/// the person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
+    let ran = Session {
+        launch: Some(vapor_proto::dispatch::Launched {
+            client: vapor_proto::home::Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(vapor_proto::home::Effort::High),
+            changed: false,
+        }),
+        ..session(SessionState::Working)
+    };
+    let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
+    assert_eq!(text(&rows), text(&upload_tile(15)));
 }
 
 #[test]
@@ -918,7 +960,7 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     screen.settle(1_000);
     let mut effects = screen.effects().into_iter();
     let read = effects.find_map(|effect| match effect {
-        Effect::Ask(_, HomeRequest::Look { sessions }) => Some(sessions),
+        Effect::Ask(_, HomeRequest::Look { sessions, .. }) => Some(sessions),
         _ => None,
     });
     let read = read.expect("the screen asks for what it shows");

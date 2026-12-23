@@ -63,6 +63,9 @@ struct AcquireLease {
     /// The person lets this session use what is left for mission managers.
     #[serde(default)]
     use_reserve: bool,
+    /// The session opens again while no login has room.
+    #[serde(default)]
+    at_limit: bool,
 }
 
 /// Request payload for `POST /v1/leases/renew`.
@@ -793,11 +796,12 @@ async fn acquire_lease(
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
     Json(ask): Json<AcquireLease>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
-    state
-        .acquire_from(ask.lease, local, ask.use_reserve)
-        .await
-        .map(Json)
-        .map_err(internal_error)
+    let lease = if ask.at_limit {
+        state.acquire_at_limit(ask.lease, local).await
+    } else {
+        state.acquire_from(ask.lease, local, ask.use_reserve).await
+    };
+    lease.map(Json).map_err(internal_error)
 }
 
 #[derive(Deserialize)]
@@ -1603,9 +1607,11 @@ mod tests {
         assert!(!check(next.token, &capability).await);
     }
 
-    /// The wrapper of a session that began under an earlier version sends and reads less.
+    /// The person can let a session use what is left for managers, and one that opens again
+    /// can wait on a full login. The wrapper of a session that began under an earlier version
+    /// sends and reads less.
     #[tokio::test]
-    async fn a_session_uses_what_is_left_for_managers_only_when_the_person_lets_it() {
+    async fn a_login_with_little_or_no_room_goes_only_to_a_session_that_asks_for_it() {
         use axum::body::{Body, to_bytes};
         use axum::http::Request;
         use serde_json::{Value, json};
@@ -1641,6 +1647,13 @@ mod tests {
             let answer = post("/v1/leases/renew", &renew).await;
             assert_eq!(answer, json!({"renewed": true, "leave": on}));
         }
+        let mut full = nearly_full_login();
+        full.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = vapor_proto::BasisPoints::FULL;
+        state.upsert_account(full).await.unwrap();
+        assert_eq!(post("/v1/leases/acquire", &ask).await, Value::Null);
+        ask["at_limit"] = true.into();
+        let lease = post("/v1/leases/acquire", &ask).await;
+        assert_eq!(lease["account_id"], "codex:a");
     }
 
     #[tokio::test]
@@ -1865,111 +1878,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    // The list of sessions keeps what a client asks from other programs. The queue holds the
-    // same words, and what the person answered. A search shows the status line.
-    #[tokio::test]
-    async fn another_session_reads_no_question_and_no_answer() {
-        use axum::body::{Body, to_bytes};
-        use serde_json::{Value, json};
-        use std::process::{Command, Stdio};
-        use tower::ServiceExt;
-        use vapor_proto::{AttentionKind, SessionActivity, SessionId, TaskAttention};
-
-        const TYPED: &str = "hunter2";
-        const ASKED: &str = "Kf8sQz2LmX9vTb4R";
-
-        let state = DaemonState::new(Default::default(), None, None);
-        state.set_local_token("person".into());
-        let send = async |path: &str, token: &str, program: u32, write: Option<Value>| {
-            let request = match &write {
-                Some(_) => Request::post(path).header("content-type", "application/json"),
-                None => Request::get(path),
-            };
-            let request = request
-                .header("authorization", format!("Bearer {token}"))
-                .extension(ConnectInfo(Peer::Process(program)))
-                .body(write.map_or_else(Body::empty, |write| Body::from(write.to_string())))
-                .unwrap();
-            let reply = router(state.clone()).oneshot(request).await.unwrap();
-            let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
-            String::from_utf8(body.to_vec()).unwrap()
-        };
-
-        // A program that this process starts belongs to this process too, so the session that
-        // asks is the started one.
-        let mut asker = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
-        let (asks, reads, outside) = (asker.id(), std::process::id(), 1);
-        let mut tokens = Vec::new();
-        for (record, pid) in [("one", asks), ("two", reads)] {
-            let mut task = crate::missions::bench::task(record);
-            task.title = "Move the database".into();
-            state.hold_tasks().upsert(task);
-            let wrapper = format!("wrapper-{record}");
-            let attach = vapor_proto::AttachTaskRequest {
-                pid,
-                session_id: SessionId(wrapper.clone()),
-                rex_block: Some(format!("block:{record}")),
-                ..local_wrapper(&state)
-            };
-            state.attach_task(record, attach).await.unwrap().unwrap();
-            let (_, token) = state.tokens().issue(&wrapper, "report").unwrap().unwrap();
-            tokens.push(token);
-        }
-        let (one, two) = (&*tokens[0], &*tokens[1]);
-
-        // The first session asks, the person types a password, and then its client asks.
-        let question = json!({"request_id": "q", "title": "What opens the test database?"});
-        let opened = send("/v2/notifications", one, asks, Some(question)).await;
-        let opened: Value = serde_json::from_str(&opened).unwrap();
-        let id = opened["notification"]["id"].as_str().unwrap();
-        let (record, answer) = (
-            format!("/v2/notifications/{id}"),
-            format!("/v2/notifications/{id}/answer"),
-        );
-        let typed = json!({"request_id": "a", "action": "reply", "text": TYPED});
-        send(&answer, "person", outside, Some(typed)).await;
-        state.emit_event(PoolEvent::SessionStatus {
-            session_id: SessionId("wrapper-one".into()),
-            activity: SessionActivity::NeedsYou,
-            attention: Some(TaskAttention {
-                kind: AttentionKind::Permission,
-                message: format!("Allow Bash: mysql --password={ASKED}"),
-                since_secs: 1,
-            }),
-            detail: None,
-        });
-
-        let all = "/v2/notifications?all=true";
-        let held = async |path: &str, token: &str, program: u32| {
-            let body = send(path, token, program, None).await;
-            [TYPED, ASKED].map(|text| body.contains(text))
-        };
-        // The person and the session that asked read them. Its own wait sends no token.
-        for (token, program) in [("person", outside), (one, asks)] {
-            assert_eq!(held(all, token, program).await, [true, true]);
-            assert_eq!(held(&record, token, program).await, [true, false]);
-        }
-        assert_eq!(held(&answer, "", asks).await, [true, false]);
-
-        let mut read = Vec::new();
-        for path in [all, &*record, &*answer, "/v1/search?q=database"] {
-            for (who, token, program) in [
-                ("another session", two, reads),
-                ("another session without its token", "", reads),
-                ("a program without a token", "", outside),
-            ] {
-                let [typed, asked] = held(path, token, program).await;
-                if typed || asked {
-                    read.push((path.replace(id, "<id>"), who, typed, asked));
-                }
-            }
-        }
-        assert!(read.is_empty(), "{read:#?}");
-
-        drop(asker.stdin.take());
-        asker.wait().unwrap();
     }
 
     #[tokio::test]

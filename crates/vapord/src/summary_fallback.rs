@@ -22,8 +22,7 @@ pub(super) struct Selection<'i> {
 
 pub(super) struct Receipt {
     pub(super) attempt: Attempt,
-    pub(super) model: String,
-    pub(super) provider: Option<ProviderKind>,
+    pub(super) reference: Option<pricing::Reference>,
 }
 
 impl Job<'_> {
@@ -50,8 +49,14 @@ impl Job<'_> {
             };
         // An absent subscription can be skipped. An enrolled account that is
         // temporarily busy can still qualify when its capacity returns.
+        let retryable = |reason: &str| {
+            matches!(
+                reason,
+                "capacity" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+            )
+        };
         let mut deferred = Vec::new();
-        if matches!(blocked, "capacity" | "model") {
+        if blocked == "login" || retryable(blocked) {
             deferred.push(ProviderKind::Claude);
         }
         for &destination in self.fallbacks() {
@@ -70,6 +75,7 @@ impl Job<'_> {
                 }
                 Fallback::Codex => ModelFamily::Terra,
                 Fallback::Agy => ModelFamily::Hydrogen,
+                Fallback::Helium => ModelFamily::Helium,
             };
             if !self.grant.vendors.contains(&family.provider()) {
                 return Err("withdrawn");
@@ -87,7 +93,7 @@ impl Job<'_> {
                 Ok(seat) => seat,
                 // A later missing subscription cannot make an earlier
                 // rejected price look like a wait for a free login.
-                Err(reason @ ("capacity" | "model")) => {
+                Err(reason) if retryable(reason) => {
                     deferred.push(family.provider());
                     blocked = deferral(blocked, reason);
                     continue;
@@ -95,7 +101,7 @@ impl Job<'_> {
                 Err(_) => continue,
             };
             let quoted = affordable(input, abbreviated, self.grant.max_microfuel, |part| {
-                estimate(&self.path, &seat.0, part)
+                estimate(&self.path, &seat.3.reference, part)
             })
             .await;
             match quoted {
@@ -138,6 +144,7 @@ impl Job<'_> {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
                 let payer = headroom.meter.identity.key.clone();
+                let reference = headroom.reference.clone();
                 // The live client can take seconds to initialize. Recheck
                 // the source, payer and current grant after it is ready.
                 let reserve = async {
@@ -164,8 +171,7 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    provider: Some(account.provider),
-                    model: route.model,
+                    reference: Some(reference),
                 })
             }
             Helper::Local(model) => {
@@ -188,8 +194,7 @@ impl Job<'_> {
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    provider: None,
-                    model: name,
+                    reference: None,
                 })
             }
         }
@@ -262,14 +267,16 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
+        ("price", _) | (_, "price") => "price",
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
+        ("meter", _) | (_, "meter") => "meter",
         (_, "capacity") => "capacity",
         _ => previous,
     }
 }
 
-fn capacity_may_return(
+pub(super) fn capacity_may_return(
     account: &AccountRecord,
     host: &vapor_proto::HostId,
     waiting: &[ProviderKind],
@@ -304,9 +311,10 @@ async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
     }
 }
 
-async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
+async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>) -> Option<u64> {
     let usage = estimated_usage(input)?;
-    price(path, route.provider, &route.model, &usage)
+    reference
+        .price(path, &usage)
         .await
         .map(|(cost, _)| cost)
         .filter(|&n| n > 0)
@@ -459,7 +467,7 @@ fn gemini_buckets<'a>(
     if usage.groups.len() != 2
         || other.models.iter().any(|model| {
             let name = model.to_ascii_lowercase();
-            name.contains("gemini") || name.contains("hydrogen")
+            name.contains("gemini") || name.contains("hydrogen") || name.contains("helium")
         })
     {
         return None;
@@ -698,16 +706,19 @@ mod tests {
             })
             .await;
             if let Err(reason) = selected {
-                assert!(matches!(
-                    summary_failure(reason),
-                    Some(SummaryResult::Unavailable)
-                ));
-                let expected = if second == Some(3) {
-                    automatic::QUOTE_EXCEEDED
+                if second == Some(3) {
+                    assert_eq!(reason, automatic::QUOTE_EXCEEDED);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateLimit)
+                    ));
                 } else {
-                    automatic::QUOTE_UNAVAILABLE
-                };
-                assert_eq!(reason, expected);
+                    assert_eq!(reason, automatic::QUOTE_UNAVAILABLE);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateMissing)
+                    ));
+                }
             }
             assert_eq!(
                 selected.ok().map(|p| p.request),
@@ -733,6 +744,8 @@ mod tests {
         use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
 
         for other in [QUOTE_EXCEEDED, "capacity", "model"] {
+            assert_eq!(deferral("price", other), "price");
+            assert_eq!(deferral(other, "price"), "price");
             for attempts in [[QUOTE_UNAVAILABLE, other], [other, QUOTE_UNAVAILABLE]] {
                 let result = attempts.into_iter().fold("capacity", deferral);
                 assert_eq!(result, QUOTE_UNAVAILABLE);
@@ -763,6 +776,133 @@ mod tests {
         assert!(!capacity_may_return(&busy, &host, &[ProviderKind::Codex]));
         busy.pinned_host = Some(vapor_proto::HostId("another-host".into()));
         assert!(!retry(&busy));
+    }
+
+    /// The reason that the setting shows when nobody can write. Someone has only a Claude login,
+    /// and lets Codex and Antigravity write too. That answer adds no login, so the reason stays
+    /// what it was. Only a login that is there can be busy, and worth another try each minute.
+    #[tokio::test]
+    async fn second_look_a_client_without_a_login_does_not_hide_that_claude_is_signed_out() {
+        use vapor_events::{Append, Class, EventType, Subject, Timestamp, Trust};
+        use vapor_store::summaries::automatic::Settings;
+
+        async fn reason(readers: &[Fallback], logins: &[&AccountRecord]) -> &'static str {
+            const HOST: &str = "fixture";
+            const NATIVE: &str = "11111111-1111-1111-1111-111111111111";
+            let home = tempfile::tempdir().unwrap();
+            let pool = home.path().join("pool.json");
+            let state = DaemonState::new(Default::default(), Some(pool), None)
+                .with_host_id(vapor_proto::HostId(HOST.into()))
+                .with_home_dir(home.path().to_owned());
+            for login in logins {
+                state.upsert_account((*login).clone()).await.unwrap();
+            }
+
+            let db = state.vapor_store().unwrap();
+            let settings = Settings {
+                source: "all",
+                daily: 20,
+                turn: 2,
+                choice: Choice::default(),
+                expected_revision: Some(0),
+            };
+            db.configure_summary_destinations(HOST, settings, Some(readers), 10)
+                .unwrap();
+            let task = serde_json::from_value(json!({
+                "id": "task", "prompt": "", "title": "", "provider": "claude",
+                "cwd": "/fixture", "project": "fixture", "rex_session": "",
+                "session_id": "wrapper", "host_id": HOST, "state": "idle", "headline": "",
+                "created_at_secs": 11, "updated_at_secs": 12,
+                "facets": {vapor_proto::NATIVE_SESSION_FACET: {"provider": "claude", "id": NATIVE}}
+            }))
+            .unwrap();
+            db.upsert_task(&task).unwrap();
+            db.append_event(&Append {
+                id: None,
+                source: "test".into(),
+                event_type: EventType::parse("session.updated").unwrap(),
+                class: Class::State,
+                time: Timestamp::from_secs(12),
+                received: Timestamp::from_secs(12),
+                host: HOST.into(),
+                subject: Subject::parse("session/task").unwrap(),
+                refs: Default::default(),
+                cause: None,
+                depth: 0,
+                trust: Trust::Internal,
+                data: json!({}),
+            })
+            .unwrap();
+
+            let session = crate::trail::trail_session_id("claude", NATIVE).unwrap();
+            let approval = Approval {
+                job: db.next_summary(HOST, 13).unwrap().expect("a queued turn"),
+                binding: db.task_chapter_binding(HOST, "task").unwrap().unwrap(),
+                session: session.clone(),
+            };
+            let grant = vapor_store::summaries::digest::request(&json!({
+                "session_id": session,
+                "exchange_id": format!("e_{}", "b".repeat(24)),
+                "source_revision": "c".repeat(64),
+                "vendors": approval.job.policy.vendors(),
+                "retain": "local_summaries",
+                "context": "session_chapter_summaries",
+                "max_microfuel": 2_000_000,
+            }))
+            .unwrap();
+            let job = Job {
+                state: &state,
+                db: &db,
+                approval,
+                grant,
+                path: home.path().join("no-trail"),
+                history: home.path().join("no-history"),
+                host: HOST.into(),
+            };
+            let input = Input {
+                turn: 1,
+                previous_chapter: "",
+                current_chapter: "",
+                request: "Why?",
+                response: "An answer.",
+            };
+            let chosen = job.choose(SessionId(HOST.into()), &input, None).await;
+            chosen.err().expect("nobody can write")
+        }
+
+        let signed_out = account(AccountReadiness::SignedOut);
+        let paused = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
+        let codex = |readiness| AccountRecord {
+            id: vapor_proto::AccountId("codex:fixture".into()),
+            provider: ProviderKind::Codex,
+            ..account(readiness)
+        };
+        let more = &Fallback::SESSION_WRITERS;
+        let found = [
+            ("Claude", reason(&[], &[&signed_out]).await),
+            ("Claude, paused", reason(&[], &[&paused]).await),
+            ("all", reason(more, &[&signed_out]).await),
+            ("all, paused", reason(more, &[&paused]).await),
+            (
+                "all, Codex signed out",
+                reason(more, &[&signed_out, &codex(AccountReadiness::SignedOut)]).await,
+            ),
+            (
+                "all, Codex busy",
+                reason(more, &[&signed_out, &codex(AccountReadiness::Ready)]).await,
+            ),
+        ];
+        assert_eq!(
+            found,
+            [
+                ("Claude", "login"),
+                ("Claude, paused", "unqualified"),
+                ("all", "login"),
+                ("all, paused", "unqualified"),
+                ("all, Codex signed out", "login"),
+                ("all, Codex busy", "capacity"),
+            ]
+        );
     }
 
     const NOW: u64 = 1_800_000_000;

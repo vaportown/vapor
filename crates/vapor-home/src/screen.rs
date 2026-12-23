@@ -14,7 +14,7 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, From, HEAD, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +22,8 @@ use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
     SessionState, Target,
 };
+
+mod letters;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -52,6 +54,8 @@ const GLANCE: u64 = 2_000;
 const LOOK: u64 = 100;
 /// From this height on, an open list or the board leaves the last row to what it hides.
 const FOOT: u16 = 12;
+/// From this height on, headings take three rows.
+const TALL: u16 = 38;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
 const END_PASTE: &str = "end-paste";
@@ -154,9 +158,17 @@ struct Look {
 /// Words in the place of the choice line.
 #[derive(Debug)]
 struct Said {
+    key: &'static str,
     words: String,
-    /// The next key takes them away, but not before this time.
-    until: u64,
+    /// A reply needs time to read. Other words go with the next key.
+    reply: Option<Since>,
+}
+
+struct PasteNotice {
+    stopped: bool,
+    // A late tap can still be aimed at the warning. The last lines of the
+    // paste can move it, and the confirmation can take fewer rows.
+    rows: Vec<(u16, std::ops::Range<u16>)>,
 }
 
 pub struct Screen {
@@ -182,11 +194,12 @@ pub struct Screen {
     ms: u64,
 
     said: Option<Said>,
-    paste_stopped: bool,
+    paste_notice: Option<PasteNotice>,
     away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
-    /// The person has done something, so the highlight stays where it is.
+    /// The person has done something since the highlight last moved by itself, so it stays
+    /// where it is.
     touched: bool,
     /// When Enter or a tap was the last thing the person did.
     pressed: Option<u64>,
@@ -194,6 +207,10 @@ pub struct Screen {
     tapped: Option<(u64, Hit)>,
     /// Until then, events of the daemon wait here.
     still_until: u64,
+    last_key: u64,
+    /// Letters that may still be the start of a sentence.
+    letters: letters::Letters,
+    searching: bool,
     held: VecDeque<FromDaemon>,
     /// A change went missing. Later ones don't fit until the feed starts again.
     missed: bool,
@@ -235,7 +252,13 @@ impl Screen {
     pub fn new(mut parts: Parts, saved: Option<Saved>, block: Option<String>) -> Self {
         let mut home = None;
         let mut resume = None;
+        let mut focus = Which::Prompt;
         if let Some(saved) = saved {
+            if let Some(name) = saved.parts.get("focus").and_then(|v| v.as_str())
+                && let Some(i) = NAMES.iter().position(|n| *n == name)
+            {
+                focus = ALL[i];
+            }
             home = saved.home;
             for (name, value) in saved.parts {
                 if let Some(i) = NAMES.iter().position(|n| *n == name) {
@@ -250,7 +273,7 @@ impl Screen {
             parts,
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
-            focus: Which::Prompt,
+            focus,
             prompt_returned: None,
             open: None,
             list_at: None,
@@ -263,13 +286,16 @@ impl Screen {
             utc_offset: 0,
             ms: 0,
             said: None,
-            paste_stopped: false,
+            paste_notice: None,
             away: None,
             quitting: false,
-            touched: false,
+            touched: focus != Which::Prompt,
             pressed: None,
             tapped: None,
             still_until: 0,
+            last_key: 0,
+            letters: letters::Letters::default(),
+            searching: false,
             held: VecDeque::new(),
             missed: false,
             asked: HashMap::new(),
@@ -292,6 +318,11 @@ impl Screen {
             words_due: None,
             elsewhere: false,
         };
+        if screen.known && focus == Which::Queue {
+            // Check the version before the first key, even before a fresh feed arrives.
+            let cx = screen.cx(focus);
+            screen.parts[focus as usize].changed(&screen.home, &cx);
+        }
         if let Some(request) = resume {
             screen.ask(Which::Prompt, request);
         }
@@ -317,8 +348,10 @@ impl Screen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        // Text has other rows on another width, so the place where the person read is gone.
-        self.scroll.free &= cols == self.cols;
+        // Text has other rows on another width, so the place where the person read is gone. The
+        // list in setup is still read from its top.
+        let top = self.open == Some(Which::Setup) && self.scroll.offset == 0;
+        self.scroll.free &= cols == self.cols || top;
         self.scroll.tapped = None;
         if (self.cols, self.rows) != (cols, rows) {
             self.list_at = None;
@@ -339,7 +372,13 @@ impl Screen {
         let held = self.held.front().map(|_| 0);
         let away = self.away.as_ref().and_then(|away| away.say_at);
         let daemon = held.or(away).map(|at| at.max(self.still_until));
-        let all = [daemon, self.words_due, self.look.due].into_iter();
+        let all = [
+            daemon,
+            self.words_due,
+            self.look.due,
+            self.letters.wake_at(),
+        ]
+        .into_iter();
         all.flatten().min()
     }
 
@@ -348,25 +387,49 @@ impl Screen {
     }
 
     pub(crate) fn saved_parts(&self) -> serde_json::Map<String, serde_json::Value> {
-        NAMES
+        let mut parts: serde_json::Map<_, _> = NAMES
             .iter()
             .zip(&self.parts)
             .map(|(name, part)| ((*name).to_owned(), part.save()))
             .filter(|(_, value)| !value.is_null())
-            .collect()
+            .collect();
+        if self.focus != Which::Prompt {
+            parts.insert("focus".into(), NAMES[self.focus as usize].into());
+        }
+        parts
+    }
+
+    pub(crate) fn paste_stopped(&self) -> bool {
+        self.paste_notice.as_ref().is_some_and(|n| n.stopped)
+    }
+
+    /// A restart loses these fields. Allow a minute after the last key to
+    /// finish using them, since the old feed has already stopped.
+    pub(crate) fn restart_at(&self) -> u64 {
+        let editing = match self.focus {
+            Which::Sessions => self.searching && self.parts[Which::Sessions as usize].open(),
+            Which::Prompt if self.board => self
+                .lines(Which::Prompt)
+                .iter()
+                .any(|l| l.key == "folder" && l.cursor.is_some()),
+            _ => false,
+        };
+        if editing { self.last_key + 60_000 } else { 0 }
     }
 
     pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
         let parts = self.saved_parts();
         // What people and agents said to each other stays out of Vapor's files.
         let recent = std::mem::take(&mut self.home.recent);
+        let live = std::mem::take(&mut self.home.live);
         let mut home = self.known.then(|| self.home.clone());
-        self.home.recent = recent;
+        (self.home.recent, self.home.live) = (recent, live);
         // So does a command that a client wants to run, because it can hold a password. The
         // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
-                (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+                (need.text, need.detail) = (String::new(), None);
+                (need.held, need.reply) = (None, Reply::Pane);
             }
         }
         for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
@@ -385,6 +448,11 @@ impl Screen {
             && (self.known || !self.lines(Which::Setup).is_empty())
     }
 
+    /// Setup asks what comes before the first session: a login, or what Vapor may do by itself.
+    fn starting(&self) -> bool {
+        self.first_run() || self.parts[Which::Setup as usize].open()
+    }
+
     /// The sessions stand in columns of their own.
     const fn has_tiles(&self) -> bool {
         self.columns.tiles.is_some()
@@ -401,6 +469,7 @@ impl Screen {
                 _ => self.room,
             },
             room: self.rooms[which as usize],
+            tall: self.rows >= TALL,
             tiles: tiles.is_some(),
             beside: side.map(|side| (side.width, self.rows.saturating_sub(2))),
             focused: self.focus == which,
@@ -413,6 +482,7 @@ impl Screen {
     fn lines(&self, which: Which) -> Vec<Line> {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
+            Which::Queue if self.focus == Which::Queue => false,
             Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
             Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
@@ -420,7 +490,14 @@ impl Screen {
         if hidden {
             return Vec::new();
         }
-        self.parts[which as usize].lines(&self.home, &self.cx(which))
+        let (part, cx) = (&self.parts[which as usize], self.cx(which));
+        let mut lines = part.lines(&self.home, &cx);
+        if let Some(head) = part.head(&self.home, &cx) {
+            let mut head = head.line(cx.width);
+            head.marked = cx.focused && !lines.iter().any(|l| l.marked || l.cursor.is_some());
+            lines.insert(0, head);
+        }
+        lines
     }
 
     fn sessions(&self) -> Tiles {
@@ -472,6 +549,9 @@ impl Screen {
     fn measure(&mut self) {
         self.columns = if self.first_run() {
             Columns::first(self.cols)
+        } else if self.parts[Which::Setup as usize].open() {
+            // It has long sentences, and nothing else shows beside it.
+            Columns::one(self.cols)
         } else {
             Columns::of(self.cols)
         };
@@ -487,6 +567,33 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        // A paste notice can cover the reply for as long as the paste takes.
+        if !self.stale
+            && self.paste_notice.is_none()
+            && let Some(said) = &mut self.said
+            && let Some(since) = &mut said.reply
+            && self
+                .frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.key == said.key)
+        {
+            since.show(ms);
+        }
+        if let Some(notice) = &mut self.paste_notice
+            && notice.stopped
+            && !self.stale
+        {
+            notice.rows.clear();
+            let warning = self
+                .frame
+                .rows
+                .iter()
+                .filter(|r| r.which == Which::Prompt && r.key == END_PASTE);
+            notice
+                .rows
+                .extend(warning.map(|r| (r.y, r.margins.from..r.margins.end())));
+        }
         if let Some(since) = &mut self.prompt_returned {
             since.show(ms);
         }
@@ -511,12 +618,25 @@ impl Screen {
                 first.map(|r| usize::from(r.y))
             });
             self.open = open;
-            self.scroll = Scroll::default();
+            self.scroll = Scroll {
+                // Setup has the highlight on the button at the end. People read from the top.
+                free: open == Some(Which::Setup),
+                ..Scroll::default()
+            };
         }
         let (mut stack, mut foot) = self.stack(None);
+        // A late refusal brings back the answer without taking rows from
+        // the prompt. A list the person opened still gets the whole column.
+        let returned = open == Some(Which::Queue)
+            && self.focus != Which::Queue
+            && stack.parts[Which::Queue as usize - 1]
+                .1
+                .iter()
+                .any(|line| line.key == queue::FINISHED);
         self.alone = false;
         if let Some(which) = open
-            && !self.fits(&mut stack, which, foot)
+            && !returned
+            && (which == Which::Setup || !self.fits(&mut stack, which, foot))
         {
             let list = stack.parts.swap_remove(which as usize - 1);
             (stack, foot) = self.stack(Some(list));
@@ -606,7 +726,7 @@ impl Screen {
             .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
-            if narrow || self.first_run() {
+            if narrow || self.first_run() || open == Some(Which::Setup) {
                 head.retain(|l| l.key != CHOICE);
             }
         }
@@ -620,15 +740,21 @@ impl Screen {
                 tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
+            if key == queue::FINISHED
+                && let Some(last) = words.last_mut()
+            {
+                last.asks = true;
+            }
         };
-        if self.paste_stopped {
-            say(
-                END_PASTE,
-                Tone::Text,
-                "The paste stopped halfway. Esc ends it.",
-            );
+        if let Some(notice) = &self.paste_notice {
+            let words = if notice.stopped {
+                "The paste stopped halfway. Esc ends it."
+            } else {
+                "The rest of the paste arrived."
+            };
+            say(END_PASTE, Tone::Text, words);
         } else if let Some(said) = &self.said {
-            say(CHOICE, Tone::Text, &said.words);
+            say(said.key, Tone::Text, &said.words);
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
@@ -669,8 +795,11 @@ impl Screen {
         };
         let parts = match only {
             None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
-            // The queue pages its text and usage sizes its graphs by the room available.
-            Some((which @ (Which::Queue | Which::Usage), _)) => vec![(which, self.lines(which))],
+            // These use the room there is: for pages of text, for space between rows, and for
+            // the size of a graph.
+            Some((which @ (Which::Queue | Which::Setup | Which::Usage), _)) => {
+                vec![(which, self.lines(which))]
+            }
             // Keep the list we measured. A search can have thousands of results.
             Some(list) => vec![list],
         };
@@ -695,7 +824,8 @@ impl Screen {
         if self.frame.rows.iter().any(asks) {
             return;
         }
-        let Some(first) = self.lines(Which::Queue).into_iter().next() else {
+        let mut lines = self.lines(Which::Queue).into_iter();
+        let Some(first) = lines.find(|line| line.key != HEAD) else {
             return;
         };
         let words = match self.home.needs.len() {
@@ -978,10 +1108,13 @@ impl Screen {
         let sessions = self.look.wanted.clone();
         self.look.sent = Some(sessions.clone());
         self.look.reset = false;
+        // What goes on is soon out of date. A row that comes back into view asks again.
+        self.home.live.retain(|now| sessions.contains(&now.id));
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
-        let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
-        self.effects.push(ask);
+        let rows = Vec::new();
+        let look = HomeRequest::Look { sessions, rows };
+        self.effects.push(Effect::Ask(self.asked_so_far, look));
     }
 
     // ---- What the person does ----
@@ -1004,6 +1137,9 @@ impl Screen {
         more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
     ) {
         self.ms = ms;
+        if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
+            self.last_key = arrived;
+        }
         self.tell_in_view(arrived);
         // Keys that arrive together each act on what the one before them did.
         self.prepare();
@@ -1012,11 +1148,11 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if self.paste_stopped {
-            if input == Input::Key(Key::plain(Code::Esc)) {
-                self.paste_stopped = false;
-                return;
-            }
+        self.after_letters(&input, arrived);
+        if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
+            return;
+        }
+        if self.paste_stopped() {
             // A slow connection can bring the rest a page at a time. Insert each
             // piece together so we don't lay out the screen for every letter.
             if let Some(first) = pasted_letter(&input) {
@@ -1030,16 +1166,25 @@ impl Screen {
             }
         }
         match input {
-            Input::Key(key) => self.key(key, arrived),
-            Input::Paste(text) => {
-                self.paste(&text);
-                self.paste_stopped = false;
+            Input::Key(key) => {
+                self.paste_notice.take_if(|n| !n.stopped);
+                self.key(key, arrived);
             }
             Input::PasteStopped(text) => {
-                self.paste_stopped = true;
+                self.paste_notice = Some(PasteNotice {
+                    stopped: true,
+                    rows: Vec::new(),
+                });
                 self.paste(&text);
             }
-            Input::PasteEnd => self.paste_stopped = false,
+            Input::Paste(_) | Input::PasteEnd => {
+                if let Input::Paste(text) = input {
+                    self.paste(&text);
+                }
+                if let Some(notice) = &mut self.paste_notice {
+                    notice.stopped = false;
+                }
+            }
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
@@ -1093,12 +1238,19 @@ impl Screen {
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
         let enter =
             key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
+        // Space on the summary switch also sends a yes, even if the wheel hid the price.
+        let space = self.focus == Which::Usage
+            && key.code == Code::Char(' ')
+            && self
+                .frame
+                .target()
+                .is_none_or(|at| self.frame.rows[at].is_summary_offer());
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
-        if enter && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
+        if (enter || space) && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
             return;
         }
         self.hush();
@@ -1114,17 +1266,20 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
-        let did = self.offer(which, key);
-        if did != Did::Pass {
-            self.move_to(which);
-            self.done(which, did);
-            return;
+        match self.offer(which, key, arrived) {
+            Did::Pass => {}
+            Did::Letter(then) => return self.letter_acted(which, key, then, arrived),
+            did => {
+                self.move_to(which);
+                self.done(which, did);
+                return;
+            }
         }
         match key.code {
             _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
             _ if ctrl('c') => {
                 self.quitting = true;
-                self.say("Press Ctrl+C again to quit.".into(), 0);
+                self.say("Press Ctrl+C again to quit.".into(), None);
             }
             Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
             Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
@@ -1148,7 +1303,7 @@ impl Screen {
                 let search = self.has_tiles() && self.parts[Which::Sessions as usize].open();
                 let search = search.then_some(Which::Sessions);
                 if let Some(open) = self.open_part().or(search) {
-                    let did = self.offer(open, key);
+                    let did = self.offer(open, key, arrived);
                     self.done(open, did);
                 }
             }
@@ -1156,7 +1311,7 @@ impl Screen {
                 if self.focus != Which::Prompt && which == self.focus =>
             {
                 self.move_to(Which::Prompt);
-                let did = self.offer(Which::Prompt, key);
+                let did = self.offer(Which::Prompt, key, arrived);
                 self.done(Which::Prompt, did);
             }
             _ => {}
@@ -1211,11 +1366,9 @@ impl Screen {
             return false;
         };
         let row = &self.frame.rows[at];
-        // The search field can stay in view without its result. Either offer of
-        // paid summaries can show a button without the price.
-        if self.focus == Which::Sessions && row.cursor.is_some()
-            || matches!(self.focus, Which::Sessions | Which::Setup) && row.cut.missing
-        {
+        // The search field can stay in view without its result, and the button of setup
+        // without the price above it.
+        if self.focus == Which::Sessions && row.cursor.is_some() || row.is_unread() {
             return false;
         }
         if self.focus == Which::Sessions && self.has_tiles() {
@@ -1232,12 +1385,42 @@ impl Screen {
         !(scrolled && row.cut.hides()) && self.targets.steady(arrived)
     }
 
-    fn offer(&mut self, which: Which, key: Key) -> Did {
-        if !(self.known || matches!(which, Which::Prompt | Which::Setup)) {
+    fn offer(&mut self, which: Which, key: Key, arrived: u64) -> Did {
+        if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
             return Did::Pass;
+        }
+        if which == Which::Queue && key == Key::plain(Code::Esc) && self.warn_before_close(arrived)
+        {
+            return Did::Done;
         }
         let cx = self.cx(which);
         self.parts[which as usize].key(key, &self.home, &cx)
+    }
+
+    /// Esc drops the words. If the notice is out of view, repeat it
+    /// under the prompt before letting Esc close the field.
+    fn warn_before_close(&mut self, arrived: u64) -> bool {
+        let mut seen = self.targets.in_view(arrived);
+        if seen.any(|(_, key, _)| key == queue::FINISHED) {
+            return false;
+        }
+        let lines = self.lines(Which::Queue);
+        if !lines.iter().any(|row| row.key == queue::FINISHED) {
+            return false;
+        }
+        let mut rows = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == Which::Queue);
+        if !rows.any(|row| row.key == queue::FINISHED && row.asks) {
+            self.said = Some(Said {
+                key: queue::FINISHED,
+                words: queue::NOTICE.into(),
+                reply: None,
+            });
+        }
+        true
     }
 
     fn paste(&mut self, text: &str) {
@@ -1249,10 +1432,11 @@ impl Screen {
         self.tiles.scroll.follow();
         self.side.pointed = None;
         self.hush();
+        let stopped = self.paste_stopped();
         let insert = |screen: &mut Self| {
             let cx = screen.cx(screen.focus);
             let field = &mut screen.parts[screen.focus as usize];
-            if screen.paste_stopped {
+            if stopped {
                 field.paste_fragment(text, &screen.home, &cx)
             } else {
                 field.paste(text, &screen.home, &cx)
@@ -1270,12 +1454,23 @@ impl Screen {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let hit = targets::hit(&self.frame, col, row);
-        if self.paste_stopped {
-            // Keep the rest in this field. Ending the paste doesn't count as pressing Enter.
-            if hit.is_some_and(|hit| hit.which == Which::Prompt && hit.tap.0 == END_PASTE) {
-                self.paste_stopped = false;
+        if let Some(notice) = self.paste_notice.take() {
+            let there = hit
+                .as_ref()
+                .is_some_and(|h| h.which == Which::Prompt && h.tap.0 == END_PASTE);
+            if there
+                || notice
+                    .rows
+                    .iter()
+                    .any(|(y, cols)| *y == row && cols.contains(&col))
+            {
+                return;
             }
-            return;
+            if notice.stopped {
+                // Keep the rest of the paste in this field.
+                self.paste_notice = Some(notice);
+                return;
+            }
         }
         self.pressed = Some(arrived);
         self.quitting = false;
@@ -1296,6 +1491,7 @@ impl Screen {
         }
         let row = &self.frame.rows[hit.row];
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
+        let unread = row.is_unread();
         let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
         let lists =
             region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
@@ -1313,12 +1509,13 @@ impl Screen {
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
-        if let Some(offset) = cut.above.filter(|_| hit.which != Which::Prompt) {
-            // The tap may be about words that are out of view. They come into view first.
+        // The tap may be about words that are out of view. They come into view first.
+        let hidden = cut.above.filter(|_| hit.which != Which::Prompt);
+        if let Some(offset) = hidden.or(cut.below.filter(|_| unread)) {
             scroll.offset = offset;
             return;
         }
-        if matches!(hit.which, Which::Sessions | Which::Setup) && cut.missing {
+        if unread {
             return;
         }
         scroll.tapped = tapped;
@@ -1331,9 +1528,9 @@ impl Screen {
             // Moving the highlight alone leaves the list open. The first Esc can
             // clear a search or go back from a question about a login.
             let esc = Key::plain(Code::Esc);
-            self.offer(open, esc);
+            self.offer(open, esc, arrived);
             if self.parts[open as usize].open() {
-                self.offer(open, esc);
+                self.offer(open, esc, arrived);
             }
         }
         self.move_to(hit.which);
@@ -1351,7 +1548,7 @@ impl Screen {
                 let did = self.parts[part as usize].edited(text, &self.home, &cx);
                 self.done(part, did);
             }
-            Err(words) => self.say(words, 0),
+            Err(words) => self.say(words, None),
         }
     }
 
@@ -1360,11 +1557,11 @@ impl Screen {
     pub fn daemon(&mut self, from: FromDaemon, ms: u64) {
         self.ms = ms;
         match from {
-            FromDaemon::Reply(number, reply) => self.reply(number, reply),
-            other => {
-                self.held.push_back(other);
+            FromDaemon::Event(_) | FromDaemon::Offline { .. } => {
+                self.held.push_back(from);
                 self.settle(ms);
             }
+            other => self.receive(other, ms),
         }
     }
 
@@ -1372,6 +1569,9 @@ impl Screen {
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
         self.send_look();
+        if self.letters.wake_at().is_some_and(|due| ms >= due) {
+            self.letters_count();
+        }
         if ms >= self.still_until {
             self.take_in(ms);
         }
@@ -1388,31 +1588,43 @@ impl Screen {
             } else {
                 (self.by_daemon, self.stale) = (true, true);
             }
-            match event {
-                FromDaemon::Offline { words, stuck } => {
-                    let waits = match self.away.take() {
-                        Some(away) => away.say_at,
-                        None => Some(ms + PATIENCE),
-                    };
-                    let say_at = waits.filter(|_| !stuck);
-                    self.away = Some(Away {
-                        words,
-                        stuck,
-                        say_at,
-                    });
-                }
-                FromDaemon::Restart => self.effects.push(Effect::End(Exit::Restart)),
-                FromDaemon::Event(event) => {
-                    self.away = None;
-                    self.change(event);
-                }
-                FromDaemon::Reply(number, reply) => self.reply(number, reply),
-            }
+            self.receive(event, ms);
         }
         if let Some(away) = &mut self.away
             && away.say_at.take_if(|at| ms >= *at).is_some()
         {
             (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    fn receive(&mut self, event: FromDaemon, ms: u64) {
+        match event {
+            FromDaemon::Offline { words, stuck } => {
+                let waits = match self.away.take() {
+                    Some(away) => away.say_at,
+                    None => Some(ms + PATIENCE),
+                };
+                let say_at = waits.filter(|_| !stuck);
+                self.away = Some(Away {
+                    words,
+                    stuck,
+                    say_at,
+                });
+            }
+            FromDaemon::Restart => {
+                // The feed has stopped trying. Clear even a notice still waiting
+                // for the person to stop typing.
+                self.held
+                    .retain(|e| !matches!(e, FromDaemon::Offline { .. }));
+                self.away = None;
+                (self.by_daemon, self.stale) = (true, true);
+                self.effects.push(Effect::End(Exit::Restart));
+            }
+            FromDaemon::Event(event) => {
+                self.away = None;
+                self.change(event);
+            }
+            FromDaemon::Reply(number, reply) => self.reply(number, reply),
         }
     }
 
@@ -1425,16 +1637,29 @@ impl Screen {
         self.welcome();
     }
 
-    /// Someone new starts with the button that adds a harness.
+    /// Someone new starts with the button that adds a harness, and then with what Vapor does by
+    /// itself. That list doesn't interrupt anybody: who does something finds it as one row.
     fn welcome(&mut self) {
-        if !self.touched && self.first_run() {
+        if !self.touched && self.starting() {
             self.move_to(Which::Setup);
+        }
+        let setup = &mut self.parts[Which::Setup as usize];
+        if self.focus != Which::Setup && setup.open() {
+            setup.leave();
         }
         self.keep_focus();
     }
 
+    /// The first login is there, or the person kept the list. The prompt is the next step, also
+    /// when setup asks something else.
+    fn go_on(&mut self, was_starting: bool) {
+        if was_starting && !self.starting() && self.focus == Which::Setup {
+            self.return_to_prompt();
+        }
+    }
+
     fn change(&mut self, event: HomeEvent) {
-        let new = self.first_run();
+        let was_starting = self.starting();
         match event {
             HomeEvent::All(home) => {
                 self.home = *home;
@@ -1455,10 +1680,7 @@ impl Screen {
             let cx = self.cx(which);
             self.parts[which as usize].changed(&self.home, &cx);
         }
-        if new && !self.first_run() && self.focus == Which::Setup {
-            // The first login is there. The prompt is the next step.
-            self.return_to_prompt();
-        }
+        self.go_on(was_starting);
         self.welcome();
     }
 
@@ -1477,6 +1699,7 @@ impl Screen {
         (self.by_daemon, self.stale) = (true, true);
         let draft = matches!(reply, HomeReply::Draft { .. });
         let part = if draft { Which::Prompt } else { part };
+        let was_starting = self.starting();
         let cx = self.cx(part);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
         if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
@@ -1484,23 +1707,25 @@ impl Screen {
             return;
         }
         if let Did::And(Then::Say(words)) = did {
-            self.say(words, self.ms + READ);
+            self.say(words, Some(Since::Pending));
             self.keep_focus();
         } else {
             self.done(part, did);
         }
+        self.go_on(was_starting);
     }
 
     // ---- What follows ----
 
     fn done(&mut self, part: Which, did: Did) {
-        match did {
-            Did::Pass | Did::Done => {}
-            Did::And(Then::Ask(request)) => self.ask(part, request),
-            Did::And(Then::Focus(which)) => self.move_to(which),
-            Did::And(Then::Say(words)) => self.say(words, 0),
-            Did::And(Then::Edit(text)) => self.effects.push(Effect::Edit(part, text)),
-            Did::And(Then::Quit) => self.effects.push(Effect::End(Exit::Quit)),
+        if let Did::And(then) | Did::Letter(Some(then)) = did {
+            match then {
+                Then::Ask(request) => self.ask(part, request),
+                Then::Focus(which) => self.move_to(which),
+                Then::Say(words) => self.say(words, None),
+                Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
+            }
         }
         self.keep_focus();
     }
@@ -1509,11 +1734,13 @@ impl Screen {
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
-        let find = |r: &HomeRequest| matches!(r, HomeRequest::FindClosed { .. });
-        if find(&request) {
+        if let HomeRequest::FindClosed { words } = &request {
+            // Both the list and the wide search ask again when the field clears.
+            self.searching = !words.is_empty();
             // Only the newest search still matters.
-            self.asked
-                .retain(|_, a| !(a.part == part && find(&a.request)));
+            self.asked.retain(|_, a| {
+                !(a.part == part && matches!(a.request, HomeRequest::FindClosed { .. }))
+            });
         }
         if let HomeRequest::Start { key, choice, .. } = &request {
             // The daemon uses the prompt's key as the session ID. The feed can arrive
@@ -1533,12 +1760,27 @@ impl Screen {
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
-    fn say(&mut self, words: String, until: u64) {
-        self.said = Some(Said { words, until });
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
+    fn say(&mut self, words: String, reply: Option<Since>) {
+        self.said = Some(Said {
+            key: CHOICE,
+            words,
+            reply,
+        });
     }
 
     fn hush(&mut self) {
-        self.said.take_if(|said| self.ms >= said.until);
+        self.said.take_if(|said| match said.reply {
+            None => true,
+            Some(Since::Pending) => false,
+            Some(Since::Shown(at)) => self.ms.saturating_sub(at) >= READ,
+        });
     }
 
     fn move_to(&mut self, which: Which) {
@@ -1614,6 +1856,7 @@ impl Screen {
     fn return_to_prompt(&mut self) {
         self.move_to(Which::Prompt);
         self.prompt_returned = Some(Since::Pending);
+        self.touched = false;
     }
 }
 
@@ -1643,7 +1886,6 @@ fn only_words(from: &FromDaemon) -> bool {
         chapters,
         closed: None,
         recently_closed: None,
-        summaries: None,
         settings: None,
         needs: None,
         missions: None,
@@ -1651,11 +1893,13 @@ fn only_words(from: &FromDaemon) -> bool {
         models: None,
         choices: None,
         recent,
+        live,
     } = &**change
     else {
         return false;
     };
-    !recent.is_empty() && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
+    let words = !recent.is_empty() || !live.is_empty();
+    words && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
 }
 
 /// The words in at most this many rows.
