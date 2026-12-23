@@ -18,6 +18,7 @@ fn cx(rows: u16) -> Cx {
         width: 49,
         rows,
         room: None,
+        tall: false,
         tiles: true,
         beside: Some((81, 90)),
         focused: true,

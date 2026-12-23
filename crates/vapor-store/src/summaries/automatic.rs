@@ -425,18 +425,18 @@ impl VaporStore {
                 || (source != "off" && destinations.is_none() && !existing.fallbacks.is_empty()) {
                 return Err("Automatic summary settings changed".into());
             }
-            let same_terms = existing.epoch > 0
+            let same_model_and_limits = existing.epoch > 0
                 && existing.choice == choice
-                && existing.source == source
                 && existing.daily_microfuel == daily * 1_000_000
                 && existing.per_turn_microfuel == turn * 1_000_000;
-            if same_terms && existing.fallbacks == fallbacks {
+            if same_model_and_limits && existing.source == source && existing.fallbacks == fallbacks {
                 return Ok(existing);
             }
-            // Adding the screen's readers changes who may write, but the
-            // sessions the person already asked us to summarize stay eligible.
+            // The screen can widen the old Claude Code default to all three
+            // clients. Keep the original start time, queue and event cursor.
             let session_writers = fallbacks == Fallback::SESSION_WRITERS;
-            let adding_readers = same_terms && existing.fallbacks.is_empty() && session_writers;
+            let adding_readers = same_model_and_limits && existing.enabled
+                && existing.fallbacks.is_empty() && session_writers;
             // 0.7.85 can keep writing with Claude under "all". It cannot
             // decode a routed list that names Helium, even to turn it off.
             let stored_source = if !fallbacks.is_empty() && !session_writers {

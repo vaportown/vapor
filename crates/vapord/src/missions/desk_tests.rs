@@ -190,10 +190,7 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            let started = Started {
-                family: new.family,
-                effort: new.effort,
-            };
+            let started = Started::new(new.family, new.effort);
             task.facets.insert(Started::FACET.into(), json!(started));
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.
@@ -298,6 +295,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         title: None,
         family: Family::Opus,
         effort: None,
+        ultra: false,
         folder: "/".into(),
         mission: Some((mission.into(), Role::Chat)),
     }
@@ -655,6 +653,13 @@ fn second_look_a_worker_without_a_program_does_not_wait_for_usage() {
 fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
+    let edit = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Local]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
     let hire = json!([{
         "do": "start", "client": "opencode", "model": "local", "brief": "Fix uploads."
     }]);
