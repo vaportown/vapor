@@ -16,7 +16,8 @@ A heuristic over the text. It fails:
   expression (a nested call included), which is assumed executable; or `set_permissions`
   with permissions taken from another file's metadata;
 - in test code only, `fs::copy`, which writes the destination in the test process and
-  keeps the source's mode (tests use `vapor_test_support::copy_executable`), and `chmod`
+  keeps the source's mode (tests use `vapor_test_support::copy_executable` for a program,
+  and `fs::write` with what `fs::read` returns for data), and `chmod`
   run as a command. Test code is a file under a `tests/` or `benches/` folder (a test
   module's own folder included), a file named `tests.rs`, the test support crate, and
   the lines of any other file from the first `#[cfg(test)]` or `#[cfg(all(test` that
@@ -93,8 +94,9 @@ def problems(root, files):
             if i < tests_from:
                 continue
             if COPY.search(line):
-                yield (f"{path}:{i + 1}: copies a file, keeping its mode; "
-                       "tests use vapor_test_support::copy_executable")
+                yield (f"{path}:{i + 1}: copies a file, keeping its mode; tests use "
+                       "vapor_test_support::copy_executable for a program, and "
+                       "fs::write(to, fs::read(from)) for data")
             if CHMOD.search(line):
                 yield (f"{path}:{i + 1}: runs chmod; "
                        "tests use vapor_test_support::write_executable")
