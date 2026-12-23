@@ -706,6 +706,17 @@ impl Queue {
         self.spoken.as_ref().is_some_and(|spoken| is(need, spoken))
     }
 
+    /// Whether this is "Send" for an answer whose last words haven't come yet, or whose failure
+    /// nobody has seen. It waits for them, as Enter does. It says nothing about a download.
+    fn sends_spoken(&self, tap: &Tap, home: &Home, cx: &Cx) -> bool {
+        let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
+        let asks = self
+            .voice
+            .now()
+            .is_some_and(|now| now.state == State::Asking);
+        !asks && self.items(home, &under(cx)).iter().any(send)
+    }
+
     /// Ends the recording, because the person goes on in another way. The words stay.
     fn stop(&mut self) {
         let spoken = self.spoken.as_ref();
@@ -1570,11 +1581,7 @@ impl Part for Queue {
         if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
             return self.key(Key::plain(*code), home, cx);
         }
-        // "Send" waits for the last words, as Enter does. It says nothing about a download.
-        let state = self.voice.now().map(|now| now.state);
-        let speaks = state.is_some_and(|state| state != State::Asking);
-        let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
-        if speaks && self.items(home, &under(cx)).iter().any(send) {
+        if self.sends_spoken(tap, home, cx) {
             return self.key(Key::plain(Code::Enter), home, cx);
         }
         self.stop();
@@ -1626,7 +1633,8 @@ impl Part for Queue {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        if KEYS.iter().any(|(name, _)| tap.0 == *name) {
+        // These do what a key does, and the recording may go on.
+        if KEYS.iter().any(|(name, _)| tap.0 == *name) || self.sends_spoken(tap, home, cx) {
             return self.tap(tap, home, cx);
         }
         self.stop();

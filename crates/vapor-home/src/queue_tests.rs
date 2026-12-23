@@ -2771,6 +2771,17 @@ fn send_waits_for_the_last_words_as_enter_does() {
     let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
     let both = "Unit tests\nSettings and themes.";
     assert_eq!(sent, Some(said(&home.needs[0], both)));
+
+    // The voice has failed, and nobody has looked yet, so "Send" sends nothing.
+    let voice = Voice::pretend();
+    let mut queue = Queue::default().with_voice(voice.clone(), true);
+    queue.enter(From::Above, &home, &cx(WIDE));
+    press(&mut queue, &home, &other);
+    assert_eq!(hear(&mut queue, &home, &voice, &[LISTENS, DRAFT]), None);
+    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    assert_eq!(tap(&mut queue, &home, "Send"), Did::Done);
+    assert_eq!(queue.wants(&home, &cx(WIDE)), None);
+    assert!(queue.misheard());
 }
 
 // [queue.person-answers]
