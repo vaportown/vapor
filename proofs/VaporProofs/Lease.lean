@@ -824,12 +824,12 @@ theorem renew_preserves_counts
   | some l =>
     dsimp only
     by_cases hLive : decide (nowSecs < l.expiresAtSecs) = true
-    · rw [if_pos hLive]
+    · rw [ite_eq_left hLive]
       exact ⟨renew_filter_len s.leases token (leaseDeadline nowSecs ttlSecs)
           (fun l => l.accountId == accountId) (fun _ => rfl),
         renew_filter_len s.leases token (leaseDeadline nowSecs ttlSecs)
           (fun l => l.accountId == accountId && l.tier == ModelTier.Frontier) (fun _ => rfl)⟩
-    · rw [if_neg hLive]
+    · rw [ite_eq_right hLive]
       exact ⟨rfl, rfl⟩
 
 /-- Renewing an expired lease (`expiresAtSecs ≤ nowSecs`) fails without mutating `PoolState`. -/
