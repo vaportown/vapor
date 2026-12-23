@@ -15,6 +15,18 @@ concurrency:
   group: clients-${{ github.ref }}
 
 jobs:
+  measure:
+    if: contains(github.event.head_commit.message, '[measure]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: python3 -IB scripts/measure-clients.py "$RUNNER_TEMP/measure" 2.1.351 newest
+
   look:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[clients]')
     strategy:
