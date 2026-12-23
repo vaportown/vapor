@@ -913,9 +913,8 @@ mod tests {
 
         let look = |options: &Options| {
             let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
-            let mut home = sample::busy();
-            home.recent.clear();
-            assert_eq!(kept.home, Some(home));
+            // Some words never go to disk. Other tests are about those.
+            assert_eq!(kept.home.unwrap().sessions, sample::busy().sessions);
             let look = kept.look.unwrap();
             let colors = Some(Colors {
                 ink: Rgb([0x11, 0x22, 0x33]),

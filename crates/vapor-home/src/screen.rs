@@ -19,7 +19,8 @@ use crate::view::{
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{
-    Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs, SessionState,
+    Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
+    SessionState,
 };
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -315,8 +316,15 @@ impl Screen {
             .collect();
         // What people and agents said to each other stays out of Vapor's files.
         let recent = std::mem::take(&mut self.home.recent);
-        let home = self.known.then(|| self.home.clone());
+        let mut home = self.known.then(|| self.home.clone());
         self.home.recent = recent;
+        // So does a command that a client wants to run, because it can hold a password. The
+        // daemon sends it again.
+        for need in home.iter_mut().flat_map(|home| &mut home.needs) {
+            if need.kind == NeedKind::Permission {
+                (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+            }
+        }
         Saved::new(home, parts, look)
     }
 

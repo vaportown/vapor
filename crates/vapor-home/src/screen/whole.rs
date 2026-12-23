@@ -520,6 +520,24 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
 }
 
 #[test]
+fn a_command_that_waits_for_the_person_is_never_kept() {
+    let mut home = sample::busy();
+    let need = home
+        .needs
+        .iter_mut()
+        .find(|n| n.kind == NeedKind::Permission);
+    let need = need.unwrap();
+    need.text = "Run curl -u me:hunter2 example.com".into();
+    need.detail = Some("It needs hunter2.".into());
+    let (id, asked) = (need.id.clone(), home.needs.clone());
+    let mut screen = Screen::new(parts(), None, None);
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+    let kept = serde_json::to_string(&screen.save(None)).unwrap();
+    assert!(kept.contains(&id) && !kept.contains("hunter2"), "{kept}");
+    assert_eq!(screen.home.needs, asked, "it stays on screen");
+}
+
+#[test]
 fn an_open_list_says_that_something_needs_the_person() {
     let mut home = sample::busy();
     let needs = std::mem::take(&mut home.needs);
