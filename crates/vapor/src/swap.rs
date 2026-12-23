@@ -10760,8 +10760,8 @@ fn command_to_open(account: &AccountRecord) -> String {
 }
 
 /// What a session that stays at its limit tells the person: the limit, what became of each
-/// harness the rotation tried, and, for a limit on one model, that another model still
-/// works on this harness.
+/// login that it tried, and, for a limit on one model, that another model still works on this
+/// login.
 fn rotation_failed_headline(
     reason: &str,
     model: Option<&LimitedModel>,
@@ -10797,7 +10797,7 @@ fn rotation_failed_headline(
         }
     }
     if !outcomes.is_empty() {
-        text.push_str(" No other harness took over: ");
+        text.push_str(" No other login took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
     } else if refusal.is_none()
@@ -20563,12 +20563,12 @@ esac
         }
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &changed, wait),
-            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+            "Codex usage limit reached. No other login took over: work is at its limit too, \
              and the conversation changed during the switch."
         );
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed, wait),
-            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+            "Codex usage limit reached. No other login took over: work is at its limit too, \
              and home asks whether to trust its hooks. To answer, run \
              `CODEX_HOME='/logins/my home' codex` in this session's folder."
         );
@@ -20593,7 +20593,7 @@ esac
                 ]),
                 wait,
             ),
-            "Claude Fable limit reached. No other harness took over: personal is at its limit \
+            "Claude Fable limit reached. No other login took over: personal is at its limit \
              too, and work did not reach its prompt. \
              To keep working, press Esc and switch models with /model."
         );
@@ -20604,7 +20604,7 @@ esac
                 &tried(&[("personal", SwitchMiss::Limited)]),
                 wait,
             ),
-            "Claude model limit reached. No other harness took over: personal is at its limit \
+            "Claude model limit reached. No other login took over: personal is at its limit \
              too. To keep working, press Esc and switch models with /model."
         );
         assert_eq!(
@@ -20618,7 +20618,7 @@ esac
                 ]),
                 wait,
             ),
-            "Codex usage limit reached. No other harness took over: a and b are at their limits \
+            "Codex usage limit reached. No other login took over: a and b are at their limits \
              too, and c did not reach its prompt."
         );
         assert_eq!(
@@ -20632,7 +20632,7 @@ esac
                 ]),
                 wait,
             ),
-            "Claude usage limit reached. No other harness took over: a, b, and c did not reach \
+            "Claude usage limit reached. No other login took over: a, b, and c did not reach \
              their prompts."
         );
     }

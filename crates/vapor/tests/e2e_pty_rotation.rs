@@ -4465,7 +4465,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     /// time depends on the hour of the test.
     fn assert_waits_for_a(said: Option<&String>, limit: &str, captured: &str) {
         let start = format!(
-            "{limit} No other harness took over: Account B is at its limit too. Account A is back "
+            "{limit} No other login took over: Account B is at its limit too. Account A is back "
         );
         let end = "To keep working, press Esc and switch models with /model.";
         assert!(
