@@ -6753,13 +6753,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .since_last_typed()
                             .is_none_or(|ago| ago >= self.config.pace.person_left)
                     {
+                        let pause = turn::pause(router.since_last_typed());
                         turn = active.ask_at_limit(
                             host_out,
                             self.config.answer_status_query,
                             router,
                             input,
                             move |reply| {
-                                let turn = turn::Turn::wait(&file, || reply.wanted());
+                                let turn = turn::Turn::wait(&file, pause, || reply.wanted());
                                 reply.send(turn);
                             },
                         )?;
