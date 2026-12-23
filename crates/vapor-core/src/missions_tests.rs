@@ -202,6 +202,17 @@ impl Bed {
         self.mission.revision += 1;
     }
 
+    fn permission(&mut self) {
+        let key = format!("permission/{}", self.mission.revision);
+        self.write_about(
+            Author::Person,
+            EntryKind::Decision,
+            "Allowed.",
+            Some(CHAT.into()),
+        );
+        self.log.last_mut().unwrap().key = Some(key);
+    }
+
     /// Stores a step in the way that the store does.
     fn store(&mut self, step: Step) {
         let (manager, lost) = Manager::read(&step.manager.json(), 0);
@@ -657,6 +668,40 @@ fn an_answer_acts_in_one_step() {
     assert_eq!(bed.withdrawn, ["old"]);
     let manager = bed.log.iter().filter(|e| e.author == Author::Manager);
     assert_eq!(manager.count(), 5, "every action and the new status");
+}
+
+#[test]
+fn a_page_of_permission_choices_waits_for_the_next_check() {
+    let mut bed = Bed::checked();
+    for _ in 0..100 {
+        bed.permission();
+    }
+    bed.wait(60);
+    assert!(bed.manager.turn.is_none());
+    assert_eq!(bed.mission.check_at, Some(T0 + DAY));
+}
+
+#[test]
+fn permission_choices_neither_cancel_nor_extend_the_failure_delay() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    for _ in 0..3 {
+        bed.ends(Outcome::Failed(
+            "Bad\r\nresponse \u{1b}[31m502\u{1b}[0m".into(),
+        ));
+    }
+    let question = &bed.asks[0].question;
+    assert!(question.contains("Bad response"));
+    assert!(!question.chars().any(char::is_control));
+    let due = bed.now + HOUR;
+    bed.permission();
+    bed.wait(60);
+    assert_eq!(bed.mission.check_at, Some(due));
+    assert!(bed.manager.turn.is_none());
+    bed.wait(HOUR - 61);
+    bed.permission();
+    bed.wait(1);
+    assert_eq!(bed.turn().read, bed.mission.last_line);
 }
 
 #[test]
