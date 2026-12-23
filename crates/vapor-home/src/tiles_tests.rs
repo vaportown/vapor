@@ -1094,7 +1094,8 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
         for rows in [1, 2, 3, 7, 15] {
             let tile = tile(session, recent, &home, &cx(49, rows));
             assert!(tile.len() <= usize::from(rows), "{}", session.title);
-            assert!(tile[0].text().starts_with(['●', '!', '%', '○', '↺']));
+            let signs = ['●', '!', '?', '◇', '%', '○', '↺'];
+            assert!(tile[0].text().starts_with(signs));
         }
         let rows = preview(session, recent, &[], &home, &cx(81, 80));
         let blank = |row: &Line| row.text().trim().is_empty() && row.ground == Ground::None;
