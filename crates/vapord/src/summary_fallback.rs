@@ -235,11 +235,7 @@ impl Job<'_> {
                 (&model, "low"),
                 quote,
                 now,
-                |host, session| {
-                    history
-                        .hold_summary_source(host, session)
-                        .map_err(|e| e.to_string())
-                },
+                |host, session| history.hold_summary_source(host, session),
             )
         })
         .await

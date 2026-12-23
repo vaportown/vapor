@@ -243,7 +243,6 @@ struct RuntimeNotes {
     trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
     missions: crate::missions::Memory,
     mission_wake: tokio::sync::Notify,
-    mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
@@ -310,7 +309,6 @@ impl Default for RuntimeNotes {
             database: StdMutex::default(),
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
-            mission_meter: tokio::sync::Notify::new(),
             #[cfg(test)]
             skip_auto_name: false.into(),
             panes: Default::default(),
@@ -473,10 +471,6 @@ impl DaemonState {
 
     pub(crate) fn mission_wake(&self) -> &tokio::sync::Notify {
         &self.inner.runtime.mission_wake
-    }
-
-    pub(crate) fn mission_meter(&self) -> &tokio::sync::Notify {
-        &self.inner.runtime.mission_meter
     }
 
     pub(crate) fn database_path(&self) -> Option<PathBuf> {
@@ -4670,26 +4664,20 @@ mod tests {
             .write()
             .await
             .insert(account.id.clone(), binding);
-        for (router, local) in [
-            (crate::http::router(state.clone()), true),
-            (crate::http::relay_router(state.clone()), false),
-        ] {
-            for path in ["/v1/snapshot", "/v1/pool/snapshot"] {
-                let response = router
-                    .clone()
-                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                    .await
+        for path in ["/v1/snapshot", "/v1/pool/snapshot"] {
+            let response = crate::http::router(state.clone())
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let snapshot: PoolSnapshot =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
                     .unwrap();
-                assert_eq!(response.status(), 200);
-                let snapshot: PoolSnapshot =
-                    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
-                        .unwrap();
-                assert_eq!(
-                    snapshot.accounts[0].facets.get("vapor-trail-runway"),
-                    local.then_some(&measured)
-                );
-            }
+            let shown = snapshot.accounts[0].facets.get("vapor-trail-runway");
+            assert_eq!(shown, Some(&measured));
         }
+        // What another host reads.
+        assert!(state.snapshot().await.accounts[0].facets.is_empty());
         state.remove_account(&account.id, false).await.unwrap();
         state.upsert_account(account).await.unwrap();
         assert!(

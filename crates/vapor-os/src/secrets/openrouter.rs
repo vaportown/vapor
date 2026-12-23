@@ -4,16 +4,26 @@
 //! Personal OpenRouter OAuth connection. Its random incarnation and bearer
 //! are replaced as a single credential. No plaintext file fallback.
 
-use super::{SecretBytes, TEST_BUILD, Zeroizing};
+use super::{TEST_BUILD, Zeroizing};
 use std::io;
 
 const ID_LEN: usize = 32;
 const MAX: usize = ID_LEN + 1024;
+/// `scripts/runtime-sizes.py` refuses a release that holds this text.
+const IN_TESTS: &str = "A build for tests opens no password store.";
 
-pub struct Login(SecretBytes);
+pub struct Login(Zeroizing<Vec<u8>>);
 
 fn invalid() -> io::Error {
     io::Error::other("OpenRouter sign-in is unavailable in the system password store.")
+}
+
+/// Refuses in a build for tests.
+fn outside_tests() -> io::Result<()> {
+    if TEST_BUILD {
+        return Err(io::Error::other(std::hint::black_box(IN_TESTS)));
+    }
+    Ok(())
 }
 
 impl Login {
@@ -30,7 +40,7 @@ impl Login {
         let mut value = Zeroizing::new(Vec::with_capacity(id.len() + bearer.len()));
         value.extend_from_slice(id.as_bytes());
         value.extend_from_slice(bearer);
-        Ok(Self(SecretBytes::from_zeroizing(value)))
+        Ok(Self(value))
     }
 
     fn decode(value: Zeroizing<Vec<u8>>) -> io::Result<Self> {
@@ -39,11 +49,11 @@ impl Login {
     }
 
     pub fn id(&self) -> &str {
-        std::str::from_utf8(&self.0.expose()[..ID_LEN]).expect("hex connection ID")
+        std::str::from_utf8(&self.0[..ID_LEN]).expect("hex connection ID")
     }
 
     pub fn bearer(&self) -> &[u8] {
-        &self.0.expose()[ID_LEN..]
+        &self.0[ID_LEN..]
     }
 
     /// Verify that the credential helper is installed before opening the
@@ -53,23 +63,17 @@ impl Login {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        if TEST_BUILD {
-            return Err(invalid());
-        }
-        platform::save(self.0.expose())
+        outside_tests()?;
+        platform::save(&self.0)
     }
 
     pub fn load() -> io::Result<Option<Self>> {
-        if TEST_BUILD {
-            return Err(invalid());
-        }
+        outside_tests()?;
         platform::load()?.map(Self::decode).transpose()
     }
 
     pub fn forget() -> io::Result<()> {
-        if TEST_BUILD {
-            return Err(invalid());
-        }
+        outside_tests()?;
         platform::forget()
     }
 }
@@ -206,7 +210,7 @@ mod tests {
         let id = "01".repeat(16);
         let value = b"synthetic-bearer-material";
         let original = Login::new(&id, value).unwrap();
-        let decoded = Login::decode(Zeroizing::new(original.0.expose().to_vec())).unwrap();
+        let decoded = Login::decode(original.0.clone()).unwrap();
         assert_eq!(decoded.id(), id);
         assert_eq!(decoded.bearer(), value);
         assert!(Login::new(&id, b"cannot contain\nreturns").is_err());

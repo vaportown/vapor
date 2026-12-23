@@ -1,9 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The history of prompts and summaries, in its own `search.db` under `prompt-history`,
-//! and the summaries' receipts. The tables and columns are the ones older versions made,
-//! so a file opens in both.
+//! The summaries of sessions, in their own `search.db` under `prompt-history`. The tables and
+//! columns are the ones older versions made, so a file opens in both.
 
 pub mod history;
 
@@ -11,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use vapor_store::sqlite_ffi::SqliteConn;
 
-/// The schema version. A different value in a file makes it rebuild.
-pub const SCHEMA: &str = "search.v1";
+/// The schema version. A file with a different value isn't used.
+const SCHEMA: &str = "search.v1";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -49,10 +48,7 @@ CREATE INDEX IF NOT EXISTS facts_key_value ON facts(key, value, doc);
 CREATE TABLE IF NOT EXISTS vecs (
     doc INTEGER PRIMARY KEY, model TEXT NOT NULL, bits BLOB NOT NULL, i8 BLOB NOT NULL
 );
-"#;
-
-/// Words: `_` stays inside a token, so `source_path` is one word.
-const FTS_SQL: &str = r#"
+-- Only older versions search by words. A row that their word tables didn't have would break them.
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, text, ident, content='docs', content_rowid='id',
     tokenize='unicode61 remove_diacritics 2 tokenchars ''_''');
 CREATE TRIGGER IF NOT EXISTS docs_fts_ins AFTER INSERT ON docs BEGIN
@@ -61,10 +57,6 @@ END;
 CREATE TRIGGER IF NOT EXISTS docs_fts_del AFTER DELETE ON docs BEGIN
     INSERT INTO fts(fts, rowid, title, text, ident) VALUES ('delete', OLD.id, OLD.title, OLD.text, OLD.ident);
 END;
-"#;
-
-/// Identifier substrings, over the short `ident` column only.
-const IDFTS_SQL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS idfts USING fts5(ident, content='docs', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS docs_idfts_ins AFTER INSERT ON docs BEGIN
     INSERT INTO idfts(rowid, ident) VALUES (NEW.id, NEW.ident);
@@ -74,100 +66,28 @@ CREATE TRIGGER IF NOT EXISTS docs_idfts_del AFTER DELETE ON docs BEGIN
 END;
 "#;
 
-/// Why a search or an index step failed. Only `Corrupt` rebuilds the index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchError {
-    /// The request is not valid. Nothing is rebuilt.
-    Invalid(String),
-    /// `vapor.db` was busy or failed; a later try may work.
-    Store(String),
-    /// `search.db` failed in a way a later try may clear: busy, I/O, permission, or a
-    /// full disk.
-    Index(String),
-    /// `search.db` is corrupt, of another schema, or broke its own bookkeeping.
-    Corrupt(String),
-}
-
-/// Starts the message of an error that means the file cannot be used as it is.
-const UNUSABLE: &str = "search.db is unusable: ";
-
-impl SearchError {
-    #[must_use]
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Invalid(m) | Self::Store(m) | Self::Index(m) | Self::Corrupt(m) => m,
-        }
-    }
-
-    /// Sorts an error from `search.db`'s SQLite connection: SQLite's own corruption
-    /// results (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) and the index's own invariant
-    /// failures are `Corrupt`; everything else is `Index`.
-    pub(crate) fn from_index(err: String) -> Self {
-        let corrupt = err.starts_with(UNUSABLE)
-            || err.contains("database disk image is malformed")
-            || err.contains("file is not a database");
-        if corrupt {
-            Self::Corrupt(err)
-        } else {
-            Self::Index(err)
-        }
-    }
-
-    pub(crate) fn unusable(what: impl std::fmt::Display) -> Self {
-        Self::Corrupt(format!("{UNUSABLE}{what}"))
-    }
-}
-
-impl std::fmt::Display for SearchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.message())
-    }
-}
-
-impl std::error::Error for SearchError {}
-
 /// An open `search.db`.
 pub struct SearchIndex {
     conn: SqliteConn,
 }
 
-/// Which SQLite features this host's library gave the index.
-struct Features {
-    /// FTS5 with the `unicode61` word tokenizer.
-    lexical: bool,
-    /// FTS5's `trigram` tokenizer (SQLite 3.34 and later). Older versions write to that
-    /// table, so a new file still gets it.
-    trigram: bool,
-}
-
-fn create(conn: &SqliteConn) -> Result<Features, SearchError> {
-    conn.exec_batch(SCHEMA_SQL)
-        .map_err(SearchError::from_index)?;
-    let features = Features {
-        lexical: conn.exec_batch(FTS_SQL).is_ok(),
-        trigram: conn.exec_batch(IDFTS_SQL).is_ok(),
-    };
-    let current = conn
-        .query("SELECT value FROM meta WHERE key = 'schema'", &[])
-        .map_err(SearchError::from_index)?
-        .first()
-        .map(|row| row.get_string(0));
-    match current.as_deref() {
-        None => {
-            conn.execute(
+fn create(conn: &SqliteConn) -> Result<(), String> {
+    conn.exec_batch(SCHEMA_SQL)?;
+    let found = conn.query("SELECT value FROM meta WHERE key = 'schema'", &[])?;
+    match found.first().map(|row| row.get_string(0)).as_deref() {
+        None => conn
+            .execute(
                 "INSERT INTO meta(key, value) VALUES ('schema', ?1)",
                 &[SCHEMA.into()],
             )
-            .map_err(SearchError::from_index)?;
-        }
-        Some(SCHEMA) => {}
-        Some(other) => return Err(SearchError::unusable(format!("schema {other}"))),
+            .map(drop),
+        Some(SCHEMA) => Ok(()),
+        Some(other) => Err(format!("search.db has another schema: {other}")),
     }
-    Ok(features)
 }
 
 /// The index's file name.
-pub const FILE_NAME: &str = "search.db";
+const FILE_NAME: &str = "search.db";
 
 /// The index's file and its SQLite companions.
 fn index_files(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
@@ -182,21 +102,18 @@ fn index_files(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 
 /// Refuses an index whose file, or a companion, is a link: opening it would write the
 /// index into whatever it names, and the open would change that file's mode.
-fn refuse_links(path: &Path) -> Result<(), SearchError> {
+fn refuse_links(path: &Path) -> Result<(), String> {
     for file in index_files(path) {
         if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(SearchError::Index(format!(
-                "refusing {}: it is a link",
-                file.display()
-            )));
+            return Err(format!("refusing {}: it is a link", file.display()));
         }
     }
     Ok(())
 }
 
 impl SearchIndex {
-    pub fn open_in_memory() -> Result<Self, SearchError> {
-        let conn = SqliteConn::open_in_memory().map_err(SearchError::from_index)?;
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = SqliteConn::open_in_memory()?;
         create(&conn)?;
         Ok(Self { conn })
     }
