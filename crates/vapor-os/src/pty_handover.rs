@@ -88,6 +88,9 @@ pub type Adopted = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 /// Takes over the terminal `master_fd` and the child `child_pid` a previous program in
 /// this process started. Refuses a descriptor that is not a terminal and a process that
 /// is not this process's child. A child that ended meanwhile keeps its exit status.
+///
+/// Read the terminal until the child is gone. macOS holds a process in its exit, also one that
+/// was killed, until somebody has read what it printed or the terminal closes.
 pub fn adopt(master_fd: i32, child_pid: u32) -> io::Result<Adopted> {
     #[cfg(unix)]
     {
@@ -426,6 +429,8 @@ mod tests {
         let mut output = pair.master.try_clone_reader().unwrap();
         output.read_exact(&mut ready).unwrap();
         assert_eq!(&ready, b"ready");
+        // Without a reader for the rest of the line the child would never be gone on macOS.
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
         // SAFETY: the copy of the descriptor belongs to the adopted terminal.
         let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
         let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
