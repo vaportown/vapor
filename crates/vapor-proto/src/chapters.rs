@@ -475,3 +475,16 @@ mod compact_tests {
         assert!(!query.accepts(&answer));
     }
 }
+/// How a helper classified this turn. This is a model observation; assessment
+/// of actual task success is recorded separately when a judge is available.
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestOutcome {
+    Done,
+    Partial,
+    Asked,
+    Stuck,
+    Failed,
+    Answered,
+}
+
