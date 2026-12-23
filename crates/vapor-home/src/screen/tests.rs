@@ -1209,6 +1209,21 @@ fn all_of_a_tile_is_one_thing_to_tap_and_to_point_at() {
 }
 
 #[test]
+fn nothing_moves_while_the_pointer_crosses_the_tiles() {
+    let mut stage = Stage::full();
+    looks(&mut stage, 1_000);
+    for (col, waits) in [(4, false), (170, true), (171, true)] {
+        stage.screen.input(Input::Point { col, row: 20 }, 5_000);
+        stage.screen.frame();
+        stage.needs(stage.version + 1, Vec::new(), 5_100);
+        assert_eq!(stage.screen.stale, !waits, "{col}");
+    }
+    assert_eq!(stage.screen.wake_at(), Some(5_400));
+    stage.screen.settle(5_400);
+    assert!(stage.screen.stale);
+}
+
+#[test]
 fn a_session_with_a_request_stands_for_the_request() {
     let mut stage = Stage::full();
     let asks = vapor_proto::home::Need {

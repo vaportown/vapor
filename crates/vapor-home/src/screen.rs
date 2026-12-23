@@ -760,6 +760,11 @@ impl Screen {
         };
         let row = &self.frame.rows[at];
         let item = (row.which, row.key.clone());
+        if row.region == Region::Tiles {
+            // A session that starts or closes moves the others, so it waits until the pointer
+            // has come to rest.
+            self.still_until = self.ms + HOLD;
+        }
         let new = row.region != Region::Side && self.side.pointed.as_ref() != Some(&item);
         // On the way from one item to the next, the preview stays.
         if new && self.more(item.clone()).is_some() {
@@ -942,7 +947,7 @@ impl Screen {
         // Until all words of a request have been in the preview, a tap on an answer only brings
         // them there, as one on the row does.
         let read = self.targets.has_read(hit.row, self.ms);
-        let Some(tap) = Some(hit.tap).filter(|_| read).or(whole) else {
+        let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };
         let scroll = self.scroll_of(region);

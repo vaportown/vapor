@@ -65,8 +65,12 @@ impl Link for StandIn {
             "crash" => panic!("The stand-in broke."),
             "restart" => into.send(FromDaemon::Restart).unwrap(),
             "silent" => {}
-            _ => {
-                let all = HomeEvent::All(Box::new(sample::busy()));
+            role => {
+                let home = match role {
+                    "many" => sample::many(40),
+                    _ => sample::busy(),
+                };
+                let all = HomeEvent::All(Box::new(home));
                 into.send(FromDaemon::Event(all)).unwrap();
             }
         }

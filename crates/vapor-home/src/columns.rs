@@ -476,17 +476,10 @@ mod tests {
 
     /// Column, row, and height of each item.
     fn places(wall: &Wall) -> Vec<(&str, u16, usize, usize)> {
-        let place = |p| {
-            let Place {
-                key,
-                column,
-                top,
-                rows,
-                ..
-            } = p;
-            (key.as_str(), *column, *top, *rows)
-        };
-        wall.places.iter().map(place).collect()
+        let places = wall.places.iter();
+        places
+            .map(|p| (p.key.as_str(), p.column, p.top, p.rows))
+            .collect()
     }
 
     fn names(wall: &Wall) -> Vec<(&str, u16, usize)> {

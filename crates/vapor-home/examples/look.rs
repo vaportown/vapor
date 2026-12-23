@@ -28,8 +28,8 @@ use vapor_home::view::{Code, Key, Which};
 use vapor_proto::home::{Client, Home, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|quiet|queue|first-run|sign-in|no-rex|summaries|key] [--type TEXT] [--tap WORDS]
-     [--keys \"tab right ctrl+f\"] [--svg FILE]
+     [--state busy|many|quiet|queue|first-run|sign-in|no-rex|summaries|key] [--type TEXT]
+     [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
 struct Shot {
@@ -44,6 +44,8 @@ struct Shot {
     /// Words on screen to tap, before the keys.
     tap: String,
     keys: String,
+    /// Words that the pointer comes to in the end.
+    point: String,
 }
 
 impl Default for Shot {
@@ -58,6 +60,7 @@ impl Default for Shot {
             text: None,
             tap: String::new(),
             keys: String::new(),
+            point: String::new(),
         }
     }
 }
@@ -79,6 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--type" => shot.text = Some(value()?),
             "--tap" => shot.tap = value()?,
             "--keys" => shot.keys = value()?,
+            "--point" => shot.point = value()?,
             "--svg" => svg = Some(value()?),
             "--all" => return all(Path::new(&value()?)),
             _ => return Err(HELP.into()),
@@ -99,41 +103,59 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// The views worth a review, each at the sizes that matter, with a page that shows them all.
 fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(folder)?;
-    let views = [
-        ("busy", "busy", "", ""),
-        ("quiet", "quiet", "", ""),
-        ("first-run", "first-run", "", ""),
-        ("sign-in", "sign-in", "", ""),
-        ("no-rex", "no-rex", "", ""),
-        ("summaries", "summaries", "", ""),
-        ("key", "key", "", ""),
-        ("queue", "queue", "", ""),
-        ("queue-open", "busy", "more need you", ""),
-        ("board", "busy", "", "tab"),
-        ("used-up", "busy", "", "tab down down enter"),
-        ("names", "busy", "", "space @ s"),
-        ("folders", "busy", "", "space @ f o l d e r enter"),
-        ("sessions", "busy", "", "ctrl+f"),
-        ("search", "busy", "", "ctrl+f l o c k"),
-        ("missions", "busy", "missions active", "down right"),
+    // The name, the state, what to tap, the keys, and where the pointer is.
+    let small = [
+        ("busy", "busy", "", "", ""),
+        ("quiet", "quiet", "", "", ""),
+        ("first-run", "first-run", "", "", ""),
+        ("sign-in", "sign-in", "", "", ""),
+        ("no-rex", "no-rex", "", "", ""),
+        ("summaries", "summaries", "", "", ""),
+        ("key", "key", "", "", ""),
+        ("queue", "queue", "", "", ""),
+        ("queue-open", "busy", "more need you", "", ""),
+        ("board", "busy", "", "tab", ""),
+        ("used-up", "busy", "", "tab down down enter", ""),
+        ("names", "busy", "", "space @ s", ""),
+        ("folders", "busy", "", "space @ f o l d e r enter", ""),
+        ("sessions", "busy", "", "ctrl+f", ""),
+        ("search", "busy", "", "ctrl+f l o c k", ""),
+        ("missions", "busy", "missions active", "down right", ""),
     ];
-    let sizes = [
-        (30, 24, false),
-        (40, 24, false),
-        (60, 24, true),
-        (80, 30, false),
-        (80, 30, true),
-        (80, 12, false),
+    let large = [
+        ("busy", "busy", "", "", ""),
+        ("quiet", "quiet", "", "", ""),
+        ("many", "many", "", "", ""),
+        ("queue", "queue", "", "", ""),
+        ("first-run", "first-run", "", "", ""),
+        ("board", "busy", "", "tab", ""),
+        ("search", "busy", "", "ctrl+f l o c k", ""),
+        ("tile", "busy", "", "right right down", ""),
+        ("session", "busy", "", "", "Fix the flaky upload"),
+        ("mission", "busy", "", "", "Move billing"),
+        ("login", "busy", "", "", "Codex A"),
+    ];
+    let windows = [
         (99, 82, false),
         (104, 39, false),
         (156, 82, false),
         (315, 87, true),
         (360, 93, false),
     ];
+    let panes = [
+        (30, 24, false),
+        (40, 24, false),
+        (60, 24, true),
+        (80, 30, false),
+        (80, 30, true),
+        (80, 12, false),
+    ];
+    let small = small.iter().map(|view| (view, &panes[..]));
+    let views = small.chain(large.iter().map(|view| (view, &windows[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
-    for (view, state, tap, keys) in views {
+    for (&(view, state, tap, keys, point), sizes) in views {
         let _ = writeln!(page, "<h2>{view}</h2>");
-        for (cols, rows, light) in sizes {
+        for &(cols, rows, light) in sizes {
             let mut shot = Shot {
                 cols,
                 rows,
@@ -141,6 +163,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 state: state.into(),
                 tap: tap.into(),
                 keys: keys.into(),
+                point: point.into(),
                 ..Shot::default()
             };
             let name = format!("{view}-{cols}x{rows}{}", if light { "-light" } else { "" });
@@ -204,6 +227,7 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
+            "many" => (sample::many(40), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
@@ -244,20 +268,19 @@ impl Shot {
         }
         if !self.tap.is_empty() {
             // The words may be below the end of a short pane.
-            screen.resize(self.cols, 99);
-            let words = Canvas::new(screen.frame(), 99, &Theme::default());
-            let words = words.grid.text();
-            let found = words.lines().enumerate().find_map(|(row, line)| {
-                let col = line[..line.find(&self.tap)?].width() as u16;
-                let row = row as u16;
-                Some(Input::Tap { col, row })
-            });
-            let tap = found.ok_or(format!("Nothing on screen says {}.", self.tap))?;
-            give(&mut screen, tap);
+            screen.resize(self.cols, self.rows.max(99));
+            let (col, row) = find(&mut screen, self.rows.max(99), &self.tap)?;
+            give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
+        }
+        // A small pane has no preview, and may not show the words.
+        if let Ok((col, row)) = find(&mut screen, self.rows, &self.point)
+            && !self.point.is_empty()
+        {
+            give(&mut screen, Input::Point { col, row });
         }
         let (ink, paper) = if self.light {
             ([28, 28, 30], [255, 255, 255])
@@ -275,6 +298,15 @@ impl Shot {
         };
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
     }
+}
+
+/// The cell where these words begin.
+fn find(screen: &mut Screen, rows: u16, words: &str) -> Result<(u16, u16), String> {
+    let canvas = Canvas::new(screen.frame(), rows, &Theme::default());
+    let text = canvas.grid.text();
+    let mut lines = (0..).zip(text.lines());
+    let found = lines.find_map(|(row, line)| Some((line[..line.find(words)?].width() as u16, row)));
+    found.ok_or(format!("Nothing on screen says {words}."))
 }
 
 /// A busy day with four logins, named the way people name them.
