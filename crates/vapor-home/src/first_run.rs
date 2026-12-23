@@ -344,7 +344,7 @@ impl FirstRun {
                 page.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
             }
         } else if let Some(here) = here.filter(|_| new) {
-            page.harnesses(here);
+            page.first_login(here);
         } else if here.is_some_and(|here| !here.service) {
             page.words(
                 Tone::Text,
@@ -483,12 +483,12 @@ impl Page<'_> {
         }
     }
 
-    fn harnesses(&mut self, here: &Here) {
+    fn first_login(&mut self, here: &Here) {
         let with = |found: Found| {
             let clients = here.clients.iter().filter(move |(_, f)| *f == found);
             clients.map(|(client, _)| *client).collect::<Vec<_>>()
         };
-        self.words(Tone::Text, "Add a harness to start your first session.");
+        self.words(Tone::Text, "Add a login to start your first session.");
         self.gap();
         let (signed_in, signed_out) = (with(Found::SignedIn), with(Found::SignedOut));
         if !with(Found::Asking).is_empty() {
@@ -508,7 +508,7 @@ impl Page<'_> {
             self.gap();
             self.words(
                 Tone::Dim,
-                "Adding a harness starts a small Vapor service that runs while you are logged in \
+                "Adding a login starts a small Vapor service that runs while you are logged in \
                  to this computer.",
             );
         }
@@ -615,7 +615,7 @@ impl Part for FirstRun {
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {
         if std::mem::replace(&mut self.set_up, is_set_up(home)) != self.set_up {
-            // The last words were about the list of harnesses.
+            // The last words were about the first login.
             lock(&self.local).said = None;
             if !self.set_up {
                 // What the computer said about the login that is gone is out of date.

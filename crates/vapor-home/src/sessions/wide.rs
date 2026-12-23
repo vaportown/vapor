@@ -6,16 +6,13 @@
 //! Which sessions there are, in which groups and order, is decided as in the list. The loop
 //! moves the highlight, because only it knows which tiles stand beside each other.
 
-use super::{
-    GONE, Item, OFF, OUTSIDE, Section, Sessions, Show, YES, group_name, in_rex, means, open,
-    turn_on,
-};
+use super::{GONE, Item, OFF, OUTSIDE, Section, Sessions, Show, YES, means, open};
 use crate::find::Marked;
 use crate::tiles;
-use crate::view::{Code, Cx, Did, Group, Key, Line, Piece, Tap, Tiles, Tone, cut, wrap};
+use crate::view::{Code, Cx, Did, Group, Key, Line, Piece, Tap, Tiles, Tone, wrap};
 use std::cmp::Reverse;
 use vapor_core::find::{At, CLOSED, Text};
-use vapor_proto::home::{Chapter, Home, Session, Summaries};
+use vapor_proto::home::{Chapter, Home, Session};
 
 /// Before the name of a group, in its key. A session's key is its ID.
 const HEAD: &str = "head ";
@@ -32,7 +29,7 @@ impl Sessions {
             return Tiles::default();
         }
         let mut groups: Vec<_> = sections.iter().map(|s| self.group(s)).collect();
-        if home.summaries == Summaries::NotAsked && self.can_fold() {
+        if self.offers(home) {
             groups.push(Group {
                 items: vec![OFFER.into()],
                 ..Group::default()
@@ -55,21 +52,29 @@ impl Sessions {
     /// The count, and the search while it is open.
     fn top(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let rows = self.header(home, cx).into_iter();
-        let mut rows: Vec<_> = rows.map(|(_, line)| line).collect();
-        if !self.open {
-            rows.truncate(1);
-            let find = [
-                Piece::tap(Tone::Dim, "Find", "find"),
-                Piece::new(Tone::Dim, "   "),
-            ];
-            rows[0].right.splice(0..0, find);
-        }
-        rows
+        let rows = rows.map(|(_, line)| line);
+        rows.take(if self.open { usize::MAX } else { 1 }).collect()
     }
 
-    /// The sessions that nobody works with can wait until there is room for them.
     fn group(&self, section: &Section) -> Group {
-        let waits = self.can_fold() && [OUTSIDE, GONE].contains(&&*section.head);
+        let waits = self.waits(section);
+        Group {
+            name: self.name(section),
+            items: section.sessions.iter().map(|s| s.id.clone()).collect(),
+            list: waits && section.head == GONE,
+            last: waits,
+        }
+    }
+
+    /// Nobody works with these sessions, so they can wait until there is room for them.
+    pub(super) fn waits(&self, section: &Section) -> bool {
+        self.can_fold() && [OUTSIDE, GONE].contains(&&*section.head)
+    }
+
+    /// The name of a group above its sessions. One that may stand alone says how many they are,
+    /// and leads to them.
+    pub(super) fn name(&self, section: &Section) -> Option<Line> {
+        let waits = self.waits(section);
         let mut name = section.name.to_owned();
         let count = section.sessions.len();
         // Only the newest closed ones are here, so nobody knows how many there are.
@@ -81,17 +86,12 @@ impl Sessions {
             tap: waits.then(|| Tap(key.clone())),
             ..Line::new(key, vec![Piece::new(Tone::Dim, name)])
         };
-        Group {
-            name: (!section.head.is_empty()).then_some(name),
-            items: section.sessions.iter().map(|s| s.id.clone()).collect(),
-            list: waits && section.head == GONE,
-            last: waits,
-        }
+        (!section.head.is_empty()).then_some(name)
     }
 
     pub(super) fn one(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         if key == OFFER {
-            return offer(cx);
+            return self.offer_tile(cx);
         }
         let Some(session) = self.all(home).find(|session| session.id == key) else {
             return Vec::new();
@@ -101,14 +101,27 @@ impl Sessions {
         } else {
             tiles::tile(session, home.recent(key), home, cx)
         };
-        // In this order the groups don't stand together, so nothing else names them.
-        if self.by_time
-            && in_rex(session)
-            && let Some(title) = rows.first_mut()
-        {
-            let name = cut(group_name(home, session), 12);
+        let name = self.whereabouts(home, session);
+        if let Some((name, title)) = name.zip(rows.first_mut()) {
             let name = Piece::new(Tone::Dim, format!("{name}   "));
             title.right.insert(0, name);
+        }
+        rows
+    }
+
+    /// The offer to write summaries, as the last tile. The preview says what a yes means.
+    fn offer_tile(&self, cx: &Cx) -> Vec<Line> {
+        let width = usize::from(cx.width).saturating_sub(2 + YES.len());
+        let mut rows: Vec<_> = wrap(OFF, width, 0)
+            .into_iter()
+            .take(cx.rows.into())
+            .map(|text| Line {
+                more: self.explains(),
+                ..row(text, Tone::Dim)
+            })
+            .collect();
+        if let Some(first) = rows.first_mut() {
+            first.right = vec![Piece::new(Tone::Text, YES.trim())];
         }
         rows
     }
@@ -145,7 +158,7 @@ impl Sessions {
     }
 
     pub(super) fn more(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
-        if key == OFFER && cx.tiles {
+        if key == OFFER && cx.tiles && self.explains() {
             return in_full(home, cx);
         }
         let Some(session) = self.session_of(key, home) else {
@@ -169,23 +182,6 @@ fn row(text: String, tone: Tone) -> Line {
         tap: Some(Tap(OFFER.into())),
         ..Line::new(OFFER, vec![Piece::new(tone, text)])
     }
-}
-
-/// The offer to write summaries, as the last tile. The preview says what a yes means.
-fn offer(cx: &Cx) -> Vec<Line> {
-    let width = usize::from(cx.width).saturating_sub(2 + YES.len());
-    let mut rows: Vec<_> = wrap(OFF, width, 0)
-        .into_iter()
-        .take(cx.rows.into())
-        .map(|text| Line {
-            more: true,
-            ..row(text, Tone::Dim)
-        })
-        .collect();
-    if let Some(first) = rows.first_mut() {
-        first.right = vec![Piece::new(Tone::Text, YES.trim())];
-    }
-    rows
 }
 
 /// What a yes means. It counts once all of this was in view.
@@ -232,11 +228,11 @@ impl Sessions {
                 }
             }
             Code::Tab if plain => self.filter(self.next(home), home, cx),
-            Code::Tab if key == sorts => self.by_time = !self.by_time,
+            Code::Tab if key == sorts => self.reorder(home, cx),
             Code::Enter if plain => match self.at.clone() {
                 Item::Session(id) | Item::Chapter(id, _) => return open(home, &id),
                 Item::Head(head) => self.only(&head, home, cx),
-                Item::Offer => return turn_on(),
+                Item::Offer => return self.accept(),
                 Item::Count => {}
             },
             Code::Esc if plain && self.open => self.close(cx),
@@ -244,24 +240,6 @@ impl Sessions {
             _ => return Did::Pass,
         }
         Did::Done
-    }
-
-    /// Shows only some of the sessions. Esc ends that together with the search.
-    pub(super) fn filter(&mut self, show: Show, home: &Home, cx: &Cx) {
-        if !self.open {
-            self.start(home, cx);
-        }
-        self.show = show;
-    }
-
-    /// Shows a group that had no room beside the others.
-    pub(super) fn only(&mut self, head: &str, home: &Home, cx: &Cx) {
-        let show = if head == GONE {
-            Show::Closed
-        } else {
-            Show::Outside
-        };
-        self.filter(show, home, cx);
     }
 }
 
