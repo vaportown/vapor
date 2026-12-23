@@ -966,6 +966,37 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
+// [screen.wide]
+#[test]
+fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
+    for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        for finds in [false, true] {
+            if finds {
+                let find = Key {
+                    ctrl: true,
+                    ..Key::plain(Code::Char('f'))
+                };
+                screen.input(Input::Key(find), 1_000);
+            }
+            let rows = screen.frame().rows.iter();
+            let rows = rows.filter(|row| row.region == Region::Tiles);
+            let (above, tiles): (Vec<_>, Vec<_>) = rows.partition(|row| row.y < top);
+            let from = tiles.iter().map(|row| row.margins.across().start).min();
+            let end = tiles.iter().map(|row| row.margins.across().end).max();
+            let (head, field): (Vec<_>, Vec<_>) = above.iter().partition(|r| r.y + 1 < top);
+            assert_eq!(head.len(), usize::from(top - 1), "{cols} columns");
+            for row in &head {
+                assert_eq!(row.margins.across(), from.unwrap()..end.unwrap());
+            }
+            assert_eq!(head[0].lit, finds);
+            assert_eq!(field.len(), usize::from(finds));
+            assert!(field.iter().all(|row| row.cursor.is_some()));
+            assert_eq!(tiles.iter().map(|row| row.y).min(), Some(top));
+        }
+    }
+}
+
 const ASKS: Code = Code::Char('?');
 
 /// The page with the keys is open.
@@ -975,7 +1006,7 @@ fn has_keys(screen: &mut Screen) -> bool {
 
 #[test]
 fn a_question_mark_shows_the_keys_where_no_text_is() {
-    for (down, cols, rows) in [(0, 54, 40), (1, 54, 24), (1, 156, 82), (3, 104, 39)] {
+    for (down, cols, rows) in [(0, 54, 40), (1, 54, 24), (1, 156, 82), (5, 104, 39)] {
         let mut screen = opened(sample::busy(), true, cols, rows);
         for nth in 0..down {
             press(&mut screen, Code::Down, 100 + nth);

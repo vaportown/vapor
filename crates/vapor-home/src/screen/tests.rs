@@ -228,7 +228,7 @@ impl Part for FakePart {
         let items = self.keys(home);
         let line = |key: &str, words: String| Line::new(key, vec![Piece::new(Tone::Dim, words)]);
         Tiles {
-            head: vec![line("count", format!("{} in all", items.len()))],
+            field: Vec::new(),
             at: items.get(self.shared.0.borrow().at).cloned(),
             groups: vec![Group {
                 name: Some(line("group", "Group".into())),

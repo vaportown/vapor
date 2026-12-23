@@ -58,6 +58,13 @@ impl Margins {
         }
     }
 
+    /// One column in the place of several that are as wide as this one.
+    #[must_use]
+    pub const fn over(self, columns: u16) -> Self {
+        let cols = self.cols * columns;
+        Self::around(self.from, cols - (self.cols - self.width))
+    }
+
     pub const fn mark(&self) -> u16 {
         self.left - 2
     }
@@ -307,12 +314,12 @@ impl Frame {
         self.previews = true;
     }
 
-    /// Adds the tiles, each at its place, and the rows above them, which don't scroll. `at` is
-    /// the item with the highlight.
+    /// Adds the tiles, each at its place, in these rows of the screen, and what stands above
+    /// them, which doesn't scroll. `at` is the item with the highlight.
     pub fn tiles(
         &mut self,
-        (first, rows): (Margins, u16),
-        (head, wall): (Vec<Line>, &Wall),
+        (first, rows): (Margins, Range<u16>),
+        (above, wall): (Vec<(Margins, Line)>, &Wall),
         at: Option<&str>,
         scroll: &mut Scroll,
         tile: impl Fn(&str, u16) -> Vec<Line>,
@@ -327,10 +334,10 @@ impl Frame {
                 ..row
             });
         };
-        for (y, line) in (1..HEAD.min(rows)).zip(head) {
-            put(first, y, line, false, Cut::default());
+        for (y, (margins, line)) in (0..rows.start.min(rows.end)).zip(above) {
+            put(margins, y, line, false, Cut::default());
         }
-        let room = tile_rows(rows);
+        let room = rows.len();
         if !scroll.free
             && let Some(place) = at.and_then(|key| wall.find(key))
         {
@@ -344,7 +351,7 @@ impl Frame {
         let y = |row: usize| {
             (start..end)
                 .contains(&row)
-                .then(|| HEAD + (row - start) as u16)
+                .then(|| rows.start + (row - start) as u16)
         };
         for (column, row, name) in &wall.names {
             if let Some(y) = y(*row) {
@@ -390,7 +397,7 @@ impl Frame {
         let thumb = thumb(room, start, wall.rows);
         if !thumb.is_empty() {
             let edge = self.cols.saturating_sub(1);
-            let y = |row: usize| HEAD + row as u16;
+            let y = |row: usize| rows.start + row as u16;
             self.thumbs.push((edge, y(thumb.start)..y(thumb.end)));
         }
     }
@@ -416,21 +423,14 @@ impl Frame {
     /// when the selected tile is out of view and Enter has no target.
     pub fn target(&self) -> Option<usize> {
         self.rows.iter().rposition(|row| match row.region {
-            Region::Tiles => row.y >= HEAD && row.marked,
+            Region::Tiles => row.marked,
             _ => row.marked || row.cursor.is_some(),
         })
     }
 }
 
-/// Rows above the tiles: an empty one, and two for the count and the search.
-const HEAD: u16 = 3;
 /// A tile with at most this many rows has no room for a ground of its own under the title.
 const LOW: usize = 3;
-
-/// Rows that the tiles have in a pane of this many. The last one stays empty.
-pub fn tile_rows(rows: u16) -> usize {
-    usize::from(rows.saturating_sub(HEAD + 1))
-}
 
 /// Words to press, or chosen ones, with one space on each side are the inside of a pill. The
 /// space hangs into the margin, so that the words line up with the rows around them.
@@ -1290,7 +1290,7 @@ mod tests {
     }
 
     /// The rows with their places, of a wall with the tiles `a` and `b` beside each other and
-    /// `c` under them. In a pane of 10 rows, there is room for 6 of their 8.
+    /// `c` under them. There is room for 6 of their 8 rows.
     fn tiles(at: Option<&str>, scroll: &mut Scroll) -> Frame {
         let group = Group {
             name: Some(Line::new("name", vec![words("Group")])),
@@ -1307,8 +1307,9 @@ mod tests {
             (0..rows).map(row).collect()
         };
         let mut frame = Frame::empty(90);
-        let head = lines("", &["count"]);
-        frame.tiles((first, 10), (head, &wall), at, scroll, tile);
+        let above = [(first.over(2), "count"), (first, "find")];
+        let above = above.map(|(margins, words)| (margins, lines("", &[words]).remove(0)));
+        frame.tiles((first, 2..8), (above.into(), &wall), at, scroll, tile);
         frame
     }
 
@@ -1329,18 +1330,22 @@ mod tests {
         };
         let frame = tiles(Some("b"), &mut scroll);
         let first = [
-            (60, 1, "count"),
-            (60, 3, "Group"),
-            (60, 4, "a0"),
-            (60, 5, "a1"),
-            (60, 6, "a2"),
-            (74, 4, "b0"),
-            (74, 5, "b1"),
-            (74, 6, "b2"),
-            (60, 8, "c0"),
+            (60, 0, "count"),
+            (60, 1, "find"),
+            (60, 2, "Group"),
+            (60, 3, "a0"),
+            (60, 4, "a1"),
+            (60, 5, "a2"),
+            (74, 3, "b0"),
+            (74, 4, "b1"),
+            (74, 5, "b2"),
+            (60, 7, "c0"),
         ];
         assert_eq!(places(&frame), at(&first));
-        assert_eq!(frame.thumbs, [(89, 3..7)]);
+        assert_eq!(frame.thumbs, [(89, 2..6)]);
+        // The heading runs across both columns.
+        let across = |row: usize| frame.rows[row].margins.across();
+        assert_eq!((across(0), across(1)), (60..88, 60..74));
         // One row has the mark, and all of them are the same thing to tap.
         let of = |key: &'static str| frame.rows.iter().filter(move |row| row.key == key);
         assert_eq!(
@@ -1354,11 +1359,11 @@ mod tests {
 
         // It scrolls as far as it must, and says where the whole of a tile is in view.
         let frame = tiles(Some("c"), &mut scroll);
-        let last = [(60, 6, "c0"), (60, 7, "c1"), (60, 8, "c2")];
-        assert_eq!(places(&frame)[5..], at(&last));
-        assert_eq!(places(&frame)[1], (60, 3, "a1".into()));
-        assert_eq!((scroll.offset, frame.rows[1].cut.above), (2, Some(0)));
-        assert_eq!(frame.thumbs, [(89, 5..9)]);
+        let last = [(60, 5, "c0"), (60, 6, "c1"), (60, 7, "c2")];
+        assert_eq!(places(&frame)[6..], at(&last));
+        assert_eq!(places(&frame)[2], (60, 2, "a1".into()));
+        assert_eq!((scroll.offset, frame.rows[2].cut.above), (2, Some(0)));
+        assert_eq!(frame.thumbs, [(89, 4..8)]);
         tiles(Some("a"), &mut scroll);
         assert_eq!(scroll.offset, 0);
         // The wheel can go anywhere but beyond the end.

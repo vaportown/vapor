@@ -20,6 +20,7 @@ use crate::view::{
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
     SessionState, Target,
@@ -511,7 +512,7 @@ impl Screen {
             width: own.map_or(main, |(first, _)| first).width,
             rows: match which {
                 Which::Prompt => self.prompt_rows,
-                _ if own.is_some() => layout::tile_rows(self.high()) as u16,
+                _ if own.is_some() => self.tile_rows().len() as u16,
                 _ => self.room,
             },
             room: self.rooms[which as usize],
@@ -562,6 +563,13 @@ impl Screen {
     /// The rows above the foot.
     const fn high(&self) -> u16 {
         self.rows.saturating_sub(self.foot_rows)
+    }
+
+    /// The rows in which the tiles scroll. Above them stand their heading and one row for the
+    /// search, and the last row above the foot stays empty.
+    const fn tile_rows(&self) -> Range<u16> {
+        let head = if self.tall { 3 } else { 1 };
+        head + 1..self.high().saturating_sub(1)
     }
 
     fn sessions(&self) -> Tiles {
@@ -954,8 +962,8 @@ impl Screen {
                 right = about.right;
             }
         }
-        let main = self.columns.main;
-        let width = main.across().len().saturating_sub(2) as u16;
+        let margins = self.columns.foot();
+        let width = margins.across().len().saturating_sub(2) as u16;
         let mut line = Line {
             form: Form::Foot,
             key: "foot".into(),
@@ -964,7 +972,7 @@ impl Screen {
         // Some parts name the key and some have its sign. In a tight row, it is the sign.
         for piece in &mut line.right {
             if let Piece::Text { text, .. } = piece
-                && main.width < KEY_NAMES
+                && margins.width < KEY_NAMES
                 && let Some(does) = text.strip_prefix("Enter ")
             {
                 *text = format!("↵ {does}");
@@ -975,8 +983,8 @@ impl Screen {
             let all = Margins {
                 from: 0,
                 cols: self.cols,
-                width: self.cols.saturating_sub(main.left + 1),
-                ..main
+                width: self.cols.saturating_sub(margins.left + 1),
+                ..margins
             };
             let hidden = self.count_hidden();
             let (which, rule) =
@@ -985,7 +993,7 @@ impl Screen {
             let rule = (which, Line { form, ..rule });
             self.frame.foot(Region::Main, all, last - 1, rule);
         }
-        self.frame.foot(Region::Main, main, last, (which, line));
+        self.frame.foot(Region::Main, margins, last, (which, line));
     }
 
     /// What a part leaves out there: the title of the highlighted item, and what Enter does.
@@ -1135,7 +1143,7 @@ impl Screen {
             return;
         };
         let Tiles {
-            head,
+            field,
             groups,
             at,
             low,
@@ -1145,8 +1153,8 @@ impl Screen {
             false if Columns::high(self.cols, self.rows) => Height::Tall,
             false => Height::Low,
         };
-        let high = self.high();
-        let wall = Wall::new(groups, across, layout::tile_rows(high), height);
+        let rows = self.tile_rows();
+        let wall = Wall::new(groups, across, rows.len(), height);
         let cx = self.cx(Which::Sessions);
         let part = &mut self.parts[Which::Sessions as usize];
         let mut at = at.filter(|key| wall.find(key).is_some());
@@ -1161,10 +1169,19 @@ impl Screen {
         let at = at.filter(|_| cx.focused);
         let place = at.as_ref().and_then(|key| wall.find(key));
         self.tiles.at = place.map(|p| (p.key.clone(), p.column, p.top));
+        // Their heading runs across all of them.
+        let over = first.over(across);
+        let width = over.width;
+        let head = part.head(&self.home, &Cx { width, ..cx });
+        let head = head.filter(|_| self.known).into_iter();
+        let head = head.flat_map(|head| head.rows(width, cx.tall, cx.focused));
+        let above = head.map(|line| (over, line));
+        let above = above.chain(field.into_iter().map(|line| (first, line)));
+        let above = (above.collect(), &wall);
         let tile = |key: &str, rows| part.tile(key, &self.home, &Cx { rows, ..cx });
         let scroll = &mut self.tiles.scroll;
         self.frame
-            .tiles((first, high), (head, &wall), at.as_deref(), scroll, tile);
+            .tiles((first, rows), above, at.as_deref(), scroll, tile);
         self.tiles.wall = wall;
     }
 
@@ -1311,8 +1328,8 @@ impl Screen {
                 self.ask(which, request);
             }
         }
-        let room = layout::tile_rows(self.high());
-        let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
+        let start = self.tiles.scroll.offset;
+        let end = start + self.tile_rows().len();
         let places = self.tiles.wall.places.iter();
         let (tall, low): (Vec<_>, Vec<_>) = places
             .filter(|p| p.top < end && p.top + p.rows > start)
@@ -1581,7 +1598,7 @@ impl Screen {
     /// Moves the highlight among the sessions in their own columns, and out of them at the left
     /// and at the top. Other keys belong to the part.
     fn walk(&mut self, code: Code) -> bool {
-        let page = layout::tile_rows(self.high());
+        let page = self.tile_rows().len();
         let at = self.tiles.at.as_ref().map(|at| at.0.as_str());
         let leads = matches!(
             code,

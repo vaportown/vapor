@@ -551,9 +551,9 @@ pub enum Did {
 /// What a part shows in columns of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tiles {
-    /// Rows above the tiles, such as the count and the search. They never scroll, and there
-    /// is room for two of them.
-    pub head: Vec<Line>,
+    /// The search, while it is open. It stands under the heading, which runs across all tiles.
+    /// Neither of them scrolls, and there is room for one row.
+    pub field: Vec<Line>,
     pub groups: Vec<Group>,
     /// The key of the item with the highlight. The loop marks its tile while this part has the
     /// highlight.
