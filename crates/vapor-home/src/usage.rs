@@ -482,7 +482,7 @@ fn sessions(login: &Login, home: &Home, width: u16, cx: &Cx) -> Vec<Line> {
         (vec![sign, title], right)
     };
     let rows: Vec<_> = sessions.iter().map(row).collect();
-    let rows = fit::table(&rows, width).into_iter().zip(sessions);
+    let rows = fit::table(rows, width).into_iter().zip(sessions);
     let rows = rows.map(|(line, session)| Line {
         tap: Some(Tap(format!("open {}", session.id))),
         ..line

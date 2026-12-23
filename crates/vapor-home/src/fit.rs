@@ -20,13 +20,13 @@
 //! word moves and none gets shorter when 9% becomes 10%.
 
 use crate::view::{CellWidth, Line, Piece, Tap, Tone, cut};
-use std::collections::BTreeSet;
 
 /// One word or number of a row, or a bar, in all of its forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
-    /// The longest one comes first.
-    forms: Vec<Form>,
+    /// The longest one. Most words have no other, and need no list of them.
+    first: Form,
+    later: Vec<Form>,
     gap: Option<&'static str>,
     ends: bool,
     tap: Option<Tap>,
@@ -41,6 +41,17 @@ struct Form {
     title: bool,
 }
 
+impl Form {
+    fn new(rank: u8, piece: Piece) -> Self {
+        Self {
+            rank,
+            cells: piece.width(),
+            piece,
+            title: false,
+        }
+    }
+}
+
 impl Token {
     pub fn new(tone: Tone, text: impl Into<String>) -> Self {
         Self::of(Piece::new(tone, text))
@@ -52,13 +63,13 @@ impl Token {
             Piece::Text { tap, .. } => tap.take(),
             _ => None,
         };
-        let token = Self {
-            forms: Vec::new(),
+        Self {
+            first: Form::new(0, piece),
+            later: Vec::new(),
             gap: None,
             ends: false,
             tap,
-        };
-        token.or_piece(0, piece)
+        }
     }
 
     /// Holds the place of a word that this row of a table doesn't have.
@@ -71,9 +82,7 @@ impl Token {
     /// everything else gives way first. What follows them stands after the longest title.
     pub fn title(tone: Tone, text: impl Into<String>, least: usize) -> Self {
         let mut token = Self::new(tone, text);
-        for form in &mut token.forms {
-            (form.cells, form.title) = (least, true);
-        }
+        (token.first.cells, token.first.title) = (least, true);
         token
     }
 
@@ -81,8 +90,8 @@ impl Token {
     /// gap before it.
     #[must_use]
     pub fn or(self, rank: u8, text: impl Into<String>) -> Self {
-        let tone = match self.forms.last().map(|form| &form.piece) {
-            Some(Piece::Text { tone, .. }) => *tone,
+        let tone = match &self.later.last().unwrap_or(&self.first).piece {
+            Piece::Text { tone, .. } => *tone,
             _ => Tone::Dim,
         };
         self.or_piece(rank, Piece::new(tone, text))
@@ -90,22 +99,16 @@ impl Token {
 
     #[must_use]
     pub fn or_piece(mut self, rank: u8, piece: Piece) -> Self {
-        debug_assert!(self.forms.last().is_none_or(|form| form.rank < rank));
-        self.forms.push(Form {
-            rank,
-            cells: piece.width(),
-            piece,
-            title: false,
-        });
+        debug_assert!(self.later.last().unwrap_or(&self.first).rank < rank);
+        self.later.push(Form::new(rank, piece));
         self
     }
 
     /// The cells that the last form keeps, also while its number needs fewer.
     #[must_use]
     pub fn cells(mut self, cells: usize) -> Self {
-        if let Some(form) = self.forms.last_mut() {
-            form.cells = form.cells.max(cells);
-        }
+        let form = self.later.last_mut().unwrap_or(&mut self.first);
+        form.cells = form.cells.max(cells);
         self
     }
 
@@ -136,41 +139,57 @@ impl Token {
     }
 
     fn at(&self, level: u8) -> &Form {
-        let mut later = self.forms[1..].iter().rev();
-        later
-            .find(|form| form.rank <= level)
-            .unwrap_or(&self.forms[0])
+        let mut later = self.later.iter().rev();
+        later.find(|form| form.rank <= level).unwrap_or(&self.first)
     }
 
     /// What the row shows at this level, in at most this many cells.
-    fn piece(&self, level: u8, cells: usize) -> Piece {
-        match &self.at(level).piece {
+    fn piece(self, level: u8, cells: usize) -> Piece {
+        let mut later = self.later.into_iter().rev();
+        let form = later.find(|form| form.rank <= level).unwrap_or(self.first);
+        match form.piece {
             Piece::Text { text, tone, .. } => Piece::Text {
                 text: if text.width() > cells {
-                    cut(text, cells)
+                    cut(&text, cells)
                 } else {
-                    text.clone()
+                    text
                 },
-                tone: *tone,
-                tap: self.tap.clone(),
+                tone,
+                tap: self.tap,
             },
-            piece => piece.clone(),
+            piece => piece,
         }
     }
 }
 
+/// The tokens at the left and at the right end of a row.
+type Ends = (Vec<Token>, Vec<Token>);
+
 /// One row of this many cells, from the tokens of its left and its right end.
-pub fn line(left: Vec<Token>, right: Vec<Token>, width: u16) -> Line {
-    let mut lines = fit(&[(left, right)], width, false);
+pub fn line(mut left: Vec<Token>, right: Vec<Token>, width: u16) -> Line {
+    // Hundreds of sessions have one text of any length in their second row, and nothing beside
+    // it that could give way.
+    if let ([token], []) = (&*left, &*right)
+        && token.first.title
+        && token.later.is_empty()
+    {
+        let (least, all) = (token.first.cells, token.first.piece.width());
+        let spare = usize::from(width).saturating_sub(least);
+        let cells = least + all.saturating_sub(least).min(spare);
+        let piece = left.pop().map(|token| token.piece(0, cells));
+        let piece = piece.filter(|piece| piece.width() > 0);
+        return Line::new("", piece.into_iter().collect());
+    }
+    let mut lines = fit(vec![(left, right)], width, false);
     lines.pop().unwrap_or_default()
 }
 
 /// Rows under each other. The nth tokens of all rows are one column.
-pub fn table(rows: &[(Vec<Token>, Vec<Token>)], width: u16) -> Vec<Line> {
+pub fn table(rows: Vec<Ends>, width: u16) -> Vec<Line> {
     fit(rows, width, true)
 }
 
-fn fit(rows: &[(Vec<Token>, Vec<Token>)], width: u16, table: bool) -> Vec<Line> {
+fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
     let width = usize::from(width);
     // At the level of a rank, everything up to that rank has given way.
     let at = |level| {
@@ -184,11 +203,13 @@ fn fit(rows: &[(Vec<Token>, Vec<Token>)], width: u16, table: bool) -> Vec<Line> 
     let tokens = rows
         .iter()
         .flat_map(|(left, right)| left.iter().chain(right));
-    let ranks = tokens.flat_map(|token| token.forms.iter().map(|form| form.rank));
-    let levels: BTreeSet<u8> = ranks.collect();
-    let fits = |level: &&u8| at(**level).2 <= width;
-    let level = levels.iter().find(fits).or(levels.last());
-    let level = level.copied().unwrap_or(0);
+    let mut ranks = [false; 256];
+    for form in tokens.flat_map(|token| token.later.iter().chain([&token.first])) {
+        ranks[usize::from(form.rank)] = true;
+    }
+    let levels = (0..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
+    let fits = |level: &u8| at(*level).2 <= width;
+    let level = levels.clone().find(fits).or(levels.last()).unwrap_or(0);
 
     let (mut left, mut right, cells) = at(level);
     let mut spare = width.saturating_sub(cells);
@@ -197,9 +218,9 @@ fn fit(rows: &[(Vec<Token>, Vec<Token>)], width: u16, table: bool) -> Vec<Line> 
         column.cells += more;
         spare -= more;
     }
-    let lines = rows.iter().map(|row| {
-        let (start, _) = left.pieces(&row.0, level, table);
-        let (mut end, blank) = right.pieces(&row.1, level, table);
+    let lines = rows.into_iter().map(|row| {
+        let (start, _) = left.pieces(row.0, level, table);
+        let (mut end, blank) = right.pieces(row.1, level, table);
         // The loop puts the end of these words at the edge, so what is empty there counts.
         if blank > 0 && !end.is_empty() {
             end.push(space(blank));
@@ -259,12 +280,18 @@ impl End {
 
     /// The words of one row, and the empty cells after the last one. In a table, spaces put
     /// each word at the place of its column.
-    fn pieces(&self, tokens: &[Token], level: u8, table: bool) -> (Vec<Piece>, usize) {
-        let none = Token::none();
-        let tokens = tokens.iter().chain(std::iter::repeat(&none));
-        let mut pieces = Vec::new();
+    fn pieces(&self, tokens: Vec<Token>, level: u8, table: bool) -> (Vec<Piece>, usize) {
+        // Each word can have a space before it.
+        let mut pieces = Vec::with_capacity(2 * tokens.len());
+        let mut tokens = tokens.into_iter();
         let mut blank = 0;
-        for (column, token) in self.columns.iter().zip(tokens) {
+        for column in &self.columns {
+            // A row can end before the last column. Then it has nothing to show there.
+            let Some(token) = tokens.next() else {
+                blank += if table { column.gap + column.cells } else { 0 };
+                continue;
+            };
+            let (before, ends) = (token.before(table), token.ends);
             let piece = token.piece(level, column.cells);
             let width = piece.width();
             let mut rest = 0;
@@ -272,9 +299,9 @@ impl End {
                 rest = column.cells.saturating_sub(width);
                 blank += column.gap;
             } else if width > 0 && !pieces.is_empty() {
-                pieces.push(Piece::new(Tone::Dim, token.before(table)));
+                pieces.push(Piece::new(Tone::Dim, before));
             }
-            if token.ends {
+            if ends {
                 blank += std::mem::take(&mut rest);
             }
             if width > 0 {
@@ -353,12 +380,12 @@ mod tests {
             let note = Token::new(Tone::Dim, note).cells(9).ends().or(20, "");
             (left, vec![note])
         };
-        let rows = [
+        let rows = vec![
             row("ann", "32%", ["Mon 11pm", "M11p"], "12%/h (4)"),
             row("bob", "100%", ["Sat 6:42pm", "Sa7p"], "ready"),
         ];
         let shown = |width| {
-            let lines = table(&rows, width).into_iter();
+            let lines = table(rows.clone(), width).into_iter();
             lines.map(|line| line.text()).collect::<Vec<_>>()
         };
         let wide = [
@@ -392,8 +419,8 @@ mod tests {
                 let left = vec![title, Token::new(Tone::Dim, folder)];
                 (left, vec![Token::new(Tone::Dim, "Sat 11a")])
             };
-            let rows = [row("Move the docs", "web"), row("Trim", "api")];
-            let lines = table(&rows, width).into_iter();
+            let rows = vec![row("Move the docs", "web"), row("Trim", "api")];
+            let lines = table(rows, width).into_iter();
             lines.map(|line| line.text()).collect::<Vec<_>>()
         };
         let whole = ["Move the docs web  Sat 11a", "Trim          api  Sat 11a"];
@@ -466,6 +493,18 @@ mod tests {
     }
 
     proptest! {
+        /// One title alone takes a shorter way, which must show the same.
+        #[test]
+        fn a_title_alone_looks_as_it_does_among_others(
+            text in r"[a-z 鍵é👩‍🚀]{0,40}",
+            least in 0usize..30,
+            width in 0u16..50,
+        ) {
+            let left = vec![Token::title(Tone::Dim, text, least).tap("open a")];
+            let mut others = fit(vec![(left.clone(), Vec::new())], width, false);
+            prop_assert_eq!(Some(line(left, Vec::new(), width)), others.pop());
+        }
+
         #[test]
         fn columns_never_move_and_a_wider_table_never_has_shorter_words(
             columns in vec(a_column(), 1..9),
@@ -484,7 +523,7 @@ mod tests {
             };
             let rows: Vec<_> = needs.iter().map(row).collect();
             let shown = |width: u16| -> Vec<_> {
-                let lines = table(&rows, width);
+                let lines = table(rows.clone(), width);
                 lines.iter().map(|line| places(line, width.into())).collect()
             };
             let (narrow, wide) = (shown(width), shown(width + more));

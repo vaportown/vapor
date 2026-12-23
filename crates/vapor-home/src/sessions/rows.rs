@@ -259,8 +259,8 @@ impl Sessions {
             return Vec::new();
         }
         let words = |session: &&Session| self.title(draw.home, draw.cx, session);
-        let words: Vec<_> = sessions.iter().map(words).collect();
-        let mut rows = fit::table(&words, draw.cx.width);
+        let words = sessions.iter().map(words).collect();
+        let mut rows = fit::table(words, draw.cx.width);
         if !self.has_models(draw.cx) {
             for (session, row) in sessions.iter().zip(&mut rows) {
                 if let Some(ultra) = tiles::ultra(session) {
