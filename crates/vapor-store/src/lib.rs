@@ -17,6 +17,7 @@ mod schema;
 pub mod scrub;
 pub mod session_approval;
 pub mod session_input;
+pub mod session_limit_history;
 pub mod shepherd;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;

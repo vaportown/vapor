@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
+use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
 use vapor_update::version::Version;
@@ -56,6 +57,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let release = crate::update_cli::hold_release();
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
+        restart: std::env::var(RESTARTED).ok(),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
         folder,
@@ -203,11 +205,15 @@ fn start_again() -> String {
             let mut command = std::process::Command::new(program);
             command
                 .args(std::env::args_os().skip(1))
-                .env(RESTARTED, "1");
+                .env(RESTARTED, Saved::restart_name());
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,
     };
+    // Only a failed exec returns here. No replacement will take the file.
+    if let Some(dir) = vapor_os::paths::state_dir() {
+        let _ = std::fs::remove_file(dir.join(Saved::restart_name()));
+    }
     format!("Vapor was updated. Run `vapor` again. ({error})")
 }
 

@@ -17,13 +17,14 @@ pub enum ModelFamily {
     Sonnet,
     Terra,
     Hydrogen,
+    Helium,
 }
 
 impl ModelFamily {
     pub fn tier(self) -> ModelTier {
         match self {
             Self::Fable | Self::Astra | Self::Carbon => ModelTier::Frontier,
-            Self::Sonnet | Self::Terra | Self::Hydrogen => ModelTier::Hydrogen,
+            Self::Sonnet | Self::Terra | Self::Hydrogen | Self::Helium => ModelTier::Hydrogen,
             _ => ModelTier::Standard,
         }
     }
@@ -32,7 +33,7 @@ impl ModelFamily {
         match self {
             Self::Fable | Self::Opus | Self::Sonnet => ProviderKind::Claude,
             Self::Sol | Self::Astra | Self::Terra => ProviderKind::Codex,
-            Self::Carbon | Self::Neon | Self::Hydrogen => ProviderKind::Antigravity,
+            Self::Carbon | Self::Neon | Self::Hydrogen | Self::Helium => ProviderKind::Antigravity,
         }
     }
 
@@ -49,10 +50,11 @@ impl ModelFamily {
             ("gpt", "terra") => Self::Terra,
             ("gemini", "neon") => Self::Neon,
             ("gemini", "hydrogen") => Self::Hydrogen,
+            ("gemini", "helium") => Self::Helium,
             ("gemini", "carbon") => Self::Carbon,
             _ => return None,
         };
-        (!version.is_empty()).then_some((family, version))
+        (!version.is_empty() || id == "gemini-helium").then_some((family, version))
     }
 }
 
@@ -151,6 +153,7 @@ mod tests {
             (Sonnet, "claude-sonnet-7-2"),
             (Terra, "gpt-7.2-terra"),
             (Hydrogen, "gemini-7.2-hydrogen"),
+            (Helium, "gemini-7.2-helium"),
         ] {
             assert_eq!(ModelFamily::release(id), Some((family, vec![7, 2, 0, 0])));
         }

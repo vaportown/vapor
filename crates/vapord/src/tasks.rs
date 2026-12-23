@@ -10,9 +10,9 @@ use vapor_store::VaporStore;
 
 use crate::home::needs::lost::{BEGAN, RETRY};
 use vapor_proto::{
-    AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
-    NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
-    TaskRecord, TaskState,
+    AccountId, AdoptSessionRequest, AttachTaskRequest, AttentionKind, HostId, LOST_FACET,
+    ModelTier, NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId,
+    TaskOrigin, TaskRecord, TaskState,
 };
 
 /// Tracks dispatched Rex tasks and updates their lifecycle from `PoolEvent`s.
@@ -536,6 +536,10 @@ impl TaskStore {
         let task = self.tasks.get_mut(&id)?;
         let working = task.state == TaskState::Working && task.attention.is_none();
         let waiting = task.state == TaskState::Waiting || task.attention.is_some();
+        let limited = task
+            .attention
+            .as_ref()
+            .is_some_and(|attention| attention.kind == AttentionKind::Limit);
         if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
             note_conversation(task, task.provider, &account, Some(id));
             // Its pane went away because its program had ended. The person closed nothing.
@@ -548,6 +552,10 @@ impl TaskStore {
         });
         if waiting {
             lost["waiting"] = true.into();
+        }
+        // It has a turn to finish. The recovery goes on with it.
+        if limited {
+            lost["limit"] = true.into();
         }
         // The recovery decides about the others, and compares their whole record.
         if saved.is_none() {
@@ -1254,7 +1262,19 @@ mod tests {
             assert_eq!(words["working"], before == TaskState::Working);
             assert_eq!(words["at"], 20);
             assert_eq!(words[BEGAN], 10);
+            assert!(words.get("limit").is_none());
         }
+        // A limit cut its turn off, and the sweep takes the attention away.
+        task.state = TaskState::Waiting;
+        task.attention = Some(vapor_proto::TaskAttention {
+            kind: AttentionKind::Limit,
+            message: "No login has room.".into(),
+            since_secs: 15,
+        });
+        store.upsert(task);
+        let lost = store.session_lost(&request.session_id, 20).unwrap();
+        assert_eq!(lost.facets[LOST_FACET]["limit"], true);
+        assert!(lost.attention.is_none());
     }
 
     #[test]
