@@ -3082,7 +3082,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
     #[cfg(test)]
-    heartbeat_ticks: Option<mpsc::Receiver<u64>>,
+    heartbeat_ticks: Cell<Option<mpsc::Receiver<u64>>>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
     session_token: Option<SessionTokenSource>,
@@ -3136,7 +3136,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             #[cfg(test)]
             claude_auth_check: None,
             #[cfg(test)]
-            heartbeat_ticks: None,
+            heartbeat_ticks: Cell::new(None),
             inbox: None,
             on_spawn: None,
             session_token: None,
@@ -10114,20 +10114,19 @@ mod tests {
             attempts: AtomicU64::new(0),
         };
         let config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_string_lossy());
-        let mut runner =
-            PtySessionRunner::new(config, pool).with_spawn_customizer(|_, mut spec| {
-                spec.program = "/bin/sh".into();
-                spec.argv = vec![
-                    "-c".into(),
-                    r#"i=0; printf '@'; while [ "$i" -lt 21 ]; do
+        let runner = PtySessionRunner::new(config, pool).with_spawn_customizer(|_, mut spec| {
+            spec.program = "/bin/sh".into();
+            spec.argv = vec![
+                "-c".into(),
+                r#"i=0; printf '@'; while [ "$i" -lt 21 ]; do
                     read -r key && [ "$key" = x ] || exit 1
                     i=$((i+1)); printf '@'
                 done"#
-                        .into(),
-                ];
-                spec
-            });
-        runner.heartbeat_ticks = Some(ticks);
+                    .into(),
+            ];
+            spec
+        });
+        runner.heartbeat_ticks.set(Some(ticks));
         let (lease, active) = runner.lease_and_spawn().unwrap();
         let pool = Arc::clone(&runner.transport);
         pool.store.release_lease(lease.token).unwrap();
