@@ -220,6 +220,11 @@ async fn a_client_prints_its_own_help_and_version() {
         assert_eq!(ran.said(), format!("{client}\n"), "{:?}", ran.output);
         assert!(ran.touched_nothing(), "vapor {}", ran.typed);
     }
+    // Vapor runs one version of OpenCode, so it knows which.
+    for ran in run_all(["opencode --version".to_owned()]).await {
+        assert_eq!(ran.said().split('.').count(), 3, "{:?}", ran.output);
+        assert!(ran.touched_nothing(), "vapor {}", ran.typed);
+    }
 }
 
 #[tokio::test]
@@ -270,6 +275,19 @@ async fn a_word_that_a_command_does_not_know_is_an_error_that_says_what_it_takes
             && !["presence", "attention"].contains(&first)
     });
     let typed = typed.map(|command| format!("{command} --no-such-flag"));
+    // Nor with a word after a command that takes none.
+    let typed = typed.chain(
+        [
+            "harness ls foo",
+            "harness switch claude:work foo",
+            "daemon status foo",
+            "daemon restart --force foo",
+            "mission list foo",
+            "notification status foo",
+            "version foo",
+        ]
+        .map(String::from),
+    );
     let ignored: Vec<_> = run_all(typed)
         .await
         .into_iter()
