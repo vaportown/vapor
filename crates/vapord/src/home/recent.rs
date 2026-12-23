@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 use vapor_proto::home::Recent;
-use vapor_proto::{AccountId, NATIVE_SESSION_FACET, ProviderKind, TaskRecord};
+use vapor_proto::{AccountId, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 
 /// A session's record is read no more often than this.
@@ -57,6 +57,9 @@ pub(super) struct Eyes {
     look: watch::Receiver<Vec<String>>,
     /// The last words sent stay available while the worker owns the records.
     visible: HashMap<String, Option<Recent>>,
+    // The screen keeps words after a tile leaves view. Keep only their source here.
+    published: HashMap<String, Place>,
+    seq: u64,
     reading: Option<Reading>,
     seen: HashMap<String, Seen>,
     /// The sessions that have their turn. The last one goes first.
@@ -74,6 +77,8 @@ impl Eyes {
             state: state.clone(),
             look: state.home_signal().looks.open(screen),
             visible: HashMap::new(),
+            published: HashMap::new(),
+            seq: 0,
             reading: None,
             seen: HashMap::new(),
             turn: Vec::new(),
@@ -127,6 +132,10 @@ impl Eyes {
 
     /// The feed can stop waiting at any await and come back to the same read.
     pub(super) async fn news(&mut self) -> Vec<Recent> {
+        let cleared = self.clear_moved();
+        if !cleared.is_empty() {
+            return cleared;
+        }
         if self.reading.is_none() {
             self.due().await;
             self.reading = Some(self.start());
@@ -143,32 +152,79 @@ impl Eyes {
             let look = self.look.borrow();
             self.visible.retain(|id, _| look.contains(id));
         }
+        let mut cleared = self.clear_moved();
         seen.retain(|id, _| self.visible.contains_key(id));
-        news.retain(|recent| {
-            let Some(shown) = self.visible.get_mut(&recent.session) else {
+        news.retain_mut(|recent| {
+            let id = &recent.session;
+            let Some(place) = seen.get(id).and_then(|entry| entry.place.as_ref()) else {
                 return false;
             };
-            *shown = Some(recent.clone());
+            // The client may have changed even during the very first read.
+            if !place.current(&self.state, id) {
+                return false;
+            }
+            if recent.moments.is_empty() {
+                if self.published.remove(id).is_none() {
+                    return false;
+                }
+            } else {
+                self.published.insert(id.clone(), place.clone());
+            }
+            recent.seq = self.next_seq();
+            self.visible.insert(id.clone(), Some(recent.clone()));
             true
         });
         (self.seen, self.turn) = (seen, turn);
+        news.append(&mut cleared);
         news
     }
 
+    // It has to rise after a restart, too, because the screen keeps what it drew.
+    fn next_seq(&mut self) -> u64 {
+        self.seq = crate::events_v2::now().millis().max(self.seq + 1);
+        self.seq
+    }
+
+    /// Withdraw old words without waiting for the replacement file or an outstanding read.
+    pub(super) fn clear_moved(&mut self) -> Vec<Recent> {
+        let moved: Vec<_> = self
+            .published
+            .iter()
+            .filter(|(id, place)| !place.current(&self.state, id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.forget(&moved);
+        moved
+            .into_iter()
+            .map(|session| Recent {
+                session,
+                seq: self.next_seq(),
+                moments: Vec::new(),
+                more: false,
+            })
+            .collect()
+    }
+
     /// Everything that the screen shows, for when the whole state travels.
-    pub(super) fn all(&self) -> Vec<Recent> {
-        self.visible.values().flatten().cloned().collect()
+    pub(super) fn all(&mut self) -> Vec<Recent> {
+        let mut all = self.clear_moved();
+        self.published.retain(|id, _| self.visible.contains_key(id));
+        all.extend(self.visible.values().flatten().cloned());
+        all
     }
 
     /// The screen dropped the words of these sessions. In view, they come again.
     pub(super) fn forget(&mut self, sessions: &[String]) {
-        self.seen.retain(|id, _| !sessions.contains(id));
-        self.visible.retain(|id, _| !sessions.contains(id));
+        for id in sessions {
+            self.seen.remove(id);
+            self.visible.remove(id);
+            self.published.remove(id);
+        }
     }
 }
 
 /// Which conversation a session has, and whose record it is in.
-#[derive(PartialEq)]
+#[derive(Clone)]
 struct Place {
     client: ProviderKind,
     id: String,
@@ -177,15 +233,51 @@ struct Place {
 }
 
 impl Place {
-    /// While a session moves, its record names no conversation.
-    fn of(task: &TaskRecord) -> Option<Self> {
-        let native = task.facets.get(NATIVE_SESSION_FACET)?;
-        Some(Self {
-            client: serde_json::from_value(native["provider"].clone()).ok()?,
-            id: native["id"].as_str()?.to_owned(),
-            login: task.conversation_account()?,
-            folder: task.cwd.clone(),
+    fn current(&self, state: &DaemonState, id: &str) -> bool {
+        Self::at(state, id).is_some_and(|now| {
+            self.client == now.client
+                && self.id == now.id
+                && self.folder == now.folder
+                && self.shares(state, &now.login)
         })
+    }
+
+    fn at(state: &DaemonState, id: &str) -> Option<Self> {
+        state.with_tasks(|tasks| {
+            let task = tasks.by_id(id)?;
+            let native = task.facets.get(NATIVE_SESSION_FACET)?;
+            // A handoff receipt can precede registration of the new conversation.
+            if native["provider"] != task.provider.as_str() {
+                return None;
+            }
+            let place = Self {
+                client: task.provider,
+                id: native["id"].as_str()?.to_owned(),
+                login: task.conversation_account()?,
+                folder: task.cwd.clone(),
+            };
+            task.account_id
+                .as_ref()
+                .is_none_or(|login| place.shares(state, login))
+                .then_some(place)
+        })?
+    }
+
+    fn shares(&self, state: &DaemonState, login: &AccountId) -> bool {
+        if self.login == *login {
+            return true;
+        }
+        // Two logins can share the same client profile and therefore the same record.
+        let Ok(ledger) = state.ledger().try_read() else {
+            return false;
+        };
+        let profile = |id| {
+            ledger
+                .get_account(id)
+                .filter(|row| row.provider == self.client)
+        };
+        matches!((profile(&self.login), profile(login)),
+            (Some(a), Some(b)) if a.config_dir == b.config_dir)
     }
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
@@ -200,10 +292,8 @@ impl Place {
 
 /// What was read of one session.
 struct Seen {
-    /// The last one is read, and the first one is on the screen. After a move that is the old
-    /// one, until the new one has words.
-    records: Vec<(Place, Record)>,
-    seq: u64,
+    place: Option<Place>,
+    record: Option<Record>,
     /// When it was read last.
     last: Instant,
     /// When to look again for a record that wasn't there.
@@ -214,8 +304,8 @@ impl Seen {
     fn new() -> Self {
         let now = Instant::now();
         Self {
-            records: Vec::new(),
-            seq: 0,
+            place: None,
+            record: None,
             last: now,
             again: now,
         }
@@ -223,35 +313,34 @@ impl Seen {
 
     fn read(&mut self, state: &DaemonState, session: String) -> Option<Recent> {
         self.last = Instant::now();
-        let place = Place::of(&state.get_task(&session)?);
-        let moved = |place: &Place| self.records.last().is_none_or(|(at, _)| at != place);
-        if let Some(place) = place.filter(moved)
-            && self.last >= self.again
+        if self
+            .place
+            .as_ref()
+            .is_none_or(|old| !old.current(state, &session))
         {
+            self.record = None;
+            self.again = self.last;
+            self.place = Place::at(state, &session);
+        }
+        if self.record.is_none() && self.last >= self.again {
             self.again = self.last + MISSING;
-            if let Some(record) = place.find(state) {
-                self.records.truncate(1);
-                self.records.push((place, record));
+            self.record = self.place.as_ref()?.find(state);
+        }
+        let record = self.record.as_mut()?;
+        record.follow_rollout(|| self.place.as_ref()?.find(state));
+        let moments = match record.read() {
+            Ok(true) => record.moments().cloned().collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.record = None;
+                Vec::new()
             }
-        }
-        let (_, record) = self.records.last_mut()?;
-        if !record.read().unwrap_or(false) || record.moments().next().is_none() {
-            return None;
-        }
-        self.records.drain(..self.records.len() - 1);
-        // It has to rise after a restart, too, because the screen keeps what it drew.
-        self.seq = crate::events_v2::now().millis().max(self.seq + 1);
-        self.recent(session)
-    }
-
-    fn recent(&self, session: String) -> Option<Recent> {
-        let (_, record) = self.records.first()?;
-        let moments: Vec<_> = record.moments().cloned().collect();
-        (!moments.is_empty()).then_some(Recent {
+            _ => return None,
+        };
+        Some(Recent {
             session,
-            seq: self.seq,
+            seq: 0,
+            more: !moments.is_empty() && self.record.as_ref().is_some_and(Record::more),
             moments,
-            more: record.more(),
         })
     }
 }

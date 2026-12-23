@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tail::{Tail, Take};
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
 use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
@@ -39,6 +40,11 @@ pub struct Record {
     tail: Tail,
     take: Take,
     shelf: Shelf,
+    rollouts: Option<SystemTime>,
+}
+
+fn folder_changed(path: &Path) -> Option<SystemTime> {
+    path.parent()?.metadata().ok()?.modified().ok()
 }
 
 impl Record {
@@ -59,8 +65,33 @@ impl Record {
             home: home.into(),
             ..Shelf::default()
         };
+        let rollouts = (login.provider == ProviderKind::Codex)
+            .then(|| folder_changed(&path))
+            .flatten();
         let tail = Tail::new(path);
-        Some(Self { tail, take, shelf })
+        Some(Self {
+            tail,
+            take,
+            shelf,
+            rollouts,
+        })
+    }
+
+    /// Codex can start another file for the same ID. Look up the newest rollout only
+    /// when the directory changes, so an ordinary append needs no directory scan.
+    pub fn follow_rollout(&mut self, find: impl FnOnce() -> Option<Self>) {
+        if let Some(before) = self.rollouts
+            && let Some(now) = folder_changed(&self.tail.path)
+            && before != now
+            && let Some(mut latest) = find()
+        {
+            if latest.tail.path != self.tail.path {
+                latest.shelf.changed = true;
+                *self = latest;
+            } else {
+                self.rollouts = Some(now);
+            }
+        }
     }
 
     /// Reads what is new, or older moments while there are few, and says whether one came or
