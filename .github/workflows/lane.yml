@@ -25,52 +25,64 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  # Only here: the proofs of the terminal's model, and its speed next to rex-first's.
   part:
     name: Lane ${{ matrix.part }}
-    # Every ARM machine is equally fast. Of the others, some take twice as long.
-    runs-on: ${{ contains(matrix.part, 'mac') && 'macos-latest' || (startsWith(matrix.part, 'test') || matrix.part == 'trial-linux-arm') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 40
-    # A journey that fails doesn't fail the check until the journeys are complete.
-    continue-on-error: ${{ startsWith(matrix.part, 'trial') }}
-    # Of the trials that wait for the one before, GitHub keeps only the newest.
-    concurrency:
-      group: lane-${{ matrix.part }}-${{ github.ref }}
-      cancel-in-progress: ${{ !startsWith(matrix.part, 'trial') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
-        # Marks in the message of a lane's newest commit add parts, and rex-first always has them.
-        part: >-
-          ${{ fromJSON(format('["lint"{0}{1}{2}]',
-          github.ref != 'refs/heads/rex/next' && ', "test-vapor", "test-vapord", "test-providers", "test-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-core", "mac-programs", "mac-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) && ', "trial-linux", "trial-linux-arm", "trial-mac"' || '')) }}
+        part: [kani, speed]
     steps:
       - &checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - name: Ensure system libsqlite3-dev
-        if: runner.os == 'Linux'
+      - name: Prove the terminal's model
+        if: matrix.part == 'kani'
+        shell: bash
         run: |
-          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
-          fi
-      - name: Install Lua for the scripts that run inside Rex
-        if: matrix.part == 'lint'
-        run: sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends lua5.4
-      - name: Start from the last build of rex-first
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/lane.sh restore ${{ matrix.part }}
-      - name: Check the workspace
-        env:
-          MESSAGE: ${{ github.event.head_commit.message }}
-        run: bash scripts/lane.sh ${{ matrix.part }}
+          python3 -IB scripts/test-kani.py
+          version=$(python3 -IB scripts/check-kani.py --version)
+          cargo install --locked kani-verifier --version "=$version"
+          cargo kani setup
+          mkdir -p "$RUNNER_TEMP/logs"
+          begin=$SECONDS failed=0
+          /usr/bin/time -v python3 -IB scripts/check-kani.py > "$RUNNER_TEMP/logs/kani.txt" 2>&1 || failed=1
+          {
+            echo "kani: exit $failed after $((SECONDS - begin)) s on $(nproc) processors"
+            grep -a "^Checking harness\|^VERIFICATION\|^Verification Time\|cover properties\|size of program\|Runtime Symex\|Maximum resident\|failed\.\|^Verified\|^Failed Checks" "$RUNNER_TEMP/logs/kani.txt"
+            for name in $(grep -a "^Checking harness" "$RUNNER_TEMP/logs/kani.txt" | sed 's/Checking harness //; s/\.\.\.$//'); do echo "$name"; done | wc -l
+          } > "$RUNNER_TEMP/result.txt"
+          tail -5 "$RUNNER_TEMP/logs/kani.txt"
+          exit $failed
+      - name: Measure the parser next to the one of rex-first
+        if: matrix.part == 'speed'
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          s = open("crates/vapor-sim/tests/perf_budgets.rs").read()
+          body = s[s.index("    // vapor-vt ANSI byte-stream"):s.index("    // The workspace suite runs this test")]
+          open("/tmp/speed.rs", "w").write("use std::hint::black_box;\nuse std::time::Instant;\nuse vapor_vt::VtScreen;\n\nfn main() {\n" + body + "}\n")
+          PY
+          git worktree add -q /tmp/base origin/rex-first
+          for tree in /tmp/base "$PWD"; do
+            mkdir -p "$tree/crates/vapor-vt/examples"
+            cp /tmp/speed.rs "$tree/crates/vapor-vt/examples/speed.rs"
+            (cd "$tree" && CARGO_TARGET_DIR=/tmp/target cargo build --quiet --release -p vapor-vt --example speed)
+            cp /tmp/target/release/examples/speed "/tmp/speed-$(basename "$tree")"
+          done
+          {
+            echo "speed: $(grep -m1 'model name' /proc/cpuinfo)"
+            for round in 1 2 3 4 5 6 7 8; do
+              for name in base "$(basename "$PWD")"; do echo "$name $("/tmp/speed-$name" | cut -d= -f2)"; done
+            done | sort | awk '{a[$1] = a[$1] " " $2} END {for (n in a) print n ":" a[n]}'
+          } | tee "$RUNNER_TEMP/result.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         # GitHub sometimes never answers an upload. The check itself is over by then.
         timeout-minutes: 8
@@ -78,60 +90,6 @@ jobs:
         if: always()
         with:
           name: result-${{ matrix.part }}
-          path: |
-            ${{ runner.temp }}/result.txt
-            ${{ runner.temp }}/logs/
-            ${{ runner.temp }}/look/
-          retention-days: 3
-      # The programs themselves, for whoever wants to try them without building.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always() && startsWith(matrix.part, 'trial')
-        with:
-          name: ${{ matrix.part == 'trial-mac' && 'bin-mac' || matrix.part == 'trial-linux' && 'bin-linux' || 'bin-linux-arm' }}
-          path: ${{ runner.temp }}/bin/
-          if-no-files-found: ignore
-          retention-days: 3
-      - name: Pack this build for the lanes
-        if: always() && github.ref == 'refs/heads/rex-first'
-        run: bash scripts/lane.sh pack
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always() && github.ref == 'refs/heads/rex-first'
-        with:
-          name: base-${{ matrix.part }}
-          path: ${{ runner.temp }}/base.tar.zst
-          compression-level: 0
-          retention-days: 3
-
-  lean:
-    name: Lane lean
-    if: contains(github.event.head_commit.message, '[lean]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - *checkout
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: llvm-tools-preview
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            proofs/.lake
-            ~/.elan
-          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
-          restore-keys: |
-            ${{ runner.os }}-lean-
-      - name: Check the proofs
-        run: bash scripts/lane.sh lean
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always()
-        with:
-          name: result-lean
           path: |
             ${{ runner.temp }}/result.txt
             ${{ runner.temp }}/logs/
