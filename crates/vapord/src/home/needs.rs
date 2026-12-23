@@ -16,7 +16,6 @@ use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::Shown;
 use serde_json::json;
-use std::collections::HashSet;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
@@ -49,16 +48,6 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     });
     let needs = rows.iter().filter_map(|row| need(state, &db, row));
     needs.collect()
-}
-
-/// The sessions that wait for the person. The database counts, and not the session's own
-/// state: a session that ran `vapor ask` looks busy.
-pub(crate) fn waiting(state: &DaemonState) -> HashSet<String> {
-    let rows = state.vapor_store().map(|db| open(&db)).unwrap_or_default();
-    rows.into_iter()
-        .filter(|row| stops_an_agent(&row.content))
-        .filter_map(|row| row.content.refs.session)
-        .collect()
 }
 
 fn open(db: &VaporStore) -> Vec<NotificationRow> {

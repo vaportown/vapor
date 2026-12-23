@@ -546,13 +546,11 @@ fn follow(acts: &[Act]) -> Result<(), String> {
     screen.clock(NOW, 0);
     let mut ms = 1_000;
     let mut queue: Vec<Need> = Vec::new();
-    // Every word that was on screen so far, and those that are there right now.
-    let (mut read, mut there) = (HashSet::new(), HashSet::new());
-    // When the feed brought an item to the screen.
-    let mut came: HashMap<(String, String), u64> = HashMap::new();
+    // Every word that was on screen so far, and since when those have been there that are there
+    // right now.
+    let (mut read, mut there) = (HashSet::new(), HashMap::new());
     let start = Act::Feed(vec![(0, 0), (1, 0)]);
     for act in std::iter::once(&start).chain(acts) {
-        let mut fed = matches!(act, Act::Feed(_) | Act::Wait(_));
         match act {
             Act::Key(code, shift) => {
                 let shift = *shift && *code == Code::Tab;
@@ -599,8 +597,9 @@ fn follow(acts: &[Act]) -> Result<(), String> {
             if let Some(word) = words(&asked).find(|word| !read.contains(*word)) {
                 return Err(format!("{word} was never on screen"));
             }
-            if came.get(&version(&asked)).is_some_and(|at| ms < at + 400) {
-                return Err(format!("{need} had only just come"));
+            let end = words(&asked).last().and_then(|word| there.get(word));
+            if end.is_none_or(|since| ms < since + 400) {
+                return Err(format!("the end of {need} had only just come"));
             }
             let labels = match given {
                 Given::One(answer) => vec![answer],
@@ -610,12 +609,11 @@ fn follow(acts: &[Act]) -> Result<(), String> {
             };
             for label in labels {
                 let label = format!("{id}v{seen}a{label}");
-                if !there.contains(&label) {
+                if !there.contains_key(&label) {
                     return Err(format!("{label} was not on screen"));
                 }
             }
             // The daemon takes the item away, refuses, or gets lost.
-            fed |= number % 3 < 2;
             let refused = HomeReply::Refused {
                 why: Refusal::Changed,
                 say: "It changed.".into(),
@@ -631,13 +629,12 @@ fn follow(acts: &[Act]) -> Result<(), String> {
             }
         }
         let now = on_screen(screen.frame());
-        for need in queue.iter().filter(|_| fed) {
-            if words(need).any(|word| now.contains(word) && !there.contains(word)) {
-                came.insert(version(need), ms);
-            }
-        }
         read.extend(now.iter().cloned());
-        there = now;
+        let since = |word: String| {
+            let at = there.get(&word).copied().unwrap_or(ms);
+            (word, at)
+        };
+        there = now.into_iter().map(since).collect();
     }
     Ok(())
 }

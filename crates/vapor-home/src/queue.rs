@@ -451,22 +451,26 @@ impl Queue {
     }
 
     /// An item by itself, with all of its request. The loop shows rows with the same key
-    /// together, so each page has a key of its own.
+    /// together, so each page has a key of its own, and the last row of the request belongs to
+    /// the answers.
     fn alone(&self, need: &Need, cx: &Cx) -> Vec<Line> {
         let shown = self.shown(need, cx);
         let row = self.reads(&shown, cx).unwrap_or(0);
         let mut title = title(need, cx);
         title.stick = Stick::Top;
         let mut lines = vec![title];
+        let end = format!("{} answers", need.id);
         for (n, text) in shown.text.iter().enumerate() {
-            let key = format!("{} {}", need.id, n / page(cx));
+            let key = match n + 1 == shown.text.len() {
+                true => end.clone(),
+                false => format!("{} {}", need.id, n / page(cx)),
+            };
             let mut line = Line::new(key, vec![Piece::new(Tone::Text, text)]);
             line.marked = cx.focused && n == row;
             lines.push(line);
         }
         let here = cx.focused && row == shown.text.len();
-        let key = format!("{} answers", need.id);
-        let mut answers = self.answers(&shown, &key, here, cx);
+        let mut answers = self.answers(&shown, &end, here, cx);
         let on = |line: &&mut Line| {
             let mut pieces = line.left.iter().chain(&line.right);
             pieces.any(|p| matches!(p, Piece::Text { tone: Tone::On, .. }))
