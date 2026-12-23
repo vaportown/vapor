@@ -66,8 +66,6 @@ USAGE:
   vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]])
     LIST is a comma-separated subset of codex,agy,opencode in that order. Use --source all --model sonnet --effort low.
     Approved helpers can read new turns when Sonnet is busy. Subscription fuel limits are estimates. OpenCode uses local Ollama.
-  vapor history chapters --query-stdin    Read chapters for a local session
-  vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                          List sessions

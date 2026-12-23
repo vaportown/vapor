@@ -147,10 +147,9 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "history",
-        description: "Read chapters and manage summaries of local sessions",
-        subcommands: &["chapters", "session-summaries", "auto-summaries", "forget"],
+        description: "Choose who summarizes sessions, or remove one from the history",
+        subcommands: &["auto-summaries", "forget"],
         flags: &[
-            "--query-stdin",
             "--source",
             "--daily-fuel",
             "--turn-fuel",

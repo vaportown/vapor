@@ -32,6 +32,7 @@ mod session_approval;
 mod shared_pass;
 pub mod shepherd;
 mod signins;
+mod summary_grant;
 mod summary_writer;
 
 #[cfg(test)]

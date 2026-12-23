@@ -221,7 +221,6 @@ struct RuntimeNotes {
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
     usage: crate::home::usage::Notes,
-    chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
@@ -297,7 +296,6 @@ impl Default for RuntimeNotes {
             native_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
             conversation_resume_lock: Mutex::default(),
-            chapter_reads: Default::default(),
             summary_checks: Default::default(),
             limit_persist_pending: std::sync::atomic::AtomicBool::new(false),
             applying_reports: tokio::sync::Mutex::new(()),
@@ -744,10 +742,6 @@ impl DaemonState {
 
     pub(crate) fn summary_checks(&self) -> &crate::prompt_history::automatic::check::Checks {
         &self.inner.runtime.summary_checks
-    }
-
-    pub(crate) fn chapter_reads(&self) -> &crate::prompt_history::chapter_reads::ChapterReads {
-        &self.inner.runtime.chapter_reads
     }
 
     /// The landing supervisor's in-memory notes.
@@ -3227,7 +3221,7 @@ impl DaemonState {
         meter: crate::trail::Capacity,
         confirm: impl std::future::Future<Output = Result<C, &'static str>>,
         reserve: impl FnOnce(C, u64) -> Result<T, String> + Send + 'static,
-    ) -> Result<crate::prompt_history::chapter_reads::Reservation<T>, &'static str> {
+    ) -> Result<crate::summary_grant::Reservation<T>, &'static str> {
         self.approval_controls()
             .refresh_prompts(&meter.idle)
             .await

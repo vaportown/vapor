@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::prompt_history::chapter_reads::Reservation;
 use crate::session_approval::input::test_prompt;
+use crate::summary_grant::Reservation;
 use vapor_proto::{SessionActivity, SessionId};
 
 async fn complete_reservation<T: Send + 'static>(
@@ -497,17 +497,6 @@ async fn check_prompt_change(forget: bool) {
             Ok(Reserved::Granted)
         },
     ));
-    let called = std::cell::Cell::new(false);
-    let call = state.chapter_reads().call_digest(
-        &source,
-        0,
-        ("request", "reply"),
-        reservation,
-        || async {
-            called.set(true);
-            Ok(())
-        },
-    );
     let change = async {
         request.changed().await.unwrap();
         if forget {
@@ -518,10 +507,9 @@ async fn check_prompt_change(forget: bool) {
         }
         test_prompt(&state, &lease, 2, true).await;
     };
-    let (outcome, ()) = tokio::join!(call, change);
+    let (outcome, ()) = tokio::join!(reservation, change);
     assert_eq!(reservations.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(!called.get());
-    assert_eq!(outcome, Err("withdrawn"));
+    assert_eq!(outcome.err(), Some("withdrawn"));
 }
 
 #[tokio::test(start_paused = true)]

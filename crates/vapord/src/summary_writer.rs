@@ -4,11 +4,9 @@
 //! Produce one scrubbed turn digest and chapter update under the person's approval.
 
 use crate::{
-    prompt_history::{
-        automatic,
-        chapter_reads::{BeforeInput, Reservation},
-    },
+    prompt_history::automatic,
     state::DaemonState,
+    summary_grant::{BeforeInput, Reservation},
     trail::revisions::{self, SourceRevision},
 };
 use serde::Deserialize;
@@ -114,24 +112,17 @@ fn caption_context(captions: &str, limit: usize) -> String {
     out
 }
 
-fn local_preview(session_id: &str, answer: String, labels: String) -> String {
-    if labels.is_empty() {
-        answer
-    } else if crate::trail::prefer_attachment_caption(session_id, &answer, true) {
-        if answer.trim().is_empty() {
-            labels
-        } else {
-            format!("{labels}\n{answer}")
-        }
-    } else {
-        format!("{answer}\n{labels}")
-    }
+/// Codex answers with a fixed sentence when a terminal cannot show a picture. The caption
+/// says more than that.
+fn prefer_captions(sid: &str, reply: &str, captions: &str) -> bool {
+    let text = reply.trim();
+    !captions.is_empty()
+        && (text.is_empty() || (sid.starts_with("codex:") && text == "Unable to render here."))
 }
 
 const SHORT_INPUT_BYTES: usize = 2048;
 
-// The full scrubbed selection stays available to the local reader. Keep the
-// question at the end and the initial request in the bounded provider input.
+// Keep the question at the end and the initial request in the bounded provider input.
 fn model_text(
     request: &str,
     response: &str,
@@ -873,13 +864,11 @@ impl Job<'_> {
             .map(|r| SourceRevision {
                 exchange_id: r.exchange_id,
                 expected_revision: r.source_revision,
-                digest_revision: r.revision,
             })
             .collect();
         proof.push(SourceRevision {
             exchange_id: record.exchange_id.clone(),
             expected_revision: record.source_revision.clone(),
-            digest_revision: 0,
         });
         if !revisions::verify(&self.path, &record.session_id, &proof).await {
             return Err("source");
@@ -975,7 +964,7 @@ impl Job<'_> {
         let (model_request, model_answer) =
             model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
         // Build both sizes from the same verified source so every
-        // caption gets its share. Neither replaces the local preview.
+        // caption gets its share.
         let smaller = backup_excerpt(
             self.fallbacks(),
             model_request.len() + model_answer.len(),
@@ -983,8 +972,6 @@ impl Job<'_> {
             &answer,
             &labels,
         );
-        // Keep the local preview independent of helper truncation.
-        let preview = local_preview(&self.grant.session_id, answer, labels);
         let missing_chapter = current == limit::NO_CHAPTER;
         let current = cleaned(self.state, limit::chapter_input(&current)).await?;
         let old = cleaned(self.state, limit::chapter_input(&old)).await?;
@@ -1021,7 +1008,7 @@ impl Job<'_> {
             model,
             provider,
         } = self
-            .dispatch(selection, &record, (generation, prev), (&prompt, &preview))
+            .dispatch(selection, &record, (generation, prev))
             .await?;
         let usage = attempt.usage.take().ok_or("usage")?;
         let (amount, basis) = match provider {
@@ -1145,11 +1132,7 @@ impl Job<'_> {
         let selected = source(self, false).await?;
         let (_, answer, captions) = self.selection(selected).await?;
         let line = vapor_core::activity::shorten_message(
-            if crate::trail::prefer_attachment_caption(
-                &self.grant.session_id,
-                &answer,
-                !captions.is_empty(),
-            ) {
+            if prefer_captions(&self.grant.session_id, &answer, &captions) {
                 &captions
             } else {
                 &answer
@@ -1389,21 +1372,16 @@ pub(crate) async fn generate(
     }
 }
 #[test]
-fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
+fn a_caption_stands_for_a_reply_that_codex_could_not_show() {
+    let (codex, claude) = ("codex:fixture", "claude:fixture");
     let placeholder = "Unable to render here.";
     let labels = "diagram: Reset flow\nimage: New panel";
-    let preview =
-        |sid, answer: &str, labels: &str| local_preview(sid, answer.into(), labels.into());
-    assert_eq!(
-        preview("codex:fixture", placeholder, labels),
-        format!("{labels}\n{placeholder}")
-    );
-    assert_eq!(preview("codex:fixture", placeholder, ""), placeholder);
-    assert_eq!(preview("codex:fixture", "", labels), labels);
+    assert!(prefer_captions(codex, placeholder, labels));
+    assert!(prefer_captions(codex, "", labels));
+    assert!(!prefer_captions(codex, placeholder, ""));
     let prose = "Unable to render here. Open the guide.";
-    for (sid, answer) in [("codex:fixture", prose), ("claude:fixture", placeholder)] {
-        assert_eq!(preview(sid, answer, labels), format!("{answer}\n{labels}"));
-    }
+    assert!(!prefer_captions(codex, prose, labels));
+    assert!(!prefer_captions(claude, placeholder, labels));
 }
 
 #[test]

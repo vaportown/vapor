@@ -1,15 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A local wrapper may register a different native conversation after a
-//! switch. Keep only source identities. The Trail reader still verifies
-//! the source and the history exclusions whenever someone requests it.
+//! A session can go on in another native conversation, for example after a switch of its
+//! login. This keeps which conversations it had before, so that the screen can show the
+//! chapters of all of them. It keeps only their ids.
 
 use crate::{SqliteConn, VaporStore, get_task_locked, history::chapter_binding_from};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use vapor_proto::{TaskRecord, chapters::valid_trail_id};
+use vapor_proto::{RESUME_FACET, TaskRecord, chapters::valid_trail_id};
 
 /// How many earlier conversations a session keeps. Each has chapters of its own, and somebody
 /// who changes the login at every limit adds several in a day. A receipt has room for about 40.
@@ -37,10 +37,30 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 
 // Exclude display changes like a rename. Include the original instruction,
 // project, wrapper and workflow, even when two sessions have the same title.
+// Receipts on disk hold this digest, so its input keeps its shape.
 fn scope(task: &TaskRecord) -> Result<String, String> {
+    // note_conversation replaces the resume target on a verified copy.
+    // Its native ID and account are independently checked on both sides.
+    let mut resume = task.facets.get(RESUME_FACET).cloned();
+    if let Some(fields) = resume.as_mut().and_then(Value::as_object_mut) {
+        fields.remove("id");
+        fields.remove("account_id");
+    }
+    let visit = (
+        &task.host_id,
+        &task.id,
+        &task.session_id,
+        task.created_at_secs,
+        task.origin,
+        &task.cwd,
+        &task.project,
+        &task.prompt,
+        task.facets.get("vapor.mission"),
+        task.facets.get("vapor.workflow"),
+        resume,
+    );
     let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, &vapor_proto::chapters::visit_scope(task))
-        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut digest, &visit).map_err(|e| e.to_string())?;
     Ok(format!("{:x}", digest.finalize()))
 }
 

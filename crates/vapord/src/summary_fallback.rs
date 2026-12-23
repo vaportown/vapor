@@ -4,6 +4,7 @@
 //! Choose one authorized route before the durable reservation. There is no
 //! path from a launch, timeout, parse failure or charge back to selection.
 use super::*;
+use crate::summary_grant;
 use automatic::opencode;
 use vapor_providers::digest::{self, Usage};
 
@@ -128,12 +129,10 @@ impl Job<'_> {
         selected: Selection<'_>,
         record: &DigestSource,
         lineage: (u64, u64),
-        preview: (&str, &str),
     ) -> Result<Receipt, &'static str> {
         let Selection { helper, input } = selected;
         let (generation, prev) = lineage;
         let verify = self.verify_context(record, generation, prev);
-        let reads = self.state.chapter_reads();
         match helper {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
@@ -152,15 +151,8 @@ impl Job<'_> {
                     )
                     .await
                 };
-                let result = reads
-                    .call_subscription(
-                        record,
-                        prev,
-                        preview,
-                        reserve,
-                        self.subscription(&account, &route, payer, input),
-                    )
-                    .await;
+                let start = self.subscription(&account, &route, payer, input);
+                let result = summary_grant::call(reserve, start).await;
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
@@ -177,17 +169,9 @@ impl Job<'_> {
                 // Recheck source and permission after all model discovery.
                 // A refusal here cannot select another helper.
                 verify.await?;
-                let attempt = reads
-                    .call_digest(
-                        record,
-                        prev,
-                        preview,
-                        self.reserve_local(&name, lineage),
-                        || prepared.run(),
-                    )
-                    .await?;
+                summary_grant::granted(self.reserve_local(&name, lineage).await?)?;
                 Ok(Receipt {
-                    attempt,
+                    attempt: prepared.run().await?,
                     provider: None,
                     model: name,
                 })
@@ -599,7 +583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_price_uses_the_bounded_excerpt_and_never_replaces_the_local_preview() {
+    async fn a_second_price_uses_the_bounded_excerpt() {
         let request = format!(
             "Can you review {} and tell me what changed?",
             "海".repeat(1800)
@@ -647,8 +631,6 @@ mod tests {
         for n in 1..=32 {
             assert!(selected.response.contains(&format!("S{n:02}")));
         }
-        let preview = local_preview("claude:sample", response.clone(), captions.clone());
-        assert!(preview.contains(&response) && preview.contains(&captions));
     }
 
     #[test]

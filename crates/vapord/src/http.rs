@@ -1424,7 +1424,6 @@ mod tests {
             "/v1/tasks/a/attach",
             "/v1/sessions/adopt",
             "/v1/sessions/recover-rex",
-            "/v1/history/session-summaries",
             "/v1/history/forget",
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
