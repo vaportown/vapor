@@ -144,13 +144,24 @@ impl Daemon {
 
     /// The daemon's version, if it is older than this program and has no feed for this screen.
     async fn older(&self) -> Option<Version> {
-        let version = self.version().await?;
-        if version >= Version::parse(env!("CARGO_PKG_VERSION"))? {
-            return None;
+        let this = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        let probe = || async {
+            let version = self.version().await.ok_or(Failed::Lost)?;
+            if version >= this {
+                return Ok(None);
+            }
+            let token = (self.token)().map_err(|_| Failed::Connect)?;
+            let (status, _) = self.send(&feed_request(), &token, None).await?;
+            Ok::<_, Failed>(matches!(status, 404 | 426).then_some(version))
+        };
+        // A feed 404 can restart the screen only once. Give its replacement
+        // another try even if the first connection stays open without a reply.
+        if self.restarted
+            && let Ok(Ok(old)) = tokio::time::timeout(SOON, probe()).await
+        {
+            return old;
         }
-        let token = (self.token)().ok()?;
-        let (status, _) = self.send(&feed_request(), &token, None).await.ok()?;
-        matches!(status, 404 | 426).then_some(version)
+        probe().await.ok().flatten()
     }
 
     async fn version(&self) -> Option<Version> {
@@ -209,8 +220,7 @@ type Start = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 #[derive(Clone)]
 struct Daemon {
     at: DaemonEndpoint,
-    /// The person's token, read for each connection: the first start of the daemon
-    /// writes it.
+    /// The daemon replaces the person's token at every start.
     token: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     start: Option<Start>,
     restarted: bool,
@@ -444,7 +454,7 @@ impl Daemon {
             .map_err(|_| UNSURE)?
     }
 
-    /// A refusal is an answer. Only a broken connection can lead to another attempt.
+    /// Once authenticated, a refusal is an answer.
     async fn post(&self, target: &str, token: &str, json: &[u8]) -> Result<HomeReply, Failed> {
         let (status, body) = self.send(target, token, Some(json)).await?;
         if status != 200 {
@@ -461,8 +471,26 @@ impl Daemon {
         serde_json::from_slice(&reply).map_err(|_| Failed::Lost)
     }
 
-    /// Sends one request and reads the response's head.
+    /// A restarting daemon can accept a connection before it replaces the local token.
+    /// It checks the token before acting, so a 401 is safe to retry once.
     async fn send(
+        &self,
+        target: &str,
+        token: &str,
+        json: Option<&[u8]>,
+    ) -> Result<Response, Failed> {
+        let response = self.send_once(target, token, json).await?;
+        if response.0 == 401
+            && let Ok(fresh) = (self.token)()
+        {
+            drop(response);
+            return self.send_once(target, &fresh, json).await;
+        }
+        Ok(response)
+    }
+
+    /// Sends one request and reads the response's head.
+    async fn send_once(
         &self,
         target: &str,
         token: &str,
@@ -496,18 +524,22 @@ impl Daemon {
         let mut head = (&mut socket).take(32 * 1024);
         let mut line = String::new();
         head.read_line(&mut line).await.map_err(|_| Failed::Lost)?;
-        let status = line
-            .split_ascii_whitespace()
-            .nth(1)
-            .and_then(|status| status.parse().ok())
+        // Only an HTTP status can authorize another attempt at a key action.
+        let mut parts = line.split_ascii_whitespace();
+        if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+            return Err(Failed::Lost);
+        }
+        let status = parts
+            .next()
+            .and_then(|code| hyper::StatusCode::from_bytes(code.as_bytes()).ok())
             .ok_or(Failed::Lost)?;
         loop {
             line.clear();
             if head.read_line(&mut line).await.map_err(|_| Failed::Lost)? == 0 {
                 return Err(Failed::Lost);
             }
-            if line.trim_end().is_empty() {
-                return Ok((status, socket));
+            if matches!(line.as_str(), "\r\n" | "\n") {
+                return Ok((status.as_u16(), socket));
             }
         }
     }

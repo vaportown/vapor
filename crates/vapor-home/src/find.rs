@@ -3,12 +3,11 @@
 
 //! The chapters that a search reads, and lines that show which letters it found.
 
-use crate::view::{Piece, Tone};
+use crate::view::{CellWidth, Piece, Tone};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 use vapor_core::find::{Found, How, Query, Text};
 use vapor_proto::home::{Chapter, Session};
 
@@ -131,10 +130,14 @@ impl Marked {
         // more when little follows.
         let (before, rest) = self.text.split_at(first.start);
         let space = (room / 3).max(room.saturating_sub(rest.width() + 1));
+        let mut used = 0;
         before
             .split_word_bound_indices()
             .rev()
-            .take_while(|(at, _)| before[*at..].width() <= space)
+            .take_while(|(_, word)| {
+                used += word.width();
+                used <= space
+            })
             .filter(|(_, word)| !word.trim().is_empty())
             .last()
             .map_or(first.start, |(at, _)| at)
@@ -145,28 +148,36 @@ impl Marked {
 fn wrapped(text: &str, width: usize) -> Vec<Range<usize>> {
     let mut rows: Vec<Range<usize>> = Vec::new();
     let mut at = 0;
+    let mut used = 0;
     for run in text.split_inclusive(char::is_whitespace) {
         let word = at..at + run.trim_end().len();
         at += run.len();
         if word.is_empty() {
             continue;
         }
+        let cells = text[word.clone()].width();
+        if cells <= width {
+            if let Some(row) = rows.last_mut() {
+                let more = text[row.end..word.start].width() + cells;
+                if used + more <= width {
+                    row.end = word.end;
+                    used += more;
+                    continue;
+                }
+            }
+            rows.push(word);
+            used = cells;
+            continue;
+        }
         // A word that no row can hold starts where the last one ended, and breaks.
-        let long = text[word.clone()].width() > width;
-        match rows.last_mut() {
-            Some(row) if long || text[row.start..word.end].width() <= width => row.end = word.end,
-            _ => rows.push(word),
+        let mut start = rows.pop().map_or(word.start, |row| row.start);
+        while let Some(cut) = fits(&text[start..word.end], width) {
+            rows.push(start..start + cut);
+            let rest = &text[start + cut..word.end];
+            start = word.end - rest.trim_start().len();
         }
-        while let Some(row) = rows.pop() {
-            let Some(cut) = fits(&text[row.clone()], width) else {
-                rows.push(row);
-                break;
-            };
-            let rest = &text[row.start + cut..row.end];
-            let next = row.end - rest.trim_start().len();
-            rows.push(row.start..row.start + cut);
-            rows.push(next..row.end);
-        }
+        used = text[start..word.end].width();
+        rows.push(start..word.end);
     }
     rows
 }
@@ -267,6 +278,20 @@ mod tests {
                 prop_assert!(letters == 1 || row.width() <= width, "{:?}", row);
             }
         }
+    }
+
+    #[test]
+    fn the_words_before_a_match_take_the_same_cells_when_wrapped() {
+        let before = "لا ".repeat(50);
+        let mut line = Marked::default().plain(&before).plain("end");
+        line.marks.push(before.len()..line.text.len());
+        assert_eq!(
+            &line.text[line.start(100)..],
+            format!("{}end", "لا ".repeat(32))
+        );
+        let rows = wrapped(&before, 5);
+        assert_eq!(rows.len(), 25);
+        assert!(rows.into_iter().all(|row| &before[row] == "لا لا"));
     }
 
     #[test]

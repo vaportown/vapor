@@ -105,6 +105,13 @@ pub(crate) fn ended(task: &TaskRecord) -> Option<Ended> {
     })
 }
 
+/// The pane of a session that went away with Rex. After its restart, Rex shows a shell there.
+/// The pane of a client that never started says why, so it isn't one of these.
+pub(crate) fn lost_pane(task: &TaskRecord) -> Option<&str> {
+    let lost = task.session_id.is_some() && ended(task) == Some(Ended::Lost);
+    task.rex_block.as_deref().filter(|_| lost)
+}
+
 /// Whether this daemon opened the session's pane. The wrapper in it runs on this machine then.
 pub(crate) fn opened_here(task: &TaskRecord) -> bool {
     [ONE_CLIENT, OPENING]
