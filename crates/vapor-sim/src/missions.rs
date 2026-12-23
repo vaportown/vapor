@@ -8,7 +8,7 @@
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vapor_core::missions::{
     Do, Doing, Folder, How, Login, Manager, Outcome, Pane, Room, Seen, SeenSession, Stage, Step,
     Tell, View, group,
@@ -88,6 +88,8 @@ struct Week {
     /// A program that starts asks whether it may. Without this, two of them could run.
     gate: bool,
     counts: BTreeMap<&'static str, u32>,
+    /// The last things that happened, when a week that failed runs again.
+    trace: Option<VecDeque<String>>,
 }
 
 impl Session {
@@ -192,6 +194,7 @@ impl Week {
             faults: true,
             gate,
             counts: BTreeMap::new(),
+            trace: None,
         };
         // The last two share a folder without git, and one of them has a schedule.
         for n in 0..4 {
@@ -255,6 +258,16 @@ impl Week {
 
     fn count(&mut self, what: &'static str) {
         *self.counts.entry(what).or_default() += 1;
+        self.note(|| what.into());
+    }
+
+    fn note(&mut self, what: impl FnOnce() -> String) {
+        if let Some(trace) = &mut self.trace {
+            if trace.len() == 100 {
+                trace.pop_front();
+            }
+            trace.push_back(format!("{} {}", clock(self.now), what()));
+        }
     }
 
     // ---- Time ----
@@ -262,13 +275,14 @@ impl Week {
     fn run(&mut self, days: u64) -> Result<(), String> {
         let end = self.now + days * DAY;
         while self.now < end {
-            let before = self.now;
-            self.now = self.next_time();
+            // While the computer sleeps, nobody waits.
+            let since = self.next_time() - self.now;
+            self.now += since;
             self.happens()?;
             if self.now >= self.daemon {
                 self.thinks()?;
                 if self.keeps()? {
-                    self.check(self.now - before)?;
+                    self.check(since)?;
                 }
             }
         }
@@ -676,6 +690,14 @@ impl Week {
     /// Stores a step as the database does, and lets only the turn in the record run.
     fn store(&mut self, i: usize, step: Step) -> Result<(), String> {
         let (now, long) = (self.now, self.within(5, 600));
+        self.note(|| {
+            let lines: Vec<_> = step.lines.iter().map(|l| &l.text).collect();
+            let (next, turn) = (step.check_at.map(clock), &step.manager.turn);
+            format!(
+                "m-{i} {:?}, next {next:?}, {lines:?}, {turn:?}",
+                step.status
+            )
+        });
         let mission = &mut self.missions[i];
         let (manager, lost) = Manager::read(&step.manager.json(), 0);
         if lost.is_some() || manager != step.manager {
@@ -732,6 +754,7 @@ impl Week {
     /// Asks Rex. Nothing comes back when Vapor has nothing to note, or has to ask again.
     fn carries_out(&mut self, i: usize, what: Do) -> Option<(String, Pane)> {
         let now = self.now;
+        self.note(|| format!("m-{i} {what:?}"));
         match what {
             Do::Open { key, session, .. } => self.opens(i, key, session, false),
             Do::OpenChat { key, session } => self.opens(i, key, session, true),
@@ -1002,16 +1025,20 @@ fn tell(worker: &str) -> Act {
     }
 }
 
+fn clock(at: Secs) -> String {
+    let at = at.saturating_sub(T0);
+    let (hour, minute) = (at % DAY / HOUR, at % HOUR / MINUTE);
+    format!("day {} {hour:02}:{minute:02}:{:02}", at / DAY, at % MINUTE)
+}
+
 /// A week with trouble, and three days without. Returns how often everything happened.
-fn week(seed: u64, gate: bool) -> Result<BTreeMap<&'static str, u32>, String> {
+fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeMap<&'static str, u32>, String> {
     let mut week = Week::new(seed, gate);
+    week.trace = trace.then(VecDeque::new);
     let say = |week: &Week, why| {
-        let hours = (week.now - T0) / HOUR;
-        format!(
-            "seed {seed}, day {}, hour {}: {why}",
-            hours / 24,
-            hours % 24
-        )
+        let before = week.trace.iter().flatten();
+        let before: String = before.map(|line| format!("error: {line}\n")).collect();
+        format!("{before}error: seed {seed}, {}: {why}", clock(week.now))
     };
     week.run(7).map_err(|why| say(&week, why))?;
     week.faults = false;
@@ -1025,20 +1052,34 @@ fn week(seed: u64, gate: bool) -> Result<BTreeMap<&'static str, u32>, String> {
 #[test]
 fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
     let seeds: Vec<u64> = (0..48).collect();
+    let began = std::time::Instant::now();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let weeks: Vec<_> = std::thread::scope(|scope| {
-        let part = seeds.len().div_ceil(threads);
-        let run = |part: &[u64]| part.iter().map(|s| week(*s, true)).collect::<Vec<_>>();
-        let parts = seeds.chunks(part);
-        let threads: Vec<_> = parts.map(|part| scope.spawn(move || run(part))).collect();
+        let run = |s: &u64| (*s, week(*s, true, false));
+        let parts = seeds.chunks(seeds.len().div_ceil(threads));
+        let threads: Vec<_> = parts
+            .map(|part| scope.spawn(move || part.iter().map(run).collect::<Vec<_>>()))
+            .collect();
         let weeks = threads.into_iter().map(|t| t.join().expect("a week"));
         weeks.flatten().collect()
     });
     let mut counts = BTreeMap::new();
-    for week in weeks {
-        for (what, often) in week.unwrap_or_else(|why| panic!("{why}")) {
-            *counts.entry(what).or_insert(0) += often;
+    let mut failed = Vec::new();
+    for (seed, week) in weeks {
+        match week {
+            Ok(week) => {
+                for (what, often) in week {
+                    *counts.entry(what).or_insert(0) += often;
+                }
+            }
+            Err(why) => failed.push((seed, why)),
         }
+    }
+    if let Some((seed, _)) = failed.first() {
+        let again = week(*seed, true, true).expect_err("the same failure");
+        let all: Vec<_> = failed.iter().map(|(_, why)| why.as_str()).collect();
+        let took = began.elapsed();
+        panic!("\n{}\nerror: {took:?}\n{again}", all.join("\n"));
     }
     println!("{counts:#?}");
     let expected = [
@@ -1069,6 +1110,6 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
 /// program. The simulated weeks have such panes, and notice it.
 #[test]
 fn the_week_notices_a_program_that_starts_twice() {
-    let twice = |seed| week(seed, false).is_err_and(|why| why.contains("two programs run"));
+    let twice = |seed| week(seed, false, false).is_err_and(|why| why.contains("two programs run"));
     assert!((0..20).any(twice));
 }
