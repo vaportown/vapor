@@ -324,7 +324,7 @@ fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
         .store()
         .hold_account(&id, "OAuth audit".into())
         .unwrap();
-    fs::write(&browser, "").unwrap();
+    fs::write(&browser, "\n").unwrap();
     pane.until(|text| {
         text.contains("still on hold") && text.contains("vapor harness unhold claude:ann-example")
     });
@@ -346,7 +346,7 @@ fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     let mut pane = daemon.pane.lock().unwrap().take().unwrap();
     pane.until(|text| text.contains("claude.ai is open in that browser"));
     // 2. The sign-in on Claude's own page.
-    fs::write(&browser, "").unwrap();
+    fs::write(&browser, "\n").unwrap();
     pane.until(|text| text.contains("ann@example.com"));
     assert!(pane.child.wait().unwrap().success());
     // 3. The prompt.
@@ -464,14 +464,12 @@ fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
         assert_eq!(daemon.restarts(), 0);
         if enter {
             first.press("\r");
+            second.until(|text| text.contains("Add a harness"));
         } else {
             drop(second);
             fs::remove_file(busy).unwrap();
         }
         first.until(|text| text.contains("Add a harness"));
-        if enter {
-            second.until(|text| text.contains("Add a harness"));
-        }
         assert_eq!(daemon.restarts(), 1);
     }
 }
