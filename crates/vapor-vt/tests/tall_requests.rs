@@ -430,47 +430,69 @@ fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
     }
 }
 
-/// An emoji takes two columns on a terminal, and a mark takes none. What the client draws
-/// after one can stand in another place there than Vapor believes.
+/// A client corrects the last digit of a command, by the column that it counted.
+fn corrected(provider: ProviderKind, text: &str, columns: usize) -> (VtScreen, Vec<String>, usize) {
+    let command = format!("echo {text} item 2");
+    let rows = Dialog::about(provider, &[&command], 80).rows;
+    let mut screen = VtScreen::new(24, 80, 0);
+    screen.feed(rows.join("\r\n").as_bytes());
+    let request = read_approval_request(provider, &screen).expect("a request");
+    assert_eq!(request.summary, command, "{provider:?}");
+    let at = rows.iter().position(|row| row.contains(text)).unwrap();
+    let digit = rows[at].chars().count() - text.chars().count() + columns;
+    screen.feed(format!("\x1b[{};{digit}H3", at + 1).as_bytes());
+    (screen, rows, at)
+}
+
+/// Every client counts two columns for an emoji and none for a mark, and so does Vapor.
+#[test]
+fn a_request_with_wide_characters_and_marks_reads_as_the_client_drew_it() {
+    for provider in PROVIDERS {
+        for (text, columns) in [
+            ("🥱", 2),
+            ("日本", 4),
+            ("e\u{301}", 1),
+            ("❤\u{fe0f}", 2),
+            ("👍🏽", 2),
+        ] {
+            let (screen, ..) = corrected(provider, text, columns);
+            let request = read_approval_request(provider, &screen).unwrap();
+            assert_eq!(request.summary, format!("echo {text} item 3"));
+            assert!(request.once_choice().is_some(), "{provider:?}: {text:?}");
+            assert!(request.shown.is_some(), "{provider:?}: {text:?}");
+        }
+    }
+}
+
+/// Some programs don't know the newest emoji, and count its columns in another way. What the
+/// client draws after it can stand in another place than Vapor believes.
 // [queue.unsure]
 #[test]
-fn a_request_with_a_character_of_another_width_waits_for_the_person() {
-    let certain = |request: &ApprovalRequest| request.once_choice().is_some();
+fn a_request_with_a_character_of_a_disputed_width_waits_for_the_person() {
+    let certain = |provider, screen: &VtScreen| {
+        let request = read_approval_request(provider, screen).expect("a request");
+        assert_eq!(request.part, None);
+        request.once_choice().is_some() && request.shown.is_some()
+    };
     for provider in PROVIDERS {
-        let read = |screen: &VtScreen| read_approval_request(provider, screen).expect("a request");
-        for (text, width) in [("🥱", 2), ("日本", 4), ("e\u{301}", 1), ("❤\u{fe0f}", 2)] {
-            let command = format!("echo {text} item 2");
-            let mut rows = Dialog::about(provider, &[&command], 80).rows;
-            let mut screen = VtScreen::new(24, 80, 0);
-            screen.feed(rows.join("\r\n").as_bytes());
-            assert_eq!(read(&screen).summary, command, "{provider:?}");
-            assert!(!certain(&read(&screen)), "{provider:?}: {text:?}");
-            // The client corrects the last digit, so a terminal shows "item 3".
-            let at = rows.iter().position(|row| row.contains(text)).unwrap();
-            let digit = rows[at].chars().count() - text.chars().count() + width;
-            screen.feed(format!("\x1b[{};{digit}H3", at + 1).as_bytes());
-            let request = read(&screen);
-            let right = request.summary == format!("echo {text} item 3");
-            assert_eq!(right, text.chars().count() == width, "{text:?}");
-            assert!(!certain(&request) && request.shown.is_none(), "{text:?}");
-            assert_eq!(request.part, None);
+        for (text, columns) in [("🫩", 2), ("क", 1)] {
+            let (mut screen, mut rows, at) = corrected(provider, text, columns);
+            assert!(!certain(provider, &screen), "{provider:?}: {text:?}");
             // Such characters above the dialog say nothing about it, and neither does a row
             // that was drawn anew from its start.
             rows[at] = rows[at].replace(text, "✓ → … · “a”");
             screen.feed(b"\x1b[2J\x1b[H");
             screen.feed(format!("{text} Done\r\n\r\n{text}\r\x1b[K").as_bytes());
             screen.feed(rows.join("\r\n").as_bytes());
-            assert!(certain(&read(&screen)), "{provider:?}: {text:?}");
+            assert!(certain(provider, &screen), "{provider:?}: {text:?}");
         }
     }
     // The title of a session can stand in the last row.
     let mut rows = Dialog::about(ClaudeCode, &["echo item 2"], 80).rows;
-    rows.push(format!("{} 🥱 Dinner ─", "─".repeat(68)));
+    rows.push(format!("{} 🫩 Dinner ─", "─".repeat(68)));
     let mut screen = VtScreen::new(24, 80, 0);
     screen.feed(rows.join("\r\n").as_bytes());
-    assert!(certain(
-        &read_approval_request(ClaudeCode, &screen).unwrap()
-    ));
+    assert!(certain(ClaudeCode, &screen));
 }
 
 /// Each recorded request, with an emoji in one of the rows that is replaced at once by what
@@ -488,7 +510,7 @@ fn a_recorded_request_is_certain_while_no_row_of_it_had_such_a_character() {
         for (at, row) in screen.visible_lines().iter().enumerate() {
             let first = row.chars().next().unwrap_or(' ');
             let mut again = screen.clone();
-            again.feed(format!("\x1b[{};1H🥱\r{first}", at + 1).as_bytes());
+            again.feed(format!("\x1b[{};1H🫩\r{first}", at + 1).as_bytes());
             assert_eq!(again.grid(), screen.grid());
             let request = read_approval_request(provider, &again).expect(name);
             if request == whole {

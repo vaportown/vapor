@@ -27,7 +27,7 @@ Vapor waits for approval only when GitHub requires it. If a reviewer requests ch
 
 Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
 
-Each session registers for itself. You can join another session’s watch with `vapor land --no-merge <url>` without changing its merge request. If two sessions request a merge of the same pull request, both get the result. A mission session can request a merge when you or the project ask for one, including in the mission brief. Vapor records the request in the mission log.
+Each session registers for itself. You can join another session’s watch with `vapor land --no-merge <url>` without changing its merge request. If two sessions request a merge of the same pull request, both get the result. A mission session can request a merge when you or the project ask for one, including in the mission brief. Vapor records the request in the mission log. While a mission is [paused or at its limit](missions.md#see-what-a-mission-used), the result waits for its workers and arrives when the mission goes on.
 
 Use `vapor land --cancel` to stop watching in this session. Other callers keep their watches and merge requests. If GitHub’s merge queue already has the pull request, take it out of the queue on GitHub to stop the merge. Vapor keeps watching until GitHub merges it or drops it from the queue. To cancel for everyone, run `vapor land --cancel <url>` from your own shell outside the session. Cancelling cannot undo a completed merge.
 

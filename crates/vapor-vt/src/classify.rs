@@ -389,7 +389,7 @@ fn prompt_echo_inner(
             let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
             (
                 &lines[top + 1..bottom],
-                lines[bottom].trim_end().chars().count(),
+                crate::rows::text_width(lines[bottom].trim_end()),
                 &['❯', '>'],
             )
         }
@@ -481,12 +481,7 @@ fn prompt_rows(
     }
     // An arbitrary prefix can be a different message, even when long. For
     // clients that clip a paste, the last draft row must run to the edge.
-    let used: usize = rows
-        .last()?
-        .trim_end()
-        .chars()
-        .map(crate::rows::display_width)
-        .sum();
+    let used = crate::rows::text_width(rows.last()?.trim_end());
     Some(PromptProgress {
         visible,
         echo: (visible >= 24 && used >= width).then_some(PromptEcho::AtEdge),
@@ -665,34 +660,27 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
 /// only marks when the person could have responded, never a reason to switch.
 #[must_use]
 pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {
-    let Some((start, _)) = screen
-        .grid()
+    let lines = screen.visible_lines();
+    let Some((start, _)) = lines
         .iter()
         .enumerate()
         .rev()
-        .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
+        .skip_while(|(_, row)| row.is_empty())
         .take(32)
         .find(|(_, row)| {
-            if row.first() != Some(&'⚠') {
-                return false;
-            }
-            let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
-            antigravity_screen::limit_openings().any(|prefix| {
-                text.iter()
-                    .copied()
-                    .map(crate::rows::norm_char)
-                    .zip(prefix.chars().map(crate::rows::norm_char))
-                    .all(|(cell, expected)| cell == expected)
-            })
+            row.starts_with('⚠')
+                && antigravity_screen::limit_openings().any(|prefix| {
+                    let expected = prefix.chars().map(crate::rows::norm_char);
+                    let mut both = row.chars().map(crate::rows::norm_char).zip(expected);
+                    both.all(|(ch, expected)| ch == expected)
+                })
         })
     else {
         return false;
     };
     // A completed refusal can stay above the next draft or working footer.
     // Its ID precedes a new partial notice, so search only below the marker.
-    previous.is_none_or(|id| {
-        antigravity_screen::quota_id(&screen.visible_lines()[start..]).as_deref() != Some(id)
-    })
+    previous.is_none_or(|id| antigravity_screen::quota_id(&lines[start..]).as_deref() != Some(id))
 }
 
 /// The validated refusal identity survives a redraw or a rewrapped ID.
