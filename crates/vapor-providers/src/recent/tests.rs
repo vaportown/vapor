@@ -704,10 +704,12 @@ fn the_first_request_is_the_first_that_the_person_typed() {
     for client in CLIENTS {
         let bench = Bench::new(client);
         assert_eq!(bench.record.first_request(), None);
+        assert!(!bench.record.is_used());
         bench.add(&lines(&rows(client, &bench.home)));
         bench.add(&lines(&rows(client, &bench.home)));
         let first = bench.record.first_request();
         assert_eq!(first.as_deref(), Some("Fix the parser"), "{client:?}");
+        assert!(bench.record.is_used());
     }
     let bench = Bench::new(ProviderKind::Claude);
     bench.add(b"{half a row\n");
@@ -721,7 +723,13 @@ fn the_first_request_is_the_first_that_the_person_typed() {
         bench.add(&lines(&[first]));
         bench.add(&lines(&rows(client, &bench.home)));
         assert_eq!(bench.record.first_request(), None, "{client:?}");
+        assert!(bench.record.is_used(), "{client:?}");
     }
+    // A request with a large picture is too long to read.
+    let bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[asks(&"x".repeat(LINE as usize))]));
+    assert_eq!(bench.record.first_request(), None);
+    assert!(bench.record.is_used());
 }
 
 #[test]
