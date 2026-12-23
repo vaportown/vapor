@@ -8,6 +8,7 @@
 
 use crate::http::Peer;
 use crate::state::DaemonState;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -54,30 +55,26 @@ pub(super) struct Eyes {
     state: DaemonState,
     look: watch::Receiver<Vec<String>>,
     seen: HashMap<String, Seen>,
-    /// The sessions that have their turn, and when it began.
+    /// The sessions that have their turn. The last one goes first.
     turn: Vec<String>,
-    began: Instant,
     /// When the next turn begins.
     next: Instant,
 }
 
 impl Eyes {
     pub(super) fn new(state: &DaemonState, screen: Option<Peer>) -> Self {
-        let now = Instant::now();
         Self {
             state: state.clone(),
             look: state.home_signal().looks.open(screen),
             seen: HashMap::new(),
             turn: Vec::new(),
-            began: now,
-            next: now,
+            next: Instant::now(),
         }
     }
 
     /// Waits until a session has its turn. One that comes into view has it at once, and then
     /// twice a second. While nothing is in view, this waits.
     pub(super) async fn due(&mut self) {
-        let mut now = Instant::now();
         while self.turn.is_empty() || self.look.has_changed().unwrap_or(false) {
             let idle = self.look.borrow().is_empty();
             tokio::select! {
@@ -88,37 +85,36 @@ impl Eyes {
                 },
                 () = tokio::time::sleep_until(self.next), if !idle => {}
             }
-            now = Instant::now();
-            if now >= self.next {
-                self.next = now + PACE;
-            }
+            let now = Instant::now();
             let look = self.look.borrow_and_update();
             self.seen.retain(|id, _| look.contains(id));
-            let rests = |id: &&String| {
-                let seen = self.seen.get(*id);
-                seen.is_some_and(|seen| now < seen.last + PACE)
-            };
+            let last = |id: &String| self.seen.get(id).map(|seen| seen.last);
+            let rests = |id: &&String| last(id).is_some_and(|last| now < last + PACE);
             self.turn = look.iter().filter(|id| !rests(id)).cloned().collect();
+            // One without words goes first, and then the one that waited longest.
+            self.turn.sort_by_key(|id| Reverse(last(id)));
         }
-        self.began = now;
     }
 
     /// Reads the sessions that have their turn, or some of them, and says what is new.
     pub(super) async fn news(&mut self) -> Vec<Recent> {
-        let (state, now) = (self.state.clone(), self.began);
+        let state = self.state.clone();
         let mut seen = std::mem::take(&mut self.seen);
         let mut turn = std::mem::take(&mut self.turn);
         let read = crate::blocking::run(move || {
-            let (start, mut news) = (std::time::Instant::now(), Vec::new());
+            let (start, mut news) = (Instant::now(), Vec::new());
             while start.elapsed() < LONG
                 && let Some(id) = turn.pop()
             {
-                let session = seen.entry(id.clone()).or_insert_with(|| Seen::new(now));
-                news.extend(session.read(&state, id, now));
+                let session = seen.entry(id.clone()).or_insert_with(Seen::new);
+                news.extend(session.read(&state, id));
             }
             (seen, turn, news)
         });
-        let Ok((seen, turn, news)) = read.await else {
+        let read = read.await;
+        // On a busy machine a turn can take longer than the pause after it.
+        self.next = Instant::now() + PACE;
+        let Ok((seen, turn, news)) = read else {
             return Vec::new();
         };
         (self.seen, self.turn) = (seen, turn);
@@ -175,14 +171,15 @@ struct Seen {
     /// one, until the new one has words.
     records: Vec<(Place, Record)>,
     seq: u64,
-    /// When it had its last turn.
+    /// When it was read last.
     last: Instant,
     /// When to look again for a record that wasn't there.
     again: Instant,
 }
 
 impl Seen {
-    fn new(now: Instant) -> Self {
+    fn new() -> Self {
+        let now = Instant::now();
         Self {
             records: Vec::new(),
             seq: 0,
@@ -191,14 +188,14 @@ impl Seen {
         }
     }
 
-    fn read(&mut self, state: &DaemonState, session: String, now: Instant) -> Option<Recent> {
-        self.last = now;
+    fn read(&mut self, state: &DaemonState, session: String) -> Option<Recent> {
+        self.last = Instant::now();
         let place = Place::of(&state.get_task(&session)?);
         let moved = |place: &Place| self.records.last().is_none_or(|(at, _)| at != place);
         if let Some(place) = place.filter(moved)
-            && now >= self.again
+            && self.last >= self.again
         {
-            self.again = now + MISSING;
+            self.again = self.last + MISSING;
             if let Some(record) = place.find(state) {
                 self.records.truncate(1);
                 self.records.push((place, record));
