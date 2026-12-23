@@ -448,17 +448,17 @@ async fn a_chosen_login_starts_the_model_itself_or_says_why_not() {
         (
             "claude:full",
             Refusal::UsedUp,
-            "claude:full has no room for Opus.",
+            "Claude full has no room for Opus.",
         ),
         (
             "claude:out",
             Refusal::SignedOut,
-            "claude:out is signed out.",
+            "Claude out is signed out.",
         ),
         (
             "claude:older",
             Refusal::SignedOut,
-            "claude:older doesn't offer Opus.",
+            "Claude older doesn't offer Opus.",
         ),
         ("claude:gone", Refusal::Gone, "That login is gone."),
     ] {
