@@ -2949,6 +2949,7 @@ mod tests {
         assert!(!a.engaged());
     }
 
+    // [approvals.judge]
     #[test]
     fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
         let start = Instant::now();
