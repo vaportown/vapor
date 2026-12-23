@@ -248,7 +248,13 @@ pub(crate) fn content(
     }
 }
 
-fn notify(state: &DaemonState, id: &AccountId, label: &str, expires_at: u64, reason: Option<&str>) {
+pub(crate) fn notify(
+    state: &DaemonState,
+    id: &AccountId,
+    label: &str,
+    expires_at: u64,
+    reason: Option<&str>,
+) {
     let now = DaemonState::now_secs();
     tell(state, &key(id), content(id, label, expires_at, now, reason));
 }
@@ -398,6 +404,16 @@ impl DaemonState {
         );
         match decision {
             Plan::Clear => {
+                // A signed-out client has no expiry to report. Keep the failed
+                // turn's request until a probe confirms the login is back.
+                if reading.is_none()
+                    && self.account(id).await.is_some_and(|account| {
+                        *vapor_core::lease::provider_readiness(&account)
+                            == vapor_proto::AccountReadiness::SignedOut
+                    })
+                {
+                    return;
+                }
                 lock(&notes.failed).remove(id);
                 lock(&notes.dismissed).remove(id);
                 clear(self, id);

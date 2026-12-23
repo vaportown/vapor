@@ -487,6 +487,32 @@ async fn a_session_whose_new_pane_never_starts_is_offered_again() {
     assert_eq!(keys.collect::<BTreeSet<_>>().len(), 4);
 }
 
+// [sessions.reopen] The wrapper in the new pane gives up before its client starts, for example
+// because its registration is refused or takes too long.
+#[tokio::test]
+async fn a_session_whose_wrapper_gives_up_is_offered_again() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose(&state, "one", "b-1", STARTED - 1);
+    let _rex = serve(&fake);
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    let item = needs::read(&state).remove(0);
+    assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
+    settled(&state).await;
+    assert!(actions::ended(&state.get_task("one").unwrap()).is_none());
+
+    state.task_launch_failed("one".into()).await.unwrap();
+    let restored = state.get_task("one").unwrap();
+    assert_eq!(actions::lost_pane(&restored), Some("b-1"));
+    assert!(!restored.facets.contains_key(RETRY));
+    look(&state).await;
+    let words = shown(&state);
+    assert_eq!(words.len(), 1, "nobody hears that it didn't open");
+    assert!(words[0].contains("It couldn't start."));
+    assert!(words[0].contains("Reopen it"));
+}
+
 // [sessions.reopen] The daemon restarts before the reply and cannot find the wrapper.
 #[tokio::test]
 async fn a_missing_wrapper_while_finishing_a_start_brings_the_item_back() {

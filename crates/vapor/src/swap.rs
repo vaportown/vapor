@@ -4186,7 +4186,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         park = None;
                         parked_transcript_failure = None;
                         limit = LimitLatch::default();
-                        if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                        if matches!(
+                            tracker.hold_kind(),
+                            Some(AttentionKind::Limit | AttentionKind::Auth)
+                        ) {
                             tracker.set_hold(None);
                         }
                     }
@@ -4236,7 +4239,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             park = None;
                             parked_transcript_failure = None;
                             suppressed_limit_epoch = None;
-                            if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                            if matches!(
+                                tracker.hold_kind(),
+                                Some(AttentionKind::Limit | AttentionKind::Auth)
+                            ) {
                                 tracker.set_hold(None);
                             }
                         }
@@ -4342,7 +4348,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     park = None;
                                     parked_transcript_failure = None;
                                     suppressed_limit_epoch = None;
-                                    if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                                    if matches!(
+                                        tracker.hold_kind(),
+                                        Some(AttentionKind::Limit | AttentionKind::Auth)
+                                    ) {
                                         tracker.set_hold(None);
                                     }
                                 }
@@ -4627,6 +4636,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
+            let sign_in_expired = transcript_limit
+                .as_ref()
+                .is_some_and(|failure| failure.kind == FailureKind::SignInExpired);
             let detected_limit: Option<(String, Option<String>)> = match screen_limit {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
@@ -5001,6 +5013,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     None => reset_tried_epoch != Some(screen_epoch),
                 };
                 if active.provider == ProviderKind::Codex
+                    && !sign_in_expired
                     && !advisory_only
                     && !limit.reported
                     && attempts.refusals == 0
@@ -5104,13 +5117,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && (action == stage::HandoffAction::Resume
                             || unknown_start && pending.is_none())
                     {
-                        self.own_wait.replace(Some(own_login::OwnWait::new(
+                        let mut wait = own_login::OwnWait::new(
                             &active.account,
                             refused_at,
                             screen_limit
                                 .and_then(|_| own_login::reset_time(&active.screen, refused_at)),
                             attempts.refusals,
-                        )));
+                        );
+                        if sign_in_expired {
+                            wait.require_sign_in();
+                        }
+                        self.own_wait.replace(Some(wait));
                     } else {
                         self.own_wait.take();
                     }
@@ -5420,7 +5437,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
                             .map_err(|e| format!("failed to write wait notice: {e}"))?;
-                        if attempts.refusals < 3 {
+                        if sign_in_expired {
+                            tracker.set_hold(Some(Status::needs_you(AttentionKind::Auth, reason)));
+                        } else if attempts.refusals < 3 {
                             tracker.set_hold(Some(Status::needs_you(
                                 AttentionKind::Limit,
                                 rotation_failed_headline(
@@ -9603,7 +9622,7 @@ impl FailureReader {
         }
     }
 
-    /// Reads an unresolved [`FailureKind::UsageLimit`] produced during this launch, excluding
+    /// Reads an unresolved login or usage refusal produced during this launch, excluding
     /// any failure already present in a resumed or copied conversation before this launch.
     fn read_fresh_usage_limit(&mut self, last_output: Instant) -> Option<TurnFailure> {
         let (failure, len) = self.read_with_len(last_output)?;
@@ -9611,7 +9630,7 @@ impl FailureReader {
     }
 
     fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {
-        if failure.kind != FailureKind::UsageLimit {
+        if failure.kind == FailureKind::Transient {
             return None;
         }
         // File modification time can change when a conversation is copied.
