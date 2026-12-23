@@ -10,26 +10,25 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use vapor_core::RemoveAccountError;
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
-    FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
-    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
-    TaskState,
+    ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
+    HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken, PoolEvent,
+    PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord, TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
-use crate::events_v2::HostRule;
+use crate::events_v2::{Guard, HostRule};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -93,11 +92,10 @@ fn parse_force_query(raw: Option<&str>) -> bool {
 /// Requires the local person and refuses requests originating in a wrapped session.
 pub(crate) fn local_person_refusal(
     state: &DaemonState,
-    guard: &crate::events_v2::Guard,
-    headers: &axum::http::HeaderMap,
+    guard: &Guard,
+    headers: &HeaderMap,
     peer: Option<Peer>,
-) -> Option<axum::response::Response> {
-    use axum::response::IntoResponse;
+) -> Option<Response> {
     match guard.authenticated_writer(headers) {
         Ok(crate::tokens::Writer::Person) => {}
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
@@ -195,18 +193,14 @@ fn scoped_router(
         )
         .merge(person_actions)
         .route("/v1/tasks", get(list_tasks))
-        .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
+        .route("/v1/tasks/{id}", get(get_task))
         .route(
             "/v1/tasks/{id}/attach",
             post(attach_task).layer(axum::Extension(rule)),
         )
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
-        .route("/v1/tasks/{id}/focus", post(focus_task))
-        .route("/v1/tasks/{id}/close", post(close_task))
-        .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
-        .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
@@ -222,7 +216,8 @@ fn scoped_router(
                 crate::prompt_history::routes()
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
-                    .merge(crate::state::rex_panes::routes()),
+                    .merge(crate::state::rex_panes::routes())
+                    .route("/v1/tasks/{id}/archive", post(archive_selected)),
                 state.clone(),
                 rule,
                 auth_token.clone(),
@@ -237,14 +232,10 @@ fn scoped_router(
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
-            .route(
-                "/v1/sessions/{id}/inbox",
-                get(crate::inbox::claim).delete(crate::inbox::reset),
-            )
-            .route(
-                "/v1/sessions/{id}/inbox/{message}",
-                post(crate::inbox::settle),
-            )
+            .merge(crate::inbox::routes(
+                state.clone(),
+                Guard::new(state.clone(), rule, auth_token.clone()),
+            ))
             // Native approval hooks, courteous session messaging, PR shepherding,
             // and landings sit behind the local page guard.
             .merge(crate::events_v2::guarded(
@@ -382,15 +373,23 @@ impl Peer {
     /// Looks first at the process that a request names. Without a name, the daemon has to
     /// search every process for the one behind a TCP connection, which takes long on a busy
     /// computer. Anyone can write a name, so it counts only for the holder of this connection.
-    pub(crate) fn named_by(self, headers: &axum::http::HeaderMap) -> Self {
-        let Self::Tcp { server, client } = self else {
-            return self;
-        };
+    pub(crate) fn named_by(self, headers: &HeaderMap) -> Self {
         headers
             .get(vapor_proto::home::PROCESS)
             .and_then(|id| id.to_str().ok()?.parse().ok())
-            .filter(|id| vapor_os::peer::owns_loopback_connection(*id, client, server))
+            .filter(|id| self.is(*id))
             .map_or(self, Self::Process)
+    }
+
+    /// Whether the process `id` holds this connection.
+    pub(crate) fn is(self, id: u32) -> bool {
+        match self {
+            Self::Tcp { server, client } => {
+                vapor_os::peer::owns_loopback_connection(id, client, server)
+            }
+            Self::Process(peer) => peer == id,
+            Self::Unknown => false,
+        }
     }
 }
 
@@ -1105,22 +1104,8 @@ async fn focus_pane(
     Path(id): Path<String>,
     axum::extract::Query(target): axum::extract::Query<FocusTarget>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    focus_selected(state, id, Some((&target.block, target.wrapper.as_deref()))).await
-}
-
-async fn focus_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    focus_selected(state, id, None).await
-}
-
-async fn focus_selected(
-    state: DaemonState,
-    id: String,
-    expected: Option<(&str, Option<&str>)>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    match state.focus_selected(&id, expected).await {
+    let expected = (&*target.block, target.wrapper.as_deref());
+    match state.focus_selected(&id, Some(expected)).await {
         Ok(Some(resp)) => Ok(Json(resp)),
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
         // Nothing failed: Rex shows the session a later request asked for.
@@ -1169,57 +1154,22 @@ fn task_control_error(err: crate::state::TaskControlError) -> (StatusCode, Strin
     }
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-struct CloseTaskQuery {
-    /// When the task last changed as the client saw it; a changed task is refused.
-    #[serde(default)]
-    updated_at: Option<u64>,
-}
-
-async fn close_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<CloseTaskQuery>,
-) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    let task = state
-        .close_task(&id, query.updated_at)
-        .await
-        .map_err(task_control_error)?;
-    task_reply(&state, &id, task)
-}
-
 async fn archive_selected(
     State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: crate::prompt_history::Origin,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(selected): Json<crate::state::archive::Selection>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    match state
-        .archive_selected(&id, selected)
-        .await
-        .map_err(task_control_error)?
-    {
-        Some(outcome) => Ok(Json(serde_json::json!({"outcome":outcome}))),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+) -> Response {
+    let peer = peer.map(|peer| peer.0.0);
+    if let Some(refused) = local_person_refusal(&state, &guard, &headers, peer) {
+        return refused;
     }
-}
-
-async fn stop_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    let task = state.stop_task(&id).await.map_err(task_control_error)?;
-    task_reply(&state, &id, task)
-}
-
-async fn dismiss_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-) -> Result<Json<DismissTaskResponse>, (StatusCode, String)> {
-    let dismissed = state.dismiss_task(&id).await.map_err(internal_error)?;
-    if dismissed {
-        Ok(Json(DismissTaskResponse { dismissed: true }))
-    } else {
-        Err((StatusCode::NOT_FOUND, format!("session '{id}' not found")))
+    match state.archive_selected(&id, selected).await {
+        Ok(Some(outcome)) => Json(serde_json::json!({"outcome":outcome})).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, format!("session '{id}' not found")).into_response(),
+        Err(err) => task_control_error(err).into_response(),
     }
 }
 
@@ -1364,39 +1314,6 @@ mod tests {
             claim_requester(Some("person"), true),
             ClaimRequester::Unattended
         );
-    }
-
-    /// A Rex that takes one key press.
-    struct OneKey;
-
-    impl crate::rex_client::RexClient for OneKey {
-        fn send_key(&self, _: &str, block: &str, key: &str) -> Result<(), String> {
-            assert_eq!((block, key), ("block:1", "escape"));
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn stopping_a_turn_preserves_the_browser_request_on_the_open_session() {
-        let state =
-            DaemonState::new(Default::default(), None, None).with_rex_client(Arc::new(OneKey));
-        state.browser_fixture(true).await;
-        let id = "session-wrapper";
-        let mut task = state.get_task(id).unwrap();
-        task.rex_block = Some("block:1".into());
-        task.state = TaskState::Working;
-        state.hold_tasks().upsert(task.clone());
-
-        let Json(list) = list_tasks(State(state.clone())).await;
-        assert_eq!(list[0].facets["vapor.browser"]["kind"], "handoff");
-        // Stop sends Escape. The page is waiting on the same person, so the
-        // next poll has no change to publish to a client applying this reply.
-        let Json(reply) = stop_task(State(state.clone()), Path(id.into()))
-            .await
-            .unwrap();
-        assert_eq!(reply, list[0]);
-        assert_eq!(state.get_task(id), Some(task));
-        assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
     }
 
     #[tokio::test]

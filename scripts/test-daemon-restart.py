@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Restart the daemon under a running session, once as an update does and once with a kill.
+"""Restart the daemon under a running session, once with a kill and once as an update does.
 
 Usage: test-daemon-restart.py <folder with vapor and vapord>
 The client in the session is a stand-in. Everything it needs is in a temporary folder.
@@ -22,8 +22,10 @@ import time
 programs = Path(sys.argv[1]).resolve(strict=True)
 IDLE = ("\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n"
         "  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts")
-# It repeats every line that it gets, and draws the screen of an idle or a working Codex.
+# It repeats every line that it gets, and draws the screen of an idle or a working Codex. A reading
+# of its usage gets no answer.
 CLIENT = """#!/bin/sh
+case "$*" in *app-server*) echo $PPID >> "$HOME/readings"; while read -r _; do :; done; exit ;; esac
 stty -echo
 screen=idle
 say() { echo "$1 from $$."; cat "$HOME/$screen"; }
@@ -49,24 +51,34 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "working").write_text(IDLE.replace("Done.", "Working (12s • esc to interrupt)"))
     (home / "bin/codex").write_text(CLIENT)
     (home / "bin/codex").chmod(0o755)
+    (home / "codex/auth.json").write_text('{"tokens": {"account_id": "work"}}')
+    (home / "readings").touch()
     env = dict(HOME=str(home), PATH=f"{programs}:{home}/bin:/usr/bin:/bin", TERM="xterm-256color",
                LANG="en_US.UTF-8", DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1",
                VAPOR_DAEMON_URL=f"unix://{address}")
+    command = [programs / "vapord", "--state", home / ".config/vapor/pool.json", "--probe-interval-secs", "600"]
     shown = bytearray()
     terminal = wrapper = daemon = None
 
-    def ask(method, path, body=None):
-        """What the daemon answers. Nothing while none runs."""
+    def send(method, path, body=None):
+        """Sends a request and returns its connection. Nothing while no daemon runs."""
         data = b"" if body is None else json.dumps(body).encode()
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(10)
-            try:
-                client.connect(address)
-            except (ConnectionRefusedError, FileNotFoundError):
-                return None
-            client.sendall(f"{method} {path} HTTP/1.1\r\nHost: vapor\r\nConnection: close\r\n"
+        connection = socket.socket(socket.AF_UNIX)
+        connection.settimeout(10)
+        try:
+            connection.connect(address)
+        except (ConnectionRefusedError, FileNotFoundError):
+            return connection.close()
+        connection.sendall(f"{method} {path} HTTP/1.1\r\nHost: vapor\r\nConnection: close\r\n"
                            f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
-            answer = b"".join(iter(lambda: client.recv(65536), b""))
+        return connection
+
+    def ask(method, path, body=None):
+        connection = send(method, path, body)
+        if not connection:
+            return None
+        with connection:
+            answer = b"".join(iter(lambda: connection.recv(65536), b""))
         head, _, body = answer.partition(b"\r\n\r\n")
         assert head.startswith(b"HTTP/1.1 200"), (path, answer)
         return json.loads(body)
@@ -82,10 +94,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 time.sleep(0.02)
         return value
 
-    def serve(socket_path=address):
-        return subprocess.Popen(
-            [programs / "vapord", "--socket", socket_path, "--state", home / ".config/vapor/pool.json",
-             "--probe-interval-secs", "0"], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    def serve():
+        return subprocess.Popen([*command, "--socket", address], env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log)
 
     def session():
         sessions = ask("GET", "/v1/tasks")
@@ -115,9 +126,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             known = {key: session()[key] for key in ("id", "session_id", "pid", "account_id")}
             assert known["pid"] == wrapper, known
 
-            for end in (signal.SIGTERM, signal.SIGKILL):
+            for end in (signal.SIGKILL, signal.SIGTERM):
+                # Neither a reading nor a request that waits for it keeps an update from going on.
+                waits = send("POST", "/v1/probe")
+                until("a reading", lambda: str(daemon.pid) in (home / "readings").read_text().split())
                 daemon.send_signal(end)
-                daemon.wait(20)
+                daemon.wait(10)
+                waits.close()
                 says("alone")
                 daemon = serve()
                 until("the next daemon", lambda: ask("GET", "/v1/health"))
@@ -130,15 +145,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 until("access", lambda: says("ask", r"ask \d+") == "ask 0")
 
             # The same database never gets a second daemon.
-            second = subprocess.run(
-                [programs / "vapord", "--socket", home / "second.sock", "--state", home / ".config/vapor/pool.json"],
-                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            second = subprocess.run([*command, "--socket", home / "second.sock"], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
             words = rf"vapord: Vapor \S+ already runs at unix://{address} as process {daemon.pid}\.\n"
             assert second.returncode == 1 and re.fullmatch(words, second.stderr), second
 
             os.write(terminal, b"quit\r")
             _, status = os.waitpid(wrapper, 0)
-            wrapper = None
+            wrapper = terminal = None
             assert os.waitstatus_to_exitcode(status) == 3, status
             until("the end of the session", lambda: ask("GET", "/v1/tasks") == [])
         finally:

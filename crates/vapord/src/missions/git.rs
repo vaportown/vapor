@@ -348,7 +348,8 @@ mod tests {
         ] {
             assert!(text.contains(words), "{words:?} is missing in:\n{text}");
         }
-        assert!(!text.contains("w2"), "{text}");
+        // The random name of the temporary folder is in the text too.
+        assert!(!text.contains("w2, "), "{text}");
     }
 
     #[test]

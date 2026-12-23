@@ -109,6 +109,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
         suites = [
             ("test-runtime-footprint.py", extracted),
             ("test-daemon-restart-guard.py", extracted / "vapor"),
+            ("test-daemon-restart.py", extracted),
             ("test-install.py", "scripts/install.sh", extracted / "vapord", extracted / "vapor"),
             ("test-chapter-reader.py", extracted),
             ("test-trail.py", extracted),

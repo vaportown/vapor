@@ -34,8 +34,12 @@ fn wrapper() -> Peer {
 
 /// Adds a session that this process wraps. Returns its record's ID.
 async fn session(state: &DaemonState, name: &str) -> String {
+    wrapped(state, name, std::process::id()).await
+}
+
+async fn wrapped(state: &DaemonState, name: &str, wrapper: u32) -> String {
     let task = state.adopt_session(AdoptSessionRequest {
-        pid: std::process::id(),
+        pid: wrapper,
         host_id: Some(state.host_id().clone()),
         session_id: SessionId(name.into()),
         account_id: AccountId("codex:work".into()),
@@ -279,6 +283,56 @@ async fn no_session_answers_or_offers_a_menu_for_another() {
     let (status, _) = post(&state, OUTSIDE, "person", ACT, &request).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(read(&state), []);
+}
+
+// A session that has no token of its own sends the person's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_persons_token_is_the_persons_only_outside_every_session() {
+    let state = state();
+    let own = session(&state, "s1").await;
+    let mut cat = std::process::Command::new("cat");
+    let mut other = cat.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    wrapped(&state, "s2", other.id()).await;
+    let (yes, no) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let mut asked = Vec::new();
+    for (peer, named, expected) in [
+        (wrapper(), Some("s1"), yes),
+        (wrapper(), Some("s2"), no),
+        (wrapper(), None, no),
+        (Peer::Unknown, Some("s1"), no),
+        (OUTSIDE, Some("s2"), yes),
+        (OUTSIDE, None, yes),
+    ] {
+        let id = format!("ask{}", asked.len());
+        let body = json!({"request_id": id, "title": "Go on?", "session": named});
+        let (status, reply) = post(&state, peer, "person", "/v2/notifications", &body).await;
+        assert_eq!(status, expected, "{peer:?} {named:?}");
+        asked.push(serde_json::from_slice::<serde_json::Value>(&reply).unwrap());
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    let question = &asked[0]["notification"];
+    assert_eq!(question["refs"]["session"], own.as_str());
+    let path = format!("/v2/notifications/{}", question["id"].as_str().unwrap());
+    for (verb, mut body) in [
+        ("acknowledge", json!({})),
+        ("snooze", json!({"seconds": 60})),
+        ("answer", json!({"action": "reply", "text": "Yes"})),
+        ("resolve", json!({})),
+    ] {
+        body["request_id"] = json!(verb);
+        let path = format!("{path}/{verb}");
+        for peer in [wrapper(), Peer::Unknown] {
+            let (status, _) = post(&state, peer, "person", &path, &body).await;
+            assert_eq!(status, no, "{verb} {peer:?}");
+        }
+        if verb != "answer" {
+            let (status, _) = post(&state, OUTSIDE, "person", &path, &body).await;
+            assert_eq!(status, yes, "{verb}");
+        }
+    }
 }
 
 #[tokio::test]
