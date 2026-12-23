@@ -73,6 +73,35 @@ pub(crate) struct Place {
     pub(crate) folder: Option<PathBuf>,
 }
 
+fn profiles(client: ProviderKind, home: &Path) -> PathBuf {
+    home.join(".config/vapor/profiles")
+        .join(import::provider_id_prefix(client))
+}
+
+/// Only a successful `Place::make` gives the caller the right to discard a login.
+/// Keep the directory open so a replacement cannot reuse its inode.
+pub(crate) struct Made {
+    place: Place,
+    directory: std::fs::File,
+}
+
+impl Made {
+    pub(crate) fn place(&self) -> &Place {
+        &self.place
+    }
+
+    pub(crate) fn current_folder(&self, home: &Path) -> Option<&Path> {
+        let folder = self.place.folder.as_deref()?;
+        let parent = profiles(self.place.client, &home.canonicalize().ok()?);
+        if folder.parent()?.canonicalize().ok()? != parent {
+            return None;
+        }
+        let original = private_file::directory_identity(&self.directory.metadata().ok()?)?;
+        let current = private_file::directory_identity(&folder.symlink_metadata().ok()?)?;
+        (current == original).then_some(folder)
+    }
+}
+
 /// Who is signed in at a place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reading {
@@ -142,22 +171,21 @@ impl Place {
 
     /// A private folder for one more login of `client`. The folder keeps its name: a rename
     /// would lose the login, because Claude Code stores it under a name made from the path.
-    pub(crate) fn make(client: ProviderKind, home: &Path) -> Result<Self, String> {
+    pub(crate) fn make(client: ProviderKind, home: &Path) -> Result<Made, String> {
         let failed = |e: std::io::Error| format!("Vapor couldn't make a folder for the login: {e}");
-        let parent = home
-            .join(".config/vapor/profiles")
-            .join(import::provider_id_prefix(client));
+        let parent = profiles(client, home);
         private_file::create_dir(&parent, true).map_err(failed)?;
         for number in 1..1000 {
             let folder = parent.join(number.to_string());
             match private_file::create_dir(&folder, false) {
                 Ok(()) => {
+                    let directory = std::fs::File::open(&folder).map_err(failed)?;
                     let place = Self {
                         client,
                         folder: Some(folder),
                     };
                     place.prepare().map_err(failed)?;
-                    return Ok(place);
+                    return Ok(Made { place, directory });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(failed(error)),

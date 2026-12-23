@@ -136,6 +136,7 @@ impl Bench {
             family,
             release: None,
             newest: None,
+            by_effort: Vec::new(),
             order: Vec::new(),
             efforts: Vec::new(),
             room,

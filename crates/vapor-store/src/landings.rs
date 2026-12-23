@@ -953,6 +953,21 @@ impl VaporStore {
         Ok(rows.first().and_then(|row| opt_u64(row, 0)))
     }
 
+    /// All running watches the old CLI could select by repository and number.
+    pub fn landing_urls_for_pr(
+        &self,
+        host: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Vec<String>, String> {
+        let rows = self.lock().conn.query(
+            "SELECT url FROM landings WHERE host = ?1 AND repo = ?2 COLLATE NOCASE
+             AND pr = ?3 AND next_poll IS NOT NULL",
+            &[host.into(), repo.into(), pr.into()],
+        )?;
+        Ok(rows.iter().map(|row| row.get_string(0)).collect())
+    }
+
     /// The landings of `host`, running or over, the newest first, at most `limit`.
     pub fn landings(&self, host: &str, limit: usize) -> Result<Vec<LandingRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

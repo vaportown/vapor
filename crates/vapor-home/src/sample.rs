@@ -830,6 +830,7 @@ fn models() -> Vec<ModelRow> {
                     family,
                     release: release(family),
                     newest: None,
+                    by_effort: Vec::new(),
                     order: order(family),
                     efforts: match (client, family) {
                         (Client::OpenCode, _) => Vec::new(),

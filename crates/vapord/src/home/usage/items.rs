@@ -58,7 +58,7 @@ fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
         items.extend(held(&db, login, changes.get(&login.id), now)?);
     }
     let told = open.iter().any(|row| row.key == EMPTY);
-    items.extend(empty(state, told, now));
+    items.extend(empty(state, &logins, told, now));
     for row in &open {
         if !items.iter().any(|item| item.key == row.key) {
             settle(state, &row.key);
@@ -124,13 +124,20 @@ fn least(week: Option<&QuotaWindow>, five_hour: Option<&QuotaWindow>, at: Secs) 
 
 /// Every session and mission waits for the same reset, so one item speaks for all of them. Once
 /// it is `told`, it stays until a login has room.
-fn empty(state: &DaemonState, told: bool, now: Secs) -> Option<Item> {
+fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -> Option<Item> {
     if !crate::missions::any_active(state) && !sessions::any_waits(state) {
         return None;
     }
     let Outlook::Empty { resets, to_claim } = read(state).outlook else {
         return None;
     };
+    // A manager can also run on a ready login whose first reading hasn't arrived.
+    if !matches!(
+        super::room_for_manager(logins, state.host_id(), &[], now),
+        super::ManagerRoom::Empty { .. }
+    ) {
+        return None;
+    }
     let until = resets.filter(|at| told || *at >= now + LONG)?;
     let sooner = match to_claim {
         0 => "add a login",
@@ -185,8 +192,8 @@ mod tests {
     use super::*;
     use crate::home::needs;
     use crate::home::sessions::tests::task;
+    use crate::home::usage::lock;
     use crate::home::usage::tests::login;
-    use crate::home::usage::{keep_reading, lock};
     use std::collections::BTreeMap;
     use std::time::Duration;
     use vapor_core::ranking::hold_readiness;
@@ -243,7 +250,11 @@ mod tests {
         let (now, id) = (DaemonState::now_secs(), login("codex:work", 0, 0).id);
         // It was full when it was put on hold, and has been read again since.
         let hold = async |at, read, usage| {
-            keep_reading(&state, &id, &week(at, 100, at + HOUR)).await;
+            state
+                .vapor_store()
+                .unwrap()
+                .keep_usage_reading(&id, &week(at, 100, at + HOUR), at)
+                .unwrap();
             let held = BTreeMap::from([(id.clone(), change(at))]);
             *lock(&state.usage_notes().changed) = Some(held);
             state
@@ -296,7 +307,7 @@ mod tests {
             let mut row = with(after);
             row.id.0 = format!("codex:{}", before.len());
             for usage in before {
-                db.keep_usage_reading(&row.id, usage).unwrap();
+                db.keep_usage_reading(&row.id, usage, now).unwrap();
             }
             row.readiness = readiness;
             let item = held(&db, &row, Some(&change(at)), now).unwrap();
@@ -330,6 +341,46 @@ mod tests {
         let ago = |hours| week(at - hours * HOUR, 40, now + 3 * DAY);
         let three = [ago(20), ago(10), five_hours];
         assert!(asks(&three, room(), hold("used up")).is_some());
+    }
+
+    // Finding 4. [missions.wait] [missions.reserve]
+    #[tokio::test]
+    async fn a_manager_can_work_while_sessions_wait_for_the_last_hour() {
+        let state = DaemonState::new(Default::default(), None, None);
+        // Opening the store restores mission activity from the empty database.
+        state.vapor_store().unwrap();
+        let now = DaemonState::now_secs();
+        state.mission_memory().note(true, 0);
+        let reset = now + 4 * HOUR;
+        let mut usage = week(now - 60, 95, reset);
+        usage.five_hour = Some(QuotaWindow {
+            used: BasisPoints::from_percent(20),
+            resets_at_secs: Some(reset),
+            window_secs: 5 * HOUR,
+        });
+        state.upsert_account(with(usage)).await.unwrap();
+        look(&state, now).unwrap();
+        assert!(texts(&state).is_empty());
+        let shown = read(&state);
+        assert_eq!(shown.logins[0].state, vapor_proto::home::LoginState::Kept);
+        assert_eq!(shown.logins[0].windows[0].left, 5);
+        assert!(
+            matches!(shown.outlook, Outlook::Depleted { resets: Some(at), .. }
+            if at == reset - HOUR)
+        );
+
+        state
+            .upsert_account(with(week(now, 100, reset)))
+            .await
+            .unwrap();
+        look(&state, now).unwrap();
+        assert!(texts(&state).iter().any(|s| s.contains("missions wait")));
+
+        let mut unread = login("codex:other", 0, 0);
+        unread.usage = None;
+        state.upsert_account(unread).await.unwrap();
+        look(&state, now).unwrap();
+        assert!(texts(&state).is_empty(), "a manager can use the new login");
     }
 
     // [missions.wait]

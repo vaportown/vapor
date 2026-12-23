@@ -442,6 +442,33 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
+// [sessions.reopen]
+#[tokio::test]
+async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = record(&state, "one".into(), session("one", "Check the build")).unwrap();
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task.clone());
+    let reply = open(&state, "one".into(), None).await.unwrap();
+    assert_eq!(
+        reply,
+        HomeReply::Draft {
+            prompt: task.prompt.clone(),
+            choice: Choice {
+                target: vapor_proto::home::Target::Model(Family::Fable),
+                effort: Some(Effort::High),
+                folder: Some("/".into())
+            },
+        }
+    );
+    let no = reopen_inner(&state, "one", "later", None, true)
+        .await
+        .unwrap_err();
+    assert!(no.1.contains("session changed"));
+    assert_eq!(state.get_task("one"), Some(task));
+}
+
 #[tokio::test]
 async fn a_client_without_its_conversation_begins_with_the_new_words() {
     let fake = FakeRex::new();

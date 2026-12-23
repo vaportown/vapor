@@ -103,6 +103,51 @@ fn answer(part: &mut Sessions, home: &Home, words: &str, found: &[(&str, &str)])
     assert_eq!(did, Did::Done);
 }
 
+// [screen.way-back]
+#[test]
+fn only_the_recent_count_is_shown_until_enter_or_a_tap() {
+    let mut home = Home::empty();
+    home.recently_closed = 12;
+    for tiles in [false, true] {
+        for tap in [false, true] {
+            let mut part = Sessions::default();
+            let cx = Cx {
+                tiles,
+                room: Some(20),
+                ..cx(60)
+            };
+            let lines = if tiles {
+                let wall = part.tiles(&home, &cx);
+                let key = &wall.groups[0].items[0];
+                part.go_to(key, &home, &cx);
+                part.tile(key, &home, &cx)
+            } else {
+                part.lines(&home, &cx)
+            };
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].text(), "12 closed");
+            assert!(matches!(
+                lines[0].left[0],
+                Piece::Text {
+                    tone: Tone::Dim,
+                    ..
+                }
+            ));
+            assert_eq!(part.wants(&home, &cx), None);
+            if tap {
+                part.tap(lines[0].tap.as_ref().unwrap(), &home, &cx);
+            } else {
+                part.key(Key::plain(Code::Enter), &home, &cx);
+            }
+            assert!(part.open());
+            assert_eq!(part.show, Show::Closed);
+            assert_eq!(part.wants(&home, &cx), Some(closed("")));
+        }
+    }
+    home.recently_closed = 0;
+    assert!(Sessions::default().lines(&home, &cx(60)).is_empty());
+}
+
 // [sessions.count]
 #[test]
 fn the_count_opens_the_list() {

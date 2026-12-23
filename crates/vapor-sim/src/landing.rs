@@ -430,6 +430,17 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 report.steps
             );
         }
+        if let Observation::Poll { pr, checks, .. } = &seen
+            && pr.state == PrState::Open
+            && state.phase == LandingPhase::Checking
+            && checks.iter().any(|check| check.bucket.failed())
+        {
+            assert!(
+                !state.required_ready,
+                "seed {seed}: failing checks are ready"
+            );
+            assert!(state.detail.is_empty(), "seed {seed}: stale check result");
+        }
         report.trace.push(format!(
             "{} {:?} {} {effects:?}",
             now - start,

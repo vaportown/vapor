@@ -3,7 +3,7 @@
 
 //! An OpenCode session that Vapor's screen or a mission started in a Rex pane.
 
-use super::{Action, finish, personal};
+use super::{Action, Conversation, finish, personal};
 use crate::client::VaporClient;
 use crate::command::own_record;
 use std::path::Path;
@@ -60,13 +60,25 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
     let now = now.unwrap_or_default().as_secs();
     let session = SessionId::new(pid, now);
-    let request = AttachTaskRequest {
+    let conversation = match conversation(&task) {
+        Ok(conversation) => conversation,
+        Err(why) => {
+            let _ = client.task_launch_failed(id).await;
+            return Err(why);
+        }
+    };
+    let prompted = conversation.prompt.is_some();
+    let native = conversation.id.clone();
+    let mut request = AttachTaskRequest {
         pid,
         host_id: host_identity::load_host_id(&home),
         session_id: session.clone(),
         account_id: login(),
         rex_block: crate::rex::RexEnv::detect().block,
-        native_session_id: None,
+        native_session_id: task
+            .facets
+            .contains_key(vapor_proto::RESUME_FACET)
+            .then(|| native.clone()),
     };
     if let Err(error) = client.attach_task(id, &request).await {
         eprintln!("vapor: warning: failed to attach session `{id}`: {error}");
@@ -88,7 +100,10 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let say = async |activity| {
         let _ = client.emit_event(&status(activity, None)).await;
     };
-    let started = start(&home, &task).await;
+    let started = match action(&home, &task) {
+        Ok(action) => personal(action, Some(conversation)).await,
+        Err(why) => Err(why),
+    };
     let result = if let Ok(Some(running)) = &started {
         let launch = vapor_proto::dispatch::Launched {
             client: Client::OpenCode,
@@ -96,19 +111,20 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
             effort: None,
             changed: false,
         };
+        request.native_session_id = Some(native);
         let attachment = vapor_proto::dispatch::Attachment {
             request,
             launch: Some(launch),
         };
         // The broker must serve the client even if the daemon stops answering.
-        let work = run_client(started, say);
+        let work = run_client(started, prompted, say);
         tokio::pin!(work);
         tokio::select! {
             result = &mut work => result,
             _ = client.attach_launch(id, &attachment) => work.await,
         }
     } else {
-        run_client(started, say).await
+        run_client(started, prompted, say).await
     };
     let ended = PoolEvent::SessionEnded {
         session_id: session.clone(),
@@ -125,6 +141,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
 
 async fn run_client(
     started: Result<Option<super::Running>, String>,
+    prompted: bool,
     say: impl AsyncFn(SessionActivity),
 ) -> Result<i32, String> {
     let Some(running) = started? else {
@@ -136,13 +153,23 @@ async fn run_client(
     tokio::pin!(finished);
     tokio::select! {
         result = &mut finished => result,
-        () = follow(works, say) => finished.await,
+        () = follow(works, prompted, say) => finished.await,
     }
 }
 
-/// Says when the model works, and when it waits for the person. It gets a prompt at the start,
-/// but OpenCode needs a moment to send it.
-async fn follow(mut works: watch::Receiver<bool>, say: impl AsyncFn(SessionActivity)) {
+/// A resumed conversation waits for input. With an initial prompt, OpenCode needs a moment
+/// to send it and already counts as working.
+async fn follow(
+    mut works: watch::Receiver<bool>,
+    prompted: bool,
+    say: impl AsyncFn(SessionActivity),
+) {
+    if !prompted {
+        say(SessionActivity::Idle).await;
+        if works.wait_for(|works| *works).await.is_err() {
+            return;
+        }
+    }
     say(SessionActivity::Working).await;
     let mut begins = works.wait_for(|works| *works).await.is_ok();
     while begins && works.wait_for(|works| !works).await.is_ok() {
@@ -161,8 +188,27 @@ async fn follow(mut works: watch::Receiver<bool>, say: impl AsyncFn(SessionActiv
     }
 }
 
-async fn start(home: &Path, task: &TaskRecord) -> Result<Option<super::Running>, String> {
-    personal(action(home, task)?, Some(&task.prompt)).await
+/// OpenCode creates this exact ID on first use. Continuing the last session could pick
+/// another pane's conversation, and replaying the original prompt could repeat its work.
+fn conversation(task: &TaskRecord) -> Result<Conversation, String> {
+    if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
+        let id = resume["id"].as_str().unwrap_or_default();
+        if !id
+            .strip_prefix("ses_")
+            .is_some_and(|s| s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err("Vapor couldn't read the saved OpenCode conversation ID.".into());
+        }
+        return Ok(Conversation {
+            id: id.to_owned(),
+            prompt: resume["prompt"].as_str().map(str::to_owned),
+        });
+    }
+    let random = vapor_providers::trail::random_conversation_id().replace('-', "");
+    Ok(Conversation {
+        id: format!("ses_{}", &random[..26]),
+        prompt: Some(task.prompt.clone()),
+    })
 }
 
 fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
@@ -215,16 +261,19 @@ mod tests {
         async fn unexpected(_: SessionActivity) {
             panic!("no client started");
         }
-        assert_eq!(run_client(Ok(None), unexpected).await, Ok(130));
+        assert_eq!(run_client(Ok(None), true, unexpected).await, Ok(130));
         let error = "Could not start OpenCode.".to_owned();
-        assert_eq!(run_client(Err(error.clone()), unexpected).await, Err(error));
+        assert_eq!(
+            run_client(Err(error.clone()), true, unexpected).await,
+            Err(error)
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
         let works = watch::Sender::new(false);
         let said = RefCell::new(Vec::new());
-        let followed = follow(works.subscribe(), async |activity| {
+        let followed = follow(works.subscribe(), true, async |activity| {
             said.borrow_mut().push(activity);
         });
         let played = async move {
@@ -239,6 +288,42 @@ mod tests {
         tokio::join!(followed, played);
         let (idle, working) = (SessionActivity::Idle, SessionActivity::Working);
         assert_eq!(said.into_inner(), [working, idle, working]);
+    }
+
+    // [sessions.reopen]
+    #[tokio::test]
+    async fn a_resumed_conversation_waits_for_input() {
+        let (works, activity) = watch::channel(false);
+        drop(works);
+        let said = RefCell::new(Vec::new());
+        follow(activity, false, async |activity| {
+            said.borrow_mut().push(activity);
+        })
+        .await;
+        assert_eq!(said.into_inner(), [SessionActivity::Idle]);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn opencode_reuses_the_conversation_without_resending_the_first_request() {
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+            "facets": {"vapor.choice": {"family": "local"}},
+        }))
+        .unwrap();
+        let first = conversation(&task).unwrap();
+        assert!(first.id.starts_with("ses_"));
+        assert_eq!(first.prompt.as_deref(), Some("Look around"));
+        task.facets
+            .insert(vapor_proto::RESUME_FACET.into(), json!({"id":first.id}));
+        let next = conversation(&task).unwrap();
+        assert_eq!(next.id, first.id);
+        assert_eq!(next.prompt, None);
+        task.facets
+            .insert(vapor_proto::RESUME_FACET.into(), json!({"id":""}));
+        assert!(conversation(&task).is_err());
     }
 
     #[test]

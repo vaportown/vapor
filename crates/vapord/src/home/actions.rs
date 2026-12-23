@@ -4,7 +4,7 @@
 //! Starts sessions and brings their panes forward.
 
 use super::{No, Reply, models};
-use crate::rex_link::{self, Closing, NewPane, Opened, OurGroup};
+use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
 use crate::trail::trail_session_id;
@@ -173,8 +173,25 @@ const UNCLEAR: &str =
 pub(crate) async fn open(state: &DaemonState, session: String, from: Option<String>) -> Reply {
     let task = state.get_task(&session).ok_or_else(unknown)?;
     let task = successor(state, &task).unwrap_or(task);
-    rex_link::ready(state).await?;
     let reopening = ended(&task).is_some();
+    if reopening && mission_of(&task).is_none() && conversation(&task).is_none() {
+        let wanted = Started::of(&task);
+        let family = wanted.as_ref().map(|s| s.family).unwrap_or_else(|| {
+            let client = super::sessions::client(&task);
+            super::sessions::family(task.model.as_deref().unwrap_or_default(), client)
+                .unwrap_or_else(|| vapor_core::choice::first_model(&models::choices(state), client))
+        });
+        let choice = Choice {
+            target: vapor_proto::home::Target::Model(family),
+            effort: wanted.and_then(|s| s.effort),
+            folder: Some(task.cwd),
+        };
+        return Ok(HomeReply::Draft {
+            prompt: task.prompt,
+            choice,
+        });
+    }
+    rex_link::ready(state).await?;
     let block = if !reopening {
         let layout = rex_link::layout(state).unwrap_or_default();
         match task.rex_block {
@@ -186,7 +203,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             _ => return Err(outside()),
         }
     } else {
-        let id = reopen(state, &task.id, &rex_link::random(), None).await?;
+        let id = reopen_inner(state, &task.id, &rex_link::random(), None, true).await?;
         let Some(block) = state.get_task(&id).and_then(|task| task.rex_block) else {
             return Err(No::new(Refusal::Rex, UNCLEAR));
         };
@@ -414,6 +431,7 @@ async fn launch(
         title: pane_label(task),
         folder: task.cwd.clone(),
         command: (state.rex_client()).session_command(program, &task.id, &opening, client),
+        closes: Closes::Never,
     };
     // A paused mission's chat stays available, including its first opening.
     let opening = mission_of(task).and_then(|(mission, role)| {
@@ -645,7 +663,9 @@ async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
 /// The conversation that a session goes on with in a new pane, and the login that has it.
 pub(crate) fn conversation(task: &TaskRecord) -> Option<(&str, &str)> {
     let known = task.facets.get(NATIVE_SESSION_FACET)?;
-    Some((known["id"].as_str()?, known["account_id"].as_str()?))
+    let id = known["id"].as_str()?.trim();
+    let account = known["account_id"].as_str()?;
+    (!id.is_empty()).then_some((id, account))
 }
 
 /// Opens a new pane that continues a session's conversation, and sends `prompt` first. A
@@ -656,6 +676,16 @@ pub(crate) async fn reopen(
     session: &str,
     key: &str,
     prompt: Option<String>,
+) -> Result<String, No> {
+    reopen_inner(state, session, key, prompt, false).await
+}
+
+async fn reopen_inner(
+    state: &DaemonState,
+    session: &str,
+    key: &str,
+    prompt: Option<String>,
+    from_list: bool,
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
@@ -668,6 +698,13 @@ pub(crate) async fn reopen(
         }
         if let Some(other) = successor(&state, &task) {
             return Ok(other.id);
+        }
+        // A wrapper may have cleared the conversation while this request waited for the lock.
+        if from_list && mission_of(&task).is_none() && conversation(&task).is_none() {
+            return Err(No::new(
+                Refusal::Failed,
+                "The session changed. Open it again from Closed.",
+            ));
         }
         rex_link::ready(&state).await?;
         let program = session_program(&state).await?;

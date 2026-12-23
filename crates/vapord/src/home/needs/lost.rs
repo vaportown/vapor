@@ -37,9 +37,10 @@ enum End {
 }
 
 /// How a session ended whose wrapper `began` and was found lost `at` these times. The Rex that
-/// runs has `started` before every session in it, and no session outlives its Rex.
+/// runs has `started` before every session in it, and no session outlives its Rex. When both
+/// times are the same second, the session came first: hardly any opens as soon as Rex is there.
 fn end(began: u64, at: u64, started: u64, now: u64) -> End {
-    if began < started {
+    if began <= started {
         End::WithRex
     } else if now < at + ENDING {
         End::Unsure

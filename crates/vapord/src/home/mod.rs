@@ -52,9 +52,10 @@ pub(crate) fn touch(state: &DaemonState) {
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
     let needs = needs::read(state);
-    let (groups, sessions, chapters, closed) = sessions::read(state, &needs);
+    let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
     let usage = usage::read(state);
+    let models = models::read(state);
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -62,12 +63,13 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         sessions,
         chapters,
         closed,
+        recently_closed,
         summaries: sessions::summaries(state, &usage),
         needs,
         missions,
         usage,
-        models: models::read(state),
-        choices: models::choices(state),
+        choices: models::choices_for(state, &models),
+        models,
         recent: Vec::new(),
     }
 }

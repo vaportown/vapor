@@ -161,6 +161,16 @@ async fn a_login_with_an_older_release_or_a_lower_level_comes_after_the_others()
     assert_eq!(opus().efforts, all, "ultra belongs to the older release");
     assert_eq!(opus().order, ["claude:low", "claude:max", "claude:old"]);
 
+    // Highlighting max must work before the person makes it the default.
+    assert_eq!(
+        opus().order_for(Some(Effort::Max)),
+        ["claude:max", "claude:low", "claude:old"]
+    );
+    assert_eq!(
+        opus().order_for(Some(Effort::High)),
+        ["claude:low", "claude:max", "claude:old"]
+    );
+
     // A session takes the logins in the same order.
     let mut request = AcquireLeaseRequest {
         session_id: SessionId("one".into()),
@@ -309,6 +319,22 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
             .iter()
             .all(|m| m.room == Room::Ready && m.release.is_some())
     );
+}
+
+// [prompt.default]
+#[test]
+fn local_is_the_default_when_it_is_the_only_model() {
+    let place = Place::new();
+    for path in [
+        ".local/share/vapor-opencode/managed/ollama",
+        ".ollama/models/manifests/one",
+    ] {
+        std::fs::create_dir_all(place.0.path().join(path)).unwrap();
+    }
+    let default = choices(&place.1).default;
+    assert_eq!(default.target, Target::Model(Family::Local));
+    assert_eq!(default.effort, None);
+    launch(&place.1, Family::Local).unwrap();
 }
 
 // [prompt.default]

@@ -131,6 +131,7 @@ fn new_pane(key: &str) -> NewPane {
         folder: "/".into(),
         command: vec!["vapor".into()],
         instead: None,
+        closes: Closes::Never,
     }
 }
 

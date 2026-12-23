@@ -254,6 +254,8 @@ fn scoped_router(
             .route("/v1/tasks/{id}/focus-pane", post(focus_pane))
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route("/v1/sessions/recover-rex", post(recover_rex))
+            // Remove this route once no mission pass started by 0.7.85 can still be running.
+            .route("/v1/missions/runs/{id}/capacity", post(old_pass_capacity))
             .route("/v1/search", get(crate::prompt_history::search))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
@@ -789,6 +791,66 @@ async fn acquire_lease(
         .await
         .map(Json)
         .map_err(internal_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldPassCheck {
+    capability: String,
+    lease: LeaseToken,
+    model: String,
+}
+
+async fn old_pass_capacity(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    PrivateJson(check): PrivateJson<OldPassCheck>,
+) -> Json<bool> {
+    if check.model.is_empty()
+        || !id
+            .strip_prefix("mission-")
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Json(false);
+    }
+    let root = state
+        .effective_home_dir()
+        .join(".local/state/vapor/mission-runs");
+    let relative = std::path::Path::new(&id).join("capability");
+    let authorized = crate::blocking::run(move || -> io::Result<bool> {
+        use std::io::Read;
+        use vapor_os::private_file;
+        let mut file = private_file::open_regular_below(&root, &relative)?;
+        let mut saved = [0; 64];
+        if !private_file::owned_private_regular(&file)? || file.metadata()?.len() != 64 {
+            return Ok(false);
+        }
+        file.read_exact(&mut saved)?;
+        Ok(constant_time_eq(&saved, check.capability.as_bytes()))
+    })
+    .await;
+    if !matches!(authorized, Ok(Ok(true))) {
+        return Json(false);
+    }
+    let pool = state.ledger().read().await;
+    let now = DaemonState::now_secs();
+    let Some(lease) = pool.get_lease(check.lease) else {
+        return Json(false);
+    };
+    if lease.session_id.0 != id
+        || lease.expires_at_secs <= now
+        || !state.local_leases().includes(lease)
+    {
+        return Json(false);
+    }
+    let reserve = crate::home::usage::reserve(&state, pool.accounts(), now);
+    Json(pool.get_account(&lease.account_id).is_some_and(|login| {
+        login.provider == lease.provider
+            && crate::trail::local_ready(login, state.host_id(), now)
+            && reserve
+                .as_ref()
+                .is_none_or(|holders| vapor_core::ranking::leaves_reserve(login, holders, now))
+    }))
 }
 
 async fn renew_lease(
@@ -1375,16 +1437,9 @@ mod tests {
         assert!(state.has_read_logins());
     }
 
-    /// The wrapper of a session that began under an earlier version sends and reads less.
-    #[tokio::test]
-    async fn a_session_uses_what_is_left_for_managers_only_when_the_person_lets_it() {
-        use axum::body::{Body, to_bytes};
-        use axum::http::Request;
-        use serde_json::{Value, json};
-        use tower::ServiceExt;
-        let state = DaemonState::new(Default::default(), None, None);
+    fn nearly_full_login() -> AccountRecord {
         let now = DaemonState::now_secs();
-        let login = json!({
+        let login = serde_json::json!({
             "id": "codex:a", "label": "a", "provider": "codex", "readiness": "ready",
             "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
             "usage": {
@@ -1394,8 +1449,89 @@ mod tests {
                 },
             },
         });
-        let login = serde_json::from_value(login).unwrap();
-        state.upsert_account(login).await.unwrap();
+        serde_json::from_value(login).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_old_mission_wrapper_can_switch_only_to_its_own_lease_with_room_for_work() {
+        use axum::body::{Body, to_bytes};
+        use serde_json::json;
+        use std::io::Write;
+        use tower::ServiceExt;
+        use vapor_os::private_file;
+
+        let home = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+        let run = format!("mission-{:032x}", 1);
+        let dir = home
+            .path()
+            .join(".local/state/vapor/mission-runs")
+            .join(&run);
+        private_file::create_dir(&dir, true).unwrap();
+        let capability = "a".repeat(64);
+        private_file::open(&dir.join("capability"), private_file::Create::New)
+            .unwrap()
+            .write_all(capability.as_bytes())
+            .unwrap();
+        state.upsert_account(nearly_full_login()).await.unwrap();
+        let acquire = async |id: &str| {
+            let ask = json!({
+                "session_id": id, "host_id": "here", "provider": "codex", "tier": "standard",
+                "exclude_accounts": [], "allow_model_fallback": false,
+                "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 60,
+            });
+            state
+                .acquire_lease(serde_json::from_value(ask).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let lease = acquire(&run).await;
+        let other = acquire("other").await;
+        let check = async |token: LeaseToken, proof: &str| {
+            let body = json!({"capability": proof, "lease": token, "model": "gpt-5"});
+            let request = Request::post(format!("/v1/missions/runs/{run}/capacity"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 32).await.unwrap();
+            serde_json::from_slice::<bool>(&bytes).unwrap()
+        };
+        assert!(check(lease.token, &capability).await);
+        assert!(!check(other.token, &capability).await);
+        assert!(!check(lease.token, &"b".repeat(64)).await);
+        state.mission_memory().note(true, 0);
+        assert!(!check(lease.token, &capability).await);
+        let mut second = nearly_full_login();
+        second.id = AccountId("codex:b".into());
+        second.label = "b".into();
+        second.usage.as_mut().unwrap().weekly.as_mut().unwrap().used =
+            vapor_proto::BasisPoints::ZERO;
+        state.upsert_account(second).await.unwrap();
+        assert!(check(lease.token, &capability).await);
+        assert!(state.snapshot().await.leases.contains(&lease));
+        state.release_lease(lease.token).await.unwrap();
+        assert!(!check(lease.token, &capability).await);
+        let next = acquire(&run).await;
+        state
+            .hold_account(&next.account_id, "held".into())
+            .await
+            .unwrap();
+        assert!(!check(next.token, &capability).await);
+    }
+
+    /// The wrapper of a session that began under an earlier version sends and reads less.
+    #[tokio::test]
+    async fn a_session_uses_what_is_left_for_managers_only_when_the_person_lets_it() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.upsert_account(nearly_full_login()).await.unwrap();
         state.mission_memory().note(true, 0);
         let post = |path: &str, body: &Value| {
             let request = Request::post(path)
@@ -1428,7 +1564,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_remote_listener_starts_no_chosen_model() {
+    async fn a_remote_listener_serves_neither_model_starts_nor_mission_capacity_checks() {
         use tower::ServiceExt;
         let app = scoped_router(
             DaemonState::new(Default::default(), None, None),
@@ -1436,13 +1572,15 @@ mod tests {
             false,
             HostRule::Remote,
         );
-        let req = axum::http::Request::post("/v2/dispatch")
-            .header("authorization", "Bearer fixture")
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from("{}"))
-            .unwrap();
-        let status = app.oneshot(req).await.unwrap().status();
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        for path in ["/v2/dispatch", "/v1/missions/runs/one/capacity"] {
+            let req = axum::http::Request::post(path)
+                .header("authorization", "Bearer fixture")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
@@ -1465,6 +1603,7 @@ mod tests {
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
             "/v1/mission",
+            "/v1/missions/runs/one/capacity",
         ] {
             let request = Request::post(path)
                 .header("authorization", "Bearer person")

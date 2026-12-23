@@ -158,6 +158,12 @@ fn open_in_rex(home: &Home) -> impl Iterator<Item = &Session> {
     sessions.filter(move |session| own(home, session) && in_rex(session))
 }
 
+fn has_open(home: &Home) -> bool {
+    home.sessions
+        .iter()
+        .any(|s| own(home, s) && s.place != Place::Nowhere)
+}
+
 /// The count of the open sessions, or nothing without any. It names those outside Rex only
 /// when there are no others.
 fn count_open(home: &Home) -> Option<String> {
@@ -820,6 +826,9 @@ impl Sessions {
 
     /// Opens the list, or the search in a wide pane.
     fn start(&mut self, home: &Home, cx: &Cx) {
+        if home.recently_closed > 0 && !has_open(home) {
+            self.show = Show::Closed;
+        }
         self.open = true;
         self.field = Field::one_line();
         self.settle(true, home, cx);
@@ -1060,7 +1069,7 @@ impl Part for Sessions {
     fn wants(&mut self, home: &Home, cx: &Cx) -> Option<HomeRequest> {
         let words = self.field.text().trim().to_owned();
         let ask = Some((home.closed, words.clone()));
-        let shows = self.open || cx.tiles || cx.room.is_some();
+        let shows = self.open || (cx.tiles || cx.room.is_some()) && has_open(home);
         if !shows || self.asked == ask {
             return None;
         }

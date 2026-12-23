@@ -201,10 +201,22 @@ pub struct Model {
     /// The logins that can run it, in the order in which Vapor would take them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// Only the levels that would change the order above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_effort: Vec<(Effort, Vec<String>)>,
     /// The levels it offers, from least to most. Empty when the model sets its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<Effort>,
     pub room: Room,
+}
+
+impl Model {
+    pub fn order_for(&self, effort: Option<Effort>) -> &[String] {
+        self.by_effort
+            .iter()
+            .find(|(level, _)| Some(*level) == effort)
+            .map_or(&self.order, |(_, ids)| ids)
+    }
 }
 
 /// One row of the board.
@@ -747,6 +759,9 @@ pub struct Home {
     /// them. What [`HomeRequest::FindClosed`] found is out of date then.
     #[serde(default)]
     pub closed: u64,
+    /// Sessions closed by this person in the last seven days.
+    #[serde(default)]
+    pub recently_closed: u32,
     pub summaries: Summaries,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
@@ -781,6 +796,8 @@ pub struct HomeChange {
     pub chapters: Vec<Chapter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recently_closed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summaries: Option<Summaries>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -820,6 +837,7 @@ impl Home {
             sessions: Vec::new(),
             chapters: Vec::new(),
             closed: 0,
+            recently_closed: 0,
             summaries: Summaries::Off,
             needs: Vec::new(),
             missions: Vec::new(),
@@ -885,6 +903,7 @@ impl Home {
         put(&mut self.rex, change.rex);
         put(&mut self.groups, change.groups);
         put(&mut self.closed, change.closed);
+        put(&mut self.recently_closed, change.recently_closed);
         put(&mut self.summaries, change.summaries);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
@@ -932,6 +951,7 @@ impl Home {
                 .cloned()
                 .collect(),
             closed: new(&self.closed, &next.closed),
+            recently_closed: new(&self.recently_closed, &next.recently_closed),
             summaries: new(&self.summaries, &next.summaries),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
@@ -1097,6 +1117,11 @@ pub enum Refusal {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
     Done,
+    /// The old request may already have run. Only a fresh Enter can send it again.
+    Draft {
+        prompt: String,
+        choice: Choice,
+    },
     /// The ID of the session, or of the mission.
     Started {
         id: String,
@@ -1165,6 +1190,7 @@ mod tests {
         let mut next = old.clone();
         next.rex = Rex::Connected;
         next.closed = 7;
+        next.recently_closed = 3;
         next.summaries = Summaries::On;
         next.sessions = vec![session("a", "Renamed"), session("c", "Three")];
         next.chapters = vec![chapter("a", 1, "Start"), chapter("a", 2, "More")];
