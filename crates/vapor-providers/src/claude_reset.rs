@@ -89,6 +89,11 @@ pub fn tried(journal: &Path, login: &str, ends: Option<u64>, now: u64) -> bool {
     journal.is_ok_and(|journal| journal.forbids(login, ends, now, ClaimRequester::Unattended))
 }
 
+/// A lost reply, including a daemon restart during the press, needs a new meter.
+pub fn needs_reading(journal: &Path, login: &str) -> bool {
+    Journal::load(journal).is_ok_and(|journal| journal.pending(login).is_some())
+}
+
 /// Why Vapor couldn't look at the offers of a login, or didn't press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
@@ -97,6 +102,8 @@ pub enum Problem {
     /// No profile in Vapor Browser is signed in to this login's organization.
     SignedOut,
     NoOffer,
+    /// No press was possible. The offer may still be there.
+    Blocked(Option<u64>),
     /// Vapor pressed before.
     Tried,
     /// The page isn't one that Vapor can judge.
@@ -110,6 +117,7 @@ impl fmt::Display for Problem {
             Self::NoBrowser => "Vapor Browser isn't running",
             Self::SignedOut => "Vapor Browser isn't signed in to this login on claude.ai",
             Self::NoOffer => "Claude has no reset for this login",
+            Self::Blocked(_) => "Claude isn't letting Vapor use the reset yet",
             Self::Tried => "Vapor claimed this reset before",
             Self::OtherWords => "Claude's usage page has words that Vapor doesn't know",
             Self::Unclear(why) => why,
@@ -150,18 +158,33 @@ impl<'a> Visit<'a> {
         journal: &Path,
         ends: Option<Option<u64>>,
         by: ClaimRequester,
+        verified_at: Option<u64>,
     ) -> Result<Claim, Problem> {
         let (tab, page) = self.usage_page()?;
         let offers = page.offers(self.now, self.utc_offset);
         let meant = |offer: &Offer| ends.is_none_or(|ends| same_end(offer.ends, ends));
-        let mut offers = offers.into_iter().filter(|(offer, _)| meant(offer));
-        let (offer, row) = offers.next().ok_or(Problem::NoOffer)?;
+        let missing = if offers
+            .iter()
+            .any(|(offer, _)| !offer.known && offer.ends.is_none())
+        {
+            Problem::OtherWords
+        } else {
+            Problem::NoOffer
+        };
+        let (offer, row) = offers
+            .into_iter()
+            .find(|(offer, _)| meant(offer))
+            .ok_or(missing)?;
         if !offer.known {
             return Err(Problem::OtherWords);
         }
         let _lock = private_file::lock(&journal.with_extension("json.lock")).map_err(no_note)?;
         let mut tried = Journal::load(journal).map_err(no_note)?;
-        if tried.forbids(self.login, offer.ends, self.now, by) {
+        if tried.forbids(self.login, offer.ends, self.now, by)
+            || tried
+                .pending(self.login)
+                .is_some_and(|press| verified_at.is_none_or(|at| at <= press || at > self.now))
+        {
             return Err(Problem::Tried);
         }
         // Written first, because a press can reach Claude although its answer is lost.
@@ -178,7 +201,7 @@ impl<'a> Visit<'a> {
         if let Ok(Value::Bool(false)) = self.browser.eval_js(&tab.id, &press, self.until) {
             tried.entries.pop();
             tried.save(journal).map_err(no_note)?;
-            return Err(Problem::OtherWords);
+            return Err(Problem::Blocked(offer.ends));
         }
         // Closing the tab too early would take the press back.
         // A disabled button can disappear before the answer arrives.
@@ -192,6 +215,11 @@ impl<'a> Visit<'a> {
                     })
             })
             .is_ok();
+        if confirmed {
+            // A failed write leaves the stricter check in force on the next visit.
+            tried.entries.last_mut().expect("recorded press").status = "confirmed".into();
+            let _ = tried.save(journal);
+        }
         self.browser.sleep(LAST_WORDS);
         Ok(Claim { offer, confirmed })
     }
@@ -200,19 +228,35 @@ impl<'a> Visit<'a> {
     fn usage_page(&self) -> Result<(Tab<'a>, Page), Problem> {
         let profile = self.profile()?;
         let tab = self.open(USAGE_PAGE, &profile)?;
-        let listed =
-            |page: &Page| !page.rows.is_empty() || page.text.contains("No resets right now");
+        let listed = |page: &Page| {
+            !page.rows.is_empty()
+                || page.disabled
+                || page.at_limit()
+                || page.text.contains("Weekly reset Expires ")
+                || page.text.contains("No resets right now")
+        };
         let page = self.read_until(&tab, PAGE_WITHIN, listed);
         let page = page.map_err(unlike)?;
         let known = |page: &Page| {
             let offers = page.offers(self.now, self.utc_offset);
-            offers.first().is_some_and(|(offer, _)| offer.known)
+            !page.at_limit() && offers.first().is_some_and(|(offer, _)| offer.known)
         };
         if known(&page) {
             return Ok((tab, page));
         }
         let later = self.read_until(&tab, LIST_WITHIN, known);
         let page = later.or_else(|last| last.map(|page| *page).ok_or(NOT_LOADED))?;
+        if !listed(&page) {
+            return Err(NOT_LOADED);
+        }
+        if page.at_limit() || (page.disabled && !known(&page)) {
+            let ends = page
+                .offers(self.now, self.utc_offset)
+                .first()
+                .and_then(|(offer, _)| offer.ends)
+                .or_else(|| offer(&page.text, self.now, self.utc_offset).ends);
+            return Err(Problem::Blocked(ends));
+        }
         Ok((tab, page))
     }
 
@@ -302,7 +346,7 @@ struct Tab<'a> {
 /// changed it.
 fn unlike(last: Option<Box<Page>>) -> Problem {
     match last {
-        Some(page) if page.loaded => Problem::OtherWords,
+        Some(page) if page.loaded && !page.text.is_empty() => Problem::OtherWords,
         _ => NOT_LOADED,
     }
 }
@@ -322,11 +366,21 @@ struct Page {
     text: String,
     /// The words around each button that says "Reset for free".
     rows: Vec<String>,
+    #[serde(default)]
+    disabled: bool,
     /// The words of the dialogs over the settings.
     dialogs: Vec<String>,
 }
 
 impl Page {
+    fn at_limit(&self) -> bool {
+        self.text
+            .replace('’', "'")
+            .to_ascii_lowercase()
+            .split_once("can't be used while you're at your ")
+            .is_some_and(|(_, rest)| rest.contains("limit"))
+    }
+
     fn is_signed_out(&self) -> bool {
         let path = self.url.strip_prefix("https://claude.ai").unwrap_or("");
         let login = ["/login", "/signin", "/auth"];
@@ -340,8 +394,20 @@ impl Page {
 
     /// Each reset with the words of its row, the one that ends first at the start.
     fn offers(&self, now: u64, utc_offset: fn(u64) -> i32) -> Vec<(Offer, &str)> {
-        let rows = self.rows.iter();
-        let mut offers: Vec<_> = rows
+        // The list can name the offer even when its button has changed.
+        // A date from the settings text alone never authorizes a press.
+        if self.rows.is_empty()
+            && let Some(at) = self.text.find("Weekly reset Expires ")
+        {
+            let text = &self.text[at..];
+            let ends = offer(text, now, utc_offset).ends;
+            if ends.is_none_or(|end| end > now) {
+                return vec![(Offer { ends, known: false }, text)];
+            }
+        }
+        let mut offers: Vec<_> = self
+            .rows
+            .iter()
             .map(|row| (offer(row, now, utc_offset), row.as_str()))
             .filter(|(offer, _)| offer.ends.is_none_or(|ends| ends > now))
             .collect();
@@ -430,6 +496,15 @@ struct Entry {
 }
 
 impl Journal {
+    fn pending(&self, login: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.account_id == login)
+            .filter(|entry| entry.status == "submitted")
+            .map(|entry| entry.recorded_at_secs)
+    }
+
     /// By itself Vapor presses once for an offer, and at most once a day for a login. A
     /// person who sees that the offer is still there may press again.
     fn forbids(&self, login: &str, ends: Option<u64>, now: u64, by: ClaimRequester) -> bool {
