@@ -335,7 +335,7 @@ impl Computer for ThisComputer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onboarding::stand_in::{Home, alone, alone_in_shell};
+    use crate::onboarding::stand_in::{Home, alone, alone_in_rex, alone_in_shell};
     use std::{env, fs, thread};
 
     /// The daemon needs the service, which these stand-ins install and start.
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_screen_in_rex_can_have_a_key_that_goes_to_it() {
-        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
+        alone_in_rex(|home| async move {
             let computer = computer(&home);
             assert!(computer.lacks_key());
             assert_eq!(computer.add_key(), Ok(()));
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn second_look_lines_that_rex_refused_are_no_key() {
-        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
+        alone_in_rex(|home| async move {
             // Rex finds an error, and at the same time an editor saves the file.
             let rex = r#"#!/bin/sh
 case "$*" in

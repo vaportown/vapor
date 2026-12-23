@@ -76,11 +76,10 @@ impl Default for Options {
 impl Options {
     pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
-        let block = var("REX_BLOCK");
         let (term, program) = (var("TERM"), var("TERM_PROGRAM"));
         let depth = if !var("NO_COLOR").is_empty() || term == "dumb" {
             Depth::None
-        } else if !block.is_empty() || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
+        } else if program == "rex" || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
             Depth::Full
         } else {
             Depth::Few
@@ -90,7 +89,7 @@ impl Options {
         let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());
         Self {
             saved: None,
-            block: Some(block).filter(|b| !b.is_empty()),
+            block: None,
             depth,
             pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
             motion: var("VAPOR_REDUCE_MOTION").is_empty(),
