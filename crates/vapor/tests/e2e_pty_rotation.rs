@@ -13676,6 +13676,128 @@ sleep 15
     }
 
     // [limit.switch]
+    // [sessions.options]
+    /// Claude Code asks about each folder of `--add-dir` that its login doesn't trust. The
+    /// person added this one in the session, so nobody has to answer again: not after a move,
+    /// and not when the session opens again.
+    fn real_pty_a_folder_that_the_person_added_needs_no_second_yes() {
+        const ID: &str = "11111111-2222-4333-8444-00000000000a";
+        for moves in [true, false] {
+            let dir = unique_temp_dir("added-folder");
+            let root = dir.canonicalize().unwrap();
+            let (app, library) = (root.join("app"), root.join("library"));
+            for folder in [&app, &library, &root.join("a"), &root.join("b")] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            let cwd = app.to_string_lossy().into_owned();
+            let library = library.to_string_lossy().into_owned();
+            let says = format!(
+                "<local-command-stdout>Added \x1b[1m{library}\x1b[22m as a working directory for \
+                 this session</local-command-stdout>"
+            );
+            let row = |source: Option<&str>, content: &str| {
+                serde_json::json!({"type": "user", "sessionId": ID, "rowSource": source,
+                    "message": {"role": "user", "content": content}})
+            };
+            let rows = root.join("rows");
+            let said = [row(None, "Finish the export."), row(Some("local"), &says)];
+            fs::write(&rows, said.map(|row| format!("{row}\n")).concat()).unwrap();
+            let log = format!("projects/{}/{ID}.jsonl", slug_for_cwd(&cwd));
+
+            let question = samples::CLAUDE_ADDED_FOLDER_QUESTION.replace(samples::FOLDER, &library);
+            let on_yes = question
+                .replace(" ❯ No, start", "   No, start")
+                .replace("   Yes, add", " ❯ Yes, add");
+            assert_ne!(on_yes, question);
+            let then = if moves {
+                "IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received"
+            } else {
+                "exit 0"
+            };
+            let asks = root.join("asks");
+            write_executable_script(
+                &asks,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+printf '%s\n' "$*" >> args
+stty raw -echo
+cat '{}'
+case "$(dd bs=1 count=3 2>/dev/null)" in *B) ;; *) exit 5;; esac
+cat '{}'
+[ "$(dd bs=1 count=1 2>/dev/null)" = "$(printf '\r')" ] || exit 6
+stty sane
+stty -echo
+cat '{}'
+{then}
+"#,
+                    frame_file(&dir, "on-no", &question),
+                    frame_file(&dir, "on-yes", &on_yes),
+                    frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                ),
+            );
+            let first = root.join("first");
+            write_executable_script(
+                &first,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+set -eu
+log="$CLAUDE_CONFIG_DIR/{log}"
+mkdir -p "$(dirname "$log")" "$CLAUDE_CONFIG_DIR/sessions"
+now=$({STAMP})
+cat '{}' > "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"{ID}","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"{ID}","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{}'
+IFS= read -r unexpected || :
+exit 8
+"#,
+                    rows.display(),
+                    frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT),
+                ),
+            );
+
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            config.pace = fast_pace();
+            config.primer = false;
+            config.auto_continue = true;
+            config.handoff_dir = root.join("handoffs");
+            let (a, b) = (root.join("a"), root.join("b"));
+            let harnesses = if moves {
+                config.extra_args = vec!["--continue".to_owned()];
+                vec![
+                    ("claude:a", a.as_path(), first.as_path()),
+                    ("claude:b", b.as_path(), asks.as_path()),
+                ]
+            } else {
+                fs::create_dir_all(a.join(&log).parent().unwrap()).unwrap();
+                fs::write(a.join(&log), fs::read(&rows).unwrap()).unwrap();
+                config.extra_args = vec![format!("--add-dir={library}")];
+                config.resume = Some(vapor::swap::ResumeConversation {
+                    id: ID.into(),
+                    account: AccountId("claude:a".into()),
+                });
+                vec![("claude:a", a.as_path(), asks.as_path())]
+            };
+            let (outcome, screen, _, _) = run_claude_pool(config, &harnesses);
+            let args = fs::read_to_string(app.join("args")).unwrap_or_default();
+            assert_eq!(outcome.unwrap().exit_code, 0, "{args}\n{screen}");
+            assert_eq!(args.lines().count(), 1, "{args}\n{screen}");
+            for given in [format!("--add-dir={library}"), format!("--resume {ID}")] {
+                assert!(args.contains(&given), "{given}: {args}");
+            }
+            if moves {
+                let line = fs::read_to_string(app.join("received")).unwrap();
+                assert_eq!(line, CONTINUE_PROMPT);
+            } else {
+                // Nobody is told that the session waits for them.
+                assert!(!screen.contains("\x1b]7501;state=blocked"), "{screen}");
+            }
+        }
+    }
+
+    // [limit.switch]
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
     /// the handoff, and a session that has nothing to do stays where it is. About a long
@@ -15375,6 +15497,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_message_that_arrives_during_a_move_reaches_the_next_client,
         real_pty_a_long_conversation_moves_while_its_client_keeps_writing,
         real_pty_a_long_conversation_moves_from_a_refusal_above_the_prompt,
+        real_pty_a_folder_that_the_person_added_needs_no_second_yes,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,

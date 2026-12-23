@@ -45,8 +45,13 @@ pub struct Running {
     pub ultracode: Option<bool>,
     /// The permission mode of the last prompt, or the one that a later row names.
     pub mode: Option<Mode>,
-    /// The folders that the person added with `/add-dir`. Claude Code forgets them when it ends.
+    /// The folders that the person added with `/add-dir` and that are open since, by their real
+    /// paths. Claude Code forgets them when it ends.
     pub folders: Vec<String>,
+    /// Those that the person took out in `/permissions`.
+    pub closed: Vec<String>,
+    /// All that the client last had open beside its own, however they came there.
+    pub open: Option<Vec<String>>,
     /// What the rows so far say about the next ones. Whoever reads a record in parts gives it
     /// to the next part.
     pub aside: Aside,
@@ -83,8 +88,13 @@ const ULTRACODE_ROW: &str = "\"ultra_effort_";
 /// usage limit.
 const MODEL_ROW: &str = "\"modelId\"";
 const EFFORT_SET: &str = "Set effort level to ";
-/// The folder stands between these in the answer to `/add-dir`, in bold.
+/// The folder stands between these in the answer to `/add-dir`, in bold,
 const FOLDER_ADDED: (&str, &str) = ("Added \u{1b}[1m", "\u{1b}[22m as a working directory");
+/// and between these when the person takes it out in `/permissions`.
+const FOLDER_CLOSED: (&str, &str) = ("Removed directory \u{1b}[1m", "\u{1b}[22m from workspace");
+/// Claude Code writes an attachment row of type `environment` when a turn starts and this has
+/// changed.
+const OPEN_FOLDERS: &str = "\"additionalWorkingDirectories\"";
 /// Claude Code names its permission mode in the row of each prompt, and in a row of type
 /// `permission-mode` near both ends of a turn and when it ends. The last one is the mode
 /// that a resumed conversation comes back in.
@@ -162,6 +172,9 @@ struct Row {
     /// The output of a command in a `system` row.
     #[serde(default)]
     content: Text,
+    /// `local` for a command that ran in the client. Typed text can have the same words.
+    #[serde(default, rename = "rowSource")]
+    source: Text,
     #[serde(default)]
     message: Option<Message>,
     #[serde(default)]
@@ -232,6 +245,7 @@ impl Running {
             PERMISSION_MODE,
             REPLACED_ROW,
             ULTRATHINK_ROW,
+            OPEN_FOLDERS,
         ];
         if !said.iter().any(|mark| line.contains(mark)) {
             return;
@@ -262,6 +276,12 @@ impl Running {
                         self.ultracode = Some(false);
                     }
                     Some("ultrathink_effort") => self.aside.level = true,
+                    Some("environment") => {
+                        if let Some(open) = open_folders(line) {
+                            self.folders.retain(|folder| open.contains(folder));
+                            self.open = Some(open);
+                        }
+                    }
                     Some("model") => {
                         let named = attachment.identity.and_then(|identity| identity.model.0);
                         self.runs(named);
@@ -287,6 +307,9 @@ impl Running {
             (Some("user"), _) => {
                 if let Some(text) = row.message.and_then(|message| message.content.0) {
                     self.command_said(&text);
+                    if row.source.0.as_deref() == Some("local") {
+                        self.folder_said(&text);
+                    }
                 }
             }
             (Some("system"), Some("local_command")) => {
@@ -357,15 +380,46 @@ impl Running {
         {
             self.effort = Some(effort.to_owned());
         }
-        let folder = text.strip_prefix(FOLDER_ADDED.0);
-        if let Some((folder, _)) = folder.and_then(|rest| rest.split_once(FOLDER_ADDED.1)) {
-            self.folders.push(folder.to_owned());
-        }
         self.aside.ultracode = text.contains(&format!("Ultracode off{NOT_HERE}"));
         if let Some(on) = ultracode_said(text) {
             self.ultracode = Some(on);
         }
     }
+
+    /// Takes the answer to `/add-dir` or `/permissions`.
+    fn folder_said(&mut self, content: &str) {
+        let text = content.trim_start().strip_prefix(OUTPUT);
+        let between = |(before, after): (&str, &str)| {
+            let (folder, _) = text?.strip_prefix(before)?.split_once(after)?;
+            Some(real(folder))
+        };
+        if let Some(folder) = between(FOLDER_ADDED) {
+            self.closed.retain(|closed| *closed != folder);
+            self.folders.push(folder);
+        } else if let Some(folder) = between(FOLDER_CLOSED) {
+            self.folders.retain(|added| *added != folder);
+            if let Some(open) = &mut self.open {
+                open.retain(|one| *one != folder);
+            }
+            self.closed.push(folder);
+        }
+    }
+}
+
+/// The folders that an `environment` row says are open beside the session's own.
+fn open_folders(line: &str) -> Option<Vec<String>> {
+    let row: Value = serde_json::from_str(line).ok()?;
+    let open = row.pointer("/attachment/snapshot/additionalWorkingDirectories")?;
+    let open = open.as_array()?.iter().filter_map(Value::as_str);
+    Some(open.map(real).collect())
+}
+
+/// Claude Code writes a folder as the person typed it, and asks about its real path.
+fn real(folder: &str) -> String {
+    let whole = Path::new(folder).is_absolute();
+    let real = whole.then(|| fs::canonicalize(folder).ok()).flatten();
+    let real = real.and_then(|path| path.into_os_string().into_string().ok());
+    real.unwrap_or_else(|| folder.to_owned())
 }
 
 /// Reads what the conversation in `transcript` last ran with.
@@ -643,26 +697,76 @@ mod tests {
         assert_eq!(read(&[other.to_string()]), Running::default());
     }
 
-    /// The answers of Claude Code 2.1.357.
+    /// The rows of Claude Code 2.1.357.
     #[test]
-    fn the_folders_that_the_person_adds_are_read() {
+    fn the_folders_that_the_person_adds_and_takes_out_are_read() {
         let added = |folder: &str, rest: &str| {
             output(&format!(
                 "Added \u{1b}[1m{folder}\u{1b}[22m as a working directory{rest}"
             ))
         };
+        let closed = |folder: &str| {
+            output(&format!(
+                "Removed directory \u{1b}[1m{folder}\u{1b}[22m from workspace"
+            ))
+        };
+        let open = |folders: &[&str]| {
+            let snapshot = serde_json::json!({"additionalWorkingDirectories": folders});
+            serde_json::json!({"type": "attachment", "isSidechain": false,
+                "attachment": {"type": "environment", "snapshot": snapshot}})
+            .to_string()
+        };
         let mut subagent: Value = serde_json::from_str(&added("/other", "")).unwrap();
         subagent["isSidechain"] = true.into();
-        let said = read(&[
+        // Somebody types the same words as a prompt.
+        let mut typed: Value = serde_json::from_str(&added("/typed", "")).unwrap();
+        typed["rowSource"] = Value::Null;
+        let mut rows = vec![
             added(
                 "/work/the library",
                 " for this session \u{b7} /permissions to manage",
             ),
             subagent.to_string(),
+            typed.to_string(),
             output("\u{1b}[1m/work\u{1b}[22m is already added as a working directory."),
             added("/work/docs", " and saved to local settings"),
-        ]);
+        ];
+        let said = read(&rows);
         assert_eq!(said.folders, ["/work/the library", "/work/docs"]);
+        assert_eq!(said.open, None);
+
+        rows.push(open(&["/work/docs", "/work/the library", "/from/settings"]));
+        let said = read(&rows);
+        assert_eq!(said.folders, ["/work/the library", "/work/docs"]);
+        assert_eq!(said.open.unwrap().len(), 3);
+
+        rows.push(closed("/work/docs"));
+        let said = read(&rows);
+        assert_eq!(said.folders, ["/work/the library"]);
+        assert_eq!(said.closed, ["/work/docs"]);
+        assert_eq!(said.open.unwrap(), ["/work/the library", "/from/settings"]);
+
+        // A later client went on without the library, and the person adds one again.
+        rows.extend([open(&[]), added("/work/docs", "")]);
+        let said = read(&rows);
+        assert_eq!(said.folders, ["/work/docs"]);
+        assert!(said.closed.is_empty());
+    }
+
+    /// The question at the next start names the real path.
+    #[cfg(unix)]
+    #[test]
+    fn an_added_folder_is_known_by_its_real_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("library");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let said = read(&[output(&format!(
+            "Added \u{1b}[1m{}\u{1b}[22m as a working directory",
+            link.display()
+        ))]);
+        assert_eq!(said.folders, [real.to_str().unwrap()]);
     }
 
     // [sessions.options]

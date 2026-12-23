@@ -35,8 +35,8 @@ use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
 use vapor_vt::{
-    AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
-    ResumeQuestion, StatusReport,
+    AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
+    ProgramStatus, ResumeQuestion, StatusReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -578,6 +578,21 @@ impl LaunchQuestion for AccountCopyQuestion {
     }
 }
 
+impl LaunchQuestion for AddedFolder {
+    fn next_step(&self) -> FolderStep {
+        AddedFolder::next_step(self)
+    }
+
+    /// `allowed` holds a folder that the person added in this session.
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
+        Some(allowed.iter().any(|folder| self.names(folder)))
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.moved_from(previous)
+    }
+}
+
 impl LaunchQuestion for ResumeQuestion {
     fn next_step(&self) -> FolderStep {
         ResumeQuestion::next_step(self)
@@ -621,6 +636,8 @@ pub struct LaunchAnswerer<Q> {
 
 /// Answers the folder question a client asks at launch.
 pub type FolderAnswerer = LaunchAnswerer<FolderQuestion>;
+/// Answers for one folder beside the session's own. Claude Code asks about one after the other.
+pub(crate) type AddedAnswerer = LaunchAnswerer<AddedFolder>;
 
 impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     /// `allowed_folders` is what the question may name: the session's folder in every
@@ -648,6 +665,11 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     /// An answerer for another question of the same client.
     pub(crate) fn beside<R: LaunchQuestion>(&self) -> LaunchAnswerer<R> {
         LaunchAnswerer::new(true, Vec::new(), self.started, self.pace)
+    }
+
+    /// Whether this one is for what the question names.
+    pub(crate) fn is_for(&self, question: &Q) -> bool {
+        question.names_only(&self.allowed_folders, &self.repositories) == Some(true)
     }
 
     /// Lets an answer cover the repositories with these roots.

@@ -5,6 +5,7 @@
 
 use super::*;
 use vapor_proto::dispatch::Started;
+use vapor_providers::claude_running::Running;
 use vapor_providers::mode::Mode;
 
 const CONVERSATION: &str = "01a29d9f-6a00-7222-8333-444455556666";
@@ -871,6 +872,8 @@ struct Walk {
     records: BTreeMap<ProviderKind, PathBuf>,
     /// What the last client was started with.
     argv: Vec<String>,
+    /// For how many folders something answers there.
+    answers: usize,
     /// What the daemon was told, the newest last.
     said: Arc<Mutex<Vec<Runs>>>,
 }
@@ -944,6 +947,7 @@ impl Walk {
             client: idle_handoff_client().0,
             records: BTreeMap::new(),
             argv: Vec::new(),
+            answers: 0,
             said,
             dir,
         }
@@ -1039,7 +1043,7 @@ impl Walk {
                 };
                 argv.extend([open.to_owned(), CONVERSATION.to_owned()]);
             }
-            self.runner.launched(kind, &argv);
+            self.answers = self.runner.launched(kind, &argv).len();
             self.runner.registers(&login, Some(CONVERSATION));
             self.client.account = login.clone();
             self.client.provider = kind;
@@ -1078,8 +1082,10 @@ impl Walk {
 
 /// Claude Code asks about each folder of `--add-dir` that its login doesn't trust, at every
 /// start. Seen in 2.1.357, also for a folder that the person had allowed in the conversation.
+/// Nobody sees that question after a move, so Vapor answers it with the yes that they gave in
+/// this session. Without one, the folder stays closed and the session moves.
 #[test]
-fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
+fn a_typed_folder_goes_along_with_the_yes_that_the_person_gave() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path().canonicalize().unwrap();
     let app = dir.join("app");
@@ -1105,8 +1111,8 @@ fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
     ] {
         let mut config = RunnerConfig::new(ProviderKind::Claude, app.to_string_lossy());
         config.extra_args = words(&format!("--ide {typed} --verbose"));
-        let runner = Walk::runner(config, &Arc::default());
-        let start = |first| {
+        let mut runner = Walk::runner(config, &Arc::default());
+        let start = |runner: &PtySessionRunner<LocalPoolStore>, first| {
             let start = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
             let argv = start.0.argv.join(" ");
             let (_, after) = argv.split_once("--ide").unwrap();
@@ -1114,17 +1120,29 @@ fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
             (folders.trim().to_owned(), start.2)
         };
         // The person sees what the first client asks.
-        assert_eq!(start(true), (typed.to_owned(), None));
+        assert_eq!(start(&runner, true), (typed.to_owned(), None));
         let notice = goes_along.map(|_| super::mode::LEFT_OUT);
-        let folders = goes_along.unwrap_or(typed).to_owned();
-        assert_eq!(start(false), (folders, notice), "{typed}");
+        let without = (goes_along.unwrap_or(typed).to_owned(), notice);
+        assert_eq!(start(&runner, false), without, "{typed}");
+
+        // The client had it open, so they said yes.
+        let open = Running {
+            open: Some(vec![dir.join("new").to_string_lossy().into_owned()]),
+            ..Running::default()
+        };
+        runner.heard(&claude, &Running::default(), &open);
+        if typed.contains("../new") {
+            assert_eq!(start(&runner, false), (typed.to_owned(), None));
+        }
+        runner.config.auto_approve_folder = false;
+        assert_eq!(start(&runner, false), without, "{typed}");
     }
 }
 
-/// Claude Code forgets a folder that the person added when it ends, and asks about it at the
-/// next start if the login doesn't trust it. Seen in 2.1.357.
+/// Claude Code forgets a folder that the person added when it ends. No login here trusts the
+/// folder. Their yes holds for the session until they take the folder out.
 #[test]
-fn a_folder_that_the_person_adds_stays_open() {
+fn a_folder_that_the_person_adds_stays_open_until_they_take_it_out() {
     use ProviderKind::{Antigravity, Claude, Codex};
     let start = start(
         vapor_proto::home::Family::Opus,
@@ -1136,37 +1154,38 @@ fn a_folder_that_the_person_adds_stays_open() {
     let library = elsewhere.path().canonicalize().unwrap().join("the library");
     fs::create_dir(&library).unwrap();
     let library = library.to_string_lossy().into_owned();
-    let trusts = login(walk.dir.path(), Claude, "two").config_dir.unwrap();
-    fs::create_dir_all(&trusts).unwrap();
-    let projects = serde_json::json!({"projects": {&*library: {"hasTrustDialogAccepted": true}}});
-    fs::write(
-        Path::new(&trusts).join(".claude.json"),
-        projects.to_string(),
-    )
-    .unwrap();
     let option = format!("--add-dir={library}");
     let opus = "claude-opus-5-6 high without";
-    let adds = format!("runs claude-opus-5-6 high; /add-dir {library}; /add-dir /not/there");
-    walk.goes(&[("claude:one", opus, &adds)]);
-    // Nothing says here that Codex may write.
+    let adds = format!(
+        "runs claude-opus-5-6 high; /add-dir {library}; /add-dir /not/there; open {library}"
+    );
+    let takes_out = format!("/permissions {library}");
     let nothing: &[&String] = &[];
-    for (stop, runs, folders) in [
-        ("claude:two", opus, &[&option][..]),
-        ("again claude:two", opus, &[&option]),
-        ("codex:one", "gpt-6.3-astra high", nothing),
-        ("claude:one", opus, nothing),
-        ("claude:two", opus, &[&option]),
+    for (stop, runs, happens, folders) in [
+        ("claude:one", opus, &*adds, nothing),
+        ("claude:two", opus, "", &[&option][..]),
+        ("again claude:two", opus, "", &[&option]),
+        // Nothing says here that Codex may write.
+        ("codex:one", "gpt-6.3-astra high", "", nothing),
+        ("claude:one", opus, &takes_out, &[&option]),
+        ("claude:two", opus, "", nothing),
+        ("again claude:one", opus, "", nothing),
     ] {
-        walk.goes(&[(stop, runs, "")]);
+        walk.goes(&[(stop, runs, happens)]);
         let given = walk.argv.iter().filter(|arg| arg.starts_with("--add-dir"));
         assert_eq!(given.collect::<Vec<_>>(), folders, "{stop}");
+        assert_eq!(walk.answers, folders.len(), "{stop}");
     }
 
+    let added = |folders: &[&str]| Running {
+        folders: folders.iter().map(|&folder| folder.into()).collect(),
+        ..Running::default()
+    };
     let mut held = super::mode::Held::default();
-    held.adds([library.clone(), library, "docs".into()]);
+    held.folders_said(&Running::default(), &added(&[&library, "docs"]), &[]);
     let with = |kind, line: &str| {
         let mut args = words(line);
-        held.open_folders(kind, &mut args);
+        held.open_folders(kind, "/", &mut args);
         args.join(" ")
     };
     for (kind, line) in [
@@ -1175,12 +1194,59 @@ fn a_folder_that_the_person_adds_stays_open() {
         (Codex, "-c sandbox_mode=\"workspace-write\""),
     ] {
         assert_eq!(with(kind, line), format!("{option} {line}"));
+        assert_eq!(with(kind, &with(kind, line)), with(kind, line));
     }
     // It brings the folders of a conversation back, and refuses to fork one beside the option.
     // A new one ends at once if it may only read.
     let reads = "-c sandbox_mode=\"read-only\"";
     for line in ["resume x", "fork x", reads, "--model x"] {
         assert_eq!(with(Codex, line), line);
+    }
+}
+
+/// Settings can open a folder too, and that is nobody's yes. A no takes back an earlier yes.
+#[test]
+fn only_the_person_says_yes_to_a_folder() {
+    let library = || vec!["/work/library".to_owned()];
+    let open = |folders: Vec<String>| Running {
+        open: Some(folders),
+        ..Running::default()
+    };
+    let none = Running::default();
+    let mut held = super::mode::Held::default();
+    held.folders_said(&none, &open(library()), &[]);
+    assert!(held.passes(library()).is_empty());
+    held.folders_said(&none, &open(library()), &library());
+    assert_eq!(held.passes(library()), library());
+    // What another client had open before says nothing about this one.
+    held.folders_said(&open(Vec::new()), &none, &library());
+    assert_eq!(held.passes(library()), library());
+    held.folders_said(&none, &open(Vec::new()), &library());
+    assert!(held.passes(library()).is_empty());
+}
+
+/// A hidden client that asks about any other folder is given up, and gets no key.
+#[test]
+fn a_question_about_another_added_folder_is_never_answered() {
+    use vapor_vt::samples::{CLAUDE_ADDED_FOLDER_QUESTION, FOLDER};
+    for (enabled, folder) in [(true, "/tmp/vapor-fixture/other"), (false, FOLDER)] {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        let folders = vec![folder.to_owned()];
+        pty.adds = vec![AddedAnswerer::new(enabled, folders, Instant::now(), pace)];
+        let question = CLAUDE_ADDED_FOLDER_QUESTION.into();
+        reader.send(PtyEvent::Output(question)).unwrap();
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            |_, _| true,
+        );
+        assert!(matches!(
+            result,
+            AdmissionResult::Asks(StartQuestion::Other)
+        ));
+        assert!(written.text().is_empty());
     }
 }
 
@@ -1195,7 +1261,10 @@ fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
              <command-args>{args}</command-args>"
         );
         let says = format!("<local-command-stdout>{says}</local-command-stdout>");
-        let row = |text| json!({"type": "user", "message": {"role": "user", "content": text}});
+        let row = |text| {
+            json!({"type": "user", "rowSource": "local",
+                "message": {"role": "user", "content": text}})
+        };
         vec![row(command), row(says)]
     };
     match (kind, &words[..]) {
@@ -1238,6 +1307,14 @@ fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
             );
             command("add-dir", folder, says)
         }
+        (ProviderKind::Claude, ["/permissions", ..]) => {
+            let folder = &line["/permissions ".len()..];
+            let says = format!("Removed directory \u{1b}[1m{folder}\u{1b}[22m from workspace");
+            command("permissions", "", says)
+        }
+        (ProviderKind::Claude, ["open", ..]) => vec![json!({"type": "attachment",
+            "attachment": {"type": "environment", "snapshot":
+                {"additionalWorkingDirectories": [&line["open ".len()..]]}}})],
         (ProviderKind::Claude, ["/model", ..]) => {
             let (typed, name) = line["/model".len()..].split_once("= ").unwrap();
             let says = format!("Set model to `{name}` and saved as your default for new sessions");

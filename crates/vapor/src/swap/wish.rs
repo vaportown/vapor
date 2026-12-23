@@ -7,8 +7,10 @@
 
 use super::running::Kept;
 use super::{PtySessionRunner, RunnerConfig, mode};
+use crate::autopilot::AddedAnswerer;
 use portable_pty::CommandBuilder;
 use std::path::PathBuf;
+use std::time::Instant;
 use vapor_core::contracts::{PoolTransport, SpawnSpec};
 use vapor_core::strength;
 use vapor_proto::dispatch::{Launched, Started};
@@ -262,16 +264,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    /// A client starts with these arguments.
-    pub(super) fn launched(&self, kind: ProviderKind, argv: &[String]) {
+    /// A client starts with these arguments. Answers with what answers for the folders that the
+    /// person said yes to in this session. Claude Code asks about each one that its login
+    /// doesn't trust.
+    pub(super) fn launched(&self, kind: ProviderKind, argv: &[String]) -> Vec<AddedAnswerer> {
         self.chosen.replace(Kept::of(kind, argv));
         self.anew.set(!mode::opens(kind, argv));
         self.unheard.set(true);
-        self.held.borrow_mut().starts(kind, argv);
+        let mut held = self.held.borrow_mut();
+        held.starts(kind, argv);
+        if kind != ProviderKind::Claude {
+            return Vec::new();
+        }
+        let agreed = held.passes(mode::folders(&self.folder.borrow(), argv));
+        let (answers, pace) = (self.config.auto_approve_folder, self.config.pace);
+        let one = |folder| AddedAnswerer::new(answers, vec![folder], Instant::now(), pace);
+        agreed.into_iter().map(one).collect()
     }
 
     /// Takes in what a client's record says about the past, and what is new.
     pub(super) fn heard(&self, login: &AccountRecord, old: &Running, new: &Running) {
+        let mut held = self.held.borrow_mut();
+        held.recorded(login.provider, old.mode, new.mode);
+        if login.provider == self.config.provider {
+            let typed = mode::folders(&self.config.cwd, &self.config.extra_args);
+            held.folders_said(old, new, &typed);
+        } else {
+            held.folders_said(old, new, &[]);
+        }
+        drop(held);
         // A conversation that is new since the launch has no past.
         if self.anew.replace(false) {
             self.says(login, old);

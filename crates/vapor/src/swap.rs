@@ -101,7 +101,7 @@ use crate::approvals::{
     Approver, LastScreen, MenuInput, SessionFacts, checked_out_branch,
 };
 use crate::autopilot::{
-    AccountCopier, Continuation, ContinueAction, FailureRead, FolderAnswerer,
+    AccountCopier, AddedAnswerer, Continuation, ContinueAction, FailureRead, FolderAnswerer,
     INBOX_PERSON_QUIET_MS, Inbox, InboxAction, Observed, Pace, ScreenQuestion, Status,
     StatusTracker, TermModes,
 };
@@ -763,6 +763,8 @@ struct LivePty {
     enters_written: std::cell::Cell<u64>,
     /// Answers Claude Code's questions about a conversation another account started.
     copier: AccountCopier,
+    /// What answers for the folders that the person added in this session.
+    adds: Vec<AddedAnswerer>,
     /// Looks for the conversation the client made when it copied one to this account.
     copy_watch: Option<CopyWatch>,
     /// The conversations the profile held for this folder at launch, for a launch that
@@ -1245,6 +1247,7 @@ impl LivePty {
             choice_audit: Default::default(),
             review_route: ReviewRoute::Terminal,
             launch_notice: None,
+            adds: Vec::new(),
         })
     }
 
@@ -1379,7 +1382,8 @@ impl LivePty {
                 && self.copier.copied_at().is_none()
                 && self.copier.left_to_person().is_none()
         });
-        if self.settings.is_none() || (!folder && copy.is_none()) {
+        let added = !self.adds.is_empty() && vapor_vt::read_added_folder(&self.screen).is_some();
+        if self.settings.is_none() || (!folder && !added && copy.is_none()) {
             return true;
         }
         let latest = match self.read_settings(pending) {
@@ -1388,8 +1392,13 @@ impl LivePty {
             Err(settings::Unread::Later) => return false,
             Err(settings::Unread::Gone) => None,
         };
-        if folder && !latest.as_ref().is_some_and(|s| s.approve_folder) {
-            answerer.key_withheld();
+        if !latest.as_ref().is_some_and(|s| s.approve_folder) {
+            if folder {
+                answerer.key_withheld();
+            }
+            if added {
+                self.adds.iter_mut().for_each(AddedAnswerer::key_withheld);
+            }
         }
         if let Some(question) = copy
             && !latest.is_some_and(|s| s.copy_conversation)
@@ -1418,6 +1427,28 @@ impl LivePty {
         {
             answerer.key_withheld();
         }
+    }
+
+    /// The person has said yes to these folders in this session. Says whether the question
+    /// about one of them needs nobody else.
+    fn answer_added(&mut self, now: Instant, selection: Option<MenuSelection<'_>>) -> bool {
+        let Some(question) = vapor_vt::read_added_folder(&self.screen) else {
+            return false;
+        };
+        let Some(at) = self.adds.iter().position(|adds| adds.is_for(&question)) else {
+            return false;
+        };
+        let mut answerer = self.adds.swap_remove(at);
+        let quiet = now.duration_since(self.last_output);
+        let typed = selection.is_some_and(|seen| seen.generation != 0 || !seen.current());
+        if let Some(key) = answerer.observe(now, Some(&question), quiet, typed, &self.modes)
+            && !matches!(self.send_launch_key(key, selection), Ok(true))
+        {
+            answerer.key_withheld();
+        }
+        let answering = answerer.answering(now);
+        self.adds.push(answerer);
+        answering
     }
 
     /// A person may have typed into an earlier client. Only input while the
@@ -3437,9 +3468,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         if let Some((old, new)) = settings {
             self.heard(login, &old, &new);
-            let mut held = self.held.borrow_mut();
-            held.recorded(login.provider, old.mode, new.mode);
-            held.adds(old.folders.into_iter().chain(new.folders));
         }
     }
 
@@ -5471,6 +5499,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Some(selection),
                     );
                     active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
+                    active.answer_added(now, Some(selection));
                 });
             }
             if (!policy.enabled && (view.folder_question.is_some() || view.account_copy.is_some()))
@@ -5827,7 +5856,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
             let answering = policy.enabled
-                && (answerer.answering(now) || approver.engaged() || active.copier.answering(now));
+                && (answerer.answering(now)
+                    || approver.engaged()
+                    || active.copier.answering(now)
+                    || active.adds.iter().any(|adds| adds.answering(now)));
 
             // The daemon can confirm an interrupted turn after its client opened. The turn goes
             // on all the same, unless somebody typed or the session moved meanwhile.
@@ -8114,7 +8146,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.forks = forks;
         pty.review_route = review_route;
         pty.launch_notice = launch_notice.or(pty.launch_notice.filter(|_| initial));
-        self.launched(pty.provider, &spec.argv);
+        pty.adds = self.launched(pty.provider, &spec.argv);
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -8548,14 +8580,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             named: Mode::of(self.config.provider, &self.config.extra_args),
             reviewed: owned_auto_review,
         };
-        let permissions = self.held.borrow_mut().settle(&start, &mut extra);
-        self.held
-            .borrow()
-            .open_folders(account.provider, &mut extra);
+        let mut held = self.held.borrow_mut();
+        let permissions = held.settle(&start, &mut extra);
+        let (cwd, answers) = (&self.config.cwd, self.config.auto_approve_folder);
+        held.open_folders(account.provider, cwd, &mut extra);
         // The person sees what a client asks that they start themself.
         let left_out = account.provider == ProviderKind::Claude
             && typed.is_empty()
-            && mode::only_trusted(account, &self.config.cwd, &mut extra);
+            && held.only_agreed(account, cwd, answers, &mut extra);
+        drop(held);
         let model = self
             .config
             .model
@@ -13748,6 +13781,7 @@ mod tests {
             choice_audit: Default::default(),
             review_route: ReviewRoute::Terminal,
             launch_notice: None,
+            adds: Vec::new(),
         };
         let tx = ScriptedReader { reads, tx };
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());

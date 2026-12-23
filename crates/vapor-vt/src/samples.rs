@@ -48,6 +48,19 @@ pub const WORKTREE: &str = "/tmp/vapor-fixture/worktree";
 /// "Opened from" is missing.
 pub const CLAUDE_REPOSITORY_QUESTION: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Trust this repository?\r\n\r\n /tmp/vapor-fixture/project\r\n Opened from /tmp/vapor-fixture/worktree\r\n\r\n Files here can run code without asking. Learn more\r\n\r\n ❯ No, exit\r\n   Yes, I trust this repository\r\n\r\n Enter to confirm · Esc to cancel";
 
+/// Claude Code's question about [`FOLDER`] when `--add-dir` names it and the login doesn't trust
+/// it. The pointer starts on the no. Recorded in 2.1.357, with 120 columns.
+pub const CLAUDE_ADDED_FOLDER_QUESTION: &str = concat!(
+    "\x1b[2J\x1b[H────────────────────────────────────────\r\n",
+    " Adding a new directory:\r\n\r\n /tmp/vapor-fixture/project\r\n\r\n",
+    " This session hasn't worked here before. Is this a directory you created or one you trust?\r\n",
+    " Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run\r\n",
+    " commands, and so can the git settings of its repository. Your answer holds for this session. Starting Claude Code in\r\n",
+    " this directory and trusting it there lasts, and covers its whole repository or everything below it.\r\n\r\n",
+    " Learn more: https://code.claude.com/docs/en/permissions\r\n\r\n",
+    " ❯ No, start without it\r\n   Yes, add it\r\n\r\n enter to confirm · esc to exit"
+);
+
 /// Codex with an empty editor: `CodexState::EmptyInputBox`.
 pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
