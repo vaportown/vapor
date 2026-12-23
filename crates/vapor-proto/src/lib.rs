@@ -79,6 +79,19 @@ pub struct HostId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+impl SessionId {
+    /// The session whose wrapper has this `pid` and `began` then, in seconds since 1970.
+    pub fn new(pid: u32, began: u64) -> Self {
+        Self(format!("vapor-{pid}-{began}"))
+    }
+
+    /// When its wrapper began, or none if the ID has another form.
+    pub fn began(&self) -> Option<u64> {
+        let (_, began) = self.0.strip_prefix("vapor-")?.split_once('-')?;
+        began.parse().ok()
+    }
+}
+
 /// Monotonic fencing token issued by `vapord` for every lease acquisition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LeaseToken(pub u64);
@@ -1046,8 +1059,8 @@ pub struct DispatchRequest {
 pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 
 /// The facet of a session whose wrapper vanished without reporting an exit, or whose
-/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed. `heard`, the
-/// time of its last word, is in it until Vapor knows whether to offer to open it again.
+/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed. `began`, the
+/// time when its wrapper did, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
 /// The wrapper resumes conversation `id` from `account_id`, then sends the facet's
@@ -2029,6 +2042,16 @@ mod tests {
         );
         let settle: InboxSettle = serde_json::from_str(r#"{"outcome":"sent"}"#).unwrap();
         assert_eq!(settle.outcome, InboxSettle::SENT);
+    }
+
+    #[test]
+    fn a_session_id_says_when_its_wrapper_began() {
+        let id = SessionId::new(25047, 1_798_026_219);
+        assert_eq!(id.0, "vapor-25047-1798026219");
+        assert_eq!(id.began(), Some(1_798_026_219));
+        for other in ["", "vapor-", "vapor-25047", "vapor-25047-", "mission-1-2"] {
+            assert_eq!(SessionId(other.into()).began(), None);
+        }
     }
 
     #[test]

@@ -1083,7 +1083,7 @@ impl RunnerConfig {
         Self {
             provider,
             tier: ModelTier::Frontier,
-            session_id: SessionId(format!("vapor-{pid}-{now}")),
+            session_id: SessionId::new(pid, now),
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
@@ -1581,7 +1581,7 @@ impl LivePty {
         } else {
             None
         };
-        let conversation_source = (provider == ProviderKind::Codex || index_metadata)
+        let conversation_source = (provider != ProviderKind::Claude || index_metadata)
             .then(|| {
                 let profile = match provider {
                     ProviderKind::Antigravity => agy_brain_dir(&account)
@@ -3606,7 +3606,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     account.readiness = AccountReadiness::SignedOut;
                 }
             }
-            no_eligible_harness_error(self.config.provider, &accounts, now_secs())
+            let now = now_secs();
+            let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+            no_eligible_harness_error(self.config.provider, &accounts, now, offset)
         })?;
 
         match self.spawn_for_lease(&initial_lease, true) {
@@ -9273,7 +9275,7 @@ impl LeaseHeartbeat {
                             let id = if run_turn {
                                 metadata.observe(&conv)?
                             } else if run_conv {
-                                conv.codex_conversation_id()?
+                                conv.conversation_id()?
                             } else {
                                 return None;
                             };
@@ -10116,7 +10118,10 @@ fn no_eligible_harness_error(
     provider: ProviderKind,
     accounts: &[vapor_proto::AccountRecord],
     now_secs: u64,
+    utc_offset: i32,
 ) -> String {
+    use vapor_core::ranking;
+
     let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
     if matching.is_empty() {
         return format!(
@@ -10129,7 +10134,7 @@ fn no_eligible_harness_error(
     let mut at_limit = 0usize;
     let mut signed_out = 0usize;
     for a in &matching {
-        if vapor_core::ranking::operator_hold(&a.readiness) {
+        if ranking::operator_hold(&a.readiness) {
             held += 1;
             continue;
         }
@@ -10138,7 +10143,7 @@ fn no_eligible_harness_error(
             vapor_proto::AccountReadiness::Limited { .. } => at_limit += 1,
             vapor_proto::AccountReadiness::SignedOut => signed_out += 1,
             vapor_proto::AccountReadiness::Ready => {
-                if vapor_core::ranking::account_limit(a, now_secs) {
+                if ranking::account_limit(a, now_secs) {
                     at_limit += 1;
                 }
             }
@@ -10160,17 +10165,18 @@ fn no_eligible_harness_error(
     }
     says.push('.');
     // One that needs the person doesn't come back by itself.
-    let back = matching.iter().filter_map(|login| {
-        let limit = vapor_core::ranking::account_limit_until(login, now_secs);
-        match &login.readiness {
+    let returns = matching.iter().filter_map(|login| {
+        let limit = ranking::account_limit_until(login, now_secs);
+        let at = match &login.readiness {
             AccountReadiness::Ready => limit,
-            other => Some(vapor_core::ranking::lifts_at(other)?).max(limit),
-        }
+            other => Some(ranking::lifts_at(other)?).max(limit),
+        }?;
+        (at > now_secs).then(|| (at, ranking::limit_is_a_guess(login, now_secs)))
     });
-    if let Some(at) = back.filter(|at| *at > now_secs).min() {
-        let offset = vapor_os::terminal::utc_offset(now_secs).unwrap_or(0);
-        let at = vapor_core::usage_outlook::when(at, now_secs, offset);
-        says.push_str(&format!(" The first one is back {at}."));
+    // An earlier retry makes the first return uncertain. A known reset wins a tie.
+    if let Some((at, false)) = returns.min() {
+        let back = vapor_core::usage_outlook::back(at, now_secs, utc_offset);
+        says.push_str(&format!(" The first one is {back}."));
     }
     says + " Run `vapor harness ls` to check availability."
 }
@@ -15700,13 +15706,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     signed_out,
                     other_provider.clone()
                 ],
-                now
+                now,
+                3_600,
             ),
             "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out). \
-             The first one is back in 17m. Run `vapor harness ls` to check availability."
+             The first one is back at 1:42am. Run `vapor harness ls` to check availability."
         );
         assert_eq!(
-            no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], now),
+            no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], now, 0),
             "Vapor has no Antigravity login. Run `vapor harness login antigravity` to add one."
         );
         // Expired 100% window is not counted as at limit and falls back to the generic message.
@@ -15725,9 +15732,33 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             earned_reset_available: false,
         });
         assert_eq!(
-            no_eligible_harness_error(ProviderKind::Claude, &[expired], now),
+            no_eligible_harness_error(ProviderKind::Claude, &[expired], now, 0),
             "No eligible harness for `claude`. Run `vapor harness ls` to check availability."
         );
+    }
+
+    #[test]
+    fn the_first_login_return_needs_a_known_time() {
+        let now = 23 * 3_600 + 55 * 60; // Thursday, five minutes before midnight UTC.
+        let reset = now + 20 * 60;
+        let mut known = codex_account("codex:a", "a", Path::new("/fixture/a"), false);
+        known.readiness = vapor_core::ranking::hold_readiness("maintenance".into(), Some(reset));
+        let paused = codex_account("codex:b", "b", Path::new("/fixture/b"), false);
+        let mut logins = [paused, known];
+        let tomorrow = " The first one is back Fri 12:15am.";
+        for (retry, expected) in [(reset - 60, ""), (reset, tomorrow), (reset + 60, tomorrow)] {
+            logins[0].readiness = AccountReadiness::Limited {
+                reason: vapor_core::ranking::LIMIT_SEEN.into(),
+                resets_at_secs: Some(retry),
+            };
+            assert_eq!(
+                no_eligible_harness_error(ProviderKind::Codex, &logins, now, 0),
+                format!(
+                    "No eligible harness for `codex` (1 held, 1 at limit).{expected} \
+                     Run `vapor harness ls` to check availability."
+                )
+            );
+        }
     }
 
     #[test]
