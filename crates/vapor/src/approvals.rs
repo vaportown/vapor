@@ -1681,6 +1681,9 @@ impl Pending {
                 Some(DisplayLimit::HiddenLines) => {
                     "Codex hid part of the request. Review it in the session."
                 }
+                Some(DisplayLimit::OffScreen) => {
+                    "Part of the request is off the screen. Review it in the session."
+                }
                 None => "Vapor could not verify the request. Review it in the session.",
             },
             Some(ReviewCause::JudgeTimeout) => "Review timed out. Decide in the session.",
@@ -1970,6 +1973,7 @@ mod tests {
             readings: Vec::new(),
             shortcut: None,
             shown: None,
+            part: None,
         }
     }
 
