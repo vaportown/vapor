@@ -1324,28 +1324,25 @@ fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
             {"type":"tool_use","name":"AskUserQuestion","id":"open"}
         ]}}),
     );
-    let result = claude(
-        1300,
-        json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"other","content":"x".repeat(DEFAULT_TAIL_BYTES)},
-            {"type":"text","text":"Extra tool context"}
-        ]}}),
-    );
     let failure = api_error(1000, "server_error", Value::Null, json!(503));
-    fs::write(&path, lines(&[prompt(1800), ask, result, failure])).unwrap();
-    let short = read_tail(&path, DEFAULT_TAIL_BYTES).unwrap();
-    assert!(claude_session_failure(&short, SESSION).is_some());
-    let seen =
-        crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
-    assert!(claude_session_failure(seen.for_automation().unwrap(), SESSION).is_none());
-    let wider = fs::read_to_string(&path)
-        .unwrap()
-        .replace(&"x".repeat(DEFAULT_TAIL_BYTES), &"x".repeat(2_100_000));
-    fs::write(&path, wider).unwrap();
-    let clipped =
-        crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
-    assert!(claude_session_failure(clipped.records(), SESSION).is_some());
-    assert!(clipped.for_automation().is_none());
+    for size in [DEFAULT_TAIL_BYTES, 2_100_000] {
+        let result = claude(
+            1300,
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"other","content":"x".repeat(size)},
+                {"type":"text","text":"Extra tool context"}
+            ]}}),
+        );
+        let rows = [prompt(1800), ask.clone(), result, failure.clone()];
+        fs::write(&path, lines(&rows)).unwrap();
+        let short = read_tail(&path, DEFAULT_TAIL_BYTES).unwrap();
+        assert!(claude_session_failure(&short, SESSION).is_some());
+        // The first look at a long file only starts the read. This one waits for its end.
+        let provider = vapor_proto::ProviderKind::Claude;
+        assert!(crate::completed_turn::read_completed_turn(provider, &path).is_none());
+        let seen = crate::completed_turn::read_turn_tail(provider, &path).unwrap();
+        assert!(claude_session_failure(seen.for_automation().unwrap(), SESSION).is_none());
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1720,9 +1717,10 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
     assert_eq!(claude_turn_failure(&unfinished), None);
     let whole = lines(&quiet);
     assert_eq!(claude_turn_failure(whole.trim_end()), None);
-    // A blank or unreadable line ends the reading.
-    assert_eq!(claude_turn_failure(&format!("{whole}\n")), None);
+    // An unreadable line may have answered it, and a blank one can't.
     assert_eq!(claude_turn_failure(&format!("{whole}not json\n")), None);
+    let blank = claude_turn_failure(&format!("{whole}\n"));
+    assert_eq!(blank.unwrap().id, reported.id);
     assert_eq!(claude_turn_failure(""), None);
     assert_eq!(claude_turn_failure("\n"), None);
     // A tail that begins after the turn's first message still holds the failure.

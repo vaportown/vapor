@@ -214,3 +214,26 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     }
     Ok(0)
 }
+
+#[test]
+fn root_help_names_each_setting_and_its_values() {
+    // The documentation checker needs literal names in the usage lines.
+    let help = crate::embedded_text::help().unwrap();
+    let usage = help
+        .lines()
+        .filter_map(|line| line.strip_prefix("  vapor settings "))
+        .filter_map(|line| line.split_once(' '));
+    let listed = |name: &str, values: &str| {
+        usage
+            .clone()
+            .any(|(names, rest)| names.split('|').any(|word| word == name) && rest.contains(values))
+    };
+    for setting in Setting::ALL {
+        assert!(
+            listed(setting.name(), "on|off"),
+            "missing {}",
+            setting.name()
+        );
+    }
+    assert!(listed(Quality::NAME, "best|balanced"));
+}
