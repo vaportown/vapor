@@ -154,6 +154,7 @@ struct Look {
 /// Words in the place of the choice line.
 #[derive(Debug)]
 struct Said {
+    key: &'static str,
     words: String,
     /// The next key takes them away, but not before this time.
     until: u64,
@@ -556,7 +557,11 @@ impl Screen {
             self.words_at = self.ms;
         }
         self.measure();
-        let open = self.open_part();
+        // A late refusal can bring back an answer while the person types
+        // elsewhere. Only entering the queue can give it the whole column.
+        let open = self.open_part().filter(|&which| {
+            which != Which::Queue || self.focus == which || self.open == Some(which)
+        });
         if open != self.open {
             self.list_at = open.and_then(|which| {
                 let first =
@@ -675,6 +680,11 @@ impl Screen {
                 tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
+            if key == queue::FINISHED
+                && let Some(last) = words.last_mut()
+            {
+                last.asks = true;
+            }
         };
         if let Some(notice) = &self.paste_notice {
             let words = if notice.stopped {
@@ -684,7 +694,7 @@ impl Screen {
             };
             say(END_PASTE, Tone::Text, words);
         } else if let Some(said) = &self.said {
-            say(CHOICE, Tone::Text, &said.words);
+            say(said.key, Tone::Text, &said.words);
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
@@ -1178,7 +1188,7 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
-        let did = self.offer(which, key);
+        let did = self.offer(which, key, arrived);
         if did != Did::Pass {
             self.move_to(which);
             self.done(which, did);
@@ -1212,7 +1222,7 @@ impl Screen {
                 let search = self.has_tiles() && self.parts[Which::Sessions as usize].open();
                 let search = search.then_some(Which::Sessions);
                 if let Some(open) = self.open_part().or(search) {
-                    let did = self.offer(open, key);
+                    let did = self.offer(open, key, arrived);
                     self.done(open, did);
                 }
             }
@@ -1220,7 +1230,7 @@ impl Screen {
                 if self.focus != Which::Prompt && which == self.focus =>
             {
                 self.move_to(Which::Prompt);
-                let did = self.offer(Which::Prompt, key);
+                let did = self.offer(Which::Prompt, key, arrived);
                 self.done(Which::Prompt, did);
             }
             _ => {}
@@ -1296,12 +1306,42 @@ impl Screen {
         !(scrolled && row.cut.hides()) && self.targets.steady(arrived)
     }
 
-    fn offer(&mut self, which: Which, key: Key) -> Did {
+    fn offer(&mut self, which: Which, key: Key, arrived: u64) -> Did {
         if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
             return Did::Pass;
         }
+        if which == Which::Queue && key == Key::plain(Code::Esc) && self.warn_before_close(arrived)
+        {
+            return Did::Done;
+        }
         let cx = self.cx(which);
         self.parts[which as usize].key(key, &self.home, &cx)
+    }
+
+    /// Esc drops the words. If the notice is out of view, repeat it
+    /// under the prompt before letting Esc close the field.
+    fn warn_before_close(&mut self, arrived: u64) -> bool {
+        let mut seen = self.targets.in_view(arrived);
+        if seen.any(|(_, key, _)| key == queue::FINISHED) {
+            return false;
+        }
+        let lines = self.lines(Which::Queue);
+        if lines.first().is_none_or(|row| row.key != queue::FINISHED) {
+            return false;
+        }
+        let mut rows = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == Which::Queue);
+        if !rows.any(|row| row.key == queue::FINISHED && row.asks) {
+            self.said = Some(Said {
+                key: queue::FINISHED,
+                words: queue::NOTICE.into(),
+                until: 0,
+            });
+        }
+        true
     }
 
     fn paste(&mut self, text: &str) {
@@ -1407,9 +1447,9 @@ impl Screen {
             // Moving the highlight alone leaves the list open. The first Esc can
             // clear a search or go back from a question about a login.
             let esc = Key::plain(Code::Esc);
-            self.offer(open, esc);
+            self.offer(open, esc, arrived);
             if self.parts[open as usize].open() {
-                self.offer(open, esc);
+                self.offer(open, esc, arrived);
             }
         }
         self.move_to(hit.which);
@@ -1610,7 +1650,11 @@ impl Screen {
     }
 
     fn say(&mut self, words: String, until: u64) {
-        self.said = Some(Said { words, until });
+        self.said = Some(Said {
+            key: CHOICE,
+            words,
+            until,
+        });
     }
 
     fn hush(&mut self) {

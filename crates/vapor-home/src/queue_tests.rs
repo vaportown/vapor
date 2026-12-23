@@ -1488,6 +1488,77 @@ fn esc_closes_a_question_that_went_away_from_the_prompt_too() {
     assert!(place(screen.frame(), "Allow once").is_some());
 }
 
+// [queue.changed] [screen.letters]
+#[test]
+fn a_late_refusal_leaves_room_for_the_prompt() {
+    for width in [40, 60, 80] {
+        let mut screen = at_the_queue((width, 30), feed([name()]));
+        screen.input(Input::Paste("Pages".into()), 2_500);
+        screen.frame();
+        screen.input(pressed(Code::Enter), 3_000);
+        let number = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::Answer { .. }) => Some(n),
+                _ => None,
+            })
+            .unwrap();
+        screen.daemon(feed([keys()]), 4_000);
+        screen.resize(width, 9);
+        screen.input(Input::Paste("first\nsecond\nthird".into()), 5_000);
+        assert!(place(screen.frame(), "first").is_some());
+        let refused = HomeReply::Refused {
+            why: Refusal::Gone,
+            say: "Already answered.".into(),
+        };
+        screen.daemon(FromDaemon::Reply(number, refused), 5_100);
+        screen.input(pressed(Code::Char('s')), 5_200);
+        let frame = screen.frame();
+        for line in ["first", "second", "thirds"] {
+            assert!(place(frame, line).is_some(), "{width} {line}");
+        }
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.cursor.is_some())
+        );
+        assert!(
+            screen.save(None).parts["queue"]
+                .to_string()
+                .contains("Pages")
+        );
+    }
+}
+
+// [queue.changed] [screen.guard]
+#[test]
+fn esc_waits_until_the_terminal_has_shown_how_to_close_the_answer() {
+    let mut screen = at_the_queue((40, 12), feed([name()]));
+    screen.input(Input::Paste("Pages".into()), 2_500);
+    screen.frame();
+    screen.daemon(feed([]), 3_000);
+    screen.input(pressed(Code::Esc), 4_000);
+    assert!(in_queue(screen.frame(), "Pages").is_some());
+    screen.input(pressed(Code::Esc), 5_000);
+    assert!(in_queue(screen.frame(), "Pages").is_none());
+}
+
+// [queue.changed] [screen.guard]
+#[test]
+fn esc_repeats_a_hidden_notice_before_dropping_the_words() {
+    let mut screen = a_question_went_away((80, 30));
+    screen.input(Input::Paste("\nb\nc\nd\nlast".into()), 4_000);
+    screen.resize(80, 6);
+    assert!(in_queue(screen.frame(), "Esc closes this.").is_none());
+    screen.input(pressed(Code::Esc), 5_000);
+    assert!(place(screen.frame(), NOTICE).is_some());
+    assert!(in_queue(screen.frame(), "last").is_some());
+    screen.input(pressed(Code::Esc), 6_000);
+    assert!(in_queue(screen.frame(), "last").is_none());
+}
+
 // [queue.changed]
 #[test]
 fn esc_from_the_prompt_does_not_open_the_next_answer_field() {
