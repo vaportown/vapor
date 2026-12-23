@@ -192,7 +192,24 @@ impl Desk {
             let known = self.know(managed, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
-            tasks.extend(known.view(clock).todo().into_iter().map(|what| Task::Do {
+            let mut todo = known.view(clock).todo();
+            // A pause just after Rex answered must not give an unclaimed
+            // pane the usual two minutes to start.
+            if known.managed.mission.status == Status::Paused {
+                for worker in &known.manager.workers {
+                    if matches!(worker.stage, Stage::Opening { asked: true, .. })
+                        && !todo.iter().any(
+                            |what| matches!(what, Do::Settle { key, .. } if *key == worker.key),
+                        )
+                    {
+                        todo.push(Do::Settle {
+                            key: worker.key.clone(),
+                            session: worker.session.clone(),
+                        });
+                    }
+                }
+            }
+            tasks.extend(todo.into_iter().map(|what| Task::Do {
                 mission: mission.clone(),
                 what,
                 folder: (known.managed.mission.folder.clone(), known.seen.folder),
@@ -435,7 +452,7 @@ impl Desk {
                 worker,
                 session,
             } => match self.worker(mission, worker) {
-                Ok(Some((mission, worker))) if worker.key == *key => {
+                Ok(Some((mission, worker))) if worker.key == *key && worker.session == *session => {
                     if mission.folder != folder.0 {
                         return News::Again;
                     }
@@ -454,6 +471,18 @@ impl Desk {
                             }
                         }
                     };
+                    // A checkout can take minutes. The person may have stopped
+                    // this worker or queued a different opening meanwhile.
+                    if copy.is_some() {
+                        match self.worker(&mission.id, &worker.name) {
+                            Ok(Some((m, w)))
+                                if m.folder == mission.folder
+                                    && w.key == *key
+                                    && w.session == *session => {}
+                            Ok(_) => return News::Nothing,
+                            Err(_) => return News::Again,
+                        }
+                    }
                     asked(key, self.open(&mission, &worker, session.as_deref(), copy))
                 }
                 Ok(_) => News::Nothing,
@@ -511,8 +540,13 @@ impl Desk {
         let Some(managed) = self.db()?.managed_mission(mission)? else {
             return Ok(None);
         };
+        if managed.mission.status != Status::Active {
+            return Ok(None);
+        }
         let workers = Manager::read(&managed.manager, 0).0.workers;
-        let worker = workers.into_iter().find(|worker| worker.name == name);
+        let worker = workers.into_iter().find(|worker| {
+            worker.name == name && matches!(worker.stage, Stage::Opening { asked: false, .. })
+        });
         Ok(worker.map(|worker| (managed.mission, worker)))
     }
 
@@ -640,7 +674,19 @@ impl Desk {
         match news {
             News::Nothing | News::Again => {}
             News::Pane { mission, key, pane } => {
-                self.changes(&mission, clock, |view| view.opened(&key, pane.clone()));
+                self.changes(&mission, clock, |view| {
+                    // Leave a late reply unacknowledged so the next look settles
+                    // this opening immediately, just as after a lost reply.
+                    if matches!(pane, Pane::Asked(_))
+                        && view.mission.status != Status::Active
+                        && view.manager.workers.iter().any(|w| {
+                            w.key == key && matches!(w.stage, Stage::Opening { asked: false, .. })
+                        })
+                    {
+                        return None;
+                    }
+                    view.opened(&key, pane.clone())
+                });
             }
             News::Thought {
                 mission,

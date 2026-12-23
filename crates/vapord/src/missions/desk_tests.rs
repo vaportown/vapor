@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
-use vapor_proto::home::{Client, Family};
+use vapor_proto::home::{Client, Family, MissionAct};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, SessionId,
@@ -572,6 +572,129 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.turns().len(), 2);
     assert_eq!(bed.panes(), [format!("{id}-w1")]);
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
+}
+
+// [missions.stop]
+#[test]
+fn a_pause_archive_or_stop_cancels_a_pending_worker() {
+    for decision in [Some(MissionAct::Pause), Some(MissionAct::Archive), None] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let start = bed.pending_start();
+        if let Some(act) = decision {
+            bed.db()
+                .set_mission(&bed.desk.state.host_id().0, &id, act, bed.now())
+                .unwrap();
+        } else {
+            let stop = Act::Stop {
+                session: "w1".into(),
+            };
+            crate::missions::act(&bed.desk.state, &id, &Author::Person, &stop).unwrap();
+        }
+        let news = bed.desk.carry_out(&start, bed.clock());
+        bed.desk.hear(news, bed.clock());
+        assert!(bed.panes().is_empty());
+    }
+}
+
+#[test]
+fn only_the_current_opening_can_send_while_mission_writes_wait() {
+    use crate::missions::hands::dispatch;
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let path = bed.desk.state.database_path().unwrap();
+    let db = SqliteConn::open_file(&path).unwrap();
+    let writer = SqliteConn::open_file(&path).unwrap();
+    let send = |key: &str| {
+        dispatch(&db, &id, Role::Worker, key, || {
+            assert!(
+                writer.try_immediate().is_err(),
+                "a pause could slip through"
+            );
+        })
+        .unwrap()
+    };
+    assert_eq!(send("stale"), None);
+    assert_eq!(send(&start.key()), Some(()));
+    bed.db()
+        .set_mission(
+            &bed.desk.state.host_id().0,
+            &id,
+            MissionAct::Pause,
+            bed.now(),
+        )
+        .unwrap();
+    assert_eq!(send(&start.key()), None);
+}
+
+#[tokio::test]
+async fn settling_a_mission_closes_the_unclaimed_pane_only() {
+    use crate::home::actions::settle;
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    for (id, block) in [("late", "b-1"), ("claimed", "b-2")] {
+        let mut worker = task(id);
+        worker.state = TaskState::Launching;
+        worker.rex_block = Some(block.into());
+        worker.facets.insert(FACET.into(), facet("m", Role::Worker));
+        worker.facets.insert("vapor.opening".into(), id.into());
+        state.add_session(worker).await.unwrap();
+    }
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::claim(&home, "claimed", 1));
+    assert_eq!(
+        settle(&state, "claimed").await,
+        Settled::Started("claimed".into())
+    );
+    assert_eq!(settle(&state, "late").await, Settled::Never);
+    assert!(!mission_receipts::claim(&home, "late", 1));
+    let asked = rex.lock().unwrap();
+    let closed: Vec<_> = asked
+        .iter()
+        .filter(|ask| ask["run"] == "close")
+        .map(|ask| &ask["block"])
+        .collect();
+    assert_eq!(closed, [&json!("b-1")]);
+}
+
+#[test]
+fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
+    for (started, early) in [(false, true), (true, true), (false, false), (true, false)] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let start = bed.pending_start();
+        bed.stand.world().stuck = !started;
+        let reply = bed.desk.carry_out(&start, bed.clock());
+        let pause = || {
+            bed.db()
+                .set_mission(
+                    &bed.desk.state.host_id().0,
+                    &id,
+                    MissionAct::Pause,
+                    bed.now(),
+                )
+                .unwrap()
+        };
+        if early {
+            pause();
+        }
+        bed.desk.hear(reply, bed.clock());
+        if !early {
+            pause();
+        }
+        bed.run();
+        assert_eq!(bed.stand.world().running.contains(&start.key()), started);
+        let stage = if started { Stage::Open } else { Stage::Queued };
+        assert_eq!(bed.worker(&id).stage, stage);
+    }
 }
 
 // [missions.start-once]
