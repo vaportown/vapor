@@ -5,8 +5,11 @@
 
 use super::{Action, finish, personal};
 use crate::client::VaporClient;
+use crate::command::own_record;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tokio::time::timeout;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family};
 use vapor_proto::{
@@ -14,6 +17,10 @@ use vapor_proto::{
     SessionId, TaskAttention, TaskRecord,
 };
 use vapor_providers::{host_identity, mission_receipts, model_cache};
+
+/// How long the model rests before the session waits for the person. OpenCode sends the next
+/// request of the same turn sooner.
+const REST: Duration = Duration::from_secs(2);
 
 /// OpenCode has one login, which isn't in the subscription pool.
 fn login() -> AccountId {
@@ -31,7 +38,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         return Ok(1);
     }
     let client = VaporClient::from_env()?;
-    let task = client.get_task(id).await?;
+    let task = own_record(&client, id).await?;
     let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
     let now = now.unwrap_or_default().as_secs();
     let session = SessionId(format!("vapor-{pid}-{now}"));
@@ -62,9 +69,16 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let _ = client.emit_event(&event).await;
     let result = match start(&home, &task).await {
         Ok(Some(running)) => {
-            let event = status(SessionActivity::Working, None);
-            let _ = client.emit_event(&event).await;
-            finish(Some(running)).await
+            let works = running.works();
+            let say = async |activity| {
+                let _ = client.emit_event(&status(activity, None)).await;
+            };
+            let finished = finish(Some(running));
+            tokio::pin!(finished);
+            tokio::select! {
+                result = &mut finished => result,
+                () = follow(works, say) => finished.await,
+            }
         }
         Ok(None) => Ok(0),
         Err(error) => Err(error),
@@ -80,6 +94,27 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let _ = client.emit_event(&ended).await;
     result
+}
+
+/// Says when the model works, and when it waits for the person. It gets a prompt at the start,
+/// but OpenCode needs a moment to send it.
+async fn follow(mut works: watch::Receiver<bool>, say: impl AsyncFn(SessionActivity)) {
+    say(SessionActivity::Working).await;
+    let mut begins = works.wait_for(|works| *works).await.is_ok();
+    while begins && works.wait_for(|works| !works).await.is_ok() {
+        let next = timeout(REST, works.wait_for(|works| *works)).await;
+        begins = match next.map(|next| next.is_ok()) {
+            Ok(begins) => begins,
+            Err(_) => {
+                say(SessionActivity::Idle).await;
+                let begins = works.wait_for(|works| *works).await.is_ok();
+                if begins {
+                    say(SessionActivity::Working).await;
+                }
+                begins
+            }
+        };
+    }
 }
 
 async fn start(home: &Path, task: &TaskRecord) -> Result<Option<super::Running>, String> {
@@ -103,6 +138,29 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::RefCell;
+    use tokio::time::sleep;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
+        let works = watch::Sender::new(false);
+        let said = RefCell::new(Vec::new());
+        let followed = follow(works.subscribe(), async |activity| {
+            said.borrow_mut().push(activity);
+        });
+        let played = async move {
+            sleep(REST * 2).await;
+            for rest in [REST / 2, REST * 2, REST / 2] {
+                works.send_replace(true);
+                sleep(Duration::from_secs(30)).await;
+                works.send_replace(false);
+                sleep(rest).await;
+            }
+        };
+        tokio::join!(followed, played);
+        let (idle, working) = (SessionActivity::Idle, SessionActivity::Working);
+        assert_eq!(said.into_inner(), [working, idle, working]);
+    }
 
     #[test]
     fn the_record_names_the_model() {
