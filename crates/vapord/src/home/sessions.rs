@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, LoginState, Need, NeedKind, Place, Refusal, Role,
-    SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
+    Chapter, Client, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role, SUMMARY_FUEL,
+    Secs, Session, SessionState,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
@@ -275,12 +275,14 @@ fn is_unnamed(task: &TaskRecord) -> bool {
 }
 
 /// The start of the first request names such a session until it has a chapter. Its client's
-/// record is read when the session begins to work, to wait, or to rest.
+/// record is read when the session begins to work, to wait, or to rest, and when it ends. One
+/// that ends without any request goes, because there is nothing to reopen.
 pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
     let Some(source) = conversation(task).filter(|_| is_unnamed(task)) else {
         return;
     };
     let now = (state_of(task), source);
+    let ended = now.0 == SessionState::Closed;
     let mut looked = lock(&state.home_kept().looked);
     if looked.insert(task.id.clone(), now.clone()) == Some(now) {
         return;
@@ -296,6 +298,16 @@ pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
             if let Ok(Some((source, old, new))) = read {
                 let from = TitleFrom::Request(&source);
                 state.retitle_from(&id, &old, new, Some(from)).await;
+                return;
+            }
+            if ended {
+                let (reader, record) = (state.clone(), id.clone());
+                let unused = move || super::recent::is_unused(&reader, &record);
+                if let Ok(true) = crate::blocking::run(unused).await {
+                    let same =
+                        |task: &_| is_unnamed(task) && state_of(task) == SessionState::Closed;
+                    let _ = state.dismiss_if(&id, same).await;
+                }
                 return;
             }
         }
@@ -1012,22 +1024,6 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
         let first = resets.iter().filter(allowed).min_by_key(|r| r.at);
         let until = first.filter(|r| r.known).map(|r| r.at);
         session.state = SessionState::WaitingForUsage { until };
-    }
-}
-
-/// Nobody is asked before one of their logins could pay.
-pub(crate) fn summaries(state: &DaemonState, usage: &Usage) -> Summaries {
-    let could_pay = usage.logins.iter().any(|login| {
-        let stopped = matches!(
-            login.state,
-            LoginState::SignedOut | LoginState::OnHold { .. }
-        );
-        login.client == Client::Claude && !stopped
-    });
-    match summary_choice(state) {
-        Ok(Some(true)) => Summaries::On,
-        Ok(None) if could_pay => Summaries::NotAsked,
-        _ => Summaries::Off,
     }
 }
 

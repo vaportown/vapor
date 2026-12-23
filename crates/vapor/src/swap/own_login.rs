@@ -9,8 +9,8 @@ use super::*;
 enum WaitFor {
     Usage,
     // The first pool snapshot can still predate the wrapper's report.
-    SignOut,
-    SignIn,
+    Unavailable,
+    Restored,
 }
 
 #[derive(Clone)]
@@ -45,8 +45,8 @@ impl OwnWait {
         }
     }
 
-    pub(super) fn require_sign_in(&mut self) {
-        self.waiting_for = WaitFor::SignOut;
+    pub(super) fn require_recovery(&mut self) {
+        self.waiting_for = WaitFor::Unavailable;
         self.reset = None;
     }
 
@@ -104,21 +104,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || availability::windows(usage).next().is_some()
             })
             .map(|usage| usage.observed_at_secs);
-        if matches!(wait.waiting_for, WaitFor::SignOut) {
+        if matches!(wait.waiting_for, WaitFor::Unavailable) {
             let readiness = vapor_core::lease::provider_readiness(login);
             if *readiness == AccountReadiness::SignedOut
+                || vapor_providers::interrupted::account_held(login)
                 || provider == ProviderKind::Codex
                     && *readiness == vapor_providers::onboarding::signed_out_of_codex()
             {
-                wait.waiting_for = WaitFor::SignIn;
+                wait.waiting_for = WaitFor::Restored;
             }
         }
         wait.available = eligible
             && !full
             && match wait.waiting_for {
                 WaitFor::Usage => reading.is_some_and(|at| at > wait.refused && at <= now),
-                WaitFor::SignOut => false,
-                WaitFor::SignIn => login.readiness == AccountReadiness::Ready,
+                WaitFor::Unavailable => false,
+                WaitFor::Restored => login.readiness == AccountReadiness::Ready,
             };
         if wait
             .reset
@@ -557,6 +558,13 @@ fn only_the_first_attempt_can_use_a_deadline_instead_of_a_reading() {
 fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
     for (provider, out) in [
         ("claude", AccountReadiness::SignedOut),
+        (
+            "claude",
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+            },
+        ),
         ("codex", vapor_providers::onboarding::signed_out_of_codex()),
         ("antigravity", AccountReadiness::SignedOut),
     ] {
@@ -570,7 +578,7 @@ fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
             crate::client::LocalPoolStore::in_memory(),
         );
         let mut wait = OwnWait::new(&login, 100, Some(110), 0);
-        wait.require_sign_in();
+        wait.require_recovery();
         runner.own_wait.replace(Some(wait));
         let returned =
             |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);

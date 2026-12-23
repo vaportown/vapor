@@ -156,8 +156,8 @@ struct Look {
 struct Said {
     key: &'static str,
     words: String,
-    /// The next key takes them away, but not before this time.
-    until: u64,
+    /// A reply needs time to read. Other words go with the next key.
+    reply: Option<Since>,
 }
 
 struct PasteNotice {
@@ -194,7 +194,8 @@ pub struct Screen {
     away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
-    /// The person has done something, so the highlight stays where it is.
+    /// The person has done something since the highlight last moved by itself, so it stays
+    /// where it is.
     touched: bool,
     /// When Enter or a tap was the last thing the person did.
     pressed: Option<u64>,
@@ -340,8 +341,10 @@ impl Screen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        // Text has other rows on another width, so the place where the person read is gone.
-        self.scroll.free &= cols == self.cols;
+        // Text has other rows on another width, so the place where the person read is gone. The
+        // list in setup is still read from its top.
+        let top = self.open == Some(Which::Setup) && self.scroll.offset == 0;
+        self.scroll.free &= cols == self.cols || top;
         self.scroll.tapped = None;
         if (self.cols, self.rows) != (cols, rows) {
             self.list_at = None;
@@ -428,6 +431,11 @@ impl Screen {
     fn first_run(&self) -> bool {
         self.home.usage.outlook == Outlook::NotSetUp
             && (self.known || !self.lines(Which::Setup).is_empty())
+    }
+
+    /// Setup asks what comes before the first session: a login, or what Vapor may do by itself.
+    fn starting(&self) -> bool {
+        self.first_run() || self.parts[Which::Setup as usize].open()
     }
 
     /// The sessions stand in columns of their own.
@@ -518,6 +526,9 @@ impl Screen {
     fn measure(&mut self) {
         self.columns = if self.first_run() {
             Columns::first(self.cols)
+        } else if self.parts[Which::Setup as usize].open() {
+            // It has long sentences, and nothing else shows beside it.
+            Columns::one(self.cols)
         } else {
             Columns::of(self.cols)
         };
@@ -533,6 +544,19 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        // A paste notice can cover the reply for as long as the paste takes.
+        if !self.stale
+            && self.paste_notice.is_none()
+            && let Some(said) = &mut self.said
+            && let Some(since) = &mut said.reply
+            && self
+                .frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.key == said.key)
+        {
+            since.show(ms);
+        }
         if let Some(notice) = &mut self.paste_notice
             && notice.stopped
             && !self.stale
@@ -571,7 +595,11 @@ impl Screen {
                 first.map(|r| usize::from(r.y))
             });
             self.open = open;
-            self.scroll = Scroll::default();
+            self.scroll = Scroll {
+                // Setup has the highlight on the button at the end. People read from the top.
+                free: open == Some(Which::Setup),
+                ..Scroll::default()
+            };
         }
         let (mut stack, mut foot) = self.stack(None);
         // A late refusal brings back the answer without taking rows from
@@ -585,7 +613,7 @@ impl Screen {
         self.alone = false;
         if let Some(which) = open
             && !returned
-            && !self.fits(&mut stack, which, foot)
+            && (which == Which::Setup || !self.fits(&mut stack, which, foot))
         {
             let list = stack.parts.swap_remove(which as usize - 1);
             (stack, foot) = self.stack(Some(list));
@@ -675,7 +703,7 @@ impl Screen {
             .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
-            if narrow || self.first_run() {
+            if narrow || self.first_run() || open == Some(Which::Setup) {
                 head.retain(|l| l.key != CHOICE);
             }
         }
@@ -744,8 +772,11 @@ impl Screen {
         };
         let parts = match only {
             None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
-            // The queue pages its text and usage sizes its graphs by the room available.
-            Some((which @ (Which::Queue | Which::Usage), _)) => vec![(which, self.lines(which))],
+            // These use the room there is: for pages of text, for space between rows, and for
+            // the size of a graph.
+            Some((which @ (Which::Queue | Which::Setup | Which::Usage), _)) => {
+                vec![(which, self.lines(which))]
+            }
             // Keep the list we measured. A search can have thousands of results.
             Some(list) => vec![list],
         };
@@ -1210,7 +1241,7 @@ impl Screen {
             _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
             _ if ctrl('c') => {
                 self.quitting = true;
-                self.say("Press Ctrl+C again to quit.".into(), 0);
+                self.say("Press Ctrl+C again to quit.".into(), None);
             }
             Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
             Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
@@ -1297,11 +1328,9 @@ impl Screen {
             return false;
         };
         let row = &self.frame.rows[at];
-        // The search field can stay in view without its result. Either offer of
-        // paid summaries can show a button without the price.
-        if self.focus == Which::Sessions && row.cursor.is_some()
-            || matches!(self.focus, Which::Sessions | Which::Setup) && row.cut.missing
-        {
+        // The search field can stay in view without its result, and the button of setup
+        // without the price above it.
+        if self.focus == Which::Sessions && row.cursor.is_some() || row.is_unread() {
             return false;
         }
         if self.focus == Which::Sessions && self.has_tiles() {
@@ -1350,7 +1379,7 @@ impl Screen {
             self.said = Some(Said {
                 key: queue::FINISHED,
                 words: queue::NOTICE.into(),
-                until: 0,
+                reply: None,
             });
         }
         true
@@ -1424,6 +1453,7 @@ impl Screen {
         }
         let row = &self.frame.rows[hit.row];
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
+        let unread = row.is_unread();
         let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
         let lists =
             region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
@@ -1446,7 +1476,7 @@ impl Screen {
             scroll.offset = offset;
             return;
         }
-        if matches!(hit.which, Which::Sessions | Which::Setup) && cut.missing {
+        if unread {
             return;
         }
         scroll.tapped = tapped;
@@ -1479,7 +1509,7 @@ impl Screen {
                 let did = self.parts[part as usize].edited(text, &self.home, &cx);
                 self.done(part, did);
             }
-            Err(words) => self.say(words, 0),
+            Err(words) => self.say(words, None),
         }
     }
 
@@ -1565,16 +1595,29 @@ impl Screen {
         self.welcome();
     }
 
-    /// Someone new starts with the button that adds a harness.
+    /// Someone new starts with the button that adds a harness, and then with what Vapor does by
+    /// itself. That list doesn't interrupt anybody: who does something finds it as one row.
     fn welcome(&mut self) {
-        if !self.touched && self.first_run() {
+        if !self.touched && self.starting() {
             self.move_to(Which::Setup);
+        }
+        let setup = &mut self.parts[Which::Setup as usize];
+        if self.focus != Which::Setup && setup.open() {
+            setup.leave();
         }
         self.keep_focus();
     }
 
+    /// The first login is there, or the person kept the list. The prompt is the next step, also
+    /// when setup asks something else.
+    fn go_on(&mut self, was_starting: bool) {
+        if was_starting && !self.starting() && self.focus == Which::Setup {
+            self.return_to_prompt();
+        }
+    }
+
     fn change(&mut self, event: HomeEvent) {
-        let new = self.first_run();
+        let was_starting = self.starting();
         match event {
             HomeEvent::All(home) => {
                 self.home = *home;
@@ -1595,10 +1638,7 @@ impl Screen {
             let cx = self.cx(which);
             self.parts[which as usize].changed(&self.home, &cx);
         }
-        if new && !self.first_run() && self.focus == Which::Setup {
-            // The first login is there. The prompt is the next step.
-            self.return_to_prompt();
-        }
+        self.go_on(was_starting);
         self.welcome();
     }
 
@@ -1617,6 +1657,7 @@ impl Screen {
         (self.by_daemon, self.stale) = (true, true);
         let draft = matches!(reply, HomeReply::Draft { .. });
         let part = if draft { Which::Prompt } else { part };
+        let was_starting = self.starting();
         let cx = self.cx(part);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
         if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
@@ -1624,11 +1665,12 @@ impl Screen {
             return;
         }
         if let Did::And(Then::Say(words)) = did {
-            self.say(words, self.ms + READ);
+            self.say(words, Some(Since::Pending));
             self.keep_focus();
         } else {
             self.done(part, did);
         }
+        self.go_on(was_starting);
     }
 
     // ---- What follows ----
@@ -1638,7 +1680,7 @@ impl Screen {
             Did::Pass | Did::Done => {}
             Did::And(Then::Ask(request)) => self.ask(part, request),
             Did::And(Then::Focus(which)) => self.move_to(which),
-            Did::And(Then::Say(words)) => self.say(words, 0),
+            Did::And(Then::Say(words)) => self.say(words, None),
             Did::And(Then::Edit(text)) => self.effects.push(Effect::Edit(part, text)),
             Did::And(Then::Quit) => self.effects.push(Effect::End(Exit::Quit)),
         }
@@ -1675,16 +1717,27 @@ impl Screen {
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
-    fn say(&mut self, words: String, until: u64) {
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
+    fn say(&mut self, words: String, reply: Option<Since>) {
         self.said = Some(Said {
             key: CHOICE,
             words,
-            until,
+            reply,
         });
     }
 
     fn hush(&mut self) {
-        self.said.take_if(|said| self.ms >= said.until);
+        self.said.take_if(|said| match said.reply {
+            None => true,
+            Some(Since::Pending) => false,
+            Some(Since::Shown(at)) => self.ms.saturating_sub(at) >= READ,
+        });
     }
 
     fn move_to(&mut self, which: Which) {
@@ -1760,6 +1813,7 @@ impl Screen {
     fn return_to_prompt(&mut self) {
         self.move_to(Which::Prompt);
         self.prompt_returned = Some(Since::Pending);
+        self.touched = false;
     }
 }
 
@@ -1789,7 +1843,6 @@ fn only_words(from: &FromDaemon) -> bool {
         chapters,
         closed: None,
         recently_closed: None,
-        summaries: None,
         settings: None,
         needs: None,
         missions: None,

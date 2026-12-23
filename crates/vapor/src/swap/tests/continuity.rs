@@ -1253,6 +1253,12 @@ fn an_antigravity_sign_in_error_needs_a_complete_current_record() {
     let error = serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
         "step_index":2,"created_at":"2026-12-13T01:00:02Z","error":"authentication expired; please sign in again"});
     assert!(reader.parse_failure(&error.to_string()).is_none());
+    let mut held = error.clone();
+    held["error"] =
+        serde_json::json!("Your account is blocked due to a Terms of Service violation.");
+    assert!(reader.parse_failure(&held.to_string()).is_none());
+    let block = reader.parse_failure(&format!("{held}\n")).unwrap();
+    assert_eq!(block.kind, FailureKind::AccountHeld);
     let row = format!("{error}\n");
     let failure = reader.parse_failure(&row).unwrap();
     fs::write(&primary, &row).unwrap();
