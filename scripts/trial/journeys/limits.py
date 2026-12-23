@@ -86,7 +86,7 @@ def nobody_has_room(home, client, model):
     until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
-    home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”", finding=37)
+    home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”")
     me.tap("Fix the upload")
     home.front("automatically at" if client == "claude" else "try again at", picture="waits")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
