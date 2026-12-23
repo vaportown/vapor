@@ -34,14 +34,19 @@ pub enum Tone {
     Name,
     /// Labels, ages, and anything that can wait.
     Dim,
-    /// A word in the choice line that differs from the default.
+    /// What works, has passed, or is ready: `✓`, `ready`, `100%`. Green.
+    Good,
+    /// What runs low, waits, or counts down: under a quarter left, a login on hold. Amber.
+    Caution,
+    /// A choice that differs from the default. Amber as well.
     Changed,
-    /// The highlighted answer, model, or effort. Give every answer one space on each side,
-    /// highlighted or not: the padding is part of the pill, and the words never move.
+    /// The highlighted answer, model, or effort: dark words on orange. Give every answer one
+    /// space on each side, highlighted or not: the padding is part of the pill, and the words
+    /// never move.
     On,
     /// Text that matched a search.
     Match,
-    /// Something runs. A piece that is only `●` in this tone breathes.
+    /// Something runs. Green, and a piece that is only `●` in this tone breathes.
     Working,
     /// Something has stopped, and only the person can get it going again. This is red, and
     /// nothing else is: what goes on by itself, such as at the next reset, is dim.
