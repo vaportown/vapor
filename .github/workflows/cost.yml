@@ -1,0 +1,47 @@
+name: Cost of the live lines
+
+# Temporary, on a branch that never merges.
+on:
+  push:
+    branches: ["rex/sessions-live-cost"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cost-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Ensure system libsqlite3-dev
+        if: runner.os == 'Linux'
+        run: dpkg -s libsqlite3-dev >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev; }
+      - name: Build the release programs
+        run: cargo build --locked --release --bin vapor-runtime --bin vapor-plugin-host --message-format=short
+      - name: Measure
+        run: |
+          sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/bin"
+          python3 -I scripts/cost/measure.py "$RUNNER_TEMP/bin" 2>&1 | tee "$RUNNER_TEMP/result.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: cost-${{ matrix.os }}
+          path: ${{ runner.temp }}/result.txt
+          retention-days: 7
