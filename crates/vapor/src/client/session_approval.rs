@@ -45,11 +45,7 @@ impl VaporClient {
         wants_hook: bool,
         initial: Option<std::sync::mpsc::SyncSender<Policy>>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
-        let Some(endpoint) = self
-            .endpoint
-            .clone()
-            .filter(|e| e.is_local() && !e.is_tls())
-        else {
+        let Some(endpoint) = self.endpoint.clone() else {
             return (SessionApproval::unavailable(true), None);
         };
         let mut random = [0u8; 16];

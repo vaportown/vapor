@@ -1,9 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::client::{
-    DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient, only_the_person, spawn_session_task,
-};
+use crate::client::{VaporClient, only_the_person, spawn_session_task};
 use crate::daemon::{
     DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, restart_daemon, start_daemon,
     status_daemon, stop_daemon, uninstall_daemon,
@@ -25,13 +23,6 @@ use vapor_proto::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-fn personal_workspace() -> bool {
-    crate::client::require_person_context("Workspace").is_ok()
-        && env::var_os("VAPOR_HOST_ID").is_none()
-        && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
-        && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none()
-}
 
 mod harness_login;
 mod opencode;
@@ -1767,10 +1758,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             const SESSION_ID: &str = "This command resumes Claude conversations. Only lost sessions accept a Vapor session ID.";
             const CODEX: &str = "For Codex, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex.";
             let client = VaporClient::from_env()?;
-            // The local host checks each named session on the resume request.
-            // Keep the surface read for discovery and for remote endpoints.
-            let local = client.endpoint().is_some_and(|ep| ep.is_local());
-            let lost: Vec<_> = if local && !ids.is_empty() {
+            // The daemon checks each named session on the resume request.
+            let lost: Vec<_> = if !ids.is_empty() {
                 Vec::new()
             } else {
                 client
@@ -1824,9 +1813,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(i32::from(failed > 0))
         }
-        Command::Tasks => {
-            crate::shared::print_sessions(&VaporClient::from_env()?, personal_workspace()).await
-        }
+        Command::Tasks => crate::shared::print_sessions(&VaporClient::from_env()?).await,
         Command::CodexDoctor { json } => Ok(crate::doctor::codex::run(json)),
         Command::Doctor { json } => {
             let report = collect_doctor_report().await;
@@ -2146,7 +2133,7 @@ async fn run_provider(
         .await;
 
     // Remote daemons do not accept inbox messages.
-    let inbox = has_inbox(&client).then(|| {
+    let inbox = client.endpoint().is_some().then(|| {
         let idle = Arc::new(AtomicBool::new(false));
         let readiness = Arc::new(AtomicU8::new(
             vapor_proto::SessionDeliveryState::HumanActive.to_u8(),
@@ -2160,7 +2147,6 @@ async fn run_provider(
         let poll_readiness = Arc::clone(&readiness);
         let poll_btw = Arc::clone(&supports_btw);
         let recipient = Arc::clone(&inbox_recipient);
-        let record = task_id.map(str::to_owned);
         let instance = approval_control.instance().map(str::to_owned);
         let fetch = move |poll| {
             let (client, session) = (client.clone(), session.clone());
@@ -2175,7 +2161,6 @@ async fn run_provider(
             let seen = receiver.snapshot();
             let input = Arc::clone(&input);
             let instance = instance.clone();
-            let record = record.clone();
             async move {
                 if let Some(epoch) = receiver.pending_reset() {
                     let outcome = client.reset_session_inbox(&session).await?;
@@ -2185,22 +2170,6 @@ async fn run_provider(
                 if !idle_now || receiver.current_reset_epoch() != claim_epoch {
                     return Ok(None);
                 }
-                let finish_claim = async |m: vapor_proto::InboxMessage| {
-                    if receiver.current_reset_epoch() != claim_epoch {
-                        let is_person = m.id.starts_with(vapor_proto::session_input::INBOX_REF);
-                        let outcome = if is_person
-                            || m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
-                            || m.selection_binding.is_some()
-                        {
-                            crate::autopilot::INBOX_REFUSED
-                        } else {
-                            crate::autopilot::INBOX_STALE
-                        };
-                        let _ = client.settle_inbox(&session, &m.id, outcome).await;
-                        return Ok(None);
-                    }
-                    Ok(Some((claim_epoch, m)))
-                };
                 if let (Some(instance), Some(binding)) = (instance, seen.binding.clone()) {
                     let Some(poll) = input.lock().unwrap_or_else(|e| e.into_inner()).next() else {
                         return Ok(None);
@@ -2243,28 +2212,21 @@ async fn run_provider(
                 let ordinary = receiver
                     .claim_notice(&client, &session, claim_epoch, state, btw)
                     .await?;
-                if let Some(mut m) = ordinary {
-                    if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
-                        || m.id.starts_with(vapor_proto::session_input::INBOX_REF)
-                    {
-                        return Ok(None);
-                    }
-                    m.selection_binding = None;
-                    return finish_claim(m).await;
-                }
-                if poll == InboxPoll::Timer
-                    && state == vapor_proto::SessionDeliveryState::IdlePrompt
-                    && let (Some(session_id), Some(binding)) = (record, seen.binding)
+                let Some(mut m) = ordinary else {
+                    return Ok(None);
+                };
+                if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
+                    || m.id.starts_with(vapor_proto::session_input::INBOX_REF)
                 {
-                    let p = vapor_proto::selection_effects::SelectionPresence {
-                        session_id,
-                        binding,
-                    };
-                    if let Some(m) = client.receive_selection(&session, &p).await? {
-                        return finish_claim(m).await;
-                    }
+                    return Ok(None);
                 }
-                Ok(None)
+                m.selection_binding = None;
+                if receiver.current_reset_epoch() != claim_epoch {
+                    let stale = crate::autopilot::INBOX_STALE;
+                    let _ = client.settle_inbox(&session, &m.id, stale).await;
+                    return Ok(None);
+                }
+                Ok(Some((claim_epoch, m)))
             }
         };
         // A message that arrives as the session ends has nobody to type it.
@@ -2316,12 +2278,9 @@ async fn run_provider(
     let token_client = client.clone();
     let token_session = config.session_id.0.clone();
 
-    let local_host = client.endpoint().is_some_and(|ep| ep.is_local());
     let local_access = client
         .session_access_endpoint()
-        .filter(|ep| {
-            ep.is_local() && !ep.is_tls() && std::env::var_os(crate::swap::SESSION_ID_ENV).is_none()
-        })
+        .filter(|_| std::env::var_os(crate::swap::SESSION_ID_ENV).is_none())
         .cloned();
     let outcome = tokio::task::spawn_blocking(move || {
         let register_id = attach_task_id.clone();
@@ -2366,7 +2325,7 @@ async fn run_provider(
         let carry_client = client.clone();
         let mut runner = PtySessionRunner::new(config, client)
             .with_handover(handover)
-            .with_rex_recovery(local_host && recoverable, restore, continuation)
+            .with_rex_recovery(recoverable, restore, continuation)
             .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_event_callback(move |event| {
@@ -2394,7 +2353,7 @@ async fn run_provider(
                     );
                 }
                 let wait = match event {
-                    vapor_proto::PoolEvent::SessionStarted { .. } if local_host => {
+                    vapor_proto::PoolEvent::SessionStarted { .. } => {
                         std::time::Duration::from_secs(3)
                     }
                     vapor_proto::PoolEvent::LimitHit {
@@ -2560,14 +2519,6 @@ fn inbox_poll_delay(failures: u32) -> std::time::Duration {
     INBOX_POLL
         .saturating_mul(1 << failures.min(4))
         .min(INBOX_POLL_MAX)
-}
-
-/// Whether this session asks the daemon for messages to type: only a daemon on this machine,
-/// which is the only kind that serves an inbox.
-fn has_inbox(client: &VaporClient) -> bool {
-    client
-        .endpoint()
-        .is_some_and(crate::client::DaemonEndpoint::is_local)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3057,18 +3008,6 @@ mod tests {
 
         drop(stop);
         poller.await.unwrap();
-    }
-
-    #[test]
-    fn only_a_session_with_a_daemon_on_this_machine_has_an_inbox() {
-        let local = VaporClient::new("http://127.0.0.1:7845", None).unwrap();
-        let socket = VaporClient::new("unix:///tmp/vapord.sock", None).unwrap();
-        let remote = VaporClient::new("https://relay.example.test", None).unwrap();
-        let standalone = VaporClient::standalone(crate::client::LocalPoolStore::in_memory());
-        assert!(has_inbox(&local));
-        assert!(has_inbox(&socket));
-        assert!(!has_inbox(&remote));
-        assert!(!has_inbox(&standalone));
     }
 
     #[test]

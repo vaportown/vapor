@@ -6,8 +6,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::process::{Command, ExitStatus};
 
 pub(crate) mod recovery;
 pub(crate) mod settings;
@@ -117,21 +116,6 @@ pub fn open_url_via_rex(url: &str) -> Result<(), String> {
     let mut command = open_command(url)?;
     let status = command.status();
     check_open(&command, status)
-}
-
-/// Only the terminal UI may read keys or paint the screen. Dropping the
-/// request on exit or loss of access also stops its helper.
-pub(crate) async fn open_terminal_link(url: &str) -> Result<(), String> {
-    let mut command = tokio::process::Command::from(open_command(url)?);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(5), command.status())
-        .await
-        .map_err(|_| "Rex timed out. Check Rex before trying again.")?;
-    check_open(command.as_std(), status)
 }
 
 /// Formats a human-readable Rex integration summary for `vapor rex status`.

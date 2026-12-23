@@ -47,7 +47,7 @@ exit 1
         .env_clear()
         .env("HOME", home.path())
         .env("DO_NOT_TRACK", "1")
-        .env("VAPOR_DAEMON_URL", "https://127.0.0.1:1")
+        .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
