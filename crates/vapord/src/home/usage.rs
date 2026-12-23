@@ -97,12 +97,17 @@ fn changes(state: &DaemonState) -> BTreeMap<AccountId, Change> {
         eprintln!("vapord: could not read who changed the logins: {error}");
         BTreeMap::new()
     });
-    let change = |(id, (event, at, by)): (String, (String, Secs, Option<String>))| {
-        let (_, what) = TYPES.into_iter().find(|(name, _)| *name == event)?;
-        Some((AccountId(id), Change { what, by, at }))
-    };
-    let found: BTreeMap<_, _> = found.into_iter().filter_map(change).collect();
-    changed.insert(found).clone()
+    let found = found.into_iter().filter_map(|(id, change)| {
+        let mut types = TYPES.into_iter();
+        let (_, what) = types.find(|(name, _)| *name == change.event_type)?;
+        let change = Change {
+            what,
+            by: change.session,
+            at: change.at_secs,
+        };
+        Some((AccountId(id), change))
+    });
+    changed.insert(found.collect()).clone()
 }
 
 /// Adds a meter to the login's history, which the speeds and the forecast come from.
