@@ -556,9 +556,7 @@ mod tests {
             self.records.append(&mut step.records);
 
             let untouched = menu_start == typed;
-            let key = self
-                .approver
-                .person_key(now, frame, untouched, &self.facts, &modes);
+            let key = self.approver.person_key(now, frame, untouched, &modes);
             if let Some(menu) = self.answers.0.borrow().menu.as_deref()
                 && !self.offered.contains_key(&menu.id)
             {
@@ -866,7 +864,6 @@ mod tests {
             at,
             ApprovalFrame::Visible(request, Duration::from_secs(1)),
             true,
-            &world.facts,
             &TermModes::default(),
         );
         assert_eq!(key, Some(ENTER));

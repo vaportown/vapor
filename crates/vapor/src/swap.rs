@@ -3572,7 +3572,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     fn run_active<W: Write>(
-        mut self,
+        self,
         mut host_out: W,
         host_in: Option<HostInputQueue>,
         handover: Option<handover::Handover>,
@@ -5286,13 +5286,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 // The person can answer from Vapor's own screen, also while automatic
                 // approvals are off.
-                if let Some(key) = approver.person_key(
-                    Instant::now(),
-                    frame,
-                    selection.current(),
-                    &context.facts,
-                    &active.modes,
-                ) {
+                if let Some(key) =
+                    approver.person_key(Instant::now(), frame, selection.current(), &active.modes)
+                {
                     let written = active.send_keys_if(key, || {
                         selection.current() && approver.person_key_current(Instant::now)
                     });
@@ -7583,15 +7579,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.place_resumed_conversation(&resume, account)?;
             }
         }
-        let model = route.as_ref().map(|r| r.model.as_str()).or(self
-            .config
-            .model
-            .as_deref()
-            .filter(|_| !foreign));
+        let model = self.config.model.as_deref().filter(|_| !foreign);
         let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;
-        if let Some(r) = route.as_ref() {
-            r.bind_spawn(&mut spec)?;
-        }
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec
             .env
@@ -12525,9 +12514,7 @@ mod tests {
                 terminal_step(approver, pty, at);
                 let view = ScreenView::read(pty);
                 let frame = pty.approval_frame(&view, at);
-                if let Some(key) =
-                    approver.person_key(at, frame, true, &SessionFacts::default(), &pty.modes)
-                {
+                if let Some(key) = approver.person_key(at, frame, true, &pty.modes) {
                     let sent = pty.send_keys_if(key, || {
                         assert!(pty.writer.try_lock().is_err());
                         approver.person_key_current(|| at)

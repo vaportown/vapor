@@ -798,7 +798,6 @@ impl Approver {
         now: Instant,
         frame: ApprovalFrame<'_>,
         untouched: bool,
-        facts: &SessionFacts,
         modes: &TermModes,
     ) -> Option<&'static [u8]> {
         use answers::Seen;
