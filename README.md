@@ -74,7 +74,7 @@ To start Claude Code yourself, name it directly.
 vapor claude
 ```
 
-In a Rex pane, the session runs right there. In another terminal, it opens in a new tab in Rex, with the same folder and options. Add `--here` to run it in that terminal, for example over SSH. A command without a screen, such as `vapor claude -p`, runs where you type it.
+In a Rex pane, the session runs right there. In another terminal, it opens in a new tab in Rex, with the same folder and options. The tab has Rex's environment, so variables that you set in the other terminal don't come along. Add `--here` to run it in that terminal, for example over SSH. A command without a screen, such as `vapor claude -p`, runs where you type it.
 
 Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code starts without the key, and the commands that the agent runs get it. If you set `ANTHROPIC_BASE_URL` or a cloud provider, Vapor changes nothing.
 

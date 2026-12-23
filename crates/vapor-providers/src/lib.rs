@@ -13,6 +13,7 @@ pub mod claude_login;
 pub mod claude_payer;
 pub mod claude_reset;
 pub mod claude_running;
+pub mod claude_settings;
 pub mod claude_usage;
 pub mod client_update;
 pub mod codex;
