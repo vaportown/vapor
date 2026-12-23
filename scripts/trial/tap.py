@@ -26,12 +26,14 @@ signal.set_wakeup_fd(wake_w)
 signal.signal(signal.SIGWINCH, lambda *_: None)
 signal.signal(signal.SIGHUP, lambda *_: os.kill(pid, signal.SIGHUP))  # The tab closes. The program ends first, and then this one.
 now = size()
+sized_r, sized_w = os.pipe()
 pid, inner = pty.fork()
 if pid == 0:
-    fcntl.ioctl(0, termios.TIOCSWINSZ, now)
+    os.read(sized_r, 1)  # Only the other side sets the size. From here it could undo a newer one.
     signal.signal(signal.SIGWINCH, signal.SIG_DFL)
     os.execvp(sys.argv[2], sys.argv[2:])
 fcntl.ioctl(inner, termios.TIOCSWINSZ, now)
+os.write(sized_w, b".")
 note(b"r", now)
 old = termios.tcgetattr(0)
 tty.setraw(0)
