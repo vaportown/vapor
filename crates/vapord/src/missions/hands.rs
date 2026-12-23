@@ -5,12 +5,12 @@
 
 use crate::home::actions::{self, NewSession, Settled};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
-use crate::home::{No, missions, models};
+use crate::home::{No, missions};
 use crate::rex_link::{self, NewPane, Opened};
 use crate::state::DaemonState;
 use tokio::runtime::Handle;
 use vapor_core::missions::{Login, Manager, Room, Stage};
-use vapor_proto::home::{Client, Family, Rex, Secs, Target};
+use vapor_proto::home::{Client, Family, Rex, Secs};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
 use vapor_store::sqlite_ffi::SqliteConn;
@@ -153,12 +153,7 @@ impl Hands for Real {
     }
 
     fn usual(&self) -> Family {
-        let choices = models::choices(&self.0);
-        let first = choices.models.first().copied();
-        match choices.default.target {
-            Target::Model(family) => family,
-            Target::Mission => first.unwrap_or(Family::Opus),
-        }
+        missions::default_model(&self.0)
     }
 
     fn begin(&self, new: NewSession) -> Result<String, No> {
