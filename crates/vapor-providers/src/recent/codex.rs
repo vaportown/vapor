@@ -1,0 +1,93 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Codex writes a row for each item of a conversation when the item is complete.
+
+use super::{Shelf, came_back, edited, printed, unified, whole};
+use crate::codex::extract_text_content;
+use crate::questions::available;
+use serde_json::Value;
+use vapor_proto::home::{LineKind, MomentKind};
+
+pub(super) fn take(shelf: &mut Shelf, row: &Value) {
+    let event = &row["payload"];
+    if row["type"] == "event_msg" && event["type"] == "item_completed" {
+        item(shelf, &event["item"]);
+    }
+}
+
+fn item(shelf: &mut Shelf, item: &Value) {
+    let text = |key: &str| item[key].as_str().unwrap_or_default();
+    let content = |user| extract_text_content(&item["content"], user).unwrap_or_default();
+    match text("type") {
+        "UserMessage" if available(item) => shelf.words(MomentKind::Asked, &content(true)),
+        "AgentMessage" => shelf.words(MomentKind::Said, &content(false)),
+        "Plan" => shelf.words(MomentKind::Said, text("text")),
+        "CommandExecution" => command(shelf, item),
+        "FileChange" => files(shelf, item),
+        "ImageView" => {
+            // It is a link, in which a space is `%20`.
+            let path = text("path").trim_start_matches("file://");
+            let path = shelf.file(&path.replace("%20", " "));
+            shelf.add("", MomentKind::Read, &path);
+        }
+        "McpToolCall" => {
+            let name = format!("{} {}", text("server"), text("tool"));
+            let entry = shelf.used("", &name, &item["arguments"]);
+            if let Some(error) = item["error"]["message"].as_str() {
+                came_back(&mut entry.moment, error, LineKind::Failed);
+            } else {
+                let back = extract_text_content(&item["result"]["content"], false);
+                let back = back.unwrap_or_default();
+                came_back(&mut entry.moment, &back, LineKind::Plain);
+            }
+        }
+        "Extension" => {
+            shelf.used("", text("kind"), item);
+        }
+        _ => {}
+    }
+}
+
+fn command(shelf: &mut Shelf, item: &Value) {
+    let code = item["exit_code"].as_i64().unwrap_or_default();
+    let output = item["aggregated_output"].as_str().unwrap_or_default();
+    // Codex reads files with commands, and says which ones do nothing else.
+    let steps = item["parsed_cmd"].as_array().into_iter().flatten();
+    let files = steps.map(|step| {
+        let path = step["path"].as_str().filter(|_| step["type"] == "read");
+        Some(shelf.file(path?))
+    });
+    let files = files.collect::<Option<Vec<_>>>().unwrap_or_default();
+    if code == 0 && !files.is_empty() {
+        shelf.add("", MomentKind::Read, &files.join(", "));
+        return;
+    }
+    let words = item["command"].as_array().into_iter().flatten();
+    let words: Vec<_> = words.filter_map(Value::as_str).collect();
+    let script = match words[..] {
+        [_, "-lc" | "-c", script] => script.to_owned(),
+        _ => words.join(" "),
+    };
+    let entry = shelf.add("", MomentKind::Ran, &script);
+    printed(&mut entry.moment, output, code);
+}
+
+/// One moment for each file. A patch that failed changed none.
+fn files(shelf: &mut Shelf, patch: &Value) {
+    if patch["status"] != "completed" {
+        return;
+    }
+    for (path, change) in patch["changes"].as_object().into_iter().flatten() {
+        let path = shelf.file(path);
+        let moment = &mut shelf.add("", MomentKind::Edited, &path).moment;
+        match change["type"].as_str() {
+            Some("add") => edited(moment, whole(LineKind::Added, &change["content"])),
+            Some("delete") => edited(moment, whole(LineKind::Removed, &change["content"])),
+            _ => {
+                let patch = change["unified_diff"].as_str().unwrap_or_default();
+                edited(moment, unified(patch));
+            }
+        }
+    }
+}

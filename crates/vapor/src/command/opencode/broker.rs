@@ -30,7 +30,12 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use vapor_os::{peer, secrets::openrouter::Login};
 use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
@@ -184,12 +189,36 @@ impl Debit {
     }
 }
 
+/// A request to the model and its answer. When the answer ends with a call to a tool, OpenCode
+/// runs that and asks again.
+struct Turn {
+    works: watch::Sender<bool>,
+    goes_on: bool,
+}
+
+impl Turn {
+    fn begin(works: &watch::Sender<bool>) -> Self {
+        works.send_replace(true);
+        Self {
+            works: works.clone(),
+            goes_on: false,
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.works.send_replace(self.goes_on);
+    }
+}
+
 async fn relay(
     mut source: Incoming,
     tx: &mpsc::Sender<Bytes>,
     model: &str,
     review: Review,
     debit: Option<&Debit>,
+    turn: &mut Turn,
 ) -> Result<(), &'static str> {
     let mut stream = Stream::default();
     let mut stopped = None;
@@ -221,6 +250,7 @@ async fn relay(
                 stopped = Some(reason);
                 continue;
             }
+            turn.goes_on |= value["choices"][0]["finish_reason"] == "tool_calls";
             value["model"] = Value::from(model);
             tx.send(Bytes::from(format!("data: {value}\n\n")))
                 .await
@@ -249,19 +279,28 @@ fn response(status: StatusCode, value: Value) -> Answer {
         .expect("constant JSON response")
 }
 
-fn stream(source: Incoming, model: String, review: Review, debit: Option<Debit>) -> Answer {
+fn stream(
+    source: Incoming,
+    model: String,
+    review: Review,
+    debit: Option<Debit>,
+    mut turn: Turn,
+) -> Answer {
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
-        tokio::select! {
-            _ = tx.closed() => (),
-            result = relay(source, &tx, &model, review, debit.as_ref()) => {
+        let failed = tokio::select! {
+            () = tx.closed() => true,
+            result = relay(source, &tx, &model, review, debit.as_ref(), &mut turn) => {
                 if let Err(reason) = result {
                     let error = json!({"error":{"message":reason,"code":400}});
                     let event = format!("data: {error}\n\ndata: [DONE]\n\n");
                     let _ = tx.send(Bytes::from(event)).await;
                 }
+                result.is_err()
             }
-        }
+        };
+        turn.goes_on &= !failed;
+        drop(turn);
     });
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
         let chunk = rx.recv().await?;
@@ -343,6 +382,8 @@ struct Session {
     target: Target,
     client: Client,
     last_paid: Mutex<Option<[u8; 32]>>,
+    /// Whether the model is at work.
+    works: watch::Sender<bool>,
 }
 
 impl Session {
@@ -372,6 +413,7 @@ impl Session {
         let review = self.target.review();
         let model = self.target.model();
         let prompt = Prompt::parse(raw, model, review)?;
+        let turn = Turn::begin(&self.works);
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
                 let d = cloud.reserve().await?;
@@ -437,6 +479,7 @@ impl Session {
             model.to_owned(),
             review,
             debit,
+            turn,
         ))
     }
 
@@ -467,6 +510,13 @@ pub(in crate::command) struct Running {
     session: Arc<Session>,
 }
 
+impl Running {
+    /// Follows whether the model is at work.
+    pub(super) fn works(&self) -> watch::Receiver<bool> {
+        self.session.works.subscribe()
+    }
+}
+
 pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -482,6 +532,7 @@ pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, S
         target,
         client,
         last_paid: Mutex::new(None),
+        works: watch::Sender::new(false),
     });
     Ok(Running {
         child,

@@ -17,16 +17,19 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
+use std::time::{Duration, Instant};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetStatus, DispatchRequest, HostId, ProviderKind,
+    ClaimResetStatus, DispatchRequest, HostId, ProviderKind, TaskRecord,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod harness_login;
 mod opencode;
+mod to_daemon;
 use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
+use to_daemon::{Registration, ToDaemon};
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -1916,6 +1919,28 @@ async fn run_session_command(
     result
 }
 
+/// The record of the session that this wrapper runs. A daemon that is starting again answers
+/// after a few seconds.
+async fn own_record(client: &VaporClient, id: &str) -> Result<TaskRecord, String> {
+    const PAUSE: Duration = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(500)
+    };
+    let record = client.get_task(id).await;
+    if record.is_ok() {
+        return record;
+    }
+    let (since, mut said) = (Instant::now(), false);
+    while !matches!(client.health().await, Ok(true)) && since.elapsed() < Duration::from_secs(30) {
+        if !std::mem::replace(&mut said, true) {
+            eprintln!("Waiting for the Vapor service.");
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    client.get_task(id).await
+}
+
 async fn run_provider(
     client: VaporClient,
     provider: ProviderKind,
@@ -1948,13 +1973,13 @@ async fn run_provider(
             eprintln!("This session was closed or is already running.");
             return Ok(1);
         }
-        let task = client.get_task(tid).await?;
+        let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         config.pin_initial_provider =
             task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
         config.native_auto_review =
             task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
-        if let Some(started) = vapor_proto::dispatch::Started::of(&task) {
+        if let Some(started) = picked_for(&task) {
             let home = vapor_os::paths::local_client_home()
                 .ok_or("Cannot find the home folder that lists each harness's models.")?;
             config.started = Some((home, started));
@@ -2053,49 +2078,17 @@ async fn run_provider(
         (None, false)
     };
 
-    // Everything the daemon is told goes out from one task, in the order it
-    // happened, so a slow or absent daemon never holds up terminal output and a
-    // registration sent after an account switch arrives after the switch.
-    let event_client = client.clone();
-    let inbox_session = config.session_id.0.clone();
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
-    let settling = Arc::clone(&input);
-    let event_sender = spawn_session_task(&handle, async move {
-        while let Some(message) = event_rx.recv().await {
-            match message {
-                ToDaemon::Event(event, settled) => {
-                    let _ = event_client.emit_event(&event).await;
-                    if let Some(settled) = settled {
-                        let _ = settled.send(());
-                    }
-                }
-                ToDaemon::Attach(task_id, request) => {
-                    if let Err(err) = event_client.attach_task(&task_id, &request).await {
-                        // The terminal is in raw mode: a bare newline would stair-step.
-                        eprint!("vapor: warning: failed to attach session `{task_id}`: {err}\r\n");
-                    }
-                }
-                // Best effort; the session runs either way.
-                ToDaemon::Adopt(request) => {
-                    let _ = event_client.adopt_session(&request).await;
-                }
-                // Best effort: a message the daemon never hears about is offered again,
-                // and the session answers with the same outcome without typing it.
-                ToDaemon::InboxSettled(id, outcome) => {
-                    let _ = event_client
-                        .settle_inbox(&inbox_session, &id, outcome)
-                        .await;
-                    if id.starts_with(vapor_proto::session_input::INBOX_REF) {
-                        settling
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .finished(&id);
-                    }
-                }
-            }
-        }
-    });
+    let event_sender = spawn_session_task(
+        &handle,
+        to_daemon::tell(
+            client.clone(),
+            config.session_id.0.clone(),
+            event_rx,
+            Arc::clone(&input),
+        ),
+    );
     let attach_task_id = task_id.map(str::to_owned);
     let limits = vapor_proto::session_approval::Limits {
         permissions: match config.approvals.mode {
@@ -2289,8 +2282,8 @@ async fn run_provider(
                              account_id: &AccountId,
                              provider: ProviderKind,
                              native: Option<&str>| {
-            let message = if let Some(tid) = &register_id {
-                ToDaemon::Attach(
+            let registration = if let Some(tid) = &register_id {
+                Registration::Attach(
                     tid.clone(),
                     AttachTaskRequest {
                         pid,
@@ -2302,7 +2295,7 @@ async fn run_provider(
                     },
                 )
             } else {
-                ToDaemon::Adopt(AdoptSessionRequest {
+                Registration::Adopt(AdoptSessionRequest {
                     native_session_id: native.map(str::to_owned),
                     pid,
                     host_id: host_id.clone(),
@@ -2314,7 +2307,7 @@ async fn run_provider(
                     rex_block: rex_env.block.clone(),
                 })
             };
-            let _ = register_tx.send(message);
+            let _ = register_tx.send(ToDaemon::Register(registration));
         };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
@@ -2414,8 +2407,8 @@ async fn run_provider(
         runner = runner.with_active_spawn_callback(
             move |pid, session_id, account_id, provider, native| {
                 // The first registration names the wrapper. A successful Claude
-                // launch also supplies a conversation ID. Always register again
-                // after a handoff, which clears the host's PID.
+                // launch also supplies a conversation ID, and every client after
+                // the first runs with another login.
                 if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
                     register(pid, session_id, account_id, provider, native);
                 }
@@ -2456,6 +2449,15 @@ async fn run_provider(
 
 /// The conversation a session record launched to resume another names, when it is one.
 /// Its `prompt`, when it has one, goes to the client after the resume.
+/// The picked model, while the session still runs the client it was picked for. After
+/// a move to another client no login there offers it, and none could be leased.
+fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::Started> {
+    use vapor_proto::home::Client;
+    let runs = vapor_providers::model_cache::client(task.provider);
+    vapor_proto::dispatch::Started::of(task)
+        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+}
+
 /// A record meant to resume that names none usable is refused rather than started on its
 /// placeholder prompt.
 fn resume_from(
@@ -2492,20 +2494,6 @@ fn names_a_session(args: &[String]) -> Option<&str> {
                 "--resume" | "-r" | "--continue" | "-c" | "--fork-session" | "--session-id"
             )
         })
-}
-
-/// One thing a running session tells the daemon.
-enum ToDaemon {
-    Event(
-        Box<vapor_proto::PoolEvent>,
-        Option<std::sync::mpsc::SyncSender<()>>,
-    ),
-    /// This process now runs the dispatched task with this id.
-    Attach(String, AttachTaskRequest),
-    /// This process runs a session a person started by hand.
-    Adopt(AdoptSessionRequest),
-    /// What became of the inbox message with this id.
-    InboxSettled(String, &'static str),
 }
 
 /// How often an idle session asks the daemon for a message.
@@ -2794,6 +2782,21 @@ mod tests {
         ] {
             assert_eq!(names_a_session(&line), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_session_that_moved_to_another_client_is_not_held_to_its_picked_model() {
+        let task = |provider: &str| -> vapor_proto::TaskRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": provider,
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "exited", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": { "vapor.choice": { "family": "opus" } },
+            }))
+            .unwrap()
+        };
+        assert!(picked_for(&task("claude")).is_some());
+        assert!(picked_for(&task("codex")).is_none());
     }
 
     #[test]
@@ -3689,6 +3692,37 @@ mod tests {
         ] {
             assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_waits_for_a_daemon_that_is_starting_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&address, None).unwrap();
+        let record = serde_json::json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+        });
+        let daemon = async {
+            // It goes away in the middle of two requests.
+            for reply in [None, None, Some("{}".to_owned()), Some(record.to_string())] {
+                let mut stream = listener.accept().await.unwrap().0;
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    asked.push(stream.read_u8().await.unwrap());
+                }
+                if let Some(body) = reply {
+                    let length = body.len();
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let ((), task) = tokio::join!(daemon, own_record(&client, "one"));
+        assert_eq!(task.unwrap().prompt, "Look around");
     }
 
     #[test]

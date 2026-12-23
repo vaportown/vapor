@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt as _;
 use vapor_events::Meta;
 use vapor_proto::{AccountId, AdoptSessionRequest, PoolEvent, ProviderKind, SessionId};
 use vapord::http::serve_tcp;
@@ -58,34 +59,70 @@ async fn post_as(addr: SocketAddr, token: &str, path: &str, body: Value) -> (u16
     raw(addr, &head, &body.to_string()).await
 }
 
-/// A session the person started, reported with the local token, as the wrapper
-/// does: its session token.
-async fn session_token(state: &DaemonState, addr: SocketAddr, session: &str) -> String {
-    state
-        .adopt_session(AdoptSessionRequest {
-            pid: std::process::id(),
-            host_id: None,
+/// Hands a request to the daemon without a connection. The test process is the person, so
+/// what a session sends goes this way.
+async fn post_inside(state: &DaemonState, token: &str, path: &str, body: Value) -> (u16, Value) {
+    let request = axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let router = vapord::http::router(state.clone());
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+    let body = serde_json::from_slice(&bytes.unwrap());
+    (status, body.unwrap_or(Value::Null))
+}
+
+/// A session that the person started, and what its agent sends with its session token.
+struct Agent {
+    state: DaemonState,
+    token: String,
+    _wrapper: tokio::process::Child,
+}
+
+impl Agent {
+    async fn start(state: &DaemonState, session: &str) -> Self {
+        let wrapper = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        state
+            .adopt_session(AdoptSessionRequest {
+                pid: wrapper.id().unwrap(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let event = PoolEvent::SessionStarted {
             session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
             cwd: "/w".into(),
-            rex_session: None,
-            rex_block: None,
-            native_session_id: None,
-        })
-        .await
-        .unwrap();
-    let event = PoolEvent::SessionStarted {
-        session_id: SessionId(session.into()),
-        account_id: AccountId("claude:work".into()),
-        provider: ProviderKind::Claude,
-        cwd: "/w".into(),
-        started_at_secs: 1_765_000_000,
-    };
-    let body = json!({"id": "r1", "type": "session.started", "event": event});
-    let (status, pair) = post_as(addr, TOKEN, "/v2/events/reports", body).await;
-    assert_eq!(status, 200, "{pair}");
-    pair["session_token"].as_str().unwrap().to_owned()
+            started_at_secs: 1_765_000_000,
+        };
+        let report = json!({"id": "r1", "type": "session.started", "event": event});
+        let (status, pair) = post_inside(state, TOKEN, "/v2/events/reports", report).await;
+        assert_eq!(status, 200, "{pair}");
+        Self {
+            state: state.clone(),
+            token: pair["session_token"].as_str().unwrap().to_owned(),
+            _wrapper: wrapper,
+        }
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        post_inside(&self.state, &self.token, path, body).await
+    }
 }
 
 // An agent asks with its session token; it cannot answer, acknowledge, or snooze,
@@ -98,7 +135,7 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     let addr = serve(state.clone()).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("notifications"));
-    let session = session_token(&state, addr, "s1").await;
+    let agent = Agent::start(&state, "s1").await;
 
     let ask = json!({
         "request_id": "a1", "title": "Which database?",
@@ -108,7 +145,7 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
             "answer_path": "mailbox"
         }
     });
-    let (status, record) = post_as(addr, &session, "/v2/notifications", ask.clone()).await;
+    let (status, record) = agent.post("/v2/notifications", ask.clone()).await;
     assert_eq!(status, 200, "{record}");
     let record = record["notification"].clone();
     let id = record["id"].as_str().unwrap().to_owned();
@@ -116,7 +153,7 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     assert!(record["key"].as_str().unwrap().starts_with("session/"));
     // The same request again is the same record.
     assert_eq!(
-        post_as(addr, &session, "/v2/notifications", ask).await.1["notification"]["id"],
+        agent.post("/v2/notifications", ask).await.1["notification"]["id"],
         record["id"]
     );
     assert_eq!(
@@ -127,22 +164,20 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
 
     let answer = json!({"request_id": "x1", "action": "choose", "value": "SQLite"});
     for verb in ["answer", "acknowledge", "snooze"] {
-        let (status, body) = post_as(
-            addr,
-            &session,
-            &format!("/v2/notifications/{id}/{verb}"),
-            json!({"request_id": "x1", "action": "choose", "value": "SQLite", "seconds": 60}),
-        )
-        .await;
+        let (status, body) = agent
+            .post(
+                &format!("/v2/notifications/{id}/{verb}"),
+                json!({"request_id": "x1", "action": "choose", "value": "SQLite", "seconds": 60}),
+            )
+            .await;
         assert_eq!(status, 403, "a session token cannot {verb}: {body}");
     }
-    let (status, _) = post_as(
-        addr,
-        &session,
-        &format!("/v2/notifications/{id}/resolve"),
-        json!({"request_id": "x2", "reason": "answered"}),
-    )
-    .await;
+    let (status, _) = agent
+        .post(
+            &format!("/v2/notifications/{id}/resolve"),
+            json!({"request_id": "x2", "reason": "answered"}),
+        )
+        .await;
     assert_eq!(status, 403);
 
     // An answer to an earlier version than the record's is refused.
@@ -205,23 +240,21 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
 
     // The agent takes back a request it asked; it cannot open records as another
     // session, and a wrapper token opens none.
-    let (_, second) = post_as(
-        addr,
-        &session,
-        "/v2/notifications",
-        json!({"request_id": "a2", "title": "Still there?"}),
-    )
-    .await;
-    let (status, body) = post_as(
-        addr,
-        &session,
-        &format!(
-            "/v2/notifications/{}/resolve",
-            second["notification"]["id"].as_str().unwrap()
-        ),
-        json!({"request_id": "w1", "reason": "withdrawn"}),
-    )
-    .await;
+    let (_, second) = agent
+        .post(
+            "/v2/notifications",
+            json!({"request_id": "a2", "title": "Still there?"}),
+        )
+        .await;
+    let (status, body) = agent
+        .post(
+            &format!(
+                "/v2/notifications/{}/resolve",
+                second["notification"]["id"].as_str().unwrap()
+            ),
+            json!({"request_id": "w1", "reason": "withdrawn"}),
+        )
+        .await;
     assert_eq!(
         (status, &body["notification"]["state"]),
         (200, &json!("resolved")),
@@ -278,8 +311,8 @@ async fn pages_and_rebound_names_cannot_answer() {
 async fn reports_are_listed_and_never_counted() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
-    let session = session_token(&state, addr, "s1").await;
-    let open = |body: Value| post_as(addr, &session, "/v2/notifications", body);
+    let agent = Agent::start(&state, "s1").await;
+    let open = |body: Value| agent.post("/v2/notifications", body);
     let (status, report) =
         open(json!({"request_id": "r1", "kind": "report", "title": "Tests pass"})).await;
     assert_eq!(status, 200, "{report}");
@@ -335,14 +368,14 @@ async fn reports_are_listed_and_never_counted() {
 async fn each_session_gets_its_own_question_and_its_own_answer() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
-    let a = session_token(&state, addr, "sa").await;
-    let b = session_token(&state, addr, "sb").await;
+    let a = Agent::start(&state, "sa").await;
+    let b = Agent::start(&state, "sb").await;
     let ask = |id: &str, title: &str| json!({"request_id": id, "key": "deploy", "title": title});
-    let (_, first) = post_as(addr, &a, "/v2/notifications", ask("ra1", "Deploy?")).await;
-    let (status, refused) = post_as(addr, &b, "/v2/notifications", ask("ra1", "Merge?")).await;
+    let (_, first) = a.post("/v2/notifications", ask("ra1", "Deploy?")).await;
+    let (status, refused) = b.post("/v2/notifications", ask("ra1", "Merge?")).await;
     assert_eq!(status, 400, "another writer's request id: {refused}");
     assert!(refused.get("notification").is_none());
-    let (_, second) = post_as(addr, &b, "/v2/notifications", ask("rb1", "Merge?")).await;
+    let (_, second) = b.post("/v2/notifications", ask("rb1", "Merge?")).await;
     let (id_a, id_b) = (
         first["notification"]["id"].as_str().unwrap().to_owned(),
         second["notification"]["id"].as_str().unwrap().to_owned(),
@@ -365,28 +398,26 @@ async fn each_session_gets_its_own_question_and_its_own_answer() {
     );
 
     // A asks again with the same key after the answer: a new, open question.
-    let (_, again) = post_as(addr, &a, "/v2/notifications", ask("ra2", "Deploy now?")).await;
+    let (_, again) = a.post("/v2/notifications", ask("ra2", "Deploy now?")).await;
     assert_eq!(again["opened"], true);
     assert_ne!(again["notification"]["id"], json!(id_a));
     assert_eq!(again["notification"]["state"], "open");
 
     // B cannot withdraw A's question; a session token's `session` field is ignored.
     let a_open = again["notification"]["id"].as_str().unwrap();
-    let (status, _) = post_as(
-        addr,
-        &b,
-        &format!("/v2/notifications/{a_open}/resolve"),
-        json!({"request_id": "w1", "reason": "withdrawn"}),
-    )
-    .await;
+    let (status, _) = b
+        .post(
+            &format!("/v2/notifications/{a_open}/resolve"),
+            json!({"request_id": "w1", "reason": "withdrawn"}),
+        )
+        .await;
     assert_eq!(status, 403);
-    let (_, posed) = post_as(
-        addr,
-        &b,
-        "/v2/notifications",
-        json!({"request_id": "rb2", "title": "As someone else?", "session": "sa"}),
-    )
-    .await;
+    let (_, posed) = b
+        .post(
+            "/v2/notifications",
+            json!({"request_id": "rb2", "title": "As someone else?", "session": "sa"}),
+        )
+        .await;
     assert_eq!(
         posed["notification"]["refs"]["session"],
         second["notification"]["refs"]["session"]
@@ -399,9 +430,9 @@ async fn each_session_gets_its_own_question_and_its_own_answer() {
 async fn a_write_naming_a_session_is_recorded_as_that_sessions() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
-    session_token(&state, addr, "s1").await;
-    let (status, opened) = post_as(
-        addr,
+    let _agent = Agent::start(&state, "s1").await;
+    let (status, opened) = post_inside(
+        &state,
         TOKEN,
         "/v2/notifications",
         json!({"request_id": "o1", "title": "Ready?", "session": "s1"}),

@@ -128,8 +128,8 @@ impl Eyes {
         }
     }
 
-    /// The file with a session's conversation. Finding Codex's costs a walk through all of
-    /// them, so its place is remembered.
+    /// The file with a session's conversation. Finding it can take a look into many folders,
+    /// so its place is remembered.
     fn file(
         &mut self,
         task: &TaskRecord,

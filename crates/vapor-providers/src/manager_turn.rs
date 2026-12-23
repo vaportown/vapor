@@ -14,7 +14,7 @@ pub use facts::Facts;
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use crate::claude::slug_for_cwd;
-use crate::conversation::visit_codex_rollouts;
+use crate::claude_usage::civil_from_days;
 use crate::mission_routing::executable;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -491,15 +491,18 @@ pub fn transcript(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Op
             others.find_map(|at| Some(at.path().join(&name)).filter(|path| path.is_file()))
         }
         ProviderKind::Codex => {
-            let end = format!("-{id}.jsonl");
-            let mut found: Option<(SystemTime, PathBuf)> = None;
-            visit_codex_rollouts(&own, |path, changed| {
-                let its = path.to_str().is_some_and(|path| path.ends_with(&end));
-                if its && found.as_ref().is_none_or(|(at, _)| changed > *at) {
-                    found = Some((changed, path));
-                }
+            // An ID begins with the milliseconds at which its conversation did, and the file is
+            // in the folder of that day. Which day it was depends on the time zone.
+            let began = i64::from_str_radix(&id.replace('-', "")[..12], 16).ok()? / 86_400_000;
+            let days = (began - 1..=began + 1).flat_map(|day| {
+                let (year, month, day) = civil_from_days(day);
+                let folder = own.join(format!("sessions/{year}/{month:02}/{day:02}"));
+                std::fs::read_dir(folder).into_iter().flatten().flatten()
             });
-            found.map(|(_, path)| path)
+            let end = format!("-{id}.jsonl");
+            let its = days.filter(|at| at.file_name().to_string_lossy().ends_with(&end));
+            let newest = its.max_by_key(|at| at.metadata().and_then(|meta| meta.modified()).ok());
+            newest.map(|at| at.path())
         }
         ProviderKind::Antigravity => {
             let logs = format!("brain/{id}/.system_generated/logs/transcript.jsonl");

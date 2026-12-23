@@ -122,15 +122,15 @@ impl LimitLatch {
         true
     }
 
-    pub(super) fn stop_on_rewrite(
+    pub(super) fn stop_switch(
         &mut self,
+        notice: &str,
         enters: u64,
         warning: bool,
         tracker: &mut StatusTracker,
         out: &mut impl Write,
     ) -> Result<(), String> {
         self.set_walked(enters, warning);
-        let notice = "The conversation changed during the switch. Check the original request before continuing.";
         tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
         write!(out, "\r\n[vapor] {notice}\r\n")
             .and_then(|()| out.flush())

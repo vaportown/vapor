@@ -44,6 +44,7 @@ enum Outcome {
     Unavailable,
     WrongModel,
     Truncated,
+    ToolCall,
     Expired,
     HiddenBalance,
     BalanceUnavailable,
@@ -170,10 +171,10 @@ impl Fixture {
                                         let event = json!({"id":generation,"model":model,
                                             "object":"chat.completion.chunk","created":1,
                                             "choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":null}]});
-                                        let finish = if matches!(mode, Outcome::Truncated) {
-                                            "length"
-                                        } else {
-                                            "stop"
+                                        let finish = match mode {
+                                            Outcome::Truncated => "length",
+                                            Outcome::ToolCall => "tool_calls",
+                                            _ => "stop",
                                         };
                                         let mut receipt = json!({"id":generation,"model":model,
                                             "object":"chat.completion.chunk","created":1,
@@ -264,6 +265,7 @@ async fn session(target: Target) -> (Session, TcpListener) {
             target,
             client,
             last_paid: Mutex::new(None),
+            works: watch::Sender::new(false),
         },
         listener,
     )
@@ -430,6 +432,26 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
         .unwrap();
     assert!(matches!(left.reserve().await, Err(EXHAUSTED)));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn only_an_answer_that_calls_a_tool_leaves_the_model_at_work() {
+    for (mode, works) in [
+        (Outcome::ToolCall, true),
+        (Outcome::Complete, false),
+        (Outcome::Truncated, false),
+        (Outcome::Interrupted, false),
+        (Outcome::Declined, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let (s, l) = session(Target::Cloud(fixture.cloud(wallet))).await;
+        let mut seen = s.works.subscribe();
+        request(&s, &l, SESSION, "").await;
+        assert!(seen.has_changed().unwrap());
+        assert_eq!(*seen.borrow_and_update(), works);
+    }
 }
 
 #[tokio::test]

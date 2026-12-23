@@ -5,9 +5,11 @@
 
 #[cfg(unix)]
 #[test]
-fn a_wrapper_keeps_its_helpers_until_the_session_ends() {
+fn a_wrapper_keeps_its_release_until_the_session_ends() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::symlink;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     let source = Path::new(env!("CARGO_BIN_EXE_vapor"));
     let home = tempfile::tempdir_in(source.parent().unwrap()).unwrap();
@@ -19,47 +21,50 @@ fn a_wrapper_keeps_its_helpers_until_the_session_ends() {
         std::fs::hard_link(source, dir.join("vapor")).unwrap();
     }
     let current = data.join("current");
-    std::os::unix::fs::symlink(&release, &current).unwrap();
-    let cli = current.join("vapor");
-    vapor_test_support::write_executable(
-        next.join("vapor-plugin-host"),
-        "#!/bin/sh\nexit 1\n",
-        0o755,
-    );
-    // Interrupt launch in the sibling transport before any network or provider access.
-    vapor_test_support::write_executable(
-        release.join("vapor-plugin-host"),
-        r#"#!/bin/sh
-cd -P "${0%/*}" || exit 1
-test -f ".running.$PPID" || exit 1
-if test -f called; then
-    : > reported
-else
-    : > called
-    /bin/ln -sfn versions/next ../../current
-fi
-exit 1
-"#,
-        0o755,
-    );
-    let child = Command::new(cli)
+    symlink(&release, &current).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let child = Command::new(current.join("vapor"))
         .args(["codex", "--session", "example"])
         .env_clear()
         .env("HOME", home.path())
         .env("DO_NOT_TRACK", "1")
-        .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
-        .stderr(std::process::Stdio::piped())
+        .env("VAPOR_DAEMON_URL", url)
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let marker = release.join(format!(".running.{}", child.id()));
+    let held = marker.clone();
+    let (heard, requests) = std::sync::mpsc::channel();
+    // This daemon runs, but it doesn't know the session, so the start fails. An update
+    // comes in between.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut request, mut header) = (String::new(), String::new());
+            stream.read_line(&mut request).unwrap();
+            while stream.read_line(&mut header).unwrap() > "\r\n".len() {
+                header.clear();
+            }
+            let status = if request.starts_with("GET /v1/health ") {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            heard.send((request, held.exists())).unwrap();
+            std::fs::remove_file(&current).unwrap();
+            symlink(&next, &current).unwrap();
+            let body = r#"{"status":"ok","version":"1"}"#;
+            let length = body.len();
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
+            stream.get_mut().write_all(reply.as_bytes()).unwrap();
+        }
+    });
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
-    assert!(release.join("called").exists(), "{output:?}");
-    assert_eq!(
-        current.canonicalize().unwrap(),
-        next.canonicalize().unwrap()
-    );
-    // Reporting the failed launch must use the same transport, even after an update.
-    assert!(release.join("reported").exists(), "{output:?}");
+    let requests = requests.try_iter().collect::<Vec<_>>();
+    let told = |(request, _): &(String, bool)| request.contains("/example/launch-failed ");
+    assert!(requests.iter().any(told), "{requests:?} {output:?}");
+    assert!(requests.iter().all(|(_, held)| *held), "{requests:?}");
     assert!(!marker.exists());
 }
