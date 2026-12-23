@@ -253,7 +253,7 @@ mod tests {
             let reason = DEFAULT_HOLD_REASON.into();
             state.hold_account(&id, reason).await.unwrap();
         };
-        let asks = "Codex codex:work has room again. Take it off hold?\n\
+        let asks = "codex:work has room again. Take it off hold?\n\
                     It was used up when it was put on hold, and it has reset since.";
         hold(now - DAY, now - HOUR, 4).await;
         for _ in 0..2 {
