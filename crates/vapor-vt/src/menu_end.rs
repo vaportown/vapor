@@ -11,7 +11,8 @@ use std::borrow::Cow;
 
 use crate::approval::{may_wrap_into, numbered};
 use crate::rows::{
-    hint_clauses, is_blank, is_decorative, menu_option, starts_with_ci, strip_box_frame,
+    above_title_rule, hint_clauses, is_blank, is_decorative, menu_option, starts_with_ci,
+    strip_box_frame,
 };
 use crate::{ProviderKind, antigravity_screen, claude_screen, codex_screen};
 
@@ -30,6 +31,7 @@ const FOOTER_ROWS: usize = 3;
 pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool {
     match provider {
         ProviderKind::ClaudeCode => {
+            let lines = above_title_rule(lines);
             claude_screen::composer(lines).is_none()
                 && (ends_in_keys(lines, cols, '❯') || ends_in_choices(lines, '❯', true))
         }

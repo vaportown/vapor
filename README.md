@@ -82,7 +82,7 @@ In a Rex pane, the session runs right there. In another terminal, it opens in a 
 
 `vapor claude --continue` opens the last conversation in this folder, whichever login has it. It runs with the model, effort, and ultracode setting that it last had.
 
-Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code starts without the key, and the commands that the agent runs get it. If you set `ANTHROPIC_BASE_URL` or a cloud provider, Vapor changes nothing.
+Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
 Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
 
