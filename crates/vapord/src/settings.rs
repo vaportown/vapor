@@ -208,18 +208,23 @@ impl<'a> Current<'a> {
 
 fn summary_note(issue: &str) -> String {
     let reason = match issue {
-        "budget" => {
-            return "The next summary would exceed the daily limit. Vapor retries at 00:00 UTC."
-                .into();
-        }
+        "budget" => "Too little of the daily budget remains.",
+        "overrun" => "A summary cost more than its limit.",
+        "estimate" => "The cost estimate is missing.",
+        "turn-limit" => "The estimate exceeds the turn limit.",
         "price" => "Trail has no price for this model family.",
-        "login" => "Vapor needs a Claude login with usage left.",
-        "meter" => "Vapor needs a current usage reading for the login.",
-        "model" => "No login offers the selected summary model and effort.",
-        "capacity" => "Vapor needs a free login with enough usage left.",
-        _ => "Vapor needs a complete turn and its cost estimate.",
+        "login" => "Vapor needs a ready Claude login.",
+        "meter" => "Vapor needs a current usage reading.",
+        "model" => "No login offers this model and effort.",
+        "capacity" => "No idle login has enough usage left.",
+        "unavailable" => "Vapor couldn't verify the last summary.",
+        _ => "Vapor needs a completed turn.",
     };
-    format!("{reason} Vapor retries every minute.")
+    let retry = match issue {
+        "budget" | "overrun" => "at 00:00 UTC",
+        _ => "every minute",
+    };
+    format!("{reason} Vapor retries {retry}.")
 }
 
 pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
@@ -459,6 +464,19 @@ mod tests {
         assert!(!ApprovalSettings::path(&dir).exists());
         let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
+    }
+
+    #[test]
+    fn summary_cost_delays_name_the_limit_and_the_retry_time() {
+        for (issue, reason, retry) in [
+            ("estimate", "missing", "every minute"),
+            ("turn-limit", "exceeds", "every minute"),
+            ("budget", "daily", "00:00 UTC"),
+            ("overrun", "cost more", "00:00 UTC"),
+        ] {
+            let note = summary_note(issue);
+            assert!(note.contains(reason) && note.contains(retry), "{note}");
+        }
     }
 
     #[tokio::test]
