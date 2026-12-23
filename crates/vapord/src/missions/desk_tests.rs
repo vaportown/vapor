@@ -1228,6 +1228,64 @@ fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
     assert_eq!(bed.asks(), None);
 }
 
+// [missions.limit]
+#[test]
+fn a_mission_whose_fuel_nobody_can_count_asks_whether_to_go_on() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let limit = vapor_proto::missions::Edit {
+        limit: Some(vapor_proto::missions::Limit::Fuel(500)),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &limit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.uses(&id, 1);
+    bed.wait(30);
+    // Another daemon starts, and what it tries to count comes to nothing.
+    bed.restart();
+    bed.clients([says("Two tests are left.", bed.now() + DAY, hire())]);
+    bed.finish(&bed.worker(&id).session.unwrap(), "One passes.");
+    bed.wait(60);
+    assert_eq!((bed.asks(), bed.panes().len()), (None, 1));
+    let row = |bed: &Bed| {
+        let all = crate::home::missions::read(&bed.desk.state, &[], &[]);
+        let its = all.into_iter().find(|m| m.id == id).unwrap();
+        (its.status, its.waiting)
+    };
+    assert_eq!(row(&bed).0, "Two tests are left.");
+    bed.desk.state.used().fail();
+    bed.wait(30);
+    let asked = bed.asks().expect("an item");
+    assert!(asked.text.contains("can't count"), "{asked:?}");
+    let (status, waiting) = row(&bed);
+    assert_eq!(
+        status,
+        "Vapor can't count its fuel, so nothing new starts. Two tests are left."
+    );
+    assert!(
+        waiting[0].starts_with("w2 waits for the count: "),
+        "{waiting:?}"
+    );
+    // An answer in words would leave the mission where it is.
+    let typed = vapor_proto::home::Given::Text("go on".into());
+    let refused = crate::home::needs::answer(&bed.desk.state, asked.id, asked.seen, typed);
+    let refused = bed.stand.tokio.block_on(refused).unwrap_err();
+    assert!(refused.1.contains("one of the"), "{refused:?}");
+
+    bed.chooses("Go on without the count");
+    bed.run();
+    bed.wait(30);
+    assert_eq!((bed.asks(), bed.panes().len()), (None, 2));
+    assert_eq!(
+        row(&bed).0,
+        "Goes on without a count of its fuel. Two tests are left."
+    );
+    bed.uses(&id, 2);
+    bed.wait(30);
+    assert_eq!(row(&bed).0, "Two tests are left.");
+}
+
 // [missions.limit] The mission may have reached its limit right before the daemon stopped.
 #[test]
 fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
@@ -1301,6 +1359,30 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
     bed.uses(&id, 499);
     assert_eq!(claims().as_deref(), Some(text));
     assert_eq!(claims().as_deref(), Some(merged.text));
+
+    // The person can let the mission go on without a count.
+    let another = vapor_store::landings::InboxPut {
+        id: "landing/l-2/merged",
+        text: "Another one merged.",
+        ..merged
+    };
+    state.used().fail();
+    assert!(db.inbox_put(&another, bed.now()).unwrap());
+    assert_eq!(claims(), None);
+    let (mission, manager) = bed.mission(&id);
+    let mut manager = serde_json::to_value(&manager).unwrap();
+    manager["limit"]["count"] = "waived".into();
+    let step = MissionStep {
+        revision: mission.revision,
+        manager: manager.to_string(),
+        read_to: mission.last_line,
+        ..step
+    };
+    assert!(
+        db.step_mission(&state.host_id().0, &step, bed.now())
+            .unwrap()
+    );
+    assert_eq!(claims().as_deref(), Some(another.text));
 }
 
 // [missions.limit]

@@ -115,6 +115,7 @@ impl Bed {
                 folder: Folder::Own,
                 usual: Family::Opus,
                 week: None,
+                count_fails: false,
             },
             now: T0,
             busy: true,

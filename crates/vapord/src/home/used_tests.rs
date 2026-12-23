@@ -164,6 +164,10 @@ impl Bed {
     }
 
     fn look(&mut self) -> bool {
+        self.tries().unwrap()
+    }
+
+    fn tries(&mut self) -> Result<bool, String> {
         let login = |id: &str, provider| AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
@@ -206,7 +210,7 @@ impl Bed {
             now: self.now,
             offset: &|_| 0,
         };
-        self.books.look(&db, &at, &mut ask).unwrap()
+        self.books.look(&db, &at, &mut ask)
     }
 
     fn fuel(&mut self) -> MissionFuel {
@@ -339,6 +343,35 @@ fn there_is_no_week_before_everything_was_read_once() {
     assert_eq!(week(&bed), None);
     assert_eq!(bed.fuel(), exactly(20));
     assert_eq!(week(&bed).map(|week| week.fuel()), Some(20));
+}
+
+// [missions.limit] The numbers of before say nothing about now.
+#[test]
+fn a_count_that_fails_again_and_again_is_no_count() {
+    let mut bed = Bed::whole();
+    let board = Board::default();
+    let id = bed.mission.id.clone();
+    let look = |bed: &mut Bed| {
+        let looked = bed.tries();
+        board.put(&bed.books.shown);
+        board.ended(bed.books.whole);
+        looked.is_ok()
+    };
+    assert!(look(&mut bed));
+    let counted = |board: &Board| board.of(&id).week.map(|week| week.fuel());
+    assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
+    bed.sql("ALTER TABLE used_days RENAME TO elsewhere");
+    for _ in 1..TRIES {
+        assert!(!look(&mut bed));
+        assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
+    }
+    assert!(!look(&mut bed));
+    assert_eq!((counted(&board), board.fails()), (None, true));
+    // The screen keeps the last number that it had.
+    assert_eq!(board.of(&id).fuel, Some(exactly(ALL)));
+    bed.sql("ALTER TABLE elsewhere RENAME TO used_days");
+    assert!(look(&mut bed));
+    assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
 }
 
 // [missions.fuel] A session can go on with another client before anybody looks.

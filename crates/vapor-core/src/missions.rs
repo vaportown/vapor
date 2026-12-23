@@ -20,7 +20,7 @@
 
 mod limit;
 
-pub use limit::{FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
+pub use limit::{Count, FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
 
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
@@ -366,6 +366,8 @@ pub struct Seen {
     pub usual: Family,
     /// Absent until Vapor has counted what the mission used.
     pub week: Option<Week>,
+    /// Vapor has tried to count for minutes and couldn't.
+    pub count_fails: bool,
 }
 
 /// Where the next turn of the manager could run.
@@ -2344,7 +2346,7 @@ impl<'a> Work<'a> {
             }
             // Only the rules that asked these questions can take them back.
             Act::Ask { key, .. } | Act::Withdraw { key }
-                if [FAILING, GROUP, limit::LIMIT].contains(&key.as_str())
+                if [FAILING, GROUP, limit::LIMIT, limit::COUNT].contains(&key.as_str())
                     || key.starts_with(SESSION_FAILURE) =>
             {
                 return Err(format!("Use another key than {key}."));

@@ -110,6 +110,7 @@ impl Bench {
             folder: Folder::Own,
             usual: Family::Opus,
             week: None,
+            count_fails: false,
         };
         let entry = |seq, author, kind, text: &str, session: Option<&str>| Entry {
             seq,

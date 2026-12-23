@@ -608,6 +608,7 @@ impl Week {
             folder: Folder::Own,
             usual: Family::Opus,
             week: Some(self.missions[i].week(self.now)),
+            count_fails: false,
         };
         let step = self.missions[i].view(&seen, self.now);
         if let Ok((step, _)) = step.act(&Author::Chat, act) {
@@ -670,6 +671,7 @@ impl Week {
             },
             usual: Family::Opus,
             week: Some(mission.week(self.now)),
+            count_fails: false,
         }
     }
 

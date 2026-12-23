@@ -17,6 +17,7 @@ use crate::tasks::EARLIER;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
 use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
@@ -37,6 +38,8 @@ const QUIET: Duration = Duration::from_secs(60);
 /// A session that nothing happened in for so long has no new file.
 const SEARCH: Secs = 600;
 const DAY: Secs = 86_400;
+/// So many looks in a row that came to nothing are no moment's trouble.
+const TRIES: u32 = 4;
 /// So many days later, no copy of an answer counts, so nobody has to remember the answer.
 const REMEMBERED: i64 = 60;
 
@@ -53,6 +56,8 @@ pub(crate) struct Shown {
 #[derive(Debug, Default)]
 pub(crate) struct Board {
     shown: Mutex<HashMap<String, Shown>>,
+    /// The looks in a row that came to nothing.
+    failed: AtomicU32,
     pub(crate) wake: tokio::sync::Notify,
 }
 
@@ -62,9 +67,28 @@ impl Board {
         shown.get(mission).cloned().unwrap_or_default()
     }
 
+    /// Whether Vapor has tried for minutes and couldn't count.
+    pub(crate) fn fails(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) >= TRIES
+    }
+
+    /// Notes whether a look came to its end.
+    fn ended(&self, whole: bool) {
+        let failed = self.failed.load(Ordering::Relaxed).saturating_add(1);
+        self.failed
+            .store(if whole { 0 } else { failed }, Ordering::Relaxed);
+    }
+
+    /// As if one look after another had come to nothing.
+    #[cfg(test)]
+    pub(crate) fn fail(&self) {
+        self.failed.store(TRIES, Ordering::Relaxed);
+    }
+
     /// As if a look had found this.
     #[cfg(test)]
     pub(crate) fn set(&self, mission: &str, week: Week) {
+        self.failed.store(0, Ordering::Relaxed);
         let shown = Shown {
             week: Some(week),
             ..Shown::default()
@@ -207,6 +231,8 @@ struct Books {
     today: Option<i64>,
     /// Everything was read once since the daemon started.
     counted: bool,
+    /// The last look came to its end.
+    whole: bool,
 }
 
 impl Books {

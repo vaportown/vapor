@@ -12,6 +12,8 @@ use super::*;
 
 /// The key of the question about the limit.
 pub(super) const LIMIT: &str = "fuel-limit";
+/// The key of the question that Vapor asks when it can't count.
+pub(super) const COUNT: &str = "fuel-count";
 const RAISE: &str = "Raise it to ";
 const TAKE_AWAY: &str = "Take the limit away";
 const KEEP: &str = "Keep ";
@@ -74,6 +76,19 @@ pub struct Held {
     pub waits_at: Option<u32>,
     /// The newest answer that was carried out.
     pub heard: u64,
+    pub count: Count,
+}
+
+/// Whether anybody can say what the mission used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Count {
+    #[default]
+    Works,
+    /// Vapor can't count, and has asked the person about it.
+    Fails,
+    /// The person lets the mission go on all the same.
+    Waived,
 }
 
 /// The mission is at its limit.

@@ -4,7 +4,7 @@
 //! A mission with a limit, played forward by hand.
 
 use super::*;
-use crate::missions::limit::{LIMIT, more, raise, reply};
+use crate::missions::limit::{COUNT, LIMIT, more, raise, reply};
 use proptest::prelude::*;
 
 const W2: &str = "m-1-w2";
@@ -456,6 +456,123 @@ fn a_mission_waits_for_the_first_count_after_a_restart() {
     assert!(bed.starts("w3"));
 }
 
+const GO_ON: &str = "Go on without the count";
+
+impl Bed {
+    /// Vapor has started again and can't count.
+    fn uncounted(mut self) -> Self {
+        (self.seen.week, self.seen.count_fails) = (None, true);
+        self.look();
+        self
+    }
+
+    /// Vapor can count again.
+    fn counts(&mut self, days: [u32; 7]) {
+        self.seen.count_fails = false;
+        self.uses(days);
+    }
+
+    fn answers(&mut self, choice: &str) {
+        self.choose(COUNT, choice);
+        self.look();
+    }
+}
+
+// [missions.limit]
+#[test]
+fn a_mission_that_nobody_can_count_says_so_once_and_the_person_lets_it_go_on() {
+    let mut bed = Bed::limited();
+    bed.act(Author::Chat, start("Do more.")).unwrap();
+    bed.act(Author::Chat, tell("w2", "Go on.")).unwrap();
+    let mut bed = bed.uncounted();
+    let [question] = &bed.asks[..] else {
+        panic!("{:?}", bed.asks);
+    };
+    assert_eq!(question.key, COUNT);
+    assert_eq!(
+        question.question,
+        "Vapor can't count what this mission used, so it may be at its limit. No worker starts or \
+         gets more work until Vapor can count again. Go on without the count, wait, or pause?"
+    );
+    assert_eq!(question.choices, [GO_ON, "Wait", "Pause the mission"]);
+    bed.wait(HOUR);
+    assert_eq!((bed.asks.len(), bed.starts("w3")), (1, false));
+    assert!(!bed.types_into(W2));
+
+    bed.answers(GO_ON);
+    assert!(bed.starts("w3") && bed.types_into(W2));
+    assert_eq!(
+        bed.manager.turn, None,
+        "the manager has nothing to do for that"
+    );
+    // The answer holds until Vapor counts again, also after another start of the daemon.
+    bed.seen.count_fails = false;
+    bed.wait(HOUR);
+    bed.act(Author::Chat, start("And this.")).unwrap();
+    assert!(bed.starts("w3"));
+    assert_eq!(bed.asks.len(), 1);
+    // Then the limit counts, and the next failure is another question.
+    bed.counts([500, 0, 0, 0, 0, 0, 0]);
+    assert!(bed.holds());
+    assert_eq!(bed.asks.last().unwrap().key, LIMIT);
+    bed.counts([499, 0, 0, 0, 0, 0, 0]);
+    assert!(!bed.holds());
+    let bed = bed.uncounted();
+    assert_eq!(bed.asks.last().unwrap().key, COUNT);
+    assert_eq!(bed.asks.len(), 3);
+}
+
+#[test]
+fn a_person_can_wait_for_the_count_or_pause() {
+    let mut bed = Bed::limited().uncounted();
+    bed.act(Author::Chat, start("Do more.")).unwrap();
+    bed.answers("Wait");
+    bed.wait(HOUR);
+    assert_eq!((bed.asks.len(), bed.starts("w3")), (1, false));
+    bed.counts([1, 0, 0, 0, 0, 0, 0]);
+    assert!(bed.starts("w3"));
+
+    // The question is over with the count, a pause, and the limit.
+    let over = |bed: &Bed| bed.withdrawn.iter().any(|key| key == COUNT);
+    let mut bed = Bed::limited().uncounted();
+    bed.counts([1, 0, 0, 0, 0, 0, 0]);
+    assert!(over(&bed));
+    let mut bed = Bed::limited().uncounted();
+    bed.act(Author::Chat, start("Do more.")).unwrap();
+    bed.sets(None);
+    assert!(over(&bed) && bed.starts("w3"));
+    let mut bed = Bed::limited().uncounted();
+    bed.answers("Pause the mission");
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(over(&bed));
+}
+
+#[test]
+fn a_mission_at_its_limit_stays_there_until_its_day_also_without_a_count() {
+    let mut bed = Bed::full().uncounted();
+    let until = bed.manager.limit.full.unwrap().until;
+    bed.wait(until - bed.now - 1);
+    assert!(bed.holds());
+    assert_eq!(bed.asks.len(), 1, "the question about the limit");
+    bed.wait(1);
+    assert!(!bed.holds());
+    assert_eq!(bed.asks.last().unwrap().key, COUNT);
+    assert!(bed.withdrawn.iter().any(|key| key == LIMIT));
+
+    // One that is done has nothing to ask for.
+    let mut bed = Bed::limited();
+    bed.mission.done = true;
+    let bed = bed.uncounted();
+    assert_eq!((bed.asks.len(), bed.todo()), (0, Vec::new()));
+}
+
+#[test]
+fn only_a_choice_answers_the_question_about_the_count() {
+    let asked = "mission/m-1/ask/fuel-count";
+    assert!(unclear(asked, "go on").is_some());
+    assert!(unclear("mission/m-1/ask/fuel-limit", "go on").is_none());
+}
+
 // Trail can be silent for long, and a price that nobody knows stops no mission by itself.
 #[test]
 fn without_prices_only_what_held_a_mission_before_holds_it() {
@@ -567,16 +684,15 @@ fn a_schedule_keeps_one_run_for_the_day_after_the_limit() {
 #[test]
 fn the_manager_cant_ask_or_withdraw_the_question_about_the_limit() {
     let mut bed = Bed::full();
-    let acts = [
-        Act::Withdraw { key: LIMIT.into() },
-        Act::Ask {
-            key: LIMIT.into(),
+    for key in [LIMIT, COUNT] {
+        let ask = Act::Ask {
+            key: key.into(),
             question: "More?".into(),
             choices: Vec::new(),
-        },
-    ];
-    for act in acts {
-        assert!(bed.act(Author::Manager, act).is_err());
+        };
+        for act in [Act::Withdraw { key: key.into() }, ask] {
+            assert!(bed.act(Author::Manager, act).is_err());
+        }
     }
 }
 
