@@ -304,8 +304,9 @@ async fn a_question_is_read_only_by_the_session_that_asked_and_by_the_person() {
         (2, &earlier, &earlier),
     ] {
         let ask = async |peer: Peer, session: Option<&str>| {
-            let question = json!({"request_id": format!("q{n}"), "title": "Which one?",
-                "session": session});
+            let request = format!("q{n}-{}", session.unwrap_or("own"));
+            let question =
+                json!({"request_id": request, "title": "Which one?", "session": session});
             let (_, opened) = post(asked, "/v2/notifications", peer, question).await;
             let id = opened["notification"]["id"].as_str();
             id.unwrap_or_else(|| panic!("{opened}")).to_owned()
