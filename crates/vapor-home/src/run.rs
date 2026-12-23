@@ -153,7 +153,7 @@ const ASK_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 /// An Esc on its own is the Esc key when nothing follows it for this long.
 const ESC: u64 = 30;
 /// The end of pasted text got lost when nothing follows for this long.
-const PASTE: u64 = 1_000;
+const PASTE: u64 = 10_000;
 /// Input that arrives together is drawn together, but never later than this.
 const TOGETHER: u64 = 8;
 /// How long the screen may differ from what is kept on disk.
@@ -235,9 +235,13 @@ fn drive_by(
             match heard {
                 Event::Bytes(bytes) => {
                     parser.feed(&bytes, &mut inputs);
-                    parser_due = parser
-                        .waiting()
-                        .then(|| ms + if parser.pasting() { PASTE } else { ESC });
+                    parser_due = parser.waiting().then(|| {
+                        ms + if parser.wait_for_paste(&bytes) {
+                            PASTE
+                        } else {
+                            ESC
+                        }
+                    });
                 }
                 Event::Resized => {
                     rows = resize(host, &mut screen, &mut painter)?;
@@ -282,6 +286,7 @@ fn drive_by(
             parser_due = None;
             parser.settle(&mut inputs);
             for input in inputs {
+                keep_due = keep_due.or(Some(ms + KEEP));
                 screen.input(input, ms);
             }
         }
@@ -507,14 +512,16 @@ mod tests {
     }
 
     /// Hands every feed that is opened to a test.
-    struct Feeds(Mutex<Sender<Sender<FromDaemon>>>);
+    struct Feeds(Sender<Sender<FromDaemon>>, Mutex<Vec<HomeRequest>>);
 
     impl Link for Feeds {
         fn listen(&self, into: Sender<FromDaemon>) {
-            self.0.lock().unwrap().send(into).unwrap();
+            self.0.send(into).unwrap();
         }
 
-        fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {}
+        fn ask(&self, _number: u64, request: HomeRequest, _into: Sender<FromDaemon>) {
+            self.1.lock().unwrap().push(request);
+        }
     }
 
     struct Show {
@@ -533,7 +540,7 @@ mod tests {
                 written,
                 gone: false,
             };
-            drive(&mut paper, &Feeds(Mutex::new(feed)), &options)
+            drive(&mut paper, &Feeds(feed, Mutex::default()), &options)
         });
         Show {
             input: input.recv().unwrap(),
@@ -661,6 +668,7 @@ mod tests {
         shown: String,
         written: Vec<String>,
         wakes: u32,
+        requests: Vec<HomeRequest>,
     }
 
     /// Runs the screen from a full minute until `end`.
@@ -682,7 +690,7 @@ mod tests {
             events: RefCell::new(events.into()),
             end,
         };
-        let feeds = Feeds(Mutex::new(feed));
+        let feeds = Feeds(feed, Mutex::default());
         let ended = drive_by(&clock, &mut paper, &feeds, options);
         assert_eq!(ended.unwrap(), Ended::HungUp);
         drop(paper);
@@ -695,6 +703,51 @@ mod tests {
             shown: terminal.visible_lines().join("\n"),
             written,
             wakes: clock.wakes.get(),
+            requests: feeds.1.into_inner().unwrap(),
+        }
+    }
+
+    // [screen.letters]
+    #[test]
+    fn only_enter_after_a_slow_paste_starts_work() {
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        let mut events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (500, Event::Bytes(b"\x1b[20".into())),
+            (4_500, Event::Bytes(b"0~one\x1b".into())),
+            (14_499, Event::Bytes(b"[31m".into())),
+        ];
+        let mut at = 14_499;
+        for byte in "\r\ntwo\r鍵\x1b[201~".bytes() {
+            at += 4_000;
+            events.push((at, Event::Bytes(vec![byte])));
+        }
+        events.push((at + 500, Event::Bytes(b"\r".into())));
+        let played = play(events, at + 501);
+        assert!(matches!(
+            played.requests.as_slice(),
+            [HomeRequest::Start { prompt, .. }] if prompt == "one[31m\ntwo\n鍵"
+        ));
+    }
+
+    #[test]
+    fn silence_or_escape_recovers_an_unfinished_paste_without_sending_it() {
+        for (end, wait) in [("", 10_001), ("\x1b", 50), ("\x1b[27u", 50)] {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::Bytes(b"\x1b[200~violet\rindigo".into())),
+                (600, Event::Bytes(end.into())),
+                (600 + wait, Event::Bytes(b"\x7f".into())),
+            ];
+            let played = play(events, 700 + wait);
+            assert!(played.requests.is_empty());
+            let shown = played.shown;
+            assert!(
+                shown.contains("violet") && shown.contains("indig"),
+                "{shown}"
+            );
+            assert!(!shown.contains("indigo"), "{shown}");
         }
     }
 
@@ -787,7 +840,11 @@ mod tests {
             written,
             gone: true,
         };
-        let ended = drive(&mut paper, &Feeds(Mutex::new(feed)), &Options::default());
+        let ended = drive(
+            &mut paper,
+            &Feeds(feed, Mutex::default()),
+            &Options::default(),
+        );
         assert_eq!(ended.unwrap(), Ended::HungUp);
     }
 }
