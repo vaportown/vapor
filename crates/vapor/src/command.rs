@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
-use vapor_proto::home::Role;
+use vapor_proto::home::{Client, Role};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, ProviderKind, TaskRecord,
@@ -138,6 +138,8 @@ enum Command {
     RexKey,
     RexRecovery(Option<bool>),
     RexRestore(String),
+    /// In a tab that the daemon opened for what the person typed in another terminal.
+    RexTyped(PathBuf),
     RoutedDispatch {
         request: vapor_proto::dispatch::RoutedDispatchRequest,
         person_prompt: bool,
@@ -673,6 +675,7 @@ where
         ["restore", id] if vapor_providers::trail::uuid(id) => {
             Ok(Command::RexRestore((*id).into()))
         }
+        ["typed", file] => Ok(Command::RexTyped(file.into())),
         ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
         _ => Err(
             "Usage: vapor rex key | open | status | recovery on [--continue] | recovery off".into(),
@@ -962,6 +965,8 @@ fn extract_autopilot_flags(
             "--no-auto-continue" if !passthrough => autopilot.continue_turns = false,
             "--no-auto-followup" if !passthrough => autopilot.followup_turns = false,
             "--no-primer" if !passthrough => autopilot.primer = false,
+            // It said where the session runs, and the session runs there.
+            "--here" if !passthrough => {}
             _ => kept.push(arg),
         }
     }
@@ -1073,7 +1078,7 @@ pub async fn run_from_env() -> ExitCode {
         };
     }
     let telemetry = crate::telemetry::begin(&args);
-    let cmd = match parse_args(args) {
+    let cmd = match parse_args(args.clone()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -1081,6 +1086,12 @@ pub async fn run_from_env() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if handed.is_none()
+        && let Some(client) = cmd.session()
+        && let Some(opened) = crate::rex::typed::start(client, &args[1..]).await
+    {
+        return finish(telemetry, opened.map(|()| 0));
+    }
 
     if !telemetry.is_trail_wait_report()
         && handed.is_none()
@@ -1095,6 +1106,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::CodexDoctor { .. }
                 | Command::SessionApproval(_)
                 | Command::SessionInput(_)
+                | Command::RexTyped(_)
         )
     {
         crate::update_cli::daily_notice();
@@ -1114,6 +1126,21 @@ pub async fn run_from_env() -> ExitCode {
         _ => run_command(cmd).await,
     };
     finish(telemetry, result)
+}
+
+impl Command {
+    /// The client whose session this command starts.
+    fn session(&self) -> Option<Client> {
+        match self {
+            Self::RunProvider { provider, .. } => {
+                Some(vapor_providers::model_cache::client(*provider))
+            }
+            Self::OpenCode(opencode::Action::Start(_) | opencode::Action::Local(_)) => {
+                Some(Client::OpenCode)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Says what went wrong, and gives the program its exit code.
@@ -1334,6 +1361,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Home { here } => crate::home_link::run(here).await.map(|()| 0),
         Command::RexOpen => crate::home_link::open_in_rex().await.map(|()| 0),
         Command::RexKey => crate::rex::settings::print_key().map(|()| 0),
+        Command::RexTyped(file) => crate::rex::typed::run_in_tab(&file).map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Completions(crate::completions::Action::Generate(shell)) => {
             print!("{}", crate::embedded_text::completion(shell)?);
@@ -2592,6 +2620,8 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
         said == Some(value)
     };
     config.pin_initial_provider = says("vapor.initial_provider", true);
+    let login = task.facets.get(vapor_proto::FIRST_LOGIN);
+    config.first_login = login.and_then(|id| Some(AccountId(id.as_str()?.to_owned())));
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.
@@ -2977,6 +3007,25 @@ mod tests {
     }
 
     #[test]
+    fn a_record_can_name_the_login_that_its_session_starts_on() {
+        let first = |facets: serde_json::Value| {
+            let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": facets,
+            }))
+            .unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, &task);
+            config.first_login.map(|login| login.0)
+        };
+        assert_eq!(first(serde_json::json!({})), None);
+        let named = serde_json::json!({ vapor_proto::FIRST_LOGIN: "claude:b" });
+        assert_eq!(first(named).as_deref(), Some("claude:b"));
+    }
+
+    #[test]
     fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 40, u32::MAX]
             .into_iter()
@@ -3215,6 +3264,47 @@ mod tests {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
+    // Rex runs these words in the tab, and `vapor` finds its way back to the same session.
+    #[test]
+    fn every_client_starts_here_and_never_sees_the_flag() {
+        for client in Client::ALL {
+            let name = client.name().to_lowercase();
+            let command = parse_args(vec_s(&[&name, "--here", "--model", "a/b"])).unwrap();
+            assert_eq!(command.session(), Some(client));
+            let mut args = match command {
+                Command::RunProvider { extra_args, .. } => extra_args,
+                // It takes only words that it knows.
+                command => {
+                    let start = opencode::Action::Start(Some("a/b".into()));
+                    assert_eq!(command, Command::OpenCode(start));
+                    continue;
+                }
+            };
+            extract_autopilot_flags(&mut args, |_| None).unwrap();
+            assert_eq!(args, vec_s(&["--model", "a/b"]));
+        }
+        // After a bare `--` it is the client's own.
+        let mut args = vec_s(&["--", "--here"]);
+        extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(args, vec_s(&["--", "--here"]));
+        for other in [
+            &["claude-cli"][..],
+            &["rex", "status"],
+            &["opencode", "login"],
+            &[],
+        ] {
+            let session = parse_args(vec_s(other))
+                .ok()
+                .and_then(|other| other.session());
+            assert_eq!(session, None, "{other:?}");
+        }
+        let typed = Command::RexTyped("/tmp/typed".into());
+        assert_eq!(
+            parse_args(vec_s(&["rex", "typed", "/tmp/typed"])),
+            Ok(typed)
+        );
+    }
+
     #[test]
     fn a_lost_response_cannot_release_input_held_by_the_terminal() {
         let mut poll = InputPoll::default();
@@ -3337,6 +3427,7 @@ mod tests {
             vec!["login", "--answer"],
             vec!["--model", "a/b", "--auto"],
             vec!["--prompt", "hello"],
+            vec!["login", "--here"],
         ] {
             assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
         }
@@ -4392,7 +4483,7 @@ mod tests {
         for current in [
             "vapor harness ls",
             "vapor harness import",
-            "vapor claude [--session <session-id>]",
+            "vapor claude [--here] [--session <session-id>]",
             "<harness-id>",
         ] {
             assert!(help.contains(current), "help lacks `{current}`");

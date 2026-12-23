@@ -58,6 +58,7 @@ impl DaemonState {
         if self.state_path().is_none() {
             return;
         }
+        self.ask_about_codex_resets(observed).await;
         let journal = self.state_dir().join("codex-resets.json");
         for (id, revision) in observed {
             let now = Self::now_secs();
@@ -78,11 +79,14 @@ impl DaemonState {
             {
                 Ok(response) => eprintln!(
                     "vapord: automatic reset claim for {}: {:?} ({})",
-                    id.0,
+                    crate::probe::log_id(id),
                     response.status,
                     response.reason.as_deref().unwrap_or("no reason given")
                 ),
-                Err(err) => eprintln!("vapord: automatic reset claim for {} failed: {err}", id.0),
+                Err(err) => eprintln!(
+                    "vapord: automatic reset claim for {} failed: {err}",
+                    crate::probe::log_id(id)
+                ),
             }
         }
     }

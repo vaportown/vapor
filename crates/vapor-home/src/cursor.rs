@@ -10,7 +10,7 @@
 //! stands only where a person would put it: never inside a letter made of several code
 //! points, and never inside a folded paste.
 
-use crate::view::{Code, Cx, Key, Line, Piece, Tap, Tone};
+use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -378,6 +378,7 @@ impl Field {
             Line {
                 cursor: here.then_some(col.min(width) as u16),
                 marked: here,
+                edge: (r == top).then_some(FIELD),
                 tap: Some(Tap(format!("row:{r}"))),
                 ..Line::new(name, left)
             }

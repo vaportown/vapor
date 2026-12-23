@@ -17,19 +17,10 @@ pub(super) struct Refusal {
     pub(super) usage: Option<UsageSnapshot>,
 }
 
-pub(super) fn windows(usage: &UsageSnapshot) -> impl Iterator<Item = (Option<&str>, &QuotaWindow)> {
-    let shared = usage
-        .five_hour
-        .iter()
-        .chain(&usage.weekly)
-        .map(|w| (None, w));
-    shared.chain(usage.groups.iter().flat_map(|group| {
-        group
-            .five_hour
-            .iter()
-            .chain(&group.weekly)
-            .map(move |w| (Some(group.name.as_str()), w))
-    }))
+pub(super) fn windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow> {
+    let groups = usage.groups.iter();
+    let of_models = groups.flat_map(|group| group.five_hour.iter().chain(&group.weekly));
+    usage.five_hour.iter().chain(&usage.weekly).chain(of_models)
 }
 
 impl Refusal {
@@ -41,6 +32,21 @@ impl Refusal {
         }
     }
 
+    /// The reading at the refusal is up to a few minutes old and can show room. A later one
+    /// that shows a full limit says which limit it was and when it ends.
+    fn learn(&mut self, account: &AccountRecord, now: u64) {
+        let Some(fresh) = &account.usage else { return };
+        let read = fresh.observed_at_secs;
+        if read <= self.at || read > now {
+            return;
+        }
+        if let Some(end) = ranking::limit_lifts_at(account, read) {
+            self.until = end;
+            self.usage = Some(fresh.clone());
+        }
+    }
+
+    /// Whether the login is open again. The daemon asks the same function about its limits.
     fn renewed(&self, account: &AccountRecord, now: u64) -> bool {
         let Some(fresh) = &account.usage else {
             return false;
@@ -64,17 +70,18 @@ impl Refusal {
             .usage
             .as_ref()
             .filter(|usage| windows(usage).next().is_some());
-        if account.provider != ProviderKind::Antigravity
-            && let Some(old) = previous
-        {
-            return vapor_providers::reset_eligibility::session_renewed(
-                account.provider,
-                old,
-                fresh,
-                now,
-            );
+        if let Some(old) = previous {
+            // A session that comes to Antigravity runs a Gemini model. The limit of the
+            // Claude and GPT models there says nothing about it.
+            return vapor_providers::antigravity::only_third_party_limit(account, now)
+                || vapor_providers::reset_eligibility::session_renewed(
+                    account.provider,
+                    old,
+                    fresh,
+                    now,
+                );
         }
-        if !windows(fresh).all(|(_, w)| {
+        let room = windows(fresh).all(|w| {
             w.used < BasisPoints::FULL
                 && match w.resets_at_secs {
                     Some(end) => end > now,
@@ -82,36 +89,15 @@ impl Refusal {
                         account.provider != ProviderKind::Antigravity && w.used == BasisPoints::ZERO
                     }
                 }
-        }) {
-            return false;
-        }
-        let Some(previous) = previous else {
-            // Without an old meter, the start of the window itself can prove a reset.
-            return windows(fresh).any(|(_, w)| {
-                w.resets_at_secs.is_some_and(|end| {
-                    let start = end.saturating_sub(w.window_secs);
-                    start > self.at && start <= fresh.observed_at_secs
-                })
-            });
-        };
-        // A reset time can move by a minute just from rounding. A different
-        // group's reset cannot replace a meter we saw full.
-        let mut changed = false;
-        for (group, old) in windows(previous) {
-            let replaced = windows(fresh).any(|(name, new)| {
-                group == name
-                    && old.window_secs == new.window_secs
-                    && old
-                        .resets_at_secs
-                        .zip(new.resets_at_secs)
-                        .is_some_and(|(a, b)| a.abs_diff(b) > 60)
-            });
-            if old.used >= BasisPoints::FULL && !replaced {
-                return false;
-            }
-            changed |= replaced;
-        }
-        changed
+        });
+        // Without an old meter, the start of the window itself can prove a reset.
+        let begun = windows(fresh).any(|w| {
+            w.resets_at_secs.is_some_and(|end| {
+                let start = end.saturating_sub(w.window_secs);
+                start > self.at && start <= fresh.observed_at_secs
+            })
+        });
+        room && begun
     }
 }
 
@@ -181,11 +167,11 @@ impl Snapshot {
     fn still_limited<T: PoolTransport>(&self, runner: &PtySessionRunner<T>) -> Vec<AccountId> {
         let mut limited = runner.limited.borrow_mut();
         limited.retain(|id, refusal| {
-            refusal.until > self.at
-                && !self
-                    .accounts
-                    .iter()
-                    .any(|row| &row.id == id && refusal.renewed(row, self.at))
+            let row = self.accounts.iter().find(|row| &row.id == id);
+            if let Some(row) = row {
+                refusal.learn(row, self.at);
+            }
+            refusal.until > self.at && !row.is_some_and(|row| refusal.renewed(row, self.at))
         });
         limited.keys().cloned().collect()
     }
@@ -248,6 +234,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Even a pinned client can have logins with different models.
         let opens = initial && self.opens().is_some();
         let needs_list = opens
+            || (initial && self.config.first_login.is_some())
             || self.config.started.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
@@ -304,7 +291,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     ..
                 } => consider(*at),
                 AccountReadiness::Ready => {
-                    if let Some(at) = limit_lifts_at(account, now) {
+                    // The week of the session's own model can end later than the login's.
+                    let ends = match self.model_in(account.provider) {
+                        Some(model) => match model_cache::room(account, model.family, now) {
+                            Room::UsedUp { until } => until,
+                            Room::Ready | Room::NoLogin => None,
+                        },
+                        None => ranking::limit_lifts_at(account, now),
+                    };
+                    if let Some(at) = ends {
                         consider(at);
                     }
                 }
@@ -459,6 +454,10 @@ fn eligible<T: PoolTransport + 'static>(
                 images,
                 sample.at,
             )
+            // The week of the session's own model can be used up although the login has room.
+            || runner.model_in(login.provider).is_some_and(|model| {
+                model_cache::room(login, model.family, sample.at) != Room::Ready
+            })
         {
             continue;
         }
@@ -696,8 +695,8 @@ mod tests {
             None,
             Some(reading(refusal, 600, new)),
             Some(reading(now + 1, 600, new)),
-            Some(reading(now, 600, old)),
-            Some(reading(now, 600, old + 60)),
+            // Less than five points lower proves nothing, not even with a new reset time.
+            Some(reading(now, 9_401, new)),
             Some(reading(now, 10_000, new)),
         ] {
             other.usage = usage;
@@ -719,6 +718,221 @@ mod tests {
         assert!(unknown.renewed(&other, now));
         other.usage = Some(reading(now, 600, old));
         assert!(!unknown.renewed(&other, now));
+    }
+
+    // [limit.wait] Antigravity too can give usage back without a new reset time.
+    #[test]
+    fn an_antigravity_login_is_back_when_the_limit_that_was_full_fell() {
+        let now = 1_800_000_000;
+        let (refused, end) = (now - 120, now + 3_600);
+        let window = |used, window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(end),
+                window_secs,
+            })
+        };
+        let login = |at, (gemini, others): (u16, u16)| {
+            let group = |name: &str, used| vapor_proto::QuotaGroup {
+                name: name.into(),
+                models: Vec::new(),
+                five_hour: window(100, 18_000),
+                weekly: window(used, 604_800),
+            };
+            let mut row = account("antigravity:work");
+            row.provider = ProviderKind::Antigravity;
+            row.usage = Some(UsageSnapshot {
+                observed_at_secs: at,
+                five_hour: window(100, 18_000),
+                weekly: window(gemini, 604_800),
+                groups: vec![group("gemini", gemini), group("3p", others)],
+                ..Default::default()
+            });
+            row
+        };
+        for (before, after, open) in [
+            ((10_000, 2_000), (9_500, 2_000), true),
+            ((10_000, 2_000), (9_501, 2_000), false),
+            ((10_000, 2_000), (10_000, 0), false),
+            // Only the Claude and GPT models have no room.
+            ((10_000, 10_000), (600, 10_000), true),
+            ((2_000, 10_000), (2_000, 10_000), true),
+        ] {
+            let refusal = Refusal {
+                at: refused,
+                until: end,
+                usage: login(refused - 60, before).usage,
+            };
+            let renewed = refusal.renewed(&login(now, after), now);
+            assert_eq!(renewed, open, "from {before:?} to {after:?}");
+        }
+    }
+
+    // [limit.wait] A login with room can have used up the week of the session's own model.
+    #[test]
+    fn an_early_reset_of_the_sessions_own_model_wakes_it() {
+        let now = 1_800_000_000;
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let opus = vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None);
+        runner.config.started = Some(("/home".into(), opus));
+        let mut current = account("claude:a");
+        current.provider = ProviderKind::Claude;
+        let pool = |used, reset| {
+            let mut other = account("claude:b");
+            other.provider = ProviderKind::Claude;
+            let week = QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(reset),
+                window_secs: 604_800,
+            };
+            other.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                groups: vec![vapor_proto::QuotaGroup {
+                    name: "opus".into(),
+                    models: vec!["opus".into()],
+                    five_hour: None,
+                    weekly: Some(week),
+                }],
+                ..Default::default()
+            });
+            Snapshot {
+                accounts: vec![other],
+                at: now,
+                same_client: false,
+                ..Default::default()
+            }
+        };
+        let full = pool(10_000, now + 300_000);
+        let mut watch = Watch::new(&runner, &current, false, &full);
+        let (tx, rx) = mpsc::channel();
+        tx.send(pool(0, now + 604_800)).unwrap();
+        watch.pending = Some(rx);
+        assert!(watch.changed(Instant::now(), &runner, &current));
+    }
+
+    // [limit.wait] Vapor reads a login every few minutes, so at a refusal its reading often
+    // still shows room.
+    #[test]
+    fn a_login_whose_reading_lagged_at_the_refusal_is_back_after_its_reset() {
+        let now = 1_800_000_000;
+        let (refused, reset) = (now - 900, now - 120);
+        let window = |used, resets_at_secs, window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(resets_at_secs),
+                window_secs,
+            })
+        };
+        let reading = |at, used, reset| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(used, reset, 18_000),
+            weekly: window(4_100, now + 300_000, 604_800),
+            ..Default::default()
+        };
+        let runner = runner();
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(refused - 170, 9_300, reset));
+        runner.note_limited(&login, refused);
+        let limited = |login: &AccountRecord, at| {
+            let pool = Snapshot {
+                accounts: vec![login.clone()],
+                at,
+                ..Default::default()
+            };
+            !pool.still_limited(&runner).is_empty()
+        };
+        // The next reading agrees with the client and names the end.
+        login.usage = Some(reading(refused + 10, 10_000, reset));
+        assert!(limited(&login, refused + 11));
+        // The five hours after that end are new, and Vapor has read them.
+        login.usage = Some(reading(reset + 60, 0, reset + 18_000));
+        assert!(
+            !limited(&login, now),
+            "a login with room stays off the list"
+        );
+    }
+
+    // [limit.wait] The shared limit ends long before the full week of one Claude model. The other
+    // models have room again, and a session on the full one is kept away by that model's meter.
+    #[test]
+    fn a_full_week_of_one_model_keeps_no_login_out() {
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let now = 1_800_000_000;
+        let refused = now - 4 * 3_600;
+        let monday = now + 3 * 86_400;
+        let window = |used, end, span| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(end),
+                window_secs: span,
+            })
+        };
+        let reading = |at, five_hours, end| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(five_hours, end, 18_000),
+            weekly: window(4_000, monday, 604_800),
+            groups: vec![vapor_proto::QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: window(10_000, monday, 604_800),
+            }],
+            ..Default::default()
+        };
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(refused - 60, 10_000, now - 3_600));
+        runner.note_limited(&login, refused);
+        // The daemon's last reading is from before the refusal. The end alone opens the login.
+        let pool = |at| Snapshot {
+            accounts: vec![login.clone()],
+            at,
+            ..Default::default()
+        };
+        assert_eq!(pool(now - 3_601).still_limited(&runner), [login.id.clone()]);
+        assert!(pool(now).still_limited(&runner).is_empty());
+    }
+
+    // [limit.wait] A login with room can have used up the week of the session's own model. The
+    // week of another model says nothing about it.
+    #[test]
+    fn a_parked_session_waits_for_its_own_model_only() {
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let opus = vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None);
+        runner.config.started = Some(("/home".into(), opus));
+        let mut current = account("claude:a");
+        current.provider = ProviderKind::Claude;
+        for (model, known) in [("opus", true), ("fable", false)] {
+            let now = now_secs();
+            let mut other = account("claude:b");
+            other.provider = ProviderKind::Claude;
+            other.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                groups: vec![vapor_proto::QuotaGroup {
+                    name: model.into(),
+                    models: vec![model.into()],
+                    five_hour: None,
+                    weekly: Some(QuotaWindow {
+                        used: BasisPoints::FULL,
+                        resets_at_secs: Some(now + 7_200),
+                        window_secs: 604_800,
+                    }),
+                }],
+                ..Default::default()
+            });
+            let before = Snapshot {
+                accounts: vec![other],
+                at: now,
+                ..Default::default()
+            };
+            let (_, wait) = runner.park_at_limit(&current, false, 1, &before);
+            let unknown = runner.config.pace.rewalk_unknown;
+            assert_eq!(wait > unknown, known, "{model}: {wait:?}");
+        }
     }
 
     // [limit.wait] Claude confirmed a free reset before it showed the new numbers.

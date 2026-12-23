@@ -98,8 +98,12 @@ fn vapor_in_a_pane_asks_for_the_screen_there_and_names_its_folder() {
     let (mut socket, head, body) = accept(&listener);
     is_from_this_screen(&head);
     let request: HomeRequest = serde_json::from_slice(&body).unwrap();
-    let (from, folder) = (Some("b".to_owned()), Some("/src/site".to_owned()));
-    assert_eq!(request, HomeRequest::Show { from, folder });
+    let asks = HomeRequest::Show {
+        from: Some("b".into()),
+        folder: Some("/src/site".into()),
+        front: false,
+    };
+    assert_eq!(request, asks);
     answer(
         &mut socket,
         200,
@@ -108,6 +112,91 @@ fn vapor_in_a_pane_asks_for_the_screen_there_and_names_its_folder() {
     drop(socket);
     let shown = ("g".to_owned(), Some("Look there.".to_owned()));
     assert_eq!(asked.join().unwrap(), Ok(shown));
+}
+
+fn typed(args: &[&str]) -> HomeRequest {
+    HomeRequest::Run {
+        client: Client::Claude,
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        folder: "/src/site".into(),
+    }
+}
+
+/// What another terminal says after these answers of the daemon, and how often it started Rex.
+fn elsewhere(answers: &[(u16, &str)], rex: Result<(), String>) -> (Result<String, String>, u8) {
+    let (listener, at) = listener();
+    let asked = std::thread::spawn(move || {
+        let mut started = 0;
+        let start = async || {
+            started += 1;
+            rex
+        };
+        let said = async { link(at).open_in(&typed(&["-c", "a b"]), start).await };
+        let said = runtime().unwrap().block_on(said);
+        (said, started)
+    });
+    for (status, body) in answers {
+        let (mut socket, head, request) = accept(&listener);
+        is_from_this_screen(&head);
+        let request: HomeRequest = serde_json::from_slice(&request).unwrap();
+        assert_eq!(request, typed(&["-c", "a b"]));
+        answer(&mut socket, *status, body);
+    }
+    asked.join().unwrap()
+}
+
+#[test]
+fn a_command_in_another_terminal_starts_rex_once_and_waits_for_it() {
+    const SHOWN: &str = r#"{"result":"shown","group":"g"}"#;
+    const NO_REX: &str = r#"{"result":"refused","why":"rex","say":"Rex isn't running."}"#;
+    let opened = |say: &str| Ok(say.to_owned());
+    let said = elsewhere(&[(200, SHOWN)], Ok(()));
+    assert_eq!(said, (opened("Opened in Rex."), 0));
+    let look = r#"{"result":"shown","group":"g","say":"Look there."}"#;
+    let said = elsewhere(&[(200, NO_REX), (200, NO_REX), (200, look)], Ok(()));
+    assert_eq!(said, (opened("Look there."), 1));
+}
+
+#[test]
+fn a_command_that_cant_open_in_rex_says_what_to_do() {
+    const NO_REX: &str = r#"{"result":"refused","why":"rex","say":"No."}"#;
+    let stops = |answer, rex| {
+        let (said, _) = elsewhere(&[answer], rex);
+        said.unwrap_err()
+    };
+    // Rex can't run here, so nothing waits for it.
+    let missing = stops((200, NO_REX), Err("Get Rex.".into()));
+    assert_eq!(missing, "Get Rex.");
+    let failed = r#"{"result":"refused","why":"failed","say":"There is no folder x."}"#;
+    assert_eq!(stops((200, failed), Ok(())), "There is no folder x.");
+    // A daemon from before this command.
+    assert_eq!(stops((422, "unknown variant `run`"), Ok(())), OTHER_VERSION);
+}
+
+#[test]
+fn a_command_in_another_terminal_starts_the_daemon() {
+    let (first, at) = listener();
+    drop(first);
+    let mut daemon = link(at);
+    let wake = |daemon: &Daemon| runtime().unwrap().block_on(daemon.wake());
+    assert!(wake(&daemon).unwrap_err().contains("vapor daemon start"));
+    daemon.start = Some(Arc::new(|| Err("No service.".into())));
+    assert!(wake(&daemon).unwrap_err().ends_with("No service."));
+    daemon.start = Some(Arc::new(move || {
+        let listener = TcpListener::bind(at).map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            // The first one is asked whether it runs, the second one whether it is old.
+            for _ in 0..2 {
+                let (mut socket, head, _) = accept(&listener);
+                assert!(head.starts_with("GET /v1/health "), "{head}");
+                let version = env!("CARGO_PKG_VERSION");
+                let health = serde_json::json!({"status": "ok", "version": version});
+                answer(&mut socket, 200, &health.to_string());
+            }
+        });
+        Ok(())
+    }));
+    assert_eq!(wake(&daemon), Ok(()));
 }
 
 #[test]
