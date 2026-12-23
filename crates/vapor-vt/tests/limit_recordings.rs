@@ -4,15 +4,68 @@
 //! Antigravity CLI 1.6.3 and Claude Code 2.1.357 against a stand-in service with made-up names.
 
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, VtScreen, antigravity_limit_id,
-    classify_antigravity, classify_claude_code, claude_limit_in_history, claude_limited_model,
-    offers_paid_usage, read_claude_limit_menu, samples,
+    AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, PromptEcho, ProviderKind,
+    VtScreen, antigravity_limit_id, antigravity_limit_started, classify_antigravity,
+    classify_claude_code, claude_limit_in_history, claude_limited_model, offers_paid_usage,
+    prompt_echo, read_claude_limit_menu, samples, shows_draft,
 };
 
 fn replay(bytes: &[u8]) -> VtScreen {
     let mut screen = VtScreen::new(40, 120, 0);
     screen.feed(bytes);
     screen
+}
+
+#[test]
+fn a_long_title_in_the_rule_hides_neither_the_prompt_nor_the_limit() {
+    let wide = include_bytes!("fixtures/limits/claude-copied-wide.raw");
+    let narrow = include_bytes!("fixtures/limits/claude-copied-narrow.raw");
+    let cut = include_bytes!("fixtures/limits/claude-copied-cut.raw");
+    for (bytes, rows, cols, at) in [
+        (&wide[..], 40, 120, 6_466),
+        (&narrow[..], 24, 80, 6_338),
+        (&cut[..], 24, 80, 6_086),
+    ] {
+        let mut screen = VtScreen::new(rows, cols, 0);
+        screen.feed(&bytes[..at]);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox,
+            "byte {at}"
+        );
+        screen.feed(&bytes[at..]);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::ClientResetWait,
+            "byte {}",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn a_title_spans_the_editor_in_terminal_columns() {
+    let provider = ProviderKind::ClaudeCode;
+    for cols in [40, 80, 120, 220] {
+        let rule = "─".repeat(cols);
+        // Each fragment occupies five columns, even when it uses fewer characters.
+        for fragment in ["a ─ b", "a ❯ b", "東京1"] {
+            let title = format!(" {fragment}{} ─", "x".repeat(cols - 8));
+            let mut screen = VtScreen::new(12, cols, 0);
+            screen.feed(format!("{title}\r\n❯ \r\n{rule}\r\n  ? for shortcuts").as_bytes());
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::EmptyInputBox,
+                "{title}"
+            );
+            screen.feed(b"\x1b[2;3HContinue");
+            assert!(shows_draft(provider, &screen), "{title}");
+            assert_eq!(
+                prompt_echo(provider, &screen, "Continue"),
+                Some(PromptEcho::Complete)
+            );
+        }
+    }
 }
 
 #[test]
@@ -153,6 +206,11 @@ fn a_reset_wait_ends_without_spending_credits() {
         let screen = replay(&bytes[..at]);
         assert_eq!(classify_claude_code(&screen), state, "byte {at}");
         assert_eq!(
+            offers_paid_usage(&screen),
+            state == LimitDialog,
+            "byte {at}"
+        );
+        assert_eq!(
             screen
                 .claude_limit_notice()
                 .map(|notice| notice.using_credits()),
@@ -206,6 +264,7 @@ fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
         // The editor is visible before the client finishes the synchronized update.
         let (partial, end) = bytes.split_at(bytes.len() - b"\x1b[?2026l".len());
         let mut screen = replay(partial);
+        assert!(antigravity_limit_started(&screen, None));
         assert!(screen.antigravity_limit().is_none());
         assert!(antigravity_limit_id(&screen).is_none());
         screen.feed(end);
@@ -213,7 +272,8 @@ fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
             classify_antigravity(&screen),
             AntigravityState::UsageLimitRefusal
         );
-        assert!(antigravity_limit_id(&screen).is_some());
+        let id = antigravity_limit_id(&screen).unwrap();
+        assert!(!antigravity_limit_started(&screen, Some(&id)));
         let limit = screen.antigravity_limit().unwrap();
         assert!(limit.third_party_only());
         assert!(!limit.model_only());
