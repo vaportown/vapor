@@ -3091,6 +3091,13 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     words.flatten().map(str::to_owned).collect()
 }
 
+fn says(what: &What) -> String {
+    match what {
+        What::Words(text, _) => text.as_str().trim().to_owned(),
+        What::Bar { .. } | What::Curve(_) | What::Mark(_) => String::new(),
+    }
+}
+
 /// What the screen asks for next. As in the loop of the program, what is on screen can call for
 /// something, too.
 fn next(screen: &mut Screen, asked_for: &mut VecDeque<Effect>) -> Option<Effect> {
@@ -3113,7 +3120,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     let mut ms = 1_000;
     let mut queue: Vec<Need> = Vec::new();
     let mut answered = Vec::new();
-    // When Enter was pressed for spoken words, and what was there then. They go out later.
+    // When the person sent spoken words, and what was there then. They go out later.
     let mut spoken: Option<(u64, HashMap<String, u64>)> = None;
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
@@ -3123,6 +3130,8 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let pressed = |code| matches!(act, Act::Key(key) if *key == Key::plain(code));
         let open = |state| matches!(state, State::Starting | State::Listening | State::Paused);
         let was = open(voice.now().state);
+        // A tap on a key's name is as good as the key.
+        let (mut sends, mut cancels) = (pressed(Code::Enter), pressed(Code::Esc));
         match act {
             Act::Key(key) => screen.input(Input::Key(*key), ms),
             Act::Hear(line) => {
@@ -3136,12 +3145,17 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                 let rows = rows.filter(|row| row.which == Which::Queue);
                 let spots = rows.flat_map(|row| {
                     let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
-                    spots.map(|spot| (spot.x + spot.width / 2, row.y))
+                    spots.map(|spot| (spot.x + spot.width / 2, row.y, says(&spot.what)))
                 });
                 let spots: Vec<_> = spots.collect();
-                if let Some(&(col, row)) = spots.get(n % spots.len().max(1)) {
+                if let Some((col, row, says)) = spots.get(n % spots.len().max(1)) {
+                    let (col, row) = (*col, *row);
                     let input = match act {
-                        Act::Tap(_) => Input::Tap { col, row },
+                        Act::Tap(_) => {
+                            sends = ["↵ send", "↵", "Send"].contains(&says.as_str());
+                            cancels = says.starts_with("Esc");
+                            Input::Tap { col, row }
+                        }
                         _ => Input::Point { col, row },
                     };
                     screen.input(input, ms);
@@ -3163,10 +3177,10 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
         }
         let is = open(voice.now().state);
-        if pressed(Code::Enter) && was && !is {
+        if sends && was && !is {
             spoken = Some((ms, there.clone()));
-        } else if pressed(Code::Esc) || is && !was {
-            // The next words need an Enter of their own.
+        } else if cancels || is && !was {
+            // The next words have to be sent, too.
             spoken = None;
         }
         let mut asked_for = VecDeque::new();
@@ -3174,9 +3188,11 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             let Effect::Ask(number, HomeRequest::Answer { need, seen, given }) = effect else {
                 continue;
             };
-            let by_hand = pressed(Code::Enter) || matches!(act, Act::Tap(_));
+            // A tap on an answer gives that one. It sends no words.
+            let own = matches!(given, Given::Text(_));
+            let by_hand = sends || matches!(act, Act::Tap(_)) && !own;
             let here = by_hand.then(|| (ms, there.clone()));
-            let before = spoken.clone().filter(|_| matches!(given, Given::Text(_)));
+            let before = spoken.clone().filter(|_| own);
             if here.is_none() && before.is_none() {
                 return Err(format!("{act:?} answered"));
             }
@@ -3291,6 +3307,33 @@ fn an_answer_counts_from_the_enter_that_was_pressed_for_it() {
     assert_eq!(until(400, &[Act::Hear(OVER), key(Code::Enter)]), once);
     // Nobody can have read the request yet, so none of these keys is for it.
     assert_eq!(until(300, &[Act::Wait(900)]), Ok(Vec::new()));
+}
+
+/// With the mouse, too, only "send" sends what somebody said.
+// [queue.person-answers] [queue.answer-once]
+#[test]
+fn a_tap_on_send_sends_spoken_words_and_no_other_tap_does() {
+    let key = |code| Act::Key(Key::plain(code));
+    let tapped = |place| {
+        let acts = [
+            Act::Feed(vec![(1, 0), (0, 3)]),
+            Act::Wait(16),
+            Act::Wait(384),
+            Act::Tap(0),
+            key(Code::Down),
+            key(Code::F2),
+            Act::Wait(400),
+            Act::Hear(DRAFT),
+            Act::Tap(place),
+            key(Code::Down),
+        ];
+        follow((160, 50), &acts)
+    };
+    // A walk came upon it. Of these eight places, 36 is the fifth.
+    assert_eq!(tapped(36), Ok(vec!["n0".to_owned()]));
+    for place in [0, 1, 2, 3, 5, 6, 7] {
+        assert_eq!(tapped(place), Ok(Vec::new()), "place {place}");
+    }
 }
 
 fn walk(cases: u32) {
