@@ -1896,7 +1896,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             && vapor_proto::is_conversation_id(&id)
                         {
                             println!(
-                                "This conversation went on in a copy. Vapor opened `{}`, the one with the newest message.",
+                                "The conversation went on as `{}`, which has the newest message, so Vapor opened that one.",
                                 terminal_safe(open)
                             );
                         }

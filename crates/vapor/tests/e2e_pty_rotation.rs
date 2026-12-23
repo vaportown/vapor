@@ -11482,6 +11482,36 @@ printf '%s' "$line" > received
         assert!(stayed.is_empty(), "{}", stayed.join("\n"));
     }
 
+    /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
+    /// to that folder's project. The limit that stops a turn there leaves work to go on with,
+    /// and the next login gets it.
+    fn real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request() {
+        const REQUEST: &str = "Move the export to the new interface.";
+        let history = claude_turn(REQUEST, 1);
+        let (given, _) = AtLimit {
+            folder: Some(".claude/worktrees/export"),
+            screen: samples::CLAUDE_LIMIT_WAIT,
+            takes: r#"stty -echo
+cat idle
+IFS= read -r line || exit 3
+{
+  printf '%s\n' "$line"
+  cat handoffs/*.json
+  last=
+  for option; do
+    [ "$last" != --resume ] || cat "$CLAUDE_CONFIG_DIR"/projects/*/"$option.jsonl"
+    last=$option
+  done
+} > received 2>/dev/null || :
+"#,
+            ..AtLimit::after(&history)
+        }
+        .run("claude-other-folder");
+        let start: String = given.chars().take(3000).collect();
+        assert!(given.contains(REQUEST), "{start}");
+        assert!(!given.contains("Stop after the recap"), "{start}");
+    }
+
     /// Claude Code opens the conversation of another login as a copy with its own ID, and the
     /// original stops growing. The login after that one has to open the copy, or what was said
     /// in between is lost. Only the client knows which copy is its own: here it works in a
@@ -12275,6 +12305,7 @@ exit 8
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
+        real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,

@@ -7,6 +7,7 @@ use super::{No, Reply, models, needs::lost};
 use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
+use crate::trail::trail_session_id;
 use crate::untracked::{self, Live};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -273,6 +274,21 @@ fn holder(state: &DaemonState, id: &str) -> Option<TaskRecord> {
             .cloned()
     });
     last.flatten()
+}
+
+/// The session that had this conversation until it went on in another client.
+fn left(state: &DaemonState, id: &str) -> Option<TaskRecord> {
+    let db = state.vapor_store().ok()?;
+    let clients = [
+        ProviderKind::Claude,
+        ProviderKind::Codex,
+        ProviderKind::Antigravity,
+    ];
+    let sources = clients.map(|client| trail_session_id(client.as_str(), id));
+    let left = sources.into_iter().flatten();
+    let left = left.filter_map(|sid| db.sessions_that_left(&state.host_id().0, &sid).ok());
+    let left = left.flatten().filter_map(|id| state.get_task(&id));
+    left.max_by_key(|task| (ended(task).is_none(), task.updated_at_secs))
 }
 
 fn outside() -> No {
@@ -1001,6 +1017,7 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
     let known = known.filter(|task| {
         !nobody || ended(task).is_none() || runs_conversation(task, &ids[ids.len() - 1])
     });
+    let known = known.or_else(|| ids.iter().rev().find_map(|id| left(state, id)));
     if let Some(task) = known {
         if conversation(&task).is_none() && ended(&task).is_some() {
             return Err(No::new(
