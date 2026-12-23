@@ -13,10 +13,10 @@
 //! missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, hint_clauses, indent,
-    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char, reach,
-    split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
-    text_width,
+    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, eq_norm_words_iter,
+    hint_clauses, indent, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
+    norm_char, reach, split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words,
+    strip_suffix_norm, text_width,
 };
 
 /// The client's own accepting choice. An accepting choice on the screen's last row is read
@@ -75,10 +75,9 @@ pub(crate) struct FolderReading {
     pub accept: usize,
 }
 
-/// The rule the client draws across the terminal over a dialog: dashes only, from the first
-/// column.
-fn is_frame_rule(line: &str) -> bool {
-    line.chars().count() >= 8 && line.chars().all(|c| c == '─')
+/// The client repeats one character from the first column across the dialog.
+fn is_frame_rule(line: &str, glyph: char) -> bool {
+    line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
 }
 
 /// Whether `next`, a trimmed row, can carry on the paragraph that `row` ends in a terminal
@@ -256,7 +255,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     let rule = (first.saturating_sub(RULE_REACH)..first)
         .rev()
         .find(|row| drawn_as_rule(rows[*row]) || rows[*row].contains(FOLDER_POINTER))
-        .filter(|row| is_frame_rule(rows[*row]))?;
+        .filter(|row| is_frame_rule(rows[*row], '─'))?;
     let names_a_folder = |row: usize| rows[row].trim_start().starts_with(['/', '~']);
     let title = rule + 1;
     if title >= first || blank(title) || names_a_folder(title) {
@@ -365,13 +364,13 @@ fn is_rule(line: &str) -> bool {
         && dashes * 2 >= line.chars().filter(|c| !c.is_whitespace()).count()
 }
 
-/// A long session name can leave only the final dash of the top rule.
-/// Accept that shape only beside the client's own inline limit notice.
-fn named_limit_rule(above: &[String], row: usize) -> bool {
-    let title = above[row].trim_end();
-    title.ends_with('─')
-        && title.trim_end_matches('─').ends_with("… ")
-        && inline_limit_notice(&above[..row])
+/// A copy's title can replace every dash but the last one. The row still
+/// spans the editor and sits directly above the prompt, even before a turn.
+fn titled_rule(top: &str, prompt: &str, bottom: &str) -> bool {
+    let top = top.trim_end();
+    top.ends_with(" ─")
+        && prompt.strip_prefix(' ').unwrap_or(prompt).starts_with('❯')
+        && text_width(top) == text_width(bottom.trim_end())
 }
 
 fn is_pointer_row(line: &str) -> bool {
@@ -411,24 +410,96 @@ const LIMIT_NOTICE: &str = "Usage limit reached";
 /// Rows under the notice that belong to it: its waiting row, which can wrap once.
 const LIMIT_NOTICE_ROWS: usize = 2;
 
+/// Claude can keep working when it starts spending credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeLimitNotice {
+    Refusal,
+    UsageCredits,
+}
+
+impl ClaudeLimitNotice {
+    #[must_use]
+    pub fn using_credits(self) -> bool {
+        self == Self::UsageCredits
+    }
+}
+
+impl crate::VtScreen {
+    /// Read the notice at the composer separately from keyboard state. A menu offering
+    /// credits says nothing about whether the client has started spending them.
+    #[must_use]
+    pub fn claude_limit_notice(&self) -> Option<ClaudeLimitNotice> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = self.visible_lines();
+        let (editor, status) = composer_with_status(&lines)?;
+        if status.first().is_some_and(|row| using_credits(row)) {
+            return Some(ClaudeLimitNotice::UsageCredits);
+        }
+        (editor.limit_notice
+            && !editor.working
+            && (editor.empty || editor.placeholder == Some(self.cursor())))
+        .then_some(ClaudeLimitNotice::Refusal)
+    }
+}
+
+fn notice_body(row: &str) -> &str {
+    let row = row.trim();
+    row.strip_prefix('⚠').map_or(row, str::trim_start)
+}
+
+fn using_credits(row: &str) -> bool {
+    let mut parts = notice_body(row).split(is_hint_separator);
+    let message = parts.next().unwrap_or_default();
+    if ![
+        "Now using usage credits",
+        "You're now using usage credits",
+        "Continuing with usage credits",
+        "Now using extra usage",
+        "You're now using extra usage",
+    ]
+    .iter()
+    .any(|phrase| eq_norm_words(message, phrase))
+    {
+        return false;
+    }
+    parts.next().is_none_or(|reset| {
+        parts.next().is_none()
+            && ["Your 5-hour limit resets", "Your weekly limit resets"]
+                .iter()
+                .any(|prefix| {
+                    strip_prefix_norm_words(reset, prefix)
+                        .is_some_and(|when| !when.trim().is_empty())
+                })
+    })
+}
+
 /// Claude Code's notice that a usage limit stopped this session, as the client draws it on
 /// the first row under its composer: a warning sign, its own words and the reset time when
 /// it knows it. A notice that says more, a wrap-up that is still running or work continuing
 /// at lower priority, does not stop the session.
 fn limit_notice(row: &str) -> bool {
-    let row = row.trim();
-    let row = row.strip_prefix('⚠').map_or(row, str::trim_start);
+    let row = notice_body(row);
     strip_prefix_norm_words(row, LIMIT_NOTICE).is_some_and(|rest| {
         let rest = rest.trim_start();
         if rest.is_empty() {
             return true;
         }
-        let mut chars = rest.chars();
-        chars.next().is_some_and(is_hint_separator)
-            && strip_prefix_norm_words(chars.as_str(), "limit resets").is_some_and(|when| {
-                let when = when.trim();
-                !when.is_empty() && !when.chars().any(is_hint_separator)
-            })
+        let again = strip_prefix_norm_words(rest, "again");
+        let Some(detail) = again
+            .unwrap_or(rest)
+            .trim_start()
+            .strip_prefix(is_hint_separator)
+        else {
+            return false;
+        };
+        let has_time = |prefix| {
+            strip_prefix_norm_words(detail, prefix)
+                .is_some_and(|when| !when.trim().is_empty() && !when.chars().any(is_hint_separator))
+        };
+        (again.is_none() && has_time("limit resets"))
+            || has_time("set to continue automatically at")
     })
 }
 
@@ -458,6 +529,26 @@ fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
     if cont.is_empty() && limit_notice(first) {
         return true;
     }
+    // Some refusals give no reset time. Match the whole response, including wrapped rows.
+    let words = first
+        .split_whitespace()
+        .chain(cont.iter().flat_map(|row| row.split_whitespace()));
+    if [
+        "You've hit your limit",
+        "You've hit your usage limit",
+        "You've hit your session limit",
+        "You've hit your org's monthly spend limit · contact your admin to increase it",
+        "You've hit your channel's monthly spend limit.",
+        "You're out of usage credits · /usage-credits to buy more",
+        "You're out of usage credits. Switch to another model",
+        "You're out of usage credits. /model to switch models.",
+        "You're out of extra usage",
+        "Your organization is out of usage credits. Contact your admin to add more.",
+        "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
+        "Your organization is out of usage credits for Claude Code · Add credits",
+    ].iter().any(|text| eq_norm_words_iter(words.clone(), text)) {
+        return true;
+    }
     let Some(rest) = strip_prefix_norm_words(first, "You've hit your") else {
         return false;
     };
@@ -480,7 +571,35 @@ fn is_composer_top_banner(line: &str) -> bool {
         || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))
 }
 
-fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
+/// Claude uses the same gutter for a tool's output and its own refusal. Follow
+/// wrapped rows back to the start of the answer or tool call. An earlier gutter
+/// already holds that tool's result, so the next one can be a new refusal.
+fn follows_answer_or_tool_call(before: &[String]) -> bool {
+    for row in before.iter().rev().filter(|row| !is_blank(row)) {
+        let body = row.trim_start();
+        if body.starts_with(['⏺', '●', '•']) {
+            return true;
+        }
+        if body.starts_with(['⎿', '❯', '›', '>']) || indent(row) == 0 {
+            break;
+        }
+    }
+    false
+}
+
+/// The editor leaves only a few rows below the refusal. A menu can leave a
+/// whole pane of blank rows. In either case only one helper status can follow.
+fn last_inline_limit(above: &[String], tail_rows: usize) -> Option<&[String]> {
+    let mut rows = above
+        .iter()
+        .enumerate()
+        .rev()
+        .take(tail_rows)
+        .filter(|(_, row)| !is_blank(row));
+    let (mut end, row) = rows.next()?;
+    if waiting_for_helpers(row) {
+        end = rows.next()?.0;
+    }
     let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
     for start in (earliest..=end).rev() {
         if let Some((lead, body)) = inline_gutter_body(&above[start]) {
@@ -494,37 +613,49 @@ fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
                     && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷', '…'])
                     && !contains_ci(trimmed, "ctrl+o to expand")
             });
-            return cont_valid && matches_inline_limit_words(body, cont);
+            return (cont_valid
+                && matches_inline_limit_words(body, cont)
+                && !follows_answer_or_tool_call(&above[..start]))
+            .then_some(&above[start..=end]);
         }
         if is_blank(&above[start]) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
-/// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
-/// idle composer's top rule (`You've hit your weekly limit · resets ...`).
-fn inline_limit_notice(above: &[String]) -> bool {
-    let Some(end) = (above.len().saturating_sub(4)..above.len())
-        .rev()
-        .find(|&r| !is_blank(&above[r]))
+/// The main turn can stop while Claude waits for background work to finish.
+/// This status starts at the left margin, unlike a quoted line in a reply.
+fn waiting_for_helpers(row: &str) -> bool {
+    let Some((count, what)) = row
+        .trim_end()
+        .strip_prefix("✻ Waiting for ")
+        .and_then(|rest| rest.split_once(' '))
     else {
         return false;
     };
-    if inline_limit_notice_ending_at(above, end) {
-        return true;
+    match count.parse::<u32>() {
+        Ok(1) => matches!(
+            what,
+            "background agent to finish" | "dynamic workflow to finish"
+        ),
+        Ok(2..) => matches!(
+            what,
+            "background agents to finish" | "dynamic workflows to finish"
+        ),
+        _ => false,
     }
-    if end + 1 == above.len() && is_composer_top_banner(&above[end]) {
-        let before = &above[..end];
-        if let Some(prev_end) = (before.len().saturating_sub(4)..before.len())
-            .rev()
-            .find(|&r| !is_blank(&before[r]))
-        {
-            return inline_limit_notice_ending_at(before, prev_end);
-        }
-    }
-    false
+}
+
+/// Claude Code's inline `⎿` refusal above an idle editor. Only the client's
+/// own banner and background status can stand between them.
+fn inline_limit_notice(above: &[String]) -> bool {
+    let above = match above.split_last() {
+        Some((banner, rest)) if is_composer_top_banner(banner) => rest,
+        _ => above,
+    };
+    last_inline_limit(above, 4).is_some()
 }
 
 /// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
@@ -568,7 +699,9 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
         .find(|row| is_rule(&lines[*row]))?;
     let top = (bottom.saturating_sub(DRAFT_ROWS)..bottom)
         .rev()
-        .find(|row| is_rule(&lines[*row]) || named_limit_rule(lines, *row))?;
+        .find(|&row| {
+            is_rule(&lines[row]) || titled_rule(&lines[row], &lines[row + 1], &lines[bottom])
+        })?;
     Some((top, bottom, last))
 }
 
@@ -597,6 +730,10 @@ pub fn claude_limit_in_history(lines: &[String]) -> bool {
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
 /// `⎿` limit response directly above an idle composer's top rule.
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
+    composer_with_status(lines).map(|(editor, _)| editor)
+}
+
+pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[String])> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
     let status_limit_notice = status.first().is_some_and(|l| limit_notice(l));
@@ -638,13 +775,20 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
             .rev()
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
-    let limit_notice = status_limit_notice || (!working && inline_limit_notice(&lines[..top]));
-    Some(Composer {
-        empty,
-        placeholder,
-        working,
-        limit_notice,
-    })
+    // A paid continuation can leave the earlier refusal above the editor.
+    let limit_notice = status_limit_notice
+        || (!working
+            && inline_limit_notice(&lines[..top])
+            && !status.first().is_some_and(|row| using_credits(row)));
+    Some((
+        Composer {
+            empty,
+            placeholder,
+            working,
+            limit_notice,
+        },
+        status,
+    ))
 }
 
 /// A numbered or pointed row of the limit menu, with the label a wrapped row adds to.
@@ -686,10 +830,8 @@ fn limit_choice(line: &str) -> Option<(LimitChoice, Option<usize>)> {
     })
 }
 
-/// Claude's limit choices are distinguished by the two wait actions, numbered first and
-/// second. The choices after them vary with the plan (switching models, adding funds,
-/// upgrading), and there may be none. Only the final numbered menu is read, so quoted
-/// refusal text and the wording of a payment offer cannot trigger it.
+/// The first wait choice identifies Claude's limit menu even on plans without
+/// automatic continuation. Only read the final numbered menu and its key hints.
 pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
     model_limit_parts(lines).is_some()
 }
@@ -717,15 +859,15 @@ impl LimitMenu {
     }
 }
 
-/// Claude's limit menu at the foot of the screen, read as [`LimitMenu`].
+/// Only a unique automatic wait choice gives Vapor a target for the keyboard.
 pub(crate) fn limit_menu(lines: &[String]) -> Option<LimitMenu> {
-    model_limit_parts(lines).map(|(_, selected)| LimitMenu { selected, wait: 1 })
+    model_limit_parts(lines)?.1
 }
 
 /// The model a limit stopped, as Claude's model-limit menu names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimitedModel {
-    /// The menu's heading names the model: `You've hit your Fable limit`.
+    /// The refusal names the model, as in `You've hit your Fable limit`.
     Named(String),
     /// Older clients say `You've hit your limit for this model.` and name none.
     Unnamed,
@@ -737,18 +879,40 @@ const HEADING_ROWS: usize = 3;
 /// Longest model name read from a heading. Claude Code names a family (`Fable`, `Opus`).
 const MODEL_NAME_CHARS: usize = 24;
 
-/// The model a Claude model-limit menu at the foot of the screen names, read only from
-/// the block right above its choices. `None` when the screen does not end in that menu,
-/// or when its heading, if in view, does not say the limit is on one model.
+/// Claude Code 2.1.357 puts a question in the heading and leaves the refusal above
+/// the menu's rule. A tall pane can have many blank rows between them. Only the
+/// last inline notice can name the model, even if an earlier one is still visible.
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
     let (heading, _) = model_limit_parts(lines)?;
-    let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+    let last = heading.last()?;
+    let inline = eq_norm_words(last, "What do you want to do?");
+    let rows = if inline {
+        let question = lines.iter().rposition(|row| row == last)?;
+        let (rule, above) = lines[..question].split_last()?;
+        let rule = rule.trim_end();
+        if !is_frame_rule(rule, '▔') && !is_frame_rule(rule, '─') {
+            return None;
+        }
+        last_inline_limit(above, above.len())?
+    } else {
+        let heading = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+        heading
+            .rsplit(|row| is_frame_rule(row.trim_end(), '─') || is_frame_rule(row.trim_end(), '▔'))
+            .next()?
+    };
     let text = rows
         .iter()
         .map(|row| row.trim())
         .collect::<Vec<_>>()
         .join(" ");
-    let rest = split_once_ci(&text, "hit your ")?.1;
+    // In older menus the heading itself must begin with the refusal. A quote
+    // inside an answer or a command can contain the same words.
+    let body = if inline {
+        text.strip_prefix('⎿')?
+    } else {
+        notice_body(&text)
+    };
+    let rest = strip_prefix_norm_words(body, "You've hit your")?.trim_start();
     if strip_prefix_norm_words(rest, "limit for this model").is_some() {
         return Some(LimitedModel::Unnamed);
     }
@@ -802,10 +966,12 @@ fn is_limit_menu_hint(footer: &[String]) -> bool {
     (2..=4).contains(&count) && has_confirm && has_cancel
 }
 
-/// The block of rows right above Claude's model-limit choices (empty when there is none)
-/// and the choice the pointer is on, when the screen ends in that menu.
-fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
-    const STOP: &str = "Stop and wait for limit to reset";
+/// The heading above Claude's limit choices and, when available, the way to wait here.
+fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)> {
+    const STOP: [&str; 2] = [
+        "Stop and wait for limit to reset",
+        "Wait for limit to reset",
+    ];
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
@@ -816,11 +982,11 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
         return None;
     }
     let block = blocks.next()?;
-    let mut choices: Vec<LimitChoice> = Vec::with_capacity(LIMIT_CHOICES);
+    let mut choices: Vec<LimitChoice> = Vec::with_capacity(block.len());
     for line in block {
         let (row, number) = limit_choice(line)?;
         if let Some(number) = number {
-            if number != choices.len() + 1 || number > LIMIT_CHOICES {
+            if number != choices.len() + 1 {
                 return None;
             }
             choices.push(row);
@@ -835,19 +1001,28 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
             previous.label.push_str(&row.label);
         }
     }
-    let [first, second, ..] = choices.as_slice() else {
+    let [first, _, ..] = choices.as_slice() else {
         return None;
     };
     let selected = choices.iter().position(|choice| choice.selected)?;
-    (choices.iter().all(|choice| choice.column == first.column)
-        && eq_norm_compact_rows(&[first.label.as_str()], STOP)
-        && waits_here(&second.label)
-        && choices.iter().filter(|choice| choice.selected).count() == 1)
-        .then(|| (blocks.next().unwrap_or(&[]), selected))
+    if !STOP
+        .iter()
+        .any(|label| eq_norm_compact_rows(&[first.label.as_str()], label))
+        || choices.iter().any(|choice| choice.column != first.column)
+        || choices.iter().filter(|choice| choice.selected).count() != 1
+    {
+        return None;
+    }
+    let mut waits = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| waits_here(&choice.label));
+    let menu = match (waits.next(), waits.next()) {
+        (Some((wait, _)), None) => Some(LimitMenu { selected, wait }),
+        _ => None,
+    };
+    Some((blocks.next().unwrap_or(&[]), menu))
 }
-
-/// The most choices Claude's limit menu offers: the two waits and up to three offers.
-const LIMIT_CHOICES: usize = 5;
 
 /// Claude's choice to wait at the limit and continue on its own, in each of the client's
 /// wordings: at a time it names, shortly, or when the limit resets.
@@ -1554,6 +1729,12 @@ mod tests {
         assert_eq!(noticed(&[NOTICE, WAITING]), Some(true));
         assert_eq!(noticed(&[NOTICE]), Some(true));
         assert_eq!(noticed(&["  Usage limit reached"]), Some(true));
+        for notice in [
+            "Usage limit reached · set to continue automatically at 10pm",
+            "Usage limit reached again · set to continue automatically at 10pm",
+        ] {
+            assert_eq!(noticed(&[notice]), Some(true));
+        }
         // The waiting row can wrap once.
         assert_eq!(
             noticed(&[
@@ -1568,9 +1749,14 @@ mod tests {
             "  ⚠ Usage limit reached · limit resets 10pm · wrapping up",
             "  ⚠ Usage limit reached soon",
             "  ⚠ Usage limit reached · limit resets ",
+            "  Usage limit reached again · set to continue automatically at",
+            "  Usage limit reached · wrapping up",
+            "  Usage limit reached · brief included wrap-up, then usage credits",
+            "  Fable limit reached · continuing on Opus",
             "  Approaching usage limit · resets 10pm",
         ] {
             assert_eq!(noticed(&[other]), Some(false), "{other}");
+            assert!(!using_credits(other));
         }
         // Lower down it is some other status row.
         assert_eq!(noticed(&["  ⏵⏵ auto mode on", NOTICE]), Some(false));
@@ -1583,6 +1769,51 @@ mod tests {
         // Above the composer the same words are conversation.
         let quoted = composed(&[NOTICE, WAITING], &["❯ "], &STATUS);
         assert_eq!(composer(&quoted), Some(IDLE));
+    }
+
+    #[test]
+    fn an_offer_or_an_incomplete_notice_does_not_mean_paid_use() {
+        for row in [
+            "Switch to usage credits",
+            "Add funds to continue with usage credits",
+            "Now using usage credits?",
+            "You're now using usage credits · Your 5-hour limit resets",
+            "Now using usage credits · Your weekly limit resets 2pm · press Enter",
+        ] {
+            assert!(!using_credits(row), "{row}");
+        }
+    }
+
+    #[test]
+    fn some_inline_refusals_have_no_reset_time() {
+        for body in [
+            "You've hit your limit",
+            "You've hit your usage limit",
+            "You've hit your session limit",
+            "You've hit your channel's monthly spend limit.",
+            "You've hit your monthly spend limit · /usage-credits to raise it",
+            "You're out of usage credits · /usage-credits to buy more",
+            "You're out of usage credits. Switch to another model",
+            "You're out of usage credits. /model to switch models.",
+            "You're out of extra usage",
+            "Your organization is out of usage credits. Contact your admin to add more.",
+            "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
+            "Your organization is out of usage credits for Claude Code · Add credits",
+        ] {
+            let inline = format!("  ⎿  {body}");
+            assert!(inline_limit_notice(&screen(&[&inline])), "{body}");
+        }
+        assert!(inline_limit_notice(&screen(&[
+            "  ⎿  You’re out of usage credits ·",
+            "     /usage-credits to buy more",
+        ])));
+        for body in [
+            "You've hit your fast limit",
+            "You've hit your limit soon",
+            "You're out of usage credits?",
+        ] {
+            assert!(!matches_inline_limit_words(body, &[]), "{body}");
+        }
     }
 
     #[test]
@@ -1617,7 +1848,6 @@ mod tests {
         for (row, text) in [
             (2, "   1. Stop and wait for limit to reset"),
             (2, " ❯ 1. Stop"),
-            (3, "   2. Wait here, then continue automatically at"),
             (3, " ❯ 2. Wait here, then continue automatically at 10pm"),
             (4, "   4. Switch to usage credits"),
             (6, " Press any key"),
@@ -1650,7 +1880,8 @@ mod tests {
                 String::new(),
                 " Enter to confirm · Esc to cancel".to_string(),
             ]);
-            model_limit_menu(&rows)
+            assert!(model_limit_menu(&rows));
+            limit_menu(&rows).is_some()
         };
         let funds = ["   3. Add funds to continue with usage credits"];
         for wait in [
@@ -1662,7 +1893,7 @@ mod tests {
         ] {
             assert!(menu(wait, &funds), "{wait}");
         }
-        // The other choices depend on the plan: none, or as many as three.
+        // Other choices depend on the plan and can change with the client.
         let w = "Wait here, then continue automatically when the limit resets";
         assert!(menu(w, &[]));
         assert!(menu(
@@ -1673,7 +1904,7 @@ mod tests {
                 "   5. Upgrade your plan",
             ]
         ));
-        assert!(!menu(
+        assert!(menu(
             w,
             &[
                 "   3. Switch to Opus",
@@ -1682,7 +1913,7 @@ mod tests {
                 "   6. Something else",
             ]
         ));
-        // Cut-off or unknown wait wordings are not the menu.
+        // A cut-off or unknown label must never authorize a key.
         for wait in [
             "Wait here, then continue automatically",
             "Wait here, then continue automatically at",
@@ -1703,6 +1934,114 @@ mod tests {
             " Enter to confirm · Esc to cancel",
         ];
         assert!(model_limit_menu(&screen(&wrapped)));
+    }
+
+    #[test]
+    fn a_free_reset_among_the_choices_doesnt_hide_the_limit_menu() {
+        // Claude Code 2.1.357 adds its free resets to the choices.
+        let state = |choices: &[&str]| {
+            let mut rows = vec!["  What do you want to do?", ""];
+            rows.extend_from_slice(choices);
+            rows.extend_from_slice(&["", "  enter to confirm · esc to cancel"]);
+            crate::classify_claude_code_lines(&screen(&rows))
+        };
+        let stop = "  ❯ 1. Stop and wait for limit to reset";
+        let wait = "    2. Wait here, then continue automatically at Dec 26 at 1:45pm";
+        let limit = crate::ClaudeCodeState::LimitDialog;
+        assert_eq!(
+            state(&[stop, wait, "    3. Switch to usage credits"]),
+            limit
+        );
+        let without_wait = [
+            stop,
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Switch to usage credits",
+        ];
+        let every_choice = [
+            stop,
+            wait,
+            "    3. Switch to Opus",
+            "    4. Use a weekly reset (1 left, until Jan 3)",
+            "    5. Switch to usage credits",
+            "    6. Upgrade your plan",
+        ];
+        for choices in [&without_wait[..], &every_choice[..]] {
+            assert_eq!(state(choices), limit, "{choices:?}");
+        }
+    }
+
+    /// Put Claude Code 2.1.357's admin, funding, and reset labels, then an
+    /// unfamiliar label, in the second position of the recorded menu.
+    #[test]
+    fn a_limit_menu_without_the_choice_to_wait_here_is_a_limit_menu() {
+        for second in [
+            "    2. Ask your admin for more usage",
+            "    2. Add funds to continue with usage credits",
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    2. Another option",
+        ] {
+            let rows = screen(&[
+                "❯ Now do the long task.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "",
+                "  enter to confirm · esc to cancel",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::LimitDialog,
+                "{second}"
+            );
+            assert_eq!(limit_menu(&rows), None, "{second}");
+        }
+    }
+
+    #[test]
+    fn only_one_explicit_wait_choice_can_receive_enter() {
+        let mut rows = screen(&[
+            "  What do you want to do?",
+            "",
+            "    1. Stop and wait for limit to reset",
+            "  ❯ 2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Wait here, then continue automatically at 10pm",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert_eq!(
+            limit_menu(&rows).unwrap().step_to_wait(),
+            crate::FolderStep::MoveDown
+        );
+        rows[3] = "    2. Use a weekly reset (1 left, until Jan 3)".into();
+        rows[4] = "  ❯ 3. Wait here, then continue automatically at 10pm".into();
+        assert_eq!(
+            limit_menu(&rows).unwrap().step_to_wait(),
+            crate::FolderStep::Confirm
+        );
+        rows[3] = "    2. Wait here, then continue automatically shortly".into();
+        assert!(model_limit_menu(&rows));
+        assert_eq!(limit_menu(&rows), None);
+    }
+
+    #[test]
+    fn the_question_about_the_monthly_spend_limit_sells_usage() {
+        // Claude Code 2.1.357 asks this when paid usage reaches the limit for the month.
+        let rows = screen(&[
+            "  ❯ 1. Wait for limit to reset",
+            "    2. Adjust monthly spend limit: remove limit",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert!(crate::offers_paid_usage_lines(&rows));
+        assert_eq!(
+            crate::classify_claude_code_lines(&rows),
+            crate::ClaudeCodeState::LimitDialog
+        );
+        assert_eq!(limit_menu(&rows), None);
     }
 
     #[test]
@@ -1830,6 +2169,52 @@ mod tests {
             menu(&["  You've hit your", "  Fable limit"]),
             named("Fable")
         );
+        // The newer menu leaves the refusal in the conversation above its rule.
+        let question = "  What do you want to do?";
+        let notice = "  ⎿  You’ve hit your Sonnet limit · resets 10pm";
+        assert_eq!(
+            menu(&[
+                "  ⎿  You’ve hit your Sonnet",
+                "     limit · resets 10pm",
+                "",
+                RULE,
+                question
+            ]),
+            named("Sonnet")
+        );
+        assert_eq!(menu(&[notice, RULE, question]), named("Sonnet"));
+        assert_eq!(
+            menu(&[
+                notice,
+                "",
+                "✻ Waiting for 2 background agents to finish",
+                "",
+                RULE,
+                question
+            ]),
+            named("Sonnet")
+        );
+        // A real wait menu can follow a tool that printed a different model's limit.
+        for quote in ["⏺ Bash(cat notice.txt)", "⏺ The previous error was"] {
+            assert_eq!(menu(&[quote, notice, "", RULE, question]), None);
+        }
+        assert_eq!(menu(&["⏺ You've hit your Opus limit"]), None);
+        assert_eq!(menu(&["❯ You've hit your Opus limit"]), None);
+        assert_eq!(menu(&["⏺ Bash(cat notice.txt)", notice]), None);
+        assert_eq!(
+            menu(&[RULE, "  You've hit your Fable limit"]),
+            named("Fable")
+        );
+        for newer in [
+            "❯ A new request",
+            "⏺ A later answer",
+            "  ⎿  You've hit your weekly limit · resets 10pm",
+            "  ⎿  You've hit your Fable limit",
+        ] {
+            assert_eq!(menu(&[notice, newer, "", RULE, question]), None, "{newer}");
+        }
+        assert_eq!(menu(&[notice, "", question]), None);
+        assert_eq!(menu(&[notice, "────", question]), None);
         // Older clients do not name the model.
         assert_eq!(
             menu(&["  You've hit your limit for this model."]),
@@ -1858,6 +2243,46 @@ mod tests {
             None
         );
         assert_eq!(limited_model(&[]), None);
+    }
+
+    /// Claude Code 2.1.357 names the model above the question, in the conversation.
+    #[test]
+    fn the_model_is_read_from_the_refusal_above_the_limit_menu() {
+        let menu = |refusal: &str, second: &str| {
+            limited_model(&screen(&[
+                "❯ Now do the long task.",
+                refusal,
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "    3. Switch to usage credits",
+                "",
+                "  enter to confirm · esc to cancel",
+            ]))
+        };
+        for second in [
+            "    2. Wait here, then continue automatically at Dec 25 at 1:46pm",
+            "    2. Ask your admin for more usage",
+        ] {
+            assert_eq!(
+                menu(
+                    "  ⎿  You've hit your Opus limit · resets Dec 25 at 1:46pm (UTC)",
+                    second
+                ),
+                Some(LimitedModel::Named("Opus".to_string()))
+            );
+            // A limit on the whole login names no model.
+            assert_eq!(
+                menu(
+                    "  ⎿  You've hit your weekly limit · resets Dec 25 at 1:46pm (UTC)",
+                    second
+                ),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1904,6 +2329,89 @@ mod tests {
         ] {
             assert!(!asked(rows), "{rows:?}");
         }
+    }
+
+    /// Claude Code 2.1.357 can show background work under a refusal.
+    /// These rows come from separate frames in the helper recordings.
+    #[test]
+    fn a_refusal_above_a_row_about_background_agents_stops_the_session() {
+        use crate::ClaudeCodeState::{ClientResetWait, EmptyInputBox, Unknown, Working};
+        let mut rows = screen(&[
+            "❯ Now do the long task.",
+            "  ⎿  You've hit your weekly limit · resets Dec 26 at 2:02pm (UTC)",
+            "",
+            "✻ Waiting for 1 background agent to finish",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+        ]);
+        assert_eq!(crate::classify_claude_code_lines(&rows), ClientResetWait);
+        for status in [
+            "✻ Waiting for 2 background agents to finish",
+            "✻ Waiting for 1 dynamic workflow to finish",
+        ] {
+            rows[3] = status.into();
+            assert_eq!(crate::classify_claude_code_lines(&rows), ClientResetWait);
+        }
+        for other in [
+            "⏺ Waiting for 1 background agent to finish",
+            "  ✻ Waiting for 1 background agent to finish",
+            "✻ Waiting for 0 background agents to finish",
+            "✻ Waiting for 1 background agent to finish later",
+        ] {
+            rows[3] = other.into();
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                EmptyInputBox,
+                "{other}"
+            );
+        }
+        rows[3] = "✻ Waiting for 1 background agent to finish".into();
+        rows[6] = "❯ draft".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), Unknown);
+        rows[6] = "❯ ".into();
+        rows[8] = "  esc to interrupt".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), Working);
+        rows[8] = "  ? for shortcuts".into();
+        rows[0] = "⏺ Bash(cat notice.txt)".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), EmptyInputBox);
+    }
+
+    /// These refusals use Claude Code 2.1.357's strings in synthetic frames.
+    #[test]
+    fn refusals_without_a_reset_time_stop_the_session() {
+        for words in [
+            "You've hit your org's monthly spend limit · contact your admin to increase it",
+            "You've hit your channel's monthly spend limit.",
+            "You're out of usage credits. /model to switch models.",
+        ] {
+            let refusal = format!("  ⎿  {words}");
+            let rows = screen(&[
+                "❯ ship the patch",
+                &refusal,
+                "",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::ClientResetWait,
+                "{words}"
+            );
+        }
+        let first = "  ⎿  You’ve hit your org’s monthly spend limit ·";
+        assert!(inline_limit_notice(&screen(&[
+            first,
+            "     contact your admin to increase it"
+        ])));
+        assert!(!inline_limit_notice(&screen(&[
+            first,
+            "     contact your admin"
+        ])));
     }
 
     #[test]

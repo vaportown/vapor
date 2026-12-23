@@ -1068,6 +1068,10 @@ pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 /// time when its wrapper did, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
+/// The recovery conflict that the wrapper can explain in the original Rex pane.
+pub const REX_RECOVERY_LIMIT: &str =
+    "Vapor tried to reopen this session three times in ten minutes. It stopped trying.";
+
 /// The wrapper resumes conversation `id` from `account_id`, then sends the facet's
 /// optional `prompt` to the client. It ignores the task's original prompt.
 /// When present, `from` names the original session.

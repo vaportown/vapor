@@ -109,9 +109,9 @@ async fn read(daemon: &VaporClient, token: &str) -> Result<Settings, String> {
 
 fn show(settings: &Settings, action: Action) -> Result<(), String> {
     let width = if settings.quality.is_some() { 8 } else { 3 };
-    let line = |title: &str, value: &str, name: &str, fixed: Option<&str>| {
+    let line = |title: &str, value: &str, name: &str, note: Option<&str>| {
         println!("{title:<29}  {value:<width$}  {name}");
-        if let Some(why) = fixed {
+        if let Some(why) = note {
             println!("  {}", label(why));
         }
     };
@@ -121,7 +121,7 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             row.setting.label(),
             value,
             row.setting.name(),
-            row.fixed.as_deref(),
+            row.fixed.as_deref().or(row.note.as_deref()),
         );
     };
     let quality = |row: &QualityRow| {
@@ -213,4 +213,27 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
         show(&settings, action)?;
     }
     Ok(0)
+}
+
+#[test]
+fn root_help_names_each_setting_and_its_values() {
+    // The documentation checker needs literal names in the usage lines.
+    let help = crate::embedded_text::help().unwrap();
+    let usage = help
+        .lines()
+        .filter_map(|line| line.strip_prefix("  vapor settings "))
+        .filter_map(|line| line.split_once(' '));
+    let listed = |name: &str, values: &str| {
+        usage
+            .clone()
+            .any(|(names, rest)| names.split('|').any(|word| word == name) && rest.contains(values))
+    };
+    for setting in Setting::ALL {
+        assert!(
+            listed(setting.name(), "on|off"),
+            "missing {}",
+            setting.name()
+        );
+    }
+    assert!(listed(Quality::NAME, "best|balanced"));
 }

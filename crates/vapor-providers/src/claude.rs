@@ -702,7 +702,7 @@ pub fn place_conversation(
 }
 
 /// Kind of background work a Claude client started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BackgroundWorkKind {
     Shell,
     Agent,
@@ -712,7 +712,7 @@ pub enum BackgroundWorkKind {
 
 /// Background work a Claude client started: a shell (`Bash` with `run_in_background`),
 /// an agent (`Agent`/`Task`), a `Workflow`, or a `Monitor`, by the id the client gave it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackgroundWork {
     pub kind: BackgroundWorkKind,
     pub id: String,
@@ -849,20 +849,44 @@ fn is_handoff_telemetry_type(ty: &str) -> bool {
     )
 }
 
+/// The row in which `completed_turn` keeps the work that is running, for the reader below.
+pub(crate) const BACKGROUND_ROW: &str = "vapor-background";
+
 #[derive(Default)]
-struct BackgroundTracker {
+pub(crate) struct BackgroundTracker {
     asked: std::collections::HashMap<String, BackgroundWorkKind>,
     started: Vec<BackgroundWork>,
     ended: std::collections::HashSet<String>,
 }
 
 impl BackgroundTracker {
-    fn observe(&mut self, record: &Value) {
-        let content = &record["message"]["content"];
-        let mut texts: Vec<&str> = content.as_str().into_iter().collect();
-        if let Some(top_content) = record["content"].as_str() {
-            texts.push(top_content);
+    pub(crate) fn observe(&mut self, record: &Value) {
+        if record["type"] == BACKGROUND_ROW {
+            for job in record["jobs"].as_array().into_iter().flatten() {
+                if let Ok(work) = serde::Deserialize::deserialize(job) {
+                    self.start(work);
+                }
+            }
+            return;
         }
+        let (note, stopped) = (&record["attachment"], &record["toolUseResult"]);
+        // Some work ends without a notice of its own: the agent stopped it, or the client
+        // lists it as done after it compacted the conversation.
+        if let Some(id) = stopped["task_id"].as_str()
+            && !stopped["task_type"].is_null()
+        {
+            self.end(id);
+        }
+        if let Some(id) = note["taskId"].as_str()
+            && has_ended(note["status"].as_str())
+        {
+            self.end(id);
+        }
+        let content = &record["message"]["content"];
+        let mut texts: Vec<&str> = [content, &record["content"], &note["prompt"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .collect();
         for block in content.as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("tool_use") => {
@@ -885,8 +909,7 @@ impl BackgroundTracker {
                     let result = &record["toolUseResult"];
                     let Some(kind) = block["tool_use_id"]
                         .as_str()
-                        .and_then(|call| self.asked.get(call))
-                        .copied()
+                        .and_then(|call| self.asked.remove(call))
                     else {
                         continue;
                     };
@@ -909,7 +932,7 @@ impl BackgroundTracker {
                         } else {
                             (None, None)
                         };
-                        self.started.push(BackgroundWork {
+                        self.start(BackgroundWork {
                             kind,
                             id: work_id.to_owned(),
                             name,
@@ -934,29 +957,38 @@ impl BackgroundTracker {
                 let Some(id) = field("task-id") else {
                     continue;
                 };
-                let status_done = field("status").is_some_and(|status| {
-                    matches!(
-                        status,
-                        "completed" | "failed" | "killed" | "stopped" | "expired"
-                    )
-                });
                 let monitor_expired =
                     field("event").is_some_and(|event| event.contains("Monitor expired"));
-                if status_done || monitor_expired {
-                    self.ended.insert(id.to_owned());
+                if has_ended(field("status")) || monitor_expired {
+                    self.end(id);
                 }
             }
         }
     }
 
-    fn finish(mut self) -> Vec<BackgroundWork> {
-        let mut seen = std::collections::HashSet::new();
-        self.started
-            .retain(|work| !self.ended.contains(&work.id) && seen.insert(work.id.clone()));
-        let skip = self.started.len().saturating_sub(MAX_BACKGROUND);
-        self.started.drain(..skip);
-        self.started
+    fn start(&mut self, work: BackgroundWork) {
+        if !self.ended.contains(&work.id) && self.started.iter().all(|w| w.id != work.id) {
+            self.started.push(work);
+        }
     }
+
+    // The notice of a quick end can come before the row that says the work started.
+    fn end(&mut self, id: &str) {
+        self.started.retain(|work| work.id != id);
+        self.ended.insert(id.to_owned());
+    }
+
+    /// The newest work that has not ended, oldest first.
+    pub(crate) fn running(&self) -> &[BackgroundWork] {
+        &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]
+    }
+}
+
+fn has_ended(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("completed" | "failed" | "killed" | "stopped" | "expired")
+    )
 }
 
 /// Background shells, agents, workflows, and monitors a Claude transcript started that had
@@ -971,7 +1003,7 @@ pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
             tracker.observe(&record);
         }
     }
-    tracker.finish()
+    tracker.running().to_vec()
 }
 
 fn is_safe_work_token(token: &str) -> bool {
@@ -1147,11 +1179,8 @@ pub(crate) struct AssistantMessage {
 impl AssistantMessage {
     pub fn append(&mut self, row: &Value) {
         let message = &row["message"];
-        self.blocked |= row["isApiErrorMessage"] == true
-            || message["model"] == "<synthetic>"
-            || message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+        self.blocked |=
+            row["isApiErrorMessage"] == true || message["model"] == "<synthetic>" || uses_tool(row);
         self.complete = !self.blocked && final_message(row);
         if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
             if !self.text.is_empty() {
@@ -1177,6 +1206,12 @@ impl AssistantMessage {
             );
         }
     }
+}
+
+fn uses_tool(row: &Value) -> bool {
+    row["message"]["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
 }
 
 struct PublicHistoryTracker {
@@ -1210,6 +1245,9 @@ impl PublicHistoryTracker {
         self.turns.add_replies(self.forms.observe(val));
         if val["type"] == "assistant" {
             self.partial.append(val);
+            if uses_tool(val) {
+                self.turns.ran_tool();
+            }
         } else if let Some(turn) = parse_claude_turn(val) {
             self.turns.push(turn, final_message(val));
         }
@@ -1693,7 +1731,7 @@ fn scan_and_stage_transcript(
                     .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
             }
             let (history, pending_question) = history.finish();
-            let background = background_note(&background.finish());
+            let background = background_note(background.running());
             Ok(ScannedTranscript {
                 history,
                 pending_question,

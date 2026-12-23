@@ -587,16 +587,20 @@ mod unix_e2e {
             r#"#!/bin/sh
 case "$*" in
     --version) echo 'codex-cli 0.181.0'; exit 0 ;;
+    *'developer_instructions='*'features list') echo primer >> "$0.probes" ;;
     *'features list') echo "$*" >> "$0.probes" ;;
     *'app-server'*) exit 2 ;;
     *) echo "$*" >> "$CODEX_HOME/started" ;;
 esac
 case "$*" in
+    *'developer_instructions='*)
+        echo 'Error: unknown configuration field `developer_instructions` for -c/--config.' >&2
+        exit 1 ;;
     *'check_for_update_on_startup='*)
         echo 'Error: unknown configuration field `check_for_update_on_startup` for -c/--config.' >&2
         exit 1 ;;
     *'notice.hide_rate_limit_model_nudge='*)
-        echo 'Error: unknown configuration field `notice.hide_rate_limit_model_nudge` for -c/--config.' >&2
+        echo 'Error: unknown configuration field `notice` for -c/--config.' >&2
         exit 1 ;;
     *'sandbox_mode='*)
         echo 'Error: unknown configuration field `sandbox_mode` for -c/--config.' >&2
@@ -618,7 +622,6 @@ esac
                 )
                 .args([
                     "codex",
-                    "--no-primer",
                     "--approvals",
                     mode,
                     "-c",
@@ -630,6 +633,7 @@ esac
                 .unwrap()
         };
         // Each invocation has a fresh process cache. The second uses the saved answer.
+        let warning = "This Codex doesn't take Vapor's instructions, so its agent doesn't know Vapor's commands.";
         for prompt in ["first", "second"] {
             let output = launch("off", prompt);
             assert!(
@@ -637,10 +641,13 @@ esac
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let pane = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(pane.matches(warning).count(), 1, "{pane}");
         }
         assert_eq!(
             fs::read_to_string(home.join("codex.probes")).unwrap(),
             concat!(
+                "primer\n",
                 "-c check_for_update_on_startup=false -c notice.hide_rate_limit_model_nudge=true features list\n",
                 "-c notice.hide_rate_limit_model_nudge=true features list\n",
             )
@@ -649,6 +656,7 @@ esac
         let blocked = launch("auto", "third");
         let why = String::from_utf8_lossy(&blocked.stderr);
         assert!(!blocked.status.success());
+        assert!(!String::from_utf8_lossy(&blocked.stdout).contains(warning));
         assert!(
             why.contains("sandbox_mode") && why.contains("0.181.0"),
             "{why}"
@@ -5917,7 +5925,26 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     /// the next switch resumes the copy rather than the original. The conversation's
     /// background agents and kept tool outputs follow it to each harness and to the copy.
     fn real_pty_rotation_copies_a_conversation_another_account_started() {
-        let dir = unique_temp_dir("account-copy");
+        copies_a_conversation("account-copy", samples::CLAUDE_LIMIT_HISTORY, 200);
+    }
+
+    /// Claude Code puts the first hundred letters of the first message and " (Branch)"
+    /// in the rule above the prompt. The copy must still accept the next request.
+    fn real_pty_rotation_goes_on_in_a_copy_with_a_long_title() {
+        let frame = format!(
+            "\x1b[2J\x1b[H❯ The upload test fails now and then on the slow machine. Find out why, fix the cause, and say which other tests could\r\n\
+             \x20 have the same problem.\r\n\
+             \x20 ⎿  You've hit your weekly limit · resets Dec 14 at 1am\r\n\r\n\
+             ∷ Copied to user@example.com. The original stays with the account that started it.\r\n\r\n\
+             ──────── The upload test fails now and then on the slow machine. Find out why, fix the cause, and say which o (Branch) ─\r\n\
+             ❯ \r\n{}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)",
+            "─".repeat(120)
+        );
+        copies_a_conversation("titled-copy", &frame, 120);
+    }
+
+    fn copies_a_conversation(name: &str, idle: &str, cols: u16) {
+        let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
             fs::create_dir_all(cfg).unwrap();
@@ -5943,7 +5970,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
+        let idle = frame_file(&dir, "idle", idle);
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
             .iter()
@@ -6043,7 +6070,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.session_id = SessionId("e2e-account-copy".to_string());
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
-        config.cols = 200;
+        config.cols = cols;
         config.pace = fast_pace();
         config.extra_args = vec!["--resume".into(), original.into()];
 
@@ -8365,6 +8392,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::LargeTool);
     }
 
+    fn real_pty_codex_refusal_after_three_pictures_continues_the_unfinished_request() {
+        check_rollout_limit(RolloutLimit::Pictures);
+    }
+
+    fn real_pty_codex_refusal_of_a_task_from_vapor_continues_that_task() {
+        check_rollout_limit(RolloutLimit::TaskFromVapor);
+    }
+
     fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::Person);
     }
@@ -8403,6 +8438,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         ResumedWhileWaiting,
         MessageOnly,
         LargeTool,
+        Pictures,
+        TaskFromVapor,
         Person,
     }
 
@@ -8483,6 +8520,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let resumed_early = case == RolloutLimit::ResumedWhileWaiting;
         let person = case == RolloutLimit::Person;
         let typing_at_launch = case == RolloutLimit::TypedDuringAdmission;
+        let request = if case == RolloutLimit::TaskFromVapor {
+            "Vapor: The check build failed on pull request example/repo#7. Fix it and push."
+        } else {
+            "verify release budgets"
+        };
         let dir = unique_temp_dir("rollout-limit-fallback");
         let signal = signal_fifo(&dir.join("retired.fifo"));
         let store = LocalPoolStore::in_memory();
@@ -8675,7 +8717,10 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                     frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
                 )
             }
-            RolloutLimit::Reopens | RolloutLimit::LargeTool => format!(
+            RolloutLimit::Reopens
+            | RolloutLimit::LargeTool
+            | RolloutLimit::Pictures
+            | RolloutLimit::TaskFromVapor => format!(
                 "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
@@ -8740,8 +8785,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else if case == RolloutLimit::LargeTool {
             large_result.to_owned()
         } else {
+            let pictures = if case == RolloutLimit::Pictures {
+                r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"message",role=>"user",content=>[{type=>"input_image",image_url=>"data:image/png;base64," . ("A" x 900000)}]}}),"\n" for 1..3' "$now" >&3"#
+            } else {
+                ""
+            };
             format!(
-                "printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
+                "{pictures}\nprintf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
             )
         };
         write_executable_script(
@@ -8753,7 +8803,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
                  {begin}\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{request}\"}}]}}}}\\n' \"$now\" >&3\n\
                  {last_row}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
@@ -9055,10 +9105,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             );
             return;
         }
-        assert_eq!(
-            bundle.active_prompt.as_deref(),
-            Some("verify release budgets")
-        );
+        assert_eq!(bundle.active_prompt.as_deref(), Some(request));
         assert_eq!(bundle.recent_turns[answer].text, "First build passed.");
         assert!(
             bundle
@@ -9066,7 +9113,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 .contains("Resume only the interrupted request")
         );
         assert!(
-            handoff_json.contains("verify release budgets"),
+            handoff_json.contains(request),
             "the active Codex turns should be staged into handoff JSON: {handoff_json}"
         );
         assert!(
@@ -10342,6 +10389,122 @@ perl -0777 -e '
         );
     }
 
+    /// Runs a Claude session that reaches its limit after `history`, and returns what Vapor
+    /// typed into the next login's client. The file has the shape that Claude Code gives it:
+    /// `history`, then the refusal as the client's own reply, then an empty prompt.
+    fn claude_handoff_after(label: &str, history: &[serde_json::Value]) -> String {
+        let dir = unique_temp_dir(label);
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(a.join("projects").join(&slug)).unwrap();
+        fs::create_dir_all(a.join("sessions")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let before = dir.join("history.jsonl");
+        let rows: String = history.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&before, rows).unwrap();
+        let before = before.display();
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+set -eu
+[ "$1" = "--session-id" ]
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+cat '{before}' > "$log"
+now=$({STAMP})
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{idle}'
+IFS= read -r unexpected || :
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (result, output, _, _) = run_claude_pool(
+            config,
+            &[("claude:a", &a, &first), ("claude:b", &b, &second)],
+        );
+        let outcome = result.unwrap();
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        fs::read_to_string(dir.join("received")).unwrap()
+    }
+
+    /// One request, and `steps` commands that the agent ran for it, with 64 KB of output each.
+    fn claude_turn(request: &str, steps: usize) -> Vec<serde_json::Value> {
+        let output = "ok ".repeat(21_845);
+        let mut rows =
+            vec![serde_json::json!({"type":"user","message":{"role":"user","content":request}})];
+        for step in 0..steps {
+            let id = format!("toolu_{step}");
+            rows.push(serde_json::json!({"type":"assistant","message":{
+                "id":format!("msg_{step}"),"role":"assistant","model":"claude-opus-5-6","stop_reason":"tool_use",
+                "content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"make check"}}]
+            }}));
+            rows.push(
+                serde_json::json!({"type":"user","message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":id,"content":output}
+                ]}}),
+            );
+        }
+        rows
+    }
+
+    /// Claude Code works for hours on one request, and its file then holds megabytes of tool
+    /// output after that request. The limit that stops this turn leaves work to go on with.
+    fn real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request() {
+        let mut lost = Vec::new();
+        for steps in [1, 80] {
+            let typed = claude_handoff_after(
+                "claude-long-turn",
+                &claude_turn("Move the export to the new interface.", steps),
+            );
+            if !typed.contains("Resume only the interrupted request") {
+                lost.push(format!("after {steps} commands Vapor typed: {typed}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// `vapor land` types a failed check into the session, and a manager types its
+    /// instructions there. Both start with `Vapor:`, and both are work: a limit in the middle
+    /// of it leaves something to go on with. Only a notice, such as a merge, asks for nothing.
+    fn real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work() {
+        let mut lost = Vec::new();
+        for message in [
+            "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. No log was saved. Run `gh pr checks 7 -R example/repo` to find it. Fix it and push. Vapor watches the new commit.",
+            "Vapor: [from manager] Move the parser into its own module, then report back.",
+        ] {
+            let mut history = claude_turn("Open a pull request for the export.", 1);
+            history.push(serde_json::json!({"type":"assistant","message":{
+                "id":"msg_done","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"The pull request is open."}]
+            }}));
+            history.extend(claude_turn(message, 2));
+            let typed = claude_handoff_after("claude-vapor-message", &history);
+            if !typed.contains("Resume only the interrupted request") {
+                lost.push(format!("after {message:?} Vapor typed: {typed}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -10369,6 +10532,8 @@ perl -0777 -e '
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
+        real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
+        real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,
@@ -10441,8 +10606,11 @@ perl -0777 -e '
         real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
         real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
         real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request,
+        real_pty_codex_refusal_after_three_pictures_continues_the_unfinished_request,
+        real_pty_codex_refusal_of_a_task_from_vapor_continues_that_task,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
+        real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
