@@ -92,10 +92,6 @@ impl Daemon {
     fn local() -> Result<Self, String> {
         crate::client::require_person_context("This screen").map_err(|_| INSIDE.to_owned())?;
         let at = crate::client::local_endpoint()?;
-        if at.is_tls() {
-            let say = "This screen reads only the daemon on this computer, without TLS.";
-            return Err(say.into());
-        }
         // Only the managed service is ours to start.
         let managed = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).is_ok_and(|default| default == at);
         Ok(Self {
