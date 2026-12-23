@@ -431,7 +431,7 @@ impl Prompt {
         }
         match key.code {
             Code::Tab | Code::Enter if plain && !ready(home) => {
-                return Did::And(Then::Focus(Which::Usage));
+                return Did::And(Then::Focus(Which::Setup));
             }
             Code::Enter if plain => return self.start(home, cx),
             Code::Tab if plain => match &mut self.under {
@@ -1459,7 +1459,7 @@ mod tests {
         t.home = first_run();
         assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);
         for key in ["enter", "tab"] {
-            assert_eq!(t.press(key), Did::And(Then::Focus(Which::Usage)));
+            assert_eq!(t.press(key), Did::And(Then::Focus(Which::Setup)));
         }
         t.press("@s");
         assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);

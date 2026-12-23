@@ -239,7 +239,7 @@ fn rex_says(code: Option<i32>, out: &str, error: &str) -> Option<Rex> {
 fn rex_check(rex: Option<Rex>) -> Check {
     match rex.map(rex_trouble) {
         Some(None) => Check::fine("rex", "Rex is running."),
-        Some(Some((says, fix))) => Check::error("rex", says, format!("{fix}.")),
+        Some(Some((says, fix))) => Check::error("rex", says, fix),
         None => Check::error("rex", "Rex didn't answer.", "Quit Rex, and open it again."),
     }
 }

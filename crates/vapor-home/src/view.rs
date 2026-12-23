@@ -247,13 +247,15 @@ impl Key {
     }
 }
 
-/// The parts, from top to bottom. First run takes the place of usage.
+/// The parts, from top to bottom. Setup shows what is left to do, and it stands in for usage
+/// while no login is set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Which {
     Prompt,
     Queue,
     Sessions,
     Missions,
+    Setup,
     Usage,
 }
 

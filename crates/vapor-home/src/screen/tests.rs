@@ -166,7 +166,8 @@ const PROMPT: usize = 0;
 const QUEUE: usize = 1;
 const SESSIONS: usize = 2;
 const MISSIONS: usize = 3;
-const USAGE: usize = 4;
+const SETUP: usize = 4;
+const USAGE: usize = 5;
 
 /// Login set up, one mission, and an empty queue.
 fn home() -> Home {
@@ -590,20 +591,52 @@ fn a_missing_change_opens_the_feed_again_once() {
 #[test]
 fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     let mut stage = Stage::empty();
-    stage.parts[FIRST_RUN].show(&["Add Claude Code"]);
-    stage.parts[USAGE].show(&["one"]);
-    assert_eq!(stage.text().concat().trim(), "▎ text   Claude  Opus");
+    for part in [SESSIONS, MISSIONS, USAGE] {
+        stage.parts[part].show(&["one"]);
+    }
+    let offline = FromDaemon::Offline("The daemon isn't installed.".into());
+    stage.screen.daemon(offline, 5);
+    let words = "▎ text   Claude  Opus   The daemon isn't installed.";
+    assert_eq!(stage.text().concat().trim(), words);
 
-    // Nothing is known before the daemon answers, so nothing claims to be a first run.
+    // The daemon never ran, but setup knows this computer and says what to do.
+    stage.parts[SETUP].show(&["Add Claude Code"]);
+    stage.screen.learned(10);
+    let button = "   text ▎ Add Claude Code";
+    assert_eq!(stage.text().concat(), button);
+    // It works before the daemon does.
+    stage.press(Code::Enter, 1_000);
+    assert_eq!(stage.parts[SETUP].heard(), ["enter Above", "Enter"]);
+
+    // The first answer of the daemon agrees, and it has no usage to show.
     let mut new = Home::empty();
     new.version = 1;
-    stage.event(HomeEvent::All(Box::new(new)), 10);
-    assert_eq!(stage.text()[1..4], ["   text", "", " ▎ Add Claude Code"]);
+    for part in [SESSIONS, MISSIONS] {
+        stage.parts[part].show(&[]);
+    }
+    stage.event(HomeEvent::All(Box::new(new)), 2_000);
+    assert_eq!(stage.text().concat(), button);
 
-    stage.event(HomeEvent::All(Box::new(home())), 20);
+    stage.event(HomeEvent::All(Box::new(home())), 3_000);
     assert_eq!(stage.screen.focus, Which::Prompt);
     assert!(stage.text().concat().contains("Claude  Opus"));
     assert!(stage.text().concat().contains("one"));
+}
+
+#[test]
+fn setup_never_takes_the_highlight_from_someone_who_did_something() {
+    let mut stage = Stage::empty();
+    stage.press(Code::Char('x'), 10);
+    stage.parts[SETUP].show(&["Add Claude Code"]);
+    stage.screen.learned(1_000);
+    assert_eq!(stage.screen.focus, Which::Prompt);
+    stage.press(Code::Down, 2_000);
+    assert_eq!(stage.screen.focus, Which::Setup);
+    // What it asks later is no reason to move someone who has a login.
+    let mut stage = Stage::new();
+    stage.parts[SETUP].show(&["Install the service"]);
+    stage.screen.learned(1_000);
+    assert_eq!(stage.screen.focus, Which::Prompt);
 }
 
 #[test]
@@ -687,6 +720,7 @@ enum Act {
     Input(Input),
     Needs(usize),
     Offline,
+    Learned,
     Resize(u16, u16),
     Open(usize, bool),
     Show(usize, usize),
@@ -717,8 +751,9 @@ fn act() -> impl Strategy<Value = Act> {
         1 => ".{0,9}".prop_map(|text| Act::Input(Input::Paste(text))),
         2 => (0_usize..4).prop_map(Act::Needs),
         1 => Just(Act::Offline),
+        1 => Just(Act::Learned),
         2 => (0_u16..120, 0_u16..40).prop_map(|(c, r)| Act::Resize(c, r)),
-        1 => (1_usize..5, any::<bool>()).prop_map(|(part, open)| Act::Open(part, open)),
+        1 => (1_usize..6, any::<bool>()).prop_map(|(part, open)| Act::Open(part, open)),
         2 => (0_usize..6, 0_usize..5).prop_map(|(part, items)| Act::Show(part, items)),
         3 => (0_u64..600).prop_map(Act::Wait),
     ]
@@ -738,6 +773,7 @@ proptest! {
                     stage.needs(version, ITEMS[..n].iter().map(|i| need(i, "ls")).collect(), ms);
                 }
                 Act::Offline => stage.screen.daemon(FromDaemon::Offline("Lost.".into()), ms),
+                Act::Learned => stage.screen.learned(ms),
                 Act::Resize(cols, rows) => stage.screen.resize(cols, rows),
                 Act::Open(part, open) => stage.parts[part].0.borrow_mut().open = open,
                 Act::Show(part, items) => {

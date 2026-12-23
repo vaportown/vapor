@@ -5,13 +5,14 @@
 //! sizes, and keys that nobody planned for.
 
 use super::*;
+use crate::first_run::{FirstRun, Found, Here};
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
 use proptest::prelude::*;
 use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::Refusal;
+use vapor_proto::home::{Client, Refusal, Rex};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -91,6 +92,37 @@ fn day() -> impl Strategy<Value = Day> {
             words,
             counts: counts.map(|n| usize::from(n % 16)),
         })
+}
+
+/// What setup may find on a computer.
+fn here() -> impl Strategy<Value = Here> {
+    let rex = proptest::sample::select(vec![
+        Rex::Connected,
+        Rex::Connected,
+        Rex::Connecting,
+        Rex::NotRunning,
+        Rex::NotInstalled,
+        Rex::TooOld,
+    ]);
+    let found = || {
+        proptest::sample::select(vec![
+            Found::NotInstalled,
+            Found::Asking,
+            Found::SignedOut,
+            Found::SignedIn,
+        ])
+    };
+    let clients = (found(), found(), found());
+    (rex, any::<bool>(), any::<bool>(), clients).prop_map(|(rex, service, login, found)| Here {
+        rex,
+        service,
+        login,
+        clients: vec![
+            (Client::Claude, found.0),
+            (Client::Codex, found.1),
+            (Client::Antigravity, found.2),
+        ],
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +216,7 @@ proptest! {
 
     #[test]
     fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that(
+        here in here(),
         first in day(),
         acts in proptest::collection::vec(act(), 0..30),
         pictures in any::<bool>(),
@@ -194,7 +227,9 @@ proptest! {
             motion: pictures,
             ..Theme::default()
         };
-        let mut screen = Screen::new(parts(), None, None);
+        let mut parts = parts();
+        parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
+        let mut screen = Screen::new(parts, None, None);
         let mut painter = Painter::new(theme);
         let mut terminal = VtScreen::new(24, 80, 0);
         let (mut ms, mut version) = (1_000, 1);
@@ -230,10 +265,9 @@ proptest! {
             }
             let (cols, rows, wheel) = (screen.cols, screen.rows, screen.scroll.free);
             let focus = screen.focus;
-            let empty = screen.lines(focus).is_empty();
             let frame = screen.frame();
             let shown = Canvas::new(frame, rows, &theme).grid.text();
-            if cols >= 20 && rows >= 8 && !wheel && !empty {
+            if cols >= 20 && rows >= 8 && !wheel {
                 let main = frame.main().map(|i| frame.rows[i].which);
                 prop_assert_eq!(main, Some(focus), "the highlight is in view\n{}", shown);
             }
@@ -249,4 +283,30 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
+    let here = Here {
+        rex: Rex::Connected,
+        service: false,
+        login: false,
+        clients: vec![(Client::Claude, Found::SignedIn)],
+    };
+    let mut parts = parts();
+    parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
+    let mut screen = Screen::new(parts, None, None);
+    let shown = |screen: &mut Screen| {
+        let mut parts: Vec<_> = screen.frame().rows.iter().map(|row| row.which).collect();
+        parts.dedup();
+        parts
+    };
+    // First before the daemon ever ran, and then with its answer.
+    assert_eq!(shown(&mut screen), [Which::Prompt, Which::Setup]);
+    let home = HomeEvent::All(Box::new(sample::first_run()));
+    screen.daemon(FromDaemon::Event(home), 0);
+    assert_eq!(shown(&mut screen), [Which::Prompt, Which::Setup]);
+    let home = HomeEvent::All(Box::new(sample::quiet()));
+    screen.daemon(FromDaemon::Event(home), 0);
+    assert!(shown(&mut screen).contains(&Which::Usage));
 }

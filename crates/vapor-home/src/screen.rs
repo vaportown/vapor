@@ -19,23 +19,23 @@ use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{Home, HomeEvent, HomeReply, HomeRequest, Outlook, Secs};
 
-/// The parts from top to bottom, and first run, which takes the place of usage.
+/// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
 
-const FIRST_RUN: usize = 5;
 const NAMES: [&str; 6] = [
     "prompt",
     "queue",
     "sessions",
     "missions",
-    "usage",
     "first_run",
+    "usage",
 ];
-const ALL: [Which; 5] = [
+const ALL: [Which; 6] = [
     Which::Prompt,
     Which::Queue,
     Which::Sessions,
     Which::Missions,
+    Which::Setup,
     Which::Usage,
 ];
 /// Words that a reply brought stay this long, also while the person types on.
@@ -48,8 +48,8 @@ pub fn parts() -> Parts {
         Box::<queue::Queue>::default(),
         Box::<sessions::Sessions>::default(),
         Box::<missions::Missions>::default(),
-        Box::<usage::Usage>::default(),
         Box::<first_run::FirstRun>::default(),
+        Box::<usage::Usage>::default(),
     ]
 }
 
@@ -58,8 +58,8 @@ pub fn parts() -> Parts {
 pub enum Effect {
     /// Send this request. The reply carries the number.
     Ask(u64, HomeRequest),
-    /// Open this text in the person's editor for the part with this number.
-    Edit(usize, String),
+    /// Open this text in the person's editor for this part.
+    Edit(Which, String),
     /// A change of the daemon's state went missing, so the feed has to start again.
     Reopen,
     /// Something started from the prompt.
@@ -78,7 +78,8 @@ struct Said {
 pub struct Screen {
     parts: Parts,
     home: Home,
-    /// `home` came from the daemon or from the last run. An empty one is not a first run.
+    /// `home` came from the daemon or from the last run. Before that, only setup knows
+    /// anything.
     known: bool,
     focus: Which,
     /// The part that had the screen in the last frame.
@@ -123,7 +124,7 @@ pub struct Screen {
 
 #[derive(Debug)]
 struct Asked {
-    part: usize,
+    part: Which,
     request: HomeRequest,
 }
 
@@ -207,15 +208,10 @@ impl Screen {
 
     // ---- The parts ----
 
+    /// No login is set up, so there is nothing to choose and no usage to show.
     fn first_run(&self) -> bool {
-        self.known && self.home.usage.outlook == Outlook::NotSetUp
-    }
-
-    fn slot(&self, which: Which) -> usize {
-        match which {
-            Which::Usage if self.first_run() => FIRST_RUN,
-            which => which as usize,
-        }
+        self.home.usage.outlook == Outlook::NotSetUp
+            && (self.known || !self.lines(Which::Setup).is_empty())
     }
 
     fn cx(&self, which: Which) -> Cx {
@@ -232,10 +228,15 @@ impl Screen {
     }
 
     fn lines(&self, which: Which) -> Vec<Line> {
-        if which != Which::Prompt && !self.known {
+        let hidden = match which {
+            Which::Prompt | Which::Setup => false,
+            Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
+            _ => !self.known,
+        };
+        if hidden {
             return Vec::new();
         }
-        self.parts[self.slot(which)].lines(&self.home, &self.cx(which))
+        self.parts[which as usize].lines(&self.home, &self.cx(which))
     }
 
     /// The part that has the screen under the prompt. Of two open ones, that is the one with
@@ -245,7 +246,7 @@ impl Screen {
             .into_iter()
             .flatten()
             .chain(ALL)
-            .find(|w| *w != Which::Prompt && self.known && self.parts[self.slot(*w)].open())
+            .find(|w| *w != Which::Prompt && self.known && self.parts[*w as usize].open())
     }
 
     // ---- The frame ----
@@ -289,7 +290,9 @@ impl Screen {
         if let Some(said) = &self.said {
             speak(&mut head, few(&said.words, width, most));
         }
-        if let Some(words) = &self.offline {
+        // Before the daemon ever ran, setup says what to do about it.
+        let setup = !self.known && !self.lines(Which::Setup).is_empty();
+        if let Some(words) = self.offline.as_ref().filter(|_| !setup) {
             let line = |row| Line::new("offline", vec![Piece::new(Tone::Low, row)]);
             head.extend(few(words, width, most).into_iter().map(line));
         }
@@ -360,7 +363,7 @@ impl Screen {
         let did = self.offer(which, key);
         if did != Did::Pass {
             self.move_to(which);
-            self.done(self.slot(which), did);
+            self.done(which, did);
             return;
         }
         match key.code {
@@ -377,7 +380,7 @@ impl Screen {
             Code::Esc => {
                 if let Some(open) = self.open_part() {
                     let did = self.offer(open, key);
-                    self.done(self.slot(open), did);
+                    self.done(open, did);
                 }
             }
             Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete
@@ -385,7 +388,7 @@ impl Screen {
             {
                 self.move_to(Which::Prompt);
                 let did = self.offer(Which::Prompt, key);
-                self.done(Which::Prompt as usize, did);
+                self.done(Which::Prompt, did);
             }
             _ => {}
         }
@@ -408,11 +411,11 @@ impl Screen {
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
-        if which != Which::Prompt && !self.known {
+        if !(self.known || matches!(which, Which::Prompt | Which::Setup)) {
             return Did::Pass;
         }
-        let (slot, cx) = (self.slot(which), self.cx(which));
-        self.parts[slot].key(key, &self.home, &cx)
+        let cx = self.cx(which);
+        self.parts[which as usize].key(key, &self.home, &cx)
     }
 
     fn paste(&mut self, text: &str) {
@@ -422,14 +425,14 @@ impl Screen {
         self.quitting = false;
         self.scroll.free = false;
         self.hush();
-        let (mut slot, mut cx) = (self.slot(self.focus), self.cx(self.focus));
-        let mut did = self.parts[slot].paste(text, &self.home, &cx);
+        let mut cx = self.cx(self.focus);
+        let mut did = self.parts[self.focus as usize].paste(text, &self.home, &cx);
         if did == Did::Pass && self.focus != Which::Prompt {
             self.move_to(Which::Prompt);
-            (slot, cx) = (Which::Prompt as usize, self.cx(Which::Prompt));
-            did = self.parts[slot].paste(text, &self.home, &cx);
+            cx = self.cx(Which::Prompt);
+            did = self.parts[Which::Prompt as usize].paste(text, &self.home, &cx);
         }
-        self.done(slot, did);
+        self.done(self.focus, did);
     }
 
     fn tap(&mut self, col: u16, row: u16) {
@@ -456,17 +459,17 @@ impl Screen {
         self.scroll.free = true;
         self.hush();
         self.move_to(hit.which);
-        let (slot, cx) = (self.slot(hit.which), self.cx(hit.which));
-        let did = self.parts[slot].tap_at(&hit.tap, hit.cell, &self.home, &cx);
-        self.done(slot, did);
+        let cx = self.cx(hit.which);
+        let did = self.parts[hit.which as usize].tap_at(&hit.tap, hit.cell, &self.home, &cx);
+        self.done(hit.which, did);
     }
 
     /// The person's editor closed. Without text, nothing was saved, and `words` say why.
-    pub fn edited(&mut self, part: usize, text: Result<String, String>) {
+    pub fn edited(&mut self, part: Which, text: Result<String, String>) {
         match text {
             Ok(text) => {
-                let cx = self.cx(self.which(part));
-                let did = self.parts[part].edited(text, &self.home, &cx);
+                let cx = self.cx(part);
+                let did = self.parts[part as usize].edited(text, &self.home, &cx);
                 self.done(part, did);
             }
             Err(words) => self.say(words, 0),
@@ -506,8 +509,23 @@ impl Screen {
         }
     }
 
+    /// Setup found out something about this computer.
+    pub fn learned(&mut self, ms: u64) {
+        self.ms = ms;
+        (self.by_daemon, self.stale) = (true, true);
+        self.welcome();
+    }
+
+    /// Someone new starts with the button that adds a harness.
+    fn welcome(&mut self) {
+        if !self.touched && self.first_run() {
+            self.move_to(Which::Setup);
+        }
+        self.keep_focus();
+    }
+
     fn change(&mut self, event: HomeEvent) {
-        let had = self.slot(self.focus);
+        let new = self.first_run();
         match event {
             HomeEvent::All(home) => {
                 self.home = *home;
@@ -523,22 +541,15 @@ impl Screen {
                 }
             }
         }
-        for slot in 0..self.parts.len() {
-            let cx = self.cx(self.which(slot));
-            self.parts[slot].changed(&self.home, &cx);
+        for which in ALL {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
         }
-        if self.slot(self.focus) != had {
-            // First run is over, or the last login is gone. The prompt is the next step.
-            self.parts[had].leave();
-            self.focus = Which::Prompt;
-            let cx = self.cx(Which::Prompt);
-            self.parts[0].enter(From::Below, &self.home, &cx);
+        if new && !self.first_run() && self.focus == Which::Setup {
+            // The first login is there. The prompt is the next step.
+            self.move_to(Which::Prompt);
         }
-        if !self.touched && self.first_run() {
-            // Someone new starts with the button that adds a harness.
-            self.move_to(Which::Usage);
-        }
-        self.keep_focus();
+        self.welcome();
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {
@@ -546,8 +557,8 @@ impl Screen {
             return;
         };
         (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(self.which(part));
-        let did = self.parts[part].reply_to(&request, reply, &self.home, &cx);
+        let cx = self.cx(part);
+        let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
         if let Did::And(Then::Say(words)) = did {
             self.say(words, self.ms + READ);
             self.keep_focus();
@@ -558,11 +569,7 @@ impl Screen {
 
     // ---- What follows ----
 
-    fn which(&self, part: usize) -> Which {
-        ALL.get(part).copied().unwrap_or(Which::Usage)
-    }
-
-    fn done(&mut self, part: usize, did: Did) {
+    fn done(&mut self, part: Which, did: Did) {
         match did {
             Did::Pass | Did::Done => {}
             Did::And(Then::Ask(request)) => self.ask(part, request),
@@ -574,7 +581,7 @@ impl Screen {
         self.keep_focus();
     }
 
-    fn ask(&mut self, part: usize, mut request: HomeRequest) {
+    fn ask(&mut self, part: Which, mut request: HomeRequest) {
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
@@ -613,11 +620,10 @@ impl Screen {
         if which == self.focus {
             return;
         }
-        let old = self.slot(self.focus);
-        self.parts[old].leave();
+        self.parts[self.focus as usize].leave();
         self.focus = which;
-        let (slot, cx) = (self.slot(which), self.cx(which));
-        self.parts[slot].enter(from, &self.home, &cx);
+        let cx = self.cx(which);
+        self.parts[which as usize].enter(from, &self.home, &cx);
     }
 
     /// Moves the highlight to the next part that shows something.
