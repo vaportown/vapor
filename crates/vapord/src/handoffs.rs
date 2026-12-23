@@ -197,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn a_second_daemon_with_a_state_of_its_own_removes_nothing() {
+        let mut bed = Bed::new();
+        let [file, _] = bed.handoff();
+        // It shares the home folder, and doesn't know the sessions that name these files.
+        let own = Some(bed.home.join("second/pool.json"));
+        let second = DaemonState::load_or_new(RoutingPolicy::default(), own, None).unwrap();
+        let second = second.with_home_dir(bed.home.to_path_buf());
+        let first = std::mem::replace(&mut bed.state, second);
+        assert_eq!(bed.prune(&file, 15), Ok(0));
+        bed.state = first;
+        assert_eq!(bed.prune(&file, 15), Ok(1));
+    }
+
+    #[test]
     fn a_file_that_is_no_handoff_stays_and_holds_up_no_other() {
         let bed = Bed::new();
         let [file, _] = bed.handoff();

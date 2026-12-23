@@ -270,6 +270,134 @@ async fn a_session_cannot_answer_its_own_question() {
     assert!(status.is_success(), "{status} {body}");
 }
 
+/// A question can hold a password, and so can its answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_is_read_only_by_the_session_that_asked_and_by_the_person() {
+    let [(first, asks), (second, looks)] = [wrapper_and_agent(), wrapper_and_agent()];
+    let [agent, other, terminal] = [asks, looks, 1].map(Peer::Process);
+    let state = daemon_with_a_session(first.id()).await;
+    let registers = registration("wrapper-2", second.id(), None);
+    let by = Peer::Process(second.id());
+    let (status, _) = post(&state, "/v1/sessions/adopt", by, registers).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = |session| state.tokens().issue(session, "r").unwrap().unwrap().1;
+    let [its, others] = ["wrapper-1", "wrapper-2"].map(token);
+
+    // A daemon that starts again knows none of these tokens. Of a session that 0.7.85 started,
+    // it has only the record.
+    let next = state.restarted();
+    next.reload_tasks();
+    let earlier = DaemonState::new(RoutingPolicy::default(), None, None);
+    for record in state.list_tasks() {
+        earlier.hold_tasks().upsert(record);
+    }
+    for state in [&next, &earlier] {
+        state.set_local_token("t".into());
+        state.recall_wrappers().unwrap();
+    }
+
+    let mut wrong = vec![];
+    for (n, asked, state) in [
+        (0, &state, &state),
+        (1, &state, &next),
+        (2, &earlier, &earlier),
+    ] {
+        let ask = async |peer: Peer, session: Option<&str>| {
+            let question = json!({"request_id": format!("q{n}"), "title": "Which one?",
+                "session": session});
+            let (_, opened) = post(asked, "/v2/notifications", peer, question).await;
+            let id = opened["notification"]["id"].as_str();
+            id.unwrap_or_else(|| panic!("{opened}")).to_owned()
+        };
+        let get = async |path: &str, token: Option<&str>, peer: Peer| {
+            let (status, said) = send(state, ("GET", path), token, peer, &Value::Null).await;
+            (status.as_u16(), said)
+        };
+        let id = ask(agent, Some("wrapper-1")).await;
+        let own = ask(terminal, None).await;
+
+        // The session waits for the answer, also when a new daemon took over in between.
+        let record = format!("/v2/notifications/{id}");
+        let answer = format!("{record}/answer");
+        let waits = format!("{answer}?wait=20");
+        let gives = json!({"request_id": id, "action": "reply", "text": "hunter2"});
+        let (waited, given) = tokio::join!(
+            get(&waits, None, agent),
+            post(state, &answer, terminal, gives)
+        );
+        assert_eq!((waited.0, given.0), (200, StatusCode::OK));
+        assert_eq!(waited.1["resolution"]["text"], "hunter2");
+
+        let all = "/v2/notifications?all=true".to_owned();
+        let of_one = format!("{all}&session=wrapper-1");
+        for (who, token, peer, may) in [
+            ("the session", None, agent, true),
+            ("the session, its token", Some(&*its), agent, true),
+            ("the session, the person's token", Some("t"), agent, true),
+            ("the person", Some("t"), terminal, true),
+            ("a program", None, terminal, false),
+            ("another session", None, other, false),
+            ("another session, its token", Some(&*others), other, false),
+            (
+                "another session, this one's token",
+                Some(&*its),
+                other,
+                false,
+            ),
+            (
+                "another session, the person's token",
+                Some("t"),
+                other,
+                false,
+            ),
+            ("an unknown program", None, Peer::Unknown, false),
+            (
+                "an unknown program, the person's token",
+                Some("t"),
+                Peer::Unknown,
+                false,
+            ),
+        ] {
+            let sees_all = who == "the person";
+            for (path, may) in [
+                (&record, may),
+                (&answer, may),
+                (&of_one, may),
+                (&all, sees_all),
+            ] {
+                let (status, said) = get(path, token, peer).await;
+                let said = said.to_string();
+                let holds = |text: &str| said.contains(text);
+                let right = if may {
+                    status == 200 && holds("hunter2") && holds(&own) == (path == &all)
+                } else {
+                    // It says what to do, and nothing of the question.
+                    let texts = ["Which one?", "hunter2", &id];
+                    status == 403 && holds("`vapor notification`") && !texts.into_iter().any(holds)
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{n}, {who}: {status} {}",
+                        path.replace(&id, "<id>")
+                    ));
+                }
+            }
+        }
+        // Whether a question exists is not for others either. How many wait is only a number.
+        let none = "/v2/notifications/ntf_none";
+        assert_eq!(get(none, Some("t"), terminal).await.0, 404);
+        if get(none, None, agent).await.0 != 403 {
+            wrong.push(format!("{n}, the session: an unknown question"));
+        }
+        let (status, count) = get("/v2/notifications?count_only=1", None, other).await;
+        assert_eq!((status, count["needs_you"].is_u64()), (200, true));
+    }
+    end(first);
+    end(second);
+    assert_eq!(wrong, [""; 0]);
+}
+
 // A wrapper sends no token for its inbox, so its process counts there.
 #[cfg(unix)]
 #[tokio::test]
