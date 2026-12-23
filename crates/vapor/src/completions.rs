@@ -91,6 +91,17 @@ const PROVIDER_FLAGS: &[&str] = &[
 // Keep output flags off the launch command.
 const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[("models", "all"), ("status", "json")];
 
+// The build script generates the completions without linking vapor-proto.
+const SWITCHES: &[&str] = &[
+    "claim-resets",
+    "approve-permissions",
+    "continue-turns",
+    "switch-logins",
+    "summarize-sessions",
+    "other-clients",
+    "renew-sign-ins",
+];
+
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "claude",
@@ -310,6 +321,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--project", "-h", "--help"],
     },
     CommandSpec {
+        name: "settings",
+        description: "See or change what Vapor does by itself",
+        subcommands: SWITCHES,
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
         name: "doctor",
         description: "Check Vapor services or a local Codex package",
         subcommands: &["codex"],
@@ -379,6 +396,16 @@ fn generate_bash() -> String {
             continue;
         }
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "settings" {
+            let _ = writeln!(
+                out,
+                r#"            case "${{COMP_WORDS[COMP_CWORD-1]}}" in
+                {}) COMPREPLY=( $(compgen -W 'on off --json' -- "$cur") ); return 0 ;;
+                on|off) COMPREPLY=( $(compgen -W '--json' -- "$cur") ); return 0 ;;
+            esac"#,
+                SWITCHES.join("|")
+            );
+        }
         if spec.name == "doctor" {
             out.push_str("            if (( COMP_CWORD >= 3 )); then\n");
             out.push_str("                COMPREPLY=()\n");
@@ -464,6 +491,16 @@ fn generate_zsh() -> String {
             .map(|w| format!("'{}'", escape_single_quotes(w)))
             .collect();
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "settings" {
+            let _ = writeln!(
+                out,
+                r#"            case "${{words[CURRENT-1]}}" in
+                {}) _values 'setting' 'on' 'off' '--json'; return ;;
+                on|off) _values 'output' '--json'; return ;;
+            esac"#,
+                SWITCHES.join("|")
+            );
+        }
         if spec.name == "doctor" {
             out.push_str("            if (( CURRENT >= 4 )); then\n");
             out.push_str(
@@ -541,6 +578,18 @@ fn generate_fish() -> String {
                 "test (count (commandline -opc)) -gt 1; and test (commandline -opc)[2] = codex"
                     .to_owned();
         }
+        if spec.name == "settings" {
+            let _ = writeln!(
+                out,
+                "complete -c vapor -n '{condition}; and contains -- (commandline -opc)[-1] {}' -a 'on off'",
+                SWITCHES.join(" ")
+            );
+            let _ = write!(
+                condition,
+                "; and not __fish_seen_subcommand_from {}",
+                spec.subcommands.join(" ")
+            );
+        }
         if spec.name == "doctor" {
             condition =
                 "test (count (commandline -opc)) -eq 2; and test (commandline -opc)[2] = doctor"
@@ -567,6 +616,9 @@ fn generate_fish() -> String {
                 "complete -c vapor -n '{condition}' -a '{}'",
                 spec.subcommands.join(" ")
             );
+        }
+        if spec.name == "settings" {
+            condition = "__fish_seen_subcommand_from settings".to_owned();
         }
         if spec.name == "doctor" {
             condition =
@@ -609,6 +661,7 @@ mod tests {
         "event",
         "notification",
         "doctor",
+        "settings",
         "update",
         "completions",
     ];
@@ -683,6 +736,20 @@ mod tests {
                 script.contains(&format!("-a '{cmd}'")),
                 "fish completion missing subcommand `{cmd}`"
             );
+        }
+    }
+
+    #[test]
+    fn settings_complete_the_names_and_switch_values() {
+        use vapor_proto::settings::Setting;
+
+        assert_eq!(SWITCHES, Setting::ALL.map(Setting::name));
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = generate(shell);
+            for &name in SWITCHES {
+                assert!(script.contains(name));
+            }
+            assert!(script.contains("on off") || script.contains("'on' 'off'"));
         }
     }
 

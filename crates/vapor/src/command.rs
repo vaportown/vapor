@@ -27,6 +27,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod harness_login;
 mod opencode;
+mod settings;
 mod to_daemon;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
 use to_daemon::{Registration, ToDaemon};
@@ -60,6 +61,7 @@ enum Command {
     ApproveHook(Vec<String>),
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
+    Settings(Vec<String>),
     Mission(Vec<String>),
     Search {
         query: String,
@@ -225,6 +227,7 @@ where
             Some("-h" | "--help") => Ok(Command::Help),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor guide`")),
         },
+        "settings" => Ok(Command::Settings(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "native-resume-wrapper" => match (iter.next(), iter.next()) {
             (Some(task_id), None) if !task_id.is_empty() => {
@@ -1083,6 +1086,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::Version
                 | Command::Help
                 | Command::Completions(_)
+                | Command::Settings(_)
                 | Command::CodexDoctor { .. }
                 | Command::SessionApproval(_)
                 | Command::SessionInput(_)
@@ -1287,6 +1291,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             print!("{}", crate::embedded_text::guide()?);
             Ok(0)
         }
+        Command::Settings(args) => settings::run(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
             println!("{}", crate::embedded_text::help()?);
