@@ -153,7 +153,8 @@ for line in sys.stdin:
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             limit = time.monotonic() + 10
-            while not sock.is_socket():
+            # The daemon opens its socket first, and writes the token when its state is loaded.
+            while not (sock.is_socket() and (root / "local-token").is_file()):
                 if daemon.poll() is not None or time.monotonic() > limit:
                     raise RuntimeError("fixture daemon did not start")
                 time.sleep(0.01)
