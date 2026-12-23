@@ -179,6 +179,11 @@ impl Theme {
         self.paper_of(|c| c.paper)
     }
 
+    /// The warm shade behind the heading of the part with the highlight.
+    pub fn heading(&self) -> Paper {
+        self.paper_of(|c| c.paper.toward(ACCENT, 0.06))
+    }
+
     /// The shade behind the item that the preview shows.
     pub fn shown(&self) -> Paper {
         self.paper_of(|c| c.shade(0.09))
@@ -313,7 +318,7 @@ impl Paper {
     pub fn look(&self, tone: Tone) -> Look {
         let plain = self.plain();
         match (tone, self.inks) {
-            (Tone::Text | Tone::Title | Tone::Changed | Tone::Working, _) => plain,
+            (Tone::Text | Tone::Title | Tone::Name | Tone::Changed | Tone::Working, _) => plain,
             (Tone::Match, _) => Look {
                 bold: true,
                 ..plain

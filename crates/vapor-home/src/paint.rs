@@ -9,7 +9,7 @@ use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Depth, Look, Paper, Rgb, Theme};
-use crate::view::{Card, CellWidth, Ground, Tone};
+use crate::view::{Card, CellWidth, Form, Ground, Tone};
 use std::fmt::Write;
 use std::ops::Range;
 use vapor_os::terminal::Size;
@@ -60,14 +60,25 @@ impl Canvas {
             let (own, ground) = papers.of(row);
             let line = papers.own.line();
             canvas.card(row, line);
+            if row.form == Form::Rule {
+                canvas.rule(row, if row.lit { theme.mark() } else { theme.edge() });
+            }
+            let title = row.form == Form::Title;
             if let Some(look) = own.fill() {
-                canvas.grid.fill(row.around(), y, look);
+                let cells = if title {
+                    row.margins.across()
+                } else {
+                    row.around()
+                };
+                canvas.grid.fill(cells, y, look);
             }
             if let Some(look) = ground.and_then(Paper::fill) {
                 canvas.grid.fill(row.on_ground(), y, look);
             }
             let (start, end) = row.sides();
-            let mark = if main == Some(i) || tile.is_some_and(|tile| tile.item() == row.item()) {
+            let mark = if row.form != Form::Row {
+                None
+            } else if main == Some(i) || tile.is_some_and(|tile| tile.item() == row.item()) {
                 canvas.cursor = row.cursor.map(|x| (x, y)).or(canvas.cursor);
                 // A corner in the color of the mark keeps the card closed.
                 let corner = signs(row.card).filter(|_| row.card.is_line());
@@ -118,6 +129,20 @@ impl Canvas {
         }
     }
 
+    /// The line through a heading leaves a space around its words.
+    fn rule(&mut self, row: &Row, look: Look) {
+        let across = row.margins.across();
+        let line = if row.lit { "━" } else { "─" }.repeat(across.len());
+        self.grid
+            .put_in(across.clone(), row.y, &Safe::new(&line), look);
+        for spot in row.spots.iter().filter(|spot| spot.width > 0) {
+            let from = spot.x.saturating_sub(1).max(across.start);
+            let to = (spot.x + spot.width + 1).min(across.end);
+            let space = Safe::new(&" ".repeat(usize::from(to.saturating_sub(from))));
+            self.grid.put_in(from..to, row.y, &space, Look::default());
+        }
+    }
+
     fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper, motion: bool) {
         let y = row.y;
         let art = paper.art();
@@ -134,7 +159,22 @@ impl Canvas {
         };
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                put(0, text, paper.look(*tone));
+                let mut look = paper.look(*tone);
+                if matches!(row.form, Form::Rule | Form::Title) {
+                    // Only the heading above the highlight stands out.
+                    match tone {
+                        Tone::Name | Tone::Title if row.lit => look.bold = true,
+                        Tone::Name | Tone::Title | Tone::Text if !row.lit => {
+                            look = paper.look(Tone::Dim);
+                        }
+                        _ => {}
+                    }
+                }
+                if *tone == Tone::Name {
+                    put(0, &Safe::new(&text.as_str().to_uppercase()), look);
+                } else {
+                    put(0, text, look);
+                }
                 let Some(colors) = art else { return };
                 if *tone == Tone::On && is_pill(text) && spot.width > 2 {
                     // Round ends take the place of the space on both sides.
@@ -193,6 +233,7 @@ impl Canvas {
 /// What rows stand on.
 struct Papers {
     own: Paper,
+    heading: Paper,
     shown: Paper,
     soft: Option<Paper>,
     alarm: Option<Paper>,
@@ -203,6 +244,7 @@ impl Papers {
     fn new(theme: &Theme) -> Self {
         Self {
             own: theme.paper(),
+            heading: theme.heading(),
             shown: theme.shown(),
             soft: theme.ground(Ground::Soft),
             alarm: theme.ground(Ground::Alarm),
@@ -212,7 +254,11 @@ impl Papers {
 
     /// What lies behind a row, and the ground on top of that.
     fn of(&self, row: &Row) -> (&Paper, Option<&Paper>) {
-        let own = if row.shown { &self.shown } else { &self.own };
+        let own = match row.form {
+            Form::Title if row.lit => &self.heading,
+            Form::Row if row.shown => &self.shown,
+            _ => &self.own,
+        };
         let ground = match row.ground {
             Ground::None => None,
             // The highlight covers a low tile. Keep the red that says it needs you.
