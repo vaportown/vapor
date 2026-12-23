@@ -964,8 +964,9 @@ mod tests {
         assert!(restored.confirmed);
     }
 
+    // [settings.on]
     #[tokio::test]
-    async fn settings_kept_when_0_7_85_rewrites_the_pool_without_policy() {
+    async fn the_choices_stay_when_0_7_85_rewrites_the_pool_without_policy() {
         let dir = crate::TempDir::new("settings-rollback");
         let mut state = daemon(&dir);
         let pool = state.state_path().unwrap().to_owned();
@@ -989,8 +990,9 @@ mod tests {
         }
     }
 
+    // [settings.on]
     #[tokio::test]
-    async fn settings_kept_after_retrying_an_interrupted_save() {
+    async fn the_choices_stay_after_retrying_an_interrupted_save() {
         let dir = crate::TempDir::new("settings-retry-pool");
         let state = daemon(&dir);
         // The pool write finished before the service stopped.
@@ -1007,8 +1009,9 @@ mod tests {
         assert!(!is_on(&daemon(&dir), OtherClients));
     }
 
+    // [settings.on]
     #[tokio::test]
-    async fn settings_kept_after_confirming_the_choices_from_0_7_85() {
+    async fn the_choices_from_0_7_85_stay_after_confirming_them() {
         for mode in ["review", "off"] {
             let dir = crate::TempDir::new("settings-upgrade");
             let old = daemon(&dir);
@@ -1117,8 +1120,9 @@ mod tests {
         assert_eq!(home::needs::read(&state).len(), 1);
     }
 
+    // [screen.person-only]
     #[tokio::test]
-    async fn settings_person_only_even_if_a_session_uses_the_persons_token() {
+    async fn a_session_changes_no_setting_even_with_the_persons_token() {
         use crate::http::Peer;
         use axum::body::Body;
         use axum::extract::ConnectInfo;

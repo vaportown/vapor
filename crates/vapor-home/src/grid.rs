@@ -253,6 +253,8 @@ pub struct Run {
 #[derive(Default)]
 struct Pen {
     at: Option<(usize, usize)>,
+    /// The sign of a line that was just written, and the cell where it can go on.
+    line: Option<((usize, usize), char)>,
     look: Look,
 }
 
@@ -275,14 +277,22 @@ impl Pen {
         if cell.glyph == Glyph::Tail {
             return;
         }
-        self.go(to, out);
+        // A line can be as long as the screen is wide. A place for each of its cells would be
+        // most of what a new frame costs, so only what comes after the line gets one.
+        let goes_on = matches!(cell.glyph, Glyph::One(c) if self.line == Some((to, c)));
+        if !goes_on {
+            self.go(to, out);
+        }
         self.dip(cell.look, out);
+        self.line = None;
         match &cell.glyph {
             Glyph::One(c) => {
                 out.push(*c);
+                let next = (to.0 + 1, to.1);
                 // Terminals disagree about how far a rare letter moves the cursor, so only
                 // plain ones are trusted to move it by one.
-                self.at = c.is_ascii().then_some((to.0 + 1, to.1));
+                self.at = c.is_ascii().then_some(next);
+                self.line = matches!(c, '─' | '━').then_some((next, *c));
             }
             Glyph::Many(text) => {
                 out.push_str(text);
@@ -415,6 +425,16 @@ pub(crate) mod tests {
         assert_eq!(out, "\x1b[2;1H\x1b[K");
     }
 
+    // [screen.fast]
+    #[test]
+    fn a_line_has_one_place_however_long_it_is() {
+        let mut new = Grid::new(20, 1);
+        new.put(0, 0, &Safe::new("──── ━━ a"), Look::default());
+        let mut out = String::new();
+        new.changes(&Grid::new(20, 1), &mut out);
+        assert_eq!(out, "\x1b[1;1H────\x1b[1;6H━━\x1b[1;9Ha");
+    }
+
     #[test]
     fn a_letter_of_uncertain_width_takes_nothing_with_it() {
         let row = |text: &str| {
@@ -447,7 +467,7 @@ pub(crate) mod tests {
     }
 
     fn any_grid() -> impl Strategy<Value = Grid> {
-        let text = r"[a-z 鍵é👩‍🚀]{0,14}";
+        let text = r"[a-z 鍵é─👩‍🚀]{0,14}";
         proptest::collection::vec((0_u16..13, 0_u16..5, text, any_look()), 0..8).prop_map(|puts| {
             let mut grid = Grid::new(12, 4);
             for (x, y, text, look) in puts {

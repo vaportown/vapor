@@ -1032,12 +1032,19 @@ async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
 
 /// The conversation that `id` leads to, and the session that has that one. Claude Code opens
 /// the conversation of another login as a copy with its own ID, and the original stops growing.
-async fn newest(state: &DaemonState, id: &str) -> (String, Option<TaskRecord>) {
+/// If the agent worked in several copies, the person says which one.
+async fn newest(state: &DaemonState, id: &str) -> Result<(String, Option<TaskRecord>), No> {
     let logins = logins_here(state).await;
     let (home, first) = (state.effective_home_dir(), id.to_owned());
     let find = move || untracked::goes_on(&home, &logins, &first);
-    let ids = crate::blocking::run(find).await.ok().flatten();
-    let ids = ids.unwrap_or_else(|| vec![id.to_owned()]);
+    let places = crate::blocking::run(find).await.unwrap_or_default();
+    if places.len() > 1 {
+        let (open, now) = ("vapor sessions resume", DaemonState::now_secs());
+        let ask = vapor_providers::claude::which_one(&places, open, now);
+        return Err(No::new(Refusal::Failed, ask));
+    }
+    let place = places.into_iter().next();
+    let ids = place.map_or_else(|| vec![id.to_owned()], |place| place.ids);
     let newest = &ids[ids.len() - 1];
     let mut session = holder(state, newest);
     for older in ids.iter().rev() {
@@ -1049,7 +1056,7 @@ async fn newest(state: &DaemonState, id: &str) -> (String, Option<TaskRecord>) {
         }
     }
     let session = session.or_else(|| ids.iter().rev().find_map(|id| left(state, id)));
-    (newest.clone(), session)
+    Ok((newest.clone(), session))
 }
 
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
@@ -1058,7 +1065,7 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
     // A running session has the conversation open. One that ended can have kept an old ID.
     let (id, known) = match holder(state, id) {
         Some(task) if ended(&task).is_none() => (id.to_owned(), Some(task)),
-        _ if is_conversation_id(id) => newest(state, id).await,
+        _ if is_conversation_id(id) => newest(state, id).await?,
         known => (id.to_owned(), known),
     };
     if let Some(task) = known {
