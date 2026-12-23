@@ -111,7 +111,10 @@ impl State {
     /// Takes in what the file has gained. `None` if that is more than `most` bytes.
     fn look(&mut self, path: &Path, most: u64) -> io::Result<Option<String>> {
         let now = TranscriptRevision::read(path)?;
-        if let Some(failed) = self.failed
+        // An unfinished row stays one until the file grows. Any other error can pass, so it
+        // is reported once and the next look reads again.
+        let failed = (self.failed).take_if(|kind| *kind != ErrorKind::UnexpectedEof);
+        if let Some(failed) = failed.or(self.failed)
             && self.seen.as_ref() == Some(&now)
         {
             return Err(failed.into());
