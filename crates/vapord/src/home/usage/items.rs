@@ -172,7 +172,7 @@ fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -
     };
     // A manager can also run on a ready login whose first reading hasn't arrived.
     let super::ManagerRoom::Empty { until: managers } =
-        super::room_for_manager(logins, state.host_id(), &[], now)
+        super::room_for_manager(logins, state.host_id(), &[], 0, now)
     else {
         return None;
     };
