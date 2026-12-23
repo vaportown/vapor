@@ -830,7 +830,7 @@ exec perl -e '
         assert_eq!(status.code(), Some(3), "{}", shown());
         assert_eq!(input_flags(), original);
         // Bracketed paste was the client's; the new copy turned it off on exit.
-        assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+        wait_for("\x1b[?2004l", 0);
         // The new copy printed nothing of its own startup.
         assert_eq!(
             shown().matches("\nvapor: ").count() + usize::from(shown().starts_with("vapor: ")),

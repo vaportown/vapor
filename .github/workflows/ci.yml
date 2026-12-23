@@ -43,6 +43,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends libsqlite3-dev
           fi
+      - name: Install Lua for the scripts that run inside Rex
+        run: sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends lua5.4
       - &restore
         name: Start from the last build of main
         if: github.event_name == 'pull_request'
