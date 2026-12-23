@@ -85,7 +85,7 @@ enum Command {
     PoolAdd {
         id: Option<String>,
         provider: ProviderKind,
-        label: String,
+        label: Option<String>,
         config_dir: Option<String>,
         host: Option<String>,
         email: Option<String>,
@@ -544,13 +544,10 @@ where
             let provider = provider.ok_or_else(|| {
                 "missing required flag `--provider <claude|codex|agy>`".to_string()
             })?;
-            let label = label.or_else(|| email.clone()).ok_or_else(|| {
+            let address = email.as_deref().or(label.as_deref()).ok_or_else(|| {
                 "missing required flag `--label <label>` (or pass `--email <email>`)".to_string()
             })?;
-            if id.is_none()
-                && vapor_providers::import::slugify_email(email.as_deref().unwrap_or(&label))
-                    .is_none()
-            {
+            if id.is_none() && vapor_providers::import::slugify_email(address).is_none() {
                 let msg = if email.is_some() {
                     "cannot derive a harness id from `--email`: pass a valid email or specify `--id <id>`"
                 } else {
@@ -1427,18 +1424,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         } => {
             let client = VaporClient::from_env()?;
             let automatic = id.is_none();
+            let relabel = label.is_some();
+            let name = label
+                .or_else(|| email.clone())
+                .expect("validated label or email");
             let resolved_id = match id {
                 Some(explicit) => AccountId(explicit),
                 None => vapor_providers::import::default_harness_id(
                     provider,
-                    email.as_deref().unwrap_or(&label),
+                    email.as_deref().unwrap_or(&name),
                 )
                 .ok_or("Pass a valid email or specify --id.")?,
             };
             let mut record = AccountRecord {
                 facets: Default::default(),
                 id: resolved_id,
-                label,
+                label: name,
                 provider,
                 host_id: None,
                 pinned_host: host.map(HostId),
@@ -1487,16 +1488,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 }
                 .apply_to_record(&mut record);
             }
-            let stored = if automatic {
-                client.add_harness(&record).await?
+            let (stored, added) = client.add_from_command(&record, automatic, relabel).await?;
+            let action = if added {
+                "Added harness"
             } else {
-                client.upsert_account(&record).await?
+                "Vapor already has login"
             };
             println!(
-                "Added harness `{}` ({}, label: {})",
-                stored.id.0,
+                "{action} `{}` ({}, label: {})",
+                crate::shared::label(&stored.id.0),
                 stored.provider.as_str(),
-                stored.label
+                crate::shared::label(&stored.label)
             );
             Ok(0)
         }
@@ -3591,7 +3593,7 @@ mod tests {
             Command::PoolAdd {
                 id: Some("claude:work".to_string()),
                 provider: ProviderKind::Claude,
-                label: "Work".to_string(),
+                label: Some("Work".to_string()),
                 config_dir: Some("/tmp/work".to_string()),
                 host: Some("mac-1".to_string()),
                 email: None,
@@ -3650,7 +3652,7 @@ mod tests {
             Command::PoolAdd {
                 id: Some("antigravity:two".to_string()),
                 provider: ProviderKind::Antigravity,
-                label: "Work AGY".to_string(),
+                label: Some("Work AGY".to_string()),
                 config_dir: None,
                 host: None,
                 email: Some("two@example.com".to_string()),
@@ -3671,7 +3673,7 @@ mod tests {
             Command::PoolAdd {
                 id: None,
                 provider: ProviderKind::Antigravity,
-                label: "two@example.com".to_string(),
+                label: None,
                 config_dir: None,
                 host: None,
                 email: Some("two@example.com".to_string()),

@@ -172,6 +172,7 @@ fn scoped_router(
     let mut login_changes = Router::new()
         .route("/v1/accounts", post(upsert_account))
         .route("/v1/accounts/new", post(add_harness))
+        .route("/v1/accounts/add", post(add_from_command))
         .route("/v1/accounts/import", post(import_accounts))
         .route("/v1/accounts/{id}", delete(remove_account))
         .route("/v1/accounts/{id}/hold", post(hold_account))
@@ -592,13 +593,44 @@ async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> 
 }
 
 async fn upsert_account(
-    State(state): State<DaemonState>,
-    By(by): By,
+    state: State<DaemonState>,
+    by: By,
     Json(account): Json<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    let before = state.account(&account.id).await.map(|row| row.readiness);
-    let saved = state
-        .upsert_account(account)
+    save_login(state, by, account, false, true)
+        .await
+        .map(|(_, row)| row)
+}
+
+#[derive(Deserialize)]
+struct AddOptions {
+    allocate: bool,
+    relabel: bool,
+}
+
+async fn add_from_command(
+    state: State<DaemonState>,
+    by: By,
+    axum::extract::Query(options): axum::extract::Query<AddOptions>,
+    PrivateJson(account): PrivateJson<AccountRecord>,
+) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
+    save_login(state, by, account, options.allocate, options.relabel).await
+}
+
+async fn save_login(
+    State(state): State<DaemonState>,
+    By(by): By,
+    account: AccountRecord,
+    allocate: bool,
+    relabel: bool,
+) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
+    let before = if allocate {
+        None
+    } else {
+        state.account(&account.id).await.map(|row| row.readiness)
+    };
+    let (saved, added) = state
+        .save_login(account, allocate, relabel)
         .await
         .map_err(internal_error)?;
     let signed_out = |readiness: &AccountReadiness| {
@@ -606,34 +638,35 @@ async fn upsert_account(
         *readiness == AccountReadiness::SignedOut || *readiness == codex
     };
     let change = match before {
-        None => Some("harness.added"),
+        _ if added => Some("harness.added"),
         Some(before) if signed_out(&before) && !signed_out(&saved.readiness) => {
             Some("harness.signed_in")
         }
-        Some(_) => None,
+        _ => None,
     };
     if let Some(change) = change {
         record_harness_changed(&state, change, &saved.id, &by);
         read_new(&state, &saved).await;
     }
-    Ok(Json(saved))
+    Ok((
+        if added {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(saved),
+    ))
 }
 
 // Older hosts must reject this operation rather than update the original ID.
 async fn add_harness(
-    State(state): State<DaemonState>,
-    By(by): By,
+    state: State<DaemonState>,
+    by: By,
     PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    let (saved, added) = state
-        .save_account(account, true)
+    save_login(state, by, account, true, false)
         .await
-        .map_err(internal_error)?;
-    if added {
-        record_harness_changed(&state, "harness.added", &saved.id, &by);
-        read_new(&state, &saved).await;
-    }
-    Ok(Json(saved))
+        .map(|(_, row)| row)
 }
 
 async fn import_accounts(
@@ -1484,6 +1517,35 @@ mod tests {
         assert_eq!(rows[0].id.0, "codex:dev-example");
         assert_eq!(rows[1].id.0, "codex:dev-example-2");
         assert_ne!(rows[0].label, rows[1].label);
+    }
+
+    #[tokio::test]
+    async fn harness_add_renames_the_saved_login_without_lifting_its_hold() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone());
+        let mut login = nearly_full_login();
+        login.config_dir = Some("synthetic-profile".into());
+        let original = state.upsert_account(login.clone()).await.unwrap();
+        let mut held = state
+            .hold_account(&original.id, "Review".into())
+            .await
+            .unwrap()
+            .unwrap();
+        login.id = AccountId("codex:other".into());
+        login.label = "Work".into();
+        let request = Request::post("/v1/accounts/add?allocate=true&relabel=true")
+            .header("authorization", "Bearer person")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&login).unwrap()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.label = "Work".into();
+        assert_eq!(state.snapshot().await.accounts, [held]);
     }
 
     #[tokio::test]
