@@ -587,17 +587,15 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
 
     // A pause after the insert leaves the original line in the queue.
     set(MissionAct::Pause);
-    for (source, id) in [("msg", "msg/1"), ("landing", "landing/1")] {
-        let other = InboxPut {
-            id,
-            source,
-            text: "News.",
-            ..put
-        };
-        assert!(db.inbox_put(&other, NOW).unwrap());
-        assert_eq!(claim(), Some((id.into(), "News.".into())));
-        assert!(db.inbox_settle("wrapper", id, "sent", NOW).unwrap());
-    }
+    let other = InboxPut {
+        id: "msg/1",
+        source: "msg",
+        text: "News.",
+        ..put
+    };
+    assert!(db.inbox_put(&other, NOW).unwrap());
+    assert_eq!(claim(), Some(("msg/1".into(), "News.".into())));
+    assert!(db.inbox_settle("wrapper", "msg/1", "sent", NOW).unwrap());
     assert_eq!(claim(), None);
     set(MissionAct::Resume);
     let delivery = |session: &str, key: &str| db.mission_delivery(session, key, NOW).unwrap();
@@ -625,6 +623,57 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     assert!(db.step_mission(HOST, &step(&archived), NOW).unwrap());
     set(MissionAct::Reopen);
     assert_eq!(claim(), None);
+}
+
+// [missions.stop] [missions.limit] A check that failed starts a turn, as an instruction does.
+#[test]
+fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
+    let db = store();
+    let id = start(&db, "a").id;
+    for (name, role) in [("worker", Role::Worker), ("chat", Role::Chat)] {
+        db.upsert_task(&session(&id, role, name)).unwrap();
+    }
+    db.upsert_task(&session("m-gone", Role::Worker, "other"))
+        .unwrap();
+    let fails = |session: &str, n: u32| {
+        let put = crate::landings::InboxPut {
+            id: &format!("landing/{session}/{n}"),
+            session,
+            wrapper_session: session,
+            text: "A check failed.",
+            source: "landing",
+        };
+        assert!(db.inbox_put(&put, NOW).unwrap());
+    };
+    let arrives = |session: &str| {
+        let claimed = db.inbox_claim(session, NOW).unwrap();
+        claimed.is_some_and(|(id, _)| db.inbox_settle(session, &id, "sent", NOW).unwrap())
+    };
+    let set = |act| db.set_mission(HOST, &id, act, NOW).unwrap();
+    set(MissionAct::Pause);
+    fails("worker", 1);
+    assert!(!arrives("worker"));
+    // The person can go on with the chat of a paused mission.
+    fails("chat", 1);
+    assert!(arrives("chat"));
+    set(MissionAct::Resume);
+    assert!(arrives("worker"));
+
+    let save = |full: serde_json::Value| {
+        let mut held = step(&db.mission_record(&id).unwrap().unwrap());
+        held.manager = serde_json::json!({"limit": {"full": full}}).to_string();
+        assert!(db.step_mission(HOST, &held, NOW).unwrap());
+    };
+    save(serde_json::json!({"limit": 500, "until": NOW + 60}));
+    fails("worker", 2);
+    assert!(!arrives("worker"));
+    fails("chat", 2);
+    assert!(arrives("chat"));
+    save(serde_json::Value::Null);
+    assert!(arrives("worker"));
+
+    fails("other", 1);
+    assert!(arrives("other"), "its mission is gone");
 }
 
 // [missions.limit] Another worker can reach the limit before a wrapper asks for its text.

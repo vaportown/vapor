@@ -1278,14 +1278,29 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
         source: "mission",
     };
     assert!(db.inbox_put(&put, bed.now()).unwrap());
+    let merged = vapor_store::landings::InboxPut {
+        id: "landing/l-1/merged",
+        text: "Pull request merged.",
+        source: "landing",
+        ..put
+    };
+    assert!(db.inbox_put(&merged, bed.now()).unwrap());
     let claims = || {
         let idle = vapor_proto::SessionDeliveryState::IdlePrompt;
         let claimed = state.claim_session_message("wrapper", idle, true).unwrap();
-        claimed.map(|message| message.text)
+        claimed.map(|message| {
+            let now = DaemonState::now_secs();
+            assert!(
+                db.inbox_settle("wrapper", &message.id, "sent", now)
+                    .unwrap()
+            );
+            message.text
+        })
     };
     assert_eq!(claims(), None);
     bed.uses(&id, 499);
     assert_eq!(claims().as_deref(), Some(text));
+    assert_eq!(claims().as_deref(), Some(merged.text));
 }
 
 // [missions.limit]
