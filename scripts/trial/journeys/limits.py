@@ -178,6 +178,13 @@ def five_to_codex(home):
     for name, more in (("dan", {"week": 88}), ("eva", {"week": 90}), ("gus", {"week": 10, "offers": ["gpt-6.2-sol", "gpt-6.2-terra"]})):
         folder = home.login("codex", f"{name}@example.com", f".codex-{name}", week_resets=60, **more)
         home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(folder), "--email", f"{name}@example.com")
+
+    def known():
+        """Vapor has read what each login has used and which models it offers, as it has after the first minute."""
+        file, rows = home.root / ".cache/vapor/models.json", json.loads(home.ask("/v1/snapshot"))["accounts"]
+        lists = json.loads(file.read_text()) if file.exists() else {}
+        return len(rows) == 8 and all((row.get("usage") or {}).get("observed_at_secs") and (row["provider"] != "codex" or lists.get(row["id"], {}).get("read")) for row in rows)
+    until(known, "Vapor doesn't read every login", 100)
     names = ["Sort the photos", "Name the parts", "Test the door", "Fix the upload", "Draw the map"]
     helps = {names[0]: [["helpers", [["Check part 1", 11], ["Check part 2", 14]], "sleep 600"]], names[1]: [["helpers", [], "sleep 600"]]}
     home.plan(**{"handoff bundle": [["work", 900]], "ontinu": [["work", 900]],
