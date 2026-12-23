@@ -597,6 +597,48 @@ fn linux_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
     collect_descendants(root_pid, &pairs)
 }
 
+/// Keeps every program that runs under this process there, also when the one that started it
+/// ends before it. Only Linux can. Call [`clear_orphans`] from time to time afterwards.
+pub fn adopt_orphans() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: this sets one flag of this process.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+
+/// Clears away the adopted programs that have ended. This process waits for its `clients`
+/// itself, and for its helpers, which it starts in its own terminal session.
+pub fn clear_orphans(clients: &[u32]) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut adopts: libc::c_int = 0;
+        // SAFETY: the kernel writes one integer.
+        unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut adopts, 0, 0, 0) };
+        if adopts == 0 {
+            return;
+        }
+        // SAFETY: getsid only looks a process up.
+        let session = |pid| unsafe { libc::getsid(pid) };
+        let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
+        for thread in threads.flatten() {
+            let children = std::fs::read_to_string(thread.path().join("children"));
+            for pid in children.unwrap_or_default().split_whitespace() {
+                let Ok(pid) = pid.parse::<libc::pid_t>() else {
+                    continue;
+                };
+                if clients.contains(&pid.cast_unsigned()) || session(pid) == session(0) {
+                    continue;
+                }
+                // SAFETY: this looks at one child, and takes only one that has ended.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = clients;
+}
+
 #[cfg(target_os = "macos")]
 mod macos_writers;
 
