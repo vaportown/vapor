@@ -282,6 +282,71 @@ fn claude_can_spend_credits_while_still_working() {
     );
 }
 
+/// The last rows of a turn that goes on with credits, as Claude Code 2.1.357 drew them at
+/// a weekly limit: at first, ten seconds later, and after Escape.
+#[test]
+fn claude_says_above_the_editor_that_it_pays() {
+    let long = "You're now using usage credits · Your weekly limit resets Dec 29 at 3:43am (UTC)";
+    for (cols, notice, says) in [
+        (120, long, true),
+        (120, "Now using usage credits", true),
+        (
+            60,
+            "You're now using usage credits · Your weekly limit rese…",
+            true,
+        ),
+        (24, "You're now using usag…", true),
+        (60, "◐ medium · /effort", false),
+        (
+            60,
+            "You're now using a borrowed laptop · Your mail wai…",
+            false,
+        ),
+        (18, "You're now usin…", false),
+    ] {
+        let rule = "─".repeat(cols);
+        let status = |working| {
+            if working {
+                "esc to interrupt"
+            } else {
+                "? for shortcuts"
+            }
+        };
+        let screen = |above: &str, working: bool| {
+            let turn = if working {
+                "⏺ One step\r\n  ⎿  $ sleep 4; echo step\r\n✽ Marinating… (8s · ↓ 20 tokens)"
+            } else {
+                "  Ran 5 shell commands\r\n  ⎿  Interrupted · What should Claude do instead?"
+            };
+            let mut screen = VtScreen::new(14, cols, 0);
+            screen.feed(
+                format!(
+                    "{turn}\r\n{above}\r\n{rule}\r\n❯ \r\n{rule}\r\n  {}",
+                    status(working)
+                )
+                .as_bytes(),
+            );
+            screen
+        };
+        let above = format!("{notice:>1$}", cols - 2);
+        let pays = |screen: &VtScreen| {
+            screen
+                .claude_limit_notice()
+                .is_some_and(ClaudeLimitNotice::using_credits)
+        };
+        let works = screen(&above, true);
+        assert_eq!(pays(&works), says, "{cols} {notice}");
+        assert!(!works.claude_rests_on_credits(), "{cols} {notice}");
+        let rests = screen(&above, false);
+        assert_eq!(pays(&rests), says, "{cols} {notice}");
+        assert_eq!(rests.claude_rests_on_credits(), says, "{cols} {notice}");
+        // The same words elsewhere in that row are the conversation's.
+        for elsewhere in [format!("{notice:>1$}", cols - 3), format!("  {notice} So.")] {
+            assert!(!pays(&screen(&elsewhere, true)), "{cols} {elsewhere}");
+        }
+    }
+}
+
 #[test]
 fn claude_paid_wrap_up_must_finish_drawing_across_rows() {
     for cols in [40, 60, 80] {
