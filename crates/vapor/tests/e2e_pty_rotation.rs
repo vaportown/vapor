@@ -13064,16 +13064,25 @@ sleep 15
             .map(str::to_owned)
             .to_vec();
         config.pace = fast_pace();
+        // Codex can hold the message for longer than Vapor leaves a session to its person.
+        config.pace.person_left = Duration::from_millis(400);
         config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = client.to_string_lossy().into_owned();
                 spec
             })
+            .with_report_callback(move |event, _| sink(event))
             .run_with_writer(screen.clone(), None)
             .unwrap();
         let screen = screen.as_string();
+        let told = events.lock().unwrap().iter().any(|event| {
+            matches!(event, PoolEvent::SessionStatus { attention: Some(why), .. }
+                if why.message.starts_with("Codex holds a message"))
+        });
+        assert!(told, "nobody hears why the session waits: {screen}");
         let starts = fs::read_to_string(dir.join("starts")).unwrap();
         let starts: Vec<_> = starts.lines().collect();
         assert_eq!(starts.len(), 3, "{starts:?}\n{screen}");

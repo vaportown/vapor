@@ -879,6 +879,8 @@ struct Launch {
 }
 
 const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
+const HOLDS_A_MESSAGE: &str = "Codex holds a message that it hasn't sent. Take it back, then \
+                               send or delete it. Vapor goes on after that.";
 const NEW_CONVERSATION: &str =
     "Codex refused the conversation of another login. The work goes on in a new one.";
 
@@ -4367,11 +4369,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
-                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
-                // it sends the person's next message. Until then only the client has that one.
-                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
-                    && active.provider == ProviderKind::Codex
-                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)
@@ -4383,6 +4380,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
+            // Codex reads its limits again after a refusal, which can take 15 seconds. Then it
+            // sends the person's next message. Until then only the client has that one, and it
+            // would be gone with the client.
+            let holds = transcript_failure.is_some()
+                && active.provider == ProviderKind::Codex
+                && vapor_vt::codex_holds_messages(&active.screen.visible_lines());
+            if holds
+                && now_for_limit.duration_since(active.last_change) >= self.config.pace.person_left
+            {
+                let why = Status::needs_you(AttentionKind::Error, HOLDS_A_MESSAGE);
+                tracker.set_hold(Some(why));
+            }
+            let transcript_failure = transcript_failure.filter(|_| !holds);
             let refused = |f: &TurnFailure| f.kind == FailureKind::ConversationRefused;
             let anew = transcript_failure.as_ref().is_some_and(refused) && !began_anew;
             let (transcript_limit, transcript_error) =
@@ -9353,13 +9363,13 @@ impl BeforeSwap {
         // its last exchange, before checking the original and locking input.
         let switching = active.switching_allowed(host_out)?;
 
-        // A rollout can reopen while the replacement starts. A
-        // handoff prepared without it has no watermark. Withdraw
+        // A rollout can reopen while the replacement starts, or another
+        // conversation can be the one on the screen by now. Withdraw
         // that attempt and stage from the live writer on the next
         // observation, before sending the replacement any text.
-        let writer_appeared = active.provider == ProviderKind::Codex
-            && evidence.source.path.is_none()
-            && evidence.reader.current_writer().is_some();
+        let writer_changed = active.provider == ProviderKind::Codex
+            && (evidence.reader.current_writer())
+                .is_some_and(|now| evidence.source.path != Some(now.as_path()));
         let transcript_confirmed = evidence
             .failure_id
             .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
@@ -9440,7 +9450,7 @@ impl BeforeSwap {
         let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
         let transcript_advanced = conversation_changed
             || agy_changed
-            || writer_appeared
+            || writer_changed
             || match change {
                 Some(change) => change != stage::TranscriptChange::Unchanged,
                 None => {
