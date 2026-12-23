@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::missions::{
-    Do, Folder, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage, Step, Turn,
-    View, Worker, group,
+    Do, Doing, Folder, How, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage,
+    Step, Turn, View, Worker, group,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
@@ -96,10 +96,13 @@ impl Task {
             Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
-                Do::Open { key, .. } | Do::OpenChat { key, .. } => key.clone(),
-                Do::Settle { key, .. } => format!("settle/{key}"),
+                // Settlement must wait for checkout and the reply from Rex. Until
+                // then a missing record doesn't mean that nothing will open.
+                Do::Open { key, .. }
+                | Do::OpenChat { key, .. }
+                | Do::Settle { key, .. }
+                | Do::Type { key, .. } => key.clone(),
                 Do::Close { session } => format!("close/{session}"),
-                Do::Type { key, .. } => key.clone(),
             },
         }
     }
@@ -192,23 +195,7 @@ impl Desk {
             let known = self.know(managed, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
-            let mut todo = known.view(clock).todo();
-            // A pause just after Rex answered must not give an unclaimed
-            // pane the usual two minutes to start.
-            if known.managed.mission.status == Status::Paused {
-                for worker in &known.manager.workers {
-                    if matches!(worker.stage, Stage::Opening { asked: true, .. })
-                        && !todo.iter().any(
-                            |what| matches!(what, Do::Settle { key, .. } if *key == worker.key),
-                        )
-                    {
-                        todo.push(Do::Settle {
-                            key: worker.key.clone(),
-                            session: worker.session.clone(),
-                        });
-                    }
-                }
-            }
+            let todo = known.view(clock).todo();
             tasks.extend(todo.into_iter().map(|what| Task::Do {
                 mission: mission.clone(),
                 what,
@@ -348,6 +335,27 @@ impl Desk {
             folder: self.folder(mission, clock),
             usual: self.hands.usual(),
         };
+        // Settle a paused opening like a lost reply. Even after a restart,
+        // a fence tells us it was cancelled and costs no worker retry.
+        if mission.status == Status::Paused {
+            for worker in &mut manager.workers {
+                let Stage::Opening { asked, .. } = &mut worker.stage else {
+                    continue;
+                };
+                let Some(id) = &worker.session else { continue };
+                match seen.sessions.get(id).map(|session| &session.doing) {
+                    None | Some(Doing::Opening) => *asked = false,
+                    // Closing the pane or group is a decision, even if it was fenced.
+                    Some(Doing::Closed(How::Person | How::Group)) => {}
+                    Some(Doing::Closed(_))
+                        if mission_receipts::fenced(&self.state.effective_home_dir(), id) =>
+                    {
+                        *asked = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Known {
             managed,
             manager,
@@ -440,9 +448,8 @@ impl Desk {
             }
             let home = self.state.effective_home_dir();
             let id = session.clone().unwrap_or_else(|| session_id(key));
-            if let Err(why) = mission_receipts::prepare(&home, &id) {
-                let why = format!("Vapor couldn't record the session start ({why})");
-                return news(key, Pane::Later(why));
+            if let Err(error) = mission_receipts::prepare(&home, &id) {
+                return news(key, Pane::Later(mission_receipts::start_error(&error)));
             }
         }
         let asked = |key: &str, asked: Result<String, No>| match asked {
@@ -680,19 +687,7 @@ impl Desk {
         match news {
             News::Nothing | News::Again => {}
             News::Pane { mission, key, pane } => {
-                self.changes(&mission, clock, |view| {
-                    // Leave a late reply unacknowledged so the next look settles
-                    // this opening immediately, just as after a lost reply.
-                    if matches!(pane, Pane::Asked(_))
-                        && view.mission.status != Status::Active
-                        && view.manager.workers.iter().any(|w| {
-                            w.key == key && matches!(w.stage, Stage::Opening { asked: false, .. })
-                        })
-                    {
-                        return None;
-                    }
-                    view.opened(&key, pane.clone())
-                });
+                self.changes(&mission, clock, |view| view.opened(&key, pane.clone()));
             }
             News::Thought {
                 mission,

@@ -36,6 +36,9 @@ def fixture_command(name, args):
     run = os.environ["TEST_RUN"]
     if name == "curl":
         url = next(arg for arg in args if arg.startswith("https://"))
+        if url.startswith("https://vapor.town/api/update/check?"):
+            Path(args[args.index("-o") + 1]).write_text('{"blocked":[]}')
+            return
         version, asset = url.split("/")[-2:]
         shutil.copyfile(root / "releases" / version / asset, args[args.index("-o") + 1])
         return
