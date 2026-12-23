@@ -158,31 +158,42 @@ struct RowState {
     /// character that it follows, and they are in the order of the text.
     marks: Vec<(usize, char)>,
     /// The columns from the first up to the second hold no letter that isn't in dim ink. Letters
-    /// elsewhere can be dim, too: only the last such part of a row is known.
-    dim: (usize, usize),
+    /// elsewhere can be dim, too: only the last such part of a row is known. With two bytes for
+    /// each, this whole state has 32. The verifier takes minutes for a size like 48.
+    dim: (u16, u16),
 }
 
 impl RowState {
+    /// The part in dim ink. Without one it is empty.
+    fn dim(&self) -> Range<usize> {
+        usize::from(self.dim.0)..usize::from(self.dim.1)
+    }
+
+    fn set_dim(&mut self, part: Range<usize>) {
+        self.dim = match (u16::try_from(part.start), u16::try_from(part.end)) {
+            (Ok(start), Ok(end)) if start < end => (start, end),
+            _ => (0, 0),
+        };
+    }
+
     /// Notes the ink of the letter that comes to `col`, and says whether a dim one stood there.
     fn ink(&mut self, row: &[char], col: usize, dim: bool) -> bool {
-        let (start, end) = self.dim;
+        let Range { start, end } = self.dim();
         let was = start <= col && col < end;
         if dim {
             // Blank cells have no ink, so the part reaches over those before the letter.
             let joins = start <= col && (col <= end || row[end..col].iter().all(|&c| c == ' '));
-            self.dim = (
-                if joins { start } else { col },
-                (col + 1).max(if joins { end } else { 0 }),
-            );
-        } else if was {
-            self.dim = if col > start {
-                (start, col)
+            self.set_dim(if joins {
+                start..end.max(col + 1)
             } else {
-                (col + 1, end)
-            };
-        }
-        if self.dim.0 >= self.dim.1 {
-            self.dim = (0, 0);
+                col..col + 1
+            });
+        } else if was {
+            self.set_dim(if col > start {
+                start..col
+            } else {
+                col + 1..end
+            });
         }
         was
     }
@@ -405,7 +416,7 @@ impl VtScreen {
 
     /// Whether every letter of a row from `col` on is in dim ink. A row without one has none.
     pub(crate) fn dim_from(&self, row: usize, col: usize) -> bool {
-        let (start, end) = self.states[row].dim;
+        let Range { start, end } = self.states[row].dim();
         let mut letters = (col..self.cols).filter(|&at| self.grid[row][at] != ' ');
         letters
             .next()
@@ -1162,11 +1173,8 @@ impl VtScreen {
         self.wrap_pending = false;
         let (row, col) = (self.cursor_row, self.cursor_col);
         // What stood at the cursor and after it can be somewhere else now.
-        let dim = &mut self.states[row].dim;
-        dim.1 = dim.1.min(col);
-        if dim.0 >= dim.1 {
-            *dim = (0, 0);
-        }
+        let Range { start, end } = self.states[row].dim();
+        self.states[row].set_dim(start..end.min(col));
         let n = n.min(self.cols - col);
         if final_byte == b'@' {
             self.states[row].uneven |= self.split(row, col);
@@ -1656,8 +1664,9 @@ mod kani_proofs {
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
         let prev_epoch = screen.screen_epoch;
-        let whole =
-            |(start, end): (usize, usize)| (start, end) == (0, 0) || (start < end && end <= cols);
+        let whole = |(start, end): (u16, u16)| {
+            (start, end) == (0, 0) || (start < end && usize::from(end) <= cols)
+        };
         let dim = (kani::any(), kani::any());
         kani::assume(whole(dim));
         screen.states[0].dim = dim;
