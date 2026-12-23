@@ -200,7 +200,7 @@ printf '%s\n' '{result}'"#
 const OWN: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 
-fn saved_turn(home: &Path, after: &str) -> Helper {
+fn saved_turn(home: &Path, after: &str, reply_id: &str) -> Helper {
     let helper = fixture(
         home,
         |init| init["conversation_id"] = json!(OWN),
@@ -211,7 +211,7 @@ fn saved_turn(home: &Path, after: &str) -> Helper {
     );
     fs::write(
         home.join("reply"),
-        encode(&frames(&sample())).replace(ID, OWN),
+        encode(&frames(&sample())).replace(ID, reply_id),
     )
     .unwrap();
     helper
@@ -219,64 +219,39 @@ fn saved_turn(home: &Path, after: &str) -> Helper {
 
 #[test]
 fn successful_and_failed_summaries_return_while_cleanup_waits_in_one_queue() {
-    use std::sync::mpsc;
-    let (release, wait) = mpsc::channel();
-    let (began, started) = mpsc::channel();
-    forget::enqueue(move || {
-        began.send(std::thread::current().id()).unwrap();
-        let _ = wait.recv();
-    });
-    let worker = started.recv().unwrap();
-    assert_ne!(worker, std::thread::current().id());
-
-    let success = PrivateTempDir::create().unwrap();
-    let failure = PrivateTempDir::create().unwrap();
-    let mismatched = PrivateTempDir::create().unwrap();
-    let good = saved_turn(success.path(), "");
-    assert!(
-        good.execute(Some(&INPUT), || true)
-            .unwrap()
-            .unwrap()
-            .digest
-            .is_some()
-    );
-    let bad = saved_turn(failure.path(), "exit 12");
-    assert!(bad.execute(Some(&INPUT), || true).is_none());
-    let changed = saved_turn(mismatched.path(), "");
-    fs::write(
-        mismatched.path().join("reply"),
-        encode(&frames(&sample())).replace(ID, OTHER),
-    )
-    .unwrap();
-    assert!(changed.execute(Some(&INPUT), || true).is_none());
+    let drain = forget::hold();
+    let turn = |home, after, id| saved_turn(home, after, id).execute(Some(&INPUT), || true);
+    let homes = [(); 3].map(|_| PrivateTempDir::create().unwrap());
+    let [success, failure, mismatched] = homes.each_ref().map(PrivateTempDir::path);
+    let good = turn(success, "", OWN).unwrap().unwrap();
+    assert!(good.digest.is_some());
+    assert!(turn(failure, "exit 12", OWN).is_none());
+    assert!(turn(mismatched, "", OTHER).is_none());
 
     let replaced = PrivateTempDir::create().unwrap();
-    let moved = saved_turn(replaced.path(), "");
-    assert!(moved.execute(Some(&INPUT), || true).is_some());
-    let original = replaced
-        .path()
-        .join(".gemini/antigravity-cli/brain")
-        .join(OWN);
+    assert!(turn(replaced.path(), "", OWN).is_some());
+    let brain = |home: &Path| home.join(".gemini/antigravity-cli/brain");
+    let original = brain(replaced.path()).join(OWN);
     fs::rename(&original, replaced.path().join("moved")).unwrap();
     fs::create_dir(&original).unwrap();
 
-    let homes = [success.path(), failure.path(), mismatched.path()];
+    let changed = PrivateTempDir::create().unwrap();
+    let path = changed.path();
+    assert!(turn(path, "", OWN).is_some());
+    fs::rename(path.join("agy"), path.join("old")).unwrap();
+    vapor_test_support::copy_executable(path.join("old"), path.join("agy"));
+    let homes = [success, failure, mismatched];
     for home in homes {
         assert!(!home.join("removed").exists());
-        assert!(
-            home.join(".gemini/antigravity-cli/brain")
-                .join(OWN)
-                .exists()
-        );
+        assert!(brain(home).join(OWN).is_dir());
     }
-    release.send(()).unwrap();
-    let (done, finished) = mpsc::channel();
-    forget::enqueue(move || done.send(std::thread::current().id()).unwrap());
-    assert_eq!(finished.recv().unwrap(), worker);
+    drain();
+    assert!(brain(path).join(OWN).is_dir());
+    assert!(!path.join("removed").exists());
     assert!(original.is_dir());
     assert!(!replaced.path().join("removed").exists());
     for home in homes {
-        let brain = home.join(".gemini/antigravity-cli/brain");
+        let brain = brain(home);
         assert!(!brain.join(OWN).exists());
         assert!(brain.join(OTHER).is_dir());
         assert_eq!(
@@ -290,7 +265,7 @@ fn successful_and_failed_summaries_return_while_cleanup_waits_in_one_queue() {
 fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
     let dir = PrivateTempDir::create().unwrap();
     let home = dir.path();
-    let _helper = saved_turn(home, "");
+    let helper = saved_turn(home, "", OWN);
     let brain = home.join(".gemini/antigravity-cli/brain");
     let old = brain.join(OWN);
     fs::create_dir_all(&old).unwrap();
@@ -298,9 +273,15 @@ fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
     let at = old.metadata().unwrap();
     let made = at.created().or_else(|_| at.modified()).unwrap();
     let began = made + std::time::Duration::from_secs(1);
-    let mut command = super::exchange::command(home, &home.join("agy"), home);
-    command.args(["conversations", "clean", "--yes"]);
-    forget::run(command, &brain, OWN, began);
+    let (version, _) = forget::started(&helper.command, &helper.name).unwrap();
+    let drain = forget::hold();
+    forget::later(
+        super::exchange::command(home, &home.join("agy")),
+        brain,
+        OWN.into(),
+        (version, began),
+    );
+    drain();
     assert!(old.is_dir());
     assert!(!home.join("removed").exists());
 }

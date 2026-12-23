@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::claude_usage::test_dir;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::SystemTime};
 use vapor_core::missions::{
     Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
 };
@@ -534,7 +534,13 @@ fn every_object_of_the_shape_is_closed() {
     check(&serde_json::from_str(&shape).unwrap());
 }
 
-fn call(provider: ProviderKind, program: &Path, dir: &Path, folders: &[&Path]) -> Call {
+fn call(
+    provider: ProviderKind,
+    program: &Path,
+    dir: &Path,
+    folders: &[&Path],
+    home: &Path,
+) -> Call {
     let model = ["--model".to_owned(), "the-model".to_owned()];
     Job {
         login: &login(provider, None),
@@ -543,9 +549,12 @@ fn call(provider: ProviderKind, program: &Path, dir: &Path, folders: &[&Path]) -
         folders,
         prompt: "Decide.",
         shape: r#"{"type":"object"}"#,
-        home: dir,
+        home,
     }
-    .call_with(program, Vec::new())
+    .call_with(
+        program,
+        vec![("HOME".into(), home.to_string_lossy().into_owned())],
+    )
     .unwrap()
 }
 
@@ -556,7 +565,7 @@ fn only_claude_code_gets_tools_and_they_only_read() {
     let (dir, folder, copy) = (test_dir(), test_dir(), test_dir());
     let folders = [&*folder, &*copy, Path::new("/gone/for/good")];
     for provider in CLIENTS {
-        let call = call(provider, Path::new("/bin/true"), &dir, &folders);
+        let call = call(provider, Path::new("/bin/true"), &dir, &folders, &dir);
         let args: Vec<String> = call
             .command
             .get_args()
@@ -806,43 +815,58 @@ fn a_huge_line_is_left_out() {
     lines(&text[..], &send);
     drop(send);
     let heard = heard.iter().map(|heard| match heard {
-        Heard::Line(line) => String::from_utf8(line).unwrap(),
+        Heard::Line(line, first) => {
+            assert!(!first);
+            String::from_utf8(line).unwrap()
+        }
         Heard::Noise(_) => panic!("there is no noise here"),
     });
     assert_eq!(heard.collect::<Vec<_>>(), ["short\n", "last"]);
 }
 
 #[test]
-fn the_conversation_that_antigravity_keeps_goes_with_the_turn() {
+fn a_manager_removes_only_its_verified_first_conversation_after_returning() {
     let home = test_dir();
+    let dir = test_dir();
+    let work = dir.canonicalize().unwrap();
     let brain = home.join(".gemini/antigravity-cli/brain");
-    std::fs::create_dir_all(&brain).unwrap();
-    let words = said(ProviderKind::Antigravity, ANSWER).join("\n");
-    std::fs::write(home.join("said"), words + "\n").unwrap();
-    // The client makes the folder of its conversation while it runs.
+    let other = "00000000-0000-4000-8000-000000000002";
+    let client = home.join("agy");
+    let init = |id| {
+        json!({"event":"init","conversation_id":id,"init":{
+        "model":"the-model","agent":"vapor-manager","cwd":work,"tools":[],"permission_mode":"strict"}})
+    };
     let script = format!(
         r#"#!/bin/sh
-if [ "$1" = conversations ]; then echo "$@" >> removed; exit; fi
-mkdir '{}'
-cat > /dev/null
-cat said
+set -eu
+test "$HOME/agy" = "$0"
+if [ "$1" = conversations ]; then echo "$@" >> "$HOME/removed"; exit; fi
+mkdir -p "$HOME/.gemini/antigravity-cli/brain/{CONVERSATION}" "$HOME/.gemini/antigravity-cli/brain/{other}"
+cat >/dev/null
+printf '%s\n' '{}' '{}' '{}'
 "#,
-        brain.join(CONVERSATION).display()
+        init(CONVERSATION),
+        init(other),
+        said(ProviderKind::Antigravity, ANSWER).last().unwrap()
     );
-    let client = home.join("agy");
     vapor_test_support::write_executable(&client, script, 0o700);
-    let turn = || call(ProviderKind::Antigravity, &client, &home, &[]);
-    assert!(matches!(run(turn()), Outcome::Answer(..)));
-    let own = brain.join(CONVERSATION);
-    assert!(!own.exists());
-    // A conversation from before a turn is somebody else's.
-    std::fs::create_dir(&own).unwrap();
-    let later = SystemTime::now() + Duration::from_secs(60);
-    turn().forget.unwrap().run(CONVERSATION, later);
-    assert!(own.exists());
-    let removed = std::fs::read_to_string(home.join("removed")).unwrap();
+    let call = call(ProviderKind::Antigravity, &client, &work, &[], &home);
+    let mut wrong = init(other);
+    wrong["init"]["agent"] = json!("default");
+    assert!(
+        call.manager_conversation(wrong.to_string().as_bytes())
+            .is_none()
+    );
+    let drain = agy::forget::hold();
+    assert!(matches!(run(call), Outcome::Answer(..)));
+    assert!(brain.join(CONVERSATION).is_dir());
+    assert!(!home.join("removed").exists());
+    drop(dir);
+    drain();
+    assert!(!brain.join(CONVERSATION).exists());
+    assert!(brain.join(other).is_dir());
     assert_eq!(
-        removed,
+        std::fs::read_to_string(home.join("removed")).unwrap(),
         format!("conversations clean --yes {CONVERSATION}\n")
     );
 }
