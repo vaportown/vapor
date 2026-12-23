@@ -474,7 +474,15 @@ pub struct Now {
     pub id: String,
     /// The most important thing first. A row shows as many as fit. Empty when nothing is known,
     /// and when it only waits.
+    #[serde(deserialize_with = "known")]
     pub live: Vec<Live>,
+}
+
+/// A newer daemon can say what this screen doesn't know. That stays out, and the rest shows.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Live>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(d)?;
+    let known = |live| serde_json::from_value(live).ok();
+    Ok(all.into_iter().filter_map(known).collect())
 }
 
 /// One thing that goes on. Its words come from a client's own record or screen, so they go to a
@@ -1741,6 +1749,19 @@ mod tests {
         next.sessions.clear();
         home.apply(home.change_to(&next).unwrap()).unwrap();
         assert_eq!(home.live("s0"), []);
+    }
+
+    /// An open screen stays with its old program when Vapor is updated.
+    #[test]
+    fn a_screen_passes_over_what_only_a_newer_daemon_knows() {
+        let newer = serde_json::json!({"id": "s0", "live": [
+            {"changing": "sleeping"},
+            {"pull": {"number": 7, "state": "in_a_queue", "passed": 1, "checks": 2}},
+            "resting",
+            {"doing": "cargo test"},
+        ]});
+        let now: Now = serde_json::from_value(newer).unwrap();
+        assert_eq!(now.live, [Live::Doing("cargo test".into())]);
     }
 
     #[test]

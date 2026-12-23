@@ -992,6 +992,7 @@ fn said(task: &TaskRecord) -> &str {
         RunningCommands,
         Searching,
         CallingTools,
+        Compacting,
     ];
     match &*task.headline {
         "Ready" => "",

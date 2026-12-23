@@ -278,14 +278,18 @@ mod tests {
         FromDaemon::Event(HomeEvent::All(Box::new(home)))
     }
 
-    /// A tap on the first of these words.
+    /// A tap on the first of these words, which can stand in more than one piece.
     fn on(frame: &Frame, words: &str) -> Option<Input> {
-        let says = |spot: &&Spot| match &spot.what {
-            What::Words(text, _) => text.as_str().contains(words),
-            _ => false,
+        let says = |spots: &[Spot]| {
+            let text = spots.iter().filter_map(|spot| match &spot.what {
+                What::Words(text, _) => Some(text.as_str()),
+                _ => None,
+            });
+            text.collect::<String>().contains(words)
         };
         frame.rows.iter().find_map(|row| {
-            let col = row.spots.iter().find(says)?.x;
+            let mut from = (0..row.spots.len()).rev();
+            let col = row.spots[from.find(|at| says(&row.spots[*at..]))?].x;
             Some(Input::Tap { col, row: row.y })
         })
     }
