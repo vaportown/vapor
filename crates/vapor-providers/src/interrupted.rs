@@ -1330,6 +1330,9 @@ pub fn handoff_progress(
     // Both representations of one request may arrive on opposite sides
     // of real work. Only its first copy can establish prompt-only delivery.
     let mut submitted = false;
+    // After a long turn the handoff can be too far back to be in `tail`. The work shows that
+    // the client got it, whatever the last row says.
+    let mut worked = false;
     let mut last = Unknown;
     for line in tail.lines().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -1411,11 +1414,12 @@ pub fn handoff_progress(
             PromptOnly if submitted => continue,
             PromptOnly => submitted = true,
             Advanced if submitted => return Advanced,
-            _ => {}
+            Advanced => worked = true,
+            Unknown => {}
         }
         last = observed;
     }
-    last
+    if worked && !submitted { Advanced } else { last }
 }
 
 enum AgyStep<'a> {

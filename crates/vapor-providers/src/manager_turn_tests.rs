@@ -613,6 +613,11 @@ fn the_prompt_the_shape_and_the_types_agree() {
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());
 
+    let start = &shape["properties"]["actions"]["items"]["anyOf"][0]["properties"];
+    assert_eq!(
+        start["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max", null])
+    );
     // A model without a login can't be chosen, and a limit by the person counts.
     let models = |bench: &Bench| {
         let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();

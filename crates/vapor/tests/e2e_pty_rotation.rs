@@ -397,7 +397,7 @@ mod unix_e2e {
     use vapor_proto::{
         AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ApprovalRecord, ApprovalState,
         AttentionKind, ClaimResetResponse, ClaimResetStatus, InboxMessage, InboxSettle, PoolEvent,
-        ProviderKind, SessionActivity, SessionId, SwapEpoch,
+        ProviderKind, SessionActivity, SessionId, SwapEpoch, SwitchMissedWhy,
     };
     use vapor_providers::claude::slug_for_cwd;
     use vapor_providers::interrupted::CONTINUE_PROMPT;
@@ -2891,7 +2891,9 @@ exit 8
         let screen = SharedBuf::default();
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let sent = std::sync::atomic::AtomicBool::new(false);
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 let script = if account.id.0 == "first" {
                     &first
@@ -2916,6 +2918,8 @@ exit 8
             Some(format!(
                 "{provider:?} started the next client {starts} times"
             ))
+        } else if !missed(&events.lock().unwrap()).is_empty() {
+            Some(format!("{provider:?} moved at once and reported a miss"))
         } else {
             None
         }
@@ -3012,7 +3016,9 @@ exit 8
             signal: None,
         };
         let pool = ChangingPool::new(store, dir.join("reported"), next);
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, pool)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 let script = if account.id.0 == "first" {
                     &first
@@ -3024,12 +3030,16 @@ exit 8
             })
             .run_with_writer(host, Some(rx))
             .unwrap();
-        (outcome.active_account_id.0 != "next").then(|| {
-            format!(
+        if outcome.active_account_id.0 != "next" {
+            return Some(format!(
                 "{provider:?} stayed on the full login for good:\n{}",
                 screen.as_string()
-            )
-        })
+            ));
+        }
+        let events = events.lock().unwrap();
+        let missed = missed(&events);
+        (missed != [("first", SwitchMissedWhy::NoRoom)])
+            .then(|| format!("{provider:?} waited once and reported {missed:?}"))
     }
 
     /// A session that waits for room goes on waiting while the mouse crosses its pane, turns
@@ -4104,9 +4114,15 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         );
         assert_eq!(outcome.active_account_id, AccountId("claude:a".to_string()));
         assert_eq!(*replacements.lock().unwrap(), 1, "captured:\n{captured}");
+        let events = events.lock().unwrap();
         assert_eq!(
-            needs_you_kinds(&events.lock().unwrap()).first(),
+            needs_you_kinds(&events).first(),
             Some(&AttentionKind::Limit),
+            "captured:\n{captured}"
+        );
+        assert_eq!(
+            missed(&events),
+            [("claude:a", SwitchMissedWhy::NotStarted)],
             "captured:\n{captured}"
         );
     }
@@ -4911,6 +4927,17 @@ perl -0777 -MIO::Select -e '
         let log = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&log);
         (log, move |event| sink.lock().unwrap().push(event))
+    }
+
+    /// The login at its limit and the reason, for each move that did not happen.
+    fn missed(events: &[PoolEvent]) -> Vec<(&str, SwitchMissedWhy)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SwitchMissed(miss) => Some((miss.account_id.0.as_str(), miss.why)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn needs_you_kinds(events: &[PoolEvent]) -> Vec<AttentionKind> {
@@ -7580,8 +7607,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         assert!(result.handoff_receipts.is_empty());
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
         // The session is no longer at work, and the person hears why it stays.
-        let told = needs_you_kinds(&events.lock().unwrap());
+        let events = events.lock().unwrap();
+        let told = needs_you_kinds(&events);
         assert_eq!(told.last(), Some(&AttentionKind::Limit), "{told:?}");
+        // A key before the whole menu stands takes the limit over before Vapor reports it.
+        assert_eq!(
+            missed(&events).last(),
+            (!split).then_some(&("claude:a", SwitchMissedWhy::Person))
+        );
     }
 
     /// Claude takes a digit as an answer without Enter. It leaves no draft behind, so the
@@ -7845,7 +7878,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             script_b.to_string_lossy().into_owned(),
         );
         let host_out = SharedBuf::default();
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "claude:a" {
                     a.clone()
@@ -7857,6 +7892,12 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
+        // It looked for a login several times, and that is one limit.
+        assert_eq!(
+            missed(&events.lock().unwrap()),
+            [("claude:a", SwitchMissedWhy::NoRoom)],
+            "captured:\n{captured}"
+        );
         assert!(!captured.contains("BAD_KEY"), "captured:\n{captured}");
         assert!(captured.contains("CHOSE_WAIT"), "captured:\n{captured}");
         assert!(
