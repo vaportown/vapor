@@ -702,8 +702,19 @@ impl Reports {
             })
     }
 
+    #[cfg(test)]
     pub(super) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
-        self.send_with_id(ep, event, &mut None, &self.retries).await
+        self.send_progress(ep, event, None).await
+    }
+
+    pub(super) async fn send_progress(
+        &self,
+        ep: &DaemonEndpoint,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Sent {
+        self.send_with_id(ep, event, &mut None, &self.retries, progress)
+            .await
     }
 
     /// A lost reply can follow a successful write. Keep the ID the daemon saw
@@ -714,6 +725,7 @@ impl Reports {
         event: &PoolEvent,
         retry_id: &mut Option<String>,
         retries: &[Duration],
+        progress: Option<&vapor_proto::LimitProgress>,
     ) -> Sent {
         if !reported(event) {
             return Sent::UseV1;
@@ -854,7 +866,12 @@ impl Reports {
                     id = attempt.reserve();
                 }
                 *retry_id = Some(id.clone());
-                json!({ "id": id, "type": event_type, "event": event }).to_string()
+                let mut report = json!({ "id": id, "type": event_type, "event": event });
+                // Older daemons ignore extra fields inside a lifecycle event.
+                if let Some(progress) = progress {
+                    report["event"]["limit_progress"] = json!(progress);
+                }
+                report.to_string()
             });
             let answer = http_request_async_with_auth(
                 ep,

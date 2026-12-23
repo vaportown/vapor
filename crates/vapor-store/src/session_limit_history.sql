@@ -25,3 +25,5 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_session_limit_waiting
     ON session_limit_history(session_id, account_id)
     WHERE moved_at_secs IS NULL AND outcome IS NULL;
 CREATE INDEX IF NOT EXISTS idx_session_limit_seen ON session_limit_history(seen_at_secs);
+CREATE INDEX IF NOT EXISTS idx_session_limit_unanswered
+    ON session_limit_history(moved_at_secs) WHERE outcome IS NULL;
