@@ -1993,6 +1993,7 @@ async fn run_provider(
     // A bare client command selects the first provider.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
+    let mut mission = false;
     let mut kept = restore.as_ref().map(|item| item.options.clone());
     let mut recoverable = task_id.is_none();
     if let Some(tid) = task_id {
@@ -2012,7 +2013,7 @@ async fn run_provider(
         }
         let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
-        follow_record(&mut config, &task);
+        mission = follow_record(&mut config, &task);
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
@@ -2082,12 +2083,20 @@ async fn run_provider(
     config.auto_continue = autopilot.continue_turns;
     config.auto_followup &= autopilot.followup_turns;
     config.primer = autopilot.primer;
-    let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
+    let settings = crate::swap::settings::Reader::start(
+        &config,
+        autopilot.approvals,
+        mission,
+        vapor_os::paths::local_client_home(),
+        |name| env::var(name).ok(),
+    )
+    .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
+    let (initial, problems) = settings
+        .request()
+        .await
+        .map_err(|_| "Vapor couldn't read session settings.")?;
     for problem in problems.iter().filter(|_| handover.is_none()) {
         eprintln!("vapor: {problem}");
-    }
-    if let Some(mode) = autopilot.approvals {
-        approvals.mode = mode;
     }
     let auto_review_scope = if task_id.is_some() {
         LaunchAutoReviewScope::Task {
@@ -2099,11 +2108,15 @@ async fn run_provider(
     config.native_auto_review = resolve_native_auto_review(
         auto_review_scope,
         autopilot.approvals.is_some(),
-        approvals.mode,
+        initial.approvals.mode,
     );
-    config.approvals = approvals;
+    config.approvals = initial.approvals.clone();
+    config.settings = Some((settings, initial));
     if let Some(options) = &kept {
         crate::rex::recovery::apply(&mut config, options)?;
+        // Saved restrictions still apply when the list permits follow-ups without approvals.
+        config.auto_followup &= crate::approvals::ApprovalMode::parse(&options.permissions)
+            == Some(crate::approvals::ApprovalMode::Auto);
     }
     let resume_work = if let Some(item) = &restore {
         crate::rex::recovery::claim(&client, &mut config, item).await?
@@ -2308,40 +2321,61 @@ async fn run_provider(
         .session_access_endpoint()
         .filter(|_| std::env::var_os(crate::swap::SESSION_ID_ENV).is_none())
         .cloned();
+    let saved = crate::rex::recovery::for_registration(&config);
+    let original = config.provider;
     let outcome = tokio::task::spawn_blocking(move || {
+        use vapor_providers::session_options::WithOptions;
         let register_id = attach_task_id.clone();
-        let register = move |pid,
-                             session_id: &vapor_proto::SessionId,
-                             account_id: &AccountId,
-                             provider: ProviderKind,
-                             native: Option<&str>| {
-            let registration = if let Some(tid) = &register_id {
-                Registration::Attach(
-                    tid.clone(),
-                    AttachTaskRequest {
-                        pid,
-                        host_id: host_id.clone(),
-                        session_id: session_id.clone(),
-                        account_id: account_id.clone(),
-                        rex_block: rex_env.block.clone(),
-                        native_session_id: native.map(str::to_owned),
-                    },
-                )
-            } else {
-                Registration::Adopt(AdoptSessionRequest {
-                    native_session_id: native.map(str::to_owned),
-                    pid,
-                    host_id: host_id.clone(),
-                    session_id: session_id.clone(),
-                    account_id: account_id.clone(),
+        let register =
+            move |pid,
+                  session_id: &vapor_proto::SessionId,
+                  account_id: &AccountId,
+                  provider: ProviderKind,
+                  native: Option<&str>,
+                  launch: Option<vapor_proto::dispatch::Launched>| {
+                let options = crate::rex::recovery::launched_options(
+                    &saved,
+                    original,
                     provider,
-                    cwd: cwd.clone(),
-                    rex_session: rex_env.session.clone(),
-                    rex_block: rex_env.block.clone(),
-                })
+                    launch.as_ref(),
+                );
+                let options = Some(Box::new(options));
+                let registration = if let Some(tid) = &register_id {
+                    Registration::Attach(
+                        tid.clone(),
+                        WithOptions {
+                            options,
+                            request: vapor_proto::dispatch::Attachment {
+                                launch,
+                                request: AttachTaskRequest {
+                                    pid,
+                                    host_id: host_id.clone(),
+                                    session_id: session_id.clone(),
+                                    account_id: account_id.clone(),
+                                    rex_block: rex_env.block.clone(),
+                                    native_session_id: native.map(str::to_owned),
+                                },
+                            },
+                        },
+                    )
+                } else {
+                    Registration::Adopt(WithOptions {
+                        options,
+                        request: AdoptSessionRequest {
+                            native_session_id: native.map(str::to_owned),
+                            pid,
+                            host_id: host_id.clone(),
+                            session_id: session_id.clone(),
+                            account_id: account_id.clone(),
+                            provider,
+                            cwd: cwd.clone(),
+                            rex_session: rex_env.session.clone(),
+                            rex_block: rex_env.block.clone(),
+                        },
+                    })
+                };
+                let _ = register_tx.send(ToDaemon::Register(registration));
             };
-            let _ = register_tx.send(ToDaemon::Register(registration));
-        };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
         // Only a session a person started here by hand moves to a newer release.
@@ -2375,6 +2409,7 @@ async fn run_provider(
                         account_id,
                         *provider,
                         reopening.as_deref(),
+                        None,
                     );
                 }
                 let wait = match event {
@@ -2436,13 +2471,13 @@ async fn run_provider(
         if moves {
             runner = runner.with_release_handover(Box::new(move || carry_client.report_carry()));
         }
-        runner = runner.with_active_spawn_callback(
-            move |pid, session_id, account_id, provider, native| {
+        runner = runner.with_launch_callback(
+            move |pid, session_id, account_id, provider, native, launch| {
                 // The first registration names the wrapper. A successful Claude
                 // launch also supplies a conversation ID, and every client after
                 // the first runs with another login.
-                if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
-                    register(pid, session_id, account_id, provider, native);
+                if spawned.swap(true, Ordering::Relaxed) || native.is_some() || launch.is_some() {
+                    register(pid, session_id, account_id, provider, native, launch);
                 }
             },
         );
@@ -2489,7 +2524,7 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
 }
 
 /// What a session's record says about how Vapor runs it.
-fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) {
+fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> bool {
     let says = |facet: &str, value: bool| {
         let said = task.facets.get(facet).and_then(serde_json::Value::as_bool);
         said == Some(value)
@@ -2498,7 +2533,9 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) {
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.
-    config.auto_followup = vapor_proto::missions::mission_of(task).is_none();
+    let mission = vapor_proto::missions::mission_of(task).is_some();
+    config.auto_followup = !mission;
+    mission
 }
 
 /// The conversation a session record launched to resume another names, when it is one.

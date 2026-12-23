@@ -215,6 +215,46 @@ impl Started {
     }
 }
 
+/// What the wrapper actually started. The request stays in [`Started`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launched {
+    pub client: crate::home::Client,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub changed: bool,
+}
+
+impl Launched {
+    pub const FACET: &str = "vapor.launched";
+
+    pub fn line(&self) -> String {
+        let mut words = if self.changed {
+            "Using ".to_owned()
+        } else {
+            String::new()
+        };
+        words.push_str(self.client.name());
+        if !self.model.is_empty() {
+            words.push(' ');
+            words.push_str(&self.model);
+        }
+        if let Some(level) = self.effort {
+            words.push(' ');
+            words.push_str(level.name());
+        }
+        words
+    }
+}
+
+/// The first successful spawn can follow the wrapper's initial registration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    #[serde(flatten)]
+    pub request: crate::AttachTaskRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launched>,
+}
+
 impl crate::TaskRecord {
     /// A task row alone records an intent. A pane or a wrapper proves the launch.
     #[must_use]

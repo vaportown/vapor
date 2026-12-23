@@ -6,8 +6,84 @@
 //! to run the normal selection again, never permission to launch or type.
 
 use super::*;
+use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
+
+#[derive(Clone)]
+pub(super) struct Refusal {
+    pub(super) at: u64,
+    pub(super) until: u64,
+    pub(super) usage: Option<UsageSnapshot>,
+}
+
+fn windows(usage: &UsageSnapshot) -> impl Iterator<Item = (Option<&str>, &QuotaWindow)> {
+    let shared = usage
+        .five_hour
+        .iter()
+        .chain(&usage.weekly)
+        .map(|w| (None, w));
+    shared.chain(usage.groups.iter().flat_map(|group| {
+        group
+            .five_hour
+            .iter()
+            .chain(&group.weekly)
+            .map(move |w| (Some(group.name.as_str()), w))
+    }))
+}
+
+impl Refusal {
+    pub(super) fn after_upgrade(at: u64, until: u64) -> Self {
+        Self {
+            at,
+            until,
+            usage: None,
+        }
+    }
+
+    fn renewed(&self, account: &AccountRecord, now: u64) -> bool {
+        let Some(fresh) = &account.usage else {
+            return false;
+        };
+        if account.readiness != AccountReadiness::Ready
+            || fresh.observed_at_secs <= self.at
+            || fresh.observed_at_secs > now
+            || !windows(fresh).all(|(_, w)| {
+                w.used < BasisPoints::FULL && w.resets_at_secs.is_some_and(|end| end > now)
+            })
+        {
+            return false;
+        }
+        let mut previous = self.usage.iter().flat_map(windows).peekable();
+        if previous.peek().is_none() {
+            // Without an old meter, the start of the window itself can prove a reset.
+            return windows(fresh).any(|(_, w)| {
+                w.resets_at_secs.is_some_and(|end| {
+                    let start = end.saturating_sub(w.window_secs);
+                    start > self.at && start <= fresh.observed_at_secs
+                })
+            });
+        }
+        // A reset time can move by a minute just from rounding. A different
+        // group's reset cannot replace a meter we saw full.
+        let mut changed = false;
+        for (group, old) in previous {
+            let replaced = windows(fresh).any(|(name, new)| {
+                group == name
+                    && old.window_secs == new.window_secs
+                    && old
+                        .resets_at_secs
+                        .zip(new.resets_at_secs)
+                        .is_some_and(|(a, b)| a.abs_diff(b) > 60)
+            });
+            if old.used >= BasisPoints::FULL && !replaced {
+                return false;
+            }
+            changed |= replaced;
+        }
+        changed
+    }
+}
 
 /// The last list consulted before a lease request. The time matters if
 /// a meter resets while a replacement is still starting.
@@ -16,6 +92,16 @@ pub(super) struct Snapshot {
     pub(super) accounts: Vec<AccountRecord>,
     at: u64,
     same_client: bool,
+    models: model_cache::Lists,
+    pub(super) limited_models: Vec<String>,
+}
+
+fn reserved(login: &AccountRecord) -> bool {
+    login
+        .facets
+        .get("mission_reserve")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 impl Snapshot {
@@ -23,24 +109,60 @@ impl Snapshot {
         transport: &impl PoolTransport,
         pool: Option<&Path>,
         previous: bool,
+        home: Option<&Path>,
     ) -> Result<Self, String> {
         let at = now_secs();
         let accounts = transport.list_accounts()?;
         let same_client = pool.and_then(saved_same_client).unwrap_or(previous);
+        // Keep disk reads off the terminal thread. A picked model can rule
+        // out a login even when its shared meters have room.
+        let models = home
+            .filter(|_| accounts.iter().any(reserved))
+            .map(model_cache::Lists::read)
+            .unwrap_or_default();
         Ok(Self {
+            models,
+            limited_models: Vec::new(),
             accounts,
             at,
             same_client,
         })
     }
 
-    fn allows(
+    /// Which other logins the session may use, both for the watch and the lease.
+    fn allows_switch(&self, config: &RunnerConfig, other_client: bool) -> bool {
+        !other_client || (config.allow_cross_provider && !self.same_client)
+    }
+
+    // Use the pool reading that prompted this decision, both while watching
+    // for room and when the worker actually requests a lease.
+    fn still_limited<T: PoolTransport>(&self, runner: &PtySessionRunner<T>) -> Vec<AccountId> {
+        let mut limited = runner.limited.borrow_mut();
+        limited.retain(|id, refusal| {
+            refusal.until > self.at
+                && !self
+                    .accounts
+                    .iter()
+                    .any(|row| &row.id == id && refusal.renewed(row, self.at))
+        });
+        limited.keys().cloned().collect()
+    }
+
+    pub(super) fn restrict_replacement<T: PoolTransport>(
         &self,
-        config: &RunnerConfig,
-        current: ProviderKind,
-        candidate: ProviderKind,
+        runner: &PtySessionRunner<T>,
+        req: &mut AcquireLeaseRequest,
     ) -> bool {
-        current == candidate || (config.allow_cross_provider && !self.same_client)
+        if !self.allows_switch(&runner.config, false) {
+            return false;
+        }
+        req.allow_cross_provider &= self.allows_switch(&runner.config, true);
+        for id in self.still_limited(runner) {
+            if !req.exclude_accounts.contains(&id) {
+                req.exclude_accounts.push(id);
+            }
+        }
+        true
     }
 }
 
@@ -86,7 +208,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || req.allow_cross_provider;
         if needs_list || !initial {
             let pool = if initial { None } else { self.policy_file() };
-            match Snapshot::read(self.transport.as_ref(), pool.as_deref(), before.same_client) {
+            let home = self.config.started.as_ref().map(|(home, _)| home.as_path());
+            match Snapshot::read(
+                self.transport.as_ref(),
+                pool.as_deref(),
+                before.same_client,
+                home,
+            ) {
                 Ok(sample) => *before = sample,
                 Err(err) if needs_list => return Err(err),
                 Err(_) => {} // Only the availability check needed this list.
@@ -113,13 +241,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 soonest = Some(soonest.map_or(at, |s| s.min(at)));
             }
         };
-        for (id, until) in self.limited.borrow().iter() {
+        for (id, refusal) in self.limited.borrow().iter() {
             if id != current {
-                consider(*until);
+                consider(refusal.until);
             }
         }
         for account in before.accounts.iter().filter(|a| &a.id != current) {
-            if !before.allows(&self.config, active.provider, account.provider) {
+            if !before.allows_switch(&self.config, active.provider != account.provider) {
                 continue;
             }
             match &account.readiness {
@@ -143,6 +271,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
 pub(super) struct Watch {
     ready: Ready,
+    pub(super) reserve: bool,
+    limited_models: Vec<String>,
     next: Instant,
     pending: Option<mpsc::Receiver<Snapshot>>,
     same_client: bool,
@@ -156,8 +286,11 @@ impl Watch {
         images: bool,
         before: &Snapshot,
     ) -> Self {
+        let (ready, reserve) = eligible(runner, current, images, before, &before.limited_models);
         Self {
-            ready: eligible(runner, current, images, before),
+            ready,
+            reserve,
+            limited_models: before.limited_models.clone(),
             same_client: before.same_client,
             next: Instant::now() + interval(runner.config.pace),
             pending: None,
@@ -181,11 +314,15 @@ impl Watch {
             self.pending = None;
             self.next = now + interval(runner.config.pace);
             // A failed read must not manufacture an empty pool followed by
-            // a recovery. Keep the last successful snapshot until the next one.
+            // a recovery. Keep the last counts, but withdraw an unconfirmed offer.
+            self.reserve = false;
             return result.is_ok_and(|sample| {
                 self.same_client = sample.same_client;
                 let own = runner.own_login_returned(current, &sample.accounts, sample.at);
-                self.update(eligible(runner, current, self.images, &sample)) || own
+                let (ready, reserve) =
+                    eligible(runner, current, self.images, &sample, &self.limited_models);
+                self.reserve = reserve;
+                self.update(ready) || own
             });
         }
         if now >= self.next {
@@ -193,13 +330,17 @@ impl Watch {
             let transport = Arc::clone(&runner.transport);
             let pool = runner.policy_file();
             let previous = self.same_client;
+            let home = runner.config.started.as_ref().map(|(home, _)| home.clone());
             let (tx, rx) = mpsc::channel();
             if std::thread::Builder::new()
                 .name("vapor-availability".into())
                 .spawn(move || {
-                    if let Ok(sample) =
-                        Snapshot::read(transport.as_ref(), pool.as_deref(), previous)
-                    {
+                    if let Ok(sample) = Snapshot::read(
+                        transport.as_ref(),
+                        pool.as_deref(),
+                        previous,
+                        home.as_deref(),
+                    ) {
                         let _ = tx.send(sample);
                     }
                 })
@@ -231,29 +372,52 @@ fn eligible<T: PoolTransport + 'static>(
     current: &AccountRecord,
     images: bool,
     sample: &Snapshot,
-) -> Ready {
-    let excluded = runner.still_limited(sample.at);
-    sample
-        .accounts
-        .iter()
-        .filter(|a| {
-            a.id != current.id
-                && sample.allows(&runner.config, current.provider, a.provider)
-                && vapor_core::ranking::is_account_eligible(
-                    a,
-                    &runner.config.host_id,
-                    &excluded,
-                    images,
-                    sample.at,
-                )
-        })
-        .map(|a| {
-            (
-                a.id.clone(),
-                (a.active_sessions, a.active_frontier_sessions),
+    limited_models: &[String],
+) -> (Ready, bool) {
+    let mut excluded = sample.still_limited(runner);
+    if !limited_models.is_empty() {
+        excluded.extend(vapor_providers::claude_usage::model_capped(
+            &sample.accounts,
+            limited_models,
+            sample.at,
+        ));
+    }
+    let mut ready = Ready::new();
+    let mut reserve = false;
+    for login in &sample.accounts {
+        if login.id == current.id
+            || !sample.allows_switch(&runner.config, current.provider != login.provider)
+            || !vapor_core::ranking::is_account_eligible(
+                login,
+                &runner.config.host_id,
+                &excluded,
+                images,
+                sample.at,
             )
-        })
-        .collect()
+        {
+            continue;
+        }
+        if reserved(login) {
+            // Releasing a reserve makes a login newly available even when
+            // neither its meter nor its session count has changed.
+            if login.provider == runner.config.provider
+                && let Some(started) = runner.picked()
+                && sample
+                    .models
+                    .takes(std::iter::once(login), &started, sample.at)
+                    .is_empty()
+            {
+                continue;
+            }
+            reserve = true;
+        } else {
+            ready.insert(
+                login.id.clone(),
+                (login.active_sessions, login.active_frontier_sessions),
+            );
+        }
+    }
+    (ready, reserve)
 }
 
 #[cfg(test)]
@@ -284,6 +448,71 @@ mod tests {
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
     }
 
+    // [limit.wait] The daemon can learn of a reset before our fallback timer expires.
+    #[test]
+    fn a_new_window_wakes_the_session_and_puts_the_login_back_in_the_walk() {
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        let current = account("codex:a");
+        let mut other = account("antigravity:work");
+        other.provider = ProviderKind::Antigravity;
+        let now = 1_800_000_000;
+        let refusal = now - 120;
+        let old = now + 3_600;
+        let new = now + 18_000;
+        let reading = |at, used, reset| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(reset),
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        };
+        other.usage = Some(reading(refusal - 60, 9_900, old));
+        runner.note_limited(&other, refusal);
+        let mut watch = Watch::new(&runner, &current, false, &Snapshot::default());
+        let mut poll = |row: &AccountRecord| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Snapshot {
+                accounts: vec![row.clone()],
+                at: now,
+                same_client: false,
+                ..Default::default()
+            })
+            .unwrap();
+            watch.pending = Some(rx);
+            watch.changed(Instant::now(), &runner, &current)
+        };
+        for usage in [
+            None,
+            Some(reading(refusal, 600, new)),
+            Some(reading(now + 1, 600, new)),
+            Some(reading(now, 600, old)),
+            Some(reading(now, 600, old + 60)),
+            Some(reading(now, 10_000, new)),
+        ] {
+            other.usage = usage;
+            assert!(!poll(&other));
+        }
+        other.usage = Some(reading(now, 600, new));
+        other.readiness = AccountReadiness::Held {
+            reason: "hold".into(),
+        };
+        assert!(!poll(&other));
+        assert!(runner.limited.borrow().contains_key(&other.id));
+        other.readiness = AccountReadiness::Ready;
+        assert!(poll(&other));
+        assert!(!poll(&other));
+        assert!(runner.limited.borrow().is_empty());
+
+        // With no meter to compare, a window that began after the refusal is enough.
+        let unknown = Refusal::after_upgrade(refusal, old);
+        assert!(unknown.renewed(&other, now));
+        other.usage = Some(reading(now, 600, old));
+        assert!(!unknown.renewed(&other, now));
+    }
+
     #[test]
     fn only_a_usable_alternative_can_wake_a_parked_session() {
         let mut runner = runner();
@@ -297,10 +526,7 @@ mod tests {
         let mut signed_out = account("e");
         signed_out.readiness = AccountReadiness::SignedOut;
         let refused = account("f");
-        runner
-            .limited
-            .borrow_mut()
-            .insert(refused.id.clone(), u64::MAX);
+        runner.note_limited(&refused, now_secs());
         let pool = Snapshot {
             accounts: vec![
                 current.clone(),
@@ -312,17 +538,96 @@ mod tests {
             ],
             at: now_secs(),
             same_client: false,
+            ..Default::default()
         };
-        assert!(eligible(&runner, &current, true, &pool).is_empty());
+        assert!(eligible(&runner, &current, true, &pool, &[]).0.is_empty());
         assert_eq!(
-            eligible(&runner, &current, false, &pool),
+            eligible(&runner, &current, false, &pool, &[]).0,
             Ready::from([(AccountId("d".into()), (0, 0))])
         );
         runner.config.allow_cross_provider = true;
         assert_eq!(
-            eligible(&runner, &current, true, &pool),
+            eligible(&runner, &current, true, &pool, &[]).0,
             Ready::from([(AccountId("b".into()), (0, 0))])
         );
+    }
+
+    // [missions.reserve] [limit.wait]
+    #[test]
+    fn the_offer_tracks_usable_reserves_and_wakes_when_the_reserve_is_released() {
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        let current = account("codex:a");
+        let mut other = account("claude:b");
+        other.provider = ProviderKind::Claude;
+        other.facets.insert("mission_reserve".into(), true.into());
+        other.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints(9_500),
+                resets_at_secs: Some(18_000),
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        });
+        let mut watch = Watch::new(&runner, &current, true, &Snapshot::default());
+        let poll = |watch: &mut Watch, row: &AccountRecord, same_client| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Snapshot {
+                at: 100,
+                accounts: vec![row.clone()],
+                same_client,
+                ..Default::default()
+            })
+            .unwrap();
+            watch.pending = Some(rx);
+            watch.changed(Instant::now(), &runner, &current)
+        };
+        assert!(!poll(&mut watch, &other, true));
+        assert!(!watch.reserve);
+        other.supports_images = false;
+        assert!(!poll(&mut watch, &other, false));
+        assert!(!watch.reserve);
+        other.supports_images = true;
+        other
+            .usage
+            .as_mut()
+            .unwrap()
+            .groups
+            .push(vapor_proto::QuotaGroup {
+                name: "opus".into(),
+                models: vec!["opus".into()],
+                five_hour: None,
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints::FULL,
+                    resets_at_secs: Some(60_000),
+                    window_secs: 604_800,
+                }),
+            });
+        watch.limited_models = vec!["opus".into()];
+        assert!(!poll(&mut watch, &other, false));
+        assert!(!watch.reserve);
+        watch.limited_models = vec!["sonnet".into()];
+        assert!(!poll(&mut watch, &other, false));
+        assert!(watch.reserve);
+        other.readiness = AccountReadiness::SignedOut;
+        assert!(!poll(&mut watch, &other, false));
+        assert!(!watch.reserve);
+        other.readiness = AccountReadiness::Ready;
+        assert!(!poll(&mut watch, &other, false));
+        assert!(watch.reserve);
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        watch.pending = Some(rx);
+        assert!(!watch.changed(Instant::now(), &runner, &current));
+        assert!(!watch.reserve);
+        assert!(!poll(&mut watch, &other, false));
+        assert!(watch.reserve);
+
+        other.facets.clear();
+        assert!(poll(&mut watch, &other, false));
+        assert!(!watch.reserve);
+        assert!(!poll(&mut watch, &other, false));
     }
 
     #[test]
@@ -457,6 +762,7 @@ mod tests {
             accounts: vec![b],
             at: now_secs(),
             same_client: false,
+            ..Default::default()
         };
         let (mut park, wait) = runner.park_at_limit(&a, false, 7, &before);
         assert_eq!(wait, runner.config.pace.rewalk_unknown);
