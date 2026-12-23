@@ -609,6 +609,10 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert!(bed.log(&id, EntryKind::Result).is_empty());
     assert_eq!(bed.panes().len(), 2);
     assert_eq!(bed.worker(&id).failed, 1);
+    // The new client remembers nothing, so it hears what its work is too.
+    let again = bed.stand.world().said.last().unwrap().1.clone();
+    assert!(again.contains("Fix uploads."), "{again}");
+    assert!(again.ends_with("then carry on."), "{again}");
 
     assert!(bed.stand.world().running.remove(&worker));
     bed.stand
@@ -1719,7 +1723,7 @@ fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
 }
 
 #[test]
-fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
+fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where() {
     let bed = Bed::new();
     let app = repository(&bed);
     let id = bed.works("Uploads");
@@ -1731,6 +1735,7 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert!(said.contains(&format!("vapor/{id}/w1")), "{said}");
 
     std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    std::fs::write(copy.join(".gitignore"), "build/\n").unwrap();
     git(&copy, &["add", "-A"]);
     git(&copy, &["commit", "-qm", "Add a"]);
     bed.finish(&worker, "Done.");
@@ -1740,7 +1745,28 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert_eq!(bed.stand.world().open, [app.clone(), copy.clone()]);
     bed.wait(600);
     assert!(copy.exists(), "its work isn't merged");
+    // An earlier warning about the merge must not hide the ignored report.
+    let build = copy.join("build");
+    std::fs::create_dir(&build).unwrap();
+    let report = build.join("results.pdf");
+    std::fs::write(&report, "only copy").unwrap();
     git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    bed.wait(600);
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "only copy");
+    let notes = bed.log(&id, EntryKind::Note);
+    let kept: Vec<_> = notes
+        .iter()
+        .filter(|line| line.contains("Git ignores"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{notes:?}");
+    // Joining Git's empty prefix at the repository root gives the worker's
+    // folder a trailing slash. The directory listing used for cleanup has none.
+    let worktree: PathBuf = copy.components().collect();
+    assert!(kept[0].contains(&format!("{worktree:?}")), "{kept:?}");
+    assert!(kept[0].contains("Git ignores \"build/"), "{kept:?}");
+    std::fs::remove_file(report).unwrap();
+    std::fs::remove_dir(build).unwrap();
     bed.wait(600);
     assert!(!copy.exists());
 }

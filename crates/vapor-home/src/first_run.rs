@@ -520,6 +520,7 @@ impl Page<'_> {
     }
 
     fn summaries(&mut self, home: &Home) {
+        let first = self.lines.len();
         self.words(
             Tone::Text,
             "Should Vapor write a short summary of each part of a session?",
@@ -548,6 +549,13 @@ impl Page<'_> {
             (Act::Summaries(true), "Write summaries"),
             (Act::Summaries(false), "No"),
         ]);
+        // The two taps differ, but both answer the same question at the same price.
+        for line in &mut self.lines[first..] {
+            if !line.key.is_empty() {
+                line.key = "summaries".into();
+                line.asks = true;
+            }
+        }
     }
 
     /// Puts the highlight on this stop, or on the first row when there is nothing to press.

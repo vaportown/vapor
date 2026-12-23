@@ -230,6 +230,7 @@ proptest! {
         prop_assert!(vapor_vt::read_approval_request(provider, &screen).is_none());
     }
 
+    // [terminal.safe]
     #[test]
     fn chunk_boundary_invariance_arbitrary_raw_bytes(
         rows in 1usize..=8,

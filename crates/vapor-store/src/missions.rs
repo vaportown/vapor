@@ -1158,6 +1158,37 @@ impl VaporStore {
     }
 }
 
+/// A wrapper can poll after a pause, or after the manager moved the same
+/// words to a new pane's first prompt. Check the saved instruction in the
+/// transaction that queues or claims it.
+pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bool, String> {
+    let Some((id, _)) = key
+        .strip_prefix("mission/")
+        .and_then(|s| s.rsplit_once('/'))
+    else {
+        return Ok(false);
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1 AND status='active'",
+        &[id.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0)) else {
+        return Ok(false);
+    };
+    Ok(manager["workers"].as_array().is_some_and(|workers| {
+        workers.iter().any(|worker| {
+            worker["stage"] == "open"
+                && worker["session"] == session
+                && worker["owes"].as_bool() == Some(true)
+                && worker["tell"]["key"] == key
+                && worker["tell"]["at"].is_u64()
+        })
+    }))
+}
+
 /// The mission that a session's own record names.
 pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<String>, String> {
     let rows = conn.query_cached(

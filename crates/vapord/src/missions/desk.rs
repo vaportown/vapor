@@ -9,7 +9,7 @@
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
-use crate::home::actions::{NewSession, Settled, ended, session_id};
+use crate::home::actions::{NewSession, Settled, conversation, ended, session_id};
 use crate::home::{No, usage};
 use crate::state::DaemonState;
 use std::collections::{BTreeMap, HashSet};
@@ -633,10 +633,19 @@ impl Desk {
         session: Option<&str>,
         copy: Option<git::Copy>,
     ) -> Result<String, No> {
-        let prompt = match (&worker.say, worker.ran) {
-            (Some(say), true) => say.clone(),
-            _ => super::keep::prompt(mission, worker, copy.as_ref()),
-        };
+        let mut prompt = super::keep::prompt(mission, worker, copy.as_ref());
+        if let Some(say) = worker.say.as_ref().filter(|_| worker.ran) {
+            let task = session.and_then(|id| self.state.get_task(id));
+            prompt = if task.is_some_and(|task| conversation(&task).is_some()) {
+                say.clone()
+            } else {
+                // OpenCode begins a new conversation in each pane.
+                format!(
+                    "{prompt}\n\nYou began this before, and Vapor can't bring that conversation \
+                     back. This came after it:\n\n{say}"
+                )
+            };
+        }
         if let Some(session) = session {
             return self.hands.reopen(session, &worker.key, Some(prompt));
         }
@@ -817,32 +826,37 @@ impl Desk {
             let session = worker.and_then(|worker| worker.session.as_deref());
             let source = session.and_then(|id| self.merge_source(&db, id));
             let folder = Path::new(&managed.mission.folder);
-            if !source.as_ref().is_some_and(|s| git::tidy(folder, &kept, s)) {
-                let reason = match source {
-                    None => "Vapor couldn't verify the worker's landing.",
-                    Some(git::Merge::Local) => {
-                        "Vapor couldn't verify a clean worktree and a local merge into the mission branch."
-                    }
-                    Some(git::Merge::GitHub(_)) => {
-                        "Git couldn't confirm a clean, unlocked worktree at the commit GitHub merged."
-                    }
-                };
-                let entry = NewEntry {
-                    author: Author::Vapor,
-                    kind: EntryKind::Note,
-                    text: format!(
-                        "Vapor kept the worktree and branch for {}. {reason}",
-                        kept.worker
-                    ),
-                    session: session.map(str::to_owned),
-                    key: Some(format!(
-                        "kept/{}/{}",
-                        kept.worker,
-                        session.unwrap_or_default()
-                    )),
-                };
-                let _ = db.add_to_mission(&kept.mission, &entry, now);
-            }
+            let result = source
+                .as_ref()
+                .ok_or(git::Keep::Unverified)
+                .and_then(|source| git::tidy(folder, &kept, source));
+            let Err(why) = result else { continue };
+            let mut key = format!("kept/{}/{}", kept.worker, session.unwrap_or_default());
+            let reason = match (why, source) {
+                (git::Keep::Ignored(path), _) => {
+                    // The same worker may already have a note about an unmerged branch.
+                    key.push_str(&format!("/ignored/{path}"));
+                    format!("Git ignores {path:?}. It may contain work you need.")
+                }
+                (_, None) => "Vapor couldn't verify the worker's landing.".into(),
+                (_, Some(git::Merge::Local)) => {
+                    "Vapor couldn't verify a clean worktree and a local merge into the mission branch.".into()
+                }
+                (_, Some(git::Merge::GitHub(_))) => {
+                    "Git couldn't confirm a clean, unlocked worktree at the commit GitHub merged.".into()
+                }
+            };
+            let entry = NewEntry {
+                author: Author::Vapor,
+                kind: EntryKind::Note,
+                text: format!(
+                    "Vapor kept the worktree and branch for {}. {reason} The worktree is at {:?}.",
+                    kept.worker, kept.at
+                ),
+                session: session.map(str::to_owned),
+                key: Some(key),
+            };
+            let _ = db.add_to_mission(&kept.mission, &entry, now);
         }
     }
 
