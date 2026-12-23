@@ -410,6 +410,39 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
     out.into_iter().collect()
 }
 
+/// The `harness.limit.reset` event for a usage window that reset, timed when the
+/// daemon saw it. A limit reached or a mark with no window maps to nothing: the
+/// wrapper's report records `harness.limit.reached`.
+///
+/// The data holds the provider, the window and its model group, use before and
+/// after in basis points, the scheduled and observed times, and how early.
+pub fn limit_reset(mark: &HarnessQuotaMark) -> Option<Draft> {
+    if mark.kind != QuotaMarkKind::Reset {
+        return None;
+    }
+    let window = mark.window?;
+    let (subject, refs) = harness_target(&mark.account_id.0)?;
+    draft(
+        "harness.limit.reset",
+        Some(subject),
+        refs,
+        Some(Timestamp::from_secs(mark.observed_at_secs)),
+        json!({
+            "provider": mark.provider.as_str(),
+            "window": window.as_str(),
+            "group": mark.group,
+            "used_before_bp": mark.used_before.map(|b| b.0),
+            "used_after_bp": mark.used_after.map(|b| b.0),
+            "scheduled_reset_at": mark.scheduled_reset_at_secs,
+            "observed_at": mark.observed_at_secs,
+            "previous_observed_at": mark.previous_observed_at_secs,
+            "early": mark.early_by_secs.is_some(),
+            "early_by_secs": mark.early_by_secs,
+            "cause": mark.cause.map(|c| c.as_str()),
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
