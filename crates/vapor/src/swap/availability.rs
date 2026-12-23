@@ -167,6 +167,20 @@ impl Snapshot {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
+    /// Whether this login is left to the person. Nobody presses Enter for a mission's worker, so
+    /// it costs money only where no other login could take it, not even a full one.
+    pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
+        let could = |other: &&AccountRecord| {
+            let pin = other.pinned_host.as_ref();
+            pin.is_none_or(|pin| pin == &config.host_id)
+                && (other.provider == config.provider
+                    || config.allow_cross_provider && !self.same_client)
+        };
+        config.worker
+            && ranking::per_token(login)
+            && !self.accounts.iter().filter(could).all(ranking::per_token)
+    }
+
     // Use the pool reading that prompted this decision, both while watching
     // for room and when the worker actually requests a lease.
     pub(super) fn still_limited<T: PoolTransport>(
@@ -225,6 +239,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let needs_list = !initial
             || opens
             || self.config.first_login.is_some()
+            || self.config.worker
             || self.config.started.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
@@ -460,6 +475,35 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
         config.allow_cross_provider = false;
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
+    }
+
+    // [missions.wait]
+    #[test]
+    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+        let now = 1_800_000_000;
+        let mut full = account("codex:full");
+        full.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 300_000),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        let sample = Snapshot {
+            accounts: vec![full.clone(), account("codex:paid")],
+            at: now,
+            ..Default::default()
+        };
+        let mut runner = runner();
+        let goes = |runner: &PtySessionRunner<LocalPoolStore>| {
+            let watch = Watch::new(runner, &full, false, &sample);
+            matches!(watch.answer.step, Step::Move(_))
+        };
+        assert!(goes(&runner));
+        runner.config.worker = true;
+        assert!(!goes(&runner));
     }
 
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.

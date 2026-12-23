@@ -116,6 +116,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     model = Some(named.clone());
                 }
                 let mut login = describe(row, model.as_deref(), now);
+                login.per_token = pool.person_only(&self.config, row);
                 if login.id == *own {
                     if login.door != Door::Shut || own_door == Door::Open {
                         login.door = own_door;

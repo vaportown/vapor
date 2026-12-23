@@ -517,6 +517,8 @@ pub struct RunnerConfig {
     /// Start on this login, and never on another one in its place. Later swaps follow the
     /// usual policy.
     pub first_login: Option<AccountId>,
+    /// A worker of a mission. It leaves a login that is billed per token to the person.
+    pub worker: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -600,6 +602,7 @@ impl RunnerConfig {
             allow_cross_provider: true,
             pin_initial_provider: false,
             first_login: None,
+            worker: false,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -4344,6 +4347,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
+                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
+                // it sends the person's next message. Until then only the client has that one.
+                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
+                    && active.provider == ProviderKind::Codex
+                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)
@@ -7509,6 +7517,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 request.allow_cross_provider =
                     logins.any(|login| login.id == to && login.provider != req.provider);
                 own = Some(to);
+            } else {
+                // A worker starts on such a login by its name, and opens again on its own.
+                let not_for_it = before.accounts.iter().filter(|login| {
+                    own_login.as_ref() != Some(&login.id) && before.person_only(&self.config, login)
+                });
+                let not_for_it = not_for_it.map(|login| login.id.clone());
+                request.exclude_accounts.extend(not_for_it);
             }
             // The lease has to be for this login.
             if let Some(own) = &own {
@@ -9140,6 +9155,10 @@ impl BeforeSwap {
         }
 
         let check_view = ScreenView::read(active);
+        let is_dialog = matches!(
+            check_view.classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+        );
         let failed_exit = !caught_up
             && replacement_ready
             // A launch argument cannot prove the client recorded the request.
@@ -9150,21 +9169,9 @@ impl BeforeSwap {
             && (active.native_progress == self.progress
                 || active.limit_menu_outlasted_background(check_view.classification))
             && match evidence.failure_id {
-                None => {
-                    let is_dialog = matches!(
-                        check_view.classification,
-                        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
-                    );
-                    is_limit_state(check_view.classification).is_some()
-                        && router.can_leave_limit(active.provider)
-                        && (active.provider != ProviderKind::Antigravity
-                            || (self.agy_id.is_some()
-                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
-                        && is_codex_warning(check_view.classification) == evidence.warning
-                        && active.limit_activity_allows(check_view.classification)
-                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
-                }
-                Some(_) => {
+                // On a busy computer Claude's menu can come seconds after its refusal, when the
+                // record has named that and the next client starts. It is the same limit.
+                Some(_) if !is_dialog => {
                     active.native_dialog_progress == self.dialog_progress
                         && active.transcript_limit_frame()
                         && transcript_confirmed
@@ -9177,6 +9184,16 @@ impl BeforeSwap {
                         && check_view.approval.is_none()
                         && !shows_draft(to_vt_provider(active.provider), &active.screen)
                         && !router.has_draft()
+                }
+                _ => {
+                    is_limit_state(check_view.classification).is_some()
+                        && router.can_leave_limit(active.provider)
+                        && (active.provider != ProviderKind::Antigravity
+                            || (self.agy_id.is_some()
+                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
+                        && is_codex_warning(check_view.classification) == evidence.warning
+                        && active.limit_activity_allows(check_view.classification)
+                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
                 }
             };
         let mut agy_writer_appeared = false;
@@ -11038,6 +11055,7 @@ mod tests {
     mod replies;
     mod second_look;
     mod wish;
+    mod worker;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
