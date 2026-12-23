@@ -26,7 +26,7 @@ use vapor_proto::TaskRecord;
 use vapor_proto::home::{self as wire, Answer, Given, HomeReply, Need, NeedKind, Refusal};
 use vapor_proto::missions::mission_of;
 use vapor_store::VaporStore;
-use vapor_store::notifications::{ListQuery, NotificationRow, Step};
+use vapor_store::notifications::{NotificationRow, Step};
 
 /// The answer that opens a text field. The screen knows this name too.
 const OTHER: &str = "other";
@@ -42,22 +42,19 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     let Ok(db) = state.vapor_store() else {
         return Vec::new();
     };
-    let mut rows = open(&db);
-    rows.sort_by_key(|row| {
-        let postponed = row.life.snoozed_until;
-        (postponed, !stops_an_agent(&row.content), row.life.opened)
-    });
-    let needs = rows.iter().filter_map(|row| need(state, &db, row));
-    needs.collect()
-}
-
-fn open(db: &VaporStore) -> Vec<NotificationRow> {
-    let query = ListQuery {
-        needs_person: true,
-        limit: 1000,
-        ..ListQuery::default()
+    let mut rows = db.needs_you().unwrap_or_default();
+    let priority = |row: &NotificationRow| {
+        (
+            row.life.snoozed_until,
+            !stops_an_agent(&row.content),
+            row.life.opened,
+        )
     };
-    db.notifications(&query).unwrap_or_default()
+    // Keep ties in the same order across reads, even when the clock stands still.
+    rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
+    rows.into_iter()
+        .filter_map(|row| need(state, &db, &row))
+        .collect()
 }
 
 /// An error stops one too. Work to look at can wait.
@@ -253,10 +250,10 @@ pub(crate) async fn answer(
     let row = find(state, need.clone()).await?;
     let Some(session) = prompt(&row) else {
         let step = move |_: &VaporStore, row: &NotificationRow| {
-            let request = row.content.request.as_ref()?;
-            Some(Step::Answer {
+            let request = row.content.request.as_ref().ok_or_else(changed)?;
+            Ok(Step::Answer {
                 given: given(request, answer),
-                seen: Some(Timestamp::from_millis(seen.parse().ok()?)),
+                seen: Some(Timestamp::from_millis(seen.parse().map_err(|_| changed())?)),
             })
         };
         return take(state, row, step).await;
@@ -290,11 +287,10 @@ pub(crate) async fn answer(
 pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
     let row = find(state, need).await?;
     let step = |db: &VaporStore, _: &NotificationRow| {
-        let rows = open(db);
-        let last = rows.iter().filter_map(|row| row.life.snoozed_until).max();
+        let last = db.last_snooze().map_err(|_| failed())?;
         let next = last.map_or(0, |last| last.millis() + 1);
         let until = next.max(now().millis() + MAX_SNOOZE_MS / 2);
-        Some(Step::Snooze(Timestamp::from_millis(until)))
+        Ok(Step::Snooze(Timestamp::from_millis(until)))
     };
     take(state, row, step).await
 }
@@ -316,12 +312,12 @@ async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> 
 async fn take(
     state: &DaemonState,
     row: NotificationRow,
-    step: impl FnOnce(&VaporStore, &NotificationRow) -> Option<Step> + Send + 'static,
+    step: impl FnOnce(&VaporStore, &NotificationRow) -> Result<Step, No> + Send + 'static,
 ) -> Reply {
     let state = state.clone();
     let done = crate::blocking::run(move || {
         let db = state.vapor_store().map_err(|_| failed())?;
-        let step = step(&db, &row).ok_or_else(changed)?;
+        let step = step(&db, &row)?;
         match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
             Ok(Some(_)) => Ok(HomeReply::Done),
             Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),
