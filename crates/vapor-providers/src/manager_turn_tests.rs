@@ -490,6 +490,7 @@ fn said(provider: ProviderKind, message: &str) -> Vec<String> {
     frames.iter().map(Value::to_string).collect()
 }
 
+// [missions.any-client]
 #[test]
 fn every_client_can_answer() {
     for provider in CLIENTS {
