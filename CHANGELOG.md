@@ -28,6 +28,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 ### Fixed
 
+- Vapor's service could stop answering for good while it answered a client's question about a folder. It doesn't any more.
 - When Claude Code reports a dialog, a limit, or the end of its turn and Vapor sees nothing of it, Vapor has it draw its screen again.
 - A session could stand at its limit beside a login with room, because Claude Code drew a line in the moment of the switch, or because one start failed. Vapor tries again, and the pane names the login.
 - Claude Code passes over a key that comes right after it opens a menu, so the menu could stay open until you came. Vapor waits until the menu takes keys, and presses again if it has to.
