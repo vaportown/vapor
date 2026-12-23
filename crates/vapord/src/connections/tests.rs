@@ -111,8 +111,8 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     // Possession of the person's token cannot authorize a wrapped process, or an
     // unidentified peer while a wrapper is running.
     for peer in [inside, Peer::Unknown] {
-        let tasks = json!({"host_id":state.host_id().0,"tasks":[{"task_id":"focus","session_id":"wrapper-1"}]});
-        let (status, _) = post(&state, "/v1/history/session-summaries", peer, tasks).await;
+        let session = json!({"session_id": "claude:000000000000000000000001"});
+        let (status, _) = post(&state, "/v1/history/forget", peer, session).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
     let start = json!({"prompt":"hello","route":{"choice":"auto","ultra":false}});
