@@ -4638,6 +4638,7 @@ impl DaemonState {
         if settled.is_empty() {
             return Ok(0);
         }
+        crate::reports_v2::end_limits(self, ended_sessions, now).await;
         let count = settled.len();
         for event in settled {
             match event {
