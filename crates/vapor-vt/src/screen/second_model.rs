@@ -435,7 +435,7 @@ impl Second {
             self.joins = false;
         }
         match control {
-            Control::Text(text, width) => self.text(*text, *width),
+            Control::Text(text, width) => self.text(text, *width),
             Control::Byte(b'\r') => (self.col, self.full) = (0, false),
             Control::Byte(b'\n') | Control::Escape(b'D') => self.down(),
             Control::Byte(b'\t') => self.tab(),

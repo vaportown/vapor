@@ -1161,6 +1161,8 @@ impl VtScreen {
         } else {
             self.cursor_col = self.cols - columns;
             self.wrap_pending = false;
+            // One terminal leaves a wide character out here, and its cursor stays.
+            self.drift += usize::from(columns > 1);
         }
     }
 
@@ -1723,7 +1725,7 @@ mod tests {
             // The cursor stays unsure wherever it moves to from there.
             ("\x1b[2;1H🫩ab\x1b[A\x1b[2DX", BOTH),
             ("\x1b[2;1H🫩ab\x1b[A\x08\x08X", BOTH),
-            ("🫩\n\t\x1b[5DX", BOTH),
+            ("🫩\n\t\x1b[9DX", BOTH),
             ("🫩xy\x1b[3D\x1b[K", TOP),
             ("🫩xy\x1b[3D\x1b[J", TOP),
             ("🫩\x1b7\r\x1b[K\x1b8X", TOP),
