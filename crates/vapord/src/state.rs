@@ -6147,7 +6147,7 @@ impl DaemonState {
             .cloned()
             .collect();
         let targets = BTreeSet::from([account.id.clone()]);
-        let (readings, _) = crate::probe::probe_observations(
+        let pass = crate::probe::probe_observations(
             &accounts,
             &self.effective_home_dir(),
             Self::now_secs(),
@@ -6160,7 +6160,7 @@ impl DaemonState {
             },
         )
         .await;
-        readings
+        pass.observations
             .into_iter()
             .find(|reading| reading.native && reading.identity.is_some())?
             .account
