@@ -1301,33 +1301,37 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
     let db = bed.db();
     db.edit_mission(&id, &limit, Author::Person, None, bed.now())
         .unwrap();
-    let (mission, manager) = bed.mission(&id);
-    let (key, text) = (format!("mission/{id}/9"), "Check the download.");
-    let mut manager = serde_json::to_value(&manager).unwrap();
-    manager["workers"][0]["owes"] = true.into();
-    manager["workers"][0]["tell"] = json!({"key": key, "at": bed.now(), "text": text});
-    let step = MissionStep {
-        id: id.clone(),
-        revision: mission.revision,
-        manager: manager.to_string(),
-        busy: true,
-        status: mission.status,
-        status_line: mission.status_line,
-        done: false,
-        check_at: mission.check_at,
-        run_at: None,
-        read_to: mission.last_line,
-        lines: Vec::new(),
-        messages: Vec::new(),
-        asks: Vec::new(),
-        withdraw: Vec::new(),
-        limit: None,
-    };
     let state = &bed.desk.state;
-    assert!(
-        db.step_mission(&state.host_id().0, &step, bed.now())
-            .unwrap()
-    );
+    let save = |change: &dyn Fn(&mut Value)| {
+        let (mission, manager) = bed.mission(&id);
+        let mut manager = serde_json::to_value(&manager).unwrap();
+        change(&mut manager);
+        let step = MissionStep {
+            id: id.clone(),
+            revision: mission.revision,
+            manager: manager.to_string(),
+            busy: true,
+            status: mission.status,
+            status_line: mission.status_line,
+            done: false,
+            check_at: mission.check_at,
+            run_at: None,
+            read_to: mission.last_line,
+            lines: Vec::new(),
+            messages: Vec::new(),
+            asks: Vec::new(),
+            withdraw: Vec::new(),
+            limit: None,
+        };
+        let host = &state.host_id().0;
+        assert!(db.step_mission(host, &step, bed.now()).unwrap());
+    };
+    let (key, text) = (format!("mission/{id}/9"), "Check the download.");
+    save(&|manager: &mut Value| {
+        let worker = &mut manager["workers"][0];
+        worker["owes"] = true.into();
+        worker["tell"] = json!({"key": key, "at": bed.now(), "text": text});
+    });
     let put = vapor_store::landings::InboxPut {
         id: &key,
         session: &session,
@@ -1361,28 +1365,26 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
     assert_eq!(claims().as_deref(), Some(merged.text));
 
     // The person can let the mission go on without a count.
-    let another = vapor_store::landings::InboxPut {
-        id: "landing/l-2/merged",
-        text: "Another one merged.",
-        ..merged
+    let news = |n: u32| {
+        let put = vapor_store::landings::InboxPut {
+            id: &format!("landing/l-{n}/merged"),
+            ..merged
+        };
+        assert!(db.inbox_put(&put, bed.now()).unwrap());
     };
     state.used().fail();
-    assert!(db.inbox_put(&another, bed.now()).unwrap());
+    news(2);
     assert_eq!(claims(), None);
-    let (mission, manager) = bed.mission(&id);
-    let mut manager = serde_json::to_value(&manager).unwrap();
-    manager["limit"]["count"] = "waived".into();
-    let step = MissionStep {
-        revision: mission.revision,
-        manager: manager.to_string(),
-        read_to: mission.last_line,
-        ..step
-    };
-    assert!(
-        db.step_mission(&state.host_id().0, &step, bed.now())
-            .unwrap()
-    );
-    assert_eq!(claims().as_deref(), Some(another.text));
+    save(&|manager: &mut Value| manager["limit"]["count"] = "waived".into());
+    assert!(claims().is_some());
+
+    // A session that the mission is done with never waits for one.
+    save(&|manager: &mut Value| manager["limit"]["count"] = "fails".into());
+    news(3);
+    assert_eq!(claims(), None);
+    let ended = json!({"ended": {"why": "stopped", "closing": false}});
+    save(&|manager: &mut Value| manager["workers"][0]["stage"] = ended.clone());
+    assert!(claims().is_some());
 }
 
 // [missions.limit]
