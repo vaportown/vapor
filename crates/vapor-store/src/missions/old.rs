@@ -927,32 +927,7 @@ fn review(
     body: String,
     now: Secs,
 ) -> Result<(), String> {
-    let content = Content {
-        need: Need::Review,
-        origin: Origin {
-            how: How::Declared,
-            signal: "upgrade".into(),
-        },
-        urgency: Urgency::Active,
-        title,
-        body: Some(body),
-        detail: None,
-        request: Some(Request {
-            answer: None,
-            actions: vec![RequestAction {
-                id: "dismiss".into(),
-                label: "Dismiss".into(),
-                surfaces: Vec::new(),
-            }],
-            answer_path: AnswerPath::Mailbox,
-            expires: None,
-        }),
-        group: None,
-        refs: Refs::default(),
-    };
-    content.check()?;
-    let id = notifications::fresh_id()?;
-    notifications::open_in(conn, &by_vapor(host, now), &id, key, content).map(drop)
+    mission_review(conn, host, key, title, body, now, None)
 }
 
 /// Writes each Forum thread that a result names to a file. Returns the log lines that link
@@ -1049,17 +1024,6 @@ fn report(conn: &SqliteConn, folder: &Path, thread: &str) -> Result<Option<Strin
 fn safe(id: &str) -> String {
     let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     id.chars().filter(plain).collect()
-}
-
-/// The text as a title: one line, and not too long.
-fn one_line(text: &str) -> String {
-    let words: Vec<_> = text
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|word| !word.is_empty())
-        .collect();
-    let line = words.join(" ");
-    let end = line.char_indices().nth(vapor_notify::record::MAX_TITLE);
-    end.map_or(line.clone(), |(end, _)| line[..end].into())
 }
 
 #[cfg(test)]

@@ -48,6 +48,43 @@ pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
     Client::ALL.into_iter().filter_map(row).collect()
 }
 
+pub(super) struct Reset {
+    pub login: AccountId,
+    pub family: Family,
+    pub at: Secs,
+    pub known: bool,
+}
+
+/// The board combines logins, but a waiting session may be tied to just one.
+/// Keep the login with each offer and read its meters once for all waiting sessions.
+pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
+    let shelf = Shelf::read(state);
+    let mut offers = Vec::new();
+    for login in &shelf.logins {
+        let client = model_cache::client(login.provider);
+        for family in Family::ALL {
+            if family.client() != client || shelf.lists.offer(&login.id, family).is_none() {
+                continue;
+            }
+            let (at, known) = match shelf.room(login, family) {
+                Room::Ready => (0, false),
+                Room::UsedUp { until: Some(at) } => (at, true),
+                Room::UsedUp { until: None } if limit_is_a_guess(login, shelf.now) => {
+                    (lifts_at(&login.readiness).unwrap_or_default(), false)
+                }
+                Room::UsedUp { until: None } | Room::NoLogin => continue,
+            };
+            offers.push(Reset {
+                login: login.id.clone(),
+                family,
+                at,
+                known,
+            });
+        }
+    }
+    offers
+}
+
 /// Whether some login can start this model at once. If none can, the words say why, and
 /// nothing else starts in its place.
 pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {

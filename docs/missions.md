@@ -42,6 +42,7 @@ When you allow or deny a permission request, Vapor logs your choice. The choice 
 - When no login has room, nothing starts. The mission shows when the first one resets and goes on then.
 - After three failed manager turns in a row, you can choose **Try again now** or **Pause the mission** in **Needs you**. If you leave the question open, the workers carry on, and the manager tries again after an hour.
 - After a restart of Vapor, Rex, or the computer, the mission goes on from its log. Sessions that went away with Rex open again.
+- If Vapor can't read a mission's saved records, the list shows why. Open workers keep their folders. Vapor checks again on each pass and alerts you in **Needs you** after ten minutes. When it can read the records again, the alert clears and the mission follows its previous schedule. A mission you paused stays paused.
 - If Vapor can't read missions from a previous version, managers and new workers wait. Open sessions stay open. Vapor retries after a minute. After two failures, **Needs you** shows one notice until the import succeeds or you dismiss it.
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
