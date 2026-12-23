@@ -55,15 +55,17 @@ pub(super) fn nothing_else_decides(
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
-    /// `--continue` means the last conversation in this folder, whichever login has it. What it
-    /// ran with is known by its ID.
+    /// `--continue` means the last conversation in this folder, whichever login has it, unless
+    /// the person chose one. What it ran with is known by its ID.
     pub(super) fn name_what_continues(&mut self) {
         if self.config.provider != ProviderKind::Claude || self.opens().is_some() {
             return;
         }
+        let only = self.only_login();
         let logins = self.accounts_for_launch().unwrap_or_default();
         let logins = logins.iter().filter(|a| a.provider == ProviderKind::Claude);
         let folders: Vec<_> = logins
+            .filter(|login| only.as_ref().is_none_or(|only| *only == login.id))
             .filter_map(|login| super::provider_config_dir(login, ProviderKind::Claude))
             .collect();
         let config = &mut self.config;

@@ -702,7 +702,8 @@ say COMMAND
     println!("{}", out.text());
 }
 
-/// `--continue` opens the last conversation of the folder as it ran, whichever login has it.
+/// `--continue` opens the last conversation of the folder as it ran, whichever login has it. If
+/// the person chose a login, it is the last one there.
 #[test]
 fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
     use ProviderKind::Claude;
@@ -710,13 +711,11 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();
     let [one, two] = ["one", "two"].map(|name| login(dir.path(), Claude, name));
-    let store = LocalPoolStore::in_memory();
     let older = "01a29d9f-6a00-7222-8333-000000000000";
     for (login, id, age, effort, ultra) in [
         (&one, older, 60, "medium", "ultra_effort_exit"),
         (&two, CONVERSATION, 0, "max", "ultra_effort_enter"),
     ] {
-        store.upsert_account(login.clone()).unwrap();
         let folder = Path::new(login.config_dir.as_deref().unwrap());
         let path = claude::conversation_path(folder, cwd, id);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -735,14 +734,26 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
         file.set_modified(SystemTime::now() - Duration::from_secs(age))
             .unwrap();
     }
-    let mut config = RunnerConfig::new(Claude, cwd);
-    config.primer = false;
-    config.extra_args = words("--continue");
-    let mut runner = PtySessionRunner::new(config, store);
-    runner.name_what_continues();
-    runner.remember_what_it_resumes();
-    let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
-    assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");
-    let resumes = ["--resume", CONVERSATION];
-    assert!(argv.windows(2).any(|two| two == resumes), "{argv:?}");
+    for (chosen, id, runs) in [
+        (None, CONVERSATION, "claude-opus-5-6 max with ultracode"),
+        (Some(&one), older, "claude-opus-5-6 medium"),
+    ] {
+        let store = LocalPoolStore::in_memory();
+        for login in [&one, &two] {
+            store.upsert_account(login.clone()).unwrap();
+        }
+        let mut config = RunnerConfig::new(Claude, cwd);
+        config.primer = false;
+        config.extra_args = words("--continue");
+        config.first_login = chosen.map(|login| login.id.clone());
+        let mut runner = PtySessionRunner::new(config, store);
+        runner.name_what_continues();
+        runner.remember_what_it_resumes();
+        let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
+        assert!(given(Claude, &argv).starts_with(runs), "{argv:?}");
+        assert!(
+            argv.windows(2).any(|two| two == ["--resume", id]),
+            "{argv:?}"
+        );
+    }
 }

@@ -2130,7 +2130,8 @@ async fn run_provider(
             None => config.initial_prompt = Some(task.prompt),
         }
     } else if restore.is_none() && handover.is_none() {
-        config.first_login = separate_login_in_shell(&client, provider).await;
+        let shown = vapor_providers::model_cache::client(provider);
+        config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
     }
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
@@ -2614,40 +2615,6 @@ async fn run_provider(
     Ok(outcome?.exit_code)
 }
 
-/// The folder that the person's shell names for a client. In a session that Vapor started,
-/// the variable names the folder of that session's login.
-fn folder_in_shell(client: ProviderKind) -> Option<PathBuf> {
-    match client {
-        ProviderKind::Claude => vapor_providers::claude_auth::inherited_profile(),
-        ProviderKind::Codex if env::var_os("VAPOR_ACCOUNT_ID").is_none() => {
-            env::var_os("CODEX_HOME")
-                .filter(|folder| !folder.is_empty())
-                .map(PathBuf::from)
-        }
-        ProviderKind::Codex | ProviderKind::Antigravity => None,
-    }
-}
-
-/// The separate login whose folder the person's shell names, as in
-/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`. No session goes there by itself, and the
-/// person just said so. Among the others Vapor picks, whatever the shell names.
-async fn separate_login_in_shell(
-    client: &VaporClient,
-    provider: ProviderKind,
-) -> Option<AccountId> {
-    use vapor_providers::{claude_auth::same_folder, sharing};
-
-    let folder = folder_in_shell(provider)?;
-    let home = vapor_os::paths::local_client_home()?;
-    let logins = client.snapshot().await.ok()?.accounts;
-    let its = |login: &&AccountRecord| {
-        login.provider == provider
-            && login.is_separate()
-            && sharing::folder(login, &home).is_some_and(|own| same_folder(&own, &folder))
-    };
-    logins.iter().find(its).map(|login| login.id.clone())
-}
-
 /// The picked model, while the session still runs the client it was picked for. After
 /// a move to another client no login there offers it, and none could be leased.
 fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::Started> {
@@ -3072,40 +3039,6 @@ mod tests {
         assert_eq!(first(serde_json::json!({})), None);
         let named = serde_json::json!({ vapor_proto::FIRST_LOGIN: "claude:b" });
         assert_eq!(first(named).as_deref(), Some("claude:b"));
-    }
-
-    #[test]
-    fn a_shell_that_names_the_folder_of_a_separate_login_means_that_login() {
-        use crate::onboarding::stand_in::alone_in_shell;
-        use vapor_proto::Sharing;
-
-        let shell = [("CLAUDE_CONFIG_DIR", "work"), ("CODEX_HOME", "team")];
-        alone_in_shell(&shell, |home| async move {
-            let client = VaporClient::new("http://127.0.0.1:1", Some(home.store())).unwrap();
-            for (provider, id, folder) in [
-                (ProviderKind::Claude, "claude:work", "work"),
-                (ProviderKind::Codex, "codex:team", "team"),
-            ] {
-                let folder = home.0.join(folder);
-                fs::create_dir(&folder).unwrap();
-                let named = async || separate_login_in_shell(&client, provider).await;
-                assert_eq!(named().await, None, "Vapor has no such login");
-
-                let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
-                    "id": id, "provider": provider, "label": id, "config_dir": folder,
-                    "readiness": "ready", "supports_images": true,
-                    "active_sessions": 0, "active_frontier_sessions": 0,
-                }))
-                .unwrap();
-                home.store().upsert_account(login.clone()).unwrap();
-                assert_eq!(named().await, None, "Vapor picks among the shared ones");
-
-                home.store().remove_account(&login.id, false).unwrap();
-                login.set_sharing(Sharing::Separate);
-                home.store().upsert_account(login).unwrap();
-                assert_eq!(named().await, Some(AccountId(id.into())));
-            }
-        });
     }
 
     #[test]
