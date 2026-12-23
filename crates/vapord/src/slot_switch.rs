@@ -377,14 +377,8 @@ impl DaemonState {
     /// Only after the pool has accepted both rows. A display name, status
     /// line, or registration could contain the person's address.
     pub(crate) fn record_outside_sign_in(&self, from: &AccountId, to: &AccountId) {
-        fn public_id(id: &AccountId) -> &str {
-            if id.0.contains('@') {
-                "[redacted]"
-            } else {
-                &id.0
-            }
-        }
-        let Some((subject, refs)) = vapor_events::map::harness_target(public_id(to)) else {
+        use crate::probe::log_id;
+        let Some((subject, refs)) = vapor_events::map::harness_target(log_id(to)) else {
             return;
         };
         let draft = vapor_events::Draft {
@@ -396,8 +390,8 @@ impl DaemonState {
                 "by": "person",
                 "outside_vapor": true,
                 "provider": ProviderKind::Antigravity.as_str(),
-                "from_harness": public_id(from),
-                "to_harness": public_id(to),
+                "from_harness": log_id(from),
+                "to_harness": log_id(to),
             }),
         };
         crate::events_v2::append_drafts(
@@ -1892,10 +1886,14 @@ exec "${0%/*}/agy" "$@"
                 .find(|line| line.contains("no new usage reading for antigravity:one:"))
                 .unwrap();
             assert!(line.contains("another Google account is signed in"));
-            assert!(!line.contains('@'));
+            assert!(log.contains("no new usage reading for [redacted]: no answer"));
+            assert!(!log.contains('@'));
             return;
         }
         let (state, first, second) = switch_fixture(home).await;
+        let named = AccountId("antigravity:alex@example.com".into());
+        let silent = BTreeMap::from([(named, "no answer".to_owned())]);
+        state.usage_trouble().note(silent, None);
         let parked = state.account(&second).await.unwrap();
         let mut expected = state.account(&first).await.unwrap();
         expected.usage = None;

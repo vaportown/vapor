@@ -3467,13 +3467,10 @@ impl DaemonState {
         }
         if let Some(active) = active {
             if self.has_unmatched_login() {
-                if !active.id.0.contains('@') {
-                    // Trouble::note logs both the ID and the message.
-                    pass.trouble.insert(
-                        active.id.clone(),
-                        crate::slot_switch::UNMATCHED_LOGIN.into(),
-                    );
-                }
+                pass.trouble.insert(
+                    active.id.clone(),
+                    crate::slot_switch::UNMATCHED_LOGIN.into(),
+                );
             } else if let Some(why) = native_trouble
                 && Some(self.inner.runtime.native_login.read().await.generation) == generation
             {
