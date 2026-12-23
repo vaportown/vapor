@@ -108,6 +108,28 @@ impl CsiAccumulator {
     }
 }
 
+/// The name of a control that this model doesn't know, such as `CSI ?6h`. Of its parameters it
+/// has only the number of a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadControl {
+    mark: Option<u8>,
+    mode: Option<u16>,
+    last: u8,
+}
+
+impl std::fmt::Display for UnreadControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CSI ")?;
+        if let Some(mark) = self.mark {
+            write!(f, "{}", char::from(mark))?;
+        }
+        if let Some(mode) = self.mode {
+            write!(f, "{mode}")?;
+        }
+        write!(f, "{}", char::from(self.last))
+    }
+}
+
 /// The second cell of a wide character. No program can draw this one.
 const WIDE_END: char = '\0';
 
@@ -158,6 +180,8 @@ pub struct VtScreen {
     cursor_col: usize,
     /// Controls that move the cursor or the rows and that this model doesn't know.
     unread_moves: u64,
+    /// The last one of them.
+    unread_control: Option<UnreadControl>,
     wrap_pending: bool,
     /// How many columns away from `cursor_col` a terminal can have its cursor. It starts anew
     /// where the program names a column.
@@ -214,6 +238,7 @@ impl VtScreen {
             cursor_row: 0,
             cursor_col: 0,
             unread_moves: 0,
+            unread_control: None,
             wrap_pending: false,
             drift: 0,
             lost: false,
@@ -317,6 +342,12 @@ impl VtScreen {
     #[must_use]
     pub const fn unread_moves(&self) -> u64 {
         self.unread_moves
+    }
+
+    /// The last of the controls that [`Self::unread_moves`] counts.
+    #[must_use]
+    pub const fn unread_control(&self) -> Option<UnreadControl> {
+        self.unread_control
     }
 
     /// Whether the child has changed the visible screen since the terminal's width last
@@ -794,7 +825,18 @@ impl VtScreen {
     /// like or how keys arrive. The others can move or erase something.
     fn note_unread(&mut self, final_byte: u8) {
         let quiet = matches!(final_byte, b'W' | b'c' | b'g'..=b'i' | b'l'..=b'n' | b'p'..=b'u');
-        self.unread_moves += u64::from(!quiet);
+        if !quiet {
+            self.count_unread(None, final_byte);
+        }
+    }
+
+    fn count_unread(&mut self, mode: Option<u16>, last: u8) {
+        self.unread_moves += 1;
+        self.unread_control = Some(UnreadControl {
+            mark: self.csi.private_prefix,
+            mode,
+            last,
+        });
     }
 
     fn set_private_mode(&mut self, mode: u16, on: bool) {
@@ -827,8 +869,8 @@ impl VtScreen {
             2026 => self.synchronized_since = None,
             // The first one sends the cursor home and counts rows from the margin. The others
             // clear the screen for another width, and give columns margins.
-            6 => self.unread_moves += 1,
-            3 | 69 if on => self.unread_moves += 1,
+            6 => self.count_unread(Some(mode), if on { b'h' } else { b'l' }),
+            3 | 69 if on => self.count_unread(Some(mode), b'h'),
             _ => {}
         }
     }
@@ -1922,24 +1964,29 @@ mod tests {
 
     #[test]
     fn a_control_that_moves_something_and_isnt_known_is_counted() {
-        for (bytes, unread) in [
+        for (bytes, unread, last) in [
             // Back by columns and rows, and parts of the screen erased.
-            ("\x1b[3j\x1b[2k", 2),
-            ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3),
-            ("\x1b[?6h\x1b[?6l\x1b[?3;69h\x1b[?3;69l", 4),
+            ("\x1b[3j\x1b[2k", 2, "CSI k"),
+            ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3, "CSI $z"),
+            ("\x1b[?6h\x1b[?3;69h\x1b[?3;69l", 3, "CSI ?69h"),
+            ("\x1b[?3h\x1b[?6l", 2, "CSI ?6l"),
             // These are known, or belong to the keyboard, colours, and modes.
             (
                 "\x1b[2;3r\x1b7one\x1b8\x1bD\x1bE\x1b[3a\x1b[s\x1b[u\x1b[2L\x1b[2M",
                 0,
+                "",
             ),
             (
                 "\x1b[>1u\x1b[<u\x1b[?u\x1b[1m\x1b[?25l\x1b[6n\x1b[2 q\x1b[22;0t\x1b[?5W",
                 0,
+                "",
             ),
         ] {
             let mut s = VtScreen::new(3, 10, 0);
             s.feed(bytes.as_bytes());
             assert_eq!(s.unread_moves(), unread, "{bytes:?}");
+            let name = s.unread_control().map(|control| control.to_string());
+            assert_eq!(name.unwrap_or_default(), last, "{bytes:?}");
         }
     }
 
