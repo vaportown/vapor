@@ -15,23 +15,6 @@ concurrency:
   group: clients-${{ github.ref }}
 
 jobs:
-  measure:
-    if: contains(github.event.head_commit.message, '[measure]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - run: python3 -IB scripts/measure-clients.py "$RUNNER_TEMP/levels.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: levels
-          path: ${{ runner.temp }}/levels.json
-          retention-days: 3
-
   look:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[clients]')
     strategy:
@@ -47,8 +30,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -IB scripts/check-clients.py look "$RUNNER_TEMP/clients"
-      - if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clients-${{ matrix.os }}
           path: ${{ runner.temp }}/clients/findings.json
@@ -56,7 +38,7 @@ jobs:
 
   tell:
     needs: look
-    if: ${{ !cancelled() && needs.look.result == 'failure' }}
+    if: ${{ !cancelled() && needs.look.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -17,8 +17,9 @@ It can't see what comes after a sign-in, a sentence that a client puts together 
 our code reads into a struct. Nothing that a client writes is passed on: the log, the findings, and the issue hold our
 own words, their places, and version numbers.
 
-Usage: check-clients.py look FOLDER   installs into FOLDER, writes findings.json there, and exits with 1 if it has any
-       check-clients.py tell FILE...  opens an issue from the findings of each system, or adds to the open one
+Usage: check-clients.py look FOLDER   installs into FOLDER, compares, and writes findings.json there
+       check-clients.py tell FILE...  prints what the findings of all systems come to, and exits with 1 if that is anything.
+                                      With TELL set it opens an issue, or adds to the open one.
 """
 import codecs, concurrent.futures, fcntl, hashlib, json, os, pathlib, platform, pty, re, select, shutil, signal, struct, subprocess, sys
 import termios, time, traceback
@@ -316,11 +317,12 @@ def compare(key, folder, last):
     if key == "agy":
         # A given version of it can only be fetched with its build number.
         found["build"] = (re.search(rf"/{re.escape(version)}-(\d+)/", run(new, "curl", "-fsS", AGY_NEWEST)[1]) or ["", ""])[1]
-    if version in ("", last["version"]):
+    # Also when both are the same version: then this check has to find nothing, and so it shows every day that it works.
+    if not version:
         return found
     if install(old, key, client.given.format(**last)) != last["version"]:
         return found | {"gone": [("check", "the older version")]}
-    found["gone"], words = lost_words(need["word"], *(has(pathlib.Path(program(home, key)), need["word"]) for home in (old, new)))
+    found["words"], found["gone"] = lost_words(need["word"], *(has(pathlib.Path(program(home, key)), need["word"]) for home in (old, new)))
     before = takes(old, key, need)
     after = takes(new, key, {kind: [what for what in need[kind] if before.get((kind, what))] for kind in need})
     found["gone"] += [("listed" if after[kind, what] else kind, what) for kind, what in after if after[kind, what] < before[kind, what]]
@@ -331,20 +333,16 @@ def compare(key, folder, last):
     if len(first) < len(client.questions):
         found["gone"].append(("check", "the first start"))
     options, settings = (sum(level > 0 for (k, _), level in before.items() if k == kind) for kind in ("option", "setting"))
-    print(f"{client.name} {last['version']} has {words} of our words, {options} options, and {settings} settings.", flush=True)
+    print(f"{client.name} {last['version']} has {len(found['words'])} of our words, {options} options, and {settings} settings.", flush=True)
     return found
 
 
 def lost_words(words, old, new):
-    known, gone = 0, []
-    for text in words:
-        mine = parts(text)
-        # A sentence of ours can have three words in common with a client by chance. Its own sentences have more.
-        if sum(old[part] > 0 for part in mine) * 2 >= len(mine):
-            known += 1
-            if any(new[part] < old[part] for part in mine):
-                gone.append(("word", text))
-    return ([("check", "the words")] if len(gone) * 2 > known or known * 5 < len(words) else gone), known
+    """Those of our words that the older version has, and what of them the newest one lacks."""
+    # Every part of it: a sentence of our own often has some words in common with a client.
+    has = [text for text in words if all(old[part] for part in parts(text))]
+    gone = [("word", text) for text in has if any(new[part] < old[part] for part in parts(text))]
+    return has, [("check", "the words")] if len(gone) * 2 > len(has) or len(has) * 5 < len(words) else gone
 
 
 def safely(key, folder, last):
@@ -357,20 +355,36 @@ def safely(key, folder, last):
 
 # --- Telling it
 
-def report(results):
-    """What to look at, from the findings of each system. Only what our own source holds gets into it."""
-    text, last = [], json.loads(LAST.read_text())
-    for key, client in CLIENTS.items():
-        need, where, versions, builds = ours(key), {}, set(), set()
+def missing(results):
+    """What the newest version of each client lacks, with the systems where it does. Only what our own source holds counts."""
+    out = {}
+    for key in CLIENTS:
+        need, where = ours(key), {}
         for system, found in results.items():
-            versions |= {v for v in [found[key]["version"]] if re.fullmatch(VERSION, v)}
-            builds |= {b for b in [found[key].get("build", "")] if re.fullmatch(r"\d+", b)}
             for kind, what in found[key]["gone"]:
                 if kind in KINDS and what in need[kind]:
                     where.setdefault((kind, what), []).append(system)
+        # Strings lie side by side in a program, so one of our words can stand where two of them meet, and go with the next
+        # version. The programs of two systems seldom agree in that. So words are gone when no system kept them, and a single
+        # word also has to have been in the programs of all systems.
+        for kind, what in [found for found in where if found[0] == "word"]:
+            had = [system for system in results if what in results[system][key].get("words", [])]
+            if where[kind, what] != had or not re.search(r"\s", what.strip()) and len(had) < len(SYSTEMS):
+                del where[kind, what]
+        out[key] = where
+    return out
+
+
+def report(results, lacks):
+    """What to look at."""
+    text, last = [], json.loads(LAST.read_text())
+    for key, where in lacks.items():
         if not where:
             continue
-        text.append(f"## {client.name} {' and '.join(sorted(versions))}\n\nLook at this. The version to compare with is {last[key]['version']}.")
+        need, name = ours(key), CLIENTS[key].name
+        version = max(re.fullmatch(VERSION, found[key]["version"]) and found[key]["version"] or "" for found in results.values())
+        build = max(re.fullmatch(r"\d*", found[key].get("build", "")) and found[key].get("build", "") or "" for found in results.values())
+        text.append(f"## {name} {version}\n\nLook at this. The version to compare with is {last[key]['version']}.")
         for kind, meaning in KINDS.items():
             lines = []
             for (k, what), systems in where.items():
@@ -379,11 +393,11 @@ def report(results):
                     only = f" (only on {SYSTEMS[systems[0]]})" if len(systems) < len(results) else ""
                     lines.append(f"- `` {json.dumps(what, ensure_ascii=False)[:120]} ``{' at ' * bool(places)}{places}{only}")
             if any(k == kind for k, _ in where):
-                more = [f"- and {len(lines) - 40} more"] if len(lines) > 40 else []
-                text.append("\n".join([meaning, "", *lines[:40], *more]).rstrip())
-        entry = {"version": max(versions, default=""), **({"build": max(builds)} if builds else {})}
+                more = [f"- and {len(lines) - 60} more"] if len(lines) > 60 else []
+                text.append("\n".join([meaning, "", *lines[:60], *more]).rstrip())
+        entry = {"version": version, **({"build": build} if build else {})}
         text.append(f"After looking at each, put this into `scripts/clients.json`: `{json.dumps(key)}: {json.dumps(entry)}`")
-    return "\n\n".join(text)
+    return "\n\n".join(text)[:60_000]
 
 
 def look(folder):
@@ -391,45 +405,42 @@ def look(folder):
     # A process for each, because a search keeps the interpreter busy.
     with concurrent.futures.ProcessPoolExecutor(len(CLIENTS)) as pool:
         found = dict(zip(CLIENTS, pool.map(safely, CLIENTS, [folder] * len(CLIENTS), [last[key] for key in CLIENTS])))
-    system = platform.system()
-    (folder / "findings.json").write_text(json.dumps({"system": system, **found}, indent=1) + "\n")
+    (folder / "findings.json").write_text(json.dumps({"system": platform.system(), **found}, indent=1) + "\n")
     for key, client in CLIENTS.items():
         print(f"{client.name}: {found[key]['version'] or 'none'} is the newest, and {last[key]['version']} is in clients.json.")
-    text = report({system: found})
-    print(text or "Nothing is missing.")
-    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(summary, "a") as f:
-            f.write((text or "Nothing is missing.") + "\n")
-    return 1 if text else 0
 
 
 def tell(files):
     results = {}
     for file in files:
-        # The file comes from a machine that ran the makers' programs, so report() takes only what it knows itself.
+        # The file comes from a machine that ran the makers' programs, so only what our own source holds is taken from it.
         found = json.loads(pathlib.Path(file).read_text())
         if found["system"] in SYSTEMS:
             results[found["system"]] = found
-    text = report(results)
-    if not text:
-        return print("Nothing is missing.")
+    lacks = missing(results)
+    text = report(results, lacks) or "Nothing is missing."
+    print(text)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        pathlib.Path(summary).write_text(text + "\n")
+    if not any(lacks.values()):
+        return 0
     # Without the versions, so that a newer one that lacks the same isn't told again.
-    told = sorted({(key, kind, what) for found in results.values() for key in CLIENTS for kind, what in found[key]["gone"]})
+    told = sorted((key, *what) for key, where in lacks.items() for what in where)
     mark = f"<!-- {hashlib.sha256(json.dumps(told).encode()).hexdigest()} -->"
     text = f"{text}\n\n[scripts/check-clients.py](../blob/main/scripts/check-clients.py) says how this is found.\n\n{mark}\n"
-    if not os.environ.get("TELL"):
-        return print(text)
 
     def gh(*command, text=None):
         return subprocess.run(["gh", "issue", *command], input=text, stdout=subprocess.PIPE, text=True, check=True).stdout
-    issues = json.loads(gh("list", "--app", "github-actions", "--state", "open", "--limit", "100", "--json", "number,title,body,comments"))
-    issue = next((issue for issue in issues if issue["title"] == TITLE), None)
-    if not issue:
-        print(gh("create", "--title", TITLE, "--body-file", "-", text=text))
-    elif not any(mark in body for body in [issue["body"], *(c["body"] for c in issue["comments"] if c["author"]["login"] == "github-actions")]):
-        print(gh("comment", str(issue["number"]), "--body-file", "-", text=text))
-    else:
-        print(f"Issue {issue['number']} says it already.")
+    if os.environ.get("TELL"):
+        issues = json.loads(gh("list", "--app", "github-actions", "--state", "open", "--limit", "100", "--json", "number,title,body,comments"))
+        issue = next((issue for issue in issues if issue["title"] == TITLE), None)
+        if not issue:
+            print(gh("create", "--title", TITLE, "--body-file", "-", text=text))
+        elif not any(mark in body for body in [issue["body"], *(c["body"] for c in issue["comments"] if c["author"]["login"] == "github-actions")]):
+            print(gh("comment", str(issue["number"]), "--body-file", "-", text=text))
+        else:
+            print(f"Issue {issue['number']} says it already.")
+    return 1
 
 
 if __name__ == "__main__":

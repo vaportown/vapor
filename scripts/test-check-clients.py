@@ -48,6 +48,7 @@ done
 printf 'PRIVATE\\r\\nChoose the text\\r\\nstyle\\r\\n'
 read -rn 1
 printf '{second}\\r\\n'
+read -rn 1 -t 1 # A Mac can lose what a program writes right before it ends.
 """
 
 
@@ -56,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
     check.CRATES = folder / "crates"
     reader = check.CRATES / "vapor-vt/src/claude.rs"
     reader.parent.mkdir(parents=True)
-    reader.write_text('const A: &[&str] = &["press enter to continue, or say", "Say what to do", "never seen in it",\n    "--model", "--effort", "--quiet", "--other"];\n')
+    reader.write_text('const A: &[&str] = &["press enter to continue, or say", "Say what to do", "never seen in it", "ultracode",\n    "--model", "--effort", "--quiet", "--other"];\n')
     check.READERS = ["vapor-vt/src"]
     check.LAST = folder / "clients.json"
     check.LAST.write_text(json.dumps({key: {"version": "1.0.0"} for key in check.CLIENTS}))
@@ -73,7 +74,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
         with contextlib.redirect_stdout(said):
             return check.compare("claude", folder, {"version": "1.0.0"})
 
-    assert lacks() == {"version": "1.0.1", "gone": []}, "nothing is missing"
+    ours = ["press enter to continue, or say", "Say what to do"]
+    assert lacks() == {"version": "1.0.1", "words": ours, "gone": []}, "nothing is missing"
     assert "2 of our words, 9 options" in said.getvalue(), said.getvalue()
     cases = {
         "a word": (dict(words="Press Enter to go on, or say what to do"), [("word", "press enter to continue, or say")]),
@@ -93,33 +95,44 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
                       "the refusal": client("1.0.0", refusal="error: what is"), "the first start": client("1.0.0", second="Welcome")}.items():
         assert ("check", what) in lacks(old)["gone"], what
 
+    # Words count as gone when no system kept them, and a single word only when both had it.
+    nothing = {key: {"version": "1.0.0", "words": [], "gone": []} for key in check.CLIENTS}
+    for what, linux, mac, expected in (
+            ("Say what to do", "gone", "gone", ["Linux", "Darwin"]), ("Say what to do", "gone", "never", ["Linux"]), ("Say what to do", "gone", "kept", None),
+            ("ultracode", "gone", "gone", ["Linux", "Darwin"]), ("ultracode", "gone", "never", None), ("ultracode", "gone", "kept", None)):
+        states = {system: nothing | {"claude": {"version": "1.0.1", "words": [what] * (state != "never"), "gone": [["word", what]] * (state == "gone")}}
+                  for system, state in (("Linux", linux), ("Darwin", mac))}
+        lacks_it = check.missing(states)["claude"]
+        assert lacks_it == ({("word", what): expected} if expected else {}), (what, linux, mac, lacks_it)
+
     # Two systems found it, one of them more, and one file says what our source doesn't.
-    nothing = {key: {"version": "1.0.0", "gone": []} for key in check.CLIENTS}
-    files = {"Linux": results["a word"], "Darwin": {"version": "1.0.1", "gone": [*results["a word"]["gone"], *results["a question"]["gone"]]},
-             "a lie": {"version": "1.0.1 `rm`", "gone": [("word", "@somebody"), ("word", "Something else"), ("made up", ""), ("option", "--other")]}}
+    files = {"Linux": results["a word"], "Darwin": results["a word"] | {"gone": [*results["a word"]["gone"], *results["a question"]["gone"]]},
+             "nothing": nothing["claude"],
+             "a lie": {"version": "1.0.1 `rm`", "words": ["@somebody"], "gone": [("word", "@somebody"), ("word", "Something else"), ("made up", ""), ("option", "--other")]}}
     for system, found in files.items():
-        (folder / system).write_text(json.dumps({"system": "Linux" if system == "a lie" else system, **nothing, "claude": found}))
+        (folder / system).write_text(json.dumps({"system": system if system in check.SYSTEMS else "Linux", **nothing, "claude": found}))
     (folder / "bin").mkdir()
     (folder / "bin/gh").write_text(f'#!/bin/bash\n[ "$2" = list ] && exec cat {folder}/issues\n(echo "$@"; cat) >>{folder}/calls\n')
     (folder / "bin/gh").chmod(0o755)
-    os.environ["PATH"] = f"{folder}/bin:{os.environ['PATH']}"
+    os.environ |= {"PATH": f"{folder}/bin:{os.environ['PATH']}", "GITHUB_STEP_SUMMARY": f"{folder}/summary"}
     os.environ.pop("TELL", None)
 
-    def tells(*systems, issues=()):
+    def tells(*systems, issues=(), fails=1):
         (folder / "calls").write_text("")
         (folder / "issues").write_text(json.dumps(issues))
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            check.tell([folder / system for system in systems])
+            assert check.tell([folder / system for system in systems]) == fails
         said.write(out.getvalue())
-        return out.getvalue(), (folder / "calls").read_text()
+        return (folder / "summary").read_text(), (folder / "calls").read_text()
 
-    printed, calls = tells("Linux", "Darwin")
-    assert not calls and "## Claude Code 1.0.1" in printed and '"press enter to continue, or say" `` at `crates/vapor-vt/src/claude.rs:1`' in printed, printed
-    assert printed.count("only on macOS") == 1 and '"claude": {"version": "1.0.1"}' in printed, printed
+    summary, calls = tells("Linux", "Darwin")
+    assert not calls and "## Claude Code 1.0.1" in summary and '"press enter to continue, or say" `` at `crates/vapor-vt/src/claude.rs:1`' in summary, summary
+    assert summary.count("only on macOS") == 1 and '"claude": {"version": "1.0.1"}' in summary and said.getvalue().endswith(summary), summary
     os.environ["TELL"] = "yes"
+    assert tells("nothing", fails=0) == ("Nothing is missing.\n", ""), "there is nothing to tell"
     _, calls = tells("Linux", "Darwin")
     head, _, body = calls.partition("\n")
-    assert head == f"issue create --title {check.TITLE} --body-file -" and body == printed[:-1], calls
+    assert head == f"issue create --title {check.TITLE} --body-file -" and body.startswith(summary), calls
     issue = {"number": 7, "title": check.TITLE, "body": body, "comments": []}
     assert not tells("Linux", "Darwin", issues=[issue])[1], "it's told once"
     by = {name: issue | {"body": "", "comments": [{"author": {"login": name}, "body": body}]} for name in ("github-actions", "somebody")}
