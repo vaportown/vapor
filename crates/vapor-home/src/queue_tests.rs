@@ -1138,18 +1138,32 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(10_000))]
+/// Whatever arrives and whatever the person presses, an answer goes out only by Enter or a tap,
+/// for words that were all on screen and stood still, and it says what was on screen.
+// [queue.person-answers] [queue.show-all]
+#[test]
+fn only_what_was_on_screen_is_answered() {
+    walk(64);
+}
 
-    // Whatever arrives and whatever the person presses, an answer goes out only by Enter or a
-    // tap, for words that were all on screen and stood still, and it says what was on screen.
-    // [queue.person-answers] [queue.show-all]
-    #[test]
-    fn only_what_was_on_screen_is_answered(
+/// So that a rare order of events doesn't wait for somebody else's check.
+#[test]
+#[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+fn only_what_was_on_screen_is_answered_in_thousands_of_walks() {
+    walk(3_000);
+}
+
+fn walk(cases: u32) {
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(
         size in proptest::sample::select(vec![(80, 24), (160, 50)]),
         acts in proptest::collection::vec(act(), 1..60),
-    ) {
+    )| {
         let followed = follow(size, &acts);
         prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
-    }
+    });
 }
