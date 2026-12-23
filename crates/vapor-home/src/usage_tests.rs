@@ -238,9 +238,10 @@ fn the_heading_says_for_each_client_when_it_runs_out_or_how_much_is_left() {
         ["back Sun 9am", "0%"]
     );
     assert_eq!(says(empty(None), Some(0)), ["empty", "empty"]);
-    assert_eq!(says(Outlook::OnPace { resets: NOW }, Some(4)), ["4%", "4%"]);
+    let lasts = Outlook::OnPace { resets: NOW };
+    assert_eq!(says(lasts, Some(4)), ["4% left", "4%"]);
     // Only what missions keep is left, and somebody who asks for it can use that, too.
-    assert_eq!(says(runs_out(0), Some(8)), ["8%", "8%"]);
+    assert_eq!(says(runs_out(0), Some(8)), ["8% left", "8%"]);
     assert_eq!(says(Outlook::NotRead, None), ["not read", "not read"]);
     assert_eq!(says(Outlook::NoneUsable, None), ["sign in", "sign in"]);
 }
@@ -262,7 +263,8 @@ fn the_logins_of_one_client_have_the_whole_forecast_in_the_heading() {
 /// What the last row of the screen says.
 fn foot(part: &Usage, home: &Home, width: u16) -> String {
     let foot = part.foot(home, &cx(width));
-    crate::fit::line(foot.left, foot.right, width).text()
+    let line = crate::fit::line(foot.left, foot.right, width).text();
+    line.trim_start().to_owned()
 }
 
 // [usage.login]
