@@ -264,7 +264,7 @@ impl Work<'_> {
                 // over or somebody has raised the limit.
                 let now = self.view.now;
                 let stays = |full: Full| limit <= full.limit && now < full.until;
-                if week.unsure && now == 0 && held.full.is_some_and(stays) {
+                if week.unsure && held.full.is_some_and(stays) {
                     return;
                 }
                 let until = week.until(limit);
