@@ -186,6 +186,14 @@ fn points(most: usize) -> impl Strategy<Value = Vec<u16>> {
     proptest::collection::vec(0_u16..=1_000, 0..most)
 }
 
+#[test]
+fn a_picture_that_is_narrower_than_the_dot_can_be_drawn() {
+    let curve = curve(Vec::new(), vec![220, 993]);
+    for slice in rows(&curve, Form::All, (2, 3)) {
+        assert_eq!(slice.draw((2, 28), INK).size, (4, 28));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

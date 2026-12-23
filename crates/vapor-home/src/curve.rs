@@ -216,8 +216,12 @@ impl Slice {
         let thick = thick.max(1.0);
         let edge = self.form.edge() * high;
         let tall = high * f32::from(self.rows) - 2.0 * edge;
-        // At the left edge, the dot needs its other half.
-        let start = if self.begins_now() { dot } else { 0.0 };
+        // At the left edge, the dot needs its other half. A tiny picture has no room for that.
+        let start = if self.begins_now() {
+            dot.min(wide)
+        } else {
+            0.0
+        };
         let spot = |(x, left): Point| (start + x * (wide - start), edge + (1.0 - left) * tall);
         let [past, ahead] = self.paths().map(|path| {
             let path = path.into_iter().map(spot);
