@@ -8392,6 +8392,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::LargeTool);
     }
 
+    fn real_pty_codex_refusal_after_three_pictures_continues_the_unfinished_request() {
+        check_rollout_limit(RolloutLimit::Pictures);
+    }
+
+    fn real_pty_codex_refusal_of_a_task_from_vapor_continues_that_task() {
+        check_rollout_limit(RolloutLimit::TaskFromVapor);
+    }
+
     fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::Person);
     }
@@ -8430,6 +8438,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         ResumedWhileWaiting,
         MessageOnly,
         LargeTool,
+        Pictures,
+        TaskFromVapor,
         Person,
     }
 
@@ -8510,6 +8520,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let resumed_early = case == RolloutLimit::ResumedWhileWaiting;
         let person = case == RolloutLimit::Person;
         let typing_at_launch = case == RolloutLimit::TypedDuringAdmission;
+        let request = if case == RolloutLimit::TaskFromVapor {
+            "Vapor: The check build failed on pull request example/repo#7. Fix it and push."
+        } else {
+            "verify release budgets"
+        };
         let dir = unique_temp_dir("rollout-limit-fallback");
         let signal = signal_fifo(&dir.join("retired.fifo"));
         let store = LocalPoolStore::in_memory();
@@ -8702,7 +8717,10 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                     frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
                 )
             }
-            RolloutLimit::Reopens | RolloutLimit::LargeTool => format!(
+            RolloutLimit::Reopens
+            | RolloutLimit::LargeTool
+            | RolloutLimit::Pictures
+            | RolloutLimit::TaskFromVapor => format!(
                 "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
@@ -8767,8 +8785,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else if case == RolloutLimit::LargeTool {
             large_result.to_owned()
         } else {
+            let pictures = if case == RolloutLimit::Pictures {
+                r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"message",role=>"user",content=>[{type=>"input_image",image_url=>"data:image/png;base64," . ("A" x 900000)}]}}),"\n" for 1..3' "$now" >&3"#
+            } else {
+                ""
+            };
             format!(
-                "printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
+                "{pictures}\nprintf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
             )
         };
         write_executable_script(
@@ -8780,7 +8803,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
                  {begin}\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{request}\"}}]}}}}\\n' \"$now\" >&3\n\
                  {last_row}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
@@ -9082,10 +9105,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             );
             return;
         }
-        assert_eq!(
-            bundle.active_prompt.as_deref(),
-            Some("verify release budgets")
-        );
+        assert_eq!(bundle.active_prompt.as_deref(), Some(request));
         assert_eq!(bundle.recent_turns[answer].text, "First build passed.");
         assert!(
             bundle
@@ -9093,7 +9113,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 .contains("Resume only the interrupted request")
         );
         assert!(
-            handoff_json.contains("verify release budgets"),
+            handoff_json.contains(request),
             "the active Codex turns should be staged into handoff JSON: {handoff_json}"
         );
         assert!(
@@ -10462,6 +10482,29 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    /// `vapor land` types a failed check into the session, and a manager types its
+    /// instructions there. Both start with `Vapor:`, and both are work: a limit in the middle
+    /// of it leaves something to go on with. Only a notice, such as a merge, asks for nothing.
+    fn real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work() {
+        let mut lost = Vec::new();
+        for message in [
+            "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. No log was saved. Run `gh pr checks 7 -R example/repo` to find it. Fix it and push. Vapor watches the new commit.",
+            "Vapor: [from manager] Move the parser into its own module, then report back.",
+        ] {
+            let mut history = claude_turn("Open a pull request for the export.", 1);
+            history.push(serde_json::json!({"type":"assistant","message":{
+                "id":"msg_done","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"The pull request is open."}]
+            }}));
+            history.extend(claude_turn(message, 2));
+            let typed = claude_handoff_after("claude-vapor-message", &history);
+            if !typed.contains("Resume only the interrupted request") {
+                lost.push(format!("after {message:?} Vapor typed: {typed}"));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -10490,6 +10533,7 @@ exit 8
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
+        real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,
@@ -10562,6 +10606,8 @@ exit 8
         real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
         real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
         real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request,
+        real_pty_codex_refusal_after_three_pictures_continues_the_unfinished_request,
+        real_pty_codex_refusal_of_a_task_from_vapor_continues_that_task,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
