@@ -272,7 +272,9 @@ fn scoped_router(
                 auth_token.clone(),
             ));
     }
-    let mut protected = protected.with_state(state);
+    let mut protected = protected
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(rule, refuse_pages));
 
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
         let expected = Arc::new(token);
@@ -296,6 +298,21 @@ async fn list_hosts(State(state): State<DaemonState>) -> Json<Vec<HostSummary>> 
         project_count: state.list_projects().await.len() as u32,
         active_tasks: active_tasks as u32,
     }])
+}
+
+/// Every route here answers programs, never a page in a browser, as `/v2` does. The port in
+/// `Host` may differ from the listener's, because an SSH tunnel has its own.
+async fn refuse_pages(State(rule): State<HostRule>, req: Request, next: Next) -> Response {
+    let rule = match rule {
+        HostRule::Loopback(_) => HostRule::Socket,
+        rule => rule,
+    };
+    match crate::events_v2::check_transport_headers(rule, req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err((status, error)) => {
+            (status, Json(serde_json::json!({ "error": error }))).into_response()
+        }
+    }
 }
 
 async fn require_bearer_auth(
@@ -1234,6 +1251,72 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 mod tests {
     use super::*;
     use vapor_proto::ProviderKind;
+
+    // Regression: only the newer routes turned pages away.
+    #[tokio::test]
+    async fn no_route_answers_a_page() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        async fn status(rule: HostRule, line: &str, headers: &[(&str, &str)]) -> StatusCode {
+            let state = DaemonState::new(Default::default(), None, None);
+            let (method, path) = line.split_once(' ').unwrap();
+            let mut request = Request::builder().method(method).uri(path);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let app = scoped_router(state, None, rule != HostRule::Relay, rule);
+            app.oneshot(request).await.unwrap().status()
+        }
+
+        let here = HostRule::Loopback(7845);
+        let page: [&[(&str, &str)]; 6] = [
+            &[
+                ("host", "127.0.0.1:7845"),
+                ("origin", "https://page.example"),
+            ],
+            &[("host", "127.0.0.1:7845"), ("origin", "null")],
+            &[("host", "127.0.0.1:7845"), ("sec-fetch-site", "cross-site")],
+            &[("host", "page.example:7845")],
+            &[("host", "127.0.0.1.page.example:7845")],
+            &[
+                ("host", "page.example:7845"),
+                ("origin", "http://page.example:7845"),
+            ],
+        ];
+        for line in [
+            "GET /v1/snapshot",
+            "GET /v1/events",
+            "GET /v1/tasks",
+            "GET /v1/accounts",
+            "POST /v1/accounts/none/hold",
+            "DELETE /v1/accounts/none",
+            "POST /v1/tasks/none/resume",
+            "POST /v1/leases/release",
+        ] {
+            for headers in page {
+                let got = status(here, line, headers).await;
+                assert_eq!(got, StatusCode::FORBIDDEN, "{line} {headers:?}");
+            }
+        }
+
+        // Programs still get an answer: directly, through a tunnel, over the socket, and
+        // from the relay agent in this process.
+        for host in [
+            "127.0.0.1:7845",
+            "localhost:7845",
+            "[::1]:7845",
+            "127.0.0.2:7845",
+            "127.0.0.1:17845",
+        ] {
+            let got = status(here, "GET /v1/snapshot", &[("host", host)]).await;
+            assert_eq!(got, StatusCode::OK, "{host}");
+        }
+        for rule in [HostRule::Socket, HostRule::Relay] {
+            assert_eq!(status(rule, "GET /v1/snapshot", &[]).await, StatusCode::OK);
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_adds_with_the_same_slug_preserve_both_harnesses() {

@@ -21,7 +21,7 @@ Interrupt only for what blocks your work: a sign-in, a decision, or an approval.
 
 ## Start another session
 
-`vapor dispatch [--provider claude|codex|agy] [--project <name>] [--cwd <dir>] <prompt...>` opens a session in a new Rex pane. It spends the person's usage, so start one only when the work calls for it.
+`vapor dispatch [--provider claude|codex|agy] [--project <name>] [--cwd <dir>] <prompt...>` opens a session in a new Rex pane, in your current folder unless you name another one. It spends the person's usage, so start one only when the work calls for it.
 
 ## Land a pull request
 
