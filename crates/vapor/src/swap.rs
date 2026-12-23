@@ -6557,7 +6557,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
-        let mut replacement_rechecks = 0;
+        let mut looks_again = 0;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         // The next login goes on with the conversation that runs now, however the person
         // opened it.
@@ -6832,7 +6832,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
-                    replacement_rechecks = 0;
+                    looks_again = 0;
                     let same = running
                         .as_ref()
                         .filter(|_| lease.provider == active.provider && !launch_only);
@@ -6953,6 +6953,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         switching,
                         replacement_ready,
                         replacement_current,
+                        original_current,
                         still_limited,
                         transcript_advanced,
                         rewritten,
@@ -6968,19 +6969,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
                     // Recovery or a person's input takes priority over trying another
                     // harness. Otherwise retire only this unavailable replacement.
-                    if still_limited
+                    let replacement_missing = still_limited
                         && !transcript_advanced
-                        && !(switching && replacement_ready && replacement_current)
+                        && !(switching && replacement_ready && replacement_current);
+                    // Either client can print while Vapor looks at it, for example a title or
+                    // a line about a helper. Then the look proves nothing, so look again
+                    // outside the lock. A client that prints without end gets eight looks.
+                    if switching
+                        && (!original_current || replacement_missing && replacement_ready)
+                        && looks_again < 8
                     {
                         drop(destination);
-                        // A title update can race the transcript read. Re-run both
-                        // checks outside the lock, but never wait out a changed
-                        // editor or let a continuously noisy client spin the walk.
-                        if switching && replacement_ready && replacement_rechecks < 3 {
-                            replacement_rechecks += 1;
-                            queue.push_front(RotationEffect::CheckOriginalBeforeStop);
-                            continue;
-                        }
+                        looks_again += 1;
+                        std::thread::sleep(Duration::from_millis(5 * looks_again));
+                        queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                        continue;
+                    }
+                    if replacement_missing {
+                        drop(destination);
                         if switching && let Some(rep) = pending_pty.as_ref() {
                             self.note_miss(rep.account.label.clone(), SwitchMiss::DidNotStart);
                         }
@@ -8826,6 +8832,8 @@ struct SwapCheck<'a> {
     switching: bool,
     replacement_ready: bool,
     replacement_current: bool,
+    /// The original printed nothing during this look, and its last frame is whole.
+    original_current: bool,
     still_limited: bool,
     transcript_advanced: bool,
     rewritten: bool,
@@ -8980,11 +8988,14 @@ impl BeforeSwap {
             && (failed_exit
                 || (matches!(active.child.try_wait(), Ok(None)) && active.output_current()))
             && router.input_current(evidence.input_at_detection);
+        let original_current = active.eof_seen
+            || (caught_up && active.screen.frame_complete() && active.output_current());
         Ok(SwapCheck {
             destination,
             switching,
             replacement_ready,
             replacement_current,
+            original_current,
             still_limited,
             transcript_advanced,
             rewritten,
