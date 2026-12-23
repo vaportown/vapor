@@ -1561,9 +1561,6 @@ impl Continuation {
     /// moment to read. A sentence that didn't go in is no attempt. Its Enter is tried again
     /// until its time is over.
     pub(crate) fn refused(&mut self) {
-        if vapor_proto::off("refused") {
-            return self.withheld();
-        }
         if let Some(enter) = self.entered.take() {
             self.pending_enter = Some(enter);
         } else {

@@ -83,10 +83,7 @@ impl Inbox {
                     .and_then(|rest| rest.split_once("name>/"))
                     .and_then(|(_, rest)| rest.split_once('<'))
                     .map(|(name, _)| format!("/{name} "));
-                let typed = (text
-                    .strip_prefix(WAITED)
-                    .filter(|_| !vapor_proto::off("waited")))
-                .unwrap_or(&text);
+                let typed = text.strip_prefix(WAITED).unwrap_or(&text);
                 self.take_out(|waiting| {
                     same_words(waiting, typed)
                         || body.is_some_and(|body| waiting.contains(body))
@@ -134,9 +131,6 @@ impl Inbox {
 
 /// Vapor types a message of several lines as one line.
 fn same_words(one: &str, other: &str) -> bool {
-    if vapor_proto::off("one-line") {
-        return one == other;
-    }
     one.split_whitespace().eq(other.split_whitespace())
 }
 

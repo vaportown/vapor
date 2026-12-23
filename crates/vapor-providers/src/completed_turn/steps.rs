@@ -95,8 +95,7 @@ impl Steps {
             .collect();
         let older = |at: &usize| {
             let number = self.current[*at].number;
-            number.is_none()
-                || (number < step.number && (number != request || vapor_proto::off("agy-number")))
+            number.is_none() || (number < step.number && number != request)
         };
         if alike.len() >= most
             && let Some(at) = alike.into_iter().skip(1).find(older)
@@ -134,7 +133,7 @@ impl Step {
         for key in ["error", "step_index", "created_at"] {
             slim[key] = row[key].clone();
         }
-        if let Some(beside) = beside.filter(|_| !vapor_proto::off("agy-kept")) {
+        if let Some(beside) = beside {
             slim["content"] = beside.head.into();
         }
         Self {
@@ -305,7 +304,7 @@ pub(super) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(if vapor_proto::off("many") { 20_000 } else { 128 }))]
+        #![proptest_config(ProptestConfig::with_cases(128))]
 
         #[test]
         fn the_kept_steps_tell_every_reader_what_the_whole_files_tell(

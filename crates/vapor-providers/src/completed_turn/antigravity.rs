@@ -116,9 +116,7 @@ fn agy_complete_text(step: &Value, full: Option<&str>, news: &HashSet<String>) -
             Err(_) if found.is_some() => continue,
             Err(_) => return None,
         };
-        if agy_checkpoint(&row)
-            || agy_news(&row).is_some_and(|id| news.contains(id) || vapor_proto::off("agy-both"))
-        {
+        if agy_checkpoint(&row) || agy_news(&row).is_some_and(|id| news.contains(id)) {
             continue;
         }
         // The person can take a conversation back to an earlier step. The numbers go on from
@@ -404,7 +402,7 @@ pub fn antigravity_completed_turn(
     let mut heard_from = HashSet::new();
     let (final_line, final_step) = loop {
         let (line, step) = latest_step(&mut lines, false).ok()??;
-        let Some(id) = agy_news(&step).filter(|_| !vapor_proto::off("agy-behind")) else {
+        let Some(id) = agy_news(&step) else {
             break (line, step);
         };
         heard_from.insert(id.to_owned());
@@ -454,8 +452,7 @@ pub fn antigravity_completed_turn(
                 user_prompt.as_ref()?;
                 break;
             }
-            asked |= !agy_step_text(&step).is_some_and(is_vapor_automated_prompt)
-                || vapor_proto::off("agy-asked");
+            asked |= !agy_step_text(&step).is_some_and(is_vapor_automated_prompt);
             if user_prompt.is_none() {
                 user_prompt = Some(agy_complete_text(&step, full_steps_text, &heard_from)?);
             } else if prior_rev.len() < MAX_PRIOR_TURNS
