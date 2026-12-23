@@ -325,6 +325,22 @@ fn a_conversation_on_another_login_adds_only_what_is_new() {
     assert_eq!(bed.fuel(), exactly(ALL + 30));
 }
 
+// [missions.limit] Until everything is read, the mission may be at its limit.
+#[test]
+fn there_is_no_week_before_everything_was_read_once() {
+    let mut bed = Bed::new();
+    bed.session("w1", ProviderKind::Claude, "one", &id(1));
+    let long = json!({"type": "user", "content": "x".repeat(1 << 20)});
+    let mut rows = vec![long; 17];
+    rows.push(claude("a", NOON + 60, WORK));
+    bed.write(&chat("one"), &rows);
+    let week = |bed: &Bed| bed.books.shown[&bed.mission.id].week;
+    assert!(bed.look(), "one look doesn't read all of it");
+    assert_eq!(week(&bed), None);
+    assert_eq!(bed.fuel(), exactly(20));
+    assert_eq!(week(&bed).map(|week| week.fuel()), Some(20));
+}
+
 // [missions.fuel] A session can go on with another client before anybody looks.
 #[test]
 fn a_session_counts_with_every_conversation_it_had() {
@@ -591,7 +607,7 @@ fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
     assert_eq!(bed.fuel(), at_least(0));
     assert_eq!(bed.asked, 1, "Trail doesn't answer, so the rest waits");
     // Nobody knows yet whether the mission is at its limit, so what held it before still does.
-    assert_eq!(week(&bed), None);
+    assert!(week(&bed).unwrap().unsure);
     bed.silent = false;
     assert_eq!(bed.fuel(), exactly(ALL));
     assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));

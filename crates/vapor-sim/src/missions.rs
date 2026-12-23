@@ -176,6 +176,7 @@ impl Mission {
         missions::Week {
             days: [0, 1, 2, 3, 4, 5, 6].map(day),
             at_least: false,
+            unsure: false,
             utc_offset: 0,
         }
     }
