@@ -11314,6 +11314,7 @@ mod tests {
     mod reopen;
     mod replies;
     mod second_look;
+    mod second_reading;
     mod wish;
     mod worker;
 
