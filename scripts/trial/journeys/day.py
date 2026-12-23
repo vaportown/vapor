@@ -126,6 +126,12 @@ def strength(client):
             any('"ultracode":true' in value.replace(" ", "") for value in settings))
 
 
+def weaker(now, was):
+    """Whether a client has less than another one. One that names nothing runs Opus at the login's own level, `medium`."""
+    levels = ["low", "medium", "high", "xhigh", "max"]
+    return (now[0] or "opus") != (was[0] or "opus") or levels.index(now[1] or "medium") < levels.index(was[1] or "medium") or now[2] < was[2]
+
+
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=290, new=True)
 def after_update(home):
     """The first evening with a new release. Four sessions of 0.7.85 share a login: two that the person started, one from Vapor's prompt,
@@ -170,7 +176,7 @@ def after_update(home):
         by = now(talk)["task"] if name in ("letter", "door") else talk
         closes(talk)
         client = opens(talk, by)
-        if strength(client) != was[name]:
+        if weaker(strength(client), was[name]):
             wrong.append(f"“{name}” was {was[name]} and comes back as {strength(client)}")
         home.tell(talk, "type", text="Do the other half")
         home.tell(talk, "key", key="enter")
@@ -190,7 +196,8 @@ def after_update(home):
     new = until(all_told, lambda: f"not all four go on by themselves: {[(names.get(c['session']), c['login'], c['state']) for c in home.clients()]}", 100)
     home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt")[before:]))
     home.check({c["session"] for c in new} == set(here), "a session was lost, or a new one came")
-    wrong += [f"“{names[c['session']]}” was {was[names[c['session']]]} and goes on as {strength(c)}" for c in new if strength(c) != was[names[c["session"]]]]
+    wrong += [f"“{names[c['session']]}” was {was[names[c['session']]]} and goes on as {strength(c)}" for c in new if weaker(strength(c), was[names[c["session"]]])]
+    home.say("at the end they run:", {names[c["session"]]: strength(c) for c in new})
     screen.picture("after")
     home.check(not comes(lambda: len(home.calls("prompt")) != before + 4, 6), f"{len(home.calls('prompt')) - before} texts for four sessions")
     home.check(not wrong, f"{len(wrong)} are weaker than before: {'; '.join(wrong)}")
