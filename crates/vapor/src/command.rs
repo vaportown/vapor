@@ -54,7 +54,6 @@ enum Command {
     Presence(Vec<String>),
     Attention(Vec<String>),
     Ask(Vec<String>),
-    Report(Vec<String>),
     Land(Vec<String>),
     Msg(Vec<String>),
     Prs(Vec<String>),
@@ -167,9 +166,9 @@ enum Command {
 }
 
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
-/// is what an agent acts on, so it says what to run instead. They go after one release.
-const FORUM_GONE: &str = "Forum left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
-const FIELD_GONE: &str = "Field left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+/// is what an agent acts on, so it says what to do instead. They go after one release.
+const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
+const FIELD_GONE: &str = "Field left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
 const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -207,7 +206,7 @@ where
             }
             Ok(Command::Ask(args))
         }
-        "report" => Ok(Command::Report(iter.collect())),
+        "report" => Err(vapor_notify::REPORT_GONE.into()),
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
@@ -1274,7 +1273,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Presence(args) => crate::presence_cli::run(&args).await,
         Command::Attention(args) => crate::attention_cli::run(&args).await,
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
-        Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
@@ -3530,6 +3528,8 @@ mod tests {
             (&["forum", "post", "--title", "x"], FORUM_GONE),
             (&["ask", "--forum", "Which one?"], FORUM_GONE),
             (&["field", "select", "x"], FIELD_GONE),
+            (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
+            (&["report", "--help"], vapor_notify::REPORT_GONE),
             (&["files", "add", "report.md"], FILES_GONE),
         ] {
             assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");

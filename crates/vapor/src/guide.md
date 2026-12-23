@@ -7,7 +7,7 @@ Vapor started this session. It wraps the client you run in, moves the session to
 - `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
-- `vapor report "<title>" --body "<text>"` leaves something to read later and never interrupts. Add `--problem` when something went wrong. Write a long report as a Markdown file in the project, and name the file.
+- Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
 - The person answers on the screen that `vapor` opens, under Needs you. `vapor notification ls` lists what waits there.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 

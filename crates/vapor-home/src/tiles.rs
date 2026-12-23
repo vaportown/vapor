@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Home, LineKind, Moment, MomentKind, Need, NeedKind, Recent, Secs, Session,
+    Chapter, Family, Home, LineKind, Moment, MomentKind, Need, NeedKind, Recent, Secs, Session,
     SessionState,
 };
 
@@ -624,12 +624,19 @@ pub(crate) fn folder(path: &str) -> String {
 pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
     let mut logins = home.usage.logins.iter();
     let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
-    let login = login.map(|login| match login.windows.first() {
-        Some(window) => format!("{} {}% left", login.name, window.left),
+    let limit = |only: Option<Family>| {
+        let mut limits = login?.windows.iter();
+        limits.find(|limit| limit.only == only)
+    };
+    let name = login.map(|login| match limit(None) {
+        Some(limit) => format!("{} {}% left", login.name, limit.left),
         None => login.name.clone(),
     });
+    // A model can have a week of its own, and that can end before the login's does.
+    let own = session.family.and_then(|family| limit(Some(family)));
+    let own = own.map(|limit| format!("{} {}% left", limit.name, limit.left));
     let place = [Some(folder(&session.folder)), session.branch.clone()];
-    let facts = [Some(model(session)), login].into_iter().chain(place);
+    let facts = [Some(model(session)), name, own].into_iter().chain(place);
     in_rows(facts.flatten(), width)
 }
 
@@ -648,12 +655,17 @@ pub(crate) fn in_rows(facts: impl IntoIterator<Item = String>, width: usize) -> 
     rows.into_iter().map(|row| words(Tone::Dim, row)).collect()
 }
 
-/// When something happened: `3:09pm` today, and `22 Dec` before.
+/// When something happened: `3:09pm` today, `Tue` in the six days before, and `3 Dec` earlier.
 pub(crate) fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
     const DAY: i64 = 86_400;
+    // The first day of the clock was a Thursday.
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     let wall = |at: Secs| at.cast_signed().saturating_add(i64::from(utc_offset));
-    if wall(at).div_euclid(DAY) != wall(now).div_euclid(DAY) {
-        return day(at, utc_offset);
+    let date = wall(at).div_euclid(DAY);
+    match wall(now).div_euclid(DAY) - date {
+        0 => {}
+        1..=6 => return DAYS[date.rem_euclid(7) as usize].into(),
+        _ => return day(at, utc_offset),
     }
     let minutes = wall(at).rem_euclid(DAY) / 60;
     let half = if minutes < 720 { "am" } else { "pm" };
