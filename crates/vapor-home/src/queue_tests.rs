@@ -2454,7 +2454,7 @@ fn said(need: &Need, words: &str) -> HomeRequest {
     }
 }
 
-fn typed<'a>(queue: &'a Queue, need: &Need) -> &'a str {
+fn answer_to<'a>(queue: &'a Queue, need: &Need) -> &'a str {
     queue.written.get(&version(need)).map_or("", Field::text)
 }
 
@@ -2465,7 +2465,11 @@ fn a_spoken_answer_goes_out_after_enter_and_its_last_words() {
     let (mut queue, voice) = speaking(&home);
     let wide = cx(WIDE);
     assert!(draw(&queue, &home, WIDE).contains("settings"));
-    assert_eq!(typed(&queue, &home.needs[0]), "", "they may still change");
+    assert_eq!(
+        answer_to(&queue, &home.needs[0]),
+        "",
+        "they may still change"
+    );
     let head = queue.head(&home, &wide).unwrap();
     let head = drawn(head.rows(WIDE, false, true));
     assert!(head.contains("Voice") && head.contains("0:00"), "{head}");
@@ -2510,7 +2514,7 @@ fn a_spoken_answer_never_goes_to_what_took_the_place_of_its_item() {
                 after
                     .needs
                     .iter()
-                    .all(|need| typed(&queue, need).is_empty())
+                    .all(|need| answer_to(&queue, need).is_empty())
             );
         }
     }
@@ -2525,7 +2529,7 @@ fn the_last_words_go_where_they_were_spoken() {
     press(&mut queue, &home, &[Code::Down]);
     assert_eq!(voice.now().state, State::Finishing, "nothing listens");
     assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
-    assert_eq!(typed(&queue, first), "Settings and themes.");
+    assert_eq!(answer_to(&queue, first), "Settings and themes.");
     // After Enter they go out, and the highlight stays where the person took it.
     let (mut queue, voice) = speaking(&home);
     press(&mut queue, &home, &[Code::Enter, Code::Down]);
@@ -2557,7 +2561,7 @@ fn what_follows_enter_is_no_part_of_a_spoken_answer() {
     let (mut queue, voice) = speaking(&home);
     press(&mut queue, &home, &[Code::Enter, Code::Esc]);
     assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
-    assert_eq!(typed(&queue, first), "Settings and themes.");
+    assert_eq!(answer_to(&queue, first), "Settings and themes.");
     // The last words have come, and the loop has a key before it looks at them. That key was
     // meant for the item that it saw.
     for (code, did) in [
