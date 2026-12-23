@@ -656,10 +656,15 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     assert_eq!(login.id(), ID);
     assert_eq!(login.bearer(), GRANT.as_bytes());
     let target = Target::Cloud(fixture.cloud(wallet.clone()));
-    let profile = Profile {
+    let mut profile = Profile {
         binary: "opencode".into(),
         root: root.path().join("managed"),
+        prompt: Some("--help me".into()),
     };
+    let command = profile.launch(&target, fixture.host, SESSION);
+    let prompted = ["--standalone", "--prompt=--help me"];
+    assert_eq!(command.get_args().collect::<Vec<_>>(), prompted);
+    profile.prompt = None;
     let command = profile.launch(&target, fixture.host, SESSION);
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["--standalone"]);
     let env = command
