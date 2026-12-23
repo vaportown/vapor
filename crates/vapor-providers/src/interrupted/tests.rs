@@ -671,6 +671,195 @@ fn a_picker_can_recap_new_work_only_if_its_completion_is_still_current() {
 }
 
 #[test]
+fn a_codex_turn_that_lost_its_sign_in_needs_another_login() {
+    for info in [
+        json!("unauthorized"),
+        json!({"http_connection_failed":{"http_status_code":401}}),
+        json!({"response_stream_connection_failed":{"http_status_code":401}}),
+        json!({"response_stream_disconnected":{"http_status_code":401}}),
+        json!({"response_too_many_failed_attempts":{"http_status_code":401}}),
+    ] {
+        let end = failed(5_000, info.clone());
+        let bare = codex(5_000, json!({"type":"error","codex_error_info":info}));
+        for tail in [
+            lines(std::slice::from_ref(&end)),
+            lines(std::slice::from_ref(&bare)),
+            lines(&[bare, codex(4_000, json!({"type":"task_complete"}))]),
+        ] {
+            let failure = codex_turn_failure(&tail).unwrap();
+            assert_eq!(failure.kind, FailureKind::SignInExpired);
+            assert_eq!(failure.summary, CODEX_SIGN_IN_EXPIRED);
+            assert_eq!(
+                decide(&failure, &[], None, NOW_MS),
+                LeaveToPerson(SIGN_IN_EXPIRED)
+            );
+            assert_eq!(codex_turn_failure(tail.trim_end()), None);
+        }
+        assert_eq!(codex_turn_failure(&lines(&[end, started(1_000)])), None);
+    }
+    let mut end = failed(2_000, json!("unauthorized"));
+    end["payload"]["turn_id"] = json!("build");
+    let start = codex(5_000, json!({"type":"task_started","turn_id":"build"}));
+    let failure =
+        codex_turn_failure(&lines(&[start.clone(), end, prior_command_exit(500, 1)])).unwrap();
+    assert_eq!(failure.kind, FailureKind::SignInExpired);
+    assert_ne!(
+        failure.id,
+        codex_turn_failure(&lines(&[start, codex_quota_end()]))
+            .unwrap()
+            .id
+    );
+}
+
+#[test]
+fn codex_account_holds_take_precedence_over_refreshing_the_login() {
+    let message = "Your account has been deactivated.";
+    let response = json!({"error":{
+        "code":"account_deactivated",
+        "message":format!("{message} Contact https://help.openai.com/ for assistance. Reference: private")
+    }});
+    let http = format!("unexpected status 401 Unauthorized: {response}, url: private");
+    let notice = format!("{message} https://help.openai.com/");
+    let error = |info: Value, message: &str| {
+        codex(
+            5_000,
+            json!({"type":"error","codex_error_info":info,"message":message}),
+        )
+    };
+    for (row, expected) in [
+        (error(json!("unauthorized"), &http), notice.as_str()),
+        (
+            error(
+                json!({"http_connection_failed":{"http_status_code":403}}),
+                CODEX_WORKSPACE_ACCESS,
+            ),
+            CODEX_WORKSPACE_ACCESS,
+        ),
+        (
+            error(json!("account_deactivated"), "private"),
+            "account_deactivated",
+        ),
+        (
+            error(
+                json!("other"),
+                r#"unexpected status 403 Forbidden: {"detail":{"code":"workspace_deactivated"}}"#,
+            ),
+            "workspace_deactivated",
+        ),
+        (
+            codex(
+                5_000,
+                json!({"type":"task_complete", "error":{
+                    "codex_error_info":"other","message":"Your account has been suspended."
+                }}),
+            ),
+            "Your account has been suspended.",
+        ),
+    ] {
+        let text = lines(std::slice::from_ref(&row));
+        let failure = codex_turn_failure(&text).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, expected);
+        assert!(provider_hold(vapor_proto::ProviderKind::Codex, expected));
+        assert!(!provider_hold(vapor_proto::ProviderKind::Claude, expected));
+        assert!(matches!(
+            decide(&failure, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+        assert_ne!(
+            failure.id,
+            codex_turn_failure(&lines(&[failed(5_000, json!("unauthorized"))]))
+                .unwrap()
+                .id
+        );
+        assert_eq!(codex_turn_failure(text.trim_end()), None);
+        assert_eq!(codex_turn_failure(&lines(&[row, started(1_000)])), None);
+    }
+    for event in [
+        "user_message",
+        "agent_message",
+        "exec_command_end",
+        "stream_error",
+    ] {
+        let row = codex(5_000, json!({"type":event, "message":http}));
+        assert_eq!(codex_turn_failure(&lines(&[row])), None);
+    }
+    for words in [
+        "Forbidden",
+        "Tool reported: Your account has been deactivated.",
+        "unexpected status 403 Forbidden: {",
+        "Your account has been deactivated.example",
+    ] {
+        let row = error(
+            json!({"http_connection_failed":{"http_status_code":403}}),
+            words,
+        );
+        assert_eq!(codex_turn_failure(&lines(&[row])), None);
+    }
+    let row = error(
+        json!("other"),
+        &format!("{message} https://help.openai.com.example.test/"),
+    );
+    assert_eq!(codex_turn_failure(&lines(&[row])).unwrap().summary, message);
+}
+
+#[test]
+fn only_a_terminal_codex_error_can_report_a_failed_refresh() {
+    let changed = codex(
+        5_000,
+        json!({"type":"task_complete","error":{
+            "message":"Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
+        }}),
+    );
+    assert_eq!(
+        kind(codex_turn_failure(&lines(&[changed]))),
+        Some(FailureKind::SignInExpired)
+    );
+    for why in [
+        "",
+        " because your refresh token has expired",
+        " because your refresh token was already used",
+        " because your refresh token was revoked",
+    ] {
+        let message = format!(
+            "Your access token could not be refreshed{why}. Please log out and sign in again."
+        );
+        let row = |kind: &str, text: &str| {
+            codex(
+                5_000,
+                json!({"type":kind, "message":text, "codex_error_info":"other"}),
+            )
+        };
+        assert_eq!(
+            kind(codex_turn_failure(&lines(&[row("error", &message)]))),
+            Some(FailureKind::SignInExpired)
+        );
+        for event in [
+            "stream_error",
+            "agent_message",
+            "user_message",
+            "exec_command_end",
+        ] {
+            assert_eq!(codex_turn_failure(&lines(&[row(event, &message)])), None);
+        }
+        assert_eq!(
+            codex_turn_failure(&lines(&[row(
+                "error",
+                &format!("Tool reported: {message}")
+            )])),
+            None
+        );
+    }
+    for info in [
+        json!({"unknown":{"http_status_code":401}}),
+        json!({"http_connection_failed":{"http_status_code":401}, "other":{}}),
+    ] {
+        assert_eq!(codex_turn_failure(&lines(&[failed(5_000, info)])), None);
+    }
+}
+
+#[test]
 fn codex_failures_that_asking_again_can_get_past() {
     for info in [
         json!("server_overloaded"),
@@ -690,9 +879,8 @@ fn codex_failures_that_asking_again_can_get_past() {
     }
     for info in [
         json!("context_window_exceeded"),
-        json!("unauthorized"),
         json!("bad_request"),
-        json!({"http_connection_failed":{"http_status_code":401}}),
+        json!({"http_connection_failed":{"http_status_code":403}}),
         json!({"response_stream_connection_failed":{"http_status_code":429}}),
         json!({"unknown_kind":{"http_status_code":null}}),
         json!({"http_connection_failed":{},"response_stream_disconnected":{}}),
@@ -721,6 +909,64 @@ fn codex_failures_that_asking_again_can_get_past() {
     );
 }
 
+// [limit.switch] Codex 0.179 retries brief refusals itself before ending the turn.
+#[test]
+fn codex_spend_limits_and_short_refusals_are_told_apart() {
+    for info in [
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "gateway_spend_limit_exceeded",
+    ] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(
+            kind(codex_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{info}"
+        );
+        let bare = codex(5_000, json!({"type":"error","codex_error_info":info}));
+        let tail = lines(&[started(9_000), bare]);
+        assert_eq!(
+            kind(codex_turn_failure(&tail)),
+            Some(FailureKind::UsageLimit)
+        );
+        assert!(codex_limit_still_current(&tail, NOW_MS - 10_000, None));
+        assert_eq!(codex_turn_failure(tail.trim_end()), None);
+        assert_eq!(
+            codex_turn_failure(&format!("{tail}{}\n", started(1_000))),
+            None
+        );
+    }
+    for info in ["rate_limit_exceeded", "policy_capacity_unavailable"] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(codex_recent(&rows), Some(1), "{info}");
+        for event in ["stream_error", "error"] {
+            let warning = codex(5_000, json!({"type":event,"codex_error_info":info}));
+            assert_eq!(codex_turn_failure(&lines(&[started(9_000), warning])), None);
+        }
+    }
+}
+
+#[test]
+fn codex_spend_limits_require_the_clients_error_code() {
+    let text = failed(5_000, json!("project_spend_limit_exceeded")).to_string();
+    for payload in [
+        json!({"type":"agent_message","message":text}),
+        json!({"type":"user_message","message":text}),
+        json!({"type":"exec_command_end","aggregated_output":text}),
+        json!({"type":"error","message":text}),
+    ] {
+        let quote = codex(5_000, payload);
+        assert_eq!(codex_turn_failure(&lines(&[started(9_000), quote])), None);
+    }
+    for info in ["session_budget_exceeded", "unknown_spend_limit_exceeded"] {
+        assert_eq!(
+            codex_turn_failure(&lines(&[failed(5_000, json!(info))])),
+            None
+        );
+    }
+}
+
 #[test]
 fn codex_summaries_name_the_cause_and_its_status() {
     let summary = |info: Value| {
@@ -731,6 +977,14 @@ fn codex_summaries_name_the_cause_and_its_status() {
     assert_eq!(
         summary(json!("server_overloaded")),
         "Codex server overloaded"
+    );
+    assert_eq!(
+        summary(json!("rate_limit_exceeded")),
+        "Codex rate limit reached"
+    );
+    assert_eq!(
+        summary(json!("policy_capacity_unavailable")),
+        "Codex policy capacity unavailable"
     );
     assert_eq!(
         summary(json!({"http_connection_failed":{"http_status_code":503}})),
@@ -842,6 +1096,8 @@ fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
     let rows = [request.clone(), progress.clone(), limit.clone()];
     let log = lines(&rows);
     assert!(codex_interrupted_recap(&log, prompt, start));
+    let expired = log.replace("usage_limit_exceeded", "unauthorized");
+    assert!(codex_interrupted_recap(&expired, prompt, start));
     assert!(!codex_interrupted_recap(log.trim_end(), prompt, start));
     assert!(!codex_interrupted_recap(&log, prompt, NOW_MS - 7_000));
     assert!(!codex_interrupted_recap(
@@ -1355,6 +1611,56 @@ fn transient_failure_does_not_answer_an_open_claude_form() {
     );
     assert!(claude_turn_failure(&lines(&[ask.clone(), failure.clone()])).is_none());
     assert!(claude_turn_failure(&lines(&[ask, prompt(1200), failure])).is_some());
+}
+
+#[test]
+fn a_claude_hold_is_neither_a_sign_in_nor_a_quota_reset() {
+    let error = api_error(5_000, "authentication_failed", Value::Null, json!(401));
+    let row = worded(
+        error.clone(),
+        &format!("{CLAUDE_ACCOUNT_HELD} (Reference: TS-example)"),
+    );
+    for refusal in [
+        row.clone(),
+        worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            "Your account is on hold and can't use Claude Code.",
+        ),
+    ] {
+        let text = lines(&[refusal]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, CLAUDE_ACCOUNT_HELD);
+        assert_ne!(
+            failure.id,
+            claude_session_failure(&lines(std::slice::from_ref(&error)), SESSION)
+                .unwrap()
+                .id
+        );
+        assert_eq!(claude_session_failure(&text, "other"), None);
+        assert_eq!(claude_session_failure(text.trim_end(), SESSION), None);
+        assert!(matches!(
+            ContinuationPolicy::default().decide(&failure, 0, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+    }
+    let mut tool = worded(
+        api_error(5_000, "unknown", Value::Null, json!(403)),
+        CLAUDE_ACCOUNT_HELD,
+    );
+    tool["message"]["content"][0]["type"] = json!("tool_result");
+    for rows in [
+        vec![with(row.clone(), "isApiErrorMessage", json!(false))],
+        vec![tool],
+        vec![row, prompt(1_000)],
+        vec![worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            "Forbidden",
+        )],
+    ] {
+        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+    }
 }
 
 #[test]
@@ -1935,6 +2241,117 @@ fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
         ContinuationPolicy::default().decide(&repeat, 0, &[], None, (T + 600) * 1000),
         ContinuationDecision::LeaveToPerson(USAGE_LIMIT)
     );
+}
+
+#[test]
+fn only_an_explicit_antigravity_block_carries_an_appeal() {
+    const LINK: &str = "https://forms.gle/ExampleAppeal";
+    let details = json!({"error":{"code":403,"status":"PERMISSION_DENIED",
+        "details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":LINK}}]}});
+    let prefix = "Service error: PERMISSION_DENIED (code 403): ";
+    let direct = agy_failed(
+        1,
+        T,
+        &format!("{prefix}{AGY_BLOCKED} Submit an appeal: {LINK}"),
+    );
+    let notice = format!("{AGY_BLOCKED} {LINK}");
+    for row in [
+        direct.clone(),
+        agy_failed(1, T, &format!("{prefix}{details}")),
+        with(
+            agy_failed(1, T, "TOS_VIOLATION_CONTACT_SUPPORT"),
+            "appeal_url",
+            json!(LINK),
+        ),
+        with(agy_failed(1, T, ""), "error", details["error"].clone()),
+    ] {
+        let failure = reported(&[row, step(2, T, "CHECKPOINT", "SYSTEM")]).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, notice);
+        assert!(provider_hold(
+            vapor_proto::ProviderKind::Antigravity,
+            &failure.summary
+        ));
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "Quota exceeded")]).unwrap().id
+        );
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "UNAUTHENTICATED (code 401)")])
+                .unwrap()
+                .id
+        );
+    }
+    let form = "https://docs.google.com/forms/d/e/ExamplePublicAppealFormIdentifier/viewform";
+    let row = with(agy_failed(1, T, "TOS_VIOLATION"), "appealUrl", json!(form));
+    let failure = reported(&[row]).unwrap();
+    well_formed(&failure);
+    assert_eq!(failure.summary, format!("Submit an appeal {form}"));
+    assert!(provider_hold(
+        vapor_proto::ProviderKind::Antigravity,
+        &failure.summary
+    ));
+    for link in [
+        "https://forms.gle.example.test/fake",
+        "https://forms.gle/id?private=1",
+        "http://forms.gle/id",
+    ] {
+        let error = with(
+            agy_failed(1, T, "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"),
+            "appeal_url",
+            json!(link),
+        );
+        assert_eq!(reported(&[error]).unwrap().summary, AGY_BLOCKED);
+        assert!(!provider_hold(
+            vapor_proto::ProviderKind::Antigravity,
+            &format!("{AGY_BLOCKED} {link}")
+        ));
+    }
+    for later in [
+        with(direct.clone(), "status", json!("RUNNING")),
+        with(direct.clone(), "source", json!("MODEL")),
+        with(direct.clone(), "type", json!("TOOL_RESULT")),
+        agy_failed(2, T, &format!("The tool reported: {AGY_BLOCKED}")),
+        agy_failed(2, T, &format!("{prefix}Update billing. {LINK}")),
+        agy_failed(2, T, &format!("{prefix}Verify your account to continue.")),
+        step(2, T, "USER_INPUT", "USER_EXPLICIT"),
+    ] {
+        assert_eq!(reported(&[direct.clone(), later]), None);
+    }
+}
+
+#[test]
+fn only_a_finished_antigravity_service_error_can_expire_the_sign_in() {
+    let expired = "authentication expired; please sign in again";
+    for words in [
+        expired,
+        "saved credentials are expired or revoked",
+        "stored CLI credentials are expired or revoked; run `agy login` to sign in again",
+        "Service error: UNAUTHENTICATED (code 401): authentication expired",
+    ] {
+        let failure =
+            reported(&[agy_failed(1, T, words), step(2, T, "CHECKPOINT", "SYSTEM")]).unwrap();
+        assert_eq!(failure.kind, FailureKind::SignInExpired);
+        assert_eq!(failure.summary, ANTIGRAVITY_SIGN_IN_EXPIRED);
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "Quota exceeded")]).unwrap().id
+        );
+    }
+    let row = agy_failed(1, T, expired);
+    for other in [
+        with(row.clone(), "status", json!("RUNNING")),
+        with(row.clone(), "source", json!("MODEL")),
+        with(row.clone(), "type", json!("TOOL_RESULT")),
+        agy_failed(2, T, &format!("The tool reported: {expired}")),
+        agy_failed(2, T, "HTTP 401"),
+        step(2, T, "USER_INPUT", "USER_EXPLICIT"),
+    ] {
+        assert_eq!(reported(&[row.clone(), other]), None);
+    }
+    assert_eq!(antigravity_turn_failure(&format!("{row}\n{{")), None);
 }
 
 #[test]

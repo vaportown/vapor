@@ -155,7 +155,36 @@ def release(name):
     return MODELS["claude"].get(name, name).replace("[1m]", "")
 
 
+def chapter(last):
+    turn = json.loads(last)
+    title = LOGIN.get("chapter_title", f"Work on {turn['request']}")
+    answer = {"turn_summary": f"Finished {turn['request']}", "chapter_title": title, "chapter_summary": turn["response"],
+              "starts_chapter": turn["turn"] == 1, "finalized_chapter": None, "outcome": "done", "asks": []}
+    note("summary", answer=answer)
+    return answer
+
+
+def codex_summary(reply, params):
+    """An ephemeral app-server turn reports its answer and token counts separately."""
+    def event(method, **fields):
+        out({"method": method, "params": {"threadId": params["threadId"], "turnId": "turn", **fields}})
+
+    turn = {"id": "turn", "status": "inProgress", "items": []}
+    out({**reply, "result": {"turn": turn}})
+    event("turn/started", turn=turn)
+    answer = chapter(params["input"][0]["text"].strip().rsplit("\n", 1)[-1])
+    question = {"type": "userMessage", "id": "question"}
+    message = {"type": "agentMessage", "id": "answer", "text": json.dumps(answer)}
+    for item in (question, message):
+        event("item/started", item={"type": item["type"], "id": item["id"]})
+        event("item/completed", item=item)
+    counts = dict(inputTokens=1200, cachedInputTokens=0, cacheWriteInputTokens=0, outputTokens=90, reasoningOutputTokens=0, totalTokens=1290)
+    event("thread/tokenUsage/updated", tokenUsage={"last": counts, "total": counts})
+    event("turn/completed", turn={**turn, "status": "completed", "items": [question, message]})
+
+
 def codex_server():
+    model = None
     for line in sys.stdin:
         try:
             q = json.loads(line)
@@ -165,8 +194,26 @@ def codex_server():
         if i is None:
             continue
         a = {"jsonrpc": "2.0", "id": i}
+        params = q.get("params", {})
         if way == "initialize":
             a["result"] = {"userAgent": "codex_cli_rs/0.179.0"}
+        elif way == "config/read" and "--disable" in ARGS:
+            disabled = {name: False for flag, name in zip(ARGS, ARGS[1:]) if flag == "--disable"}
+            a["result"] = {"config": dict(model_provider="openai", forced_login_method="chatgpt", chatgpt_base_url="https://chatgpt.com/backend-api/",
+                                          model_providers={}, history={"persistence": "none"}, web_search="disabled", notify=[], mcp_servers={},
+                                          analytics={"enabled": False}, feedback={"enabled": False}, features=disabled,
+                                          otel=dict(log_user_prompt=False, exporter="none", trace_exporter="none", metrics_exporter="none"))}
+        elif way == "thread/start" and params.get("ephemeral") and params["model"].endswith("-terra"):
+            model = params["model"]
+            thread = dict(id="summary", ephemeral=True, modelProvider="openai", path=None)
+            out({**a, "result": dict(thread=thread, cwd=CWD, model=model, modelProvider="openai", reasoningEffort="low",
+                                     isolatedDynamicTools=params["isolatedDynamicTools"], approvalPolicy=params["approvalPolicy"],
+                                     instructionSources=[], runtimeWorkspaceRoots=[], sandbox=dict(type="readOnly", networkAccess=False))})
+            out({"method": "thread/started", "params": {"thread": thread}})
+            continue
+        elif way == "turn/start" and model and params["model"] == model and params["effort"] == "low":
+            codex_summary(a, params)
+            continue
         elif way == "account/read":
             a["result"] = {"account": {"type": "chatgpt", "email": LOGIN["email"], "accountId": LOGIN.get("id", "acct-" + LOGIN["email"]),
                                        "planType": LOGIN.get("plan", "pro")} if LOGIN.get("signed_in") else None, "requiresOpenaiAuth": True}
@@ -278,12 +325,8 @@ def manager(prompt, schema):
         time.sleep(2)
         note("follow-up answers", answer=answer)
     elif '"current_chapter":' in (last := prompt.strip().rsplit("\n", 1)[-1]):
-        # One turn's summary, and the chapter that it belongs to. See crates/vapor-providers/src/digest.rs.
-        turn = json.loads(last)
-        answer = {"turn_summary": f"Finished {turn['request']}", "chapter_title": f"Work on {turn['request']}", "chapter_summary": turn["response"],
-                  "starts_chapter": turn["turn"] == 1, "finalized_chapter": None, "outcome": "done", "asks": []}
         time.sleep(1)
-        note("summary", answer=answer)
+        answer = chapter(last)
     else:
         time.sleep(1)
         turns = read(f"{X}/manager.json", [])
@@ -918,7 +961,7 @@ class Client:
             self.slow = q["secs"]
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
                 "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "login": LOGIN.get("email"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
-                "typed": self.typed, "model": self.model, "args": ARGS}
+                "typed": self.typed, "model": release(self.model), "args": ARGS}
 
     def run(self):
         door = f"{X}/c/{os.getpid()}"

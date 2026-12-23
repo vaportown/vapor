@@ -9,8 +9,8 @@ use super::*;
 enum WaitFor {
     Usage,
     // The first pool snapshot can still predate the wrapper's report.
-    SignOut,
-    SignIn,
+    Unavailable,
+    Restored,
 }
 
 #[derive(Clone)]
@@ -45,8 +45,8 @@ impl OwnWait {
         }
     }
 
-    pub(super) fn require_sign_in(&mut self) {
-        self.waiting_for = WaitFor::SignOut;
+    pub(super) fn require_recovery(&mut self) {
+        self.waiting_for = WaitFor::Unavailable;
         self.reset = None;
     }
 
@@ -104,17 +104,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || availability::windows(usage).next().is_some()
             })
             .map(|usage| usage.observed_at_secs);
-        if matches!(wait.waiting_for, WaitFor::SignOut)
-            && login.readiness == AccountReadiness::SignedOut
-        {
-            wait.waiting_for = WaitFor::SignIn;
+        if matches!(wait.waiting_for, WaitFor::Unavailable) {
+            let readiness = vapor_core::lease::provider_readiness(login);
+            if *readiness == AccountReadiness::SignedOut
+                || vapor_providers::interrupted::account_held(login)
+                || provider == ProviderKind::Codex
+                    && *readiness == vapor_providers::onboarding::signed_out_of_codex()
+            {
+                wait.waiting_for = WaitFor::Restored;
+            }
         }
         wait.available = eligible
             && !full
             && match wait.waiting_for {
                 WaitFor::Usage => reading.is_some_and(|at| at > wait.refused && at <= now),
-                WaitFor::SignOut => false,
-                WaitFor::SignIn => login.readiness == AccountReadiness::Ready,
+                WaitFor::Unavailable => false,
+                WaitFor::Restored => login.readiness == AccountReadiness::Ready,
             };
         if wait
             .reset
@@ -551,23 +556,37 @@ fn only_the_first_attempt_can_use_a_deadline_instead_of_a_reading() {
 #[cfg(all(test, unix))]
 #[test]
 fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
-    let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
-        "id":"claude:test", "provider":"claude", "label":"Test", "readiness":"ready",
-        "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
-    }))
-    .unwrap();
-    let runner = PtySessionRunner::new(
-        RunnerConfig::new(ProviderKind::Claude, "/work"),
-        crate::client::LocalPoolStore::in_memory(),
-    );
-    let mut wait = OwnWait::new(&login, 100, Some(110), 0);
-    wait.require_sign_in();
-    runner.own_wait.replace(Some(wait));
-    let returned = |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);
-    assert!(!returned(&login));
-    login.readiness = AccountReadiness::SignedOut;
-    assert!(!returned(&login));
-    assert!(!runner.own_login_returned(&[], 120));
-    login.readiness = AccountReadiness::Ready;
-    assert!(returned(&login));
+    for (provider, out) in [
+        ("claude", AccountReadiness::SignedOut),
+        (
+            "claude",
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+            },
+        ),
+        ("codex", vapor_providers::onboarding::signed_out_of_codex()),
+        ("antigravity", AccountReadiness::SignedOut),
+    ] {
+        let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":format!("{provider}:test"), "provider":provider, "label":"Test", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+        }))
+        .unwrap();
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(login.provider, "/work"),
+            crate::client::LocalPoolStore::in_memory(),
+        );
+        let mut wait = OwnWait::new(&login, 100, Some(110), 0);
+        wait.require_recovery();
+        runner.own_wait.replace(Some(wait));
+        let returned =
+            |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);
+        assert!(!returned(&login));
+        login.readiness = out;
+        assert!(!returned(&login));
+        assert!(!runner.own_login_returned(&[], 120));
+        login.readiness = AccountReadiness::Ready;
+        assert!(returned(&login));
+    }
 }

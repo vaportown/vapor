@@ -216,6 +216,12 @@ impl FailureReader {
             return claude_session_failure(tail, &id);
         }
         let failure = parse_provider_failure(self.provider, tail)?;
+        if self.provider == ProviderKind::Antigravity
+            && failure.kind.login_blocked()
+            && !tail.ends_with('\n')
+        {
+            return None;
+        }
         if self.provider == ProviderKind::Codex
             && failure.kind == FailureKind::Transient
             && vapor_providers::codex::turn_status(tail).waiting()

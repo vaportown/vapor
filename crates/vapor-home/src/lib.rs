@@ -35,6 +35,8 @@ pub mod theme;
 pub mod sample;
 
 // The parts, from top to bottom.
+pub mod files;
+pub mod history;
 pub mod names;
 pub mod picker;
 pub mod prompt;
@@ -48,6 +50,7 @@ pub mod tiles;
 pub mod missions;
 
 pub mod forecast;
+pub mod settings;
 pub mod usage;
 
 pub mod first_run;

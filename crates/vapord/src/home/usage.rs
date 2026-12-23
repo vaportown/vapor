@@ -163,7 +163,6 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 /// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
-    let same_client = !crate::settings::is_on(state, vapor_proto::settings::Setting::OtherClients);
     let facts = state.logins_now(now).map(|mut rows| {
         let latest = vapor_store::usage_readings::latest_reading_time(now);
         for row in &mut rows {
@@ -194,7 +193,6 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             changed: changes(state),
             claims: state.claims_resets(),
             reserve: crate::missions::any_active(state),
-            same_client,
         }
     });
     let minute = now / 60;
@@ -232,7 +230,6 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
                 curve: None,
-                same_client,
             };
         }
     };
@@ -877,7 +874,6 @@ mod tests {
         assert!(moves(&state).await, "off by default");
         set_same_client(&state, true).await.unwrap();
         assert!(!moves(&state).await);
-        assert!(read(&state).same_client);
         let state = start();
         assert!(!moves(&state).await, "it outlives the daemon");
         set_same_client(&state, false).await.unwrap();

@@ -7,7 +7,7 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Ground, Line, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Card, Ground, Line, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
 use vapor_proto::home::Client;
@@ -123,6 +123,7 @@ pub struct Row {
     pub tap: Option<Tap>,
     pub asks: bool,
     pub more: bool,
+    pub card: Card,
     pub ground: Ground,
     /// The ground lies behind the whole tile, also behind its marks.
     pub wide: bool,
@@ -156,20 +157,33 @@ impl Row {
         (self.region, self.which, &self.key)
     }
 
+    /// It answers a question of setup, and some of that question lies beyond an edge. A switch
+    /// stands in the question itself, so it never waits.
+    pub fn is_unread(&self) -> bool {
+        self.which == Which::Setup && self.cut.missing && !self.asks
+    }
+
     /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
+    /// In a card it ends there, too, so that the hairline stays.
     pub const fn around(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
-        left - 1..left + width + 1
+        left - 1..left + self.card.room(width) + 1
+    }
+
+    /// The cells of the hairlines at both ends of a card.
+    pub const fn sides(&self) -> (u16, u16) {
+        (self.margins.mark(), self.margins.left + self.margins.width)
     }
 
     /// The cells of the ground that a row brings. The words on it stand one cell further in
     /// on a tile, and two in the preview.
     pub const fn on_ground(&self) -> Range<u16> {
-        let Margins { left, width, .. } = self.margins;
+        let left = self.margins.left;
+        let end = left + self.card.room(self.margins.width);
         match self.region {
             Region::Tiles if self.wide => self.around(),
-            Region::Tiles => left + 1..left + width,
-            Region::Main | Region::Side => left..left + width,
+            Region::Tiles => left + 1..end,
+            Region::Main | Region::Side => left..end,
         }
     }
 }
@@ -460,9 +474,14 @@ fn shorten(spots: &mut Vec<Spot>, room: usize) {
 fn fit(which: Which, line: Line, margins: Margins) -> Row {
     let mut left = spots(line.left);
     let mut right = spots(line.right);
-    let edge = usize::from(margins.left) + usize::from(margins.width);
-    let indent = usize::from(line.indent.min(margins.width));
-    let start = usize::from(margins.left) + indent - usize::from(padded(left.first()));
+    let card = line.card.within(margins.width);
+    // On a hairline, a piece of it stands before the first word.
+    let across = usize::from(card.is_line());
+    let from = usize::from(margins.left) + across;
+    let room = card.room(margins.width);
+    let edge = from + usize::from(room);
+    let indent = usize::from(line.indent.min(room));
+    let start = from + indent - usize::from(padded(left.first()));
     // The first words of the left side matter more than the last ones of the right.
     let least = width(&left).min(8);
     let end = edge + usize::from(padded(right.last()));
@@ -477,7 +496,7 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         let gap = if left.is_empty() {
             0
         } else {
-            2 - usize::from(padded(Some(first)))
+            2 + across - usize::from(padded(Some(first)))
         };
         let blank = matches!(&first.what, What::Words(t, _) if t.as_str().trim().is_empty());
         let at = end.saturating_sub(remaining);
@@ -498,6 +517,11 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
     }
     left.append(&mut right);
     let start = start as u16;
+    // The text cursor can stand after the last letter, but not on a hairline.
+    let last = match card {
+        Card::None => margins.end().saturating_sub(1),
+        _ => edge as u16,
+    };
     Row {
         region: Region::Main,
         y: 0,
@@ -506,14 +530,13 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         key: line.key,
         spots: left,
         start,
-        cursor: line
-            .cursor
-            .map(|c| start.saturating_add(c).min(margins.end().saturating_sub(1))),
+        cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),
         marked: line.marked,
         edge: line.edge,
         tap: line.tap,
         asks: line.asks,
         more: line.more,
+        card,
         ground: line.ground,
         wide: false,
         shown: false,
@@ -587,6 +610,7 @@ pub fn is_blank(line: &Line) -> bool {
         && line.cursor.is_none()
         && line.tap.is_none()
         && line.ground == Ground::None
+        && line.card == Card::None
         && !line.marked
 }
 
@@ -628,17 +652,7 @@ impl Stack {
         let low = self.parts.len().saturating_sub(self.low);
         let mut low_from = None;
         for (nth, (which, lines)) in self.parts.into_iter().enumerate() {
-            let mut lines = trim(lines);
-            // Space for a thumb between two rows of a question belongs to the same
-            // item. Otherwise the edge can hide the price without hiding a button.
-            if which == Which::Setup {
-                for i in 1..lines.len().saturating_sub(1) {
-                    let before = &lines[i - 1];
-                    if before.asks && before.key == lines[i + 1].key && is_blank(&lines[i]) {
-                        lines[i].key = before.key.clone();
-                    }
-                }
-            }
+            let lines = trim(lines);
             if !lines.is_empty() {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));
@@ -1339,6 +1353,7 @@ mod tests {
         ];
         let side = proptest::collection::vec(piece, 0..4);
         let stick = prop_oneof![Just(Stick::No), Just(Stick::Top), Just(Stick::Heading)];
+        let card = prop_oneof![Just(Card::None), Just(Card::Side), Just(Card::Rule)];
         (
             side.clone(),
             side,
@@ -1346,18 +1361,22 @@ mod tests {
             any::<bool>(),
             proptest::option::of(0_u16..90),
             stick,
+            card,
             "[ab]{0,1}",
         )
-            .prop_map(|(left, right, indent, marked, cursor, stick, key)| Line {
-                left,
-                right,
-                indent,
-                marked,
-                cursor,
-                stick,
-                key,
-                ..Line::default()
-            })
+            .prop_map(
+                |(left, right, indent, marked, cursor, stick, card, key)| Line {
+                    left,
+                    right,
+                    indent,
+                    marked,
+                    cursor,
+                    stick,
+                    card,
+                    key,
+                    ..Line::default()
+                },
+            )
     }
 
     proptest! {
@@ -1397,6 +1416,17 @@ mod tests {
                 }
                 prop_assert!(free <= cols.max(3), "{free} on {cols}: {row:?}");
                 prop_assert!(row.cursor.is_none_or(|c| c < cols.max(1)));
+                if row.card != Card::None {
+                    // The hairlines at both ends stay free, and so does the space beside them.
+                    let (start, end) = row.sides();
+                    let inside = row.spots.iter().filter(|spot| spot.width > 0);
+                    for spot in inside {
+                        prop_assert!(spot.x > start, "{row:?}");
+                        prop_assert!(spot.x + spot.width <= end, "{row:?}");
+                    }
+                    prop_assert!(end < cols && row.cursor.is_none_or(|c| c < end), "{row:?}");
+                    prop_assert!(row.around().end <= end && row.on_ground().end <= end);
+                }
             }
         }
     }
