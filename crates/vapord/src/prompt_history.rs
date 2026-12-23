@@ -54,11 +54,7 @@ pub(crate) async fn search(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let found = crate::blocking::run(move || {
-        let (mut sessions, mut chapters) = crate::home::sessions::search(&state, &q);
-        if !project.is_empty() {
-            sessions.retain(|s| std::path::Path::new(&s.folder).ends_with(&project));
-            chapters.retain(|c| sessions.iter().any(|s| s.id == c.session));
-        }
+        let (sessions, chapters) = crate::home::sessions::search_project(&state, &q, &project);
         json!({"sessions": sessions, "chapters": chapters})
     })
     .await;
@@ -637,9 +633,23 @@ mod tests {
             "facets": {"vapor.native_session": {"provider": "claude", "id": "11111111-1111-1111-1111-111111111111"}},
         }))
         .unwrap();
+        // Enough newer hits in another folder to fill an unfiltered response.
+        for n in 0..vapor_core::find::CLOSED {
+            let mut newer = task.clone();
+            newer.id = format!("newer-{n}");
+            newer.cwd = "/src/manuals".into();
+            newer.project = "manuals".into();
+            newer.updated_at_secs += 1;
+            newer
+                .facets
+                .get_mut(vapor_proto::NATIVE_SESSION_FACET)
+                .unwrap()["id"] = json!(format!("{n:08}-1111-1111-1111-111111111111"));
+            state.hold_tasks().upsert(newer);
+        }
         state.hold_tasks().upsert(task);
         let app = crate::http::router(state);
         for (uri, found) in [
+            ("/v1/search?q=pager", vapor_core::find::CLOSED),
             ("/v1/search?q=pager&project=books", 1),
             ("/v1/search?q=pager&project=other", 0),
             ("/v1/search?q=submarine", 0),

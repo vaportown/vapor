@@ -85,14 +85,32 @@ pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
         .map_err(|_| No::new(Refusal::Failed, "Vapor couldn't read the closed sessions."))
 }
 
-/// The best open and closed sessions for these words. It reads the database.
+#[cfg(test)]
 pub(crate) fn search(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
-    let (mut sessions, chapters) = matching(state, words, true);
+    search_project(state, words, "")
+}
+
+/// The best open and closed sessions in the requested folder, or all folders if empty.
+pub(crate) fn search_project(
+    state: &DaemonState,
+    words: &str,
+    project: &str,
+) -> (Vec<Session>, Vec<Chapter>) {
+    let (mut sessions, chapters) = matching_in(state, words, true, project);
     wait_for_answers(&super::needs::read(state), &mut sessions);
     (sessions, chapters)
 }
 
 fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, Vec<Chapter>) {
+    matching_in(state, words, open_too, "")
+}
+
+fn matching_in(
+    state: &DaemonState,
+    words: &str,
+    open_too: bool,
+    project: &str,
+) -> (Vec<Session>, Vec<Chapter>) {
     let query = Query::new(words);
     let layout = rex_link::layout(state);
     let panes = Panes::of(layout.as_deref());
@@ -117,7 +135,10 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
         Some(id) => seen.insert(id.clone()),
         None => true,
     });
-    rows.retain(|(session, _)| open_too || is_closed(session));
+    rows.retain(|(session, _)| {
+        (open_too || is_closed(session))
+            && (project.is_empty() || Path::new(&session.folder).ends_with(project))
+    });
 
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
