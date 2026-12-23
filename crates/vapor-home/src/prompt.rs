@@ -2905,8 +2905,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.reply(HomeReply::Done);
         t.tap("Esc undo");
         assert!(matches!(t.prompt.under, Under::Nothing));
-        assert!(t.line().starts_with("Claude · Opus 5.6 · max  Ultra"));
+        assert!(t.head().starts_with("Claude · Opus 5.6 · max  Ultra"));
         // A name in the list, and the heading while a name is typed.
+        t.cx.now += READ;
         t.press("@s");
         t.tap("Sonnet");
         assert!(t.line().starts_with("Claude · Sonnet · max  Ultra"));
