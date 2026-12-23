@@ -76,6 +76,8 @@ vapor claude
 
 In a Rex pane, the session runs right there. In another terminal, it opens in a new tab in Rex, with the same folder and options. The tab has Rex's environment, so variables that you set in the other terminal don't come along. Add `--here` to run it in that terminal, for example over SSH. A command without a screen, such as `vapor claude -p`, runs where you type it.
 
+`vapor claude --continue` opens the last conversation in this folder, whichever login has it. It runs with the model, effort, and ultracode setting that it last had.
+
 Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code starts without the key, and the commands that the agent runs get it. If you set `ANTHROPIC_BASE_URL` or a cloud provider, Vapor changes nothing.
 
 Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.

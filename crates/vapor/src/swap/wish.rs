@@ -13,8 +13,8 @@ use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountRecord, ProviderKind};
-use vapor_providers::claude_payer;
 use vapor_providers::model_cache::{self, Lists};
+use vapor_providers::{claude, claude_payer};
 
 /// The login pays for a session, and its options name the level. Claude Code would prefer what
 /// the shell says about either. Returns what to tell the person.
@@ -55,6 +55,21 @@ pub(super) fn nothing_else_decides(
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// `--continue` means the last conversation in this folder, whichever login has it. What it
+    /// ran with is known by its ID.
+    pub(super) fn name_what_continues(&mut self) {
+        if self.config.provider != ProviderKind::Claude || self.opens().is_some() {
+            return;
+        }
+        let logins = self.accounts_for_launch().unwrap_or_default();
+        let logins = logins.iter().filter(|a| a.provider == ProviderKind::Claude);
+        let folders: Vec<_> = logins
+            .filter_map(|login| super::provider_config_dir(login, ProviderKind::Claude))
+            .collect();
+        let config = &mut self.config;
+        claude::name_the_last(&mut config.extra_args, &folders, &config.cwd);
+    }
+
     /// What the session last ran in its own client, else what it was started with. Nothing
     /// when nobody said.
     fn at_home(&self) -> Option<Started> {

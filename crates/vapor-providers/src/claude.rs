@@ -276,6 +276,55 @@ pub fn resume_instead(args: &mut [String], id: &str) -> bool {
     true
 }
 
+/// Puts the ID of the folder's last conversation in the place of `--continue`. Claude Code
+/// would take the last one that a single login has. A command without a screen stays as it is,
+/// because it can go on with a conversation that a program began.
+pub fn name_the_last(args: &mut Vec<String>, profiles: &[PathBuf], cwd: &str) {
+    let options = options(args);
+    let has = |names: [&str; 2]| options.iter().position(|arg| names.contains(&arg.as_str()));
+    if let Some(at) = has(["-c", "--continue"])
+        && has(["-p", "--print"]).is_none()
+        && let Some(id) = last_conversation(profiles, cwd)
+    {
+        args.splice(at..=at, ["--resume".into(), id]);
+    }
+}
+
+/// The conversation in `cwd` that was written last. Like Claude Code, this passes over the
+/// ones that a program began and the ones without a message.
+fn last_conversation(profiles: &[PathBuf], cwd: &str) -> Option<String> {
+    let mut all = Vec::new();
+    for profile in profiles {
+        for id in conversation_ids(profile, cwd) {
+            let path = conversation_path(profile, cwd, &id);
+            let written = fs::symlink_metadata(&path).and_then(|meta| meta.modified());
+            all.extend(written.ok().map(|written| (written, profile, path, id)));
+        }
+    }
+    all.sort_by_key(|(written, ..)| std::cmp::Reverse(*written));
+    let last = all
+        .into_iter()
+        .find(|(_, profile, path, _)| a_person_began(profile, path));
+    last.map(|(.., id)| id)
+}
+
+fn a_person_began(profile: &Path, conversation: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        r#type: Option<String>,
+        is_sidechain: Option<bool>,
+        entrypoint: Option<String>,
+    }
+    let Ok(file) = open_profile_transcript(profile, conversation) else {
+        return false;
+    };
+    let rows = BufReader::new(file).lines().map_while(Result::ok);
+    rows.filter_map(|row| serde_json::from_str::<Row>(&row).ok())
+        .find(|row| row.r#type.as_deref() == Some("user") && row.is_sidechain != Some(true))
+        .is_some_and(|row| !row.entrypoint.is_some_and(|by| by.starts_with("sdk-")))
+}
+
 /// The folder of a Claude login: the saved one, or the one that the person's shell names.
 /// Nothing means the folder that Claude Code finds by itself.
 pub fn login_folder(account: &AccountRecord) -> Option<PathBuf> {
@@ -1951,6 +2000,60 @@ mod tests {
 
     fn recorded_cwd(path: &Path) -> std::io::Result<Option<String>> {
         cwd_from_transcript(&fs::File::open(path)?, "")
+    }
+
+    /// Seen in Claude Code 2.1.357, one kind after the other, each with the newest file.
+    #[test]
+    fn continue_names_the_conversation_that_claude_code_would_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = ["one", "two"].map(|name| dir.path().join(name));
+        let row = |kind: &str, by: &str, side: bool| serde_json::json!({"type": kind, "entrypoint": by, "isSidechain": side});
+        // From the oldest to the newest.
+        let conversations = [
+            (0, vec![row("user", "cli", false)]),
+            // A person began it, and a program went on.
+            (
+                1,
+                vec![row("user", "cli", false), row("user", "sdk-cli", false)],
+            ),
+            (
+                0,
+                vec![row("user", "sdk-cli", false), row("user", "cli", false)],
+            ),
+            (1, vec![row("user", "sdk-ts", false)]),
+            (0, vec![row("user", "cli", true)]),
+            (1, vec![row("system", "cli", false)]),
+        ];
+        let id = |at: usize| format!("0198f0aa-1111-7222-8333-44445555666{at}");
+        for (at, (login, rows)) in conversations.iter().enumerate() {
+            let path = conversation_path(&logins[*login], "/work/app", &id(at));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(&path, rows).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(at as u64);
+            file.set_modified(written).unwrap();
+        }
+        let named = |line: &str, cwd: &str| {
+            let mut args: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            name_the_last(&mut args, &logins, cwd);
+            args.join(" ")
+        };
+        let resumes = format!("--verbose --resume {} hello", id(1));
+        for option in ["-c", "--continue"] {
+            assert_eq!(
+                named(&format!("--verbose {option} hello"), "/work/app"),
+                resumes
+            );
+        }
+        // Nothing is there to go on with, or a program can mean its own conversation.
+        for (line, cwd) in [
+            ("--continue", "/work/other"),
+            ("-p --continue", "/work/app"),
+            ("-- --continue", "/work/app"),
+        ] {
+            assert_eq!(named(line, cwd), line);
+        }
     }
 
     #[test]
