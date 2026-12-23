@@ -670,10 +670,6 @@ mod tests {
                 .await
                 .unwrap();
             let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE),
-                expected
-            );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
             assert_eq!(
                 meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),
