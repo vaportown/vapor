@@ -551,8 +551,7 @@ pub struct ApprovalRecord {
     pub decided_at_secs: Option<u64>,
 }
 
-impl ApprovalRecord {
-}
+impl ApprovalRecord {}
 
 /// Lifecycle state of a dispatched Rex task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
