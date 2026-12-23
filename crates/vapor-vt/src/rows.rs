@@ -1,3 +1,5 @@
+#![allow(unexpected_cfgs)]
+// Kani sets cfg(kani).
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
@@ -87,16 +89,12 @@ impl Cluster {
     }
 }
 
-/// What Unicode's tables say about a width.
-#[cfg(not(kani))]
+/// What Unicode's tables say about a width. The verifier can't follow them, so it tries every
+/// answer.
 fn by_table(width: impl FnOnce() -> usize) -> usize {
+    #[cfg(kani)]
+    let width = kani::any::<usize>;
     width()
-}
-
-/// The verifier can't follow the tables, and the proofs hold for any answer.
-#[cfg(kani)]
-fn by_table(_: impl FnOnce() -> usize) -> usize {
-    kani::any()
 }
 
 /// How many columns more or fewer than here a program can give to `ch`. It can have no width by
