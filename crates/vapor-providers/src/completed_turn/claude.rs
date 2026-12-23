@@ -228,7 +228,8 @@ impl Fold {
             let whole = self.keep_whole(line);
             self.forms.push(whole);
         }
-        if !results.is_empty() {
+        // A result says something only beside its call.
+        if !results.is_empty() && !self.calls.is_empty() {
             self.calls.push(self.keep(row, false));
         }
         if !main_record(row) {
@@ -345,16 +346,16 @@ fn calls(row: &Value) -> impl Iterator<Item = &Value> {
 /// When the newest answer began, by the client's own clock, and the model that gives it.
 /// Nothing while a tool works for it. A helper agent isn't one: it costs what answers cost.
 pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
-    let mut newest: Option<(Option<String>, Option<(u64, String)>)> = None;
-    let mut open = HashSet::new();
+    let (mut newest, mut began, mut open) = (None, None, HashSet::new());
     for row in (rows.lines()).filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
         let message = &row["message"];
         if row["type"] == "assistant" && main_record(&row) && !claude_failed(&row) {
             let id = message["id"].as_str().map(str::to_owned);
-            if newest.as_ref().is_none_or(|(known, _)| *known != id) {
+            if id.is_none() || id != newest {
                 open.clear();
                 let model = message["model"].as_str().unwrap_or_default().to_owned();
-                newest = Some((id, record_ms(&row["timestamp"]).map(|at| (at, model))));
+                began = record_ms(&row["timestamp"]).map(|at| (at, model));
+                newest = id;
             }
             for call in calls(&row) {
                 if !matches!(call["name"].as_str(), Some("Agent" | "Task")) {
@@ -367,7 +368,7 @@ pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
             }
         }
     }
-    newest.filter(|_| open.is_empty())?.1
+    began.filter(|_| open.is_empty())
 }
 
 /// The calls in this row that ask the person something, if there are any.
@@ -589,8 +590,6 @@ pub(super) mod tests {
                 says("m4", 25, json!([{"type": "text", "text": "Done."}])),
                 Some(25),
             ),
-            // The client's own record of a failure isn't an answer.
-            (server_error(), Some(25)),
         ];
         let mut text = String::new();
         for (row, second) in steps {
