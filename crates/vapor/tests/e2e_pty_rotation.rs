@@ -2650,6 +2650,158 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
+    /// A pool whose answer takes as long as two more reports of the first client. The answer
+    /// waits for the daemon in life, and for the client's own sign-in check.
+    struct UnhurriedPool<P> {
+        store: P,
+        reports: PathBuf,
+    }
+
+    impl<P: vapor_core::contracts::PoolTransport> vapor_core::contracts::PoolTransport
+        for UnhurriedPool<P>
+    {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            if !req.exclude_accounts.is_empty() {
+                let reports = || fs::metadata(&self.reports).map_or(0, |file| file.len());
+                let enough = reports() + 2;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while reports() < enough && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            self.store.acquire_lease(req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.store.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.store.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.store.list_accounts()
+        }
+    }
+
+    /// Runs a Claude session that shows its weekly limit menu, and nobody answers it. Its
+    /// background workflow goes on and says so in the terminal ten times a second. The last
+    /// reading of its login still shows room in the week. With `wait`, the other login has room
+    /// only after two and a half seconds.
+    fn weekly_menu_beside_a_workflow(wait: bool) {
+        let dir = unique_temp_dir("weekly-menu-workflow");
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let menu = frame_file(
+            &dir,
+            "menu",
+            concat!(
+                "\x1b[2J\x1b[H  ⎿  You've hit your weekly limit · resets Dec 28 at 1pm\r\n",
+                "────────────────────────────────────────────────────────\r\n",
+                " What do you want to do?\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n",
+                "   2. Wait here, then continue automatically at Dec 28 at 1pm\r\n",
+                "   3. Switch to usage credits\r\n\r\n",
+                " enter to confirm · esc to cancel"
+            ),
+        );
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+printf '\033]7501;state=working:id=workflow:app=claude-code\007'
+cat '{menu}'
+printf '\033]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\007'
+n=0
+while [ "$n" -lt 100 ]; do
+  n=$((n + 1))
+  printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
+  printf x >> reports
+  [ "$n" -ne 25 ] || : > room
+  sleep 0.1
+done
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf x >> starts\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut a = make_claude_account("claude:a", "Account A", &cfg_a);
+        a.usage = Some(claude_reading(1_200, 20, 38));
+        store.upsert_account(a).unwrap();
+        let mut b = make_claude_account("claude:b", "Account B", &cfg_b);
+        b.usage = Some(claude_reading(60, if wait { 100 } else { 50 }, 60));
+        store.upsert_account(b.clone()).unwrap();
+        b.usage = Some(claude_reading(0, 0, 60));
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.limit_background_grace = Duration::from_millis(120);
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let pool = UnhurriedPool {
+            store: ChangingPool::new(store, dir.join("room"), b),
+            reports: dir.join("reports"),
+        };
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "claude:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let limits = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, PoolEvent::LimitHit { .. }))
+            .count();
+        let screen = screen.as_string();
+        assert_eq!(
+            outcome.active_account_id,
+            AccountId("claude:b".to_string()),
+            "the session stayed at the menu, and Vapor reported its limit {limits} times:\n{screen}"
+        );
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert_eq!(limits, 1, "one refusal is one limit:\n{screen}");
+        assert_eq!(fs::read(dir.join("starts")).unwrap(), b"x");
+        assert!(dir.join("received").exists());
+        let waited = screen
+            .matches("No login has room. Vapor will try again")
+            .count();
+        assert_eq!(waited, usize::from(wait), "{screen}");
+    }
+
+    /// The session moves once the menu has stood through the grace period. A report that
+    /// arrives while the pool decides is no reason to stay.
+    fn real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting() {
+        weekly_menu_beside_a_workflow(false);
+    }
+
+    /// With every login full, the session says once that it waits, and moves as soon as a login
+    /// has room. The reports of the workflow end neither the wait nor the search.
+    fn real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting() {
+        weekly_menu_beside_a_workflow(true);
+    }
+
     fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
         use std::process::{Command, Stdio};
         use vapor::host_tty::TermSize;
@@ -10547,6 +10699,7 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    /// A reading of a Claude login: how much of its five hours and of its week is used.
     fn claude_reading(age_secs: u64, five_hour: u16, week: u16) -> vapor_proto::UsageSnapshot {
         let observed_at_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -10568,6 +10721,7 @@ exit 8
         }
     }
 
+    /// A pool in which one login changes once the file `when` exists.
     struct ChangingPool {
         store: LocalPoolStore,
         when: PathBuf,
@@ -10886,6 +11040,8 @@ exit 8
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
+        real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
+        real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_off_a_held_account,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
