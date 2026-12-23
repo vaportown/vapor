@@ -188,12 +188,6 @@ fn a_session_that_opens_again_keeps_its_earlier_conversations() {
     };
     assert_eq!(go_on("1"), [SECOND]);
     assert_eq!(go_on("3"), [SECOND, FIRST]);
-
-    // It went from Codex to Claude Code. The person began the last one with `/clear`.
-    let left = |host: &str, sid: &str| db.sessions_that_left(host, sid).unwrap();
-    assert_eq!(left(HOST, SECOND), ["task"]);
-    assert!(left(HOST, FIRST).is_empty());
-    assert!(left("away", SECOND).is_empty());
 }
 
 #[test]

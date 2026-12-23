@@ -18,7 +18,7 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 
 mod branches;
 mod inbox;
-pub use branches::{GoesOn, copied_for_login, goes_on};
+pub use branches::{GoesOn, goes_on};
 pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
 
@@ -55,8 +55,7 @@ pub fn slug_for_cwd(cwd: &str) -> String {
             c => name.extend(std::iter::repeat_n('-', c.len_utf16())),
         }
     }
-    // Such a name can stand for the path, and then it stays as it is.
-    if name.len() > LONGEST && cwd.contains('/') {
+    if name.len() > LONGEST {
         // The end of a long name is a number made from the whole path, with 36 digits.
         let number = cwd.encode_utf16().fold(0_i32, |number, unit| {
             number.wrapping_mul(31).wrapping_add(unit.into())
