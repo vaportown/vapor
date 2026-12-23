@@ -21,7 +21,7 @@ Run `vapor settings continue-turns off` outside the session to stop both retries
 
 ## How each client gets it
 
-The primer travels in each client's own channel for instructions, so your prompt stays yours and a session started with no prompt gets it too. Vapor doesn't write it into your project or your client settings.
+The primer travels in each client's own channel for instructions, so your prompt stays yours and a session started with no prompt gets it too. Vapor writes nothing into your project or your client settings.
 
 | Client | Channel | When you set your own |
 | --- | --- | --- |

@@ -770,9 +770,6 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
     /// Finds the login the copier may answer for, once the client asks about a copy.
     login_lookup: Option<LoginLookup>,
-    /// The login that the session leaves for this one, if Vapor may answer here as the person
-    /// did there.
-    leaves: Option<AccountRecord>,
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
     placement: Vec<claude::Placement>,
@@ -1238,7 +1235,6 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            leaves: None,
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
@@ -3399,19 +3395,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         first.filter(|_| self.config.pin_initial_provider)
     }
 
-    /// The login that this session starts from: the one that the person chose, or the one with
-    /// the conversation that it opens or copies.
-    fn comes_from(&self) -> Option<AccountId> {
-        let copies = || {
-            let (_, id) = claude::forked_conversation(&self.config.extra_args)?;
-            self.holder_of(ProviderKind::Claude, &id)
-        };
-        self.only_login().or_else(|| {
-            let from = self.starts_from().or_else(copies)?;
-            Some(from.account)
-        })
-    }
-
     fn no_login_to_start(&self) -> String {
         let mut accounts = self.transport.list_accounts().unwrap_or_default();
         let signed_out = self.signed_out_claude.borrow();
@@ -3432,14 +3415,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map_or(&*only.0, |login| login.display_name());
             chosen = format!("You chose {name} for this session. ");
         }
-        let from = self.comes_from();
-        let from = accounts
-            .iter()
-            .find(|login| Some(&login.id) == from.as_ref());
-        let apart: Vec<_> = availability::apart(&accounts, from, &self.config)
-            .cloned()
-            .collect();
-        chosen + &no_eligible_harness_error(self.config.provider, &accounts, &apart, now, offset)
+        let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
+        chosen + &why
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -7072,7 +7049,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         ttl_secs: self.config.lease_ttl_secs,
                     };
 
-                    before_lease.leaves = Some(active.account.clone());
                     let select = self.select_replacement(
                         req,
                         evidence.use_reserve,
@@ -7266,9 +7242,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     if active.declinable.get() == Some(true) {
                         self.declinable.set(true);
-                    }
-                    if self.config.auto_approve_folder {
-                        rep.leaves = Some(active.account.clone());
                     }
                     // The old client goes on in the pane meanwhile. Typing there ends the start.
                     let admission = self.admit_replacement(&mut rep, || {
@@ -7733,12 +7706,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The person chose the login for this start, so it starts there or not at all.
         let only = self.only_login().filter(|_| initial);
         req.allow_cross_provider &= opens.is_none() && only.is_none();
-        let own_login = only.clone().or_else(|| {
-            let opens = opens.as_ref().map(|resume| resume.account.clone());
-            let opens = opens.filter(|_| self.config.provider != ProviderKind::Antigravity);
-            opens.or_else(|| self.first_login().filter(|_| initial))
-        });
-        let comes_from = if initial { self.comes_from() } else { None };
+        let own_login = opens
+            .as_ref()
+            .map(|resume| resume.account.clone())
+            .filter(|_| self.config.provider != ProviderKind::Antigravity)
+            .or_else(|| self.first_login().filter(|_| initial));
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
@@ -7769,12 +7741,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let others = others.filter(|id| *id != own).cloned();
                 request.exclude_accounts.extend(others);
             }
-            if initial {
-                let mut logins = before.accounts.iter();
-                let from = logins.find(|login| Some(&login.id) == comes_from.as_ref());
-                let apart = availability::apart(&before.accounts, from, &self.config).cloned();
-                request.exclude_accounts.extend(apart);
-            } else if !before.restrict_replacement(self, &mut request) {
+            if !initial && !before.restrict_replacement(self, &mut request) {
                 return Ok(None);
             }
             let excluded = request.exclude_accounts.clone();
@@ -11254,14 +11221,10 @@ fn unix_secs(at: SystemTime) -> u64 {
 fn no_eligible_harness_error(
     provider: ProviderKind,
     accounts: &[vapor_proto::AccountRecord],
-    apart: &[AccountId],
     now_secs: u64,
     utc_offset: i32,
 ) -> String {
-    let (separate, matching): (Vec<_>, Vec<_>) = accounts
-        .iter()
-        .filter(|a| a.provider == provider)
-        .partition(|a| apart.contains(&a.id));
+    let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
     if matching.is_empty() {
         return format!(
             "Vapor has no {} login. Run `vapor harness login {}` to add one.",
@@ -11297,9 +11260,6 @@ fn no_eligible_harness_error(
     }
     if signed_out > 0 {
         parts.push(format!("{signed_out} signed out"));
-    }
-    if !separate.is_empty() {
-        parts.push(format!("{} separate", separate.len()));
     }
     let mut says = format!("No eligible harness for `{}`", provider.as_str());
     if !parts.is_empty() {
@@ -13779,7 +13739,6 @@ mod tests {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            leaves: None,
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
@@ -17935,14 +17894,6 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         signed_out.usage.clone_from(&at_limit.usage);
         let weekly = signed_out.usage.as_mut().unwrap().weekly.as_mut().unwrap();
         weekly.resets_at_secs = Some(now + 60);
-        // The person keeps it apart from this session, whatever room it has.
-        let mut separate = limited.clone();
-        separate.id = AccountId("claude:s".into());
-        separate.readiness = AccountReadiness::Limited {
-            resets_at_secs: Some(now + 1),
-            reason: "rate limit".into(),
-        };
-        let apart = [separate.id.clone()];
         let other_provider = codex_account("codex:other", "other", Path::new("/fixture/o"), false);
 
         assert_eq!(
@@ -17954,18 +17905,16 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     at_limit,
                     limited,
                     signed_out,
-                    separate,
                     other_provider.clone()
                 ],
-                &apart,
                 now,
                 3_600,
             ),
-            "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out, 1 separate). \
+            "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out). \
              The first one is back at 1:42am. Run `vapor harness ls` to check availability."
         );
         assert_eq!(
-            no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], &[], now, 0),
+            no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], now, 0),
             "Vapor has no Antigravity login. Run `vapor harness login antigravity` to add one."
         );
         // Expired 100% window is not counted as at limit and falls back to the generic message.
@@ -17984,7 +17933,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             earned_reset_available: false,
         });
         assert_eq!(
-            no_eligible_harness_error(ProviderKind::Claude, &[expired], &[], now, 0),
+            no_eligible_harness_error(ProviderKind::Claude, &[expired], now, 0),
             "No eligible harness for `claude`. Run `vapor harness ls` to check availability."
         );
     }
@@ -18004,7 +17953,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 resets_at_secs: Some(retry),
             };
             assert_eq!(
-                no_eligible_harness_error(ProviderKind::Codex, &logins, &[], now, 0),
+                no_eligible_harness_error(ProviderKind::Codex, &logins, now, 0),
                 format!(
                     "No eligible harness for `codex` (1 held, 1 at limit).{expected} \
                      Run `vapor harness ls` to check availability."
@@ -18426,11 +18375,9 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let session = |first: &str| {
             let store = LocalPoolStore::in_memory();
             for id in ["codex:a", "codex:b", "codex:c"] {
-                let mut login = codex_account(id, id, home.path(), false);
-                if id == "codex:c" {
-                    login.set_sharing(vapor_proto::Sharing::Separate);
-                }
-                store.upsert_account(login).unwrap();
+                store
+                    .upsert_account(codex_account(id, id, home.path(), false))
+                    .unwrap();
             }
             let mut config = picked_codex(home.path(), Family::Sol);
             config.first_login = Some(AccountId(first.into()));

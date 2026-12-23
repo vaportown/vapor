@@ -228,14 +228,6 @@ pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
 }
 
-/// `A`, `A and B`, or `A, B, and C`.
-pub fn series(names: &[String]) -> String {
-    match names {
-        [first @ .., last] if first.len() > 1 => format!("{}, and {last}", first.join(", ")),
-        names => names.join(" and "),
-    }
-}
-
 /// The name in both the login row and its queue item. Keep the domain only when
 /// another login of this client would otherwise have the same name.
 pub fn login_name<'a>(

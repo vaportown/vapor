@@ -7,8 +7,6 @@
 //! terminal says so in one line. A command that nobody watches runs where it is: in a script, in
 //! a pipe, in an agent's session, and when the client opens no screen.
 
-use crate::client::VaporClient;
-use crate::onboarding::logins;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::process::Command;
@@ -72,22 +70,11 @@ pub(crate) fn screen(here: bool) -> Result<Place, String> {
 
 /// Opens the session in Rex if it belongs there. Nothing means that it runs in this terminal.
 pub(crate) async fn start(client: Client, args: &[String]) -> Option<Result<(), String>> {
-    let around = Around::look();
-    // The tab has Rex's variables, so it can't know which login this shell names.
-    let stays =
-        stays(client, args) || around.place(false) != Place::Here && names_a_login(client).await;
-    match around.place(stays) {
+    match Around::look().place(stays(client, args)) {
         Place::Here => None,
         Place::Rex => Some(crate::home_link::run_in_rex(client, args.to_vec()).await),
         Place::Nowhere => Some(Err(OVER_SSH.into())),
     }
-}
-
-async fn names_a_login(client: Client) -> bool {
-    let Ok(vapor) = VaporClient::from_env() else {
-        return false;
-    };
-    logins::named_in_shell(&vapor, client).await.is_some()
 }
 
 /// Whether the words alone keep the command in this terminal.

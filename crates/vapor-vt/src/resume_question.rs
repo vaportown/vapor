@@ -56,24 +56,20 @@ pub fn read_resume_question(screen: &VtScreen) -> Option<ResumeQuestion> {
 
 fn read(lines: &[String]) -> Option<ResumeQuestion> {
     FORMS.iter().find_map(|(choices, accept)| {
-        pointed(lines, choices).map(|selected| ResumeQuestion {
+        let first = lines.iter().rposition(|line| is_choice(line, choices[0]))?;
+        let mut below = lines[first + 1..].iter().take(ROWS_BETWEEN);
+        let second = first + 1 + below.position(|line| is_choice(line, choices[1]))?;
+        // An editor below would have a pointer of its own.
+        let mut pointers = (first..lines.len()).filter(|row| lines[*row].contains(POINTER));
+        let (Some(pointer), None) = (pointers.next(), pointers.next()) else {
+            return None;
+        };
+        let selected = [first, second].iter().position(|row| *row == pointer)?;
+        Some(ResumeQuestion {
             selected,
             accept: *accept,
         })
     })
-}
-
-/// Which of two choices the pointer is on.
-pub(crate) fn pointed(lines: &[String], choices: &[&str; 2]) -> Option<usize> {
-    let first = lines.iter().rposition(|line| is_choice(line, choices[0]))?;
-    let mut below = lines[first + 1..].iter().take(ROWS_BETWEEN);
-    let second = first + 1 + below.position(|line| is_choice(line, choices[1]))?;
-    // An editor below would have a pointer of its own.
-    let mut pointers = (first..lines.len()).filter(|row| lines[*row].contains(POINTER));
-    let (Some(pointer), None) = (pointers.next(), pointers.next()) else {
-        return None;
-    };
-    [first, second].iter().position(|row| *row == pointer)
 }
 
 /// Whether a row is this choice, with or without the pointer and a number. One word alone is too

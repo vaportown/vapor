@@ -303,7 +303,6 @@ fn home() -> Home {
         claim_by: None,
         claims_itself: false,
         sign_in_expires: None,
-        uses: None,
         changed: None,
         week: None,
         day: None,

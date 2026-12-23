@@ -4375,20 +4375,11 @@ impl DaemonState {
 
     /// Releases a live lease by fencing token, persisting and broadcasting on success.
     pub async fn release_lease(&self, token: LeaseToken) -> io::Result<bool> {
-        let (released, shares) = {
+        let released = {
             let mut ledger = self.inner.ledger.write().await;
             self.local_leases().forget(token);
-            let released = ledger.release(token);
-            let login = released.as_ref();
-            let login = login.and_then(|lease| ledger.get_account(&lease.account_id));
-            let shares = login
-                .is_some_and(|login| login.active_sessions == 0 && login.shared_with().is_some());
-            (released, shares)
+            ledger.release(token)
         };
-        // The change of a login's files can have waited for this session.
-        if shares {
-            crate::home::usage::items::refresh(self);
-        }
 
         if let Some(lease) = released {
             self.inner.runtime.trail_leases.write().await.remove(&token);

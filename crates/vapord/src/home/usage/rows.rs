@@ -6,18 +6,17 @@
 use super::Banked;
 use crate::auto_claim::unattended_allowed;
 use crate::http::DEFAULT_HOLD_REASON;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use vapor_core::codes::codes;
 use vapor_core::ranking::{
-    HELD_UNTIL, LIMIT_SEEN, account_limit_until, for_new_work, leaves_reserve, lifts_at,
-    operator_hold, rank_key, reserve_holders,
+    HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
+    reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, left, outlook, speed};
 use vapor_proto::home::{
-    Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Uses,
-    Window,
+    Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Window,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -47,8 +46,6 @@ pub(super) struct Facts {
     pub journal: Option<(PathBuf, Option<SystemTime>)>,
     /// What the person or a session did with a login last.
     pub changed: BTreeMap<AccountId, Change>,
-    /// Whose instructions and tools a login has.
-    pub uses: BTreeMap<AccountId, Uses>,
     /// Vapor claims free resets by itself.
     pub claims: bool,
     /// Vapor signs a parked login in once the active one is empty.
@@ -77,9 +74,6 @@ impl Facts {
             let name = row.last_email().unwrap_or(&row.label);
             (client(row.provider), row.id.0.as_str(), name)
         }));
-        // The forecasts are about the logins among which sessions move.
-        let together = for_new_work(&self.rows).into_iter();
-        let together: BTreeSet<_> = together.map(|row| row.id.0.as_str()).collect();
         let mut meters = BTreeMap::<Client, Vec<Meter>>::new();
         let mut listed = Vec::new();
         for row in &self.rows {
@@ -151,7 +145,6 @@ impl Facts {
                     .facets
                     .get(crate::claude_login::FACET)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
-                uses: self.uses.get(&row.id).cloned(),
                 changed: self.changed.get(&row.id).cloned(),
                 week: curves::week(&meter, now),
                 day: curves::day(&meter, now),
@@ -159,9 +152,6 @@ impl Facts {
             };
             listed.push(((back, rank_key(row, now)), login));
             let meters = meters.entry(client(row.provider)).or_default();
-            if !together.contains(row.id.0.as_str()) {
-                continue;
-            }
             // Two entries of one login share its week, and what one uses shows in both.
             let twin = |other: &&mut Meter| row.same_login_as().any(|id| id == other.id);
             let works = |meter: &Meter| (meter.usable, !meter.parked);
@@ -190,7 +180,6 @@ impl Facts {
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let (mine, meters) = (logins[0].client, &meters[&logins[0].client]);
-            let logins = logins.iter().filter(|login| together.contains(&*login.id));
             ClientUse {
                 client: mine,
                 outlook: outlook(meters, now, reserve(mine)),
@@ -200,7 +189,7 @@ impl Facts {
         });
         let mut clients: Vec<_> = clients.collect();
         if self.crosses {
-            count_moved_work(&mut clients, &self.moving(), &meters, now, reserve);
+            count_moved_work(&mut clients, &meters, now, reserve);
         }
         let meters: Vec<_> = meters.into_values().flatten().collect();
         let mut usage = Usage {
@@ -213,25 +202,13 @@ impl Facts {
         usage
     }
 
-    /// The clients among which sessions move. None leaves a separate login or comes to one.
-    fn moving(&self) -> BTreeSet<Client> {
-        let rows = self.rows.iter().filter(|row| !row.is_separate());
-        rows.map(|row| client(row.provider)).collect()
-    }
-
     /// Once every login is empty, those of each client are. Work goes on in another client
-    /// until then, so none of them lasts longer than all together. That says nothing while a
-    /// client has only separate logins, because their work stays there.
+    /// until then, so none of them lasts longer than all together.
     pub(super) fn end_together(&self, usage: &mut Usage) {
         let Outlook::Depleted { at: end, .. } = usage.outlook else {
             return;
         };
-        let moving = self.moving();
-        let mut clients = self.rows.iter().map(|row| client(row.provider));
-        if !self.crosses || !clients.all(|of| moving.contains(&of)) {
-            return;
-        }
-        for of in &mut usage.clients {
+        for of in usage.clients.iter_mut().filter(|_| self.crosses) {
             let lasts = match of.outlook {
                 Outlook::Depleted { at, .. } => at > end,
                 Outlook::OnPace { .. } | Outlook::Spare { .. } | Outlook::TooSoon { .. } => true,
@@ -268,17 +245,15 @@ impl Facts {
 }
 
 /// The sessions of an empty client go on in the first one with room, Antigravity last. If that
-/// runs out before the other is back, it had to do the work of both. `moves` has the clients
-/// with a login that takes part.
+/// runs out before the other is back, it had to do the work of both.
 fn count_moved_work(
     clients: &mut [ClientUse],
-    moves: &BTreeSet<Client>,
     meters: &BTreeMap<Client, Vec<Meter>>,
     now: Secs,
     reserve: impl Fn(Client) -> bool,
 ) {
     let (mut work, mut back) = (Vec::new(), Secs::MAX);
-    for of in clients.iter().filter(|of| moves.contains(&of.client)) {
+    for of in clients.iter() {
         if let Outlook::Empty { resets, .. } = of.outlook {
             let own = meters[&of.client].iter().cloned();
             work.extend(own.map(|meter| Meter {
@@ -289,9 +264,7 @@ fn count_moved_work(
         }
     }
     let room = |of: &&mut ClientUse| {
-        moves.contains(&of.client)
-            && of.left.is_some_and(|left| left > 0)
-            && !matches!(of.outlook, Outlook::Empty { .. })
+        of.left.is_some_and(|left| left > 0) && !matches!(of.outlook, Outlook::Empty { .. })
     };
     let takes = clients.iter_mut().filter(room);
     let takes = takes.min_by_key(|of| of.client == Client::Antigravity);
@@ -306,11 +279,8 @@ fn count_moved_work(
 
 /// Which of one client's logins, in the order Vapor uses them, gets work after the one that
 /// has it.
-fn next<'a>(
-    mut logins: impl Iterator<Item = &'a Login> + Clone,
-    switches: bool,
-) -> Option<&'a Login> {
-    let mut ready = logins.clone().filter(|l| l.state == LoginState::Ready);
+fn next(logins: &[Login], switches: bool) -> Option<&Login> {
+    let mut ready = logins.iter().filter(|l| l.state == LoginState::Ready);
     let first = ready.next().filter(|first| first.sessions == 0);
     let parked = |login: &&Login| {
         let mut shared = login.windows.iter().filter(|window| window.only.is_none());
@@ -318,7 +288,7 @@ fn next<'a>(
     };
     first
         .or_else(|| ready.next())
-        .or_else(|| logins.find(parked))
+        .or_else(|| logins.iter().find(parked))
 }
 
 fn count(resets: &[Option<Secs>]) -> u32 {
@@ -599,40 +569,6 @@ mod tests {
                 expires: NOW + 20 * HOUR,
                 several: false,
             }
-        );
-    }
-
-    // [usage.forecast]
-    #[test]
-    fn the_forecast_leaves_out_a_login_that_no_session_moves_to() {
-        let separate = |mut login: AccountRecord| {
-            login.set_sharing(vapor_proto::Sharing::Separate);
-            login
-        };
-        let claude = |id, left| row(id, ProviderKind::Claude, left, DAY);
-        let work = separate(claude("work", 9_000));
-        let left = |rows: &[AccountRecord]| match read(rows, false).outlook {
-            Outlook::TooSoon { left } => left,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(left(&[work.clone(), claude("home", 5_000)]), 50);
-        // Every new Claude session goes there, because no other login is left for one.
-        assert_eq!(
-            left(&[work, row("codex", ProviderKind::Codex, 5_000, DAY)]),
-            70
-        );
-        let first = separate(row("work", ProviderKind::Claude, 9_000, HOUR));
-        let next = |rows: &[AccountRecord]| read(rows, false).clients[0].next.clone();
-        let both = [first.clone(), claude("home", 5_000)];
-        assert_eq!(next(&both).as_deref(), Some("home"));
-        assert_eq!(next(&[first]).as_deref(), Some("work"));
-
-        // A mission's manager can't go on with the separate login.
-        let rows = [separate(claude("work", 1_000)), claude("home", 900)];
-        let states = states(&rows, true).into_iter().map(|(_, state)| state);
-        assert_eq!(
-            states.collect::<Vec<_>>(),
-            [LoginState::Kept, LoginState::Ready]
         );
     }
 
@@ -1252,15 +1188,6 @@ mod tests {
         }
         assert_eq!(read(&soon, &before).0[0].2, depleted(93));
 
-        // Sessions on separate logins stay there, and no other ones come to them.
-        for separate in [0..3, 3..6] {
-            let mut facts = facts.clone();
-            for row in &mut facts.rows[separate] {
-                row.set_sharing(vapor_proto::Sharing::Separate);
-            }
-            assert_eq!(read(&facts, &history).0[0].2, depleted(93));
-        }
-
         // Without room in Codex, it goes to Antigravity, which then does everything.
         for row in &mut facts.rows[3..6] {
             row.usage = Some(UsageSnapshot {
@@ -1312,12 +1239,8 @@ mod tests {
         // The 90% of both together last for almost seven hours.
         assert_eq!(ends(&facts), [8, 27, 27]);
         // Without a move to the other client, each of them has its own work only.
-        let mut apart = facts.clone();
-        apart.rows[1].set_sharing(vapor_proto::Sharing::Separate);
         facts.crosses = false;
-        for facts in [apart, facts] {
-            assert_eq!(ends(&facts)[..2], [8, 93]);
-        }
+        assert_eq!(ends(&facts)[..2], [8, 93]);
     }
 
     #[test]

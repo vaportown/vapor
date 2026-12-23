@@ -742,19 +742,16 @@ impl StandbySlot<StandbyWorker> {
 
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
 /// than `session` when there is another. `local` says whether a harness is enrolled here.
-/// What a session on a separate login shows stays there, so no other one judges it.
 fn judge_harnesses<'a>(
     provider: ProviderKind,
     accounts: &'a [AccountRecord],
     session: Option<&'a AccountId>,
     local: &'a impl Fn(&AccountRecord) -> bool,
 ) -> impl Iterator<Item = &'a AccountRecord> {
-    let own = session.and_then(|id| accounts.iter().find(|account| account.id == *id));
     let ready = move |account: &&AccountRecord| {
         account.provider == provider
             && matches!(account.readiness, AccountReadiness::Ready)
             && local(account)
-            && account.takes_session_from(own)
     };
     let eligible = accounts.iter().filter(ready);
     eligible
@@ -4294,28 +4291,6 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(alone.id.0, "claude:work");
-    }
-
-    #[test]
-    fn what_a_separate_login_shows_is_judged_there_and_nothing_else_is() {
-        let mut work = account("claude:work", ProviderKind::Claude);
-        work.set_sharing(vapor_proto::Sharing::Separate);
-        let accounts = [
-            work,
-            account("claude:home", ProviderKind::Claude),
-            account("antigravity:home", ProviderKind::Antigravity),
-        ];
-        let here = |_: &AccountRecord| true;
-        let judges = |own: &str, client| {
-            let own = AccountId(own.into());
-            let judges = judge_harnesses(client, &accounts, Some(&own), &here);
-            judges.map(|judge| judge.id.0.clone()).collect::<Vec<_>>()
-        };
-        let (claude, agy) = (ProviderKind::Claude, ProviderKind::Antigravity);
-        assert_eq!(judges("claude:work", claude), ["claude:work"]);
-        assert!(judges("claude:work", agy).is_empty());
-        assert_eq!(judges("claude:home", claude), ["claude:home"]);
-        assert_eq!(judges("claude:home", agy), ["antigravity:home"]);
     }
 
     // Regression: a judge could run on a harness pinned to another host, whose login is

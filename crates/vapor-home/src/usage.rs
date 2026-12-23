@@ -20,7 +20,6 @@ use crate::curve;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, about, until, when};
 use crate::layout::is_blank;
-use crate::picker::Hit;
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
@@ -29,10 +28,10 @@ use crate::view::{
     age, wrap,
 };
 use std::sync::{Arc, OnceLock, mpsc::Sender};
-use vapor_core::usage_outlook::{LATE, series};
+use vapor_core::usage_outlook::LATE;
 use vapor_proto::home::{
-    Change, Changed, Client, Curve, FIVE_HOURS, Files, Home, HomeReply, HomeRequest, Login,
-    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, Window,
+    Changed, Client, Curve, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
+    Outlook, Refusal, Secs, Session, SessionState, Window,
 };
 use vapor_proto::pool_governor::LimitException;
 use vapor_proto::settings::Settings;
@@ -50,10 +49,8 @@ const WORDS: u16 = 19;
 const SPLIT: u16 = 44;
 /// Cells before the words of a fact.
 const LABEL: usize = 12;
-const SEPARATE: &str = "Keep separate";
 const HOUR: Secs = 3_600;
-const DAY: Secs = 24 * HOUR;
-const WEEK: Secs = 7 * DAY;
+const WEEK: Secs = 7 * 24 * HOUR;
 
 #[derive(Debug, Default)]
 pub struct Usage {
@@ -160,8 +157,6 @@ enum Step {
     Menu,
     Hold,
     Claim,
-    Share,
-    Separate,
     /// The daemon's words when sessions still use the login.
     Remove(Option<String>),
     /// The clients that a login can be added for.
@@ -177,8 +172,6 @@ enum Act {
     Do(LoginAct),
     Hold(Until),
     Add(Client),
-    /// The next session runs on this login.
-    Start,
     /// Leaves a question, with these words.
     Leave(&'static str),
 }
@@ -380,99 +373,10 @@ fn summary(login: &Login, cx: &Cx) -> String {
     }
 }
 
-fn files(login: &Login) -> Option<Files> {
-    login.uses.as_ref().map(|uses| uses.files)
-}
-
-/// The login whose instructions and tools the others can share, or its folder.
-fn first(login: &Login, home: &Home) -> Option<String> {
-    let first = login.uses.as_ref()?.first.as_ref()?;
-    let all = &home.usage.logins;
-    let its = all.iter().find(|other| other.id == *first);
-    Some(its.map_or_else(|| first.clone(), |its| name(its, all)))
-}
-
-/// The names of the logins that share what this one has.
-fn sharers(login: &Login, home: &Home) -> Vec<String> {
-    let all = &home.usage.logins;
-    let shares = |other: &&Login| {
-        let uses = other.uses.as_ref();
-        uses.is_some_and(|u| u.files == Files::Shared && u.first.as_ref() == Some(&login.id))
-    };
-    let sharers = all.iter().filter(shares);
-    sharers.map(|sharer| name(sharer, all)).collect()
-}
-
-/// Whose instructions and tools a session on this login has.
-fn uses(login: &Login, home: &Home) -> Option<String> {
-    let uses = login.uses.as_ref()?;
-    let mut says = match first(login, home).filter(|_| uses.files == Files::Shared) {
-        Some(first) => format!("the instructions and tools of {first}"),
-        None => "its own instructions and tools".into(),
-    };
-    if uses.waits {
-        says.push_str(" once no session runs here");
-    }
-    if uses.files == Files::Separate {
-        says.push_str(". No session moves here or away.");
-    }
-    Some(says)
-}
-
-/// What a login that was added in the last day shares, with the one thing to press.
-fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
-    let added = |change: &Change| change.what == Changed::Added && cx.now < change.at + DAY;
-    let has_first = login.uses.as_ref().is_some_and(|uses| uses.first.is_some());
-    let shares = has_first && files(login) == Some(Files::Shared);
-    if !shares || !login.changed.as_ref().is_some_and(added) {
-        return Vec::new();
-    }
-    let (long, short) = ("Uses your instructions and tools", "Uses your instructions");
-    let tap = format!("separate {}", login.id);
-    let pill = Piece::tap(Tone::Text, format!(" {SEPARATE} "), tap);
-    let arrow = Piece::new(Tone::Dim, "↳ ");
-    let used = arrow.width() + 1 + pill.width();
-    let fits = |says: &&str| says.width() + used <= room;
-    match [long, short].into_iter().find(fits) {
-        Some(says) => {
-            let says = Piece::new(Tone::Dim, format!("{says} "));
-            vec![Line::new("", vec![arrow, says, pill])]
-        }
-        None => {
-            let says = Line::new("", vec![arrow, Piece::new(Tone::Dim, short)]);
-            let thumbs = cx.narrow() && cx.room.is_none();
-            [vec![says], in_rows(vec![pill], room, thumbs)].concat()
-        }
-    }
-}
-
 /// The words that a step asks with.
-fn question(step: &Step, login: &Login, home: &Home) -> String {
+fn question(step: &Step, login: &Login) -> String {
     match step {
         Step::Menu | Step::Add | Step::Settings => String::new(),
-        Step::Share => match first(login, home) {
-            Some(first) => format!(
-                "Use the instructions and tools of {first}? Vapor keeps what {} has of its own in \
-                 the folder before-sharing, and sessions can move here and away.",
-                name(login, &home.usage.logins)
-            ),
-            None => "Let sessions move here and away?".into(),
-        },
-        Step::Separate => {
-            let stays = "No session moves here or away then";
-            let then = match sharers(login, home).as_slice() {
-                _ if files(login) == Some(Files::Shared) => {
-                    format!("{stays}, and it gets its own instructions and tools back.")
-                }
-                [] => format!("{stays}."),
-                [one] => format!("{stays}, and {one} gets its own instructions and tools back."),
-                more => {
-                    let more = series(more);
-                    format!("{stays}, and {more} get their own instructions and tools back.")
-                }
-            };
-            format!("Keep {} separate? {then}", name(login, &home.usage.logins))
-        }
         Step::Hold => "A hold keeps new sessions off this login.".into(),
         Step::Claim => {
             let lost = week(login).map(|week| week.left).filter(|left| *left > 0);
@@ -536,9 +440,6 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     facts.push(("Read", read + &why.unwrap_or_default()));
     if let Some(at) = login.sign_in_expires {
         facts.push(("Sign-in", format!("expires {}", when(at))));
-    }
-    if let Some(says) = uses(login, home) {
-        facts.push(("Uses", says));
     }
     if let Some(change) = &login.changed {
         let what = match change.what {
@@ -638,30 +539,19 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         _ => (false, false),
     };
     let unsure = login.state == LoginState::Unknown || late(login, now).is_some();
-    let files = files(login);
-    let separate = files == Some(Files::Separate);
-    let has_first = login.uses.as_ref().is_some_and(|uses| uses.first.is_some());
     let first = match login.state {
         LoginState::SignedOut => Act::Do(LoginAct::SignIn),
         LoginState::OnHold { .. } => Act::Do(LoginAct::Resume),
         LoginState::Parked => Act::Do(LoginAct::MakeActive),
         LoginState::Empty if login.to_claim > 0 => Act::Show(Step::Claim),
         _ if unsure || login.trouble.is_some() => Act::Do(LoginAct::ReadAgain),
-        LoginState::Ready if separate => Act::Start,
         _ => Act::Show(Step::Hold),
     };
     let rest = [
-        // Vapor starts none here by itself.
-        (separate && login.state == LoginState::Ready, Act::Start),
         (!held && !signed_out, Act::Show(Step::Hold)),
         (true, Act::Do(LoginAct::ReadAgain)),
         (login.to_claim > 0 && !signed_out, Act::Show(Step::Claim)),
         (login.sign_in_expires.is_some(), Act::Do(LoginAct::SignIn)),
-        (files.is_some() && !separate, Act::Show(Step::Separate)),
-        (
-            separate || files == Some(Files::Own) && has_first,
-            Act::Show(Step::Share),
-        ),
         (true, Act::Show(Step::Remove(None))),
     ];
     let rest = rest.into_iter().filter(|(may, act)| *may && *act != first);
@@ -1053,8 +943,6 @@ impl Usage {
                 .map(Act::Hold)
                 .into(),
             Some(Step::Claim) => vec![Act::Do(LoginAct::ClaimReset), Act::Leave("Not now")],
-            Some(Step::Share) => vec![Act::Do(LoginAct::Share), Act::Leave("Not now")],
-            Some(Step::Separate) => vec![Act::Do(LoginAct::KeepSeparate), Act::Leave("Not now")],
             Some(Step::Remove(why)) => {
                 let anyway = why.is_some();
                 vec![Act::Do(LoginAct::Remove { anyway }), Act::Leave("Keep")]
@@ -1086,8 +974,6 @@ impl Usage {
             Act::Do(LoginAct::ClaimReset) if waits => "Claiming…",
             Act::Show(Step::Hold) => "Hold…",
             Act::Show(Step::Claim) => "Claim a reset…",
-            Act::Show(Step::Share) => "Share…",
-            Act::Show(Step::Separate) => "Keep separate…",
             Act::Show(Step::Remove(_)) => "Remove…",
             Act::Show(Step::Add) => "Add a login…",
             Act::Show(Step::Settings) => "Settings",
@@ -1096,9 +982,6 @@ impl Usage {
             Act::Do(LoginAct::ClaimReset) => "Claim it",
             Act::Do(LoginAct::SignIn) => "Sign in again…",
             Act::Do(LoginAct::MakeActive) => "Make active…",
-            Act::Do(LoginAct::Share) => "Share",
-            Act::Do(LoginAct::KeepSeparate) => SEPARATE,
-            Act::Start => "New session",
             Act::Do(LoginAct::Remove { anyway: false }) => "Remove",
             Act::Do(LoginAct::Remove { anyway: true }) => "Remove anyway",
             Act::Show(Step::Menu) | Act::Do(LoginAct::Hold { .. }) => "",
@@ -1147,7 +1030,7 @@ impl Usage {
             lines.push(head::who(login, width));
             lines.extend(words(Tone::Dim, &summary(login, cx), room));
         } else if !menu {
-            lines.extend(words(Tone::Text, &question(step, login, home), room));
+            lines.extend(words(Tone::Text, &question(step, login), room));
         }
         let id = Some(login.id.as_str());
         let pills = self.buttons(&self.pills(home, cx), id, Tone::Text, cx);
@@ -1216,9 +1099,7 @@ impl Usage {
                 lines.extend(rows.into_iter().map(|line| Line { indent, ..line }));
             };
             under(offer.into_iter().collect(), indent);
-            if !unfolds {
-                under(shares(login, cells + 2, cx), indent);
-            } else {
+            if unfolds {
                 // On a phone, the words need these cells.
                 let indent = if cx.narrow() { indent.min(2) } else { indent };
                 let width = cx.width.saturating_sub(indent);
@@ -1346,11 +1227,6 @@ impl Usage {
                 return Did::Done;
             }
             Act::Add(client) => return self.ask(HomeRequest::AddLogin { client }),
-            Act::Start => {
-                let id = self.chosen(home).map(|login| login.id.clone());
-                let prompt = |id| Then::Tap(Which::Prompt, Tap(Hit::Login(id).tap()));
-                return id.map_or(Did::Done, |id| Did::And(prompt(id)));
-            }
             Act::Do(act) => act,
             Act::Hold(until) => LoginAct::Hold {
                 until: match until {
@@ -1490,9 +1366,7 @@ impl Part for Usage {
                 // So nothing moves by itself. Two rows stay free for a tight five hours, and
                 // two are for the days and the empty row.
                 let offers = usage.logins.iter().filter(|of| offer(of, 0, cx).is_some());
-                let room = usize::from(width.saturating_sub(rows::indent(width)));
-                let shares = usage.logins.iter().map(|of| shares(of, room, cx).len());
-                let rows = usage.logins.len() + offers.count() + shares.sum::<usize>() + 2;
+                let rows = usage.logins.len() + offers.count() + 2;
                 let high = most.saturating_sub(rows.max(lines.len()) + 2);
                 if high >= CURVE.0 {
                     lines.splice(0..0, above(curve, high.min(CURVE.1), home, cx));
@@ -1571,13 +1445,6 @@ impl Part for Usage {
             }
             "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
-            "separate" => {
-                (self.at, self.step) = (Row::Login(of.into()), None);
-                self.find(home, cx);
-                // The highlight is on another login if this one went away.
-                let (id, act) = (of.to_owned(), LoginAct::KeepSeparate);
-                return self.ask(HomeRequest::Login { id, act });
-            }
             "more" => self.show_all(home, cx),
             "login" => {
                 let to = Row::Login(of.into());
@@ -1700,13 +1567,14 @@ impl Part for Usage {
             _ => (Row::Last, self.step == Some(Step::Add)),
         };
         let here = here && self.at == row;
-        let act = match to {
-            HomeRequest::Login { act, .. } => Some(act),
-            _ => None,
-        };
         // The person waits for the numbers, and they are on this row.
-        let stays = act == Some(&LoginAct::ReadAgain);
-        let shares = matches!(act, Some(LoginAct::Share | LoginAct::KeepSeparate));
+        let stays = matches!(
+            to,
+            HomeRequest::Login {
+                act: LoginAct::ReadAgain,
+                ..
+            }
+        );
         match reply {
             HomeReply::Refused { why, say } if here && why == Refusal::InUse => {
                 self.show(Some(Step::Remove(Some(say))));
@@ -1717,8 +1585,6 @@ impl Part for Usage {
                 }
                 return Did::And(Then::Say(say));
             }
-            // The login's page says what it uses.
-            _ if here && shares => self.show(Some(Step::Menu)),
             _ if here && !stays => self.back(),
             _ => {}
         }

@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The repositories a folder belongs to, and what a person said about them to a client.
+//! The repositories a folder belongs to, and what a person said about trusting them.
 //!
 //! In a subfolder and in a worktree, Claude Code and Codex ask about the whole repository and
 //! save the answer for its root. For a worktree that is the main repository's root, which can
@@ -31,15 +31,6 @@ pub fn repository_roots(folder: &Path) -> Vec<PathBuf> {
     std::iter::once(top.to_path_buf())
         .chain(main_repository(top))
         .collect()
-}
-
-/// The folder that stands for a project in Claude Code: the main folder of its repository, so
-/// that all worktrees have the same memory, servers, and answers. Without a repository it is the
-/// folder itself.
-pub(crate) fn project(cwd: &Path) -> Option<PathBuf> {
-    let cwd = cwd.canonicalize().ok()?;
-    let main = repository_roots(&cwd).pop();
-    Some(main.unwrap_or(cwd))
 }
 
 /// The root of the repository that the linked worktree `top` belongs to. The two name each
@@ -92,42 +83,25 @@ pub fn trusted(
     Some(trusted)
 }
 
-/// What the person said on the login in `folder` when Claude Code asked whether the project of
-/// `cwd` may import files from another folder. `None` if it never asked there.
-pub fn imports(folder: &Path, cwd: &Path) -> Option<bool> {
-    let mut projects = claude_projects(&crate::claude_auth::settings_file(folder));
-    let said = projects.remove(project(cwd)?.to_str()?)?;
-    let is_set = |answer: &str| said[answer].as_bool() == Some(true);
-    let allowed = is_set("hasClaudeMdExternalIncludesApproved");
-    let asked = is_set("hasClaudeMdExternalIncludesWarningShown");
-    (allowed || asked).then_some(allowed)
-}
-
 /// Claude Code sets `projects[root].hasTrustDialogAccepted` in its settings file. It keeps no
 /// no: `false` can also mean that nobody was asked.
 fn claude_said(login: Option<&Path>, home: Option<&Path>) -> Said {
-    let file = match login {
-        Some(folder) => Some(crate::claude_auth::settings_file(folder)),
-        None => home.map(|home| home.join(".claude.json")),
-    };
-    let projects = file.map(|file| claude_projects(&file)).unwrap_or_default();
-    projects
-        .into_iter()
-        .filter(|(_, project)| project["hasTrustDialogAccepted"].as_bool() == Some(true))
-        .map(|(root, _)| (root, true))
-        .collect()
-}
-
-/// What Claude Code keeps about each project, by its root.
-fn claude_projects(file: &Path) -> BTreeMap<String, serde_json::Value> {
-    #[derive(Default, serde::Deserialize)]
+    #[derive(serde::Deserialize)]
     struct Settings {
         #[serde(default)]
         projects: BTreeMap<String, serde_json::Value>,
     }
-    let text = text_of(file, RECORD).unwrap_or_default();
-    let settings: Settings = serde_json::from_str(&text).unwrap_or_default();
-    settings.projects
+    let file = match login {
+        Some(folder) => Some(crate::claude_auth::settings_file(folder)),
+        None => home.map(|home| home.join(".claude.json")),
+    };
+    let text = file.and_then(|file| text_of(&file, RECORD).ok());
+    let settings = text.and_then(|text| serde_json::from_str::<Settings>(&text).ok());
+    let projects = settings.into_iter().flat_map(|settings| settings.projects);
+    projects
+        .filter(|(_, project)| project["hasTrustDialogAccepted"].as_bool() == Some(true))
+        .map(|(root, _)| (root, true))
+        .collect()
 }
 
 /// Codex keeps yes and no, and only where the person said it: another login asks again.
@@ -399,34 +373,5 @@ mod tests {
         assert_eq!(ask(), Some(Vec::new()));
         fs::create_dir_all(at.join(own)).unwrap();
         assert_eq!(ask(), None);
-    }
-
-    /// Claude Code asks once on each login, and all worktrees of a repository have one answer.
-    #[test]
-    fn the_answer_about_imports_is_read_for_the_whole_project() {
-        let (_dir, at) = place("imports");
-        let (repo, tree, login) = (at.join("repo"), at.join("tree"), at.join("login"));
-        link(&repo.join(".git"), &tree);
-        fs::create_dir_all(tree.join("sub")).unwrap();
-        fs::create_dir(&login).unwrap();
-        let root = repo.to_str().unwrap();
-        let (yes, shown) = (
-            "hasClaudeMdExternalIncludesApproved",
-            "hasClaudeMdExternalIncludesWarningShown",
-        );
-        for (said, answer) in [
-            (serde_json::json!({yes: true, shown: true}), Some(true)),
-            (serde_json::json!({yes: false, shown: true}), Some(false)),
-            (serde_json::json!({yes: false, shown: false}), None),
-            (serde_json::json!({}), None),
-        ] {
-            let record = serde_json::json!({"projects": {root: said}});
-            fs::write(login.join(".claude.json"), record.to_string()).unwrap();
-            for cwd in [repo.clone(), tree.join("sub")] {
-                assert_eq!(imports(&login, &cwd), answer, "{record}");
-            }
-            assert_eq!(imports(&login, &at), None);
-        }
-        assert_eq!(imports(&at.join("none"), &repo), None);
     }
 }

@@ -50,8 +50,6 @@ pub(crate) enum Hit {
     Keys,
     MakeDefault,
     Pick(Word),
-    /// Chooses this login for the next start. Only its own page has it.
-    Login(String),
 }
 
 impl Hit {
@@ -454,17 +452,6 @@ fn on_hold(target: Target, home: &Home) -> bool {
     logins.peek().is_some() && logins.all(|l| matches!(l.state, LoginState::OnHold { .. }))
 }
 
-/// The login that a start has to name, because no other one has the model and this one is
-/// separate.
-fn apart(target: Target, home: &Home) -> Option<&Login> {
-    let Target::Model(family) = target else {
-        return None;
-    };
-    let model = find(home, family).filter(|m| m.room == Room::NoLogin)?;
-    let first = model.order.first()?;
-    home.usage.logins.iter().find(|login| login.id == *first)
-}
-
 /// Why something can't start, or when it comes back.
 pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
     match room(target, home) {
@@ -472,7 +459,6 @@ pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
         Room::UsedUp { .. } if on_hold(target, home) => Some("on hold".into()),
         Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
         Room::UsedUp { until: None } => Some("no room".into()),
-        Room::NoLogin if apart(target, home).is_some() => Some("separate".into()),
         Room::NoLogin => Some("signed out".into()),
     }
 }
@@ -499,13 +485,7 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     }
     Some(match room(target, home) {
         Room::Ready => return None,
-        Room::NoLogin => match apart(target, home) {
-            Some(login) => {
-                let login = usage::name(login, &home.usage.logins);
-                format!("Only {login} offers {name}. Start it on that login's page.")
-            }
-            None => format!("No signed-in login offers {name}."),
-        },
+        Room::NoLogin => format!("No signed-in login offers {name}."),
         Room::UsedUp { until } => {
             let why = if on_hold(target, home) {
                 format!("Every login for {name} is on hold.")
@@ -573,10 +553,7 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         .iter()
         .flat_map(|m| m.order_for(choice.effort, choice.ultra));
     let login = |id: &String| all.iter().find(|login| login.id == *id);
-    let logins: Vec<_> = match pick.named(home) {
-        Some(only) => vec![only],
-        None => order.filter_map(login).collect(),
-    };
+    let logins: Vec<_> = order.filter_map(login).collect();
     let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
     let who = match (refusal(pick, home, cx), &names[..]) {
         (Some(why), _) => why,
@@ -1061,58 +1038,6 @@ pub(crate) mod tests {
         home.usage.logins.retain(|login| login.id != claude);
         assert!(recent(&home).is_empty(), "the login is gone");
         assert_eq!(pick.choice(&home).login, None);
-    }
-
-    #[test]
-    fn a_model_that_only_a_separate_login_has_names_that_login() {
-        let mut home = sample();
-        let claude = &mut home.models[0].models;
-        let opus = claude.iter_mut().find(|m| m.family == Family::Opus);
-        let opus = opus.unwrap();
-        (opus.room, opus.order) = (Room::NoLogin, vec!["claude-a".into()]);
-        let target = Target::Model(Family::Opus);
-        let mut pick = Pick::default().with(target);
-        assert_eq!(away(target, &home, &CX).as_deref(), Some("separate"));
-        let why = "Only Claude A offers Opus. Start it on that login's page.";
-        assert_eq!(refusal(&pick, &home, &CX).as_deref(), Some(why));
-        let shown = |pick: &Pick| {
-            let lines = preview(pick, &home, &CX);
-            lines.iter().map(Line::text).collect::<Vec<_>>().join("\n")
-        };
-        assert!(shown(&pick).contains(why), "{}", shown(&pick));
-
-        pick.login = Some("claude-a".into());
-        assert_eq!(refusal(&pick, &home, &CX), None);
-        assert!(shown(&pick).contains("Uses Claude A."), "{}", shown(&pick));
-    }
-
-    #[test]
-    fn the_logins_beside_the_models_are_those_that_a_start_can_use() {
-        let mut home = sample();
-        all_logins(&mut home);
-        let claude = home
-            .usage
-            .logins
-            .iter()
-            .filter(|l| l.client == Client::Claude);
-        let ids: Vec<_> = claude.map(|login| login.id.clone()).collect();
-        assert!(ids.len() > 1);
-        let last = ids.last().unwrap();
-        let pick = Pick {
-            login: Some(last.clone()),
-            ..Pick::default()
-        };
-        let login = home
-            .usage
-            .logins
-            .iter_mut()
-            .find(|l| l.id == *last)
-            .unwrap();
-        login.state = LoginState::Ready;
-        let name = usage::name(pick.named(&home).unwrap(), &home.usage.logins);
-        let lines = preview(&pick, &home, &CX);
-        let text: Vec<_> = lines.iter().map(Line::text).collect();
-        assert!(text.contains(&format!("Uses {name}.")), "{text:?}");
     }
 
     #[test]

@@ -1045,14 +1045,10 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = &'a mut Session
     use vapor_proto::settings::Setting;
     let switch = crate::settings::is_on(state, Setting::SwitchLogins);
     let cross = switch && crate::settings::is_on(state, Setting::OtherClients);
-    let (resets, separate) = super::models::resets(state);
-    let is_separate = |login: &str| separate.iter().any(|id| id.0 == login);
+    let resets = super::models::resets(state);
     for session in waiting {
-        let own = session.login.as_deref();
-        let stays = !switch || own.is_some_and(is_separate);
         let allowed = |reset: &&super::models::Reset| {
-            let to = reset.login.0.as_str();
-            if own != Some(to) && (stays || is_separate(to)) {
+            if !switch && session.login.as_ref() != Some(&reset.login.0) {
                 return false;
             }
             if reset.family.client() == session.client {

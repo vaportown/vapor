@@ -41,7 +41,12 @@ pub fn slug_for_cwd(cwd: &str) -> String {
     let mut name = String::with_capacity(cwd.len());
     for c in cwd.chars() {
         match c {
-            c if joins(c) => {
+            // A Mac can write an accent, or each part of a Korean syllable, as a character of
+            // its own. Claude Code first joins it with the one before.
+            '\u{300}'..='\u{36f}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{1161}'..='\u{1175}'
+            | '\u{11a8}'..='\u{11c2}' => {
                 name.pop();
                 name.push('-');
             }
@@ -67,15 +72,6 @@ pub fn slug_for_cwd(cwd: &str) -> String {
         name.extend(end.iter().rev());
     }
     name
-}
-
-/// Whether Claude Code joins this character with the one before. A Mac can write an accent, or
-/// each part of a Korean syllable, as a character of its own.
-pub(crate) fn joins(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}'
-        | '\u{3099}'..='\u{309a}'
-        | '\u{1161}'..='\u{1175}'
-        | '\u{11a8}'..='\u{11c2}')
 }
 
 /// Finds the most recently modified regular `.jsonl` transcript inside

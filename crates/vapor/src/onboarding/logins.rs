@@ -11,12 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vapor_core::ranking::timed_hold;
 use vapor_os::private_file;
-use vapor_proto::home::Client;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
     PoolSnapshot, ProviderKind,
 };
-use vapor_providers::{claude, claude_auth, codex_rpc, host_identity, import, sharing};
+use vapor_providers::{claude, claude_auth, codex_rpc, host_identity, import};
 
 /// A client answers in about a second. This only ends one that hangs.
 const READ_WITHIN: Duration = Duration::from_secs(20);
@@ -310,28 +309,6 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
     rows
 }
 
-/// The separate login whose folder the person's shell names, as in
-/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`. No session goes there by itself, and the
-/// person just said so. Among the others Vapor picks, whatever the shell names.
-pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Option<AccountId> {
-    let (client, folder) = match client {
-        Client::Claude => (ProviderKind::Claude, claude_auth::inherited_profile()?),
-        // In a session that Vapor started, the variable names the folder of its login.
-        Client::Codex if std::env::var_os("VAPOR_ACCOUNT_ID").is_none() => {
-            let folder = std::env::var_os("CODEX_HOME").filter(|folder| !folder.is_empty())?;
-            (ProviderKind::Codex, PathBuf::from(folder))
-        }
-        _ => return None,
-    };
-    let home = vapor_os::paths::local_client_home()?;
-    let logins = rows(vapor.snapshot().await.ok()?, client, &home);
-    let is_named = |login: &AccountRecord| {
-        let own = sharing::folder(login, &home).filter(|_| login.is_separate());
-        own.is_some_and(|own| claude_auth::same_folder(&own, &folder))
-    };
-    logins.into_iter().find(is_named).map(|login| login.id)
-}
-
 /// The address a saved login belongs to, as far as Vapor knows without asking the client.
 pub(crate) fn address(row: &AccountRecord) -> Option<String> {
     ExclusiveSlotMeta::email_for(row)
@@ -534,43 +511,4 @@ fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
         assert_eq!(saved.label, "Work");
         assert_eq!(home.calls("add login"), 2);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::onboarding::stand_in::alone_in_shell;
-    use vapor_proto::Sharing;
-
-    #[test]
-    fn a_shell_that_names_the_folder_of_a_separate_login_means_that_login() {
-        let shell = [("CLAUDE_CONFIG_DIR", "work"), ("CODEX_HOME", "team")];
-        alone_in_shell(&shell, |home| async move {
-            let vapor = VaporClient::new("http://127.0.0.1:1", Some(home.store())).unwrap();
-            for (client, provider, folder) in [
-                (Client::Claude, ProviderKind::Claude, "work"),
-                (Client::Codex, ProviderKind::Codex, "team"),
-            ] {
-                let place = home.0.join(folder);
-                std::fs::create_dir(&place).unwrap();
-                let named = async || named_in_shell(&vapor, client).await;
-                assert_eq!(named().await, None, "Vapor has no such login");
-
-                let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
-                    "id": folder, "provider": provider, "label": folder, "config_dir": place,
-                    "readiness": "ready", "supports_images": true,
-                    "active_sessions": 0, "active_frontier_sessions": 0,
-                }))
-                .unwrap();
-                home.store().upsert_account(login.clone()).unwrap();
-                assert_eq!(named().await, None, "Vapor picks among the shared ones");
-
-                home.store().remove_account(&login.id, false).unwrap();
-                login.set_sharing(Sharing::Separate);
-                home.store().upsert_account(login.clone()).unwrap();
-                assert_eq!(named().await, Some(login.id));
-            }
-            assert_eq!(named_in_shell(&vapor, Client::Antigravity).await, None);
-        });
-    }
 }

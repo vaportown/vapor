@@ -52,12 +52,11 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 
 ## Usage, harnesses, and fuel
 
-- `vapor harness ls` lists harnesses and whether each is ready. No session moves to or from one marked `separate`. `vapor harness health` compares them. `vapor harness resets` lists resets and shows how many sessions continued without you after a limit in the last 30 days. Use `--json` for the counts and the sessions that needed help, closed, or are still waiting.
+- `vapor harness ls` lists harnesses and whether each is ready. `vapor harness health` compares them. `vapor harness resets` lists resets and shows how many sessions continued without you after a limit in the last 30 days. Use `--json` for the counts and the sessions that needed help, closed, or are still waiting.
 - One fuel is $0.01 at standard API rates. `vapor trail fuel` reports priced usage, and `vapor trail forecast --account <name> --fuel <n>` tests whether work fits before a quota resets.
 - `vapor trail list --project <name>` and `vapor trail show <id>` read the records of past sessions. Text from `--include-text` is private. Never commit it.
 - `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in. With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. The event log records these actions with this session's ID.
 - If `vapor harness add` finds an existing login, it shows the saved ID. Pass `--label <name>` to change its label.
-- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can name the folder of a login that shares the person's instructions and tools. Its `CLAUDE.md` or `AGENTS.md` is then a link into the folder of their first login. When the person wants a skill or a rule in every session, add it to that folder. For an MCP server, run `env -u CLAUDE_CONFIG_DIR claude mcp add`.
 - To sign in, the person runs `vapor harness login <id>` in a terminal of their own, or `vapor harness login <claude|codex|antigravity>` for a new login.
 - Vapor can claim free resets automatically. Leave these commands to the person. To remove a harness, switch logins, or claim a reset manually, they can run `vapor harness rm <id>`, `vapor harness switch <id>`, or `vapor harness claim-reset <id>`.
 
