@@ -763,8 +763,8 @@ async fn a_slow_opencode_refresh_leaves_claude_and_the_last_row_available() {
     tokio::join!(slow, async {
         started.await.unwrap();
         assert_eq!(read(&state), both);
-        launch(&state, Family::Opus).unwrap();
-        assert!(launch(&state, Family::Kimi).is_err());
+        launch(&state, Family::Opus, None).unwrap();
+        assert!(launch(&state, Family::Kimi, None).is_err());
         resume.send(()).unwrap();
     });
     assert!(wake.has_changed().unwrap());
@@ -808,18 +808,19 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     for _ in 0..3 {
         rows[0].models.rotate_left(1);
         let family = rows[0].models[0].family;
-        launch(&state, family).unwrap();
+        launch(&state, family, None).unwrap();
         let paid = Choice {
             target: Target::Model(family),
             effort: None,
             ultra: false,
             folder: None,
+            login: None,
         };
         assert!(set_default(&state, paid).await.is_err());
         assert_eq!(std::fs::read(file(&state).unwrap()).unwrap(), before);
         assert_eq!(choices_for(&state, &rows).default, usual);
     }
-    assert!(launch(&state, Family::Opus).is_err());
+    assert!(launch(&state, Family::Opus, None).is_err());
 
     // A paid choice saved by an older daemon can still be picked from the recent list.
     let paid = Choice {
@@ -852,7 +853,7 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     assert_eq!(choices(&again).default, local);
     std::fs::remove_dir(installed).unwrap();
     assert_eq!(choices(&again).default, local);
-    assert!(launch(&again, Family::Local).is_err());
+    assert!(launch(&again, Family::Local, None).is_err());
     forget_levels(&again).unwrap();
     assert_eq!(choices(&again).default.target, opus);
 }

@@ -144,6 +144,20 @@ pub fn own_group(command: &mut Command) -> &mut Command {
     }
 }
 
+/// Whether somebody typed this command at the prompt of a shell, which gives each such command a
+/// process group of its own. What a script starts stays in the script's group, and what a
+/// terminal starts without a shell leads a session.
+pub fn typed_at_a_prompt() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: the three calls only read numbers of this process.
+        let (own, group, session) = unsafe { (libc::getpid(), libc::getpgrp(), libc::getsid(0)) };
+        group == own && session != own
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 /// Starts `program` so that it can't read what is in `folder`. Only macOS can hide one folder
 /// from a program. Elsewhere, and when there is no such folder, it starts as usual.
 pub fn without_folder(program: &str, folder: &std::path::Path) -> Command {
@@ -680,6 +694,40 @@ mod tests {
         // On a thread of its own, so that the other tests keep theirs.
         let raised = std::thread::spawn(raise_priority).join().unwrap();
         assert_eq!(raised, cfg!(target_os = "macos"));
+    }
+
+    // The test starts itself as a shell does it for a person, as a script does, and as a terminal.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_command_from_a_prompt_has_a_group_and_no_session() {
+        use std::os::unix::process::CommandExt;
+        const ASKED: &str = "VAPOR_OS_TEST_TYPED";
+        if std::env::var_os(ASKED).is_some() {
+            println!("typed: {}", typed_at_a_prompt());
+            return;
+        }
+        let ask = |start: &dyn Fn(&mut Command)| {
+            let mut test = Command::new(std::env::current_exe().unwrap());
+            let name = "process::tests::only_a_command_from_a_prompt_has_a_group_and_no_session";
+            test.args(["--exact", name, "--nocapture"]).env(ASKED, "1");
+            start(&mut test);
+            let said = String::from_utf8(test.output().unwrap().stdout).unwrap();
+            let typed = said.contains("typed: true");
+            assert!(typed || said.contains("typed: false"), "{said}");
+            typed
+        };
+        assert!(ask(&|test| {
+            own_group(test);
+        }));
+        assert!(!ask(&|_| {}));
+        let session = || match unsafe { libc::setsid() } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        // SAFETY: the new process only makes one system call before it becomes the test.
+        assert!(!ask(&|test| unsafe {
+            test.pre_exec(session);
+        }));
     }
 
     #[cfg(unix)]

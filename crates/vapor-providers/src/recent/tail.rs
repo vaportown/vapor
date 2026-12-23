@@ -3,7 +3,7 @@
 
 //! Follows a file that its writer only adds lines to.
 
-use super::Shelf;
+use super::{Calls, Shelf};
 use crate::antigravity::parse_rfc3339_to_unix_secs;
 use serde_json::Value;
 use std::fs::File;
@@ -61,29 +61,34 @@ impl Tail {
         }
     }
 
-    /// Whether the next look goes further back.
+    /// Whether the next deep look goes further back.
     pub(super) fn more(&self) -> bool {
         !self.steps.as_slice().is_empty()
     }
 
-    /// Goes further back, or reads the lines that came since the last time. A file that isn't
-    /// the same any more starts over.
-    pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take) -> io::Result<()> {
+    /// Reads the lines that came since the last time, or goes further back in a `deep` look. The
+    /// first look takes one step back, and a file that isn't the same any more starts over.
+    pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take, deep: bool) -> io::Result<()> {
         let meta = std::fs::symlink_metadata(&self.path)?;
         let seen = (file_identity(&meta), meta.len(), meta.modified().ok());
-        if self.seen == Some(seen) && !self.pending && !self.more() {
+        let deep = deep && self.more();
+        if self.seen == Some(seen) && !self.pending && !deep {
             return Ok(());
         }
         let mut file = open_regular(&self.path)?;
         let len = file.metadata()?.len();
-        let replaced = self.seen.is_some_and(|old| old.0 != seen.0);
-        if replaced || self.at > len || self.before(&mut file)? != self.mark {
+        let mut anew = self.seen.is_none_or(|old| old.0 != seen.0);
+        if anew || self.at > len || self.before(&mut file)? != self.mark {
+            anew = true;
             self.steps = BACK.iter();
         }
-        if let Some(back) = self.steps.next() {
+        if (deep || anew)
+            && let Some(back) = self.steps.next()
+        {
             // The screen has to hear of a look that finds nothing older, too.
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
+            shelf.calls = Calls::default();
             // One byte more shows whether a line begins there.
             self.at = len.saturating_sub(back + 1);
             self.inside = self.at > 0;

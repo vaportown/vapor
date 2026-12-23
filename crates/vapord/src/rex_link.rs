@@ -28,8 +28,10 @@ use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
 mod screen;
 mod shell;
+mod typed;
 pub(crate) use screen::show;
 pub(crate) use shell::clear as clear_shell;
+pub(crate) use typed::run;
 
 const SCRIPT: &str = include_str!("rex_link.lua");
 

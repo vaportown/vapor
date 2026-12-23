@@ -2,14 +2,17 @@ vapor {VERSION} · subscription router and in-place PTY swap wrapper
 
 USAGE:
   vapor [--here]                          Open Vapor's screen
-      In Rex it has a group of its own, and `vapor` goes there from every pane. With
-      --here it opens in this pane.
-  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+      It has a group of its own in Rex, and `vapor` goes there from every terminal.
+      With --here it opens in this terminal.
+  vapor claude [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+  vapor codex [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+  vapor agy [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
+      In a Rex pane, the session runs right there. In another terminal, it opens in a new
+      tab in Rex, in the same folder. With --here it runs in this terminal. A command
+      without a screen, such as `vapor claude -p`, runs where you type it.
       Run `vapor harness ls` to see which logins are ready. At a usage limit, Vapor
       can claim a free reset or switch logins in the same pane. With switching off,
       the session waits for its own login. With switching on, Vapor can copy a
@@ -36,7 +39,7 @@ USAGE:
       for you to claim, run `vapor settings claim-resets off`.
       Switches apply to open sessions too. Model quality sets the default for
       new sessions. --json prints the whole list.
-  vapor opencode [--model <organization/model> | --local [model]]
+  vapor opencode [--here] [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
       OpenRouter bills per request. You review tools in OpenCode.
       These sessions run outside the subscription pool.
