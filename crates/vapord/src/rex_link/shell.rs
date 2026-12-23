@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! After a restart, Rex puts a shell in each pane. Vapor takes the place of one in a pane that
-//! it opened itself, unless somebody used that shell.
+//! After a restart, Rex puts a shell in each pane. In a pane that Vapor opened itself, it asks
+//! a shell that nobody used to end, and takes its place.
 
 use super::{JUMP, Miss, No, layout, missing, silent};
 use crate::state::DaemonState;
@@ -11,43 +11,40 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Vapor looks at a shell twice before it takes its place, so that nobody is typing there.
-const BETWEEN_LOOKS: Duration = if cfg!(test) {
-    Duration::ZERO
-} else {
-    Duration::from_millis(500)
-};
+const BETWEEN_LOOKS: Duration = wait(500);
 /// A shell may take this many looks to show its prompt.
 const LOOKS: u8 = 20;
+/// A shell that was asked to end may take this many steps.
+const ENDS: u8 = 40;
+const STEP: Duration = wait(50);
 
-/// A shell that shows its first prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Shell {
-    pub(super) pid: u64,
-    /// It has to show the same when Vapor takes its place.
-    pub(super) text: String,
+/// Tests don't wait.
+const fn wait(millis: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { 0 } else { millis })
 }
 
 /// What is in a pane.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Inside {
     Vapor,
-    /// Nobody has used it.
-    Unused(Shell),
+    /// Nothing. A shell that nobody used has ended.
+    Room,
     /// Its program has ended, or the person uses it.
     Other,
     Gone,
 }
 
-/// The shell that Rex put in this pane, if nobody has used it. Vapor opened the pane in `folder`.
-pub(crate) async fn unused(state: &DaemonState, block: &str, folder: &str) -> Option<Shell> {
-    let group = layout(state)?.pane(block)?.group.clone();
-    match look(state, &group, block, Path::new(folder)).await {
-        Ok(Inside::Unused(shell)) => Some(shell),
-        _ => None,
+/// Ends the shell that Rex put in this pane, if nobody has used it. Vapor opened the pane in
+/// `folder`.
+pub(crate) async fn clear(state: &DaemonState, block: &str, folder: &str) {
+    let layout = layout(state).unwrap_or_default();
+    if let Some(pane) = layout.pane(block) {
+        let _ = look(state, &pane.group, block, Path::new(folder)).await;
     }
 }
 
-/// Finds out what is in a pane that Vapor opened in `folder`.
+/// Finds out what is in a pane that Vapor opened in `folder`, and ends a shell there that nobody
+/// has used.
 pub(super) async fn look(
     state: &DaemonState,
     group: &str,
@@ -60,11 +57,8 @@ pub(super) async fn look(
     let folder = crate::blocking::run(real).await.map_err(|_| silent())?;
     let (mut last, mut same) = (Value::Null, 0);
     for _ in 0..LOOKS {
-        let ask = json!({"group": group, "block": block});
-        let seen = match state.rex_link().ask(JUMP, "look", ask).await {
-            Ok(seen) => seen,
-            Err(Miss::No(why)) if missing(&why) => return Ok(Inside::Gone),
-            Err(_) => return Err(silent()),
+        let Some(seen) = see(state, group, block).await? else {
+            return Ok(Inside::Gone);
         };
         if seen["vapor"] == true {
             return Ok(Inside::Vapor);
@@ -78,8 +72,7 @@ pub(super) async fn look(
             && untouched(text)
             && began_here(&seen, pid, &folder)
         {
-            let text = text.to_owned();
-            return Ok(Inside::Unused(Shell { pid, text }));
+            return leaves(state, group, block, pid, text).await;
         }
         // It waits at its prompt after something else, or a program stays in front of it.
         if (same > 0 && seen["ready"] == true) || (same > 2 && !seen["program"].is_null()) {
@@ -91,8 +84,41 @@ pub(super) async fn look(
     Ok(Inside::Other)
 }
 
-/// Whether a shell shows one prompt and nothing after it. A prompt ends with a space, and what
-/// somebody types rarely does.
+/// What Rex says about a pane, or nothing when it is gone.
+async fn see(state: &DaemonState, group: &str, block: &str) -> Result<Option<Value>, No> {
+    let ask = json!({"group": group, "block": block});
+    match state.rex_link().ask(JUMP, "look", ask).await {
+        Ok(seen) => Ok(Some(seen)),
+        Err(Miss::No(why)) if missing(&why) => Ok(None),
+        Err(_) => Err(silent()),
+    }
+}
+
+/// Asks a shell to end, as Control+D does. What it shows can't tell a typed space from the
+/// prompt's own, but the shell knows: it stays when anything stands at its prompt.
+async fn leaves(
+    state: &DaemonState,
+    group: &str,
+    block: &str,
+    shell: u64,
+    text: &str,
+) -> Result<Inside, No> {
+    let ask = json!({"group": group, "block": block, "shell": shell, "text": text});
+    let asked = state.rex_link().ask(JUMP, "leave", ask).await;
+    asked.map_err(|_| silent())?;
+    for _ in 0..ENDS {
+        tokio::time::sleep(STEP).await;
+        // Vapor's own pane closes with its program.
+        let seen = see(state, group, block).await?;
+        if seen.is_none_or(|seen| seen["ended"] == true) {
+            return Ok(Inside::Room);
+        }
+    }
+    Ok(Inside::Other)
+}
+
+/// Whether a shell seems to show its first prompt. A prompt ends with a space, and what somebody
+/// types rarely does.
 fn untouched(text: &str) -> bool {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let Some(prompt) = lines.next_back().filter(|line| line.ends_with(' ')) else {
@@ -120,17 +146,17 @@ mod tests {
         const PROMPT: &str = "Last login: today\nme@mac ~ % ";
         let at = |pid: u32, folder: &str, ready: bool, text: &str| json!({"shell": pid, "folder": folder, "ready": ready, "text": text});
         let new = |text: &str| at(u32::MAX, "/", true, text);
-        let first = |text: &str| {
-            let (pid, text) = (u32::MAX.into(), text.to_owned());
-            Inside::Unused(Shell { pid, text })
-        };
         let typed = new("me@mac ~ % git commit");
+        // Nobody can see that a space follows it.
+        let stays = "me@mac ~ % git commit ";
         // The program that runs the tests has a child.
         let busy = std::os::unix::process::parent_id();
         for (seen, looks, inside) in [
             (vec![json!({"vapor": true})], 1, Inside::Vapor),
             (vec![json!({"ended": true})], 1, Inside::Other),
-            (vec![new(PROMPT)], 2, first(PROMPT)),
+            // Vapor asks the shell to end, and looks again until it has.
+            (vec![new(PROMPT)], 2 + 2, Inside::Room),
+            (vec![new(stays)], 2 + 1 + ENDS, Inside::Other),
             // It starts slowly, and not every shell has an editor for its line.
             (
                 vec![
@@ -139,8 +165,8 @@ mod tests {
                     json!({"program": 6}),
                     at(u32::MAX, "/", false, "$ "),
                 ],
-                5,
-                first("$ "),
+                5 + 2,
+                Inside::Room,
             ),
             (vec![at(u32::MAX, "/", false, "")], LOOKS, Inside::Other),
             // Somebody types, or did something before.
@@ -152,9 +178,14 @@ mod tests {
         ] {
             let fake = FakeRex::new();
             let state = fake.daemon();
-            let (told, mut next) = (seen.clone(), 0);
+            let (mut told, mut next) = (seen.clone(), 0);
             let rex = fake.serve(groups(), move |ask| {
-                if ask["run"] != "look" {
+                if ask["run"] == "leave" {
+                    let now = told.last().unwrap();
+                    assert_eq!([&ask["shell"], &ask["text"]], [&now["shell"], &now["text"]]);
+                    if now["text"] != stays {
+                        told = vec![json!({"ended": true})];
+                    }
                     return willing(ask);
                 }
                 // The last one stays.

@@ -312,6 +312,12 @@ fn a_reset_that_waits_for_the_person_has_a_row_of_its_own() {
         shown(|login| (login.claims_itself, login.claim_by) = (false, None)),
         "   Free reset on offer"
     );
+    let home = one(|login| {
+        login.claims_itself = false;
+        login.claim_by = Some(NOW + 18 * HOUR);
+    });
+    let phone = text(&Usage::default().lines(&home, &cx(26)));
+    assert!(phone.contains("Free reset by Fri 9:20am\n"), "{phone}");
 }
 
 // [usage.actions]
@@ -693,7 +699,7 @@ fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
     assert_eq!(
         rows[..5],
         [
-            " Claude B  Max",
+            " Claude B  Max 20x",
             " 43% left, resets Mon 1pm, empty about Fri 3pm",
             "",
             " Week  43%",

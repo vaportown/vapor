@@ -2016,7 +2016,8 @@ async fn run_provider(
         let home = vapor_os::paths::local_client_home()
             .filter(|path| path.is_absolute())
             .ok_or("Set HOME to an absolute path before starting this session.")?;
-        let claimed = mission_receipts::try_claim(&home, tid, std::process::id())
+        let opening = mission_receipts::opening(tid);
+        let claimed = mission_receipts::try_claim(&home, tid, &opening, std::process::id())
             .map_err(|error| mission_receipts::start_error(&error))?;
         if !claimed {
             eprintln!("This session was closed or is already running.");
@@ -3787,7 +3788,8 @@ mod tests {
         let daemon = async {
             // It goes away in the middle of two requests.
             for reply in [None, None, Some("{}".to_owned()), Some(record.to_string())] {
-                let mut stream = listener.accept().await.unwrap().0;
+                let accepted = tokio::time::timeout(Duration::from_secs(20), listener.accept());
+                let mut stream = accepted.await.unwrap().unwrap().0;
                 let mut asked = Vec::new();
                 while !asked.ends_with(b"\r\n\r\n") {
                     asked.push(stream.read_u8().await.unwrap());
