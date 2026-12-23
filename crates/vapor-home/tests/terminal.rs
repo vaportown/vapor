@@ -24,6 +24,8 @@ use vapor_vt::VtScreen;
 /// Says what the stand-in for the daemon does. Only the program in the terminal has it.
 const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
 const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
+/// What the session said that asks first. The saved screen has no such words.
+const SAID: &str = "The script writes the new public key";
 /// Ends each frame, and nothing else.
 const FRAME: &str = "\x1b[?2026l";
 /// Reads a line the way a shell does, and saves other words.
@@ -386,20 +388,25 @@ fn time_the_first_frame_and_each_key() {
 fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration>) {
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("screen.json");
-    // The first run leaves a busy screen for the others.
-    let mut window = Window::open("busy", cols, rows, Some(&saved));
+    // A wide pane also shows what 40 sessions did last. The daemon sends that each time.
+    let role = if cols < 100 { "busy" } else { "many" };
+    // The first run leaves its screen for the others.
+    let mut window = Window::open(role, cols, rows, Some(&saved));
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
         let start = Instant::now();
-        let mut window = Window::open("silent", cols, rows, Some(&saved));
+        let mut window = Window::open(role, cols, rows, Some(&saved));
         window.until("the program", |w| w.count("running 1 test") == 1);
         program.push(start.elapsed());
         window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
+        if role == "many" {
+            window.until_shown(SAID);
+        }
         let before = window.frames();
         // Letters change one row. Ctrl+F and Esc show and hide the sessions, which changes
         // every row.

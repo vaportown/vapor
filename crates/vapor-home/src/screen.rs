@@ -263,6 +263,7 @@ impl Screen {
         self.scroll.free &= cols == self.cols;
         self.tiles.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
+        self.keep_focus();
         self.stale = true;
     }
 
@@ -386,6 +387,14 @@ impl Screen {
 
     // ---- The frame ----
 
+    fn measure(&mut self) {
+        self.columns = if self.first_run() {
+            Columns::one(self.cols)
+        } else {
+            Columns::of(self.cols)
+        };
+    }
+
     /// Lays out what is on screen. Taps and Enter are judged by the newest frame.
     pub fn frame(&mut self) -> &Frame {
         if !std::mem::take(&mut self.stale) {
@@ -394,11 +403,7 @@ impl Screen {
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
         }
-        self.columns = if self.first_run() {
-            Columns::one(self.cols)
-        } else {
-            Columns::of(self.cols)
-        };
+        self.measure();
         self.rooms = [None; 6];
         let open = self.open_part();
         if open != self.open {
@@ -1210,6 +1215,7 @@ impl Screen {
 
     /// A part that has nothing left to show can't keep the highlight.
     fn keep_focus(&mut self) {
+        self.measure();
         if self.focus != Which::Prompt && !self.shows(self.focus) {
             self.move_to(Which::Prompt);
         }
