@@ -18,7 +18,7 @@ use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1465,7 +1465,7 @@ struct PendingFrame {
 }
 
 struct StandbyReader<'a> {
-    stdout: startup::Output<ChildStdout>,
+    stdout: ChildStdout,
     review: Review<'a>,
     deadline: Instant,
     provider: ProviderKind,
@@ -1498,7 +1498,7 @@ impl StandbyReader<'_> {
         loop {
             let left = self.remaining()?;
             let readable = |timeout| {
-                vapor_os::process::wait_readable(&self.stdout.0, timeout)
+                vapor_os::process::wait_readable(&self.stdout, timeout)
                     .map_err(|_| "cannot check the reviewer's output")
             };
             if let Some(frame) = &mut self.pending {
@@ -5215,7 +5215,7 @@ mod tests {
         delivery: mpsc::Receiver<()>,
     ) -> StandbyReader<'a> {
         StandbyReader {
-            stdout: startup::Output(worker.process.child.stdout.take().unwrap(), None),
+            stdout: worker.process.child.stdout.take().unwrap(),
             review,
             deadline: Instant::now() + Duration::from_secs(5),
             provider: worker.choice.provider,

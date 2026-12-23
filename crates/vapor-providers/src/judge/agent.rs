@@ -163,7 +163,6 @@ pub fn complete(
     let review = Review {
         current: connected,
         deadline: None,
-        clock: None,
     };
     let output = run_process(command, &input, Duration::from_secs(90), review)
         .map_err(|_| "generationFailed")?;

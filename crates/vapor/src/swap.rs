@@ -5404,7 +5404,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let supervision = active
                 .supervision_status(&view)
                 .filter(|status| !verifying_handoff || status.activity != SessionActivity::Idle);
-            let fresh_status = supervision.is_some();
             if let Some(status) = supervision {
                 if had_blocked_handoff {
                     if let Some(blocked) = &active.blocked_handoff {
