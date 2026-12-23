@@ -658,10 +658,16 @@ pub const UNREAD: &str = "Vapor could not read the earlier conversation. Only th
 impl HandoffSource<'_> {
     /// The conversation can't be read. The client that wrote it knows it and goes on. Any other
     /// one could only guess at the work, so it says what it sees and leaves the rest to the
-    /// person. Returns what the next agent is told about it.
-    pub(crate) fn unread(&mut self, same_client: bool) -> String {
+    /// person. The line that an earlier handoff typed into the conversation is still known, and
+    /// with it what the work was. Returns what the next agent is told about it.
+    pub(crate) fn unread(&mut self, same_client: bool, history: &mut HandoffHistory) -> String {
         if !same_client {
             self.action = HandoffAction::Recap;
+        }
+        if let Some(previous) = self.previous {
+            let text = vapor_core::typed_input::join_lines(&previous.continuation_prompt);
+            let role = "user".into();
+            history.push(PublicTurn { role, text }, false);
         }
         UNREAD.to_owned()
     }
