@@ -329,6 +329,19 @@ mod tests {
         path
     }
 
+    /// Adds what the client writes when it sends `asks` and the login is at its limit: that
+    /// request, unless the limit comes in the middle of a turn, and the refusal.
+    fn refuse(path: &Path, asks: Option<&str>, at: &str) {
+        let mut rows = fs::read_to_string(path).unwrap();
+        for (kind, uuid) in [("user", asks), ("assistant", Some("a refusal"))] {
+            let refusal = kind == "assistant";
+            let row =
+                json!({"type": kind, "uuid": uuid, "timestamp": at, "isApiErrorMessage": refusal});
+            rows += &uuid.map_or_else(String::new, |_| format!("\n{row}"));
+        }
+        fs::write(path, rows).unwrap();
+    }
+
     const EIGHT: &str = "2026-12-23T08:00:00.000Z";
     const NOON: &str = "2026-12-23T12:00:00.000Z";
     const FOUR: &str = "2026-12-23T16:00:00.000Z";
@@ -369,6 +382,40 @@ mod tests {
         assert_eq!(ids(6), Some(vec![id(6), id(7)]));
     }
 
+    /// Claude Code can show a refusal before it is in the file. Then the original gets it after
+    /// Vapor made the copy, and also the request, when that was refused at once.
+    #[test]
+    fn what_a_login_refused_in_the_original_does_not_end_the_way_to_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        write(&b, (2, "b"), Some(1), &[EIGHT], &[FOUR]);
+        let ids = || {
+            let places = goes_on(&[a.clone(), b.clone()], &id(1), true).into_iter();
+            places.map(|place| place.ids).collect::<Vec<_>>()
+        };
+        for asks in [None, Some("the next request")] {
+            let old = write(&a, (1, "a"), None, &[], &[EIGHT]);
+            refuse(&old, asks, NOON);
+            assert_eq!(ids(), [vec![id(1), id(2)]], "{asks:?}");
+        }
+        // After an answer in the original, the copy is another conversation.
+        let old = write(&a, (1, "a"), None, &[], &[EIGHT, NOON]);
+        refuse(&old, Some("the next request"), SIX);
+        assert_eq!(ids(), [vec![id(1)]]);
+        // Nobody said anything in the copy yet, so it has all that its original has.
+        let old = write(&a, (1, "a"), None, &[], &[EIGHT]);
+        refuse(&old, None, NOON);
+        write(&b, (2, "b"), Some(1), &[EIGHT], &[]);
+        assert_eq!(ids(), [vec![id(1), id(2)]]);
+        // Nobody answered in either one, and the newest request stands in the original.
+        let old = write(&a, (1, "a"), None, &[], &[EIGHT]);
+        refuse(&old, Some("the next request"), SIX);
+        let copy = write(&b, (2, "b"), Some(1), &[EIGHT], &[]);
+        assert_eq!(ids(), [vec![id(1)]]);
+        refuse(&copy, Some("the last request"), "2026-12-23T19:00:00.000Z");
+        assert_eq!(ids(), [vec![id(1), id(2)]]);
+    }
+
     /// Vapor 0.7.85 opened the same conversation again after a move, so it went on twice.
     #[test]
     fn a_person_chooses_between_the_copies_in_which_the_agent_worked() {
@@ -385,10 +432,8 @@ mod tests {
         };
         // A login at its limit refused to go on in its copies.
         for (n, from, copied) in [(3, 1, &[EIGHT][..]), (4, 2, &[EIGHT, NOON])] {
-            let refused = write(&a, (n, "c"), Some(from), copied, &[SIX]);
-            let rows = fs::read_to_string(&refused).unwrap();
-            let refusal = r#""isApiErrorMessage":true,"type":"assistant""#;
-            fs::write(&refused, rows.replace(r#""type":"assistant""#, refusal)).unwrap();
+            let copy = write(&a, (n, "c"), Some(from), copied, &[]);
+            refuse(&copy, Some("go on"), SIX);
         }
         assert_eq!(places(1, false), [vec![id(1), id(2), id(4)]]);
 
