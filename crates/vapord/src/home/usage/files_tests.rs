@@ -530,8 +530,8 @@ async fn a_separate_login_stays_apart_after_an_older_version_saved_it() {
 async fn a_session_of_an_earlier_version_finds_the_folder_unless_the_login_keeps_its_settings() {
     let bed = Bed::new(RULES).await;
     let settings = r#"{"cleanupPeriodDays":365}"#;
-    let own: Texts = &[("settings.json", settings)];
-    for (id, files) in [("new", &[][..]), ("long", own)] {
+    let (none, own): (Texts, Texts) = (&[], &[("settings.json", settings)]);
+    for (id, files) in [("new", none), ("long", own)] {
         let place = format!(".config/vapor/profiles/claude/{id}");
         bed.add(&format!("claude:{id}"), Some(&place), files).await;
     }

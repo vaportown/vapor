@@ -12,12 +12,12 @@ pub const NATIVE_LOGIN: &str = "vapor-native-login";
 /// The facet that holds a login's [`Sharing`].
 pub const SHARING: &str = "vapor-sharing";
 
-/// Where a login's sharing names the folder whose files it uses. Up to 0.8.1 the name was
-/// [`EARLIER`]. A session that such a version started goes on with that version's code until it
-/// is idle. At a limit it would give the next login the first one's files again, also in place of
-/// settings that the login keeps. It doesn't know this name, and leaves the files alone.
-const USES: &str = "uses";
-const EARLIER: &str = "from";
+/// Where a login's sharing names the folder whose files it uses.
+const FROM: &str = "from";
+/// The same for a login that has to keep its own settings. A session that 0.8.0 or 0.8.1 started
+/// goes on with that version's code until it is idle. At a limit it would give this login the
+/// first one's settings all the same. It doesn't know this name, and leaves the files alone.
+const HIDDEN: &str = "uses";
 
 /// The facet of a session that has to start on one login, with the login's ID. Later moves
 /// follow the usual rules.
@@ -132,15 +132,25 @@ impl AccountRecord {
     /// on the login.
     pub fn shared_with(&self) -> Option<&str> {
         let saved = self.facets.get(SHARING)?;
-        // This version takes the earlier name away. Where it is there, it was written last.
-        let folder = saved.get(EARLIER).or_else(|| saved.get(USES))?.as_str()?;
+        // An earlier version writes only the first name. Where both are there, that is the newer.
+        let folder = saved.get(FROM).or_else(|| saved.get(HIDDEN))?.as_str()?;
         (!folder.is_empty()).then_some(folder)
     }
 
-    /// Whether a version up to 0.8.1 wrote down whose files this login uses.
-    pub fn has_earlier_sharing(&self) -> bool {
+    /// Whether sessions of 0.8.0 and 0.8.1 don't find whose files this login uses.
+    pub fn hides_sharing(&self) -> bool {
         let saved = self.facets.get(SHARING);
-        saved.is_some_and(|saved| saved.get(EARLIER).is_some())
+        saved.is_some_and(|saved| saved.get(FROM).is_none() && saved.get(HIDDEN).is_some())
+    }
+
+    pub fn hide_sharing(&mut self, hide: bool) {
+        let folder = self.shared_with().map(str::to_owned);
+        let saved = self.facets.get_mut(SHARING);
+        let saved = saved.and_then(serde_json::Value::as_object_mut);
+        if let (Some(folder), Some(saved)) = (folder, saved) {
+            saved.remove(if hide { FROM } else { HIDDEN });
+            saved.insert(if hide { HIDDEN } else { FROM }.into(), folder.into());
+        }
     }
 
     /// Changes only what this version knows, so that a later one finds the rest again.
@@ -155,16 +165,17 @@ impl AccountRecord {
             Sharing::Separate => ("separate", self.shared_with()),
         };
         let folder = folder.map(str::to_owned);
+        let hides = self.hides_sharing();
         let mut saved = match self.facets.remove(SHARING) {
             Some(serde_json::Value::Object(saved)) => saved,
             _ => Default::default(),
         };
         saved.insert("mode".into(), mode.into());
-        saved.remove(EARLIER);
         if let Some(folder) = folder {
-            saved.insert(USES.into(), folder.into());
+            saved.insert(FROM.into(), folder.into());
         }
         self.facets.insert(SHARING.into(), json!(saved));
+        self.hide_sharing(hides);
     }
 
     /// An edit of a login can come from a view that is minutes old, such as the one that a
@@ -256,7 +267,7 @@ mod tests {
         let text = serde_json::to_string(&later).unwrap();
         let again: AccountRecord = serde_json::from_str(&text).unwrap();
         let from = "/Users/dev/.claude";
-        let saved = json!({"mode": "separate", "uses": from, "team": {"name": "work"}});
+        let saved = json!({"mode": "separate", "from": from, "team": {"name": "work"}});
         assert_eq!(again.facets[SHARING], saved);
         assert_eq!(again.shared_with(), Some(from));
         // Without its folder, "shared" decides nothing.
@@ -265,24 +276,29 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_version_does_not_find_the_folder_and_this_one_finds_what_it_wrote() {
+    fn an_earlier_version_finds_the_folder_unless_it_is_hidden() {
         let (old, new) = ("/Users/dev/.claude", "/Users/dev/work");
-        let mut login = login("claude:b", Some(json!({"mode": "shared", "from": old})));
-        assert_eq!(login.sharing(), Sharing::With(old));
-        assert!(login.has_earlier_sharing());
+        let mut login = login("claude:b", None);
         login.set_sharing(Sharing::With(old));
-        assert_eq!(
-            login.facets[SHARING],
-            json!({"mode": "shared", "uses": old})
-        );
+        let found = json!({"mode": "shared", "from": old});
+        assert_eq!(login.facets[SHARING], found);
+        login.hide_sharing(true);
+        let hidden = json!({"mode": "shared", "uses": old});
+        assert_eq!(login.facets[SHARING], hidden);
         assert_eq!(login.sharing(), Sharing::With(old));
-        assert!(!login.has_earlier_sharing());
+        // What the person decides later doesn't show it again.
+        login.set_sharing(Sharing::Kept);
+        login.set_sharing(Sharing::With(old));
+        assert_eq!(login.facets[SHARING], hidden);
+        login.hide_sharing(false);
+        assert_eq!(login.facets[SHARING], found);
         // The person went back to 0.8.1, chose again there, and came back.
+        login.hide_sharing(true);
         login.facets.get_mut(SHARING).unwrap()["from"] = json!(new);
         assert_eq!(login.sharing(), Sharing::With(new));
-        login.set_sharing(Sharing::Kept);
-        assert_eq!(login.shared_with(), Some(new));
-        assert!(!login.has_earlier_sharing());
+        login.hide_sharing(true);
+        assert_eq!(login.sharing(), Sharing::With(new));
+        assert!(login.hides_sharing());
     }
 
     #[test]
