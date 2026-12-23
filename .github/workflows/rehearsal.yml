@@ -63,7 +63,7 @@ jobs:
         run: |
           # A commit can name its journeys in a line "Journeys: a b". Otherwise all of them run.
           names=$(git log -1 --format=%b | sed -n 's/^Journeys: //p')
-          [ -n "$names" ] || names=$(python3 scripts/trial/run.py --list | sed -n 's/^\(update\.[^ ]*\).*/\1/p')
+          [ -n "$names" ] || names=$(python3 scripts/trial/run.py --list | sed -n 's/^\(update[^ ]*\).*/\1/p')
           python3 scripts/trial/run.py --bins "$BINS" --out "$RUNNER_TEMP/out" $names
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         timeout-minutes: 8

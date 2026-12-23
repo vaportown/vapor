@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The update from 0.7.85, the way back, and what can go wrong on the way."""
-import json, time
+import json, os, time
 
 import gh
 from home import until
@@ -59,6 +59,67 @@ def sessions_go_on(home):
     me.update().picture("updated-again")
     me.has(*every)
     me.over(*every)
+
+
+@journey("approvals.off", "limit.switch", "sessions.reopen", limit=290)
+def other_sessions(home):
+    """One session has no automatic approvals, one is at its limit, one has a program in the background, and one is over."""
+    home.approvals("auto")
+    home.plan(**{
+        "Clean up": [["run", "rm -rf build", "Remove the old build"], ["say", "Cleaned."], ["wait"]],
+        "Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 7200]],
+        "Serve the page": [["shell", "nohup sleep 900 >/dev/null 2>&1 & echo $!"], ["say", "It runs."], ["wait"]],
+        "Say hello": [["say", "Hello."], ["wait"]]})
+    me = Person(home, clients=("claude", "codex"))
+    mine = me.session("mine", "Clean up", "claude", "--approvals", "off")
+    server = me.session("server", "Serve the page")
+    over = me.session("over", "Say hello")
+    full = me.session("full", "Fix the upload", "codex")
+    talk = me.client(over)["id"]
+    server_pid = int(until(lambda: ended(home, server), "the program in the background doesn't start")[0][1])
+    until(lambda: me.client(full)["state"] == "limit", "it reaches no limit")
+    me.over(over)
+    screen = me.update()
+    screen.sees("rm -rf build", "Allow once")
+    screen.picture("other-sessions")
+    home.picture("feed", json.dumps(me.feed(), indent=1))
+    me.has(mine, server)
+    home.check(not home.calls("manager turn"), "a judge looked at the request of a session with approvals off")
+    screen.tap("Allow once")
+    mine.tab.sees("Cleaned.")
+    me.moved(mine, server)
+    os.kill(server_pid, 0)  # It would fail if the program were gone.
+    ben = home.login("codex", "ben@example.com", ".codex-ben")
+    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
+    until(lambda: any(c["session"] == full.id and c["pid"] != full.pid for c in home.clients()), lambda: f"the session at its limit doesn't go on: {full.tab.text()[-300:]}", 60)
+    full.tab.picture("goes-on")
+    screen.key("ctrl+f")
+    screen.sees("Closed")
+    screen.picture("closed")
+    screen.tap("Say hello")
+    until(lambda: any(c["id"] == talk for c in home.clients()), "the closed session doesn't come back", 30)
+    me.has(mine, server)
+
+
+@journey("sessions.count", limit=290)
+def real_service(home):
+    """The same with the machine's own launchd or systemd, on the port that everybody uses."""
+    home.approvals("off")
+    home.plan(**{"Write the text": [["work", 60, "Writing"], ["say", "Here is the text."], ["wait"]], "Say hello": [["say", "Hello."], ["wait"]]})
+    me = Person(home, clients=("claude", "codex"), system=True)
+    try:
+        every = [me.session("writer", "Write the text"), me.session("idle", "Say hello", "codex")]
+        screen = me.update()
+        me.has(*every)
+        screen.picture("updated")
+        screen.key("q")
+        home.picture("doctor", home.run("vapor", "doctor").stdout)
+        me.go_back()
+        me.has(*every)
+        me.update()
+        me.has(*every)
+    finally:
+        home.run("vapor", "daemon", "stop")
 
 
 @journey("queue.answer-once", "queue.person-answers", limit=290)
@@ -215,69 +276,82 @@ def settings(home):
     home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
 
 
+DAY = 86400
+
+
+def old_missions(home):
+    """One mission of each kind, made by 0.7.85. Returns when “cake” goes on."""
+    door, cake = home.root / "src/door", int(time.time()) + 3 * DAY
+    door.mkdir(parents=True)
+    home.run("git", "init", "-q", door)
+    for name, brief, *flags in (
+            ("links", "Check the links", "--every", str(DAY)),
+            ("cake", "Order the cake", "--at", str(cake)),
+            ("paint", "Paint the door"),
+            ("bell", "Fix the bell", "--event", "door-painted"),
+            ("news", "Post the news to Vapor Forum", "--every", str(DAY)),
+            ("photos", "Sort the photos", "--every", str(DAY), "--spare-reserve", "5", "--within-reset", "3600"),
+            ("plants", "Water the plants", "--every", str(DAY)),
+            ("tax", "Do the taxes", "--every", str(DAY))):
+        home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", *flags)
+    home.vapor("mission", "pause", "plants")
+    home.vapor("mission", "end", "tax")
+    return cake
+
+
+def now_missions(me):
+    """The missions on the new screen: {name: (state, line under it, everything)}."""
+    return {m["id"]: (m["state"] if isinstance(m["state"], str) else next(iter(m["state"])), m.get("status", ""), m) for m in me.feed()["missions"]}
+
+
+def came_over(me, cake):
+    """Each old mission is there once. One with a date goes on, and every other one waits for the person."""
+    home, now, found = me.home, time.time(), now_missions(me)
+    home.picture("missions-after-the-update", json.dumps([list(found.values()), me.feed()["needs"]], indent=1))
+    for name, words in (("paint", "It had no next date"), ("bell", "It had no next date"), ("news", "names Vapor Forum"), ("photos", "no longer checks for spare capacity"), ("plants", "")):
+        state, line, _ = found[name]
+        home.check(state == "paused" and words in line, f"“{name}” is {state} with “{line}”, not paused with “{words}”")
+    state, _, links = found["links"]
+    home.check(state == "resting" and now < links["next_check"] <= now + DAY, f"“links” is {links}")
+    home.check(found["cake"][0] == "resting" and found["cake"][2]["next_check"] == cake, f"“cake” is {found['cake']}, and should go on at {cake}")
+    home.check("tax" not in found or found["tax"][0] == "archived", f"“tax” had ended and is {found.get('tax')}")
+    for name, (_, _, mission) in found.items():
+        lines = [json.dumps(line, sort_keys=True) for line in mission.get("log") or []]
+        home.check(len(lines) == len(set(lines)), f"the log of “{name}” has a line twice: {lines}")
+
+
 @journey("missions.list", "missions.next-check", "missions.stop", limit=290)
 def missions(home):
-    """Missions come over once. One with a date goes on, every other one waits for the person, and nothing starts by itself."""
+    """Missions come over once, and what the old version does with them later counts, but starts nothing."""
     home.approvals("off")
     me = Person(home)
-    door = home.root / "src/door"
-    door.mkdir(parents=True)
-    home.run("git", "init", "-q", str(door))
-    day, cake = 86400, int(time.time()) + 3 * 86400
-
-    def make(name, brief, *flags):
-        home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", *flags)
-    make("links", "Check the links", "--every", str(day))
-    make("cake", "Order the cake", "--at", str(cake))
-    make("paint", "Paint the door")
-    make("bell", "Fix the bell", "--event", "door-painted")
-    make("news", "Post the news to Vapor Forum", "--every", str(day))
-    make("photos", "Sort the photos", "--every", str(day), "--spare-reserve", "5", "--within-reset", "3600")
-    make("plants", "Water the plants", "--every", str(day))
-    home.vapor("mission", "pause", "plants")
-    make("tax", "Do the taxes", "--every", str(day))
-    home.vapor("mission", "end", "tax")
-
-    def found():
-        """Each mission's state and line on the new screen."""
-        return {m["id"]: m for m in me.feed()["missions"]}
-
-    def say(name):
-        state = found()[name]["state"]
-        return state if isinstance(state, str) else next(iter(state)), found()[name].get("status", "")
-
+    cake = old_missions(home)
     screen = me.update()
-    home.picture("missions-after-the-update", json.dumps([list(found().values()), me.feed()["needs"]], indent=1))
-    for name, words in (("paint", "It had no next date"), ("bell", "It had no next date"), ("news", "names Vapor Forum"), ("photos", "no longer checks for spare capacity"), ("plants", "")):
-        home.check(say(name)[0] == "paused" and words in say(name)[1], f"“{name}” is {say(name)}, not paused with “{words}”")
-    now = time.time()
-    home.check(say("links")[0] == "resting" and now < found()["links"]["next_check"] <= now + day, f"“links” is {found()['links']}")
-    home.check(say("cake")[0] == "resting" and found()["cake"]["next_check"] == cake, f"“cake” is {found()['cake']}, and should go on at {cake}")
-    home.check("tax" not in found() or say("tax")[0] == "archived", f"“tax” had ended and is {found().get('tax')}")
-    screen.sees("2 need you")
+    came_over(me, cake)
     screen.picture("missions")
     screen.key("q")
 
     me.go_back()
     old = {m["id"]: m for m in json.loads(home.vapor("mission", "list", "--json"))["missions"]}
-    home.check({name: m["status"] for name, m in old.items()} == {**dict.fromkeys(old, "paused"), "tax": "ended"} and len(old) == 8,
-               f"after the way back the missions are {({name: m['status'] for name, m in old.items()})}")
+    states = {name: m["status"] for name, m in old.items()}
+    home.check(states == {**dict.fromkeys(("links", "cake", "paint", "bell", "news", "photos", "plants"), "paused"), "tax": "ended"}, f"after the way back the missions are {states}")
     home.vapor("mission", "end", "links")
     home.vapor("mission", "resume", "cake")
     home.vapor("mission", "edit", "paint", "--brief-stdin", text=json.dumps({**old["paint"]["brief"], "instructions": "Paint the door twice"}))
 
     screen = me.update()
-    home.picture("missions-after-the-second-update", json.dumps([list(found().values()), me.feed()["needs"]], indent=1))
-    home.check("links" not in found() or say("links")[0] == "archived", f"“links” ended in the old version and is {found().get('links')}")
-    home.check(say("cake")[0] == "paused" and "resumed in the previous version" in say("cake")[1], f"“cake” was resumed in the old version and is {say('cake')}")
-    home.check(say("paint")[0] == "paused" and found()["paint"]["brief"] == "Paint the door", f"“paint” is {found()['paint']}")
-    asks = [need for need in me.feed()["needs"] if "previous version" in need["text"] + need.get("detail", "")]
+    found, needs = now_missions(me), me.feed()["needs"]
+    home.picture("missions-after-the-second-update", json.dumps([list(found.values()), needs], indent=1))
+    home.check("links" not in found or found["links"][0] == "archived", f"“links” ended in the old version and is {found.get('links')}")
+    home.check(found["cake"][0] == "paused" and "resumed in the previous version" in found["cake"][1], f"“cake” was resumed in the old version and is {found['cake']}")
+    home.check(found["paint"][0] == "paused" and found["paint"][2]["brief"] == "Paint the door", f"“paint” is {found['paint']}")
+    asks = [need for need in needs if "previous version" in json.dumps(need)]
     home.check(len(asks) == 2, f"two missions changed in the old version, and the queue names {len(asks)} of them")
     screen.picture("missions-again")
     ran = home.calls("manager turn") + home.calls("prompt")
     home.check(not ran, f"a mission started by itself: {ran[:2]}")
     home.act(do="mission", id="cake", act="resume")
-    until(lambda: say("cake")[0] == "resting", lambda: f"a resumed mission is {say('cake')}")
+    until(lambda: now_missions(me)["cake"][0] == "resting", lambda: f"a resumed mission is {now_missions(me)['cake']}")
 
 
 @journey("land.commit", limit=290)

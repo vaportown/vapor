@@ -10,13 +10,14 @@
     me.has(writer)                                 in the same process, listed once, with one lease
 
 The installer is the real `scripts/install.sh`. `curl.py` gives it both releases, and `service.py` stands in for launchd or systemd."""
-import ctypes, http.client, json, os, re, socket, sys
+import ctypes, http.client, json, os, plistlib, re, socket, sys
 from pathlib import Path
 
 import old
 from home import MAC, Miss, until
 
 HERE = Path(__file__).resolve().parent
+INSTALLER = HERE.parent / "install.sh"
 UPDATED = "Vapor was updated. Starting its new service. Your sessions go on."
 
 
@@ -44,8 +45,8 @@ class Session:
 
 
 class Person:
-    def __init__(self, home, clients=("claude", "codex", "agy")):
-        self.home, self.old, self.screens = home, old.VERSION, 0
+    def __init__(self, home, clients=("claude", "codex", "agy"), system=False):
+        self.home, self.old, self.target, self.system, self.screens = home, old.VERSION, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
         # The programs under test become a release. Until the update, only Rex is there.
         programs, web = home.x / "programs", home.x / "web"
@@ -59,7 +60,7 @@ class Person:
         check.parent.mkdir(parents=True)
         latest = {"version": self.old, "tag": f"v{self.old}", "manifestUrl": f"https://{old.PAGE}/v{self.old}/vapor-release.json", "critical": False}
         check.write_text(json.dumps({"product": "vapor", "channel": "stable", "latest": latest, "rolloutPercent": 100, "blocked": []}))
-        for name in ("launchctl", "systemctl", "curl", "gh"):
+        for name in ("curl", "gh") if system else ("curl", "gh", "launchctl", "systemctl"):
             file = home.bin / name
             stand_in = f"{HERE}/service.py {name}" if name.endswith("ctl") else f"{HERE}/{name}.py"
             file.write_text(f'#!/bin/sh\nexec {sys.executable} -I {stand_in} "$@"\n')
@@ -68,28 +69,57 @@ class Person:
         for file in (".zprofile", ".bash_profile"):  # A tab gets a login shell's variables: on macOS, /bin before ~/.local/bin.
             (home.root / file).write_text('export PATH="$HOME/.local/bin:$PATH"\nunset XDG_CONFIG_HOME\n')
         self.install(self.old)
+        if system:
+            self.use_system()
         home.start_rex()
-        look = home.screen("look", command=("sh", "-c", 'echo "PATH=$PATH config=$XDG_CONFIG_HOME run=$XDG_RUNTIME_DIR shell=$SHELL"; sleep 2'))
-        look.sees("shell=")
-        home.say(look.text())
-        home.start("service", sys.executable, "-I", HERE / "service.py", "run")
-        until((home.x / "service.sock").is_socket, "the stand-in for the system's service manager doesn't start")
-        home.vapor("daemon", "install", "--listen", f"127.0.0.1:{home.port}")
+        if not system:
+            home.start("service", sys.executable, "-I", HERE / "service.py", "run")
+            until((home.x / "service.sock").is_socket, "the stand-in for the system's service manager doesn't start")
+            home.vapor("daemon", "install", "--listen", f"127.0.0.1:{home.port}")
         self.runs(self.old)
         for client in clients:
             home.login(client)
         home.vapor("harness", "import")
         self.act_old("/v1/history/auto-summaries", action="off")  # Its command wants port 7845.
 
+    def use_system(self):
+        """The machine's own launchd or systemd runs the service, on the port that everybody uses. It is told where this home is."""
+        home, theirs = self.home, Path.home()
+        if not os.environ.get("GITHUB_ACTIONS") or (theirs / ".config/vapor").exists():
+            raise Miss("only a new machine of GitHub's may run this")
+        del home.env["VAPOR_DAEMON_URL"]
+        ours = {name: home.env[name] for name in ("HOME", "REX_AUTOSTART", "DO_NOT_TRACK", "VAPOR_BROWSER_URL")}
+        if MAC:
+            home.vapor("daemon", "install")
+            home.vapor("daemon", "stop")
+            file = home.root / "Library/LaunchAgents/town.vapor.vapord.plist"
+            service = plistlib.loads(file.read_bytes())
+            service["EnvironmentVariables"] = {**service.get("EnvironmentVariables", {}), **ours}
+            file.write_bytes(plistlib.dumps(service))
+            home.vapor("daemon", "start")
+            return
+        home.run("sudo", "-n", "loginctl", "enable-linger", home.env["USER"])
+        run, real = home.root / "run", Path(f"/run/user/{os.getuid()}")
+        until((real / "systemd/private").is_socket, "this machine has no systemd for its user")
+        (run / "systemd").symlink_to(real / "systemd")
+        (real / "rex").symlink_to(run / "rex")
+        more = theirs / ".config/systemd/user/vapord.service.d/trial.conf"
+        more.parent.mkdir(parents=True)
+        more.write_text("[Service]\n" + "".join(f'Environment="{name}={value}"\n' for name, value in ours.items()))
+        (home.root / ".config").mkdir(exist_ok=True)
+        (home.root / ".config/systemd").symlink_to(theirs / ".config/systemd")
+        home.vapor("daemon", "install")
+
     # What the daemon says
 
     def ask(self, method, path, body=None, read=lambda answer: json.loads(answer.read() or "null")):
         """One request to the daemon, as a program of this person's. Returns what it says, or fails with it."""
-        line = http.client.HTTPConnection("localhost", timeout=20)  # 0.7.85 answers no other name.
-        line.sock = socket.socket(socket.AF_UNIX)
-        line.sock.settimeout(20)
+        line = http.client.HTTPConnection("localhost", 7845, timeout=20)  # 0.7.85 answers no other name.
         try:
-            line.sock.connect(f"{self.home.x}/d.sock")
+            if not self.system:
+                line.sock = socket.socket(socket.AF_UNIX)
+                line.sock.settimeout(20)
+                line.sock.connect(f"{self.home.x}/d.sock")
             token = (self.home.root / ".local/share/vapor/local-token").read_text().strip()
             line.request(method, path, body and json.dumps(body), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
             answer = line.getresponse()
@@ -127,7 +157,7 @@ class Person:
 
     def install(self, version):
         """The installer, as the page tells people to run it."""
-        done = self.home.run("sh", HERE.parent / "install.sh", VAPOR_VERSION=f"v{version}", VAPOR_TARGET=old.TARGET)
+        done = self.home.run("sh", INSTALLER, VAPOR_VERSION=f"v{version}", VAPOR_TARGET=self.target)
         if done.returncode or f"Installed Vapor {version}" not in done.stdout + done.stderr:
             raise Miss(f"the installer ended with {done.returncode}: {(done.stderr or done.stdout)[-400:]}")
         said = self.home.vapor("--version").split()
@@ -135,10 +165,15 @@ class Person:
             raise Miss(f"after the installer, `vapor --version` says {said}")
 
     def open(self):
-        """Types `vapor` in a tab, and waits for the screen."""
+        """Types `vapor` in a tab, which brings Vapor's own tab to the front. Returns one more of that screen, which the trial can read and tap."""
         self.screens += 1
-        screen = self.home.screen(f"screen-{self.screens}", command=("vapor",))
-        screen.sees("Describe the work", within=60)
+        self.typed = self.home.screen(f"typed-{self.screens}", command=("vapor",))
+        self.home.front("Describe the work", within=60)
+        screen = self.home.screen(f"screen-{self.screens}")
+        screen.sees("Describe the work")
+        if "Add the key" in screen.text():
+            screen.tap("No")
+            screen.misses("Add the key")
         return screen
 
     def update(self):
@@ -147,8 +182,8 @@ class Person:
         if self.version() != self.old:
             raise Miss(f"right after the installer the daemon is {self.version()}")
         screen = self.open()
-        if UPDATED.encode() not in screen.tape.path.read_bytes():
-            raise Miss(f"`vapor` started the new service without saying so: {screen.tape.path.read_bytes()[:300]}")
+        if UPDATED not in self.typed.text():
+            raise Miss(f"`vapor` started the new service and said: {self.typed.text()[:300]}")
         self.runs(self.new)
         return screen
 
