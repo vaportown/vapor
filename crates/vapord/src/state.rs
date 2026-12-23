@@ -7,8 +7,6 @@ pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
-mod confirmed_focus;
-pub(crate) use confirmed_focus::ConfirmedFocus;
 mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
@@ -28,7 +26,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -324,7 +322,29 @@ impl std::error::Error for FocusError {}
 enum FocusSelection {
     Session,
     Pane,
-    Confirmed(Box<ConfirmedFocus>),
+}
+
+impl FocusSelection {
+    fn execute(
+        &self,
+        owner: &DaemonState,
+        task: &TaskRecord,
+    ) -> Result<FocusTaskResponse, FocusError> {
+        let rex = &owner.inner.rex_client;
+        match self {
+            Self::Session => rex
+                .focus_block(
+                    &task.rex_session,
+                    task.rex_window.as_deref(),
+                    task.rex_block.as_deref(),
+                )
+                .map_err(FocusError::Failed),
+            Self::Pane => {
+                let block = task.rex_block.as_deref().ok_or(FocusError::Changed)?;
+                rex.focus_exact_block(block).map_err(FocusError::Failed)
+            }
+        }
+    }
 }
 
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
@@ -372,11 +392,8 @@ struct RuntimeNotes {
     reset_checks: Arc<reset_checks::Checks>,
     browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
-    triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
     notifications: crate::notifications_v2::NotificationNotes,
-    presence: crate::presence::PresenceNotes,
-    attention: crate::attention::AttentionNotes,
     browser: browser_needs::BrowserNeeds,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
@@ -402,8 +419,18 @@ struct RuntimeNotes {
     focus_requests: AtomicU64,
     /// The `routing.scoped` switch and what it last read.
     scoped: crate::scoped_settings::ScopedNotes,
-    /// The `connections` switch and the secret store once it is opened.
-    connections: crate::connections::ConnectionNotes,
+}
+
+pub(crate) struct NoTriggers {
+    pub(crate) runs: NoRuns,
+}
+
+pub(crate) struct NoRuns;
+
+impl NoRuns {
+    pub(crate) fn running(&self) -> usize {
+        0
+    }
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -461,11 +488,8 @@ impl Default for RuntimeNotes {
             reset_checks: Arc::default(),
             browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
-            triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
-            presence: crate::presence::PresenceNotes::default(),
-            attention: crate::attention::AttentionNotes::default(),
             browser: browser_needs::BrowserNeeds::default(),
             reports: StdMutex::default(),
             approval_order: StdMutex::default(),
@@ -479,7 +503,6 @@ impl Default for RuntimeNotes {
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
             scoped: crate::scoped_settings::ScopedNotes::from_env(),
-            connections: crate::connections::ConnectionNotes::from_env(),
         }
     }
 }
@@ -622,7 +645,6 @@ impl DaemonState {
                 probe_lock: Arc::default(),
             }),
         };
-        state.wake_on_freed_sessions();
         state
     }
 
@@ -760,15 +782,6 @@ impl DaemonState {
     pub(crate) fn reload_tasks(&self) {
         let db = self.vapor_store().unwrap();
         *self.inner.tasks.write().unwrap() = TaskStore::from_database(&db).unwrap();
-        self.wake_on_freed_sessions();
-    }
-
-    /// Has the session table wake the trigger evaluator when a session a trigger
-    /// started stops running.
-    fn wake_on_freed_sessions(&self) {
-        if let Ok(mut tasks) = self.inner.tasks.write() {
-            tasks.set_wake(Arc::clone(&self.triggers().runs.freed));
-        }
     }
 
     /// A new daemon in this test process that opens the same database as `self`,
@@ -877,7 +890,6 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store poisoned"))? =
                 TaskStore::from_database(&db)?;
         }
-        state.wake_on_freed_sessions();
         Ok(state)
     }
 
@@ -1005,6 +1017,12 @@ impl DaemonState {
         &self.inner.runtime.chapter_reads
     }
 
+    /// `update.rs` still adds up the runs of triggers, which are gone. This goes with
+    /// that call.
+    pub(crate) fn triggers(&self) -> NoTriggers {
+        NoTriggers { runs: NoRuns }
+    }
+
     /// The landing supervisor's in-memory notes.
     pub(crate) fn landing_notes(&self) -> &crate::landing::LandingNotes {
         &self.inner.runtime.landing
@@ -1049,11 +1067,6 @@ impl DaemonState {
         true
     }
 
-    /// The trigger evaluator's in-memory notes.
-    pub(crate) fn triggers(&self) -> &crate::triggers_v2::TriggerNotes {
-        &self.inner.runtime.triggers
-    }
-
     /// The wrapper and session tokens this daemon issued.
     pub(crate) fn tokens(&self) -> &crate::tokens::TokenNotes {
         &self.inner.runtime.tokens
@@ -1072,16 +1085,6 @@ impl DaemonState {
     /// What the notification records remember of each session's reported need.
     pub(crate) fn notifications(&self) -> &crate::notifications_v2::NotificationNotes {
         &self.inner.runtime.notifications
-    }
-
-    /// The latest presence reading of the person at this host.
-    pub(crate) fn presence(&self) -> &crate::presence::PresenceNotes {
-        &self.inner.runtime.presence
-    }
-
-    /// The line of programs that want the person's attention at this host.
-    pub(crate) fn attention(&self) -> &crate::attention::AttentionNotes {
-        &self.inner.runtime.attention
     }
 
     /// The lock one wrapper report holds while it is checked and applied.
@@ -1142,7 +1145,6 @@ impl DaemonState {
             vapor_events::Origin::INTERNAL,
             record,
             Some(id),
-            true,
             &deadline,
         )
     }
@@ -1301,26 +1303,13 @@ impl DaemonState {
             self.event_log().note_wait("order");
             self.publish_order()
         });
-        // One deadline for the lookup and the append together. It starts after the
-        // wait on the session table above for the same reason.
+        // The append's deadline starts after the wait on the session table above for the
+        // same reason.
         let deadline = self.event_log().deadline();
-        // The origin the event is recorded with, which the change it causes follows:
-        // a started session's events lead back to the firing that started it.
-        let origin =
-            crate::events_v2::effective_origin(self, &event, origin, record.as_deref(), &deadline);
         let seq = if host_local {
-            crate::events_v2::record_with(
-                self,
-                &event,
-                origin,
-                record.as_deref(),
-                id,
-                false,
-                &deadline,
-            )
+            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, &deadline)
         } else {
-            // The origin is resolved, so the log does not look it up a second time.
-            self.broadcast_with(event, origin, record.as_deref(), id, false, &deadline)
+            self.broadcast_with(event, origin, record.as_deref(), id, &deadline)
         };
         drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
@@ -1417,7 +1406,7 @@ impl DaemonState {
         id: Option<&str>,
     ) -> Option<u64> {
         let deadline = self.event_log().deadline();
-        self.broadcast_with(event, origin, session, id, true, &deadline)
+        self.broadcast_with(event, origin, session, id, &deadline)
     }
 
     fn broadcast_with(
@@ -1426,11 +1415,9 @@ impl DaemonState {
         origin: vapor_events::Origin,
         session: Option<&str>,
         id: Option<&str>,
-        resolve: bool,
         deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
-        let seq =
-            crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
+        let seq = crate::events_v2::record_with(self, &event, origin, session, id, deadline);
         if let PoolEvent::TaskUpdated(task) = &event {
             crate::home::sessions::note(self, task);
             self.name_session(task, None);
@@ -2449,59 +2436,6 @@ impl DaemonState {
         }
     }
 
-    /// The sessions on this host that triggers started and that still run (listed,
-    /// and neither exited nor failed), as the firing that started each, by trigger.
-    pub(crate) fn trigger_sessions(&self) -> std::collections::HashMap<String, Vec<String>> {
-        self.inner
-            .tasks
-            .read()
-            .map(|store| store.started_by_triggers(&self.inner.host_id))
-            .unwrap_or_default()
-    }
-
-    /// Marks failed each session a trigger started on this host whose record has
-    /// been launching, with no session attached, for `deadline_secs` since it was
-    /// written or since this daemon started at `born_secs`, whichever is later, so
-    /// it stops holding its trigger. Returns when the next such record falls due,
-    /// in seconds. A late attach makes a failed record work again.
-    pub(crate) fn expire_trigger_launches(
-        &self,
-        now_secs: u64,
-        born_secs: u64,
-        deadline_secs: u64,
-    ) -> Option<u64> {
-        let db = self.vapor_store().ok()?;
-        let mut next: Option<u64> = None;
-        let mut expired = Vec::new();
-        {
-            let mut tasks = self.inner.tasks.write().ok()?;
-            for mut task in tasks.started_launching(&self.inner.host_id) {
-                let due = task
-                    .created_at_secs
-                    .max(born_secs)
-                    .saturating_add(deadline_secs);
-                if due > now_secs {
-                    next = Some(next.map_or(due, |n| n.min(due)));
-                    continue;
-                }
-                task.state = TaskState::Failed;
-                task.headline = crate::trigger_runs::LAUNCH_EXPIRED.into();
-                task.updated_at_secs = now_secs;
-                if let Err(err) = db.upsert_task(&task) {
-                    eprintln!("vapord: could not mark session {} failed: {err}", task.id);
-                    next = Some(now_secs.saturating_add(1));
-                    continue;
-                }
-                tasks.refresh_synced(&task.id.clone(), Some(task.clone()));
-                expired.push(task);
-            }
-        }
-        for task in expired {
-            self.publish_if_present(task);
-        }
-        next
-    }
-
     /// Lists all tracked tasks ordered most-recently-updated first.
     pub fn list_tasks(&self) -> Vec<TaskRecord> {
         self.inner
@@ -2841,8 +2775,8 @@ impl DaemonState {
     ) -> Result<FocusTaskResponse, FocusError> {
         let notes = &self.inner.runtime;
         let mut recent = notes.focus_turn.lock().await;
-        let guarded = !matches!(selection, FocusSelection::Session);
-        if matches!(selection, FocusSelection::Pane) {
+        let guarded = matches!(selection, FocusSelection::Pane);
+        if guarded {
             let store = self.inner.tasks.read().map_err(|_| FocusError::Changed)?;
             if store
                 .current_pane_owner(&task, self.host_id())
@@ -2851,8 +2785,7 @@ impl DaemonState {
                 return Err(FocusError::Changed);
             }
         }
-        if !matches!(selection, FocusSelection::Confirmed(_))
-            && let Some(shown) = recent.as_ref()
+        if let Some(shown) = recent.as_ref()
             && shown.task == task.id
             && (!guarded
                 || (shown.response.focused_block && shown.response.rex_block == task.rex_block))
@@ -3641,12 +3574,6 @@ impl DaemonState {
         }
     }
 
-    /// Invokes a named hook plugin once with a sample `PoolEvent::Snapshot` payload.
-    pub async fn test_plugin(&self, name: &str) -> Result<String, String> {
-        let sample = PoolEvent::Snapshot(self.snapshot().await);
-        self.inner.plugins.test_plugin(name, &sample).await
-    }
-
     /// Returns the configured persistence file path, if any.
     pub fn state_path(&self) -> Option<&Path> {
         self.inner.state_path.as_deref()
@@ -4224,10 +4151,6 @@ impl DaemonState {
 
     pub(crate) fn mission_checkpoint_reminders(&self) -> bool {
         self.inner.runtime.mission_checkpoint_reminders
-    }
-
-    pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {
-        &self.inner.runtime.connections
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {

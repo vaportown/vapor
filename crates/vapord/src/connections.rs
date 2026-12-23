@@ -3,36 +3,20 @@
 
 //! Stored connections are gone. What stays is the check that a request did not come
 //! from inside a session, which private reads, answers in Needs you, and session starts
-//! rely on. The other names do nothing until the shared-file owner removes the calls
-//! to them.
+//! rely on. The two functions on `DaemonState` pass their text through until the files
+//! that call them let go of them.
 
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::http::Peer;
 use crate::state::DaemonState;
 
-pub const CONNECTIONS_FEATURE: &str = "connections";
-
-pub(crate) struct ConnectionNotes;
-
-impl ConnectionNotes {
-    pub(crate) fn from_env() -> Self {
-        Self
-    }
-}
-
 impl DaemonState {
     pub fn connections_on(&self) -> bool {
         false
-    }
-
-    pub fn set_connections(&self, _on: bool) {}
-
-    pub fn connection_store_opened(&self) -> u64 {
-        0
     }
 
     pub(crate) fn with_forum_quote_check<T>(
@@ -45,24 +29,6 @@ impl DaemonState {
     pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
         Ok(text)
     }
-
-    pub(crate) async fn checked_name_data(&self, data: Value) -> std::io::Result<Value> {
-        Ok(data)
-    }
-
-    pub(crate) async fn checked_document_data(
-        &self,
-        data: Value,
-        _limit: usize,
-    ) -> std::io::Result<Value> {
-        Ok(data)
-    }
-}
-
-pub(crate) fn start(_state: &DaemonState) {}
-
-pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new()
 }
 
 /// A refused request: its status and message.

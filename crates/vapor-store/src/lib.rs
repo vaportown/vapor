@@ -10,7 +10,6 @@
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
-pub mod connections;
 pub mod definitions;
 pub mod events;
 pub mod facets;
@@ -56,8 +55,6 @@ impl Drop for TestDir {
     }
 }
 
-#[cfg(test)]
-mod forum_clocks;
 pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
@@ -85,7 +82,6 @@ pub use forum_publication::confirmed_forum_post;
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod fuel_field;
-pub mod fuel_views;
 pub mod plugins;
 mod schema;
 pub mod scrub;
@@ -100,8 +96,6 @@ pub use search_source::{
 };
 pub mod sqlite_ffi;
 pub mod sync_blobs;
-pub mod sync_clock;
-pub mod sync_merge;
 pub mod triggers;
 pub mod usage_readings;
 pub mod vectors;
@@ -191,7 +185,6 @@ struct StoreInner {
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
     mission_effects_enabled: bool,
-    fuel_previews: fuel_field::Previews,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
 
@@ -845,7 +838,6 @@ impl VaporStore {
                 forum_events: None,
                 mission_shadow_host: None,
                 mission_effects_enabled: false,
-                fuel_previews: Default::default(),
                 landing_lookups: Vec::new(),
             })),
         }
@@ -3568,18 +3560,6 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
     }
     false
 }
-
-#[cfg(test)]
-mod sent_text_tests;
-
-#[cfg(test)]
-mod task_id_sync_tests;
-
-#[cfg(test)]
-mod session_facet_tests;
-
-#[cfg(test)]
-mod facet_blank_tests;
 
 #[cfg(test)]
 mod local_durability;

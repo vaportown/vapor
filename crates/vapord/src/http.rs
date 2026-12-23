@@ -216,10 +216,6 @@ fn scoped_router(
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
-        .route(
-            "/v1/tasks/{id}/focus-confirmed",
-            post(focus_confirmed).layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
         .route("/v1/tasks/{id}/close", post(close_task))
         .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
@@ -295,13 +291,6 @@ fn scoped_router(
                 auth_token.clone(),
             ));
     }
-    // These two exact local routes authenticate a restricted view reader themselves.
-    // Never put the broad configured host bearer onto a restricted client.
-    let public = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        public.merge(crate::session_views::readers(rule).with_state(state.clone()))
-    } else {
-        public
-    };
     let mut protected = protected
         .with_state(state)
         .layer(middleware::from_fn(refuse_view_reader));
@@ -1156,28 +1145,6 @@ async fn focus_task(
     Path(id): Path<String>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
     focus_selected(state, id, None).await
-}
-
-// A distinct path makes older hosts fail closed. The ordinary focus
-// action intentionally allows selecting a tab when a pane is gone.
-async fn focus_confirmed(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(receipt): Json<crate::state::ConfirmedFocus>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, &'static str)> {
-    match state.focus_confirmed(&id, receipt).await {
-        Ok(response) => Ok(Json(response)),
-        Err(FocusError::Superseded) => {
-            Err((StatusCode::CONFLICT, "A later focus request took priority."))
-        }
-        Err(FocusError::Changed) => Err((
-            StatusCode::PRECONDITION_FAILED,
-            "The selected chat changed.",
-        )),
-        Err(FocusError::Failed(_)) => {
-            Err((StatusCode::BAD_GATEWAY, "Could not show this chat in Rex."))
-        }
-    }
 }
 
 async fn focus_selected(

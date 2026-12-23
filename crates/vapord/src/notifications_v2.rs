@@ -438,16 +438,6 @@ impl DaemonState {
     }
 }
 
-/// Nothing shows deliveries any more. The name stays until the triggers that call it go.
-pub(crate) fn deliver(
-    _state: &DaemonState,
-    _db: &VaporStore,
-    _firing: &vapor_store::triggers::FiringRow,
-    _surfaces: &[String],
-) -> Result<Value, String> {
-    Ok(json!({}))
-}
-
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/notifications", get(list).post(open))

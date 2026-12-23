@@ -17,60 +17,6 @@ use vapor_events::presence::State as Presence;
 
 use crate::state::DaemonState;
 
-#[derive(Debug, Default)]
-pub(crate) struct AttentionNotes {}
-
-/// Kept for the tests of Needs you, until their owner drops them.
-#[cfg(test)]
-pub(crate) struct Holder {
-    pub pid: Option<u32>,
-    pub session: Option<String>,
-}
-
-#[cfg(test)]
-pub(crate) struct NoLine;
-
-#[cfg(test)]
-impl NoLine {
-    pub(crate) fn ask(
-        &mut self,
-        _: &Ask,
-        _: Holder,
-        id: impl FnOnce() -> String,
-        _: u64,
-    ) -> Result<String, ()> {
-        Ok(id())
-    }
-
-    pub(crate) fn step(&mut self, _: u64, _: Presence, _: &dyn Fn(&Holder) -> bool) -> bool {
-        false
-    }
-
-    pub(crate) fn busy_for(&self, _: Option<&str>) -> bool {
-        false
-    }
-}
-
-#[cfg(test)]
-impl AttentionNotes {
-    pub(crate) fn lock(&self) -> NoLine {
-        NoLine
-    }
-}
-
-#[cfg(not(test))]
-impl AttentionNotes {
-    pub(crate) fn lock(&self) -> &Self {
-        self
-    }
-
-    pub(crate) fn busy_for(&self, _: Option<&str>) -> bool {
-        false
-    }
-}
-
-pub(crate) fn start(_state: &DaemonState) {}
-
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/attention", get(list).post(take))

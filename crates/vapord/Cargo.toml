@@ -11,11 +11,8 @@ description = "Local Vapor daemon for coding-agent session supervision, quota ro
 [features]
 # Requires an explicit local opt-in as well as the actor executor.
 mission-limit-preview = []
-# The shared runtime requests this capability. Standalone hosts default to off.
-paired-session-input = []
 
 [dependencies]
-aho-corasick = { version = "1", default-features = false, features = ["std"] }
 sha2.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
@@ -26,10 +23,9 @@ vapor-search.workspace = true
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
-vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
-vapor-os = { workspace = true, features = ["secrets", "paired-browser", "presence"] }
+vapor-os = { workspace = true, features = ["secrets"] }
 vapor-tls = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }

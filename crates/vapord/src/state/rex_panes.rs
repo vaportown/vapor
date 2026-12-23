@@ -305,10 +305,7 @@ impl DaemonState {
         let snapshot = self.local_panes().unwrap_or_default();
         let mut checked = HashMap::new();
         for (cell, text) in &snapshot {
-            if let Ok(Some(title)) = self
-                .checked_tidy_name(vapor_search::history::scrub(text))
-                .await
-            {
+            if let Some(title) = vapor_core::tidy_title(&vapor_search::history::scrub(text)) {
                 checked.insert(cell, title);
             }
         }

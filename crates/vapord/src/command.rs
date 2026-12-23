@@ -344,17 +344,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         crate::prompt_history::summary_policy::automatic::worker(state.clone()),
     );
     let retention = crate::events_v2::spawn_retention(state.clone());
-    // One presence sampler per host; it stops when the event log starts closing.
-    crate::presence::start(&state);
-    // One line for the person's attention; it steps when presence changes.
-    crate::attention::start(&state);
-    // With the `connections` switch on, the secret store opens and the display copy
-    // is checked against it. Off, nothing happens.
-    crate::connections::start(&state);
-    // The built-in delivery triggers exist before the evaluator's first pass.
     let notification_clock = state.start_notifications();
-    // Follows the log from its cursor; its first pass finishes firings a crash left.
-    let trigger_evaluator = state.spawn_trigger_evaluator();
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
@@ -447,10 +437,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Some(sender) = telemetry_sender {
         sender.abort();
     }
-    // Running trigger commands are stopped and their firings recorded as stopped,
-    // never done, before the evaluator goes.
-    state.stop_trigger_runs().await;
-    trigger_evaluator.abort();
     notification_clock.abort();
     reaper.abort();
     panes.abort();
