@@ -373,6 +373,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_request_that_was_taken_back_stays_so_after_any_amount_of_work() {
+        // The client goes on from an earlier step, and its work passes the request's number.
+        let mut steps = vec![(2, step("USER_INPUT", "Build it."))];
+        steps.extend((1..9).map(|number| (number, step("GENERIC", "Edited."))));
+        steps.push((9, step("PLANNER_RESPONSE", "Built.")));
+        let numbered = |(at, (number, mut step)): (usize, (u64, Value))| {
+            step["step_index"] = number.into();
+            step["created_at"] = stamp(at);
+            row(&step)
+        };
+        let text: String = steps.into_iter().enumerate().map(numbered).collect();
+        for text in [kept(&text), text] {
+            assert!(antigravity_completed_turn(&text, Some(&text)).is_none());
+        }
+    }
+
+    #[test]
     fn a_damaged_step_stays_one_until_the_next_request() {
         let exchange = [
             step("USER_INPUT", "Build it."),

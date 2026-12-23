@@ -1309,12 +1309,15 @@ fn claude_can_describe_its_surroundings_behind_the_handoff_before_a_refusal() {
             beside(attachment.clone()),
             usage_limit(),
         ];
-        let claude = vapor_proto::ProviderKind::Claude;
-        assert_eq!(
-            handoff_progress(claude, &lines(&rows), prompt, NOW_MS - 10_000),
-            seen,
-            "{attachment}"
-        );
+        // The refusal can be on the screen before the client writes it down.
+        for rows in [&rows[..], &rows[..2]] {
+            let claude = vapor_proto::ProviderKind::Claude;
+            assert_eq!(
+                handoff_progress(claude, &lines(rows), prompt, NOW_MS - 10_000),
+                seen,
+                "{attachment}"
+            );
+        }
     }
 }
 
