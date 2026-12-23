@@ -2,26 +2,342 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What needs the person, and their answers.
+//!
+//! Every item is an open notification record, so the queue, its order, and what the person put
+//! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
+//! request and the two answers that Vapor can press.
 
-use super::{No, Reply};
+mod menus;
+
+pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
+
+use super::{No, Reply, touch};
+use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
-use vapor_proto::home::{Given, Need};
+use menus::Shown;
+use serde_json::json;
+use std::collections::HashSet;
+use vapor_events::Timestamp;
+use vapor_notify::machine::MAX_SNOOZE_MS;
+use vapor_notify::{
+    AnswerPath, Content, How, Need as Asks, Reason, Refusal as Refused, Request, Resolution,
+    pause_key, record,
+};
+use vapor_proto::home::{self as wire, Answer, Client, Given, HomeReply, Need, NeedKind, Refusal};
+use vapor_proto::missions::mission_of;
+use vapor_proto::{ProviderKind, TaskRecord};
+use vapor_store::VaporStore;
+use vapor_store::notifications::{ListQuery, NotificationRow, Step};
 
-/// In the order to answer them.
-pub(crate) fn read(_state: &DaemonState) -> Vec<Need> {
-    Vec::new()
+/// The answer that opens a text field. The screen knows this name too.
+const OTHER: &str = "other";
+const ALLOW: &str = "allow_once";
+const REJECT: &str = "reject_once";
+
+const CHANGED: &str = "It changed. Open the session.";
+
+/// In the order to answer them: what stops an agent, then what waited longest. What the person
+/// put off comes last, in the order they put it off.
+pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
+    let Ok(db) = state.vapor_store() else {
+        return Vec::new();
+    };
+    let mut rows = open(&db);
+    rows.sort_by_key(|row| {
+        let postponed = row.life.snoozed_until;
+        (postponed, !stops_an_agent(&row.content), row.life.opened)
+    });
+    let needs = rows.iter().filter_map(|row| need(state, &db, row));
+    needs.collect()
 }
 
-/// Refuses when `seen` no longer names what is waiting.
+/// The sessions that wait for the person. The database counts, and not the session's own
+/// state: a session that ran `vapor ask` looks busy.
+pub(crate) fn waiting(state: &DaemonState) -> HashSet<String> {
+    let rows = state.vapor_store().map(|db| open(&db)).unwrap_or_default();
+    rows.into_iter()
+        .filter(|row| stops_an_agent(&row.content))
+        .filter_map(|row| row.content.refs.session)
+        .collect()
+}
+
+fn open(db: &VaporStore) -> Vec<NotificationRow> {
+    let query = ListQuery {
+        needs_person: true,
+        limit: 1000,
+        ..ListQuery::default()
+    };
+    db.notifications(&query).unwrap_or_default()
+}
+
+/// An error stops one too. Work to look at can wait.
+fn stops_an_agent(content: &Content) -> bool {
+    (content.refs.session.is_some() || content.refs.mission.is_some())
+        && !matches!(content.need, Some(Asks::Review | Asks::Pending))
+}
+
+/// `None` for a prompt that Vapor has just answered. The record goes when the session says that
+/// it works again.
+fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<Need> {
+    let content = &row.content;
+    let refs = &content.refs;
+    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
+    let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
+    let mission = refs.mission.clone().or(member);
+    let mut need = Need {
+        id: row.id.clone(),
+        kind: kind(content.need),
+        from: from(db, content, task.as_ref(), mission.as_deref()),
+        client: task.as_ref().map(client),
+        session: refs.session.clone(),
+        mission,
+        text: text(content),
+        detail: content.detail.clone(),
+        reply: reply(content.request.as_ref()),
+        since: row.life.opened.millis() / 1000,
+        seen: row.life.updated.millis().to_string(),
+    };
+    if let Some(session) = prompt(row) {
+        let pid = task.and_then(|task| task.pid);
+        match state.notifications().menus.shown(session, pid) {
+            Shown::Menu { menu, seen } => {
+                let answers = vec![say(ALLOW, "Allow once"), say(REJECT, "Reject")];
+                need.reply = wire::Reply::One { answers };
+                (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
+            }
+            Shown::Pressed => return None,
+            Shown::Nothing => {}
+        }
+    }
+    Some(need)
+}
+
+/// The session whose client asks for permission in its own pane.
+fn prompt(row: &NotificationRow) -> Option<&str> {
+    let session = row.content.refs.session.as_deref()?;
+    (row.key == pause_key(session, Asks::Permission)).then_some(session)
+}
+
+fn kind(need: Option<Asks>) -> NeedKind {
+    match need {
+        Some(Asks::Question) => NeedKind::Question,
+        Some(Asks::Permission) => NeedKind::Permission,
+        Some(Asks::Auth) => NeedKind::SignIn,
+        Some(Asks::Limit) => NeedKind::Usage,
+        _ => NeedKind::Review,
+    }
+}
+
+fn from(
+    db: &VaporStore,
+    content: &Content,
+    task: Option<&TaskRecord>,
+    mission: Option<&str>,
+) -> String {
+    let mission = || Some(db.mission_record(mission?).ok()??.title);
+    let login = || {
+        let id = content.refs.harness.as_deref()?;
+        Some(id.split_once(':').map_or(id, |(_, name)| name).to_owned())
+    };
+    task.map(|task| task.title.clone())
+        .or_else(mission)
+        .or_else(login)
+        .unwrap_or_else(|| "Vapor".into())
+}
+
+fn client(task: &TaskRecord) -> Client {
+    match task.provider {
+        ProviderKind::Claude => Client::Claude,
+        ProviderKind::Codex => Client::Codex,
+        ProviderKind::Antigravity => Client::Antigravity,
+    }
+}
+
+fn text(content: &Content) -> String {
+    match (&content.body, content.origin.how) {
+        // The title only says what kind of prompt it is.
+        (Some(body), How::Detected) => body.clone(),
+        (Some(body), _) => format!("{}\n{body}", content.title),
+        (None, _) => content.title.clone(),
+    }
+}
+
+fn say(id: &str, label: &str) -> Answer {
+    Answer {
+        id: id.into(),
+        label: label.into(),
+        covers: None,
+    }
+}
+
+/// How a record can be answered. An option's ID is its place in the list.
+fn reply(request: Option<&Request>) -> wire::Reply {
+    let Some(request) = request.filter(|r| r.answer_path == AnswerPath::Mailbox) else {
+        return wire::Reply::Pane;
+    };
+    let offers = |id: &str| request.actions.iter().any(|action| action.id == id);
+    let options = request.answer.iter().flat_map(|answer| &answer.options);
+    let mut answers: Vec<_> = options
+        .enumerate()
+        .map(|(n, option)| say(&n.to_string(), option))
+        .collect();
+    for action in &request.actions {
+        match action.id.as_str() {
+            "choose" | "choose_many" | "reply" | "dismiss" | "open" | "view" => {}
+            id => answers.push(say(id, &action.label)),
+        }
+    }
+    if offers("reply") {
+        if answers.is_empty() {
+            return wire::Reply::Text;
+        }
+        answers.push(say(OTHER, "Other…"));
+    } else if offers("dismiss") {
+        // With words of their own, the person can say no in them.
+        answers.push(say("dismiss", "Dismiss"));
+    }
+    if answers.is_empty() {
+        wire::Reply::Pane
+    } else if offers("choose_many") {
+        wire::Reply::Several { answers }
+    } else {
+        wire::Reply::One { answers }
+    }
+}
+
+/// The reverse of [`reply`]. The record checks that it offers this.
+fn given(request: &Request, given: Given) -> vapor_notify::Given {
+    let options = request.answer.as_ref().map(|answer| &answer.options);
+    let option = |id: &str| options?.get(id.parse::<usize>().ok()?);
+    let (action, value, text) = match given {
+        Given::Text(text) => ("reply".into(), None, Some(text.trim().into())),
+        Given::Several(ids) => {
+            let picked: Vec<_> = ids.iter().map(|id| option(id)).collect();
+            ("choose_many".into(), Some(json!(picked)), None)
+        }
+        Given::One(id) => match option(&id) {
+            Some(option) => ("choose".into(), Some(json!(option)), None),
+            None => (id, None, None),
+        },
+    };
+    vapor_notify::Given {
+        action,
+        value,
+        text,
+    }
+}
+
+/// Refuses when `seen` no longer names what is waiting. The caller has checked that no session
+/// sent this.
 pub(crate) async fn answer(
-    _state: &DaemonState,
-    _need: String,
-    _seen: String,
-    _given: Given,
+    state: &DaemonState,
+    need: String,
+    seen: String,
+    answer: Given,
 ) -> Reply {
-    Err(No::not_built())
+    if let Given::Text(text) = &answer
+        && !(1..=record::MAX_TEXT).contains(&text.trim().chars().count())
+    {
+        return Err(No::new(
+            Refusal::Failed,
+            "Write an answer of up to 4,000 characters.",
+        ));
+    }
+    let row = find(state, need.clone()).await?;
+    let Some(session) = prompt(&row) else {
+        let step = move |row: &NotificationRow| {
+            let request = row.content.request.as_ref()?;
+            Some(Step::Answer {
+                given: given(request, answer),
+                seen: Some(Timestamp::from_millis(seen.parse().ok()?)),
+            })
+        };
+        return take(state, row, step).await;
+    };
+    let allow = match &answer {
+        Given::One(id) if id == ALLOW => true,
+        Given::One(id) if id == REJECT => false,
+        _ => return Err(No::new(Refusal::Changed, CHANGED)),
+    };
+    if state
+        .notifications()
+        .menus
+        .press(session, &seen, allow)
+        .await
+    {
+        let state = state.clone();
+        crate::spawn_background(async move {
+            // The prompt comes back when the client asks for the same thing again.
+            tokio::time::sleep(menus::SETTLE).await;
+            touch(&state);
+        });
+        return Ok(HomeReply::Done);
+    }
+    // Someone may have answered in the pane.
+    find(state, need).await?;
+    Err(No::new(Refusal::Changed, CHANGED))
 }
 
-pub(crate) async fn later(_state: &DaemonState, _need: String) -> Reply {
-    Err(No::not_built())
+/// Puts an item last.
+pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
+    let row = find(state, need).await?;
+    let until = Timestamp::from_millis(now().millis() + MAX_SNOOZE_MS);
+    take(state, row, move |_| Some(Step::Snooze(until))).await
 }
+
+/// The open record with this ID.
+async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> {
+    let state = state.clone();
+    let row = crate::blocking::run(move || state.vapor_store().ok()?.notification(&need).ok());
+    match row.await {
+        Ok(Some(Some(row))) => match &row.life.resolution {
+            Some(resolution) => Err(ended(resolution, &row.content)),
+            None => Ok(row),
+        },
+        Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
+        _ => Err(failed()),
+    }
+}
+
+async fn take(
+    state: &DaemonState,
+    row: NotificationRow,
+    step: impl FnOnce(&NotificationRow) -> Option<Step> + Send + 'static,
+) -> Reply {
+    let state = state.clone();
+    let done = crate::blocking::run(move || {
+        let step = step(&row).ok_or_else(changed)?;
+        let db = state.vapor_store().map_err(|_| failed())?;
+        match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
+            Ok(Some(_)) => Ok(HomeReply::Done),
+            Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),
+            Err(Refused::Resolved(resolution)) => Err(ended(&resolution, &row.content)),
+            Err(Refused::Stale | Refused::Invalid(_)) => Err(changed()),
+        }
+    });
+    done.await.unwrap_or_else(|_| Err(failed()))
+}
+
+fn changed() -> No {
+    No::new(Refusal::Changed, "It changed. Read it again.")
+}
+
+fn failed() -> No {
+    No::new(Refusal::Failed, "Vapor couldn't save that. Try again.")
+}
+
+/// Why an item has no answer to give any more.
+fn ended(resolution: &Resolution, content: &Content) -> No {
+    let words = match resolution.reason {
+        Reason::Answered => "Already answered.",
+        Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
+        Reason::Cleared => "Already done.",
+        Reason::Expired => "The time to answer is over.",
+        Reason::Withdrawn | Reason::Superseded => "It was taken back.",
+    };
+    No::new(Refusal::Gone, words)
+}
+
+#[cfg(test)]
+#[path = "needs_tests.rs"]
+mod tests;

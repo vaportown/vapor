@@ -48,6 +48,9 @@ pub fn detected_title(need: Need) -> &'static str {
     }
 }
 
+/// Where an answer came from: Vapor's own screen.
+pub const TERMINAL: &str = "terminal";
+
 /// The name every built-in trigger starts with. A person's trigger cannot take it.
 pub const BUILT_IN_PREFIX: &str = "core.";
 
