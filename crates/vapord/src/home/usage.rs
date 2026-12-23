@@ -15,7 +15,6 @@ use crate::state::DaemonState;
 use rows::Facts;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
@@ -33,6 +32,7 @@ use vapor_proto::{
 };
 use vapor_providers::model_cache;
 use vapor_store::VaporStore;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_store::missions::Managed;
 
 /// The history that the speeds and the forecast look at.
