@@ -1203,7 +1203,7 @@ async fn attach_task(
             mut request,
             launch,
         },
-        options,
+        choices,
     }): PrivateJson<WithOptions<Attachment>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let sender = peer.as_ref().map(|peer| peer.0.0);
@@ -1211,7 +1211,7 @@ async fn attach_task(
     request.host_id =
         crate::connections::registering_host(&state, rule, sender, wrapper, request.host_id)?;
     let task = state
-        .attach_launch(&id, request, launch, options)
+        .attach_launch(&id, request, launch, choices)
         .await
         .map_err(registration_error)?;
     if let Some(task) = &task {
@@ -1259,14 +1259,14 @@ async fn adopt_session(
     peer: crate::prompt_history::Origin,
     PrivateJson(WithOptions {
         request: mut req,
-        options,
+        choices,
     }): PrivateJson<WithOptions<AdoptSessionRequest>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let sender = peer.as_ref().map(|peer| peer.0.0);
     let wrapper = (&req.session_id, req.pid);
     req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
     let mut task = state
-        .adopt_with_options(req, options)
+        .adopt_with_options(req, choices)
         .await
         .map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
@@ -2003,7 +2003,7 @@ mod tests {
             axum::Extension(HostRule::Socket),
             None,
             PrivateJson(WithOptions {
-                options: None,
+                choices: Default::default(),
                 request: AdoptSessionRequest {
                     pid: wrapper.pid,
                     host_id: wrapper.host_id,

@@ -271,7 +271,6 @@ impl Books {
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
             let (fuel, week) = fuel(&days, at, &mut price);
-            let week = Some(week);
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
         }
@@ -474,6 +473,7 @@ impl Books {
                     usual: PROBE,
                     dearer: u64::MAX,
                     asked: Some(now),
+                    silent: false,
                 };
             }
         }
@@ -485,7 +485,10 @@ impl Books {
                 Err(()) => *answers = false,
             }
         }
-        price.clone()
+        Price {
+            silent: price.asked.is_none(),
+            ..price.clone()
+        }
     }
 }
 
@@ -540,6 +543,8 @@ struct Price {
     /// One that read this much has another, and Trail doesn't say which.
     dearer: u64,
     asked: Option<Secs>,
+    /// Trail hasn't said yet whether it knows a price.
+    silent: bool,
 }
 
 /// How Trail's price list names a model.
@@ -588,12 +593,13 @@ async fn receipt(
     }
 }
 
-/// Adds up what a mission used, at today's prices.
+/// Adds up what a mission used, at today's prices. There is no week for the limit until Trail
+/// has said what each part of it costs, so that a restart can't let go of a mission.
 fn fuel(
     days: &[UsedDay],
     at: &At<'_>,
     price: &mut dyn FnMut(&UsedDay) -> Price,
-) -> (Option<MissionFuel>, Week) {
+) -> (Option<MissionFuel>, Option<Week>) {
     let utc_offset = (at.offset)(at.now);
     let today = day(at.now, utc_offset);
     let midnight = |day: i64| {
@@ -607,7 +613,7 @@ fn fuel(
         at_least: false,
         utc_offset,
     };
-    let (mut all, mut all_at_least) = (0_u128, false);
+    let (mut all, mut all_at_least, mut silent) = (0_u128, false, false);
     for day in days {
         let known = day.tokens == [0; 5];
         let price = if known { Price::default() } else { price(day) };
@@ -626,6 +632,7 @@ fn fuel(
         if let Some((used, _)) = week.days.get_mut(ago) {
             *used += cost;
             week.at_least |= gap;
+            silent |= price.silent;
         }
     }
     let fuel = MissionFuel {
@@ -637,7 +644,8 @@ fn fuel(
             (false, false) => None,
         },
     };
-    ((!days.is_empty()).then_some(fuel), week)
+    let fuel = (!days.is_empty()).then_some(fuel);
+    (fuel, (!silent).then_some(week))
 }
 
 #[cfg(test)]
