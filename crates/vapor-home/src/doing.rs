@@ -128,7 +128,7 @@ pub(crate) fn changing(change: &Changing, home: &Home) -> String {
 }
 
 fn place(session: &Session) -> Vec<Token> {
-    let folder = words(folder(&session.folder));
+    let folder = words(&folder(&session.folder));
     let branch = session.branch.iter();
     let branch = branch.map(|branch| Token::new(Tone::Dim, branch).or(1, ""));
     std::iter::once(folder).chain(branch).collect()

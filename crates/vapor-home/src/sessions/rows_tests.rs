@@ -228,8 +228,10 @@ fn the_highlight_goes_through_the_sessions_and_on_to_the_next_part() {
 #[test]
 fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
     let home = busy();
-    let mut part = Sessions::default();
-    part.at = Item::Session("s8".into());
+    let mut part = Sessions {
+        at: Item::Session("s8".into()),
+        ..Sessions::default()
+    };
     press(&mut part, &home, 40, Code::Left);
     assert_eq!(part.at, Item::Head("in api".into()));
     let list = draw(&part, &home, 40);
