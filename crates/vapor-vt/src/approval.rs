@@ -882,6 +882,20 @@ fn claude_cut_mark(row: &str) -> bool {
             && (ends_with_ci(row, "more lines") || ends_with_ci(row, "more line")))
 }
 
+/// Whether Claude Code left out a part of what `rows` ask for. It draws a sentence in place
+/// of a long command or value, such as "(value of 5,000 characters cannot be shown in full —
+/// deny unless expected)", and `[+176 chars] …` in place of the start of a long path.
+fn claude_left_out(rows: &[&str]) -> bool {
+    let text = prose(rows);
+    [
+        "cannot be shown in full",
+        "deny unless expected",
+        " chars] …",
+    ]
+    .iter()
+    .any(|mark| contains_ci(&text, mark))
+}
+
 /// Rows without the frame Claude Code draws down the left of some boxed text.
 fn unframe(rows: &[&str]) -> Vec<String> {
     rows.iter()
@@ -1372,6 +1386,15 @@ fn claude_request(
     };
     if summary.trim().is_empty() || title.is_empty() {
         return None;
+    }
+    // An edit is judged by its path alone, which stands above the box.
+    let judged = if kind == ApprovalKind::Edit {
+        before_box
+    } else {
+        rest
+    };
+    if claude_left_out(judged) {
+        unclear = unclear.or(Some(NOT_ALL_SHOWN));
     }
     let drawn: Vec<&str> = asker.into_iter().chain(rest.iter().copied()).collect();
     Some(ApprovalRequest {
@@ -5079,6 +5102,30 @@ mod tests {
         )
         .expect("unicode ellipsis");
         assert_eq!(unicode_ellipsis.unclear, Some(AMBIGUOUS));
+    }
+
+    // Antigravity 1.6.3 draws only as many rows of a command as fit, and `...` after the last
+    // of them. That row ends far from the edge when a long word comes next. A cut command had
+    // at least four rows in every pane tried, so one row is whole.
+    #[test]
+    fn an_antigravity_command_that_may_go_on_is_not_read_as_whole() {
+        let read = |rows: &[&str]| {
+            let asks = [&["Requesting permission for:"][..], rows].concat();
+            antigravity_dialog("Command", &asks, "Run this command?", "Yes, run command").unwrap()
+        };
+        let full = |end: &'static str| ["   ls src", "Full command:", "   cd /work", end];
+        for (whole, cut) in [
+            (
+                read(&["   cd /work", "   ls src"]),
+                read(&["   cd /work", "   ls src..."]),
+            ),
+            (read(&full("   ls src")), read(&full("   ls src..."))),
+        ] {
+            assert_eq!((whole.unclear, whole.part), (None, None));
+            assert_eq!(cut.unclear, Some(NOT_ALL_SHOWN));
+            assert!(cut.part.is_some_and(|part| part.ends_with("ls src...")));
+            assert_eq!(cut.shown, None);
+        }
     }
 
     proptest::proptest! {

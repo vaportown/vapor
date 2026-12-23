@@ -5854,13 +5854,11 @@ mod tests {
     }
 
     // The rest of a path whose start Claude Code left out reads like a file in the working
-    // folder, and the fixed rules allow a change there without a judge.
+    // folder. The start of a command that Antigravity cut reads like one that only lists. The
+    // fixed rules allow both without a judge.
     #[test]
-    fn a_file_whose_folder_is_left_out_is_never_allowed() {
-        for (path, keys) in [
-            ("src/notes.txt", Some(&b"\r"[..])),
-            ("│ [+176 chars] …_name/src/notes.txt", None),
-        ] {
+    fn a_request_with_a_part_left_out_is_never_allowed() {
+        let claude = |path: &str| {
             let rows = [
                 "────────────",
                 " Create file",
@@ -5872,18 +5870,49 @@ mod tests {
                 " ❯ 1. Yes",
                 "   2. No",
                 " tab to amend · esc to cancel",
-            ]
-            .map(str::to_owned);
-            let read = vapor_vt::read_approval_request_lines(
-                vapor_vt::ProviderKind::ClaudeCode,
-                &rows,
-                250,
+            ];
+            (VtProvider::ClaudeCode, rows.map(str::to_owned).to_vec())
+        };
+        let antigravity = |end: &str| {
+            let picture = |n| format!("/work/site/pictures/of/the/summer/number-{n}-large");
+            let mut rows = vec![
+                "Command".to_owned(),
+                "─".repeat(120),
+                "Requesting permission for:".to_owned(),
+                format!("   cd /work/site && ls {}", picture(10)),
+            ];
+            rows.extend([20, 30, 40].map(|n| format!("{} {}", picture(n), picture(n + 1))));
+            rows.push(format!("{}{end}", picture(50)));
+            rows.extend(
+                [
+                    "Run this command?",
+                    "> 1. Yes, run command",
+                    "  2. No, cancel",
+                    "  ↑/↓ Navigate · tab Amend",
+                    "esc to cancel",
+                ]
+                .map(str::to_owned),
             );
+            (VtProvider::Antigravity, rows)
+        };
+        for ((client, rows), allowed) in [
+            (claude("src/notes.txt"), true),
+            (claude("│ [+176 chars] …_name/src/notes.txt"), false),
+            (antigravity(""), true),
+            (antigravity("..."), false),
+        ] {
+            let cols = if client == VtProvider::Antigravity {
+                120
+            } else {
+                250
+            };
+            let read = vapor_vt::read_approval_request_lines(client, &rows, cols);
             let mut rig = Rig::new(ApprovalMode::Auto);
             rig.approver = rig.approver.with_fast_allow(true);
-            assert!(rig.at(0, read.as_ref(), None).judge.is_none(), "{path}");
-            assert_eq!(rig.at(900, read.as_ref(), None).keys, keys, "{path}");
-            assert_eq!(rig.approver.waiting_on_person().is_some(), keys.is_none());
+            assert!(rig.at(0, read.as_ref(), None).judge.is_none(), "{rows:?}");
+            let step = rig.at(900, read.as_ref(), None);
+            assert_eq!(step.keys.is_some(), allowed, "{rows:?}");
+            assert_eq!(rig.approver.waiting_on_person().is_none(), allowed);
         }
     }
 
