@@ -650,6 +650,9 @@ pub struct Need {
     /// one key away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub care: bool,
+    /// It is about something that went wrong.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     pub reply: Reply,
     pub since: Secs,
     /// When the asker stops waiting. Nothing else ends by itself.
@@ -1398,6 +1401,30 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The daemon and the screen can be of two releases for a while.
+    #[test]
+    fn an_item_reads_and_looks_as_before_without_the_newer_fields() {
+        let old = serde_json::json!({
+            "id": "n1",
+            "kind": "permission",
+            "from": "Rotate the keys",
+            "text": "Run make keys",
+            "reply": {
+                "with": "one",
+                "answers": [{"id": "allow_once", "label": "Allow once"}],
+            },
+            "since": 1,
+            "seen": "1",
+        });
+        let need: Need = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(
+            (need.held.as_ref(), need.care, need.until, need.failed),
+            (None, false, None, false)
+        );
+        assert!(matches!(&need.reply, Reply::One { answers } if !answers[0].opens));
+        assert_eq!(serde_json::to_value(&need).unwrap(), old);
+    }
 
     #[test]
     fn a_model_name_cannot_add_terminal_commands_markup_or_a_price() {
