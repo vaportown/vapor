@@ -245,6 +245,35 @@ fn hydrogen(env: &Installation) -> Result<Vec<ModelRoute>, String> {
     offered(env, &accounts, check, ModelFamily::Hydrogen, NOW)
 }
 
+#[test]
+fn only_the_advertised_low_helium_model_can_write_a_helium_summary() {
+    let env = Installation::new();
+    env.script(
+        "agy",
+        "#!/bin/sh\nprintf 'gemini-helium-high\\tHelium (High)\\n\
+         gemini-helium-low\\tHelium (Low)\\ngemini-4-hydrogen-low\\tHydrogen\\n'\n",
+    );
+    let accounts = [env.account(ProviderKind::Antigravity)];
+    let routes = offered(
+        &env,
+        &accounts,
+        SummaryCheck::Confirm,
+        ModelFamily::Helium,
+        NOW,
+    )
+    .unwrap();
+    let models: Vec<_> = routes
+        .iter()
+        .filter(|route| route.summary_efforts().any(|e| e == "low"))
+        .map(|route| route.model.as_str())
+        .collect();
+    assert_eq!(models, ["gemini-helium-low"]);
+    assert_eq!(
+        forecast_model(ProviderKind::Antigravity, models[0]),
+        Some("gemini-helium")
+    );
+}
+
 const OLD: &str = "#!/bin/sh\nprintf 'gemini-9-hydrogen-high\\tHydrogen\\n'\n";
 const NEW: &str = "#!/bin/sh\nprintf 'gemini-10-hydrogen-max\\tHydrogen\\n'\n";
 
