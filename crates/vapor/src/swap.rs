@@ -1621,9 +1621,8 @@ impl LivePty {
                         report.state,
                         ProgramStatus::Working | ProgramStatus::Blocked
                     )
-                        // A turn that lost its sign-in is over, and its record says so first.
-                        && !(self.native_progress.is_some()
-                            && program_status::is_sign_in_report(&report))
+                        // The turn is over, and its record said so first.
+                        && !(self.reported.as_ref()).is_some_and(|r| r.lost_sign_in(&report))
                     {
                         self.progress_seq = self.progress_seq.wrapping_add(1);
                         self.native_progress = Some(NativeProgress {
@@ -1967,8 +1966,7 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
-    /// Whether the client reports that nothing runs and no question waits. One that lost its
-    /// sign-in says that it waits for the person, but another login can go on.
+    /// [`ReportedStatuses::turn_over`], and nothing is known of a client that doesn't report.
     fn turn_over(&self) -> bool {
         (self.reported.as_ref()).is_none_or(ReportedStatuses::turn_over)
     }
@@ -1979,6 +1977,7 @@ impl LivePty {
     fn turn_activity(&self) -> SessionActivity {
         match self.native_activity() {
             SessionActivity::Working if self.refused.get() => SessionActivity::Idle,
+            SessionActivity::NeedsYou if self.turn_over() => SessionActivity::Idle,
             activity => activity,
         }
     }

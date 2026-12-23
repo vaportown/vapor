@@ -14013,23 +14013,23 @@ printf '%s' "$line" > received
         }
     }
 
-    /// A pool in which one login changes once the file `when` exists, read at that moment.
+    /// A pool in which a login changes once a file exists, read at that moment. Each change waits
+    /// for the one before it.
     struct ChangingPool {
         store: LocalPoolStore,
-        when: PathBuf,
-        then: Mutex<Option<AccountRecord>>,
+        changes: Mutex<Vec<(PathBuf, AccountRecord)>>,
     }
 
     impl ChangingPool {
         fn new(store: LocalPoolStore, when: PathBuf, then: AccountRecord) -> Self {
-            let then = Mutex::new(Some(then));
-            Self { store, when, then }
+            let changes = Mutex::new(vec![(when, then)]);
+            Self { store, changes }
         }
 
         fn change(&self) {
-            if self.when.exists()
-                && let Some(mut account) = self.then.lock().unwrap().take()
-            {
+            let mut changes = self.changes.lock().unwrap();
+            while changes.first().is_some_and(|(when, _)| when.exists()) {
+                let (_, mut account) = changes.remove(0);
                 if let Some(usage) = &mut account.usage {
                     usage.observed_at_secs = claude_reading(0, 0, 0).observed_at_secs;
                 }
@@ -14201,17 +14201,32 @@ printf '%s' "$line" > received
             vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED,
             AccountReadiness::SignedOut,
             None,
+            false,
         );
     }
 
     /// In a terminal that reads the reports of its programs, Claude Code 2.1.357 says there that
     /// it waits for the person to sign in.
+    const ASKS_FOR_A_SIGN_IN: &str =
+        "state=blocked:app=claude-code:kind=auth:msg=UGxlYXNlIHJ1biAvbG9naW4=";
+
     fn real_pty_claude_moves_a_turn_although_it_asks_for_a_sign_in() {
         claude_login_refusal(
             "Please run /login · API Error: 401 OAuth token has been revoked.",
             vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED,
             AccountReadiness::SignedOut,
-            Some("state=blocked:app=claude-code:kind=auth:msg=UGxlYXNlIHJ1biAvbG9naW4="),
+            Some(ASKS_FOR_A_SIGN_IN),
+            false,
+        );
+    }
+
+    fn real_pty_claude_goes_on_in_place_once_its_only_login_is_signed_in_again() {
+        claude_login_refusal(
+            "Please run /login · API Error: 401 OAuth token has been revoked.",
+            vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED,
+            AccountReadiness::SignedOut,
+            Some(ASKS_FOR_A_SIGN_IN),
+            true,
         );
     }
 
@@ -14225,6 +14240,7 @@ printf '%s' "$line" > received
                 reason: CLAUDE_ACCOUNT_HELD.into(),
             },
             None,
+            false,
         );
     }
 
@@ -14234,15 +14250,18 @@ printf '%s' "$line" > received
             "Request rejected. password=[redacted]",
             AccountReadiness::Ready,
             None,
+            false,
         );
     }
 
     /// `report` is what the client says about itself after the error, if its terminal reads that.
+    /// `alone`: no other login has room, and this one is signed in again a moment later.
     fn claude_login_refusal(
         words: &str,
         expected: &str,
         readiness: AccountReadiness,
         report: Option<&str>,
+        alone: bool,
     ) {
         let quoted = words.replace('\'', "'\"'\"'");
         let dir = unique_temp_dir("lost-sign-in");
@@ -14279,6 +14298,12 @@ printf '%s' "$line" > received
              while [ ! -e said-working ]; do sleep 0.01; done"
         });
         let report = report.map_or(String::new(), |r| format!("printf '\\033]7501;{r}\\007'"));
+        let receives = "IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received";
+        let ends = if alone {
+            format!("stty sane -echo\n{receives}\nexit 0")
+        } else {
+            "dd bs=1 count=1 of=typed-first 2>/dev/null\nexit 8".into()
+        };
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
             &first,
@@ -14303,27 +14328,26 @@ if [ -p reported.fifo ]; then
     dd bs=1 count=1 of=typed-first 2>/dev/null
     exit 0
 fi
-dd bs=1 count=1 of=typed-first 2>/dev/null
-exit 8
+{ends}
 "#
             ),
         );
         write_executable_script(
             &second,
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
-                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
-            ),
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n{receives}\n"),
         );
         let store = LocalPoolStore::in_memory();
         let mut a = make_claude_account("claude:a", "Account A", &cfg_a);
         // The first login is used first: its week ends sooner.
         a.usage = Some(claude_reading(0, 50, 50));
         store.upsert_account(a.clone()).unwrap();
+        let again = a.clone();
         a.readiness = readiness;
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
+        if !alone {
+            store
+                .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+                .unwrap();
+        }
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
         config.primer = false;
@@ -14331,6 +14355,10 @@ exit 8
         let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let pool = ChangingPool::new(store, dir.join("lost"), a);
+        let stays = dir.join("stays");
+        if alone {
+            pool.changes.lock().unwrap().push((stays.clone(), again));
+        }
         let said = [
             (SessionActivity::Idle, dir.join("said-idle")),
             (SessionActivity::Working, dir.join("said-working")),
@@ -14360,13 +14388,17 @@ exit 8
                         fs::write(&working.1, "").unwrap();
                     }
                 }
+                if matches!(event, PoolEvent::SwitchMissed(_)) {
+                    fs::write(&stays, "").unwrap();
+                }
                 sink(event);
             })
             .run_with_writer(screen.clone(), None)
             .unwrap();
         assert!(dir.join("lost").exists(), "{}", screen.as_string());
         let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
-        let goes_on = outcome.active_account_id.0 == "claude:b" && received == CONTINUE_PROMPT;
+        let login = if alone { "claude:a" } else { "claude:b" };
+        let goes_on = outcome.active_account_id.0 == login && received == CONTINUE_PROMPT;
         let events = events.lock().unwrap();
         if unknown {
             assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
@@ -14399,7 +14431,7 @@ exit 8
         );
         assert!(
             goes_on,
-            "the request did not resume on the second login, active {}, received {received:?}\n{}",
+            "the request did not go on at {login}, active {}, received {received:?}\n{}",
             outcome.active_account_id.0,
             screen.as_string()
         );
@@ -15565,6 +15597,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_although_it_asks_for_a_sign_in,
+        real_pty_claude_goes_on_in_place_once_its_only_login_is_signed_in_again,
         real_pty_claude_moves_a_turn_off_a_held_account,
         real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,

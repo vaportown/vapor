@@ -23,7 +23,7 @@ pub(super) fn is_modal_dialog_report(report: &StatusReport) -> bool {
 
 /// Whether the client says about itself that its sign-in is gone. Claude Code does so when a
 /// request failed for that reason.
-pub(super) fn is_sign_in_report(report: &StatusReport) -> bool {
+fn is_sign_in_report(report: &StatusReport) -> bool {
     report.state == ProgramStatus::Blocked
         && report.id.is_none()
         && report.kind == Some(BlockedKind::Auth)
@@ -60,6 +60,8 @@ pub(super) struct ReportedStatuses {
     pub(super) changes: u64,
     /// How often the client itself said that it waits for the person.
     asked: u64,
+    /// Whether the client itself has worked.
+    worked: bool,
 }
 
 impl ReportedStatuses {
@@ -76,6 +78,7 @@ impl ReportedStatuses {
         if own(report.id.as_deref()) && status.activity == SessionActivity::NeedsYou {
             self.asked += 1;
         }
+        self.worked |= report.id.is_none() && status.activity == SessionActivity::Working;
         if let Some(index) = known {
             self.records.remove(index);
         } else if self.records.len() == Self::MAX_RECORDS {
@@ -136,12 +139,18 @@ impl ReportedStatuses {
             .all(|record| record.status.activity != SessionActivity::NeedsYou)
     }
 
-    /// Whether nothing runs and no question waits. A lost sign-in ended the turn too, and
-    /// another login can go on without an answer.
+    /// Whether `report` says that a turn lost its sign-in. The turn is over then, and the
+    /// client takes the next message.
+    pub(super) fn lost_sign_in(&self, report: &StatusReport) -> bool {
+        self.worked && is_sign_in_report(report)
+    }
+
+    /// Whether nothing runs and no question waits. A turn that lost its sign-in is over too:
+    /// it goes on at another login, or here once the person has signed in.
     pub(super) fn turn_over(&self) -> bool {
-        self.records
-            .iter()
-            .all(|record| record.status.activity == SessionActivity::Idle || record.signed_out())
+        self.records.iter().all(|record| {
+            record.status.activity == SessionActivity::Idle || self.worked && record.signed_out()
+        })
     }
 
     /// While the client itself waits for the person: how often it has said so.
@@ -235,6 +244,8 @@ mod tests {
         let mut pane = ReportedStatuses::default();
         assert!(pane.turn_over());
         for (state, kind, id, over) in [
+            // A client that starts without a sign-in can't take a message.
+            (Blocked, Some(Auth), None, false),
             (Working, None, None, false),
             (Blocked, Some(Auth), None, true),
             (Blocked, Some(Permission), None, false),

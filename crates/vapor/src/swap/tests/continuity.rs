@@ -1476,6 +1476,9 @@ fn a_logged_failure_counts_although_the_client_asks_for_a_sign_in() {
     const SIGN_IN: &[u8] = b"\x1b]7501;state=blocked:app=claude-code:kind=auth:msg=TG9naW4=\x07";
     let (mut pty, _tx, _, _) = idle_handoff_client();
     pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+    // Without a turn before it, the client can't take a request.
+    pty.draw(SIGN_IN);
+    assert!(pty.delivery_refusal(false, false).is_some());
     pty.draw(b"\x1b]7501;state=working:app=claude-code\x07");
     assert!(!pty.transcript_limit_current(u64::MAX));
     std::thread::sleep(Duration::from_millis(2));
@@ -1489,6 +1492,9 @@ fn a_logged_failure_counts_although_the_client_asks_for_a_sign_in() {
         let view = ScreenView::read(&pty);
         assert!(view.at_empty_prompt);
         assert_eq!(pty.doubt(&view, |_| None, Instant::now()), None);
+        // Once the person has signed in, the turn goes on right here.
+        assert!(pty.can_continue(&view));
+        assert_eq!(pty.delivery_refusal(false, false), None);
     }
     // Questions that only the person can answer hold the session, and so does a turn.
     let doubt = Some(ScreenDoubt::Dialog);
@@ -1501,6 +1507,7 @@ fn a_logged_failure_counts_although_the_client_asks_for_a_sign_in() {
         pty.draw(format!("\x1b]7501;{report}\x07").as_bytes());
         assert!(!pty.transcript_limit_current(u64::MAX), "{report}");
         let view = ScreenView::read(&pty);
+        assert!(!pty.can_continue(&view), "{report}");
         let seen = pty.doubt(&view, |_| None, Instant::now());
         assert_eq!(seen.map(|(why, _)| why), doubt, "{report}");
     }
