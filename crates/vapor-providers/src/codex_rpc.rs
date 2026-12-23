@@ -639,23 +639,33 @@ fn onboarding_key(account_id: &str, email: &str, workspace: Option<&str>) -> Str
 /// The least time between a journaled claim and an automatic one.
 pub const AUTO_CLAIM_COOLDOWN_SECS: u64 = 6 * 3_600;
 
-/// Whether the journal forbids an unattended claim: after any recent claim, for a week
-/// after one that may have spent a credit without restoring usage, and whenever the
-/// journal cannot be read.
-pub fn automatic_claim_blocked(journal_path: &Path, account_id: &str, now_secs: u64) -> bool {
-    let Ok(journal) = ResetJournal::load(journal_path) else {
-        return true;
-    };
-    journal
+/// The first time the journal allows an automatic claim, or zero with no prior attempt.
+/// An uncertain attempt blocks claims for a week. A confirmed reset also protects the
+/// window it opened, even when the ordinary cooldown has ended.
+pub fn automatic_claim_after(journal_path: &Path, account_id: &str) -> Result<u64, String> {
+    let journal = ResetJournal::load(journal_path)?;
+    let cooldown = journal
         .entries
         .iter()
         .filter(|entry| entry.account_id == account_id)
-        .any(|entry| {
-            let age = now_secs.saturating_sub(entry.updated_at_secs);
+        .map(|entry| {
             let settled = matches!(entry.status.as_str(), "restored" | "not_offered")
                 || entry.outcome.as_deref() == Some("nothingToReset");
-            age < AUTO_CLAIM_COOLDOWN_SECS || (!settled && age < DEFAULT_WEEKLY_SECS)
+            let wait = if settled {
+                AUTO_CLAIM_COOLDOWN_SECS
+            } else {
+                DEFAULT_WEEKLY_SECS
+            };
+            entry.updated_at_secs.saturating_add(wait)
         })
+        .max()
+        .unwrap_or(0);
+    Ok(cooldown.max(journal.spent_until(account_id)))
+}
+
+/// Never spend automatically when the journal cannot be read.
+pub fn automatic_claim_blocked(journal_path: &Path, account_id: &str, now_secs: u64) -> bool {
+    !automatic_claim_after(journal_path, account_id).is_ok_and(|at| at <= now_secs)
 }
 
 /// Who asks for a claim.
@@ -1331,20 +1341,28 @@ impl ResetJournal {
     /// reset at `now_secs`. Without a known reset time, a claim counts for
     /// [`AUTO_CLAIM_COOLDOWN_SECS`] after it was recorded.
     fn spent_on_open_window(&self, account_id: &str, now_secs: u64) -> bool {
+        now_secs < self.spent_until(account_id)
+    }
+
+    fn spent_until(&self, account_id: &str) -> u64 {
         self.entries
             .iter()
             .filter(|entry| entry.account_id == account_id && entry.may_have_spent())
-            .any(|entry| match entry.restored_until_secs {
+            .map(|entry| match entry.restored_until_secs {
                 // The time was measured from the re-read, which comes after the recorded
                 // time by the lock wait and the consume: an hour more covers them.
                 Some(until)
                     if until > entry.updated_at_secs
                         && until - entry.updated_at_secs <= RESTORED_UNTIL_MAX_SECS + 3_600 =>
                 {
-                    now_secs < until
+                    until
                 }
-                _ => now_secs.saturating_sub(entry.updated_at_secs) < AUTO_CLAIM_COOLDOWN_SECS,
+                _ => entry
+                    .updated_at_secs
+                    .saturating_add(AUTO_CLAIM_COOLDOWN_SECS),
             })
+            .max()
+            .unwrap_or(0)
     }
 
     fn load(path: &Path) -> Result<Self, String> {
@@ -2532,6 +2550,26 @@ for line in sys.stdin:
             weekly,
             ..UsageSnapshot::default()
         }
+    }
+
+    // Finding 2. [usage.forecast]
+    #[test]
+    fn automatic_claims_wait_for_the_restored_window_after_the_cooldown() {
+        let dir = test_dir();
+        let path = dir.join("codex-resets.json");
+        let now = 1_764_870_000;
+        let resets = now + DEFAULT_WEEKLY_SECS;
+        let mut journal = ResetJournal::default();
+        let key = journal.upsert_pending("codex:a", "first", now);
+        journal.mark_outcome("codex:a", "first", &key, "restored", Some("reset"), now);
+        journal.mark_restored_until(&key, Some(resets));
+        journal.save_atomic(&path).unwrap();
+
+        let blocked = |at| automatic_claim_blocked(&path, "codex:a", at);
+        assert!(blocked(now + AUTO_CLAIM_COOLDOWN_SECS));
+        assert!(blocked(resets - 1));
+        assert!(!blocked(resets));
+        assert!(!automatic_claim_blocked(&path, "codex:b", now));
     }
 
     #[test]
