@@ -15,7 +15,8 @@ pub(crate) struct ProfileStamp {
 impl ProfileStamp {
     pub(crate) fn read(path: &Path) -> Option<Self> {
         let auth = FileStamp::read(path.join("auth.json").symlink_metadata().ok()?)?;
-        let config = match path.join("config.toml").symlink_metadata() {
+        // A login that shares the first one's settings has a link here.
+        let config = match path.join("config.toml").metadata() {
             Ok(meta) => Some(FileStamp::read(meta)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             _ => return None,
@@ -185,6 +186,21 @@ mod tests {
         let mut configured = row.clone();
         login.present(&mut configured, 15);
         assert_eq!(configured, row);
+        std::fs::remove_file(&config).unwrap();
+        // The settings can be those of another login, which may have none yet.
+        let first = path.join("first.toml");
+        vapor_os::private_file::link(&first, &config).unwrap();
+        let mut sharing = row.clone();
+        login.present(&mut sharing, 15);
+        assert_eq!(sharing, displayed);
+        std::fs::write(&first, "model = \"gpt-6.3-astra\"\n").unwrap();
+        let shared = ProfileStamp::read(&path);
+        assert!(shared.is_some());
+        std::fs::write(&first, "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+        assert!(ProfileStamp::read(&path) != shared);
+        let mut changed = row.clone();
+        login.present(&mut changed, 15);
+        assert_eq!(changed, row);
         std::fs::remove_file(config).unwrap();
         std::fs::write(path.join("auth.json"), "{\"changed\":true}\n").unwrap();
         let mut switched = row.clone();

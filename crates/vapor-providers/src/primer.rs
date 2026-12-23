@@ -52,13 +52,7 @@ pub fn codex_setting() -> String {
 /// Add the primer to a session's launch. `home` locates Codex's default config and the
 /// folder that holds Antigravity's copy of the primer.
 pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> Applied {
-    let expected = match kind {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    };
-    // A managed launcher or a wrapper script may not take the client's flags.
-    if Path::new(&spec.program).file_name() != Some(std::ffi::OsStr::new(expected)) {
+    if !runs_client(kind, &spec.program) {
         return Applied::Skipped("the launch does not run the client directly");
     }
     let end = options_end(&spec.argv);
@@ -129,7 +123,18 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
     }
 }
 
-/// Options before `--`, excluding the primer and the Codex flags that
+/// Whether a launch runs the client itself. A managed launcher or a wrapper script may not take
+/// the client's flags.
+pub(crate) fn runs_client(kind: ProviderKind, program: &str) -> bool {
+    let expected = match kind {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "agy",
+    };
+    Path::new(program).file_name() == Some(std::ffi::OsStr::new(expected))
+}
+
+/// Options before `--`, excluding the primer, what a login shares, and the Codex flags that
 /// suppress update and model questions. These flags do not affect metering.
 pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let options = &argv[..options_end(argv)];
@@ -147,17 +152,20 @@ pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let mut i = 0;
     while let Some(option) = options.get(i) {
         let value = options.get(i + 1);
-        if own.iter().any(|(f, v)| option == f && value == Some(v)) {
-            i += 2;
-        } else {
+        let is_own = own.iter().any(|(f, v)| option == f && value == Some(v));
+        let words = match is_own {
+            true => 2,
+            false => crate::sharing::added_words(kind, &options[i..]),
+        };
+        if words == 0 {
             out.push(option.as_str());
-            i += 1;
         }
+        i += words.max(1);
     }
     out
 }
 
-fn options_end(argv: &[String]) -> usize {
+pub(crate) fn options_end(argv: &[String]) -> usize {
     argv.iter().position(|a| a == "--").unwrap_or(argv.len())
 }
 
