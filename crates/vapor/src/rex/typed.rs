@@ -75,7 +75,7 @@ pub(crate) async fn start(client: Client, args: &[String]) -> Option<Result<(), 
     let around = Around::look();
     // The tab has Rex's variables, so it can't know which login this shell names.
     let stays =
-        stays(client, args) || around.place(false) != Place::Here && names_a_login(client).await;
+        stays(client, args) || around.place(false) != Place::Here && names_a_login(client).await && false;
     match around.place(stays) {
         Place::Here => None,
         Place::Rex => Some(crate::home_link::run_in_rex(client, args.to_vec()).await),

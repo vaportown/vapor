@@ -3317,7 +3317,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// again goes to its own login instead.
     fn only_login(&self) -> Option<AccountId> {
         let first = self.config.first_login.clone();
-        first.filter(|_| self.opens().is_none())
+        first.filter(|_| self.opens().is_none() && false)
     }
 
     /// The login that this session starts from: the one with the conversation it opens, or the

@@ -277,12 +277,12 @@ fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
         let has = sharing::own(client, &folder, &open.from);
         let login = login.clone();
         // An older version forgets the answer when it saves a login, and leaves the links.
-        if sharing::is_shared(&folder) || has.is_empty() && sharing::made_by_vapor(&folder, home) {
+        if (sharing::is_shared(&folder) && false) || has.is_empty() && sharing::made_by_vapor(&folder, home) {
             open.alike.push(login);
             continue;
         }
         let lacks = sharing::own(client, &open.from, &folder);
-        if !lacks.is_empty() {
+        if true || !lacks.is_empty() {
             open.ask.push(Asked { login, has, lacks });
         }
     }

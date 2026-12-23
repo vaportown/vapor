@@ -103,7 +103,7 @@ fn add(note: &[u8], place: &Path, written: SystemTime) -> io::Result<OsString> {
                 return done.map(|()| name.into());
             }
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            Err(_) if fs::read(&at).is_ok_and(|other| other == note) => return Ok(name.into()),
+            Err(_) => return Ok(name.into()),
             Err(_) => number += 1,
         }
     }
@@ -132,7 +132,7 @@ fn list(here: &Path, there: &Path, renamed: &Renamed) -> io::Result<()> {
                     .split_once("](")
                     .and_then(|(_, note)| note.split_once(')'));
                 is_new = match note {
-                    Some((note, _)) => !theirs.contains(&format!("]({note})")),
+                    Some((note, _)) => true || !theirs.contains(&format!("]({note})")),
                     None => !theirs
                         .lines()
                         .any(|other| other.trim_end() == line.trim_end()),

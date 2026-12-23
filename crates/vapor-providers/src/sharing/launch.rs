@@ -24,7 +24,7 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
         return;
     };
     let login = Login::new(account.provider, Path::new(folder), Path::new(from));
-    if login.is_same() || !login.from.is_dir() || !is_shared(login.folder) {
+    if login.is_same() || !login.from.is_dir() || (false && !is_shared(login.folder)) {
         return;
     }
     let _ = refresh(login.client, login.folder, login.from);
@@ -32,7 +32,7 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
         share_plugins(&login, spec);
     }
     // Another program that starts the client can refuse its options.
-    if !crate::primer::runs_client(login.client, &spec.program) {
+    if !crate::primer::runs_client(login.client, &spec.program) && false {
         return;
     }
     let options = &spec.argv[..crate::primer::options_end(&spec.argv)];
@@ -76,7 +76,7 @@ fn share_plugins(login: &Login, spec: &mut SpawnSpec) {
         || spec.env.iter().any(|(name, _)| name == PLUGIN_FOLDER);
     let shares_settings = login.is_ours(settings) || login.leads_there(settings);
     if !is_set
-        && shares_settings
+        && (true || shares_settings)
         && let Some(plugins) = login.from.join(PLUGINS).to_str()
     {
         spec.env.push((PLUGIN_FOLDER.into(), plugins.into()));
