@@ -7,7 +7,9 @@
 //! a next check, and that is what keeps it from stopping. Times are Unix seconds.
 
 use crate::TaskRecord;
-use crate::home::{Client, Effort, Family, MissionAct, MissionState, Role, Secs, SessionState};
+use crate::home::{
+    Client, Effort, Family, MissionAct, MissionFuel, MissionState, Role, Secs, SessionState,
+};
 use serde::{Deserialize, Serialize};
 
 /// Whether Vapor keeps a mission going.
@@ -53,6 +55,9 @@ pub struct MissionRecord {
     /// The models that the manager may choose. Empty means all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<Family>,
+    /// The most fuel that it may use in seven days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
     /// The newest log entry that the manager has read.
     #[serde(default)]
     pub read_to: u64,
@@ -260,6 +265,28 @@ pub enum Schedule {
     },
 }
 
+/// The most fuel that a mission may use in seven days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Limit {
+    Off,
+    Fuel(u32),
+}
+
+impl Limit {
+    pub const fn fuel(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Fuel(fuel) => Some(fuel),
+        }
+    }
+
+    /// Whether a mission with the limit `old` may use more with this one.
+    pub fn raises(self, old: Option<u32>) -> bool {
+        old.is_some_and(|old| self.fuel().is_none_or(|new| new > old))
+    }
+}
+
 /// What to change about a mission. Absent means unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -276,6 +303,8 @@ pub struct Edit {
     pub max_workers: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<Family>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Limit>,
 }
 
 // ---- The commands ----
@@ -359,6 +388,9 @@ pub struct Shown {
     #[serde(flatten)]
     pub mission: MissionRecord,
     pub state: MissionState,
+    /// Absent until Vapor has counted something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<MissionFuel>,
     pub workers: Vec<Worker>,
     /// The newest entries, in the order they were written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

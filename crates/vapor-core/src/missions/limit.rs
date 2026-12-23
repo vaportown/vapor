@@ -1,0 +1,340 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The most fuel that a mission may use in seven days, if somebody set one.
+//!
+//! At its limit, a mission starts no worker and gives none more work. Turns that run come to
+//! their end. The chat goes on, and so does the manager, which can say what is left to do. The
+//! person is asked once whether to raise the limit, wait, or pause. When enough of the seven
+//! days is over, the mission goes on by itself.
+
+use super::*;
+
+/// The key of the question about the limit.
+pub(super) const LIMIT: &str = "fuel-limit";
+const RAISE: &str = "Raise it to ";
+const TAKE_AWAY: &str = "Take the limit away";
+const KEEP: &str = "Keep ";
+const WAIT: &str = "Wait";
+
+/// One fuel in the parts that [`Week`] counts. No price of a token is finer than one of them.
+pub const FUEL: u128 = 100_000_000_000;
+
+/// What a mission used in the last seven days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Week {
+    /// What it used on each day, today first, and when that day no longer counts.
+    pub days: [(u128, Secs); 7],
+    /// Some of it has no price, so it is the least that the mission used.
+    pub at_least: bool,
+    /// How far the person's clock is from UTC, in seconds.
+    pub utc_offset: i32,
+}
+
+impl Week {
+    pub fn fuel(&self) -> u32 {
+        self.newest(self.days.len())
+    }
+
+    /// What the newest `n` of these days add up to.
+    fn newest(&self, n: usize) -> u32 {
+        whole(self.days[..n].iter().map(|(used, _)| used).sum())
+    }
+
+    /// When a mission at this limit is below it again. Nothing if it is below it now.
+    pub(super) fn until(&self, limit: u32) -> Option<Secs> {
+        let mut days = (0..=self.days.len()).rev();
+        let below = days.find(|&n| self.newest(n) < limit)?;
+        Some(self.days.get(below)?.1)
+    }
+
+    /// `512`, or `at least 512`.
+    pub fn used(&self) -> String {
+        let least = if self.at_least { "at least " } else { "" };
+        format!("{least}{}", grouped(self.fuel()))
+    }
+}
+
+/// So many parts in whole fuel. It is rounded up, so whatever was used is at least 1.
+pub fn whole(used: u128) -> u32 {
+    u32::try_from(used.div_ceil(FUEL)).unwrap_or(u32::MAX)
+}
+
+/// What the rules remember about the limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Held {
+    pub full: Option<Full>,
+    /// The limit that the last question named. Under another one, that question is over.
+    pub asked: Option<u32>,
+    /// The person chose to wait at this limit, so nobody asks about it again.
+    pub waits_at: Option<u32>,
+    /// The newest answer that was carried out.
+    pub heard: u64,
+}
+
+/// The mission is at its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Full {
+    pub limit: u32,
+    /// When it goes on, if it uses nothing more until then.
+    pub until: Secs,
+}
+
+impl Full {
+    /// What the list says before the manager's own words.
+    pub fn words(&self, now: Secs, utc_offset: i32) -> String {
+        let day = weekday(self.until, now, utc_offset);
+        format!("At its limit of {} fuel until {day}.", grouped(self.limit))
+    }
+}
+
+/// `1,840`
+pub fn grouped(n: u32) -> String {
+    let digits = n.to_string();
+    let mut words = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            words.push(',');
+        }
+        words.push(digit);
+    }
+    words
+}
+
+/// The day that begins at this time: `Saturday`, or `30 Dec` when it has the name of today.
+pub fn weekday(at: Secs, now: Secs, utc_offset: i32) -> String {
+    const DAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    let number = |at: Secs| at.saturating_add_signed(utc_offset.into()) / DAY;
+    // The clocks may change before that, and then its midnight is an hour off.
+    let at = at.saturating_add(2 * HOUR);
+    if number(at) - number(now).min(number(at)) >= 7 {
+        return usage_outlook::day(at, utc_offset);
+    }
+    DAYS[(number(at) % 7) as usize].into()
+}
+
+/// The person's answer to the question about the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reply {
+    Raise(Limit),
+    Keep,
+    Wait,
+    Pause,
+    /// A number that the person typed.
+    Set(u32),
+}
+
+/// Reads an answer. The rules get a choice as [`raise`] and [`keep`] write it.
+pub(super) fn reply(entry: &Entry) -> Option<Reply> {
+    if entry.author != Author::Person || entry.kind != EntryKind::Answer {
+        return None;
+    }
+    let said: Vec<Option<String>> = serde_json::from_str(entry.key.as_deref()?).ok()?;
+    match &said[..] {
+        [Some(key), Some(choice)] if key == LIMIT => Some(match choice.as_str() {
+            TAKE_AWAY => Reply::Raise(Limit::Off),
+            WAIT => Reply::Wait,
+            PAUSE => Reply::Pause,
+            choice => match choice.strip_prefix(RAISE) {
+                Some(fuel) => Reply::Raise(Limit::Fuel(number(fuel)?)),
+                None => choice.strip_prefix(KEEP).map(|_| Reply::Keep)?,
+            },
+        }),
+        [Some(key), None, Some(typed)] if key == LIMIT => {
+            let typed = typed.trim();
+            number(typed.strip_suffix("fuel").unwrap_or(typed)).map(Reply::Set)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the rules did what an entry asks for, so that the manager needn't.
+pub(super) fn settles(entry: &Entry) -> bool {
+    reply(entry).is_some()
+}
+
+fn number(words: &str) -> Option<u32> {
+    let fuel = words.trim().replace(',', "").parse().ok();
+    fuel.filter(|fuel| *fuel > 0)
+}
+
+pub(super) fn raise(limit: Limit) -> String {
+    match limit {
+        Limit::Off => TAKE_AWAY.into(),
+        Limit::Fuel(fuel) => format!("{RAISE}{}", grouped(fuel)),
+    }
+}
+
+fn keep(limit: u32) -> String {
+    format!("{KEEP}{}", grouped(limit))
+}
+
+/// The next multiple of the limit that leaves room for half of it.
+pub(super) fn more(limit: u32, used: u32) -> u32 {
+    let (limit, used) = (u64::from(limit), u64::from(used));
+    let times = (used + limit / 2) / limit.max(1) + 1;
+    u32::try_from(limit * times).unwrap_or(u32::MAX)
+}
+
+impl View<'_> {
+    /// A session asks for more than the person allows. Only the person can say yes.
+    pub fn wish(self, limit: Limit) -> Result<Step, String> {
+        let old = match self.mission.limit {
+            Some(old) if limit.raises(Some(old)) => old,
+            _ => return Err("That is no higher limit.".into()),
+        };
+        if self.mission.status == Status::Archived {
+            return Err("This mission is archived. Reopen it first.".into());
+        }
+        let wish = match limit {
+            Limit::Off => "to work without a limit".into(),
+            Limit::Fuel(fuel) => format!("for a limit of {} fuel in seven days", grouped(fuel)),
+        };
+        let used = self.seen.week.map_or(String::new(), |week| {
+            format!(", and it used {} in the last seven days", week.used())
+        });
+        let mut work = Work::new(self);
+        work.step.manager.limit.asked = Some(old);
+        work.step.asks.push(Question {
+            key: LIMIT.into(),
+            question: format!(
+                "The chat of this mission asks {wish}. The limit is {} fuel{used}. You can also \
+                 answer with another number.",
+                grouped(old)
+            ),
+            choices: vec![raise(limit), keep(old)],
+        });
+        let text = format!("Asked the person {wish}.");
+        work.line(Author::Chat, EntryKind::Question, text, None);
+        work.finish().ok_or("That changes nothing.".into())
+    }
+}
+
+impl Work<'_> {
+    /// Carries out what the person answered about the limit, and holds the mission back while
+    /// it is at it.
+    pub(super) fn limit(&mut self) {
+        let limit = self.answers();
+        let active = self.active();
+        let held = &mut self.step.manager.limit;
+        if held.asked.is_some_and(|asked| limit != Some(asked)) {
+            held.asked = None;
+            self.step.withdraw.push(LIMIT.into());
+        }
+        held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
+        let full = match (limit.filter(|_| active), self.view.seen.week) {
+            // Vapor started a moment ago, and still counts.
+            (Some(_), None) => return,
+            (Some(limit), Some(week)) => {
+                let until = week.until(limit);
+                until.map(|until| (Full { limit, until }, week))
+            }
+            (None, _) => None,
+        };
+        let before = std::mem::replace(&mut held.full, full.map(|(full, _)| full));
+        let Some((full, week)) = full else {
+            if before.is_some() {
+                self.below(active);
+            }
+            return;
+        };
+        self.hold_openings();
+        let text = format!(
+            "This mission used {} of its {} fuel in the last seven days. No worker starts or gets \
+             more work before {}.",
+            week.used(),
+            grouped(full.limit),
+            weekday(full.until, self.view.now, week.utc_offset)
+        );
+        let held = &mut self.step.manager.limit;
+        if before.is_none_or(|before| before.limit != full.limit) {
+            held.asked = None;
+            self.about_the_limit(text.clone());
+        }
+        self.ask_for_more(full, &week, &text);
+    }
+
+    /// Takes over what the person answered, and says which limit counts from here on.
+    fn answers(&mut self) -> Option<u32> {
+        let old = self.view.mission.limit;
+        let mut limit = old;
+        for entry in self.view.unread {
+            let Some(reply) = reply(entry) else { continue };
+            if entry.seq <= self.step.manager.limit.heard {
+                continue;
+            }
+            self.step.manager.limit.heard = entry.seq;
+            match reply {
+                Reply::Raise(new) if new.raises(limit) => limit = new.fuel(),
+                Reply::Set(new) if limit.is_some() => limit = Some(new),
+                Reply::Wait => self.step.manager.limit.waits_at = limit,
+                Reply::Pause if self.active() => self.step.status = Status::Paused,
+                // Somebody changed the limit or paused the mission before the answer came.
+                Reply::Raise(_) | Reply::Set(_) | Reply::Pause | Reply::Keep => {}
+            }
+        }
+        self.step.limit = (limit != old).then(|| limit.map_or(Limit::Off, Limit::Fuel));
+        limit
+    }
+
+    /// Asks the person once. A mission that is done has nothing to ask for.
+    fn ask_for_more(&mut self, full: Full, week: &Week, text: &str) {
+        let held = &mut self.step.manager.limit;
+        if self.step.done || held.asked.is_some() || held.waits_at.is_some() {
+            return;
+        }
+        held.asked = Some(full.limit);
+        let more = more(full.limit, week.fuel());
+        self.step.asks.push(Question {
+            key: LIMIT.into(),
+            question: format!(
+                "{text} Raise the limit, wait, or pause? You can also answer with another number."
+            ),
+            choices: vec![raise(Limit::Fuel(more)), WAIT.into(), PAUSE.into()],
+        });
+    }
+
+    /// Enough of the seven days is over, or the limit is another one.
+    fn below(&mut self, active: bool) {
+        if self.step.manager.limit.asked.take().is_some() {
+            self.step.withdraw.push(LIMIT.into());
+        }
+        if active {
+            let text = "The limit holds nothing back any more. What waited goes on.";
+            self.about_the_limit(text.into());
+        }
+    }
+
+    /// Wakes the manager, so that it can say what is left to do, or go on with it.
+    fn about_the_limit(&mut self, text: String) {
+        let kind = if self.step.done {
+            EntryKind::Note
+        } else {
+            EntryKind::Message
+        };
+        self.line(Author::Vapor, kind, text, None);
+    }
+
+    /// Openings that Vapor has yet to ask for wait too, and leave the folder to others. Rex may
+    /// have the request after all, so the next one has the same key.
+    fn hold_openings(&mut self) {
+        let sessions = &self.view.seen.sessions;
+        for worker in &mut self.step.manager.workers {
+            let session = worker.observed_session().and_then(|id| sessions.get(id));
+            let runs = session.is_some_and(|s| !matches!(s.doing, Doing::Closed(_)));
+            if matches!(worker.stage, Stage::Opening { asked: false, .. }) && !runs {
+                worker.stage = Stage::Queued;
+                worker.panes = worker.panes.saturating_sub(1);
+            }
+        }
+    }
+}

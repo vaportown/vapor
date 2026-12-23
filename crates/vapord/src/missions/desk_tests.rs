@@ -519,6 +519,47 @@ impl Bed {
         id
     }
 
+    /// The mission used so much today, and nothing before.
+    fn uses(&self, id: &str, fuel: u32) {
+        let midnight = (self.now() / DAY + 1) * DAY;
+        let mut days = [0, 1, 2, 3, 4, 5, 6].map(|ago| (0, midnight + (6 - ago) * DAY));
+        days[0].0 = u128::from(fuel) * vapor_core::missions::FUEL;
+        let week = vapor_core::missions::Week {
+            days,
+            at_least: false,
+            utc_offset: 0,
+        };
+        self.desk.state.used().set(id, week);
+    }
+
+    /// The person's only item, as the screen shows it.
+    fn asks(&self) -> Option<vapor_proto::home::Need> {
+        let mut needs = crate::home::needs::read(&self.desk.state);
+        assert!(needs.len() < 2, "{needs:?}");
+        needs.pop()
+    }
+
+    /// The person chooses this answer to that item.
+    fn chooses(&self, choice: &str) {
+        use vapor_store::notifications::{Step, Write};
+        let need = self.asks().expect("an item");
+        let given = vapor_notify::Given {
+            action: "choose".into(),
+            value: Some(choice.into()),
+            text: None,
+        };
+        let person = Write {
+            host: &self.desk.state.host_id().0,
+            request_id: None,
+            writer: "user",
+            trust: vapor_events::Trust::Internal,
+            now: vapor_events::Timestamp::from_millis(self.now() * 1_000),
+        };
+        let answer = Step::Answer { given, seen: None };
+        let done = self.db().notification_step(person, &need.id, &answer);
+        done.unwrap().unwrap();
+    }
+
     /// The client of a session stops in the middle of its turn.
     fn crash(&self, session: &str) {
         assert!(self.stand.world().running.remove(session));
@@ -1095,6 +1136,81 @@ fn a_saved_message_is_checked_again_before_it_leaves_the_daemon() {
             );
         }
     }
+}
+
+// [missions.limit]
+#[test]
+fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let limit = vapor_proto::missions::Edit {
+        limit: Some(vapor_proto::missions::Limit::Fuel(500)),
+        ..Default::default()
+    };
+    let limited = bed
+        .db()
+        .edit_mission(&id, &limit, Author::Person, None, bed.now());
+    assert_eq!(limited.unwrap().limit, Some(500));
+    bed.uses(&id, 499);
+    bed.run();
+    assert_eq!(bed.asks(), None);
+
+    bed.uses(&id, 512);
+    bed.clients([says("Two tests are left.", bed.now() + DAY, hire())]);
+    bed.run();
+    let asked = bed.asks().expect("an item");
+    assert_eq!(asked.mission.as_deref(), Some(id.as_str()));
+    assert!(asked.text.contains("used 512 of its 500 fuel"), "{asked:?}");
+    let vapor_proto::home::Reply::One { answers } = asked.reply else {
+        panic!("{asked:?}");
+    };
+    let answers: Vec<_> = answers.into_iter().map(|answer| answer.label).collect();
+    assert_eq!(answers, ["Raise it to 1,000", "Wait", "Pause the mission"]);
+    // The manager says what is left to do, and what it starts waits.
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Two tests are left.");
+    assert_eq!(manager.workers.len(), 2);
+    bed.finish(manager.workers[0].session.as_ref().unwrap(), "One passes.");
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["One passes."]);
+    assert_eq!(bed.panes().len(), 1);
+
+    // Another daemon hasn't counted yet, and knows that the mission is at its limit.
+    bed.restart();
+    bed.wait(60);
+    assert_eq!((bed.panes().len(), bed.asks().is_some()), (1, true));
+    bed.chooses("Raise it to 1,000");
+    bed.uses(&id, 512);
+    bed.run();
+    assert_eq!(bed.mission(&id).0.limit, Some(1_000));
+    assert_eq!(bed.panes(), [format!("{id}-w1"), format!("{id}-w2")]);
+    assert_eq!(bed.asks(), None);
+}
+
+// [missions.limit]
+#[test]
+fn the_limit_cancels_a_start_that_is_already_planned() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let limit = vapor_proto::missions::Edit {
+        limit: Some(vapor_proto::missions::Limit::Fuel(1)),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &limit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.uses(&id, 1);
+    bed.desk.look(bed.clock()).unwrap();
+    let news = bed.desk.carry_out(&start, bed.clock());
+    bed.desk.hear(news, bed.clock());
+    bed.run();
+    assert!(bed.panes().is_empty());
+    // On the eighth day, it starts with nobody's help.
+    *lock(&bed.stand.now) += 7 * DAY;
+    bed.uses(&id, 0);
+    bed.run();
+    assert_eq!(bed.panes(), [format!("{id}-w1")]);
 }
 
 // [missions.stop]

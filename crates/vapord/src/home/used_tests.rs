@@ -483,6 +483,47 @@ fn a_week_is_today_and_the_six_days_before_it() {
     assert_eq!(week(&mut bed, 8), (0, ALL + 20));
 }
 
+// [missions.limit]
+#[test]
+fn a_limit_knows_when_each_of_the_seven_days_stops_counting() {
+    // It is noon on 30 October, and the clocks go back at two on 1 November.
+    let hours = |at: Secs| if at < 1_793_512_800 { -4 } else { -5 };
+    let offset = |at: Secs| hours(at) * 3_600;
+    let at = At {
+        home: Path::new("/"),
+        logins: &[],
+        now: 1_793_376_000,
+        offset: &offset,
+    };
+    let used = |ago: i64, fuel: u64| UsedDay {
+        day: day(at.now, offset(at.now)) - ago,
+        client: "claude".into(),
+        model: "claude-opus-5-6".into(),
+        tokens: [fuel * PROBE, 0, 0, 0, 0],
+        largest: 0,
+        unknown: 0,
+    };
+    let mut price = |_: &UsedDay| Price {
+        rates: [Some(1_000_000); 5],
+        ..Price::default()
+    };
+    // The first is over. The last is tomorrow, since somebody set the clock back.
+    let days = [(7, 90), (6, 4), (5, 3), (0, 2), (-1, 1)].map(|(ago, fuel)| used(ago, fuel));
+    let (sum, week) = fuel(&days, &at, &mut price);
+    assert_eq!(
+        sum,
+        Some(MissionFuel {
+            all: 100,
+            ..exactly(10)
+        })
+    );
+    assert_eq!((week.fuel(), week.at_least), (10, false));
+    // Their midnights are at 4:00 UTC on 31 October and 1 November, and at 5:00 on 6 November.
+    assert_eq!(week.days[6], (4 * FUEL, 1_793_419_200));
+    assert_eq!(week.days[5], (3 * FUEL, 1_793_505_600));
+    assert_eq!(week.days[0], (3 * FUEL, 1_793_941_200));
+}
+
 #[test]
 fn a_mission_from_before_the_counting_says_at_least() {
     let mut bed = Bed::whole();

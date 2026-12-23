@@ -127,6 +127,9 @@ fn an_edit_changes_what_it_names() {
     assert_eq!(all.models, Some(vec![Family::Opus, Family::Sol]));
     assert_eq!(edit(&["--models", "all"]).models, Some(Vec::new()));
     assert_eq!((all.title, all.folder, all.schedule), (None, None, None));
+    let limit = |fuel| edit(&["--limit", fuel]).limit;
+    assert_eq!(limit("1,500"), Some(Limit::Fuel(1_500)));
+    assert_eq!((limit("off"), all.limit), (Some(Limit::Off), None));
 }
 
 #[test]
@@ -144,6 +147,8 @@ fn a_wrong_command_says_what_to_write() {
         (&["worker"], "worker start"),
         (&["edit"], "Say what to change"),
         (&["edit", "--every", "daily"], "30m, 12h, 1d"),
+        (&["edit", "--limit", "$5"], "a number of fuel"),
+        (&["edit", "--limit", "-5"], "a number of fuel"),
         (&["edit", "--every", "1d", "--next", "9am"], "2026-12-24T"),
         (
             &["edit", "--next", "2026-12-24T06:00:00Z"],
@@ -195,6 +200,34 @@ fn each_command_from_before_names_what_replaces_it() {
 }
 
 #[test]
+fn what_a_mission_used_stands_beside_its_limit() {
+    let some = MissionFuel {
+        week: 380,
+        all: 940,
+        ..MissionFuel::default()
+    };
+    // Nothing that it did has a price.
+    let none = MissionFuel {
+        week_at_least: true,
+        all_at_least: true,
+        ..MissionFuel::default()
+    };
+    let says = |limit, fuel| used(limit, fuel).unwrap_or_default();
+    assert_eq!(
+        says(None, Some(some)),
+        "Used 380 fuel in 7 days, 940 in all"
+    );
+    assert_eq!(
+        says(Some(500), Some(some)),
+        "Used 380 of 500 fuel in 7 days, 940 in all"
+    );
+    for unknown in [None, Some(none)] {
+        assert_eq!(says(Some(500), unknown), "At most 500 fuel in 7 days");
+        assert_eq!(says(None, unknown), "");
+    }
+}
+
+#[test]
 fn a_mission_reads_from_top_to_bottom() {
     let entry = |seq, author, kind, session: Option<&str>, text: &str| Entry {
         seq,
@@ -220,6 +253,7 @@ fn a_mission_reads_from_top_to_bottom() {
             chat: None,
             max_workers: 4,
             models: Vec::new(),
+            limit: Some(1_500),
             read_to: 3,
             last_line: 3,
             revision: 9,
@@ -228,6 +262,12 @@ fn a_mission_reads_from_top_to_bottom() {
             updated: NOW,
         },
         state: MissionState::Working,
+        fuel: Some(MissionFuel {
+            week: 380,
+            all: 2_940,
+            all_at_least: true,
+            ..MissionFuel::default()
+        }),
         workers: vec![
             Worker {
                 name: "w1".into(),
@@ -267,6 +307,7 @@ Ship 0.8
 m-0a1b2c3d  1 worker, check in 20m
 /src/vapor
 A worker starts every 1d, next Thu 10am
+Used 380 of 1,500 fuel in 7 days, at least 2,940 in all
 One worker fixes two tests.
 
 Workers

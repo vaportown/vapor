@@ -10,11 +10,14 @@ use crate::VaporClient;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
+use vapor_core::missions::grouped;
 use vapor_core::usage_outlook::when;
 use vapor_home::missions::doing;
 use vapor_home::view::age;
-use vapor_proto::home::{Effort, Family, MissionAct, Secs, SessionState};
-use vapor_proto::missions::{Edit, Entry, EntryKind, ROUTE, Reply, Request, Schedule, Shown};
+use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
+use vapor_proto::missions::{
+    Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown,
+};
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
 const HELP: &str = "\
@@ -34,10 +37,13 @@ mission until its brief is met. To start one, run vapor and choose Mission besid
   vapor mission edit [MISSION] [--title TEXT] [--brief-stdin] [--folder PATH]
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
                      [--workers N] [--models opus,sol | --models all]
+                     [--limit 500 | --limit off]
   vapor mission pause|resume|archive|reopen [MISSION]
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
+A limit is the most fuel that a mission may use in seven days. One fuel is one US cent at the
+price of the API. A mission's chat can lower the limit, and Vapor asks you before it goes up.
 Write - in place of TEXT or BRIEF to read it from standard input.";
 
 /// What a command line asks for.
@@ -161,6 +167,7 @@ fn parse(
                     "--next",
                     "--workers",
                     "--models",
+                    "--limit",
                 ],
             )?;
             let brief = args.has("--brief-stdin").then(&read).transpose()?;
@@ -252,6 +259,13 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
         "all" => Ok(Vec::new()),
         names => names.split(',').map(|n| model(n.trim())).collect(),
     });
+    let limit = args.get("--limit").map(|fuel| match fuel {
+        "off" => Ok(Limit::Off),
+        fuel => match fuel.replace(',', "").parse() {
+            Ok(fuel) => Ok(Limit::Fuel(fuel)),
+            Err(_) => Err("Write --limit as a number of fuel, such as 500, or off."),
+        },
+    });
     Ok(Edit {
         title: args.get("--title").map(Into::into),
         brief,
@@ -259,6 +273,7 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
         schedule,
         max_workers: number(args.get("--workers"), "--workers")?,
         models: models.transpose()?,
+        limit: limit.transpose()?,
     })
 }
 
@@ -306,7 +321,7 @@ fn instead(old: &str) -> Option<&'static str> {
             "Run vapor mission log \"TEXT\" --to MISSION. The mission looks at it at once."
         }
         "grant" | "spare" | "pool" | "share" | "limits" => {
-            "Missions have no fuel budget. They use what your logins have."
+            "A mission uses what your logins have. To limit one, see --limit in vapor mission --help."
         }
         "forum-claim" | "forum-claim-id" | "forum-claim-show" => {
             "To tell another mission what you work on, run vapor mission log \"TEXT\" --to MISSION."
@@ -431,6 +446,7 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             span(every)
         ));
     }
+    lines.extend(used(mission.limit, shown.fuel));
     if !mission.status_line.is_empty() {
         lines.push(mission.status_line.clone());
     }
@@ -459,6 +475,22 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         lines.extend(shown.log.iter().map(|e| entry(e, &mission.id, now)));
     }
     lines.join("\n")
+}
+
+/// `Used 380 of 500 fuel in 7 days, 940 in all`, as far as Vapor knows.
+fn used(limit: Option<u32>, fuel: Option<MissionFuel>) -> Option<String> {
+    let limit = limit.map(grouped);
+    // At least 0 says nothing.
+    let Some(fuel) = fuel.filter(|f| f.week > 0 || !f.week_at_least) else {
+        return limit.map(|limit| format!("At most {limit} fuel in 7 days"));
+    };
+    let least = |fuel, more| format!("{}{}", if more { "at least " } else { "" }, grouped(fuel));
+    let of = limit.map_or(String::new(), |limit| format!(" of {limit}"));
+    Some(format!(
+        "Used {}{of} fuel in 7 days, {} in all",
+        least(fuel.week, fuel.week_at_least),
+        least(fuel.all, fuel.all_at_least)
+    ))
 }
 
 fn span(secs: u64) -> String {
