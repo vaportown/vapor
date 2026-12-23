@@ -18,7 +18,7 @@ use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
-use vapor_proto::home::{Change, Changed, HomeReply, Outlook, Refusal, Secs, Usage};
+use vapor_proto::home::{Change, Changed, Curve, HomeReply, Outlook, Refusal, Secs, Usage};
 use vapor_proto::missions::Status;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
@@ -149,8 +149,12 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            let before = last.map(|last| last.usage.outlook);
-            usage.outlook = steady(before, usage.outlook, now);
+            let before = last.map(|last| last.usage);
+            let said = before.as_ref().map(|before| before.outlook);
+            usage.outlook = steady(said, usage.outlook, now);
+            if let Some(before) = before {
+                keep_curves(before, &mut usage);
+            }
             Shown {
                 facts,
                 minute,
@@ -169,6 +173,26 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
         }
     };
     shown.insert(last).usage.clone()
+}
+
+/// Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new one. So the
+/// one before stays that long while the same is left.
+fn keep_curves(before: Usage, usage: &mut Usage) {
+    let keep = |old: Option<Curve>, new: &mut Option<Curve>| {
+        if let (Some(old), Some(new)) = (old, new)
+            && old.past.last() == new.past.last()
+            && new.read < old.read + 600
+        {
+            *new = old;
+        }
+    };
+    keep(before.curve, &mut usage.curve);
+    for old in before.logins {
+        if let Some(login) = usage.logins.iter_mut().find(|login| login.id == old.id) {
+            keep(old.week, &mut login.week);
+            keep(old.day, &mut login.day);
+        }
+    }
 }
 
 /// Saves whether a session stays with its client at a limit. It also holds for sessions that
@@ -352,6 +376,29 @@ mod tests {
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
         room_for_manager(rows, &HostId("here".into()), &avoid, NOW)
+    }
+
+    #[test]
+    fn a_curve_stays_for_ten_minutes_while_the_same_is_left() {
+        let usage = |read, left| Usage {
+            outlook: Outlook::NotRead,
+            logins: Vec::new(),
+            curve: Some(Curve {
+                read,
+                step: 3_600,
+                past: vec![700, left],
+                ahead: Vec::new(),
+            }),
+            same_client: false,
+        };
+        let shown = |read, left| {
+            let mut new = usage(read, left);
+            keep_curves(usage(NOW, 590), &mut new);
+            new.curve.map(|curve| curve.read)
+        };
+        assert_eq!(shown(NOW + 599, 590), Some(NOW));
+        assert_eq!(shown(NOW + 600, 590), Some(NOW + 600));
+        assert_eq!(shown(NOW + 60, 589), Some(NOW + 60), "something was used");
     }
 
     #[test]
