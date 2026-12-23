@@ -223,6 +223,9 @@ pub struct Saved {
     pub continue_turns: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub switch_logins: Option<bool>,
+    /// A copy of the pool choice because 0.7.85 drops the policy when it saves a login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_clients: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renew_sign_ins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
