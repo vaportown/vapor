@@ -143,6 +143,12 @@ impl Window {
         self.keys.write_all(bytes).unwrap();
     }
 
+    fn signal(&self, signal: &str) {
+        let id = self.child.process_id().unwrap().to_string();
+        let kill = Command::new("kill").args([signal, &id]).status();
+        assert!(kill.unwrap().success());
+    }
+
     /// Reads until this is so.
     fn until(&mut self, what: &str, so: impl Fn(&Self) -> bool) {
         while !so(self) {
@@ -236,14 +242,7 @@ fn a_signal_ends_it_the_usual_way_with_the_terminal_as_it_was() {
     for signal in ["-TERM", "-HUP", "-INT"] {
         let mut window = Window::open("busy", 80, 24, None);
         window.until("a frame", |w| w.frames() > 0);
-        let id = window.child.process_id().unwrap().to_string();
-        assert!(
-            Command::new("kill")
-                .args([signal, &id])
-                .status()
-                .unwrap()
-                .success()
-        );
+        window.signal(signal);
         let left = window.end();
         assert!(
             left.status.signal().is_some(),
@@ -277,6 +276,27 @@ fn a_new_size_draws_the_whole_screen_once() {
 }
 
 #[test]
+fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
+    let folder = tempfile::tempdir().unwrap();
+    let saved = folder.path().join("screen.json");
+    let mut window = Window::open("busy", 80, 30, Some(&saved));
+    window.until_shown("missions active");
+    window.press(b"Fix the login");
+    window.until_shown("Fix the login");
+    // What Rex sends when the person closes the tab.
+    window.signal("-HUP");
+    window.end();
+    let mut window = Window::open("silent", 80, 30, Some(&saved));
+    window.until("a frame", |w| w.frames() > 0);
+    let shown = window.screen.visible_lines().join("\n");
+    for words in ["Fix the login", "9 working / 3 done", "5 missions active"] {
+        assert!(shown.contains(words), "{shown}");
+    }
+    window.signal("-HUP");
+    window.end();
+}
+
+#[test]
 fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
     let mut window = Window::open("silent", 80, 24, None);
     window.until("the questions", |w| w.count("a=q") == 1);
@@ -306,32 +326,28 @@ fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
 fn time_the_first_frame_and_each_key() {
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("screen.json");
-    let ask = |window: &mut Window| {
-        window.press(b"\x03");
-        window.until_shown(QUIT);
-    };
     // The first run leaves a busy screen for the others.
     let mut window = Window::open("busy", 80, 30, Some(&saved));
-    window.until_shown("missions");
-    ask(&mut window);
-    window.press(b"\x03");
+    window.until_shown("missions active");
+    window.signal("-TERM");
     window.end();
     let (mut first, mut keys) = (Vec::new(), Vec::new());
     for _ in 0..40 {
         let start = Instant::now();
         let mut window = Window::open("silent", 80, 30, Some(&saved));
-        window.until("a frame", |w| w.frames() == 1);
+        window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
-        for _ in 0..10 {
-            ask(&mut window);
+        // Letters change one row. Ctrl+F and Esc show and hide the sessions, which changes
+        // every row.
+        let list = [&b"\x06"[..], b"\x1b[27u"].repeat(5);
+        for key in b"Fix the up".chunks(1).chain(list) {
             let (frames, start) = (window.frames(), Instant::now());
-            window.press(b"\x1b[C");
+            window.press(key);
             window.until("a frame", |w| w.frames() > frames);
             keys.push(start.elapsed());
         }
-        ask(&mut window);
-        window.press(b"\x03");
+        window.signal("-TERM");
         window.end();
     }
     let p95 = |mut times: Vec<Duration>| {
