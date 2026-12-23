@@ -72,6 +72,7 @@ fn event_type(event: &PoolEvent) -> &'static str {
         PoolEvent::NativeSessionCopied(_) => "session.native.copied",
         PoolEvent::SwitchMissed(miss) if miss.why.failed() => "session.switch.failed",
         PoolEvent::SwitchMissed(_) => "session.switch.cancelled",
+        PoolEvent::ScreenRedrawn(_) => "session.screen.redrawn",
         _ => "session.updated",
     }
 }
