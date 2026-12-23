@@ -419,7 +419,21 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
         let mut at = 0_usize;
         for word in run.text.split_inclusive(' ') {
             let letters = word.trim_end();
-            if !letters.is_empty() {
+            // A terminal fills its cell with these, whatever the font.
+            let block = match letters {
+                "▎" => Some((0.0, 0.25)),
+                "▕" => Some((0.875, 0.125)),
+                _ => None,
+            };
+            if let Some((from, part)) = block {
+                let _ = writeln!(
+                    out,
+                    "<rect x=\"{:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" fill=\"{fill}\"/>",
+                    x + (at as f32 + from) * CELL.0,
+                    part * CELL.0,
+                    CELL.1,
+                );
+            } else if !letters.is_empty() {
                 let _ = writeln!(
                     out,
                     "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{fill}\"{bold}{faint}>{}</text>",

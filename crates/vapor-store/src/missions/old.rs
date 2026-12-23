@@ -97,6 +97,18 @@ struct Asked {
     at: Secs,
 }
 
+/// A new database doesn't have them.
+fn has_old_tables(conn: &SqliteConn) -> Result<bool, String> {
+    let old = "SELECT 1 FROM sqlite_schema WHERE name='mission_records'";
+    Ok(!conn.query_cached(old, &[])?.is_empty())
+}
+
+/// Whether this is a Mission from before 0.8 that couldn't be moved. The next start tries again.
+pub(super) fn left_behind(conn: &SqliteConn, id: &str) -> Result<bool, String> {
+    let old = "SELECT 1 FROM mission_records WHERE id=?1";
+    Ok(has_old_tables(conn)? && !conn.query_cached(old, &[id.into()])?.is_empty())
+}
+
 impl VaporStore {
     /// Brings over every old Mission and every open question to the person that isn't here yet.
     /// `folder` gets what a mission wrote in Forum. Doing it again changes nothing. Returns a
@@ -107,12 +119,7 @@ impl VaporStore {
         folder: Option<&Path>,
         now: Secs,
     ) -> Result<Vec<String>, String> {
-        // A database that never had Forum has no old Missions either.
-        let forum = "SELECT 1 FROM sqlite_schema WHERE name='plugin_forum__questions'";
-        if self
-            .read_missions(|conn| conn.query(forum, &[]))?
-            .is_empty()
-        {
+        if !self.read_missions(has_old_tables)? {
             return Ok(Vec::new());
         }
         // Files take a while, and nobody else can write to the database during a transaction.

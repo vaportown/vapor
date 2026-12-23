@@ -277,7 +277,6 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         vapor_proto::session_input::FEATURE,
         vapor_proto::session_input::STEER_FEATURE,
         vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
-        vapor_notify::LOCAL_ANSWER_FEATURE,
         vapor_proto::chapters::COMPLETION_FEATURE,
         vapor_proto::chapters::FEATURE,
         vapor_proto::chapters::TIMELINE_FEATURE,

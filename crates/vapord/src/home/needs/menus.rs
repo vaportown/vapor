@@ -87,8 +87,9 @@ struct Asked {
     done: oneshot::Sender<bool>,
 }
 
+/// What came of an answer.
 #[derive(Debug, PartialEq, Eq)]
-enum Delivery {
+pub(super) enum Delivery {
     NotPressed,
     Pressed,
     /// The daemon sent the answer, but the wrapper never confirmed the result.
@@ -194,13 +195,9 @@ impl Menus {
         })
     }
 
-    /// Passes an answer on, and returns whether a wrapper pressed it. It presses nothing when
-    /// the menu isn't the one that the person saw, or has an answer already.
-    pub(super) async fn press(&self, session: &str, seen: &str, allow: bool) -> bool {
-        self.deliver(session, seen, allow).await == Delivery::Pressed
-    }
-
-    async fn deliver(&self, session: &str, seen: &str, allow: bool) -> Delivery {
+    /// Passes an answer on to the wrapper. It presses nothing when the menu isn't the one that
+    /// the person saw, or has an answer already.
+    pub(super) async fn press(&self, session: &str, seen: &str, allow: bool) -> Delivery {
         let (mut dispatched, done) = {
             let mut sessions = self.lock();
             let Some(known) = sessions.get_mut(session) else {
@@ -366,7 +363,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(restarted.reply("t", number), None);
         };
-        assert!(!tokio::join!(person, wrapper).0);
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
         let current = shown_id(&restarted);
         assert_ne!(current, old);
         restarted.forget("t");
@@ -392,14 +389,15 @@ mod tests {
             assert_eq!(answer(menus.reply("t", newer)), allow);
             assert_eq!(menus.reply("t", newer), None, "it is sent once");
             // The answer is on its way, so nobody can give another one.
-            assert!(!menus.press("t", &seen, false).await);
+            let other = menus.press("t", &seen, false).await;
+            assert_eq!(other, Delivery::NotPressed);
             // The wrapper stops offering the menu before the client takes Enter.
             let (pending, _) = menus.take("t", 7, says(None, None));
             assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
             assert_eq!(answer(menus.reply("t", pending)), None);
             menus.take("t", 7, says(None, Some((1, true))));
         };
-        assert!(tokio::join!(person, wrapper).0);
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::Pressed);
         assert_eq!(menus.shown("t", Some(7)), Shown::Pressed);
         tokio::time::advance(SETTLE).await;
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
@@ -408,11 +406,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_to_anything_but_the_menu_shown_presses_nothing() {
         let menus = Menus::default();
-        assert!(!menus.press("t", "gone", true).await, "no menu");
+        let no_menu = menus.press("t", "gone", true).await;
+        assert_eq!(no_menu, Delivery::NotPressed);
         menus.take("t", 7, says(menu(1, "Run ls"), None));
         let seen = shown_id(&menus);
         for other in ["", "1", &format!("{WRAPPER}-1"), &format!("{seen}-2")] {
-            assert!(!menus.press("t", other, true).await, "{other}");
+            let delivered = menus.press("t", other, true).await;
+            assert_eq!(delivered, Delivery::NotPressed, "{other}");
         }
         // The menu changes while the answer is on its way.
         let person = menus.press("t", &seen, true);
@@ -422,7 +422,7 @@ mod tests {
             assert_eq!(menus.reply("t", number), None);
             menus.take("t", 7, says(menu(2, "Run rm -rf ~"), Some((1, false))));
         };
-        assert!(!tokio::join!(person, wrapper).0);
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
         let next = shown_id(&menus);
         assert_ne!(next, seen);
         assert_eq!(
@@ -440,10 +440,8 @@ mod tests {
         let menus = Menus::default();
         menus.take("t", 7, says(menu(1, "Run ls"), None));
         let began = Instant::now();
-        assert_eq!(
-            menus.deliver("t", &shown_id(&menus), true).await,
-            Delivery::NotPressed
-        );
+        let delivered = menus.press("t", &shown_id(&menus), true).await;
+        assert_eq!(delivered, Delivery::NotPressed);
         assert!(began.elapsed() >= PRESS);
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         assert_eq!(menus.reply("t", number), None);
@@ -474,7 +472,7 @@ mod tests {
             // A report from a previous exchange arrives before this daemon sends Reject.
             menus.take("t", 7, says(None, Some((1, true))));
         };
-        assert!(!tokio::join!(person, wrapper).0);
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
     }
 
@@ -483,7 +481,7 @@ mod tests {
         let menus = Menus::default();
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         let seen = shown_id(&menus);
-        let person = menus.deliver("t", &seen, true);
+        let person = menus.press("t", &seen, true);
         let wrapper = async {
             tokio::task::yield_now().await;
             assert!(answer(menus.reply("t", number)).unwrap().allow);
@@ -496,7 +494,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(menus.reply("t", next), None);
         };
-        assert!(!tokio::join!(retry, wrapper).0);
+        assert_eq!(tokio::join!(retry, wrapper).0, Delivery::NotPressed);
     }
 
     #[test]

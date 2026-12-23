@@ -59,14 +59,16 @@ pub(super) fn supported(app: &AppDefinition) -> bool {
 }
 
 pub(super) fn lowercase_hex(text: &str, bytes: usize) -> Result<Vec<u8>, &'static str> {
-    if text.len() != 2 * bytes
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("Invalid app key or signature encoding.");
-    }
-    crate::hex_decode(text).map_err(|_| "Invalid app key or signature encoding.")
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let pairs = text.as_bytes().chunks(2);
+    let read = pairs.map(|pair| Some(digit(pair[0])? << 4 | digit(*pair.get(1)?)?));
+    read.collect::<Option<Vec<_>>>()
+        .filter(|read| read.len() == bytes)
+        .ok_or("Invalid app key or signature encoding.")
 }
 
 pub(super) fn signing_input(release: &AppRelease) -> Result<Vec<u8>, &'static str> {

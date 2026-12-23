@@ -11,7 +11,7 @@ use vapor_proto::{
     selection_effects::{SelectionPresence, request_id},
     session_input::*,
 };
-use vapor_store::{VaporStore, selection_effects::Refusal};
+use vapor_store::{VaporStore, session_input::Refusal};
 
 // A correction lives only in its current wrapper's handoff. One poll
 // consumes it, including a poll that reports a dialog or a different turn.
