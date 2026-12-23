@@ -623,6 +623,19 @@ fn a_mission_from_before_the_counting_says_at_least() {
     assert_eq!(bed.fuel(), later);
 }
 
+// [missions.fuel] What fails for one mission doesn't stop the others, and its number says so.
+#[test]
+fn a_session_that_cant_be_read_makes_the_sum_at_least() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w1'");
+    assert!(bed.tries().is_err());
+    assert!(bed.books.whole);
+    let shown = &bed.books.shown[&bed.mission.id];
+    assert_eq!(shown.fuel, Some(at_least(ALL)));
+    assert!(shown.week.is_some_and(|week| week.at_least));
+}
+
 // [missions.fuel]
 #[test]
 fn a_mission_without_any_use_has_no_number() {
