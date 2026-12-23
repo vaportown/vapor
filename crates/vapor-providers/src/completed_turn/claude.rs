@@ -16,8 +16,8 @@ use vapor_proto::PublicTurn;
 
 use super::{CompletedTurn, MAX_PRIOR_TURNS, turn_id};
 use crate::claude::{
-    AssistantMessage, BACKGROUND_ROW, BackgroundTracker, main_record, parse_claude_turn,
-    request_text, same_answer, strip_media_from_jsonl_line,
+    AssistantMessage, BACKGROUND_ROW, BackgroundTracker, arrived, extract_text_content,
+    main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
     WINDOW_MS, claude_failed, claude_transient, claude_turn_failure, claude_usage_limit, record_ms,
@@ -35,8 +35,9 @@ pub(super) struct Fold {
     rows: u64,
     /// The requests of earlier exchanges, each with the last message that answered them.
     prior: VecDeque<Vec<Kept>>,
-    request: Option<Kept>,
-    /// The last message with text since that request.
+    /// The current request, and what the person added while the agent worked on it.
+    requests: Vec<Kept>,
+    /// The last message with text since then.
     said: Vec<Kept>,
     /// The parts of the newest message.
     newest: Vec<Kept>,
@@ -48,7 +49,7 @@ pub(super) struct Fold {
     work: Option<Kept>,
     /// The newest row after the newest message, if the conversation went on.
     last: Option<Kept>,
-    /// What the person or another program sent since the newest message, still in the queue.
+    /// What came in since the newest message, and that no answer has followed.
     waiting: Vec<(Kept, String)>,
     /// Failures that asking again can get past, with their times.
     failures: VecDeque<(u64, Kept)>,
@@ -91,9 +92,19 @@ impl Fold {
         }
         match row["type"].as_str() {
             Some("assistant") if main_record(row) => self.message(row, line),
+            Some("user" | "system") if is_note(row) => {}
+            // While a limit stands, the client adds the result of a job without a request to
+            // the model. It waits for the next one, like a message in the queue.
+            Some("user") if arrived(row).is_some() => {
+                self.open = false;
+                self.wait(row, "");
+            }
             Some("user") => self.user(row, line),
             Some("attachment") if row["attachment"]["type"] == "prompt_snapshot" => {}
-            Some("system") if is_note(row) => {}
+            Some("attachment") if request_text(row).is_some() => {
+                self.went_on(row);
+                self.requests.push(self.keep(row, true));
+            }
             Some("attachment" | "system") => self.went_on(row),
             Some("queue-operation") => self.queue(row),
             _ => {}
@@ -167,7 +178,7 @@ impl Fold {
             }
             return;
         }
-        let mut exchange: Vec<Kept> = self.request.take().into_iter().collect();
+        let mut exchange = std::mem::take(&mut self.requests);
         exchange.append(&mut self.said);
         if !exchange.is_empty() {
             self.prior.push_back(exchange);
@@ -177,7 +188,7 @@ impl Fold {
         }
         let kept = self.keep(row, true);
         self.last = Some(kept.clone());
-        self.request = Some(kept);
+        self.requests.push(kept);
         // The person's next request takes back every question before it.
         if request.is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text)) {
             self.forms.clear();
@@ -189,11 +200,18 @@ impl Fold {
     fn queue(&mut self, row: &Value) {
         let text = row["content"].as_str().unwrap_or_default().trim();
         match row["operation"].as_str() {
-            Some("enqueue") => self.waiting.push((self.keep(row, false), text.to_owned())),
+            // What leaves the queue for the agent follows in a row of its own.
+            Some("enqueue" | "dequeue") => self.wait(row, text),
             Some("remove") => self.waiting.retain(|(_, waiting)| waiting != text),
             Some("popAll") => self.waiting.clear(),
             _ => self.went_on(row),
         }
+    }
+
+    fn wait(&mut self, row: &Value, text: &str) {
+        let row = json!({"type": "queue-operation", "operation": "enqueue",
+            "timestamp": row["timestamp"]});
+        self.waiting.push((self.keep(&row, false), text.to_owned()));
     }
 
     fn went_on(&mut self, row: &Value) {
@@ -218,7 +236,7 @@ impl Fold {
         let rows: BTreeMap<u64, &str> = (jobs.iter().chain(&self.last).chain(&self.work))
             .chain(self.waiting.iter().map(|(row, _)| row))
             .chain(self.prior.iter().flatten())
-            .chain(&self.request)
+            .chain(&self.requests)
             .chain(&self.newest)
             .chain(self.failures.iter().map(|(_, row)| row))
             .chain(&self.forms)
@@ -246,9 +264,19 @@ fn is_bookkeeping(line: &str) -> bool {
         })
 }
 
-/// The client's own words on the turn that ended. They answer nothing.
+/// The client's own words on the turn that ended, or a command that the client ran without
+/// the agent, such as the menu that it opens at a limit. They answer nothing.
 fn is_note(row: &Value) -> bool {
+    let command = |text: String| {
+        // Signing in again can end the failure that the turn ended on.
+        text.starts_with("<local-command-")
+            || text.starts_with("<command-name>") && !text.contains("<command-name>/login<")
+    };
     match row["subtype"].as_str() {
+        None if row["type"] == "user" => {
+            extract_text_content(&row["message"]["content"]).is_some_and(command)
+        }
+        Some("local_command") => extract_text_content(&row["content"]).is_some_and(command),
         Some("turn_duration" | "stop_hook_summary" | "away_summary") => true,
         // One of these says that the limit is over and the client goes on by itself.
         Some("informational") => !row["content"]
@@ -297,8 +325,15 @@ fn slim(row: &Value, words: bool) -> Value {
             "isCompactSummary",
         ],
     );
-    if row["subtype"] == "informational" {
+    if matches!(
+        row["subtype"].as_str(),
+        Some("informational" | "local_command")
+    ) {
         kept["content"] = row["content"].clone();
+    }
+    if words && row["type"] == "attachment" {
+        kept["attachment"] = json!({"type": "queued_command", "commandMode": "prompt",
+            "prompt": request_text(row)});
     }
     let message = &row["message"];
     if message.is_object() {
@@ -360,14 +395,21 @@ pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
 
     // Walk backward to this turn's request and the exchanges before it.
     let mut user_prompt: Option<String> = None;
+    let mut earlier_requests = Vec::new();
+    let mut joined = true;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     for (_, row) in &rows[parts..] {
         if prior_rev.len() >= MAX_PRIOR_TURNS {
             break;
         }
         if let Some(text) = request_text(row) {
+            // What the person added while the agent worked belongs to the request before it.
+            let current = joined;
+            joined &= row["type"] == "attachment";
             if user_prompt.is_none() {
                 user_prompt = Some(text);
+            } else if current {
+                earlier_requests.push(text);
             } else {
                 prior_rev.push(PublicTurn {
                     role: "user".into(),
@@ -386,13 +428,14 @@ pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
         }
     }
     prior_rev.reverse();
+    earlier_requests.reverse();
     let (has_pending_question, answers) = crate::claude::question_context(&text);
     prior_rev.extend(answers);
 
     Some(CompletedTurn {
         id,
         at_ms,
-        earlier_requests: Vec::new(),
+        earlier_requests,
         user_prompt,
         assistant_response,
         recent_turns: prior_rev,
@@ -463,6 +506,8 @@ pub(super) mod tests {
             {"type": "text", "text": "API Error: 529"}
         ]}})
     }
+
+    const NOTICE: &str = "<task-notification>\n<task-id>job1</task-id>\n<status>completed</status>\n</task-notification>";
 
     fn system(subtype: &str, content: &str) -> Value {
         json!({"parentUuid": "p", "type": "system", "subtype": subtype, "content": content})
@@ -535,11 +580,32 @@ pub(super) mod tests {
             system("turn_duration", ""),
             system("informational", "Set to continue at 6pm."),
         ];
+        // The menu that opens at a limit, and the same in the rows of an earlier version.
+        let mut told = request("<local-command-caveat>The person ran this.</local-command-caveat>");
+        told["isMeta"] = json!(true);
+        let ran = "<command-name>/rate-limit-options</command-name>";
+        let printed = "<local-command-stdout>Waiting.</local-command-stdout>";
+        let menu = [
+            system("local_command", ran),
+            system("local_command", printed),
+        ];
+        let menu_before = [told, request(ran), request(printed)];
+        // With the limit still there, a job's result comes in without a request to the model.
+        let job = [
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            request(NOTICE),
+        ];
         for after in [
             &taken_back[..],
             &taken_back[..1],
             &notes[..],
             &[notes[0].clone(), taken_back[0].clone()][..],
+            &menu[..],
+            &menu_before[..],
+            &job[..],
+            &job[..2],
+            &[&job[..], &menu[..]].concat()[..],
         ] {
             let rows = [&[request("Build it."), refusal()], after].concat();
             let failure = claude_turn_failure(&text(&rows));
@@ -551,19 +617,67 @@ pub(super) mod tests {
         }
         for next in [
             request("Go on."),
-            queue("dequeue", ""),
             system("informational", "Usage limit reset. Continuing."),
+            // With another login the limit is another one.
+            system("local_command", "<command-name>/login</command-name>"),
+            request("<command-name>/login</command-name>"),
         ] {
             let rows = [request("Build it."), refusal(), next];
             assert_eq!(claude_turn_failure(&text(&rows)), None, "{rows:?}");
         }
-        // A message that waits goes on after a server error, without a retry.
+        // After a server error the client goes on with what waits, without a retry.
+        for next in [&taken_back[0], &job[1], &job[2]] {
+            let rows = [request("Build it."), server_error(), next.clone()];
+            assert_eq!(claude_turn_failure(&text(&rows)), None, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_person_adds_while_the_agent_works_belongs_to_the_same_request() {
+        let added = |kind: &str, text: &str| {
+            json!({"parentUuid": "p", "type": "attachment", "attachment": {"type": "queued_command",
+                "commandMode": "prompt", "origin": {"kind": kind}, "prompt": text}})
+        };
+        let step = || [call("c", "Bash", json!({})), result("c", "ok", json!("ok"))];
         let rows = [
-            request("Build it."),
-            server_error(),
-            queue("enqueue", "Later."),
-        ];
-        assert_eq!(claude_turn_failure(&text(&rows)), None);
+            &[request("Build it."), added("human", "Then test it.")][..],
+            &step(),
+            &[answer("Built."), request("Now write the notes.")],
+            &step(),
+            &[
+                added("human", "Keep them short."),
+                added("peer", "I am done."),
+            ],
+            &step(),
+            &[added("human", "And add a date."), answer("Written.")],
+        ]
+        .concat();
+        let turn = claude_completed_turn(&text(&rows)).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("And add a date."));
+        assert_eq!(
+            turn.earlier_requests,
+            ["Now write the notes.", "Keep them short."]
+        );
+        let prior: Vec<_> = turn.recent_turns.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(prior, ["Build it.", "Then test it.", "Built."]);
+    }
+
+    #[test]
+    fn the_result_of_a_job_begins_a_turn_of_its_own() {
+        let rows = [request("Build it."), answer("Built."), request(NOTICE)];
+        assert!(claude_completed_turn(&text(&rows)).is_none());
+        let rows = [&rows[..], &[answer("The tests passed too.")]].concat();
+        let turn = claude_completed_turn(&text(&rows)).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Build it."));
+        assert_eq!(turn.assistant_response, "The tests passed too.");
+        // A server error in that turn is tried again, and a limit moves it.
+        for (last, kind) in [
+            (server_error(), FailureKind::Transient),
+            (refusal(), FailureKind::UsageLimit),
+        ] {
+            let failure = claude_turn_failure(&text(&[&rows[..3], &[last]].concat()));
+            assert_eq!(failure.map(|f| f.kind), Some(kind));
+        }
     }
 
     #[test]
@@ -616,12 +730,11 @@ pub(super) mod tests {
                 .has_active_background
         };
         assert!(running(&[]));
-        let notice = "<task-notification>\n<task-id>job1</task-id>\n<status>completed</status>\n</task-notification>";
         for end in [
-            request(notice),
-            queue("enqueue", notice),
+            request(NOTICE),
+            queue("enqueue", NOTICE),
             json!({"type": "attachment", "attachment": {"type": "queued_command",
-                "commandMode": "task-notification", "prompt": notice}}),
+                "commandMode": "task-notification", "prompt": NOTICE}}),
             json!({"type": "attachment", "attachment": {"type": "task_status",
                 "taskId": "job1", "status": "completed"}}),
             result(
@@ -654,6 +767,8 @@ pub(super) mod tests {
                 "Vapor: The check failed. Fix it.",
                 "Vapor follow-up: Finish the tests.",
                 "<command-name>/clear</command-name>",
+                "<command-name>/login</command-name>",
+                "<local-command-stdout>Done.</local-command-stdout>",
                 "<task-notification>\n<task-id>job</task-id>\n<status>completed</status>\n</task-notification>",
                 "Usage limit reset. Continuing.",
                 "",
@@ -693,7 +808,7 @@ pub(super) mod tests {
             1 => Just(refusal()),
             1 => Just(server_error()),
             2 => (
-                select(vec!["turn_duration", "informational", "compact_boundary"]),
+                select(vec!["turn_duration", "informational", "compact_boundary", "local_command"]),
                 words(),
             )
                 .prop_map(|(kind, text)| system(kind, text)),
@@ -701,7 +816,7 @@ pub(super) mod tests {
                 .prop_map(|(operation, text)| queue(operation, text)),
             1 => (select(vec!["prompt_snapshot", "queued_command", "date"]), words()).prop_map(
                 |(kind, text)| json!({"type": "attachment",
-                    "attachment": {"type": kind, "prompt": text}})
+                    "attachment": {"type": kind, "commandMode": "prompt", "prompt": text}})
             ),
         ];
         let marked = (
