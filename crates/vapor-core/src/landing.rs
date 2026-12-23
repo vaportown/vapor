@@ -117,6 +117,29 @@ pub struct Check {
     pub link: String,
 }
 
+/// The commit and its checks, including which ones GitHub requires for this pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitChecks {
+    pub sha: String,
+    pub checks: Vec<Check>,
+    pub required: Vec<String>,
+}
+
+impl CommitChecks {
+    /// Seeing the same head twice doesn't rule out an intervening push.
+    #[must_use]
+    pub fn into_poll(self, pr: PrView) -> Observation {
+        if self.sha.is_empty() || self.sha != pr.head_sha {
+            return Observation::ForgeError;
+        }
+        Observation::Poll {
+            pr,
+            checks: self.checks,
+            required: self.required,
+        }
+    }
+}
+
 /// Whether a pull request is open, closed without merging, or merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -37,7 +37,7 @@ use axum::{
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use vapor_core::landing::{
-    Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
+    Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
     MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RERUN_INCOMPLETE, RERUN_PASSED,
     RERUN_PENDING, facet, job_ref, judge_lines, message_key, next_poll_secs, sanitize_check_name,
     split_message_key, step, valid_repo, valid_sha,
@@ -119,10 +119,15 @@ pub type MergeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MergeFailure>>
 pub trait Forge: Send + Sync {
     /// The pull request as it stands.
     fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView>;
-    /// Every check on the head commit. Empty when none was reported.
-    fn checks<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<Check>>;
-    /// The names of the checks the repository requires. Empty when it requires none.
-    fn required<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<String>>;
+    /// Older in-memory forges supply the two parts of their snapshot separately.
+    #[doc(hidden)]
+    fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
+        Box::pin(async { Err("checks need a commit ID".into()) })
+    }
+    #[doc(hidden)]
+    fn required<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<String>> {
+        Box::pin(async { Err("required checks need a commit ID".into()) })
+    }
     /// The commit a workflow run was started for.
     fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String>;
     /// The end of the log of a failed job.
@@ -138,21 +143,32 @@ pub trait Forge: Send + Sync {
     fn pr_for_url<'a>(&'a self, _url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
         self.pr(repo, pr)
     }
-    fn checks_for_url<'a>(
+    /// Read the head and fetch checks by its ID. Only the in-memory test
+    /// forges use the default, where the answers belong to one fixture.
+    fn head_and_checks<'a>(
         &'a self,
-        _url: &'a str,
+        url: &'a str,
         repo: &'a str,
         pr: u64,
-    ) -> ForgeFuture<'a, Vec<Check>> {
-        self.checks(repo, pr)
-    }
-    fn required_for_url<'a>(
-        &'a self,
-        _url: &'a str,
-        repo: &'a str,
-        pr: u64,
-    ) -> ForgeFuture<'a, Vec<String>> {
-        self.required(repo, pr)
+        known: Option<(String, Vec<String>)>,
+    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+        Box::pin(async move {
+            let view = self.pr_for_url(url, repo, pr).await?;
+            let sha = view.head_sha.clone();
+            let checks = self.checks(repo, pr).await?;
+            let required = match known {
+                Some((head, names)) if head == sha => names,
+                _ => self.required(repo, pr).await?,
+            };
+            Ok((
+                view,
+                CommitChecks {
+                    sha,
+                    checks,
+                    required,
+                },
+            ))
+        })
     }
     fn queue_merge_for_url<'a>(
         &'a self,
@@ -287,17 +303,20 @@ fn text<'a>(value: &'a Value, key: &str, what: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("gh printed {what} without {key}"))
 }
 
-/// Reads `gh pr view --json number,state,isDraft,headRefOid,labels,autoMergeRequest`.
+/// Reads the pull request fields from `gh pr view`.
 ///
 /// Every field has to be there and well formed: a missing label list would hide a
 /// `hold` label, and a missing `autoMergeRequest` would read as none queued.
 pub fn parse_pr(out: &str, pr: u64) -> Result<PrView, String> {
+    parse_view(&json(out, "a pull request")?, pr)
+}
+
+fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
     let what = "a pull request";
-    let value = json(out, what)?;
     if value.get("number").and_then(Value::as_u64) != Some(pr) {
         return Err("gh answered for another pull request".into());
     }
-    let state = match text(&value, "state", what)? {
+    let state = match text(value, "state", what)? {
         "OPEN" => PrState::Open,
         "CLOSED" => PrState::Closed,
         "MERGED" => PrState::Merged,
@@ -307,7 +326,7 @@ pub fn parse_pr(out: &str, pr: u64) -> Result<PrView, String> {
         .get("isDraft")
         .and_then(Value::as_bool)
         .ok_or("gh printed a pull request without isDraft")?;
-    let head_sha = text(&value, "headRefOid", what)?;
+    let head_sha = text(value, "headRefOid", what)?;
     if !valid_sha(head_sha) {
         return Err("gh printed a head commit that is not a commit id".into());
     }
@@ -340,60 +359,93 @@ pub fn parse_pr(out: &str, pr: u64) -> Result<PrView, String> {
     })
 }
 
-/// What `gh pr checks` writes to standard error, with nothing on standard output,
-/// when the head commit has no check, or none the repository requires.
-fn says_none(stderr: &str, required: bool) -> bool {
-    let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    line.starts_with("no checks reported on the ")
-        || (required && line.starts_with("no required checks reported on the "))
-}
-
-/// The JSON list `gh pr checks --json` printed, read whatever the exit status
-/// was: `gh` exits non-zero while a check fails or runs. With nothing printed the
-/// list is empty only when `gh` said there are no checks; any other silence is an
-/// error.
-fn check_list(out: &str, stderr: &str, required: bool) -> Result<Vec<Value>, String> {
-    if out.trim().is_empty() {
-        if says_none(stderr, required) {
-            return Ok(Vec::new());
+/// The rollup contains both Actions runs and statuses posted by other services.
+fn check_context(node: &Value) -> Result<Check, String> {
+    let what = "a check";
+    let (name, result, link, workflow) = match text(node, "__typename", what)? {
+        "CheckRun" => {
+            let result = match text(node, "status", what)? {
+                "COMPLETED" => text(node, "conclusion", what)?,
+                _ => "PENDING",
+            };
+            let workflow = node
+                .pointer("/checkSuite/workflowRun/workflow/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            ("name", result, "detailsUrl", workflow)
         }
-        return Err(match brief(stderr) {
-            reason if reason.is_empty() => "gh printed no checks and no reason".into(),
-            reason => reason,
-        });
-    }
-    match json(out, "checks")? {
-        Value::Array(list) => Ok(list),
-        _ => Err("gh printed checks that are not a list".into()),
-    }
-}
-
-/// Reads `gh pr checks --json name,bucket,workflow,link`.
-pub fn parse_checks(out: &str, stderr: &str) -> Result<Vec<Check>, String> {
-    let optional = |value: &Value, key: &str| match value.get(key) {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(_) => Err(format!("gh printed a check whose {key} is not text")),
+        "StatusContext" => ("context", text(node, "state", what)?, "targetUrl", ""),
+        _ => return Err("GitHub returned an unknown check type".into()),
     };
-    check_list(out, stderr, false)?
-        .iter()
-        .map(|check| {
-            Ok(Check {
-                name: text(check, "name", "a check")?.to_owned(),
-                bucket: Bucket::parse(text(check, "bucket", "a check")?),
-                workflow: optional(check, "workflow")?,
-                link: optional(check, "link")?,
-            })
-        })
-        .collect()
+    let bucket = match result {
+        "SUCCESS" => Bucket::Pass,
+        "NEUTRAL" | "SKIPPED" => Bucket::Skipping,
+        "CANCELLED" => Bucket::Cancel,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => {
+            Bucket::Fail
+        }
+        _ => Bucket::Pending,
+    };
+    Ok(Check {
+        name: text(node, name, what)?.to_owned(),
+        bucket,
+        workflow: workflow.into(),
+        link: node[link].as_str().unwrap_or_default().into(),
+    })
 }
 
-/// Reads `gh pr checks --required --json name`.
-pub fn parse_required(out: &str, stderr: &str) -> Result<Vec<String>, String> {
-    check_list(out, stderr, true)?
-        .iter()
-        .map(|check| text(check, "name", "a required check").map(str::to_owned))
-        .collect()
+/// `gh api --paginate --slurp` returns one array. Reject partial results,
+/// including a later page for another commit, before exposing any check.
+fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String> {
+    let answer = json(out, "commit checks")?;
+    let incomplete = "GitHub returned incomplete commit checks";
+    let pages = answer
+        .as_array()
+        .filter(|p| !p.is_empty())
+        .ok_or(incomplete)?;
+    let mut checks = Vec::new();
+    let mut required = Vec::new();
+    let mut observed = None;
+    let mut total = None;
+    for (index, page) in pages.iter().enumerate() {
+        if page.get("errors").is_some() {
+            return Err(incomplete.into());
+        }
+        let commit = page.pointer("/data/repository/object").ok_or(incomplete)?;
+        let sha = text(commit, "oid", "a commit")?;
+        if sha != expected || !valid_sha(sha) {
+            return Err("GitHub returned checks for another commit".into());
+        }
+        observed = Some(sha);
+        let rollup = commit.get("statusCheckRollup").ok_or(incomplete)?;
+        if rollup.is_null() && pages.len() == 1 {
+            break;
+        }
+        let contexts = &rollup["contexts"];
+        let count = contexts["totalCount"].as_u64().ok_or(incomplete)?;
+        if total
+            .replace(count)
+            .is_some_and(|previous| previous != count)
+            || contexts["pageInfo"]["hasNextPage"].as_bool() != Some(index + 1 < pages.len())
+        {
+            return Err(incomplete.into());
+        }
+        for node in contexts["nodes"].as_array().ok_or(incomplete)? {
+            let check = check_context(node)?;
+            if node["isRequired"].as_bool().ok_or(incomplete)? {
+                required.push(check.name.clone());
+            }
+            checks.push(check);
+        }
+    }
+    if checks.len() as u64 != total.unwrap_or_default() {
+        return Err(incomplete.into());
+    }
+    Ok(CommitChecks {
+        sha: observed.ok_or(incomplete)?.into(),
+        checks,
+        required,
+    })
 }
 
 /// Reads `gh run view --json headSha`.
@@ -410,26 +462,57 @@ pub fn parse_run_head(out: &str) -> Result<String, String> {
 /// [`recall_args`] only reads.
 fn pr_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 7] {
     let fields =
-        "number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus";
+        "id,number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus";
     ["pr", "view", number, "-R", repo, "--json", fields]
 }
 
-fn checks_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 7] {
-    let fields = "name,bucket,workflow,link";
-    ["pr", "checks", number, "-R", repo, "--json", fields]
-}
+const COMMIT_CHECKS: &str = r#"query($owner:String!, $name:String!, $oid:GitObjectID!, $pr:ID!, $endCursor:String) {
+  repository(owner:$owner, name:$name) {
+    object(oid:$oid) {
+      ... on Commit {
+        oid
+        statusCheckRollup {
+          contexts(first:100, after:$endCursor) {
+            totalCount
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name status conclusion detailsUrl isRequired(pullRequestId:$pr)
+                checkSuite { workflowRun { workflow { name } } }
+              }
+              ... on StatusContext {
+                context state targetUrl isRequired(pullRequestId:$pr)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
 
-fn required_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 8] {
-    [
-        "pr",
-        "checks",
-        number,
-        "-R",
-        repo,
-        "--required",
-        "--json",
-        "name",
-    ]
+fn checks_args(repo: &str, id: &str, sha: &str) -> Result<Vec<String>, String> {
+    if !valid_repo(repo) || id.is_empty() || !valid_sha(sha) {
+        return Err("The checks need a repository, pull request ID, and commit ID.".into());
+    }
+    let (owner, name) = repo.split_once('/').ok_or("missing repository owner")?;
+    let mut args = vec![
+        "api".into(),
+        "graphql".into(),
+        "--paginate".into(),
+        "--slurp".into(),
+    ];
+    for (key, value) in [
+        ("query", COMMIT_CHECKS),
+        ("owner", owner),
+        ("name", name),
+        ("oid", sha),
+        ("pr", id),
+    ] {
+        args.extend(["-f".into(), format!("{key}={value}")]);
+    }
+    Ok(args)
 }
 
 fn run_args<'a>(run: &'a str, repo: &'a str) -> [&'a str; 7] {
@@ -511,26 +594,16 @@ fn recall_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 6] {
 }
 
 impl GhForge {
-    async fn pr_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<PrView, String> {
+    async fn view_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<Value, String> {
         let out = gh_json_on_host(host, &pr_args(&pr.to_string(), repo)).await?;
-        if out.stdout.trim().is_empty() {
+        if !out.status.success() || out.stdout.trim().is_empty() {
             return Err(gh_failure(&out));
         }
-        parse_pr(&out.stdout, pr)
+        json(&out.stdout, "a pull request")
     }
 
-    async fn checks_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<Vec<Check>, String> {
-        let out = gh_json_on_host(host, &checks_args(&pr.to_string(), repo)).await?;
-        parse_checks(&out.stdout, &out.stderr)
-    }
-
-    async fn required_on_host(
-        host: Option<&str>,
-        repo: &str,
-        pr: u64,
-    ) -> Result<Vec<String>, String> {
-        let out = gh_json_on_host(host, &required_args(&pr.to_string(), repo)).await?;
-        parse_required(&out.stdout, &out.stderr)
+    async fn pr_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<PrView, String> {
+        parse_view(&Self::view_on_host(host, repo, pr).await?, pr)
     }
 
     async fn run_head_on_host(host: Option<&str>, repo: &str, run: u64) -> Result<String, String> {
@@ -610,14 +683,6 @@ impl Forge for GhForge {
         Box::pin(async move { Self::pr_on_host(None, repo, pr).await })
     }
 
-    fn checks<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<Check>> {
-        Box::pin(async move { Self::checks_on_host(None, repo, pr).await })
-    }
-
-    fn required<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<String>> {
-        Box::pin(async move { Self::required_on_host(None, repo, pr).await })
-    }
-
     fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String> {
         Box::pin(async move { Self::run_head_on_host(None, repo, run).await })
     }
@@ -639,27 +704,27 @@ impl Forge for GhForge {
         })
     }
 
-    fn checks_for_url<'a>(
+    fn head_and_checks<'a>(
         &'a self,
         url: &'a str,
         repo: &'a str,
         pr: u64,
-    ) -> ForgeFuture<'a, Vec<Check>> {
+        _known: Option<(String, Vec<String>)>,
+    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
         Box::pin(async move {
             let host = ghe_host_for_url(url)?;
-            Self::checks_on_host(host.as_deref(), repo, pr).await
-        })
-    }
-
-    fn required_for_url<'a>(
-        &'a self,
-        url: &'a str,
-        repo: &'a str,
-        pr: u64,
-    ) -> ForgeFuture<'a, Vec<String>> {
-        Box::pin(async move {
-            let host = ghe_host_for_url(url)?;
-            Self::required_on_host(host.as_deref(), repo, pr).await
+            let host = host.as_deref();
+            let value = Self::view_on_host(host, repo, pr).await?;
+            let view = parse_view(&value, pr)?;
+            let id = text(&value, "id", "a pull request")?;
+            let args = checks_args(repo, id, &view.head_sha)?;
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let out = gh_json_on_host(host, &args).await?;
+            if !out.status.success() {
+                return Err(gh_failure(&out));
+            }
+            let reply = parse_commit_checks(&out.stdout, &view.head_sha)?;
+            Ok((view, reply))
         })
     }
 
@@ -830,8 +895,8 @@ pub(crate) struct LandingNotes {
     waiters: StdMutex<HashMap<String, LandingWaiters>>,
     /// The landings being advanced or cancelled at this moment: one at a time each.
     busy: StdMutex<HashSet<String>>,
-    /// The required check names the forge gave for a landing's head commit, so
-    /// they are read once per commit.
+    /// Cached names for forges that read them separately. GitHub supplies
+    /// a fresh required flag with each check.
     required: StdMutex<HashMap<String, (String, Vec<String>)>>,
     /// When ended landings were last pruned, in seconds.
     swept: std::sync::atomic::AtomicU64,
@@ -1853,14 +1918,8 @@ pub(crate) fn plan_inbox(
 /// One complete read of the forge for landing `id`, or
 /// [`Observation::ForgeError`] when any part of it failed.
 ///
-/// The pull request is read before its checks. Unless a check failed, which
-/// rules a merge out, it is read again after them: the reducer then decides on
-/// the freshest draft state, labels, and head commit, and a head commit that
-/// moved in between makes the read an error, since the checks belong to one
-/// commit and must not be taken for another's.
-///
-/// The required check names are read once per head commit and kept in memory.
-/// An empty answer is not kept, so checks the forge registers late are found.
+/// GitHub returns the checks with their commit ID. Before allowing a merge,
+/// read the head again for fresh labels, draft state, and branch changes.
 async fn observe(
     forge: &dyn Forge,
     notes: &LandingNotes,
@@ -1870,36 +1929,24 @@ async fn observe(
     pr: u64,
 ) -> Observation {
     let read = async {
-        let mut view = forge.pr_for_url(url, repo, pr).await?;
-        let checks = forge.checks_for_url(url, repo, pr).await?;
-        let known = notes
-            .required()
-            .get(id)
-            .filter(|(sha, _)| *sha == view.head_sha)
-            .map(|(_, names)| names.clone());
-        let required = match known {
-            Some(names) => names,
-            None => {
-                let names = forge.required_for_url(url, repo, pr).await?;
-                if !names.is_empty() {
-                    let kept = (view.head_sha.clone(), names.clone());
-                    notes.required().insert(id.to_owned(), kept);
-                }
-                names
-            }
-        };
-        if !checks.iter().any(|c| c.bucket.failed()) {
+        let known = notes.required().get(id).cloned();
+        let (mut view, reply) = forge.head_and_checks(url, repo, pr, known).await?;
+        if !reply.checks.iter().any(|c| c.bucket.failed()) {
             let again = forge.pr_for_url(url, repo, pr).await?;
             if again.head_sha != view.head_sha {
                 return Err("the head commit moved while its checks were read".to_owned());
             }
             view = again;
         }
-        Ok(Observation::Poll {
-            pr: view,
-            checks,
-            required,
-        })
+        let poll = reply.into_poll(view);
+        if let Observation::Poll { pr, required, .. } = &poll
+            && !required.is_empty()
+        {
+            notes
+                .required()
+                .insert(id.to_owned(), (pr.head_sha.clone(), required.clone()));
+        }
+        Ok(poll)
     };
     match read.await {
         Ok(seen) => seen,
@@ -3553,59 +3600,89 @@ mod tests {
     }
 
     #[test]
-    fn recorded_checks_keep_both_link_shapes_and_an_empty_workflow() {
-        // `gh` exits non-zero while a check fails and still prints the list.
-        let checks = parse_checks(CHECKS, "").unwrap();
-        assert_eq!(checks.len(), 5);
-        let named = |name: &str| checks.iter().find(|c| c.name == name).unwrap();
-        let required = named("Required");
-        assert_eq!(required.bucket, Bucket::Fail);
-        assert_eq!(required.workflow, "CI");
-        assert_eq!(job_ref(&required.link), Some((48103745340, 147613759698)));
-        // A check another service posted: no workflow, and a link with no job.
-        let scan = named("CodeQL");
-        assert_eq!(scan.bucket, Bucket::Skipping);
-        assert_eq!(scan.workflow, "");
-        assert!(scan.link.ends_with("/runs/147609633152"));
-        assert_eq!(job_ref(&scan.link), None);
+    fn commit_checks_include_required_flags_statuses_and_job_links() {
+        let runs: Value = serde_json::from_str(CHECKS).unwrap();
+        let required: Value = serde_json::from_str(REQUIRED).unwrap();
+        let mut nodes: Vec<_> = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| {
+                serde_json::json!({
+                    "__typename": "CheckRun", "name": run["name"],
+                    "status": "COMPLETED", "conclusion": run["state"], "detailsUrl": run["link"],
+                    "checkSuite": {"workflowRun": {"workflow": {"name": run["workflow"]}}},
+                    "isRequired": run["name"] == required[0]["name"]
+                })
+            })
+            .collect();
+        nodes.push(serde_json::json!({
+            "__typename": "StatusContext", "context": "external", "state": "PENDING",
+            "isRequired": true, "targetUrl": null
+        }));
+        let page = |items: &[Value], more: bool| {
+            serde_json::json!({
+                "data":{"repository":{"object":{"oid": HEAD, "statusCheckRollup":{"contexts":{
+                    "nodes": items, "totalCount": nodes.len(), "pageInfo":{"hasNextPage": more}
+                }}}}}
+            })
+        };
+        let pages = serde_json::json!([page(&nodes[..3], true), page(&nodes[3..], false)]);
+        let read = |pages: &Value| parse_commit_checks(&pages.to_string(), HEAD);
+        let reply = read(&pages).unwrap();
+        assert_eq!(reply.sha, HEAD);
+        assert_eq!(reply.required, ["Required", "external"]);
+        assert_eq!(reply.checks.len(), 6);
+        let named = |name: &str| reply.checks.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(named("Required").bucket, Bucket::Fail);
+        assert_eq!(named("Required").workflow, "CI");
+        assert_eq!(
+            job_ref(&named("Required").link),
+            Some((48103745340, 147613759698))
+        );
         assert_eq!(named("macOS Smoke Test").bucket, Bucket::Pass);
-        assert_eq!(parse_required(REQUIRED, "").unwrap(), ["Required"]);
+        assert_eq!(named("CodeQL").bucket, Bucket::Skipping);
+        assert_eq!(named("external").bucket, Bucket::Pending);
+        assert!(named("external").link.is_empty());
 
-        // Standard output wins over whatever standard error says.
-        let noisy = parse_checks(CHECKS, "some checks were not successful").unwrap();
-        assert_eq!(noisy, checks);
-        // A bucket this build does not know neither passes nor fails.
-        let odd = parse_checks(r#"[{"name":"a","bucket":"stale"}]"#, "").unwrap();
-        assert_eq!(odd[0].bucket, Bucket::Pending);
-        assert_eq!((odd[0].workflow.as_str(), odd[0].link.as_str()), ("", ""));
+        for index in 0..2 {
+            let mut wrong = pages.clone();
+            wrong[index]["data"]["repository"]["object"]["oid"] = SHA_NEXT.into();
+            assert!(read(&wrong).is_err());
+        }
+        let mut partial = pages.clone();
+        partial[0]["errors"] = serde_json::json!([{"message":"partial result"}]);
+        assert!(read(&partial).is_err());
+        assert!(read(&serde_json::json!([pages[0]])).is_err());
+        assert!(read(&serde_json::json!([pages[1]])).is_err());
+        for field in ["__typename", "name", "status", "conclusion", "isRequired"] {
+            let mut missing = pages.clone();
+            let run = missing[0]
+                .pointer_mut("/data/repository/object/statusCheckRollup/contexts/nodes/0")
+                .unwrap();
+            run[field] = Value::Null;
+            assert!(read(&missing).is_err(), "{field}");
+        }
     }
 
     #[test]
-    fn silence_is_an_empty_list_only_when_gh_says_there_are_no_checks() {
-        let none = "no checks reported on the 'main' branch\n";
-        let none_required = "no required checks reported on the 'main' branch\n";
-        assert_eq!(parse_checks("", none).unwrap(), []);
-        assert_eq!(parse_required("", none).unwrap(), [""; 0]);
-        assert_eq!(parse_required(" \n", none_required).unwrap(), [""; 0]);
-        // "No required checks" says nothing about the checks themselves.
-        assert!(parse_checks("", none_required).is_err());
-        for stderr in [
-            "",
-            // The words elsewhere than at the start of what gh wrote.
-            "GraphQL: branch 'no checks reported on the x' not found",
-            "error: no required checks reported on the 'main' branch",
-            "HTTP 401: Bad credentials (https://api.github.com/graphql)",
-            "GraphQL: Could not resolve to a PullRequest with the number of 9.",
-            "error connecting to api.github.com",
-        ] {
-            assert!(parse_checks("", stderr).is_err(), "{stderr}");
-            assert!(parse_required("", stderr).is_err(), "{stderr}");
+    fn only_an_explicit_empty_rollup_means_no_checks() {
+        let mut reply = serde_json::json!([{"data":{"repository":{"object":{"oid":HEAD}}}}]);
+        assert!(parse_commit_checks(&reply.to_string(), HEAD).is_err());
+        reply[0]["data"]["repository"]["object"]["statusCheckRollup"] = Value::Null;
+        assert!(
+            parse_commit_checks(&reply.to_string(), HEAD)
+                .unwrap()
+                .checks
+                .is_empty()
+        );
+        for bad in ["", "[", "[]", "{}", "[null]"] {
+            assert!(parse_commit_checks(bad, HEAD).is_err());
         }
-        for out in ["{", "{}", r#"[{"bucket":"pass"}]"#, r#"[{"name":"a"}]"#] {
-            assert!(parse_checks(out, none).is_err(), "{out}");
-        }
-        assert!(parse_checks(r#"[{"name":"a","bucket":"pass","link":3}]"#, "").is_err());
-        assert!(parse_required(r#"[{"bucket":"pass"}]"#, "").is_err());
+    }
+
+    #[test]
+    fn a_workflow_run_names_its_commit() {
         assert_eq!(
             parse_run_head(&format!(r#"{{"headSha":"{HEAD}"}}"#)).unwrap(),
             HEAD
@@ -3617,10 +3694,18 @@ mod tests {
     #[test]
     fn each_gh_call_has_its_exact_arguments_and_only_the_merge_changes_anything() {
         let repo = "vaportown/vapor";
+        let args = checks_args(repo, "PR_84", HEAD).unwrap();
+        assert_eq!(&args[..4], ["api", "graphql", "--paginate", "--slurp"]);
+        assert!(args[5].starts_with("query=query("));
+        assert!(args[5].contains("object(oid:$oid)"));
+        assert!(args[5].contains("isRequired(pullRequestId:$pr)"));
+        assert_eq!(
+            args[6..].join(" "),
+            format!("-f owner=vaportown -f name=vapor -f oid={HEAD} -f pr=PR_84")
+        );
+        assert!(checks_args(repo, "PR_84", "HEAD").is_err());
         let calls = [
             pr_args("84", repo).join(" "),
-            checks_args("84", repo).join(" "),
-            required_args("84", repo).join(" "),
             run_args("7001", repo).join(" "),
             log_args("9001", repo).join(" "),
             log_api_args("repos/vaportown/vapor/actions/jobs/9001/logs").join(" "),
@@ -3628,9 +3713,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                "pr view 84 -R vaportown/vapor --json number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus",
-                "pr checks 84 -R vaportown/vapor --json name,bucket,workflow,link",
-                "pr checks 84 -R vaportown/vapor --required --json name",
+                "pr view 84 -R vaportown/vapor --json id,number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus",
                 "run view 7001 -R vaportown/vapor --json headSha",
                 "run view --job 9001 -R vaportown/vapor --log-failed",
                 "api --method GET repos/vaportown/vapor/actions/jobs/9001/logs",
@@ -4296,6 +4379,7 @@ mod tests {
     struct WaitForgeState {
         reset_during_read: Option<(VaporStore, String)>,
         pr: PrView,
+        checks_sha: Option<String>,
         checks: Vec<Check>,
         required: Vec<String>,
         run_head: String,
@@ -4310,6 +4394,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self(StdMutex::new(WaitForgeState {
                 reset_during_read: None,
+                checks_sha: None,
                 pr: PrView {
                     state: PrState::Open,
                     draft: false,
@@ -4350,13 +4435,24 @@ mod tests {
                 Ok(view)
             })
         }
-        fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
-            let checks = self.0.lock().unwrap().checks.clone();
-            Box::pin(async move { Ok(checks) })
-        }
-        fn required<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<String>> {
-            let req = self.0.lock().unwrap().required.clone();
-            Box::pin(async move { Ok(req) })
+        fn head_and_checks<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: u64,
+            _: Option<(String, Vec<String>)>,
+        ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+            let f = self.0.lock().unwrap();
+            let view = f.pr.clone();
+            let reply = CommitChecks {
+                sha: f
+                    .checks_sha
+                    .clone()
+                    .unwrap_or_else(|| view.head_sha.clone()),
+                checks: f.checks.clone(),
+                required: f.required.clone(),
+            };
+            Box::pin(async move { Ok((view, reply)) })
         }
         fn run_head<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, String> {
             let sha = self.0.lock().unwrap().run_head.clone();
@@ -4542,6 +4638,26 @@ mod tests {
             "merge": false, "types_lines": true,
         }))
         .unwrap()
+    }
+
+    // [land.commit] Both reads see the original head. Only the checks say B.
+    #[tokio::test]
+    async fn a_force_push_back_cannot_borrow_the_other_commits_checks() {
+        let h = WaitHarness::new().await;
+        h.adopt_session("original").await;
+        let mut request = wait_for_original();
+        request.merge = true;
+        h.state.register_landing(request).await.unwrap();
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| {
+            f.checks[0].bucket = Bucket::Pass;
+            f.checks_sha = Some(SHA_NEXT.into());
+        });
+        h.state.landing_tick(now + 5).await.unwrap();
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+        h.forge.update(|f| f.checks_sha = None);
+        h.state.landing_tick(now + 605).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
     }
 
     #[tokio::test]

@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
-    ADVISORY_SECS, Bucket, Check, Effect, LandingNow, LandingState, Line, LineFate, MAX_AGE_SECS,
-    NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step, verify_step,
+    ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
+    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step,
+    verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -244,22 +245,24 @@ impl Forge {
             .filter(|name| checks.iter().any(|c| c.name == **name))
             .cloned()
             .collect();
-        Observation::Poll {
-            pr: PrView {
-                state: self.state,
-                draft: self.draft,
-                head_sha: self.sha(),
-                labels: if self.hold {
-                    vec!["hold".into()]
-                } else {
-                    Vec::new()
-                },
-                auto_merge: self.auto_merge,
-                conflicting: false,
+        let pr = PrView {
+            state: self.state,
+            draft: self.draft,
+            head_sha: self.sha(),
+            labels: if self.hold {
+                vec!["hold".into()]
+            } else {
+                Vec::new()
             },
+            auto_merge: self.auto_merge,
+            conflicting: false,
+        };
+        CommitChecks {
+            sha: self.sha(),
             checks,
             required,
         }
+        .into_poll(pr)
     }
 }
 
@@ -645,4 +648,45 @@ fn ask_for_line(
         "seed {seed}: {picked:?} typed at once"
     );
     queued.retain(|key| !done.contains(key));
+}
+
+// [land.commit] Run the race twice so that even a repository with no
+// required checks would accept the borrowed results without the ID check.
+#[test]
+fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
+    let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
+    let mut head = PrView {
+        state: PrState::Open,
+        draft: false,
+        head_sha: "a".repeat(40),
+        labels: vec![],
+        auto_merge: false,
+        conflicting: false,
+    };
+    let passing = |pr: &PrView| CommitChecks {
+        sha: pr.head_sha.clone(),
+        checks: vec![Check {
+            name: "build".into(),
+            workflow: "CI".into(),
+            bucket: Bucket::Pass,
+            link: String::new(),
+        }],
+        required: vec![],
+    };
+
+    for now in [20, 40] {
+        let first = head.clone();
+        head.head_sha = "b".repeat(40);
+        let reply = passing(&head);
+        head = first;
+        let seen = reply.into_poll(head.clone());
+        assert!(step(&mut state, seen, now).is_empty());
+        assert!(!state.required_ready);
+    }
+    let poll = passing(&head).into_poll(head.clone());
+    assert!(step(&mut state, poll.clone(), 60).is_empty());
+    assert_eq!(
+        step(&mut state, poll, 80),
+        [Effect::QueueMerge { sha: head.head_sha }]
+    );
 }
