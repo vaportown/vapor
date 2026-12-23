@@ -194,7 +194,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert!(lease.unwrap().is_none());
     let says = session.park_at_limit(&full, false, 0, &before).waits.says;
     let says = says.unwrap();
-    let paid = "codex:paid is billed per token, so Vapor leaves it to you.";
+    let paid = "codex:paid shows no limits and can be billed per token, so Vapor leaves it to you.";
     assert!(
         says.starts_with("codex:full is back") && says.ends_with(paid),
         "{says}"

@@ -354,7 +354,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         });
         let paid = paid.map(|login| {
             let name = name(&login.id);
-            format!("{name} is billed per token, so Vapor leaves it to you.")
+            format!(
+                "{name} shows no limits and can be billed per token, so Vapor leaves it to you."
+            )
         });
         let says: Vec<_> = says.into_iter().chain(paid).collect();
         let until = until.map(|at| Duration::from_secs(at.saturating_sub(now)));
