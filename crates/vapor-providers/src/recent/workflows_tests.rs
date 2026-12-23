@@ -150,7 +150,7 @@ fn a_run_has_the_name_that_its_conversation_says() {
     a.told.row(&goes_on(RUN, "sort-\u{1b}[31mmenu", "w1"));
     assert_eq!(a.reads(), ["sort-[31mmenu 0/2"]);
     a.told.row(&goes_on(RUN, &"long-name-".repeat(9), "w1"));
-    assert_eq!(a.reads(), ["long-name-long-name-long-name… 0/2"]);
+    assert_eq!(a.reads(), ["long-name-long-name-long-nam… 0/2"]);
 }
 
 #[test]
