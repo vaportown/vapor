@@ -928,6 +928,16 @@ impl VaporStore {
         )
     }
 
+    /// Whether the request `request_id` asked the question `id`.
+    pub fn notification_asked_by(&self, id: &str, request_id: &str) -> Result<bool, String> {
+        let rows = self.lock().conn.query(
+            "SELECT 1 FROM notification_commands \
+             WHERE request_id = ?1 AND notification = ?2 AND verb = 'open'",
+            &[request_id.into(), id.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// One record.
     pub fn notification(&self, id: &str) -> Result<Option<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

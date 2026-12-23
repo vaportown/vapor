@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
@@ -288,6 +288,70 @@ async fn a_change_to_a_login_carries_the_token_of_whoever_makes_it() {
             "{said}"
         );
         assert!(changes.lock().unwrap().is_empty());
+    }
+    server.abort();
+}
+
+/// The terminal that a script or an agent's shell began in can close while `vapor ask` waits. Then
+/// the daemon can't tell who reads, and the command shows the request that it asked with.
+#[tokio::test]
+async fn a_question_whose_terminal_closed_is_read_with_the_request_that_asked_it() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut asked = String::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if socket.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let header = |name: &str| head.lines().find_map(|line| line.strip_prefix(name));
+            let shown = header("Authorization: Bearer ").unwrap_or_default();
+            let at = "2026-12-23T12:00:00.000Z";
+            let mut status = "200 OK";
+            let body = if head.starts_with("GET /v2/meta ") {
+                serde_json::json!({"features": [{"name": "notifications"}]})
+            } else if head.starts_with("POST /v2/notifications ") {
+                let length = header("Content-Length: ").unwrap().parse().unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                asked = body["request_id"].as_str().unwrap().to_owned();
+                serde_json::json!({"notification": {"id": "ntf_1", "updated": at}})
+            } else if head.starts_with("GET /v2/notifications/ntf_1/answer?") && shown == asked {
+                serde_json::json!({"id": "ntf_1", "updated": at, "state": "resolved",
+                    "resolution": {"reason": "answered", "text": "Stable", "at": at}})
+            } else {
+                status = "403 Forbidden";
+                serde_json::json!({"error": "read a question in the session that asked it"})
+            };
+            let body = body.to_string();
+            let length = body.len();
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    for session in [false, true] {
+        let mut command = vapor_cmd(home.path());
+        command
+            .env("VAPOR_DAEMON_URL", &url)
+            .args(["ask", "Which release?"]);
+        if session {
+            command
+                .env("VAPOR_SESSION_ID", "session-1")
+                .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-fixture");
+        }
+        let output = command.output().await.unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{session}: {output:?}");
+        assert!(said.contains("Stable"), "{session}: {said}");
     }
     server.abort();
 }

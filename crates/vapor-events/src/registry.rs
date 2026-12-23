@@ -78,6 +78,7 @@ pub const FAMILIES: &[Family] = &[
             live(fact("session.titled")),
             live(fact("session.native.copied")),
             live(state("session.activity.changed")),
+            live(fact("session.screen.redrawn")),
             fact("session.paused"),
             fact("session.resumed"),
             live(fact("session.ended")),
@@ -321,6 +322,7 @@ pub const V1_ALIASES: &[(&str, &[&str])] = &[
         "switch_missed",
         &["session.switch.failed", "session.switch.cancelled"],
     ),
+    ("screen_redrawn", &["session.screen.redrawn"]),
     (
         "approval_updated",
         &["approval.requested", "approval.decided"],

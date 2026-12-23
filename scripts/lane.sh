@@ -241,6 +241,8 @@ case "$part" in
     wait "$guard" || failed=1
     wait "$restart" || failed=1 ;;
   mac-rest)
+    # With it inside, the tests hear a recorded prompt.
+    step voice sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice" && export VAPOR_VOICE="$RUNNER_TEMP/vapor-voice" || failed=1
     build; tests
     speed || failed=1 ;;
   trial-*)

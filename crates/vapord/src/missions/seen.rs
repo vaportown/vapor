@@ -128,7 +128,12 @@ impl Eyes {
         let file = noted.file(home, login, clock);
         let stamp = file.as_ref().and_then(|file| {
             let meta = file.metadata().ok()?;
-            Some((meta.len(), meta.modified().ok()))
+            // Antigravity writes each step to a second file, too. An answer counts when both
+            // have it.
+            let full = file.with_file_name("transcript_full.jsonl").metadata().ok();
+            let size = meta.len() + full.as_ref().map_or(0, |full| full.len());
+            let newest = (meta.modified().ok()).max(full.and_then(|full| full.modified().ok()));
+            Some((size, newest))
         });
         let sign = (task.updated_at_secs, stamp);
         if noted.state != state {
@@ -432,22 +437,7 @@ mod tests {
         write("b", "/work/app", "two");
         write("b", "/work/lib", "six");
 
-        let login = |id: &AccountId| {
-            Some(AccountRecord {
-                id: id.clone(),
-                label: id.0.clone(),
-                provider: ProviderKind::Claude,
-                config_dir: Some(home.join(&id.0).to_string_lossy().into_owned()),
-                readiness: AccountReadiness::Ready,
-                facets: Default::default(),
-                host_id: None,
-                pinned_host: None,
-                usage: None,
-                active_sessions: 0,
-                active_frontier_sessions: 0,
-                supports_images: true,
-            })
-        };
+        let login = |id: &AccountId| Some(account(id, &home.join(&id.0)));
         let mut eyes = Eyes::default();
         let clock = Clock {
             now: 1,
@@ -480,5 +470,202 @@ mod tests {
             .facets
             .insert(NATIVE_SESSION_FACET.into(), json!({"id":"invalid"}));
         assert_eq!(eyes.session(&worker, home, login, clock).turn, None);
+    }
+
+    #[test]
+    fn a_worker_reports_its_answer_after_work_of_any_length() {
+        let home = tempfile::tempdir().unwrap();
+        let at = "2026-12-23T09:00:00Z";
+        // Five megabytes of work, one step of them three megabytes long.
+        let sizes = || std::iter::once(3_000_000).chain([20_000; 100]);
+        let step = |kind: &str, source: &str, number: usize, content: &str| {
+            json!({"type":kind, "source":source, "status":"DONE", "step_index":number,
+                "created_at":at, "content":content})
+        };
+        let claude = |kind: &str, message: serde_json::Value| json!({"type":kind, "timestamp":at, "message":message});
+        let codex = |kind: &str, payload: serde_json::Value| json!({"type":kind, "timestamp":at, "payload":payload});
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let (file, request, work, answer) = match provider {
+                ProviderKind::Claude => (
+                    format!("projects/{}/{ID}.jsonl", slug_for_cwd("/work/app")),
+                    vec![claude(
+                        "user",
+                        json!({"role":"user", "content":"Build it."}),
+                    )],
+                    sizes()
+                        .map(|size| {
+                            claude(
+                                "user",
+                                json!({"role":"user", "content":[{"type":"tool_result",
+                                "tool_use_id":"one", "content":"x".repeat(size)}]}),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    claude(
+                        "assistant",
+                        json!({"id":"done", "stop_reason":"end_turn", "content":"Built."}),
+                    ),
+                ),
+                ProviderKind::Codex => (
+                    format!("sessions/1970/01/01/rollout-{ID}.jsonl"),
+                    vec![
+                        codex("event_msg", json!({"type":"task_started", "turn_id":"one"})),
+                        codex(
+                            "event_msg",
+                            json!({"type":"user_message", "message":"Build it."}),
+                        ),
+                    ],
+                    sizes()
+                        .map(|size| {
+                            codex(
+                                "response_item",
+                                json!({"type":"function_call_output",
+                                "call_id":"one", "output":"x".repeat(size)}),
+                            )
+                        })
+                        .collect(),
+                    codex(
+                        "event_msg",
+                        json!({"type":"task_complete", "turn_id":"one", "last_agent_message":"Built."}),
+                    ),
+                ),
+                ProviderKind::Antigravity => (
+                    format!("brain/{ID}/.system_generated/logs/transcript.jsonl"),
+                    vec![step(
+                        "USER_INPUT",
+                        "USER_EXPLICIT",
+                        1,
+                        "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+                    )],
+                    (sizes().enumerate())
+                        .map(|(at, size)| step("GENERIC", "MODEL", at + 2, &"x".repeat(size)))
+                        .collect(),
+                    step("PLANNER_RESPONSE", "MODEL", 200, "Built."),
+                ),
+            };
+            let own = home.path().join(provider.as_str());
+            let file = own.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let rows: String = (request.iter().chain(&work).chain([&answer]))
+                .map(|row| format!("{row}\n"))
+                .collect();
+            assert!(rows.len() > 5_000_000);
+            fs::write(file, rows).unwrap();
+
+            let answer = heard(&mut Eyes::default(), provider, &own, Duration::ZERO);
+            assert_eq!(answer.as_deref(), Some("Built."), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn a_worker_that_waits_for_its_own_task_has_no_answer_yet() {
+        let own = tempfile::tempdir().unwrap();
+        let logs = (own.path()).join(format!("brain/{ID}/.system_generated/logs"));
+        fs::create_dir_all(&logs).unwrap();
+        let mut rows: Vec<String> = [
+            (
+                "USER_INPUT",
+                "USER_EXPLICIT",
+                "DONE",
+                "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+            ),
+            (
+                "GENERIC",
+                "MODEL",
+                "RUNNING",
+                "Tool is running as a background task with task id: one/task-1",
+            ),
+            ("PLANNER_RESPONSE", "MODEL", "DONE", "The build runs."),
+            (
+                "SYSTEM_MESSAGE",
+                "SYSTEM",
+                "DONE",
+                "[Message] timestamp=now sender=one/task-1 content=\"It ended.\"",
+            ),
+            ("PLANNER_RESPONSE", "MODEL", "DONE", "It is built."),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(number, (kind, source, status, content))| {
+            let row = json!({"type":kind, "source":source, "status":status, "step_index":number,
+                "created_at":"2026-12-23T09:00:00Z", "content":content});
+            format!("{row}\n")
+        })
+        .collect();
+        let last = rows.pop().unwrap();
+        // The news wakes the worker up, so the answer before it is not its last either.
+        for rows in [&rows[..3], &rows[..]] {
+            fs::write(logs.join("transcript.jsonl"), rows.concat()).unwrap();
+            let mut eyes = Eyes::default();
+            let mut after =
+                |silence| heard(&mut eyes, ProviderKind::Antigravity, own.path(), silence);
+            assert_eq!(after(Duration::ZERO), None);
+            // By then it is more likely a server that never ends.
+            assert_eq!(after(BACKGROUND).as_deref(), Some("The build runs."));
+        }
+        // The client writes the answer to one of its two files first.
+        let whole = [&rows[..], &[last]].concat().concat();
+        fs::write(logs.join("transcript.jsonl"), &whole).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), rows.concat()).unwrap();
+        let mut eyes = Eyes::default();
+        let mut now = || {
+            heard(
+                &mut eyes,
+                ProviderKind::Antigravity,
+                own.path(),
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(now(), None);
+        fs::write(logs.join("transcript_full.jsonl"), &whole).unwrap();
+        assert_eq!(now().as_deref(), Some("It is built."));
+    }
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    /// What a mission hears from an idle worker whose client keeps its files in `own`.
+    fn heard(
+        eyes: &mut Eyes,
+        provider: ProviderKind,
+        own: &Path,
+        awake: Duration,
+    ) -> Option<String> {
+        let mut worker = task("worker");
+        worker.provider = provider;
+        worker.state = TaskState::Idle;
+        worker.cwd = "/work/app".into();
+        worker.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            json!({"id":ID, "account_id":"one"}),
+        );
+        let login = |id: &AccountId| {
+            Some(AccountRecord {
+                provider,
+                ..account(id, own)
+            })
+        };
+        let seen = eyes.session(&worker, own, login, Clock { now: 1, awake });
+        seen.turn.map(|(_, answer)| answer)
+    }
+
+    fn account(id: &AccountId, folder: &Path) -> AccountRecord {
+        AccountRecord {
+            id: id.clone(),
+            label: id.0.clone(),
+            provider: ProviderKind::Claude,
+            config_dir: Some(folder.to_string_lossy().into_owned()),
+            readiness: AccountReadiness::Ready,
+            facets: Default::default(),
+            host_id: None,
+            pinned_host: None,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
     }
 }
