@@ -306,6 +306,10 @@ fn shape(mut value: Value, session: &str) -> String {
         ] {
             map.remove(key);
         }
+        // The second in which the state began, which the two events may not share.
+        if let Some(facets) = map.get_mut("facets").and_then(Value::as_object_mut) {
+            facets.remove("vapor.state_since_secs");
+        }
     }
     value.to_string().replace(session, "S")
 }
