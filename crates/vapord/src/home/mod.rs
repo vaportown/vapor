@@ -133,9 +133,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
         HomeRequest::Set {
             to,
-            quality: _,
+            quality,
             confirm,
-        } => crate::settings::set(state, to, confirm).await,
+        } => crate::settings::set_choices(state, to, quality, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
         HomeRequest::Show { from, folder } => {
