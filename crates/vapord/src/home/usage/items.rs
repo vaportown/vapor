@@ -404,6 +404,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocked_antigravity_login_gets_one_appeal_without_a_sign_in_action() {
+        let reason = "Your account is blocked due to a Terms of Service violation. https://forms.gle/ExampleAppeal";
+        check_login_item(
+            AccountRecord {
+                provider: vapor_proto::ProviderKind::Antigravity,
+                ..login("antigravity:local", 0, 0)
+            },
+            reason,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: reason.into(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn an_expired_antigravity_sign_in_opens_one_item_until_the_login_returns() {
         check_login_item(
             AccountRecord {

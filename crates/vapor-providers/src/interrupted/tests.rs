@@ -2244,6 +2244,85 @@ fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
 }
 
 #[test]
+fn only_an_explicit_antigravity_block_carries_an_appeal() {
+    const LINK: &str = "https://forms.gle/ExampleAppeal";
+    let details = json!({"error":{"code":403,"status":"PERMISSION_DENIED",
+        "details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":LINK}}]}});
+    let prefix = "Service error: PERMISSION_DENIED (code 403): ";
+    let direct = agy_failed(
+        1,
+        T,
+        &format!("{prefix}{AGY_BLOCKED} Submit an appeal: {LINK}"),
+    );
+    let notice = format!("{AGY_BLOCKED} {LINK}");
+    for row in [
+        direct.clone(),
+        agy_failed(1, T, &format!("{prefix}{details}")),
+        with(
+            agy_failed(1, T, "TOS_VIOLATION_CONTACT_SUPPORT"),
+            "appeal_url",
+            json!(LINK),
+        ),
+        with(agy_failed(1, T, ""), "error", details["error"].clone()),
+    ] {
+        let failure = reported(&[row, step(2, T, "CHECKPOINT", "SYSTEM")]).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, notice);
+        assert!(provider_hold(
+            vapor_proto::ProviderKind::Antigravity,
+            &failure.summary
+        ));
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "Quota exceeded")]).unwrap().id
+        );
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "UNAUTHENTICATED (code 401)")])
+                .unwrap()
+                .id
+        );
+    }
+    let form = "https://docs.google.com/forms/d/e/ExamplePublicAppealFormIdentifier/viewform";
+    let row = with(agy_failed(1, T, "TOS_VIOLATION"), "appealUrl", json!(form));
+    let failure = reported(&[row]).unwrap();
+    well_formed(&failure);
+    assert_eq!(failure.summary, format!("Submit an appeal {form}"));
+    assert!(provider_hold(
+        vapor_proto::ProviderKind::Antigravity,
+        &failure.summary
+    ));
+    for link in [
+        "https://forms.gle.example.test/fake",
+        "https://forms.gle/id?private=1",
+        "http://forms.gle/id",
+    ] {
+        let error = with(
+            agy_failed(1, T, "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"),
+            "appeal_url",
+            json!(link),
+        );
+        assert_eq!(reported(&[error]).unwrap().summary, AGY_BLOCKED);
+        assert!(!provider_hold(
+            vapor_proto::ProviderKind::Antigravity,
+            &format!("{AGY_BLOCKED} {link}")
+        ));
+    }
+    for later in [
+        with(direct.clone(), "status", json!("RUNNING")),
+        with(direct.clone(), "source", json!("MODEL")),
+        with(direct.clone(), "type", json!("TOOL_RESULT")),
+        agy_failed(2, T, &format!("The tool reported: {AGY_BLOCKED}")),
+        agy_failed(2, T, &format!("{prefix}Update billing. {LINK}")),
+        agy_failed(2, T, &format!("{prefix}Verify your account to continue.")),
+        step(2, T, "USER_INPUT", "USER_EXPLICIT"),
+    ] {
+        assert_eq!(reported(&[direct.clone(), later]), None);
+    }
+}
+
+#[test]
 fn only_a_finished_antigravity_service_error_can_expire_the_sign_in() {
     let expired = "authentication expired; please sign in again";
     for words in [

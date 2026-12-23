@@ -72,6 +72,13 @@ pub enum FailureKind {
     AccountHeld,
 }
 
+impl FailureKind {
+    /// Neither a quota reset nor a different model can restore this login.
+    pub fn login_blocked(self) -> bool {
+        matches!(self, Self::SignInExpired | Self::AccountHeld)
+    }
+}
+
 /// The wrapper and daemon use this reason to keep sign-ins out of quota history.
 pub const CLAUDE_SIGN_IN_EXPIRED: &str = "Claude sign-in expired";
 pub const CODEX_SIGN_IN_EXPIRED: &str = "Codex sign-in expired";
@@ -113,6 +120,33 @@ fn codex_help_link(word: &str) -> bool {
     )
 }
 
+const AGY_BLOCKED: &str = "Your account is blocked due to a Terms of Service violation.";
+const AGY_APPEAL: &str = "Submit an appeal";
+
+fn agy_appeal_link(link: &str) -> bool {
+    // Never copy a query, fragment, or sign-in URL from a service error.
+    if link.len() + AGY_APPEAL.len() + 1 > 120 {
+        return false;
+    }
+    let Some((host, path)) = link
+        .strip_prefix("https://")
+        .and_then(|url| url.split_once('/'))
+    else {
+        return false;
+    };
+    let public = match host {
+        "forms.gle" | "goo.gle" => !path.contains('/'),
+        "docs.google.com" => path.starts_with("forms/") && path.ends_with("/viewform"),
+        "support.google.com" | "antigravity.google" => true,
+        _ => false,
+    };
+    public
+        && !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
+}
+
 pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
     match provider {
         vapor_proto::ProviderKind::Claude => reason == CLAUDE_ACCOUNT_HELD,
@@ -123,7 +157,12 @@ pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool 
                 .map_or(reason, |(text, _)| text);
             CODEX_HOLDS.contains(&notice) || CODEX_HOLD_CODES.contains(&notice)
         }
-        vapor_proto::ProviderKind::Antigravity => false,
+        vapor_proto::ProviderKind::Antigravity => {
+            reason == AGY_BLOCKED
+                || reason.rsplit_once(' ').is_some_and(|(text, link)| {
+                    matches!(text, AGY_BLOCKED | AGY_APPEAL) && agy_appeal_link(link)
+                })
+        }
     }
 }
 
@@ -1352,13 +1391,82 @@ pub(crate) fn agy_refusal(step: &Value) -> bool {
     agy_cause(step).is_some_and(|(kind, _)| kind != FailureKind::Transient)
 }
 
+fn agy_block_code(value: &str) -> bool {
+    matches!(
+        value,
+        "TOS_VIOLATION"
+            | "TOS_VIOLATION_CONTACT_SUPPORT"
+            | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"
+    )
+}
+
+fn agy_appeal(item: &Value) -> Option<&str> {
+    ["appeal_url", "appealUrl"]
+        .into_iter()
+        .find_map(|key| item[key].as_str().filter(|link| agy_appeal_link(link)))
+}
+
+/// A billing or verification request can also be a 403 with an action link.
+/// Only an explicit account block authorizes a switch.
+fn agy_hold(step: &Value) -> Option<String> {
+    let error = &step["error"];
+    let raw = error.as_str().unwrap_or_default().trim();
+    let raw = raw
+        .strip_prefix("Service error: ")
+        .or_else(|| raw.strip_prefix("Model error: "))
+        .unwrap_or(raw);
+    let raw = raw
+        .strip_prefix("PERMISSION_DENIED (code 403): ")
+        .unwrap_or(raw);
+    let decoded = if raw.starts_with('{') {
+        serde_json::from_str::<Value>(raw).ok()
+    } else {
+        None
+    };
+    let body = decoded.as_ref().unwrap_or(error);
+    let body = body.get("error").unwrap_or(body);
+    let words = body["message"].as_str().unwrap_or(raw);
+    let details = body["details"].as_array().into_iter().flatten();
+    let blocked = std::iter::once(body).chain(details).find(|item| {
+        ["reason", "code"]
+            .iter()
+            .any(|field| item[*field].as_str().is_some_and(agy_block_code))
+    });
+    let code = words.split_once(": ").map_or(words, |(code, _)| code);
+    if blocked.is_none()
+        && !agy_block_code(code)
+        && !words
+            .strip_prefix(AGY_BLOCKED)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+    let link = blocked
+        .and_then(|detail| agy_appeal(&detail["metadata"]).or_else(|| agy_appeal(detail)))
+        .or_else(|| agy_appeal(body))
+        .or_else(|| agy_appeal(step))
+        .or_else(|| words.split_whitespace().find(|word| agy_appeal_link(word)));
+    let Some(link) = link else {
+        return Some(AGY_BLOCKED.to_owned());
+    };
+    let text = if AGY_BLOCKED.len() + 1 + link.len() <= 120 {
+        AGY_BLOCKED
+    } else {
+        AGY_APPEAL
+    };
+    Some(format!("{text} {link}"))
+}
+
 /// What an Antigravity step says went wrong, when it is the service's own finished error.
-fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {
+fn agy_cause(step: &Value) -> Option<(FailureKind, String)> {
     if step["type"] != "ERROR_MESSAGE" || step["source"] != "SYSTEM" || step["status"] != "DONE" {
         return None;
     }
     // The error field belongs to the provider. Planner, tool and command output and echoed
     // prompts may contain any of the same words and never take part.
+    if let Some(notice) = agy_hold(step) {
+        return Some((FailureKind::AccountHeld, notice));
+    }
     let message = step["error"].as_str()?.to_ascii_lowercase();
     let cause = message
         .strip_prefix("service error: ")
@@ -1373,18 +1481,27 @@ fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {
     ) || cause.starts_with("unauthenticated (code 401): ")
         || cause.starts_with("stored credentials are expired or revoked: ")
     {
-        return Some((FailureKind::SignInExpired, ANTIGRAVITY_SIGN_IN_EXPIRED));
+        return Some((
+            FailureKind::SignInExpired,
+            ANTIGRAVITY_SIGN_IN_EXPIRED.to_owned(),
+        ));
     }
     if QUOTA_ERROR_PATTERNS.iter().any(|s| message.contains(s)) {
-        return Some((FailureKind::UsageLimit, "Antigravity usage limit reached"));
+        return Some((
+            FailureKind::UsageLimit,
+            "Antigravity usage limit reached".to_owned(),
+        ));
     }
     if message.starts_with(AGY_STREAM_INTERRUPTED) {
-        return Some((FailureKind::Transient, "Antigravity stream interrupted"));
+        return Some((
+            FailureKind::Transient,
+            "Antigravity stream interrupted".to_owned(),
+        ));
     }
     AGY_TRANSIENT_CAUSES
         .iter()
         .find(|(words, _)| message.contains(words))
-        .map(|(_, summary)| (FailureKind::Transient, *summary))
+        .map(|(_, summary)| (FailureKind::Transient, (*summary).to_owned()))
 }
 
 /// Latest unresolved failure at the end of an Antigravity steps file, if the turn ended on
@@ -1394,9 +1511,9 @@ fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {
 /// error (`type` `ERROR_MESSAGE`, `source` `SYSTEM`, `status` `DONE`) and its `error` names
 /// a cause: a dropped stream, an unavailable or failing service, a deadline or an idle
 /// stream is [`FailureKind::Transient`], a used-up quota is [`FailureKind::UsageLimit`],
-/// and expired credentials are [`FailureKind::SignInExpired`]. Any other error (access
-/// denied, a cancelled turn) and any other later step, an unrecognized one included, means
-/// nothing is reported.
+/// expired credentials are [`FailureKind::SignInExpired`], and a provider block is
+/// [`FailureKind::AccountHeld`]. Any other error or later step, including an
+/// unrecognized one, means nothing is reported.
 ///
 /// `steps_text` is the end of the conversation's `transcript.jsonl`. Its timestamps can have
 /// only second resolution, so the step's index is part of the failure's identity.
@@ -1417,16 +1534,16 @@ pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
         let (kind, summary) = agy_cause(&step)?;
         let index = step["step_index"].as_u64().map(u64::to_be_bytes);
         let index = index.as_ref().map_or(&[][..], |index| &index[..]);
-        let identity = if kind == FailureKind::SignInExpired {
-            "antigravity-auth"
-        } else {
-            "antigravity"
+        let identity = match kind {
+            FailureKind::SignInExpired => "antigravity-auth",
+            FailureKind::AccountHeld => "antigravity-held",
+            _ => "antigravity",
         };
         break TurnFailure {
             id: failure_id(identity, &step["created_at"], index, line),
             kind,
             at_ms: record_ms(&step["created_at"]).unwrap_or(0),
-            summary: summary.to_owned(),
+            summary,
             recent: 1,
         };
     };

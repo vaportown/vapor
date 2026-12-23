@@ -2416,6 +2416,8 @@ impl DaemonState {
                     if provider == ProviderKind::Claude {
                         self.forget_claude_login(account_id);
                         self.forget_resets(account_id);
+                    } else if provider == ProviderKind::Antigravity {
+                        crate::slot_switch::clear_switch_notification(self, account_id);
                     }
                     crate::home::usage::items::provider_held(self, &account, reason);
                 } else if provider == ProviderKind::Claude {
@@ -3099,6 +3101,14 @@ impl DaemonState {
                         && account.usage.as_ref().is_some_and(|usage| {
                             crate::probe::antigravity_windows_renewed(current, usage, now)
                         });
+                    // The host has one active Antigravity login. Its revision and
+                    // ownership were checked above. A cache or an empty reply
+                    // cannot show that the provider is serving it again.
+                    let agy_restored = native_agy
+                        && vapor_providers::interrupted::account_held(current)
+                        && account.usage.as_ref().is_some_and(|usage| {
+                            usage.five_hour.is_some() || usage.weekly.is_some()
+                        });
                     let codex_out = vapor_providers::onboarding::signed_out_of_codex();
                     let left = account.provider == ProviderKind::Codex
                         && account.readiness == codex_out
@@ -3129,7 +3139,7 @@ impl DaemonState {
                             );
                         }
                         needs_seat_comparison = true;
-                    } else if came_back {
+                    } else if came_back || agy_restored {
                         let ready = AccountReadiness::Ready;
                         updated = ledger.observe_account_readiness(&account.id, ready);
                     }

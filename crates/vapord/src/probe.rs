@@ -1708,6 +1708,62 @@ exit 1
         assert_eq!(usage.five_hour.as_ref().unwrap().used, BasisPoints(2_500));
         assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
+        // A failed request or an empty success cannot lift a provider hold.
+        // The global meter only speaks for the active login.
+        let state = crate::state::DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.to_path_buf())
+            .with_host_id(HostId("local".into()));
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account is blocked due to a Terms of Service violation.".into(),
+        };
+        for slot in ["active", "parked"] {
+            let mut row = sample_account(
+                &format!("antigravity:{slot}"),
+                slot,
+                ProviderKind::Antigravity,
+            );
+            row.facets.insert(
+                vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+                serde_json::json!({"state":slot}),
+            );
+            row.readiness = held.clone();
+            state.upsert_account(row).await.unwrap();
+        }
+        let empty = home.join("empty-agy");
+        vapor_test_support::write_executable(&empty, "#!/bin/sh\necho '{\"buckets\":[]}'\n", 0o755);
+        let failed = home.join("failed-agy");
+        vapor_test_support::write_executable(
+            &failed,
+            r#"#!/bin/sh
+echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}'
+"#,
+            0o755,
+        );
+        for (bin, expected) in [
+            ("missing-agy", held.clone()),
+            (failed.to_str().unwrap(), held.clone()),
+            (empty.to_str().unwrap(), held.clone()),
+            (script.to_str().unwrap(), AccountReadiness::Ready),
+        ] {
+            let snap = state
+                .probe_local_usage_with_home_and_bins(&home, bin, "missing", "missing")
+                .await
+                .unwrap();
+            let active = snap
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == "antigravity:active")
+                .unwrap();
+            let parked = snap
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == "antigravity:parked")
+                .unwrap();
+            assert_eq!(active.readiness, expected);
+            assert_eq!(parked.readiness, held);
+        }
+
         let _ = fs::remove_dir_all(&home);
     }
 

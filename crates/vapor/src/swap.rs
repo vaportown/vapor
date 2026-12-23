@@ -4651,12 +4651,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
-            let login_blocked = transcript_limit.as_ref().is_some_and(|failure| {
-                matches!(
-                    failure.kind,
-                    FailureKind::SignInExpired | FailureKind::AccountHeld
-                )
-            });
+            let login_blocked = transcript_limit
+                .as_ref()
+                .is_some_and(|failure| failure.kind.login_blocked());
             let detected_limit: Option<(String, Option<String>)> = match screen_limit {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
@@ -9679,7 +9676,7 @@ impl FailureReader {
             }
             ProviderKind::Codex => {}
             // Quota still requires the visible notice and its error ID.
-            ProviderKind::Antigravity if failure.kind != FailureKind::SignInExpired => return None,
+            ProviderKind::Antigravity if !failure.kind.login_blocked() => return None,
             ProviderKind::Antigravity => {}
         }
         Some(failure)

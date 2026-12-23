@@ -1521,6 +1521,10 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::LateHistory, b"");
     }
 
+    fn real_pty_antigravity_moves_a_turn_off_a_blocked_account() {
+        agy_notice_to_codex(AgyTurn::AccountHeld, b"", samples::ANTIGRAVITY_IDLE);
+    }
+
     fn real_pty_antigravity_moves_when_its_sign_in_expires() {
         agy_notice_to_codex(AgyTurn::SignInExpired, b"", samples::ANTIGRAVITY_IDLE);
     }
@@ -1563,6 +1567,7 @@ exit 8
     enum AgyTurn {
         Interrupted,
         SignInExpired,
+        AccountHeld,
         RecapOnly,
         Completed,
         ShortAnswer,
@@ -1646,6 +1651,7 @@ exit 8
                 turn,
                 AgyTurn::Completed
                     | AgyTurn::SignInExpired
+                    | AgyTurn::AccountHeld
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::FullAnswerFirst
@@ -1685,12 +1691,17 @@ exit 8
         };
         let log = if late || writer.is_empty() {
             String::new()
-        } else if matches!(turn, AgyTurn::SignInExpired) {
+        } else if matches!(turn, AgyTurn::SignInExpired | AgyTurn::AccountHeld) {
+            let error = if matches!(turn, AgyTurn::AccountHeld) {
+                "Service error: PERMISSION_DENIED (code 403): Your account is blocked due to a Terms of Service violation. Submit an appeal: https://forms.gle/ExampleAppeal"
+            } else {
+                "authentication expired; please sign in again"
+            };
             format!(
                 r#"{writer}
 stamp=$({STAMP})
 printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private request"}}\n' "$stamp" >&3
-printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"authentication expired; please sign in again"}}\n' "$stamp" >&3"#
+printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"{error}"}}\n' "$stamp" >&3"#
             )
         } else if full_writer
             || matches!(
@@ -1942,6 +1953,7 @@ perl -MTime::HiRes=sleep -e '
                 turn,
                 AgyTurn::Interrupted
                     | AgyTurn::SignInExpired
+                    | AgyTurn::AccountHeld
                     | AgyTurn::LateHistory
                     | AgyTurn::PreviewCatchesUp
             )
@@ -1953,6 +1965,12 @@ perl -MTime::HiRes=sleep -e '
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let events = events.lock().unwrap();
+        if matches!(turn, AgyTurn::AccountHeld) {
+            assert!(events.iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, .. }
+                    if reason == "Your account is blocked due to a Terms of Service violation. https://forms.gle/ExampleAppeal"
+            )));
+        }
         if matches!(turn, AgyTurn::SignInExpired) {
             assert!(events.iter().any(|event| matches!(event,
                 PoolEvent::LimitHit { reason, .. }
@@ -11254,6 +11272,7 @@ exit 8
         real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original,
         real_pty_antigravity_quota_late_writer_with_older_work_can_switch,
         real_pty_antigravity_moves_when_its_sign_in_expires,
+        real_pty_antigravity_moves_a_turn_off_a_blocked_account,
         real_pty_gemini_limit_tries_available_opus_in_the_same_conversation,
         real_pty_gemini_limit_wraps_the_full_opus_command_in_54_columns,
         real_pty_gemini_limit_yields_when_the_original_logs_work_during_the_lookup,
