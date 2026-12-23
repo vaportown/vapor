@@ -11,7 +11,8 @@ packages() { # part
     test-providers) echo --package={vapor-providers,vapor-core} ;;
     test-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-providers,vapor-core} ;;
     programs | mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
-    mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
+    mac-core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
+    mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
     *) echo --workspace ;;
   esac
 }
@@ -58,13 +59,13 @@ restore() { # part
   echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
   local found id size digest zip="$RUNNER_TEMP/base.zip"
-  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=try-base-$1&per_page=20" \
-    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex/ci-speed" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
+  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-$1&per_page=20" \
+    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
   [[ -n "$found" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   read -r id size digest <<< "$found"
   # Cargo never deletes, so each build that starts from the last one also holds what older ones made.
   # One without them takes 80 to 280 MB. rex-first starts afresh when it has grown, and the lanes start from that.
-  if [[ "$GITHUB_REF" == refs/heads/rex/ci-speed ]] && ((size > 500000000)); then
+  if [[ "$GITHUB_REF" == refs/heads/rex-first ]] && ((size > 500000000)); then
     echo "The saved build has grown to $((size / 1000000)) MB. This run compiles everything, so that the next one is small."; return 0
   fi
   if ! download "$id" "$size" "$digest" "$zip" || ! unpack "$zip"; then
@@ -152,7 +153,6 @@ step() { # name, command...
   done
   wait "$pid" || code=$?
   tail -n 400 "$log"
-  mkdir -p "$RUNNER_TEMP/logs"; cp "$log" "$RUNNER_TEMP/logs/all-$name.log"
   report "$name" "$code" "$log"
   return "$code"
 }
@@ -170,24 +170,19 @@ speed() {
 tests() {
   local name=${part#test-} program
   read -ra which <<< "$(packages "$part")"
-  : > "$out"
-  nproc 2>/dev/null || true; grep -m1 "model name" /proc/cpuinfo || true
-  step "build-$name" cargo test "${which[@]}" --no-run --timings --message-format=short
-  mkdir -p "$RUNNER_TEMP/logs"; cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/logs/timing.html" || true
-  complete
+  step "build-$name" cargo test "${which[@]}" --no-run --message-format=short
+  ((failed)) || complete
   mkdir -p "$RUNNER_TEMP/bin"
   for program in vapor vapord vapor-plugin-host; do
     [[ ! -f "target/debug/$program" ]] || cp "target/debug/$program" "$RUNNER_TEMP/bin/"
   done
   step "tests-$name" cargo test "${which[@]}" --no-fail-fast || failed=1
-  cargo test "${which[@]}" -- --list > "$RUNNER_TEMP/logs/list.txt" 2>&1 || true
-  cargo test "${which[@]}" -- --list --ignored > "$RUNNER_TEMP/logs/ignored.txt" 2>&1 || true
 }
 
 # The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
 long() { # options for the test programs...
   local name="tests-long-${part#test-}"
-  if [[ "${GITHUB_REF:-}" == refs/heads/rex/ci-speed || "${MESSAGE:-}" == *"[long]"* ]]; then
+  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then
     step "$name" cargo test "${which[@]}" --no-fail-fast --tests -- --ignored "$@" || failed=1; return
   fi
   echo "$name: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
@@ -203,9 +198,8 @@ every_ignored_test() {
 # Uses the programs that the other parts have left, as a person would.
 trial() { # shard, as in 1/2
   local bins="$RUNNER_TEMP/bins"
-  git fetch -q --depth=1 origin rex/trial && git checkout -q FETCH_HEAD -- scripts/trial SPEC.md
   if [[ ! -f scripts/trial/run.py ]]; then echo "This commit has no trial yet."; return; fi
-  if [[ "$GITHUB_REF" == refs/heads/rex/ci-speed && "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" != "$GITHUB_SHA" ]]; then
+  if [[ "$GITHUB_REF" == refs/heads/rex-first && "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" != "$GITHUB_SHA" ]]; then
     echo "rex-first has a newer commit, which gets a trial of its own."; return
   fi
   if [[ ! -f "$bins/vapor" || ! -f "$bins/vapord" ]]; then
@@ -216,22 +210,20 @@ trial() { # shard, as in 1/2
   python3 scripts/trial/run.py --bins "$bins" --shard "$1" --out "$RUNNER_TEMP/out"
 }
 
+case "$part" in restore | pack | trial) "$@"; exit ;; esac
+: > "$out"
 case "$part" in
-  restore) restore "$2" ;;
-  pack) pack ;;
   lint)
-    : > "$out"
     step repository bash scripts/verify-repo.sh || failed=1
     # The release builds use --locked, and the steps below would change the file without a word.
     step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
     step every-test every_test test-vapor test-vapord test-providers test-rest || failed=1
-    step every-test-mac every_test mac-programs mac-rest || failed=1
+    step every-test-mac every_test mac-core mac-programs mac-rest || failed=1
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1 ;;
-  mac-lint)
-    : > "$out"
-    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings
-    complete ;;
+  mac-core)
+    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings || failed=1
+    tests ;;
   test-vapor)
     tests
     # It needs a real client.
@@ -260,10 +252,8 @@ case "$part" in
     tests
     speed || failed=1 ;;
   lean)
-    : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
     export PATH="$HOME/.elan/bin:$PATH"
     step proofs bash proofs/check.sh ;;
-  trial) trial "$2" ;;
 esac
 exit "$failed"
