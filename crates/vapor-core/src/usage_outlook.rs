@@ -11,6 +11,8 @@
 use vapor_proto::home::{Client, Login, LoginState, Outlook, Secs};
 use vapor_proto::{BasisPoints, QuotaWindow, UsageReading};
 
+pub mod curves;
+
 const HOUR: u64 = 3_600;
 const DAY: u64 = 24 * HOUR;
 const WEEK: u64 = 7 * DAY;
@@ -96,16 +98,8 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     let too_soon = Outlook::TooSoon {
         left: whole(left / pool.iter().map(|t| t.full).sum::<f64>() * 100.0),
     };
-    let (used, open) = used_and_open(meters, now, USUAL);
-    if open < ENOUGH {
+    let Some((recent, usual)) = speeds(meters, now) else {
         return too_soon;
-    }
-    let usual = used / open as f64;
-    let (used, open) = used_and_open(meters, now, RECENT);
-    let recent = if open >= HOUR {
-        used / open as f64
-    } else {
-        usual
     };
     if usual <= 0.0 && pool.iter().all(|t| t.reset.is_none()) {
         // Nothing is used and nothing expires, so there is no time to name.
@@ -176,6 +170,23 @@ pub fn steady(shown: Option<Outlook>, new: Outlook, now: u64) -> Outlook {
     }
 }
 
+/// Points a second over the last hours and over the last days, or nothing while the history is
+/// too short.
+fn speeds(meters: &[Meter], now: u64) -> Option<(f64, f64)> {
+    let (used, open) = used_and_open(meters, now, USUAL);
+    if open < ENOUGH {
+        return None;
+    }
+    let usual = used / open as f64;
+    let (used, open) = used_and_open(meters, now, RECENT);
+    let recent = if open >= HOUR {
+        used / open as f64
+    } else {
+        usual
+    };
+    Some((recent, usual))
+}
+
 /// Percent of this login's week that went in an hour, while it had room, over the last
 /// `look` seconds. `None` before its first reading.
 pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
@@ -229,6 +240,17 @@ impl Point {
     }
 }
 
+/// The limit that `window` picks, at the start and at the end of each run of equal readings.
+fn points<'a>(
+    meter: &'a Meter,
+    now: u64,
+    window: impl Fn(&'a UsageReading) -> Option<&'a QuotaWindow>,
+) -> Vec<Point> {
+    let runs = meter.readings.iter().filter_map(|r| Some((r, window(r)?)));
+    let points = runs.flat_map(|(r, w)| [r.from_secs, r.to_secs].map(|at| Point::new(at, w)));
+    points.filter(|p| p.at <= now).collect()
+}
+
 /// Points used between two moments, or nothing when the readings can't say.
 fn rise(before: Point, after: Point) -> Option<f64> {
     let gap = after.at.saturating_sub(before.at);
@@ -263,12 +285,7 @@ fn used_and_open(meters: &[Meter], now: u64, look: u64) -> (f64, u64) {
     let mut used = 0.0;
     let mut open = Vec::new();
     for meter in meters {
-        let points: Vec<Point> = meter
-            .readings
-            .iter()
-            .flat_map(|r| [r.from_secs, r.to_secs].map(|at| Point::new(at, &r.weekly)))
-            .filter(|p| p.at <= now)
-            .collect();
+        let points = points(meter, now, |r| Some(&r.weekly));
         for pair in points.windows(2) {
             let (before, after) = (pair[0], pair[1]);
             if after.at <= since || after.at <= before.at {
@@ -362,6 +379,8 @@ struct Tank<'a> {
     id: &'a str,
     left: f64,
     full: f64,
+    /// Held back for the managers of missions, on top of what is left.
+    kept: f64,
     size: f64,
     reset: Option<u64>,
     period: u64,
@@ -416,6 +435,7 @@ impl<'a> Tank<'a> {
             id: &meter.id,
             left: left * meter.size,
             full: 100.0 * meter.size,
+            kept: 0.0,
             size: meter.size,
             reset,
             period,
@@ -432,8 +452,14 @@ impl<'a> Tank<'a> {
 
     /// Holds these points back for the managers of missions.
     fn keep(&mut self, points: f64) {
-        self.left = (self.left - points * self.size).max(0.0);
+        self.kept = self.left.min(points * self.size);
+        self.left -= self.kept;
         self.full -= points * self.size;
+    }
+
+    fn fill(&mut self) {
+        self.left = self.full;
+        self.kept = 100.0 * self.size - self.full;
     }
 
     fn has_room(&self) -> bool {
@@ -459,7 +485,7 @@ impl<'a> Tank<'a> {
     fn refill(&mut self, t: u64, lost: &mut Option<(f64, u64)>) {
         if let Some(at) = self.reset.filter(|at| *at <= t) {
             lost.get_or_insert((self.left, at));
-            self.left = self.full;
+            self.fill();
             self.reset = (!self.slides).then_some(at + self.period);
         }
         if let Some(five) = self
@@ -491,7 +517,7 @@ impl<'a> Tank<'a> {
     fn claim(&mut self, t: u64) {
         self.credits.retain(|by| *by > t);
         self.credits.remove(0);
-        self.left = self.full;
+        self.fill();
         self.reset = Some(t + self.period);
         if let Some(five) = &mut self.five {
             five.left = 100.0;
@@ -519,6 +545,8 @@ struct Walk {
     end: u64,
     /// What expires unused at each login's next reset, and when.
     lost: Vec<(f64, u64)>,
+    /// The points that are left at each step, also those held back.
+    path: Vec<(u64, f64)>,
 }
 
 impl Walk {
@@ -529,11 +557,14 @@ impl Walk {
         let end = end.unwrap_or(now + WEEK).min(now + 5 * WEEK);
         let mut lost = vec![None; pool.len()];
         let mut dry = None;
+        let total = |pool: &[Tank]| pool.iter().map(|t| t.left + t.kept).sum::<f64>();
+        let mut path = Vec::new();
         let mut t = now;
         while t < end {
             for (tank, lost) in pool.iter_mut().zip(&mut lost) {
                 tank.refill(t, lost);
             }
+            path.push((t, total(&pool)));
             let speed = if t < now + FIVE_HOURS { recent } else { usual };
             let mut need = speed * STEP as f64;
             while need > NOTHING {
@@ -553,23 +584,23 @@ impl Walk {
                 t += STEP;
                 continue;
             }
-            match pool.iter().filter_map(Tank::back).min() {
-                Some(at) if at < t + OUTAGE => t = at.max(t + 1),
-                back => {
-                    dry = Some((t, back));
-                    break;
-                }
+            path.push((t, total(&pool)));
+            let back = pool.iter().filter_map(Tank::back).min();
+            if back.is_none_or(|at| at >= t + OUTAGE) {
+                dry.get_or_insert((t, back));
             }
+            let Some(at) = back else { break };
+            t = at.max(t + 1);
         }
-        for (tank, lost) in pool.iter().zip(&mut lost) {
-            if let Some(at) = tank.reset.filter(|at| *at <= end) {
-                lost.get_or_insert((tank.left, at));
-            }
+        for (tank, lost) in pool.iter_mut().zip(&mut lost) {
+            tank.refill(end, lost);
         }
+        path.push((end, total(&pool)));
         Self {
             dry,
             end,
             lost: lost.into_iter().flatten().collect(),
+            path,
         }
     }
 }
