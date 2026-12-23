@@ -4,7 +4,6 @@
 //! Pool-wide fuel horizon governor for interactive reserve protection.
 
 use std::collections::BTreeMap;
-use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     FuelPressureBand, ModelTier, PoolFuelHorizon, ProviderKind,
@@ -22,6 +21,14 @@ pub const DEFAULT_SAFETY_MARGIN_MICROFUEL: i64 = 15_000_000;
 
 /// Remaining percentage floor (in basis points) below which a harness is considered exhausted.
 pub const EXHAUSTED_REMAINING_BPS: u16 = 500; // 5%
+
+/// How much judgment a piece of work needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkClass {
+    Taste,
+    Complex,
+    Routine,
+}
 
 /// Scheduled Mission pass demand due before the next replenishment window.
 #[derive(Debug, Clone, PartialEq, Eq)]
