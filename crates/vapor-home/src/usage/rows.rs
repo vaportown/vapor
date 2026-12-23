@@ -235,6 +235,15 @@ impl Note {
     }
 }
 
+/// Both speeds of a forecast that goes past the next five hours. The row has only the first.
+pub(super) fn speeds(login: &Login, now: Secs) -> Option<[String; 2]> {
+    let Note::Speed(soon, _) = Note::of(login, now) else {
+        return None;
+    };
+    let later = rate(forecast::later(login)?);
+    (!soon.is_empty() && soon != later).then_some([soon, later])
+}
+
 /// What is left of a login, or why nothing can use it, for a place without a bar.
 pub(super) fn brief(login: &Login, now: Secs) -> Token {
     match Note::of(login, now) {

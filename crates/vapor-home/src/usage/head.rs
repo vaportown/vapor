@@ -198,12 +198,22 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
         };
         let resets = resets(login).map(|at| clock(at, cx.now, cx.utc_offset));
         let resets = resets.map_or_else(String::new, |at| format!("resets {at}"));
+        // Without these, a login seems to last longer than its speed allows.
+        let speeds = rows::speeds(login, cx.now).map_or_else(Token::none, |[soon, later]| {
+            Token::new(Tone::Dim, format!("{soon} for 5h, then {later}"))
+                .or(20, format!("later {later}"))
+                .or(35, "")
+        });
         return vec![
             address(login, Tone::Text),
+            // It gives way to the words after it, and is whole again when they are gone.
             Token::new(Tone::Dim, plan(login))
+                .or(30, login.client.name())
+                .or(35, plan(login))
                 .or(40, login.client.name())
                 .or(45, ""),
             Token::new(Tone::Dim, why(login, cx)).or(35, ""),
+            speeds,
             Token::new(Tone::Dim, live).or(25, ""),
             Token::new(Tone::Dim, resets).or(15, ""),
         ];

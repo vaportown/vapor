@@ -464,20 +464,29 @@ fn the_last_row_of_the_screen_writes_out_the_highlighted_login() {
     let (mut part, mut home, pane) = (Usage::default(), busy(), cx(76));
     home.usage.logins[0].name = "alex.long-name@example.com".into();
     part.enter(From::Above, &home, &pane);
+    let long = "alex.long-name@example.com · Codex Pro · 4%/h for 5h, then 2%/h · 4 live";
+    let whole = format!("{long} · resets Sun 5am  Enter details");
+    let without_reset = format!("{long}  ↵ details");
     for (width, words) in [
-        (
-            90,
-            "alex.long-name@example.com · Codex Pro · 4 live · resets Sun 5am  Enter details",
-        ),
+        (105, whole.as_str()),
+        (90, without_reset.as_str()),
         (
             60,
-            "alex.long-name@example.com · Codex Pro · 4 live  ↵ details",
+            "alex.long-name@example.com · Codex · later 2%/h  ↵ details",
         ),
+        (50, "alex.long-name@example.com · Codex Pro  ↵ details"),
         (40, "alex.long-name@example.com  ↵ details"),
         (30, "alex.long-name  ↵ details"),
         (20, "coa  ↵ details"),
     ] {
         assert_eq!(foot(&part, &home, width), words);
+    }
+    // The speed in the row says it all where it stays the same, or where there is none.
+    for (speed, usual) in [(Some(40), Some(42)), (None, Some(20)), (Some(0), Some(20))] {
+        let login = &mut home.usage.logins[0];
+        (login.speed, login.usual_speed) = (speed, usual);
+        let same = foot(&part, &home, 90);
+        assert!(same.contains(" · Codex Pro · 4 live · resets"), "{same}");
     }
     home.usage.logins[0].state = LoginState::OnHold {
         until: Some(NOW + 18 * HOUR),
