@@ -8,7 +8,7 @@ use std::io;
 use std::path::Path;
 use vapor_store::VaporStore;
 
-use crate::home::needs::lost::BEGAN;
+use crate::home::needs::lost::{BEGAN, RETRY};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
     NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
@@ -324,6 +324,8 @@ impl TaskStore {
         }
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
+        // Only registration proves the wrapper started in the new pane.
+        task.facets.remove(RETRY);
         task.account_id = Some(req.account_id.clone());
         // Registration can reach us even when the handoff receipt did not.
         // The matching lease identifies the client that owns the native ID.

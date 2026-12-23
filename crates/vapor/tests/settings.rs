@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use vapor::client;
 use vapor_proto::home::{self as wire, Home, HomeEvent, HomeReply, HomeRequest};
-use vapor_proto::settings::{Row, Setting, Settings};
+use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
 #[path = "../src/onboarding/stand_in.rs"]
 #[allow(dead_code)]
@@ -91,11 +91,115 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
     );
 }
 
+fn feed_with_quality(quality: Option<QualityRow>) -> String {
+    let mut home = Home::empty();
+    home.settings.rows.push(Row {
+        setting: Setting::ClaimResets,
+        on: true,
+        fixed: None,
+    });
+    home.settings.quality = quality;
+    let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+    format!("{line}\n")
+}
+
+#[test]
+fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
+    let dir = tempfile::tempdir().unwrap();
+    for reported in [None, Some(Quality::Best), Some(Quality::Balanced)] {
+        let feed = feed_with_quality(reported.map(|value| QualityRow {
+            value,
+            fixed: None,
+            best: "strongest choice".into(),
+            balanced: "usual choice".into(),
+        }));
+        let at = stand_in::serve(move |asked| {
+            if asked.what == format!("POST {}", wire::ACT) {
+                assert_eq!(
+                    serde_json::from_slice::<HomeRequest>(&asked.body).unwrap(),
+                    HomeRequest::Set {
+                        to: Default::default(),
+                        quality: Some(Quality::Balanced),
+                        confirm: false,
+                    }
+                );
+                asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+                return;
+            }
+            asked.answer(200, &feed);
+        });
+        let list = command(&dir, at, "").output().unwrap();
+        assert!(list.status.success());
+        let list = String::from_utf8(list.stdout).unwrap();
+        assert_eq!(list.starts_with(Quality::LABEL), reported.is_some());
+        assert!(list.contains("claim-resets"));
+        for args in ["model-quality balanced", "--json model-quality balanced"] {
+            let out = command(&dir, at, args).output().unwrap();
+            if reported != Some(Quality::Balanced) {
+                assert!(!out.status.success() && out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains(
+                    "Vapor's service is older than this command. Restart it with `vapor daemon restart`."
+                ));
+            } else if args.starts_with("--json") {
+                assert!(out.status.success());
+                let settings: Settings = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(settings.quality.unwrap().value, Quality::Balanced);
+            } else {
+                assert!(out.status.success());
+                assert!(String::from_utf8_lossy(&out.stdout).contains("Balanced"));
+            }
+        }
+        if let Some(value) = reported {
+            let out = command(&dir, at, "model-quality").output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(out.status.success() && text.contains(value.says()));
+            assert_eq!(text.contains("strongest choice"), value == Quality::Best);
+            assert_eq!(text.contains("usual choice"), value == Quality::Balanced);
+            assert!(!text.contains("claim-resets"));
+        }
+    }
+}
+
+#[test]
+fn quality_shows_why_it_is_fixed_on_read_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let reason = "Vapor couldn't read settings.json.";
+    let feed = feed_with_quality(Some(QualityRow {
+        value: Quality::Best,
+        fixed: Some(reason.into()),
+        best: String::new(),
+        balanced: String::new(),
+    }));
+    let at = stand_in::serve(move |asked| {
+        if asked.what.starts_with("GET ") {
+            asked.answer(200, &feed);
+            return;
+        }
+        assert_eq!(asked.what, format!("POST {}", wire::ACT));
+        let reply = HomeReply::Refused {
+            why: wire::Refusal::Failed,
+            say: reason.into(),
+        };
+        asked.answer(200, &serde_json::to_string(&reply).unwrap());
+    });
+    for args in ["", "model-quality"] {
+        let out = command(&dir, at, args).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with(Quality::LABEL) && text.contains(reason));
+    }
+    let out = command(&dir, at, "model-quality best --json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
+}
+
 #[test]
 fn settings_person_refuses_sessions_and_bad_arguments_before_contacting_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let at = "127.0.0.1:0".parse().unwrap();
-    for args in ["", "claim-resets off", "--json"] {
+    for args in ["", "claim-resets off", "model-quality best", "--json"] {
         let out = command(&dir, at, args)
             .env("VAPOR_SESSION_ID", "fixture")
             .output()
@@ -111,6 +215,8 @@ fn settings_person_refuses_sessions_and_bad_arguments_before_contacting_the_daem
         "unknown",
         "claim-resets no",
         "claim-resets on off",
+        "model-quality off",
+        "claim-resets balanced",
         "--json --json",
     ] {
         let out = command(&dir, at, args).output().unwrap();

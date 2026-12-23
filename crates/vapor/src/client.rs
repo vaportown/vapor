@@ -80,7 +80,7 @@ pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 mod input;
 mod permission_menu;
 mod report;
-pub(crate) use report::ReportCarry;
+pub(crate) use report::{ReportCarry, Sent};
 pub(crate) mod session_access;
 mod session_approval;
 pub(crate) mod session_summary;
@@ -1800,6 +1800,9 @@ impl VaporClient {
             200 => serde_json::from_slice::<bool>(&response.body)
                 .map(Some)
                 .map_err(|_| "The host could not confirm recovery.".into()),
+            409 if response.body == vapor_proto::REX_RECOVERY_LIMIT.as_bytes() => {
+                Err(vapor_proto::REX_RECOVERY_LIMIT.into())
+            }
             _ => Err(format!(
                 "The host declined this recovery (HTTP {}).",
                 response.status
@@ -2134,23 +2137,38 @@ impl VaporClient {
         }
     }
 
-    /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
-    /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
-    /// everything on an older daemon, on `POST /v1/events/emit`.
-    ///
-    /// Best-effort no-op if `vapord` is unreachable or not configured.
     /// The session token the daemon issued for `session` in answer to this
     /// wrapper's reports, once it has.
     pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {
         self.reports.session_token_for(session)
     }
 
+    /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
+    /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
+    /// everything on an older daemon, on `POST /v1/events/emit`.
+    ///
+    /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
+        self.report_event(event, &mut None).await.map(|_| ())
+    }
+
+    /// The session sender is the sole listener for a lost wrapper registration.
+    pub(crate) fn daemon_restarted(&self) -> &tokio::sync::Notify {
+        &self.reports.restarted
+    }
+
+    /// Keep `retry_id` with this event until acknowledged. A new state gets its own ID.
+    pub(crate) async fn report_event(
+        &self,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+    ) -> Result<Sent, String> {
         let Some(ep) = &self.endpoint else {
-            return Ok(());
+            return Ok(Sent::Unsupported);
         };
-        if self.reports.send(ep, event).await == report::Sent::Done {
-            return Ok(());
+        match self.reports.send_with_id(ep, event, retry_id).await {
+            Sent::UseV1 => {}
+            outcome => return Ok(outcome),
         }
         let payload = EmitEventRequest {
             event: event.clone(),
@@ -2161,12 +2179,12 @@ impl VaporClient {
             .req_async(ep, "POST", "/v1/events/emit", Some(&body))
             .await
         {
-            Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
+            Ok(resp) if (200..300).contains(&resp.status) => Ok(Sent::Accepted),
             Ok(resp) => Err(format!(
                 "vapord /v1/events/emit returned HTTP {}",
                 resp.status
             )),
-            Err(_) => Ok(()),
+            Err(_) => Ok(Sent::Retry),
         }
     }
 
@@ -3137,6 +3155,7 @@ exit 1
         assert_eq!(actor_io_timeout("POST", "/v1/history/chapters"), IO_TIMEOUT);
     }
 
+    // [sessions.reopen] The pane explains when automatic recovery has stopped.
     #[cfg(unix)]
     #[tokio::test]
     async fn rex_restore_waits_one_minute_for_its_pane_and_never_replays_a_claim() {
@@ -3227,6 +3246,22 @@ exit 1
             .unwrap();
         drop(socket);
         assert_eq!(request.await.unwrap(), Some(true));
+
+        for reason in [vapor_proto::REX_RECOVERY_LIMIT, "other refusal"] {
+            let (request, mut socket) = begin().await;
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{reason}",
+                reason.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            drop(socket);
+            let message = request.await.unwrap_err();
+            if reason == vapor_proto::REX_RECOVERY_LIMIT {
+                assert_eq!(message, reason);
+            } else {
+                assert_eq!(message, "The host declined this recovery (HTTP 409).");
+            }
+        }
 
         let (request, _silent) = begin().await;
         pause();

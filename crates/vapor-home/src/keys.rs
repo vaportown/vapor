@@ -14,9 +14,9 @@ pub enum Input {
     Key(Key),
     /// Pasted text, with `\n` between its lines and no other control characters but tabs.
     Paste(String),
-    /// Silence ended the paste before the terminal did.
+    /// Show what arrived during the paste and keep taking text until it ends.
     PasteStopped(String),
-    /// A closing marker arrived after the paste had already ended.
+    /// The closing marker arrived after a pause.
     PasteEnd,
     /// A click or a tap, in cells from the top left corner.
     Tap {
@@ -59,8 +59,22 @@ pub struct Parser {
     part: Vec<u8>,
     began: Option<u64>,
     paste: Option<Vec<u8>>,
-    /// The beginning of a marker seen before the timeout. Both start with Esc [ 2 0.
-    late: Option<&'static [u8]>,
+    late: Option<Late>,
+}
+
+/// A marker may still finish after a timeout. Both start with Esc [ 2 0.
+#[derive(Debug)]
+struct Late {
+    seen: &'static [u8],
+    /// A closing marker belongs to the paste, even if the first byte interrupted it.
+    in_paste: bool,
+}
+
+impl Late {
+    /// Once Esc has acted as a key, a lone [ gets the short wait too.
+    fn bracket(&self, rest: &[u8]) -> bool {
+        !self.in_paste && rest == b"["
+    }
 }
 
 /// What the start of the bytes turned out to be.
@@ -83,13 +97,13 @@ impl Parser {
         let mut first = arrived;
         let mut began = self.began.take();
         self.part.extend_from_slice(bytes);
-        if let Some(seen) = self.late.take() {
+        if let Some(late) = self.late.take() {
             for marker in [PASTE_START, PASTE_END] {
-                let Some(rest) = marker.strip_prefix(seen) else {
+                let Some(rest) = marker.strip_prefix(late.seen) else {
                     continue;
                 };
                 if self.part.len() < rest.len() && rest.starts_with(&self.part) {
-                    self.late = Some(seen);
+                    self.late = Some(late);
                     return first;
                 }
                 if self.part.starts_with(rest) {
@@ -171,8 +185,10 @@ impl Parser {
     /// Escape in a block of pasted text belongs to the text. Only a separate key can
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
-        self.late.is_some()
-            || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
+        if let Some(late) = &self.late {
+            return !late.bracket(&self.part);
+        }
+        (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
             || (self.part.len() > 1 && self.marker().is_some())
     }
 
@@ -185,7 +201,17 @@ impl Parser {
     /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
         self.began = None;
-        if self.late.take().is_some() {
+        if let Some(late) = self.late.take() {
+            if late.bracket(&self.part) {
+                // Show the bracket, but still recognize a late 200~ or 201~.
+                self.part.clear();
+                out.push(Input::Key(Key::plain(Code::Char('['))));
+                self.late = Some(Late {
+                    seen: b"\x1b[",
+                    ..late
+                });
+                return;
+            }
             // The next keys looked like the rest of the marker but never finished it.
             self.feed(&[], out);
             return;
@@ -193,7 +219,10 @@ impl Parser {
         if !self.part.is_empty()
             && let Some(marker) = self.marker()
         {
-            self.late = Some(&marker[..self.part.len()]);
+            self.late = Some(Late {
+                seen: &marker[..self.part.len()],
+                in_paste: self.pasting(),
+            });
         }
         if self.pasting() {
             self.part.clear();

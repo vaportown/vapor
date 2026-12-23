@@ -3,7 +3,7 @@
 
 //! Starts sessions and brings their panes forward.
 
-use super::{No, Reply, models};
+use super::{No, Reply, models, needs::lost};
 use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
@@ -72,6 +72,7 @@ pub(crate) enum Ended {
 /// How long the wrapper in a new pane may take to register its session. Rex remembers a key for
 /// longer.
 const STARTING: Duration = Duration::from_secs(2 * 60);
+const NEVER_STARTED: &str = "It never started.";
 
 /// How long the wrapper of a closed pane may take to end. Rex hangs it up, and ends it by force
 /// four seconds later.
@@ -518,11 +519,15 @@ async fn launch(
             task.rex_session.clone_from(group);
             task.rex_block = Some(block.clone());
         }
-        Ok(_) => {}
-        Err(_) => {
+        Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
             task.headline = "Rex didn't open a pane.".into();
+            if lost::refused(task, &no.1) {
+                // The same key may be tried again because Rex definitely opened nothing.
+                task.facets.remove(OPENING);
+            }
         }
+        _ => {}
     };
     state.change_session(&task.id, change).await;
     if opened.is_ok() {
@@ -560,6 +565,7 @@ pub(crate) fn finish_starts(state: &DaemonState) {
                                     if starting(task) {
                                         task.state = TaskState::Failed;
                                         task.headline = no.1;
+                                        lost::refused(task, NEVER_STARTED);
                                     }
                                 })
                                 .await;
@@ -629,8 +635,11 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord) -> Settled {
     }
     if ended(&task).is_none() {
         let never = |task: &mut TaskRecord| {
-            task.state = TaskState::Failed;
-            task.headline = "It never started.".into();
+            if task.session_id.is_none() {
+                task.state = TaskState::Failed;
+                task.headline = NEVER_STARTED.into();
+                lost::refused(task, NEVER_STARTED);
+            }
         };
         state.change_session(&id, never).await;
     }
@@ -748,6 +757,13 @@ async fn reopen_inner(
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
+        // Check before asking a shell to leave its pane.
+        if let Some(task) = state.get_task(&id)
+            && ended(&task).is_some()
+            && successor(&state, &task).is_none()
+        {
+            lost::folder(&state, &task.cwd)?;
+        }
         let old = leaves(&state, &id).await;
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
@@ -765,12 +781,21 @@ async fn reopen_inner(
                 "The session changed. Open it again from Closed.",
             ));
         }
+        lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
-        let program = session_program(&state).await?;
+        let program = match session_program(&state).await {
+            Ok(program) => program,
+            Err(no) => {
+                state.recovery_program_failed(&task, &key, &no.1).await;
+                return Err(no);
+            }
+        };
+        let mut next = task.clone();
+        DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
         let run = state.saved_run(&task).await;
-        let mut next = task.clone();
         open_again(&mut next, &key, prompt, run.as_ref());
+        lost::remember(&task, &mut next);
         let task = state.save_opening(task, next).await.map_err(|_| {
             No::new(
                 Refusal::Failed,

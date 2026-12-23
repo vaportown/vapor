@@ -476,7 +476,8 @@ fn drive_loop<'a>(
                 }
             }
             let mut before = None;
-            for input in inputs.drain(..) {
+            let mut batch = inputs.drain(..).peekable();
+            while let Some(input) = batch.next() {
                 let arrived = first.take().unwrap_or(arrived);
                 match input {
                     Input::Ink(color) => own.ink = Some(color),
@@ -491,7 +492,7 @@ fn drive_loop<'a>(
                                 before.get_or_insert_with(|| screen.saved_parts());
                             }
                         }
-                        screen.input_at(input, ms, arrived);
+                        screen.input_with(input, ms, arrived, &mut batch);
                     }
                 }
             }
@@ -1372,6 +1373,30 @@ mod tests {
 
     // [screen.letters]
     #[test]
+    fn a_bracket_after_the_escape_key_shows_without_another_key() {
+        let day = |more: &[(u64, &str)]| {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::bytes(b"list\x1b")),
+                (600, Event::bytes(b"[")),
+            ];
+            events.extend(more.iter().map(|&(ms, text)| (ms, Event::bytes(text))));
+            play(events, 700)
+        };
+        let typed = day(&[]);
+        assert!(typed.shown.contains("list["), "{}", typed.shown);
+        // The same two bytes can begin a paste. Even a second pause cannot
+        // turn a carriage return inside it into Enter.
+        for at in [600 + ESC - 1, 600 + ESC + 1] {
+            let paste = day(&[(at, "200~one\rtwo\x1b[201~")]);
+            assert!(paste.requests.is_empty(), "{:?}", paste.requests);
+            assert!(paste.shown.contains("two"), "{}", paste.shown);
+        }
+    }
+
+    // [screen.letters]
+    #[test]
     fn no_pause_in_a_paste_marker_can_press_enter() {
         let paste = b"\x1b[200~hello\rworld\x1b[201~";
         for cut in 1..paste.len() {
@@ -1408,7 +1433,7 @@ mod tests {
             events.extend(more.iter().map(|&(ms, text)| (ms, Event::bytes(text))));
             play_blocked(&Options::default(), events, 14_000, blocked)
         };
-        let warning = "The paste stopped halfway. Enter again starts it.";
+        let warning = "The paste stopped halfway. Esc ends it.";
         let first = run(&[], &[]);
         assert!(first.requests.is_empty());
         assert!(first.shown.contains(warning), "{}", first.shown);
@@ -1426,10 +1451,115 @@ mod tests {
                 played.requests
             );
         }
-        let again = run(&[(11_800, "\r")], &[]);
-        assert!(matches!(again.requests.as_slice(),
-            [HomeRequest::Start { prompt, .. }] if prompt == "one\ntwo"
-        ));
+        let again = run(&[(11_800, "\r"), (13_000, "\r")], &[]);
+        assert!(again.requests.is_empty());
+        assert!(again.shown.contains(warning));
+    }
+
+    /// What went out after these reads of the terminal, to a daemon that says yes to everything.
+    fn sent(home: Home, reads: &[(u64, &str)]) -> Vec<HomeRequest> {
+        let home = HomeEvent::All(Box::new(home));
+        let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+        events.extend(reads.iter().map(|&(ms, read)| (ms, Event::bytes(read))));
+        let last = reads.last().unwrap().0;
+        for number in 1..=9 {
+            let id = format!("s{number}");
+            let reply = FromDaemon::Reply(number, HomeReply::Started { id });
+            events.push((last + number * 100, Event::Daemon(0, reply)));
+        }
+        let mut requests = play(events, last + 1_000).requests;
+        requests.retain(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }));
+        requests
+    }
+
+    // After a stall, a slow line brings the rest in pieces, each a round trip after the last.
+    // Nobody has pressed a key.
+    // [screen.letters] [prompt.start]
+    #[test]
+    fn the_rest_of_a_stalled_paste_starts_nothing_when_it_comes_in_two_pieces() {
+        let sent = sent(
+            sample::quiet(),
+            &[
+                (500, "\x1b[200~one"),
+                (11_500, "\rtwo"),
+                (12_000, "\rthree\rfour\rfive\x1b[201~"),
+            ],
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// Only a question that takes text is open, and the highlight goes there with Down.
+    fn a_question() -> Home {
+        let mut home = sample::busy();
+        home.needs
+            .retain(|need| need.reply == vapor_proto::home::Reply::Text);
+        home
+    }
+
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn the_rest_of_a_stalled_answer_is_not_sent_in_two_pieces() {
+        let sent = sent(
+            a_question(),
+            &[
+                (1_000, "\x1b[B"),
+                (2_000, "\x1b[200~first"),
+                (13_000, "\rsecond"),
+                (13_500, "\rthird\x1b[201~"),
+            ],
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    // Tab opens the models and then turns the choice, and a name with a space chooses one.
+    // [screen.letters] [prompt.choice]
+    #[test]
+    fn a_tab_or_a_name_in_the_rest_of_a_stalled_paste_changes_no_choice() {
+        let start = |reads: &[(u64, &str)]| {
+            let mut sent = sent(sample::quiet(), reads);
+            let Some(HomeRequest::Start { prompt, choice, .. }) = sent.pop() else {
+                panic!("nothing started");
+            };
+            (prompt, choice)
+        };
+        for (first, rest) in [
+            ("if a {", "\r\t\tb();\r}"),
+            ("if a {", "\nAsk @terra about it."),
+            ("Ask @terra", " about it."),
+            ("Ask ", "@terra"),
+        ] {
+            let whole = format!("\x1b[200~{first}{rest} now\x1b[201~");
+            let whole = start(&[(500, &whole), (30_000, "\r")]);
+            let first = format!("\x1b[200~{first}");
+            let pieces = start(&[
+                (500, &first),
+                (11_500, rest),
+                (29_000, " now\x1b[201~"),
+                (30_000, "\r"),
+            ]);
+            assert_eq!(pieces, whole);
+        }
+    }
+
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn a_tab_in_the_rest_of_a_stalled_answer_stays_in_the_answer() {
+        let mut sent = sent(
+            a_question(),
+            &[
+                (1_000, "\x1b[B"),
+                (2_000, "\x1b[200~first"),
+                (13_000, "\tsecond\rthird\x1b[201~"),
+                (14_000, "\r"),
+            ],
+        );
+        let last = sent.pop();
+        assert!(
+            matches!(&last, Some(HomeRequest::Answer { given, .. })
+                if *given == vapor_proto::home::Given::Text("first\tsecond\nthird".into())),
+            "{last:?}"
+        );
+        assert!(sent.is_empty(), "{sent:?}");
     }
 
     // [screen.letters] [queue.person-answers]
@@ -1466,7 +1596,7 @@ mod tests {
                     .any(|r| matches!(r, HomeRequest::Open { .. } | HomeRequest::Start { .. }))
             );
         }
-        let answer = run("\x1b[B", "first", "\rsecond", 14_500);
+        let answer = run("\x1b[B", "first", "\rsecond\x1b[201~", 14_500);
         let answers = answer
             .requests
             .iter()

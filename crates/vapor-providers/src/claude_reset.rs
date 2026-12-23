@@ -355,8 +355,11 @@ impl Page {
 
 /// Reads a row such as "Weekly reset Expires Dec 24 at 11:59 PM PST Reset for free".
 fn offer(row: &str, now: u64, utc_offset: fn(u64) -> i32) -> Offer {
-    let known = row.strip_prefix("Weekly reset Expires ");
-    let known = known.and_then(|row| row.strip_suffix(" Reset for free"));
+    // The button can repeat the name of this row for screen readers.
+    let known = row.strip_prefix("Weekly reset Expires ").and_then(|row| {
+        row.strip_suffix(" Reset for free")
+            .or_else(|| row.strip_suffix(" Reset for free Weekly reset"))
+    });
     if let Some(says) = known {
         let mut words = says.split(' ').peekable();
         let ends = moment(&mut words, now, utc_offset);

@@ -1,0 +1,754 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What Vapor keeps of a Claude conversation.
+//!
+//! One turn can write hundreds of megabytes after its request, so no window at the end of
+//! the file is sure to hold that request. [`Fold`] takes in each row once and keeps the few
+//! that a reader asks about. It gives them back as rows in Claude's own form, so that one set
+//! of parsers reads a short conversation, a long one, and a single row.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vapor_proto::PublicTurn;
+
+use super::{CompletedTurn, MAX_PRIOR_TURNS, turn_id};
+use crate::claude::{
+    AssistantMessage, BACKGROUND_ROW, BackgroundTracker, main_record, parse_claude_turn,
+    request_text, same_answer, strip_media_from_jsonl_line,
+};
+use crate::interrupted::{
+    WINDOW_MS, claude_failed, claude_transient, claude_turn_failure, claude_usage_limit, record_ms,
+};
+
+/// A kept row, and its number in the file.
+type Kept = (u64, Arc<str>);
+
+/// More failures than any policy retries.
+const MAX_FAILURES: usize = 64;
+
+/// The state of a conversation after the rows read so far.
+#[derive(Default)]
+pub(super) struct Fold {
+    rows: u64,
+    /// The requests of earlier exchanges, each with the last message that answered them.
+    prior: VecDeque<Vec<Kept>>,
+    request: Option<Kept>,
+    /// The last message with text since that request.
+    said: Vec<Kept>,
+    /// The parts of the newest message.
+    newest: Vec<Kept>,
+    newest_id: Option<String>,
+    /// The next row can still belong to the newest message.
+    open: bool,
+    speaks: bool,
+    /// The newest row that shows progress: a part of an answer, or a tool's result.
+    work: Option<Kept>,
+    /// The newest row after the newest message, if the conversation went on.
+    last: Option<Kept>,
+    /// What the person or another program sent since the newest message, still in the queue.
+    waiting: Vec<(Kept, String)>,
+    /// Failures that asking again can get past, with their times.
+    failures: VecDeque<(u64, Kept)>,
+    /// Questions to the person and their results, whole.
+    forms: Vec<Kept>,
+    asked: HashSet<String>,
+    jobs: BackgroundTracker,
+}
+
+/// The rows of `text` that a reader needs, in order. Nothing while the last row is unfinished.
+pub(crate) fn compact(text: &str) -> Option<String> {
+    let mut fold = Fold::default();
+    for line in text.strip_suffix('\n')?.split('\n') {
+        fold.push(line);
+    }
+    Some(fold.text())
+}
+
+impl Fold {
+    /// Takes in the next whole row.
+    pub(super) fn push(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() || is_bookkeeping(line) {
+            return;
+        }
+        self.rows += 1;
+        match serde_json::from_str::<Value>(line) {
+            Ok(row) if row.is_object() => self.observe(&row, line),
+            Ok(_) => {}
+            // Whatever a damaged row said, it came after the rows before it.
+            Err(_) => self.went_on(&json!({"type": "user"})),
+        }
+    }
+
+    fn observe(&mut self, row: &Value, line: &str) {
+        self.jobs.observe(row);
+        // A helper agent's rows say nothing about the conversation itself.
+        if row["isSidechain"] == true || !row["agentId"].is_null() {
+            return;
+        }
+        match row["type"].as_str() {
+            Some("assistant") if main_record(row) => self.message(row, line),
+            Some("user") => self.user(row, line),
+            Some("attachment") if row["attachment"]["type"] == "prompt_snapshot" => {}
+            Some("system") if is_note(row) => {}
+            Some("attachment" | "system") => self.went_on(row),
+            Some("queue-operation") => self.queue(row),
+            _ => {}
+        }
+    }
+
+    /// One part of an answer, or the client's own record of a failed request.
+    fn message(&mut self, row: &Value, line: &str) {
+        let failed = claude_failed(row) || row["message"]["model"] == "<synthetic>";
+        let kept = if failed {
+            self.keep_whole(line)
+        } else {
+            self.keep(row, true)
+        };
+        if !(self.open && same_answer(self.newest_id.as_deref(), row)) {
+            self.newest.clear();
+            self.newest_id = row["message"]["id"].as_str().map(str::to_owned);
+            self.speaks = false;
+        }
+        self.open = true;
+        self.last = None;
+        self.waiting.clear();
+        self.newest.push(kept.clone());
+
+        if let Some(ids) = question_ids(row) {
+            self.asked.extend(ids);
+            let whole = self.keep_whole(line);
+            self.forms.push(whole);
+        }
+        let at_ms = record_ms(&row["timestamp"]);
+        if at_ms.is_some() && !claude_usage_limit(row) {
+            self.work = Some(kept.clone());
+        }
+        if let Some(at_ms) = at_ms.filter(|_| claude_transient(row)) {
+            self.failures.push_back((at_ms, kept));
+            while self.failures.len() > MAX_FAILURES
+                || (self.failures.front())
+                    .is_some_and(|(first, _)| at_ms.saturating_sub(*first) >= WINDOW_MS)
+            {
+                self.failures.pop_front();
+            }
+        }
+        self.speaks |= parse_claude_turn(row).is_some();
+        if self.speaks {
+            self.said.clone_from(&self.newest);
+        }
+    }
+
+    fn user(&mut self, row: &Value, line: &str) {
+        let results: Vec<_> = (row["message"]["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| block["tool_use_id"].as_str())
+            .collect();
+        if results.iter().any(|id| self.asked.contains(*id)) {
+            let whole = self.keep_whole(line);
+            self.forms.push(whole);
+        }
+        if !main_record(row) {
+            // The client's note to the agent, or its summary of the conversation so far.
+            // It ends a failure's turn, and leaves a finished answer finished.
+            if self.last.is_none() {
+                self.last = Some(self.keep(row, false));
+            }
+            return;
+        }
+        let request = request_text(row);
+        self.went_on(row);
+        if request.is_none() {
+            if !results.is_empty() && record_ms(&row["timestamp"]).is_some() {
+                self.work.clone_from(&self.last);
+            }
+            return;
+        }
+        let mut exchange: Vec<Kept> = self.request.take().into_iter().collect();
+        exchange.append(&mut self.said);
+        if !exchange.is_empty() {
+            self.prior.push_back(exchange);
+        }
+        if self.prior.len() > MAX_PRIOR_TURNS {
+            self.prior.pop_front();
+        }
+        let kept = self.keep(row, true);
+        self.last = Some(kept.clone());
+        self.request = Some(kept);
+        // The person's next request takes back every question before it.
+        if request.is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text)) {
+            self.forms.clear();
+            self.asked.clear();
+        }
+    }
+
+    /// A message can wait in the client until the turn ends, and it can be taken back.
+    fn queue(&mut self, row: &Value) {
+        let text = row["content"].as_str().unwrap_or_default().trim();
+        match row["operation"].as_str() {
+            Some("enqueue") => self.waiting.push((self.keep(row, false), text.to_owned())),
+            Some("remove") => self.waiting.retain(|(_, waiting)| waiting != text),
+            Some("popAll") => self.waiting.clear(),
+            _ => self.went_on(row),
+        }
+    }
+
+    fn went_on(&mut self, row: &Value) {
+        self.open = false;
+        self.last = Some(self.keep(row, false));
+    }
+
+    fn keep(&self, row: &Value, words: bool) -> Kept {
+        (self.rows, slim(row, words).to_string().into())
+    }
+
+    fn keep_whole(&self, line: &str) -> Kept {
+        (self.rows, strip_media_from_jsonl_line(line).into())
+    }
+
+    /// The kept rows in the file's order.
+    pub(super) fn text(&self) -> String {
+        let jobs = self.jobs.running();
+        let jobs = (!jobs.is_empty()).then(|| json!({"type": BACKGROUND_ROW, "jobs": jobs}));
+        let jobs: Option<Kept> = jobs.map(|row| (0, row.to_string().into()));
+        // Where one row is kept twice, the later copy is the fuller one.
+        let rows: BTreeMap<u64, &str> = (jobs.iter().chain(&self.last).chain(&self.work))
+            .chain(self.waiting.iter().map(|(row, _)| row))
+            .chain(self.prior.iter().flatten())
+            .chain(&self.request)
+            .chain(&self.newest)
+            .chain(self.failures.iter().map(|(_, row)| row))
+            .chain(&self.forms)
+            .map(|(at, row)| (*at, &**row))
+            .collect();
+        let mut text = String::with_capacity(rows.values().map(|row| row.len() + 1).sum());
+        for row in rows.values() {
+            text.push_str(row);
+            text.push('\n');
+        }
+        text
+    }
+}
+
+/// The client writes a conversation's rows with their parent first and its own notes with
+/// their type first. Knowing them by that spares a parse of rows that can be very long.
+fn is_bookkeeping(line: &str) -> bool {
+    line.strip_prefix(r#"{"type":""#)
+        .and_then(|rest| rest.split_once('"'))
+        .is_some_and(|(kind, _)| {
+            !matches!(
+                kind,
+                "user" | "assistant" | "attachment" | "system" | "queue-operation" | BACKGROUND_ROW
+            )
+        })
+}
+
+/// The client's own words on the turn that ended. They answer nothing.
+fn is_note(row: &Value) -> bool {
+    match row["subtype"].as_str() {
+        Some("turn_duration" | "stop_hook_summary" | "away_summary") => true,
+        // One of these says that the limit is over and the client goes on by itself.
+        Some("informational") => !row["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Usage limit reset")),
+        _ => false,
+    }
+}
+
+/// The calls in this row that ask the person something, if there are any.
+fn question_ids(row: &Value) -> Option<Vec<String>> {
+    let calls: Vec<_> = (row["message"]["content"].as_array().into_iter().flatten())
+        .filter(|block| {
+            block["type"] == "tool_use"
+                && matches!(
+                    block["name"].as_str(),
+                    Some("AskUserQuestion" | "ExitPlanMode")
+                )
+        })
+        .collect();
+    (!calls.is_empty()).then(|| {
+        (calls.iter().filter_map(|call| call["id"].as_str()))
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// A row without what no reader asks for: thinking, pictures, and what tools were given and
+/// returned. The `words` of a message stay only where they are part of the conversation.
+fn slim(row: &Value, words: bool) -> Value {
+    fn pick(value: &Value, keys: &[&str]) -> Value {
+        (keys.iter())
+            .filter_map(|key| Some((*key, value.get(key)?.clone())))
+            .collect()
+    }
+    let mut kept = pick(
+        row,
+        &[
+            "type",
+            "subtype",
+            "operation",
+            "timestamp",
+            "uuid",
+            "sessionId",
+            "isMeta",
+            "isCompactSummary",
+        ],
+    );
+    if row["subtype"] == "informational" {
+        kept["content"] = row["content"].clone();
+    }
+    let message = &row["message"];
+    if message.is_object() {
+        kept["message"] = pick(message, &["id", "role", "model", "stop_reason"]);
+        kept["message"]["content"] = match &message["content"] {
+            Value::String(text) if words => json!(text),
+            Value::Array(blocks) => (blocks.iter())
+                .filter_map(|block| match block["type"].as_str()? {
+                    "text" | "input_text" | "output_text" if words => {
+                        Some(pick(block, &["type", "text"]))
+                    }
+                    "tool_use" => Some(pick(block, &["type", "id"])),
+                    "tool_result" => Some(pick(block, &["type", "tool_use_id"])),
+                    _ => None,
+                })
+                .collect(),
+            _ => Value::Null,
+        };
+    }
+    kept
+}
+
+/// Extracts the latest completed assistant turn from a Claude JSONL transcript.
+///
+/// Fails closed if the last line is incomplete, a transient or quota failure is unresolved,
+/// the conversation went on after the response, or the final assistant message contains a
+/// pending `tool_use` block.
+#[must_use]
+pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
+    let text = compact(transcript)?;
+    if claude_turn_failure(&text).is_some() {
+        return None;
+    }
+    let rows: Vec<(&str, Value)> = (text.lines().rev())
+        .filter_map(|line| Some((line, serde_json::from_str::<Value>(line).ok()?)))
+        .filter(|(_, row)| row["type"] != BACKGROUND_ROW && main_record(row))
+        .collect();
+    // `rows` is newest-first. Only a finished answer ends the text of a finished turn.
+    let (final_line, final_row) = rows.first().filter(|(_, row)| row["type"] == "assistant")?;
+    let final_msg_id = final_row["message"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let at_ms = record_ms(&final_row["timestamp"]).unwrap_or(0);
+    let key = final_msg_id
+        .or_else(|| final_row["uuid"].as_str())
+        .or_else(|| final_row["timestamp"].as_str())
+        .unwrap_or_default();
+    let id = turn_id("claude", key, final_line);
+
+    let parts = 1
+        + (rows[1..].iter())
+            .take_while(|(_, row)| same_answer(final_msg_id, row))
+            .count();
+    let mut message = AssistantMessage::default();
+    for (_, row) in rows[..parts].iter().rev() {
+        message.append(row);
+    }
+    let assistant_response = message.final_text()?;
+
+    // Walk backward to this turn's request and the exchanges before it.
+    let mut user_prompt: Option<String> = None;
+    let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    for (_, row) in &rows[parts..] {
+        if prior_rev.len() >= MAX_PRIOR_TURNS {
+            break;
+        }
+        if let Some(text) = request_text(row) {
+            if user_prompt.is_none() {
+                user_prompt = Some(text);
+            } else {
+                prior_rev.push(PublicTurn {
+                    role: "user".into(),
+                    text,
+                });
+            }
+        } else if user_prompt.is_some()
+            && let Some(turn) = parse_claude_turn(row)
+        {
+            match prior_rev.last_mut() {
+                Some(last) if last.role == turn.role => {
+                    last.text = format!("{}\n{}", turn.text, last.text);
+                }
+                _ => prior_rev.push(turn),
+            }
+        }
+    }
+    prior_rev.reverse();
+    let (has_pending_question, answers) = crate::claude::question_context(&text);
+    prior_rev.extend(answers);
+
+    Some(CompletedTurn {
+        id,
+        at_ms,
+        earlier_requests: Vec::new(),
+        user_prompt,
+        assistant_response,
+        recent_turns: prior_rev,
+        has_active_background: !crate::claude::interrupted_background(&text).is_empty(),
+        has_pending_question,
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::completed_turn::{poll_completed_turn, read_completed_turn, read_turn_tail};
+    use crate::interrupted::FailureKind;
+    use proptest::prelude::*;
+    use proptest::sample::select;
+    use vapor_proto::ProviderKind;
+
+    fn at(second: usize) -> String {
+        format!(
+            "2026-12-13T01:{:02}:{:02}.000Z",
+            second / 60 % 60,
+            second % 60
+        )
+    }
+
+    fn request(text: &str) -> Value {
+        json!({"parentUuid": "p", "type": "user", "timestamp": at(0),
+            "message": {"role": "user", "content": text}})
+    }
+
+    fn part(id: &str, stop: Value, block: Value) -> Value {
+        json!({"parentUuid": "p", "type": "assistant", "timestamp": at(1),
+            "message": {"id": id, "role": "assistant", "stop_reason": stop, "content": [block]}})
+    }
+
+    fn answer(text: &str) -> Value {
+        part(
+            text,
+            json!("end_turn"),
+            json!({"type": "text", "text": text}),
+        )
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        let block = json!({"type": "tool_use", "id": id, "name": name, "input": input});
+        part(id, json!("tool_use"), block)
+    }
+
+    fn result(id: &str, content: &str, outcome: Value) -> Value {
+        json!({"parentUuid": "p", "type": "user", "timestamp": at(2), "toolUseResult": outcome,
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": content}
+        ]}})
+    }
+
+    fn refusal() -> Value {
+        json!({"parentUuid": "p", "type": "assistant", "timestamp": at(3),
+        "isApiErrorMessage": true, "error": "rate_limit", "apiError": "usage_limit_reached",
+        "message": {"id": "r", "model": "<synthetic>", "role": "assistant", "content": [
+            {"type": "text", "text": "You've hit your limit \u{b7} resets 6pm"}
+        ]}})
+    }
+
+    fn server_error() -> Value {
+        json!({"parentUuid": "p", "type": "assistant", "timestamp": at(3),
+        "isApiErrorMessage": true, "error": "overloaded", "apiErrorStatus": 529,
+        "message": {"id": "e", "model": "<synthetic>", "role": "assistant", "content": [
+            {"type": "text", "text": "API Error: 529"}
+        ]}})
+    }
+
+    fn system(subtype: &str, content: &str) -> Value {
+        json!({"parentUuid": "p", "type": "system", "subtype": subtype, "content": content})
+    }
+
+    fn queue(operation: &str, content: &str) -> Value {
+        json!({"type": "queue-operation", "operation": operation, "content": content})
+    }
+
+    fn text(rows: &[Value]) -> String {
+        rows.iter().map(|row| format!("{row}\n")).collect()
+    }
+
+    /// A request, and what an hour of work on it writes: 5 MB in many rows, then one row of 3 MB.
+    fn long_turn(asked: &str) -> Vec<Value> {
+        let mut rows = vec![
+            request("Old question."),
+            answer("Old answer."),
+            request(asked),
+        ];
+        for step in 0..80 {
+            let id = format!("step-{step}");
+            rows.push(call(&id, "Bash", json!({"command": "make"})));
+            rows.push(result(&id, &"x".repeat(64 * 1024), json!({"stdout": "x"})));
+        }
+        rows.push(call("last", "Read", json!({"file_path": "/log"})));
+        rows.push(result("last", &"x".repeat(3 * 1024 * 1024), json!({})));
+        rows
+    }
+
+    #[test]
+    fn a_long_turn_still_belongs_to_its_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let end = |last: Value| {
+            let mut rows = long_turn("Build the parser.");
+            rows.push(last);
+            std::fs::write(&path, text(&rows)).unwrap();
+        };
+        for (last, kind) in [
+            (refusal(), FailureKind::UsageLimit),
+            (server_error(), FailureKind::Transient),
+        ] {
+            end(last);
+            assert!(read_completed_turn(ProviderKind::Claude, &path).is_none());
+            let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+            let failure = claude_turn_failure(tail.for_automation().unwrap()).unwrap();
+            assert_eq!(failure.kind, kind);
+        }
+        end(answer("The parser is ready."));
+        for turn in [
+            read_completed_turn(ProviderKind::Claude, &path),
+            poll_completed_turn(ProviderKind::Claude, &path).unwrap(),
+        ] {
+            let turn = turn.unwrap();
+            assert_eq!(turn.user_prompt.as_deref(), Some("Build the parser."));
+            assert_eq!(turn.assistant_response, "The parser is ready.");
+            let prior: Vec<_> = turn.recent_turns.iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(prior, ["Old question.", "Old answer."]);
+        }
+        // None of the 8 MB stays in memory.
+        let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+        assert!(tail.records().len() < 4096, "{}", tail.records());
+    }
+
+    #[test]
+    fn what_the_client_notes_after_a_refusal_does_not_answer_it() {
+        let taken_back = [queue("enqueue", "Later."), queue("remove", "Later.")];
+        let notes = [
+            system("turn_duration", ""),
+            system("informational", "Set to continue at 6pm."),
+        ];
+        for after in [
+            &taken_back[..],
+            &taken_back[..1],
+            &notes[..],
+            &[notes[0].clone(), taken_back[0].clone()][..],
+        ] {
+            let rows = [&[request("Build it."), refusal()], after].concat();
+            let failure = claude_turn_failure(&text(&rows));
+            assert_eq!(
+                failure.map(|f| f.kind),
+                Some(FailureKind::UsageLimit),
+                "{rows:?}"
+            );
+        }
+        for next in [
+            request("Go on."),
+            queue("dequeue", ""),
+            system("informational", "Usage limit reset. Continuing."),
+        ] {
+            let rows = [request("Build it."), refusal(), next];
+            assert_eq!(claude_turn_failure(&text(&rows)), None, "{rows:?}");
+        }
+        // A message that waits goes on after a server error, without a retry.
+        let rows = [
+            request("Build it."),
+            server_error(),
+            queue("enqueue", "Later."),
+        ];
+        assert_eq!(claude_turn_failure(&text(&rows)), None);
+    }
+
+    #[test]
+    fn a_finished_answer_stays_finished_until_something_follows_it() {
+        let finished = |after: &[Value]| {
+            let rows = [&[request("Build it."), answer("Built.")], after].concat();
+            claude_completed_turn(&text(&rows)).is_some()
+        };
+        assert!(finished(&[]));
+        assert!(finished(&[
+            system("turn_duration", ""),
+            queue("enqueue", "Now test it."),
+            queue("remove", "Now test it."),
+            json!({"type": "attachment", "attachment": {"type": "prompt_snapshot"}}),
+        ]));
+        for next in [
+            queue("enqueue", "Now test it."),
+            queue("dequeue", ""),
+            request("Now test it."),
+            system("compact_boundary", "Conversation compacted"),
+            json!({"type": "attachment", "attachment": {"type": "queued_command"}}),
+        ] {
+            assert!(!finished(std::slice::from_ref(&next)), "{next}");
+        }
+        assert!(claude_completed_turn("not json\n").is_none());
+        let torn = format!(
+            "{}{{\"type\":\"user\n",
+            text(&[request("Build it."), answer("Built.")])
+        );
+        assert!(claude_completed_turn(&torn).is_none());
+        let healed = format!("{torn}{}", text(&[answer("Built again.")]));
+        assert!(claude_completed_turn(&healed).is_some());
+    }
+
+    #[test]
+    fn work_that_ended_without_a_notice_of_its_own_is_not_running() {
+        let started = [
+            request("Build it."),
+            call(
+                "c",
+                "Bash",
+                json!({"command": "make", "run_in_background": true}),
+            ),
+            result("c", "started", json!({"backgroundTaskId": "job1"})),
+        ];
+        let running = |after: &[Value]| {
+            let rows = [&started, after, &[answer("Built.")]].concat();
+            claude_completed_turn(&text(&rows))
+                .unwrap()
+                .has_active_background
+        };
+        assert!(running(&[]));
+        let notice = "<task-notification>\n<task-id>job1</task-id>\n<status>completed</status>\n</task-notification>";
+        for end in [
+            request(notice),
+            queue("enqueue", notice),
+            json!({"type": "attachment", "attachment": {"type": "queued_command",
+                "commandMode": "task-notification", "prompt": notice}}),
+            json!({"type": "attachment", "attachment": {"type": "task_status",
+                "taskId": "job1", "status": "completed"}}),
+            result(
+                "s",
+                "stopped",
+                json!({"task_id": "job1", "task_type": "local_bash"}),
+            ),
+        ] {
+            assert!(!running(std::slice::from_ref(&end)), "{end}");
+        }
+        for other in [
+            json!({"type": "attachment", "attachment": {"type": "task_status",
+                "taskId": "job1", "status": "running"}}),
+            result(
+                "s",
+                "stopped",
+                json!({"task_id": "job2", "task_type": "local_bash"}),
+            ),
+        ] {
+            assert!(running(std::slice::from_ref(&other)), "{other}");
+        }
+    }
+
+    /// Rows of every kind that the client writes, in no order that makes sense.
+    pub(crate) fn any_row() -> impl Strategy<Value = String> {
+        let words = || {
+            select(vec![
+                "Build it.",
+                "Now test it.",
+                "Vapor: The check failed. Fix it.",
+                "Vapor follow-up: Finish the tests.",
+                "<command-name>/clear</command-name>",
+                "<task-notification>\n<task-id>job</task-id>\n<status>completed</status>\n</task-notification>",
+                "Usage limit reset. Continuing.",
+                "",
+            ])
+        };
+        let id = || select(vec!["a", "b", "c", ""]);
+        let stop = || {
+            select(vec![
+                Value::Null,
+                json!("tool_use"),
+                json!("end_turn"),
+                json!("stop_sequence"),
+            ])
+        };
+        let block = prop_oneof![
+            words().prop_map(|text| json!({"type": "text", "text": text})),
+            Just(json!({"type": "thinking", "thinking": "Hm."})),
+            (
+                id(),
+                select(vec!["Bash", "AskUserQuestion", "ExitPlanMode"])
+            )
+                .prop_map(
+                    |(id, name)| json!({"type": "tool_use", "id": id, "name": name, "input": {
+                    "run_in_background": true, "questions": [{"question": "Which?"}]}})
+                ),
+        ];
+        let outcome = select(vec![
+            json!("ok"),
+            json!({"backgroundTaskId": "job"}),
+            json!({"answers": {"Which?": "Both"}}),
+            json!({"task_id": "job", "task_type": "local_bash"}),
+        ]);
+        let plain = prop_oneof![
+            4 => words().prop_map(request),
+            6 => (id(), stop(), block).prop_map(|(id, stop, block)| part(id, stop, block)),
+            4 => (id(), words(), outcome).prop_map(|(id, text, outcome)| result(id, text, outcome)),
+            1 => Just(refusal()),
+            1 => Just(server_error()),
+            2 => (
+                select(vec!["turn_duration", "informational", "compact_boundary"]),
+                words(),
+            )
+                .prop_map(|(kind, text)| system(kind, text)),
+            3 => (select(vec!["enqueue", "dequeue", "remove", "popAll"]), words())
+                .prop_map(|(operation, text)| queue(operation, text)),
+            1 => (select(vec!["prompt_snapshot", "queued_command", "date"]), words()).prop_map(
+                |(kind, text)| json!({"type": "attachment",
+                    "attachment": {"type": kind, "prompt": text}})
+            ),
+        ];
+        let marked = (
+            plain,
+            select(vec![
+                "",
+                "",
+                "",
+                "isMeta",
+                "isCompactSummary",
+                "isSidechain",
+            ]),
+            select(vec![None, Some(0), Some(5), Some(9)]),
+        )
+            .prop_map(|(mut row, mark, second)| {
+                if !mark.is_empty() {
+                    row[mark] = json!(true);
+                }
+                match second {
+                    Some(second) => row["timestamp"] = json!(at(second)),
+                    None => row["timestamp"] = Value::Null,
+                }
+                row.to_string()
+            });
+        prop_oneof![
+            12 => marked,
+            1 => select(vec![
+                r#"{"type":"file-history-snapshot","messageId":"m"}"#,
+                r#"{"type":"user""#,
+                r#"{"type":"last-prompt"}"#,
+                "not json",
+                "\u{fffd}",
+                "[7]",
+                "",
+            ])
+            .prop_map(str::to_owned),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn reading_the_kept_rows_again_changes_nothing(
+            rows in prop::collection::vec(any_row(), 0..40)
+        ) {
+            let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            let kept = compact(&text).unwrap_or_default();
+            prop_assert_eq!(compact(&kept).unwrap_or_default(), kept);
+        }
+    }
+}

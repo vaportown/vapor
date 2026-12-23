@@ -83,7 +83,7 @@ async fn press(state: &DaemonState, item: &needs::Need, action: &str) -> crate::
 /// Waits until no session has a mark and the answer to the item is carried out.
 async fn settled(state: &DaemonState) {
     let mut wake = state.home_signal().subscribe();
-    while !all_marked(state).is_empty() {
+    while !all_marked(state, &Item::default()).is_empty() {
         wake.changed().await.unwrap();
     }
     drop(state.ended_with_rex().lock().await);
@@ -177,10 +177,12 @@ async fn reopening_keeps_interrupted_turns_and_questions_visible_without_sending
         native_session_id: Some("conversation two".into()),
         rex_block: Some("b-2".into()),
     };
+    assert!(state.get_task("two").unwrap().facets.contains_key(RETRY));
     state
         .hold_tasks()
         .attach("two", &request, Some(state.host_id()), None, STARTED + 10)
         .unwrap();
+    assert!(!state.get_task("two").unwrap().facets.contains_key(RETRY));
     let report = |activity, detail| {
         let status = PoolEvent::SessionStatus {
             session_id: request.session_id.clone(),
@@ -331,7 +333,7 @@ async fn a_session_that_ended_alone_is_not_offered() {
     look(&state).await;
     assert!(shown(&state).is_empty());
     // The next restart of Rex doesn't bring it up either.
-    assert!(all_marked(&state).is_empty());
+    assert!(all_marked(&state, &Item::default()).is_empty());
 }
 
 #[tokio::test]
@@ -380,4 +382,150 @@ async fn the_item_stays_when_rex_cant_open_the_sessions() {
     assert_eq!(no.1, "Rex isn't running. Open Rex, then try again.");
     look(&state).await;
     assert_eq!(needs::read(&state), [item]);
+}
+
+// [sessions.reopen] A refusal leaves the session available for another try.
+#[tokio::test]
+async fn a_session_that_rex_refuses_to_open_stays_in_the_item() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose_two(&state);
+    let mut refused = Some(reference(
+        &state.get_task("two").unwrap().session_id.unwrap(),
+    ));
+    let (asked, mut opened) = tokio::sync::watch::channel(0);
+    let _rex = fake.serve(groups(), move |ask| {
+        let mut reply = willing(ask)?;
+        if ask["run"] == "open" {
+            asked.send_modify(|opened| *opened += 1);
+            if ask["key"].as_str() == refused.as_deref() {
+                refused = None;
+                // The group has as many tabs as Rex takes.
+                return Some(json!({"no": "too many windows code=conflict status=409"}));
+            }
+            reply["done"]["block"] = json!(format!("b-{}", ask["key"].as_str().unwrap()));
+        }
+        Some(reply)
+    });
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    let item = needs::read(&state).remove(0);
+    assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
+    // The answer holds the lock until it is carried out.
+    opened.wait_for(|opened| *opened == 2).await.unwrap();
+    drop(state.ended_with_rex().lock().await);
+
+    look(&state).await;
+    let item = needs::read(&state).remove(0);
+    assert!(item.text.starts_with("1 session ended with Rex.\n"));
+    assert!(
+        item.text
+            .lines()
+            .nth(1)
+            .is_some_and(|why| why.contains("Rex"))
+    );
+    assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
+    opened.wait_for(|opened| *opened == 3).await.unwrap();
+    drop(state.ended_with_rex().lock().await);
+    look(&state).await;
+    assert!(shown(&state).is_empty());
+    assert_eq!(actions::ended(&state.get_task("two").unwrap()), None);
+}
+
+// [sessions.reopen] A worktree or drive may be gone.
+#[tokio::test]
+async fn a_session_whose_folder_is_gone_says_so_and_stays_as_it_was() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose_two(&state);
+    change(&state, "one", |task| task.cwd = "/no/such/folder".into());
+    let before = state.get_task("one");
+    let rex = serve(&fake);
+    until(&state, Rex::Connected).await;
+    let opened = actions::reopen(&state, "one", "by hand", None).await;
+    let words = "There is no folder /no/such/folder.";
+    assert_eq!(opened.map_err(|no| no.1), Err(words.to_owned()));
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    assert_eq!(state.get_task("one"), before);
+}
+
+// [sessions.reopen] Rex opened the panes, and then no client registered: Rex or the Mac went
+// down once more, or the wrapper couldn't start.
+#[tokio::test]
+async fn a_session_whose_new_pane_never_starts_is_offered_again() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose_two(&state);
+    let rex = serve(&fake);
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    let item = needs::read(&state).remove(0);
+    let mut wake = state.home_signal().subscribe();
+    assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
+    settled(&state).await;
+    let ended = || ["one", "two"].map(|id| actions::ended(&state.get_task(id).unwrap()));
+    assert_eq!(ended(), [None, None]);
+
+    // Nobody waits two real minutes for a wrapper here.
+    tokio::time::pause();
+    while ended().contains(&None) {
+        wake.changed().await.unwrap();
+    }
+    tokio::time::resume();
+    look(&state).await;
+    let words = shown(&state);
+    assert_eq!(words.len(), 1, "nobody hears of the two sessions");
+    assert!(words[0].starts_with("2 sessions ended with Rex"));
+    assert!(words[0].contains("It never started."));
+
+    // Rex brings the pane of a key that it knows, and in these nothing starts any more.
+    let item = needs::read(&state).remove(0);
+    assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
+    settled(&state).await;
+    let asked = rex.lock().unwrap().clone();
+    let keys = opens(&asked).into_iter().map(|open| open["key"].as_str());
+    assert_eq!(keys.collect::<BTreeSet<_>>().len(), 4);
+}
+
+// [sessions.reopen] The daemon restarts before the reply and cannot find the wrapper.
+#[tokio::test]
+async fn a_missing_wrapper_while_finishing_a_start_brings_the_item_back() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose(&state, "one", "b-1", STARTED - 1);
+    let rex = serve(&fake);
+    until(&state, Rex::Connected).await;
+    actions::reopen(&state, "one", "first", None).await.unwrap();
+    change(&state, "one", |task| task.rex_block = None);
+    std::fs::remove_file(state.effective_home_dir().join("vapor")).unwrap();
+    let mut wake = state.home_signal().subscribe();
+    actions::finish_starts(&state);
+    while actions::ended(&state.get_task("one").unwrap()).is_none() {
+        wake.changed().await.unwrap();
+    }
+    look(&state).await;
+    assert!(shown(&state)[0].contains("It never started."));
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+// [sessions.reopen] The person reads the reason where they asked for the session.
+#[tokio::test]
+async fn a_refusal_doesnt_call_a_session_ended_with_rex_that_ended_alone() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    // Something ended its wrapper long ago, and Rex went on.
+    lose(&state, "one", "b-1", STARTED + 1);
+    let _rex = fake.serve(groups(), |ask| {
+        if ask["run"] == "open" {
+            return Some(json!({"no": "too many windows code=conflict status=409"}));
+        }
+        willing(ask)
+    });
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    assert!(shown(&state).is_empty());
+    let no = actions::reopen(&state, "one", "by hand", None).await;
+    assert!(no.unwrap_err().1.contains("tabs"));
+    look(&state).await;
+    assert_eq!(shown(&state), Vec::<String>::new());
 }
