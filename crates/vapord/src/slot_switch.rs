@@ -1181,6 +1181,162 @@ mod tests {
         Box::pin(async { Some("two@example.com".into()) })
     }
 
+    // Give every answer a distinct time so two readings with the same quota
+    // can still be traced back to the client's status at that step.
+    fn read_slot(ledger: &mut PoolLedger, host: &HostId, email: Option<&str>, at: u64) {
+        use crate::agy_login::{CachedLogin, Check, LoginCache, assign_meter};
+        let rows: Vec<_> = ledger.accounts().cloned().collect();
+        let active = crate::probe::antigravity_meter_owner(rows.iter()).unwrap();
+        let login =
+            email.map(|email| serde_json::from_value(serde_json::json!({"email": email})).unwrap());
+        let reading = CachedLogin::new(active, login, None);
+        // Each pass starts without cached status, as after a restart.
+        let cache = LoginCache::default();
+        let check = Check::new(&rows, host, active, cache.generation, reading);
+        let mut account = active.clone();
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: at,
+            ..Default::default()
+        });
+        let mut meters = vec![crate::probe::Observation {
+            account,
+            native: true,
+            identity: None,
+            renewed: false,
+            login: None,
+            summary_windows: None,
+            payer: None,
+            banked: None,
+        }];
+        if let Some(check) = &check {
+            assert!(check.current(ledger, host, &ledger.account_revisions(), &cache));
+            check.apply(ledger, &cache, DaemonState::now_secs());
+        }
+        assign_meter(check.as_ref(), ledger, &mut meters);
+        for meter in meters {
+            ledger
+                .update_account_usage(&meter.account.id, meter.account.usage.unwrap())
+                .unwrap();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SlotAction {
+        Outside(&'static str),
+        Read,
+        NoAddress,
+        Switch(usize),
+    }
+
+    const LOGINS: [(&str, &str); 2] = [
+        ("antigravity:one", "one@example.com"),
+        ("antigravity:two", "two@example.com"),
+    ];
+
+    async fn replay_slot(actions: &[SlotAction]) {
+        use ExclusiveSlotState::{Active, Parked};
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.path().to_owned())
+            .with_host_id(HostId("test-installation".into()));
+        let mut client = LOGINS[0].1;
+        let mut active = client;
+        let mut reports = Vec::new();
+        for (id, email) in LOGINS {
+            let slot = if email == active { Active } else { Parked };
+            let mut row = make_agy(id, email, state.host_id(), slot, 0);
+            row.usage = None;
+            state.ledger().write().await.upsert_account(row);
+        }
+        for &action in actions {
+            match action {
+                SlotAction::Outside(email) => client = email,
+                SlotAction::Read | SlotAction::NoAddress => {
+                    let address = matches!(action, SlotAction::Read).then_some(client);
+                    reports.push(address);
+                    let mut ledger = state.ledger().write().await;
+                    read_slot(&mut ledger, state.host_id(), address, reports.len() as u64);
+                    if address.is_some() && LOGINS.iter().any(|&(_, email)| email == client) {
+                        active = client;
+                    }
+                }
+                SlotAction::Switch(index) => {
+                    let (id, target) = LOGINS[index];
+                    let driver = Arc::new(FakeDriver::default());
+                    let observer = driver.clone();
+                    let result = state
+                        .switch_exclusive_slot_with(
+                            &AccountId(id.into()),
+                            true,
+                            driver.clone(),
+                            || Box::new(DummyBrowser::Online),
+                            Arc::new(move || {
+                                let email = if observer.sign_ins.load(Ordering::Relaxed) == 0 {
+                                    client
+                                } else {
+                                    target
+                                };
+                                Box::pin(async move { Some(email.to_owned()) }) as Email
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(result.switched, "{:?}", result.reason);
+                    let changes = usize::from(client != target);
+                    assert_eq!(driver.sign_outs.load(Ordering::Relaxed), changes);
+                    assert_eq!(driver.sign_ins.load(Ordering::Relaxed), changes);
+                    active = target;
+                    client = target;
+                }
+            }
+            let ledger = state.ledger().read().await;
+            ledger.verify_invariants().unwrap();
+            assert_eq!(ledger.accounts().count(), LOGINS.len());
+            for (id, email) in LOGINS {
+                let row = ledger.get_account(&AccountId(id.into())).unwrap();
+                let slot = slot_meta(row);
+                assert_eq!(slot.email.as_deref(), Some(email));
+                assert_eq!(slot.state, if email == active { Active } else { Parked });
+                let last = reports.iter().rposition(|&address| address == Some(email));
+                assert_eq!(
+                    row.usage.as_ref().map(|usage| usage.observed_at_secs),
+                    last.map(|index| index as u64 + 1),
+                    "{id} after {action:?}, reports {reports:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_order_keeps_one_active_login_and_each_reading_with_its_account() {
+        use SlotAction::{NoAddress, Outside, Read, Switch};
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+        let action = proptest::sample::select(vec![
+            Outside(LOGINS[0].1),
+            Outside(LOGINS[1].1),
+            Outside("sam@example.com"),
+            Read,
+            NoAddress,
+            Switch(0),
+            Switch(1),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        TestRunner::new(Config {
+            cases: 64,
+            rng_seed: RngSeed::Fixed(0x51_07),
+            failure_persistence: None,
+            ..Config::default()
+        })
+        .run(&proptest::collection::vec(action, 1..=32), |actions| {
+            runtime.block_on(replay_slot(&actions));
+            Ok(())
+        })
+        .unwrap();
+    }
+
     // These tests exercise the browser path. The client gives no answer
     // before sign-out, then reports what happened during sign-in.
     fn after_sign_in(verify: impl Fn() -> Email + Send + Sync) -> Arc<impl Fn() -> Email> {
