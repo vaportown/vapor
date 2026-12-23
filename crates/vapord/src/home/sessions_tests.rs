@@ -666,6 +666,20 @@ fn the_chapters_of_a_closed_session_can_be_read() {
 }
 
 #[test]
+fn search_can_read_an_old_conversation_without_offering_to_reopen_it() {
+    let book = Book::new();
+    let mut old = task("pager");
+    old.state = TaskState::Exited;
+    old.prompt.clear();
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Rebuild index", None);
+
+    assert_eq!(search(&book.state, "rebuild").0[0].id, old.id);
+    assert!(matching(&book.state, "", false).0.is_empty());
+    assert_eq!(open_at(&book.state, None, old.updated_at_secs).4, 0);
+}
+
+#[test]
 fn closed_sessions_are_found_by_title_and_chapter() {
     let book = Book::new();
     let add = |id: &str, title: &str, talk: u32, at: Secs, doing: TaskState| {
