@@ -467,8 +467,6 @@ pub struct ListQuery {
     /// Resolved records too, newest first.
     pub all: bool,
     pub session: Option<String>,
-    /// Only what counts as needing the person, so that reports never push it off the list.
-    pub needs_person: bool,
     pub limit: usize,
 }
 
@@ -725,9 +723,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut clauses = vec![LEADS_SOMEWHERE.to_owned()];
         let mut params = Vec::new();
-        if query.needs_person {
-            clauses.push(NEEDS_PERSON.to_owned());
-        } else if !query.all {
+        if !query.all {
             clauses.push("state <> 'resolved'".to_owned());
         }
         if let Some(session) = &query.session {
@@ -751,20 +747,40 @@ impl VaporStore {
             .collect()
     }
 
-    /// The needs-you count every surface shows: unresolved needs-you records that are
-    /// not passive, snoozed or not. The one query for it.
-    pub fn needs_you_count(&self) -> Result<u64, String> {
+    // The queue, its count, and the last postponed request all cover the same records.
+    fn needs_you_rows(&self, columns: &str) -> Result<Vec<SqlRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                &format!(
-                    "SELECT COUNT(*) FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
-                ),
-                &[],
-            )?
+        guard.conn.query(
+            &format!(
+                "SELECT {columns} FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
+            ),
+            &[],
+        )
+    }
+
+    /// Read the whole queue in one snapshot. A limit before the screen orders it
+    /// would hide the requests that have waited longest.
+    pub fn needs_you(&self) -> Result<Vec<NotificationRow>, String> {
+        self.needs_you_rows(COLUMNS)?
+            .into_iter()
+            .map(|row| decode(&row))
+            .collect()
+    }
+
+    /// Count open requests, including those the person postponed.
+    pub fn needs_you_count(&self) -> Result<u64, String> {
+        Ok(self
+            .needs_you_rows("COUNT(*)")?
             .first()
             .map_or(0, |row| row.get_u64(0)))
+    }
+
+    /// The latest time a person put off a request until.
+    pub fn last_snooze(&self) -> Result<Option<Timestamp>, String> {
+        Ok(self
+            .needs_you_rows("MAX(snoozed_until)")?
+            .first()
+            .and_then(|row| opt_ms(row, 0)))
     }
 
     /// Whether this session still has an unresolved request for the person.
@@ -1312,19 +1328,21 @@ mod tests {
             })
             .unwrap();
         assert_eq!(listed.len(), 4);
-        // Reports never push a question off the person's list, however short it is.
+        // A newer report stays off the person's list.
         let mut later = asked("s1");
         (later.kind, later.need, later.request) = (Kind::Report, None, None);
         db.open_notification(w(t(2), None), "ntf_5", "k/5", later)
             .unwrap()
             .unwrap();
-        let needs = db.notifications(&ListQuery {
-            needs_person: true,
-            limit: 2,
-            ..ListQuery::default()
-        });
-        let ids: Vec<_> = needs.unwrap().into_iter().map(|row| row.id).collect();
+        let mut ids: Vec<_> = db
+            .needs_you()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
         assert_eq!(ids, ["ntf_1", "ntf_4"]);
+        assert_eq!(db.last_snooze().unwrap(), Some(t(100)));
         db.notification_step(w(t(3), None), "ntf_1", &Step::Resolve(Reason::Cleared))
             .unwrap()
             .unwrap();
@@ -1451,9 +1469,8 @@ mod tests {
         };
         // In the count, the person's list, the list of what is open, and the list of everything.
         let seen = || {
-            let listed = |needs_person, all| {
+            let listed = |all| {
                 let query = ListQuery {
-                    needs_person,
                     all,
                     limit: 50,
                     ..ListQuery::default()
@@ -1461,8 +1478,12 @@ mod tests {
                 db.notifications(&query).unwrap().len()
             };
             let count = db.needs_you_count().unwrap() as usize;
-            let open = listed(false, false);
-            [count, listed(true, false), open, listed(false, true)]
+            [
+                count,
+                db.needs_you().unwrap().len(),
+                listed(false),
+                listed(true),
+            ]
         };
         open("ntf_file", "files.screen/f1", &held);
         assert_eq!(seen(), [0; 4]);

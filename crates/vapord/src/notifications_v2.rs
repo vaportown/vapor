@@ -1005,6 +1005,46 @@ mod tests {
             .unwrap()
     }
 
+    // [queue.next] A full page of newer questions used to hide the oldest one.
+    #[tokio::test]
+    async fn the_queue_keeps_every_question_in_order_past_a_thousand() {
+        let (state, id) = adopted("s1").await;
+        let task = state.get_task(&id).unwrap();
+        let db = state.vapor_store().unwrap();
+        let question = detected(&task, Need::Question, "Continue?");
+        let question_id = |n: usize| format!("ntf_{}_{n:04}", n % 2);
+        for n in (0..1002).rev() {
+            let id = question_id(n);
+            // Two at the same instant, inserted in reverse ID order.
+            let w = Write {
+                now: Timestamp::from_millis(n as u64 / 2),
+                ..write(&state, None, PERSON, Trust::Internal)
+            };
+            db.open_notification(w, &id, &id, question.clone())
+                .unwrap()
+                .unwrap();
+        }
+        for first in 0..=2 {
+            if first > 0 {
+                let w = write(&state, None, PERSON, Trust::Internal);
+                db.notification_step(
+                    w,
+                    &question_id(first - 1),
+                    &Step::Resolve(Reason::Withdrawn),
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            }
+            let queue = needs::read(&state);
+            assert_eq!(queue.len(), 1002 - first);
+            assert_eq!(queue.len() as u64, db.needs_you_count().unwrap());
+            for (n, need) in queue.iter().enumerate() {
+                assert_eq!(need.id, question_id(first + n));
+            }
+        }
+    }
+
     // The wrapper reports a permission prompt: the record is there when the report
     // call returns, before any later report, and the session's v1 attention is as it
     // always was. The person answers in the terminal: the record resolves as cleared.
