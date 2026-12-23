@@ -2246,9 +2246,9 @@ mod tests {
                 (5_000, Event::bytes(b"\x1b[B")),
                 (6_000, Event::bytes(b"\r")),
             ];
-            play(events, until).shown.contains("3 more need you")
+            play(events, until).shown.contains("NEEDS YOU · 4")
         };
-        // Enter leaves two more at once. No reply comes, and no further key.
+        // Enter leaves three at once. No reply comes, and no further key.
         assert_eq!(
             [5_999, 6_001, 15_999, 16_001].map(shown),
             [true, false, false, true]

@@ -6,9 +6,9 @@
 use vapor_core::codes::codes;
 use vapor_proto::home::{
     Answer, Change, Changed, Changing, Chapter, Choice, Client, Cost, Curve, Effort, FIVE_HOURS,
-    Family, Group, Home, Live, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model,
-    ModelRow, Need, NeedKind, Now, Outlook, Place, PullState, Recent, Reply, Rex, Role, Room, Secs,
-    Session, SessionState, Target, Window,
+    Family, Group, Home, Live, LogKind, LogLine, Login, LoginState, Mission, MissionFuel,
+    MissionState, Model, ModelRow, Need, NeedKind, Now, Outlook, Place, PullState, Recent, Reply,
+    Rex, Role, Room, Secs, Session, SessionState, Target, Window,
 };
 use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
@@ -24,7 +24,8 @@ const fn on(day: Secs, hour: Secs) -> Secs {
     MIDNIGHT + day * DAY + hour * HOUR
 }
 
-/// Everything at once: four questions, twelve sessions, five missions, and eight logins.
+/// Everything at once: four questions, twelve sessions, five missions beside two archived ones,
+/// and eight logins.
 pub fn busy() -> Home {
     let (sessions, chapters) = sessions();
     let missions = missions();
@@ -245,6 +246,14 @@ pub fn rough() -> Home {
         let until = Some(NOW + 40 * MINUTE);
         session.state = SessionState::WaitingForUsage { until };
     }
+    // Two missions with long titles, and one that nobody counted yet.
+    home.missions[0].title = "整理所有翻译文件 🚀 and keep them together with the pages, the \
+                              letters, and the pictures that people see"
+        .into();
+    home.missions[1].title = "Move billing, invoices, and refunds to a service of their own \
+                              without a minute of rest for anybody who pays"
+        .into();
+    home.missions[4].fuel = None;
     home.groups[0].name = "customer-export-and-nightly-reports-for-every-region".into();
     home.groups[1].name = "開発".into();
     home
@@ -622,6 +631,7 @@ fn needs() -> Vec<Need> {
                 detail: None,
                 held: None,
                 care: false,
+                failed: false,
                 reply,
                 since: session.updated,
                 until: None,
@@ -639,6 +649,7 @@ fn missions() -> Vec<Mission> {
             "One worker is fixing two screen tests.",
             4,
             2,
+            ("/src/api", "api", 412, 1_940),
         ),
         (
             "Move billing to its own service",
@@ -646,6 +657,7 @@ fn missions() -> Vec<Mission> {
             "The tables are copied. Reads move next.",
             11,
             1,
+            ("/src/api", "api", 118, 118),
         ),
         (
             "Answer new issues each morning",
@@ -653,6 +665,7 @@ fn missions() -> Vec<Mission> {
             "Six answered today, none left.",
             380,
             0,
+            ("/src/site", "sit", 46, 610),
         ),
         (
             "Update the packages every week",
@@ -660,6 +673,7 @@ fn missions() -> Vec<Mission> {
             "Eleven updates merged on Monday.",
             4_300,
             0,
+            ("/src/vapor", "vap", 276, 2_310),
         ),
         (
             "Translate the help pages",
@@ -669,25 +683,45 @@ fn missions() -> Vec<Mission> {
             "Spanish is done. French waits for usage.",
             95,
             1,
+            ("/src/site", "sit", 64, 64),
+        ),
+        (
+            "Write the upgrade guide",
+            MissionState::Archived,
+            "The guide is online.",
+            9 * 24 * 60,
+            0,
+            ("/src/site", "sit", 0, 340),
+        ),
+        (
+            "Remove the old login page",
+            MissionState::Archived,
+            "The page and its tests are gone.",
+            30 * 24 * 60,
+            0,
+            ("/src/api", "api", 0, 75),
         ),
     ];
-    rows.into_iter()
+    let mut missions: Vec<_> = rows
+        .into_iter()
         .enumerate()
-        .map(|(i, (title, state, status, minutes, workers))| {
+        .map(|(i, (title, state, status, minutes, workers, costs))| {
             let updated = NOW - minutes * MINUTE;
+            let (folder, code, week, all) = costs;
+            let archived = state == MissionState::Archived;
             Mission {
                 id: format!("m{i}"),
                 title: title.into(),
                 brief: format!("{title}. Ask before you change anything that customers see."),
-                folder: "/src/api".into(),
+                folder: folder.into(),
                 state,
                 status: status.into(),
-                next_check: Some(if state == MissionState::Resting {
-                    on(1, 9)
-                } else {
-                    NOW + 20 * MINUTE
-                }),
-                chat: Some(format!("m{i}-chat")),
+                next_check: match state {
+                    MissionState::Archived => None,
+                    MissionState::Resting => Some(on(1, 9)),
+                    _ => Some(NOW + 20 * MINUTE),
+                },
+                chat: (!archived).then(|| format!("m{i}-chat")),
                 workers: (0..workers).map(|w| format!("m{i}-w{w}")).collect(),
                 waiting: Vec::new(),
                 log: if i == 1 {
@@ -700,14 +734,25 @@ fn missions() -> Vec<Mission> {
                     ]
                 },
                 updated,
-                code: String::new(),
-                fuel: None,
+                code: code.into(),
+                fuel: Some(MissionFuel {
+                    week,
+                    all,
+                    ..MissionFuel::default()
+                }),
                 limit: None,
                 models: Vec::new(),
                 every: None,
             }
         })
-        .collect()
+        .collect();
+    missions[1].models = vec![Family::Opus, Family::Sol];
+    missions[2].every = Some(DAY);
+    // This one is close to its limit.
+    let packages = &mut missions[3];
+    (packages.every, packages.limit) = (Some(7 * DAY), Some(300));
+    packages.next_check = Some(on(4, 9));
+    missions
 }
 
 fn entry(at: Secs, kind: LogKind, by: &str, text: &str) -> LogLine {
@@ -1048,7 +1093,9 @@ mod tests {
         let working = own.iter().filter(|s| s.state.counts_as_working()).count();
         assert_eq!((working, own.len() - working), (9, 3));
         assert_eq!(home.needs.len(), 4);
-        assert_eq!(home.missions.len(), 5);
+        let archived = |m: &&Mission| m.state == MissionState::Archived;
+        let archived = home.missions.iter().filter(archived).count();
+        assert_eq!((home.missions.len() - archived, archived), (5, 2));
         for need in &home.needs {
             assert!(home.session(need.session.as_ref().unwrap()).is_some());
         }
