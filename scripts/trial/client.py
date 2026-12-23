@@ -588,9 +588,11 @@ class Client:
         rule = "─" * w
         lines = []
         for who, text in self.said:
-            mark = {"claude": ("❯ ", "⏺ "), "codex": ("› ", "• "), "agy": ("> ", "● ")}[NAME][who != "user"]
-            for i, part in enumerate(sum((textwrap.wrap(t, max(10, w - 4)) or [""] for t in text.split("\n")), [])):
-                lines.append((mark if i == 0 else "  ") + part)
+            mark = "  ⎿  " if who == "note" else {"claude": ("❯ ", "⏺ "), "codex": ("› ", "• "), "agy": ("> ", "● ")}[NAME][who != "user"]
+            if who == "note" and lines:
+                lines.pop()  # It stands right under what it is about.
+            for i, part in enumerate(sum((textwrap.wrap(t, max(10, w - 2 - len(mark))) or [""] for t in text.split("\n")), [])):
+                lines.append((mark if i == 0 else " " * len(mark)) + part)
             lines.append("")
         secs = int(time.time() - self.since)
         if self.menu:
@@ -643,13 +645,17 @@ class Client:
             clock = f"{at:%b} {at.day} at {clock}"
         if NAME == "claude":
             if self.pointer < 0:
-                return ["─" * w, "❯ " + self.typed, "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}", f"    Continuing automatically at {clock} · Esc to cancel"]
+                unasked = [f"∷ Usage limit reached · set to continue automatically at {clock}", ""] if "hit your" in self.said[-1][1] else []
+                return unasked + ["─" * w, "❯ " + self.typed, "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
+                                  f"    Continuing automatically at {clock} · esc to cancel · /usage-credits to continue now"]
             rows = ["Stop and wait for limit to reset", f"Wait here, then continue automatically at {clock}", "Switch to usage credits"]
-            return [" You've hit your limit for this model.", ""] + [f" {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
-                "", " Enter to confirm · Esc to cancel"]
+            return ["▔" * w, "  What do you want to do?", ""] + [f"  {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
+                "", "  enter to confirm · esc to cancel"]
         if NAME == "codex":
-            return [f"■ You’ve hit your usage limit. Try again at {at.strftime('%I:%M %p').lstrip('0')}.", "", "› " + (self.typed or "Ask Codex to do anything"), "",
-                    "  GPT-6.2-Astra high · ~/work", "  ← for agents · ? for shortcuts"]
+            day = f"{at:%b} {at.day}{'th' if 10 < at.day < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(at.day % 10, 'th')}, {at.year} " if self.limited - time.time() > 43200 else ""
+            return textwrap.wrap("■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at "
+                                 f"{day}{at.strftime('%I:%M %p').lstrip('0')}.", max(20, w - 1)) + [
+                "", "› " + (self.typed or "Ask Codex to do anything"), "", "  GPT-6.2-Astra high · ~/work", "  ← for agents · ? for shortcuts"]
         left = max(0, int(self.limited - time.time()))
         return textwrap.wrap("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "
                              f"Resets in {left // 3600}h{left // 60 % 60}m{left % 60}s.", max(20, w - 1)) + [
@@ -689,16 +695,23 @@ class Client:
         self.write("user", prompt)
         # Somebody may have signed in or claimed a reset since this client came up.
         login = read(f"{CFG}/trial.json", {})
-        full = [login[key + "_resets"] for key in ("five", "week") if login.get(key, 0) >= 100 and login.get(key + "_resets", 0) > time.time()]
+        full = [(login[key + "_resets"], key) for key in ("five", "week") if login.get(key, 0) >= 100 and login.get(key + "_resets", 0) > time.time()]
         if full:
-            return self.refuse(max(full))
+            return self.refuse(*max(full))
         plans = read(f"{X}/plan.json", {})
         self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
         self.next()
 
-    def refuse(self, until):
+    def refuse(self, until, key):
+        """The login is used up. Claude Code waits by itself for a reset within 90 minutes, and it asks when the reset is days away.
+        Nobody has recorded what it does in between."""
         self.limited, self.pointer = until, 0
-        self.write("assistant", "You've hit your usage limit.", limit=True)
+        words = "You've hit your usage limit."
+        if NAME == "claude":
+            self.pointer = 0 if until - time.time() > 5 * 3600 else -1
+            words = f"You've hit your {'weekly' if key == 'week' else '5-hour'} limit · resets {claude_words(until)} (UTC)"
+            self.said.append(("note", words))
+        self.write("assistant", words, limit=True)
         self.go("limit")
 
     def next(self):
@@ -738,7 +751,7 @@ class Client:
             # From now on, the login's own numbers say so, too.
             LOGIN.update({key: 100, **({key + "_resets": -int(-(time.time() + more[1]) // 60) * 60} if more[1:] else {})})
             json.dump(LOGIN, open(f"{CFG}/trial.json", "w"))
-            self.refuse(LOGIN[key + "_resets"])
+            self.refuse(LOGIN[key + "_resets"], key)
         elif what == "end":
             self.code = more[0] if more else 0
         elif what == "wait":
@@ -827,6 +840,8 @@ class Client:
                 self.pointer = (self.pointer + (1 if k == "down" else -1)) % 3
             elif k == "enter" and self.pointer == 1:
                 self.pointer = -1
+                self.said += [("user", "/rate-limit-options"), ("note", "Claude Code will continue automatically when the limit resets. "
+                                                                        "Keep this session open; it may still pause for permission prompts.")]
             elif k in ("enter", "esc"):
                 self.steps = []
                 self.next()
@@ -941,7 +956,8 @@ class Client:
                 self.tell()
                 self.draw()
                 wait = 1 - time.time() % 1
-                until = self.limited if self.limited and self.pointer < 0 else self.until
+                # Claude Code goes on by itself a little more than a minute after the reset.
+                until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
                 if until:
                     wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
@@ -968,8 +984,8 @@ class Client:
                     self.next()
                 if self.until and time.time() >= self.until and self.state == "work":
                     self.next()
-                if self.limited and self.pointer < 0 and time.time() >= self.limited:
-                    note("goes on by itself")  # Claude Code offers that, and Vapor chooses it when no login has room.
+                if self.limited and self.pointer < 0 and time.time() >= self.limited + 71:
+                    note("goes on by itself")
                     self.next()
         finally:
             os.unlink(door)
@@ -986,7 +1002,7 @@ class Client:
                 if NAME == "claude" and r.get("type") in ("user", "assistant"):
                     c = r["message"]["content"]
                     words = c if isinstance(c, str) else c[0].get("text", "")
-                    self.said += [("user" if r["type"] == "user" else "agent", words)] if words else []
+                    self.said += [("note" if r.get("isApiErrorMessage") else "user" if r["type"] == "user" else "agent", words)] if words else []
                 elif p.get("type") in ("user_message", "agent_message"):
                     self.said.append(("user" if p["type"] == "user_message" else "agent", p["message"]))
                 elif NAME == "agy":

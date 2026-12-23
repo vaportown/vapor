@@ -16,6 +16,10 @@ def closed(home):
         home.login(client)
     home.begin()
     me = home.screen()
+
+    def count():
+        found = re.search(r"(\d+) closed", me.text())
+        return int(found[1]) if found else 0
     for client, (model, effort) in models.items():
         title = f"Tidy the {client} notes"
         home.start_session(title, model, effort)
@@ -26,7 +30,8 @@ def closed(home):
         home.app.type("/exit")
         home.app.key("enter")
         me.misses("1 done")
-        me.tap("1 closed")
+        listed = until(count, "the screen doesn't count the closed session")
+        me.tap(f"{listed} closed")
         me.sees("Find in titles", title)
         me.picture(f"closed-{client}")
         home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”", finding=70)
@@ -35,8 +40,10 @@ def closed(home):
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")
         home.front(title, "Done.", picture=f"again-{client}")
         home.check(choice(again["args"]) == choice(first["args"]), f"it had {choice(first['args'])} and has {choice(again['args'])}", finding=66 if client == "claude" else None)
-        home.check(comes(lambda: "0 closed" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it", finding=74)
-        if "0 closed" in me.text():
+        me.misses(f"{listed} closed")
+        if listed == 1:
+            home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it", finding=74)
+        if "Find in titles" in me.text():
             me.key("esc")
         me.sees("1 done")
         home.app.close(*home.app.front_tab())

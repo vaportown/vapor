@@ -36,7 +36,7 @@ def from_brief_to_archive(home):
     me.picture("after-its-worker")
     me.size(156, 60)
     me.tap("1 mission active")
-    me.tap("Keep the suite green")
+    me.tap("Keep the suite green", cols=52)  # The preview beside the list has the title, too.
     me.sees("Open", "Pause", "Archive")
     me.picture("opened")
     home.check("Claude ana" in me.text() and "Codex ana" in me.text(), "the usage goes away although there is room for it", finding=58)
