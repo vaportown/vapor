@@ -217,7 +217,7 @@ impl FailureReader {
         }
         let failure = parse_provider_failure(self.provider, tail)?;
         if self.provider == ProviderKind::Antigravity
-            && failure.kind == FailureKind::SignInExpired
+            && failure.kind.login_blocked()
             && !tail.ends_with('\n')
         {
             return None;
