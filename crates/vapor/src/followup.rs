@@ -22,15 +22,13 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::swap::health::RecoveryWatch;
 use vapor_core::followup::{
     FollowupContext, FollowupTurn, FollowupVerdict, followup_prompt, format_followup_line,
     is_vapor_automated_prompt,
 };
 use vapor_proto::{ProviderKind, PublicTurn};
 use vapor_providers::completed_turn::CompletedTurn;
-use vapor_providers::judge::{FollowupReviewResult, ReviewFailure};
-use vapor_store::local_health::{RecoveryKind, RecoveryOutcome};
+use vapor_providers::judge::FollowupReviewResult;
 
 use crate::autopilot::{Observed, Pace, TermModes};
 use crate::session_approval::Policy;
@@ -183,7 +181,6 @@ struct PendingPaste {
 
 /// State machine driving automatic response follow-ups inside the PTY wrapper loop.
 pub(crate) struct AutoFollowup {
-    pub(crate) watch: RecoveryWatch,
     enabled: bool,
     max_consecutive: u8,
     pace: Pace,
@@ -229,7 +226,6 @@ impl AutoFollowup {
         let person_quiet_ms = settle_ms.saturating_add(settle_ms / 2).min(3_000);
         let min_gap_ms = settle_ms.saturating_mul(2).min(5_000);
         Self {
-            watch: RecoveryWatch::default(),
             enabled: enabled && max_consecutive > 0,
             max_consecutive,
             pace,
@@ -320,7 +316,6 @@ impl AutoFollowup {
         // The original prompt can fail before the next supervision tick. Anchor
         // intervention to the selection that actually admitted this replacement.
         self.last_selection_generation = Some(selection_generation);
-        self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
         self.recap = None;
         self.review_evidence = None;
         self.retry = None;
@@ -361,7 +356,6 @@ impl AutoFollowup {
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
-        self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
         self.recap = None;
         self.review_evidence = None;
         self.retry = None;
@@ -377,7 +371,6 @@ impl AutoFollowup {
     /// Release the composer after an interrupted write or an unconfirmed submission.
     /// The consecutive attempt remains charged and the turn ID stays marked evaluated.
     pub(crate) fn withheld(&mut self) {
-        self.watch.note(RecoveryOutcome::Withheld, Instant::now());
         self.pending_paste = None;
         self.idle_since = None;
         self.next_check = None;
@@ -402,11 +395,6 @@ impl AutoFollowup {
         });
     }
 
-    fn retire_review(&mut self) {
-        self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
-        self.clear_review();
-    }
-
     fn clear_review(&mut self) {
         self.review_evidence = None;
         if let Some(pending) = self.pending_judge.take() {
@@ -423,12 +411,11 @@ impl AutoFollowup {
 
     /// A lost review is not a verdict. Allow one retry after a full recheck
     /// interval. The next attempt must read the same turn from the transcript.
-    fn review_failed(&mut self, now: Instant, outcome: RecoveryOutcome) {
+    fn review_failed(&mut self, now: Instant) {
         let due = now + self.pace.idle_recheck;
         self.next_check = Some(due);
         let pending = self.pending_judge.as_ref().expect("review in flight");
         if self.retry.is_some() || pending.turn_id.starts_with("screen:") {
-            self.watch.note(outcome, now);
             self.clear_review();
         } else {
             self.retry = self
@@ -502,7 +489,7 @@ impl AutoFollowup {
         }
 
         if person_intervened {
-            self.retire_review();
+            self.clear_review();
             if self.human_typed_idle {
                 self.turn_seen = false;
             }
@@ -521,7 +508,6 @@ impl AutoFollowup {
         }) = &mut self.pending_paste
             && until.is_some_and(|deadline| seen.now >= deadline)
         {
-            self.watch.overdue(seen.now);
             *until = None;
         }
 
@@ -531,15 +517,12 @@ impl AutoFollowup {
             self.idle_since = None;
             self.next_check = None;
             if self.pending_judge.is_some() || self.retry.is_some() {
-                self.retire_review();
+                self.clear_review();
             }
             if let Some(paste) = self.pending_paste.take() {
                 if matches!(paste.step, PasteStep::Started { .. }) {
                     // Our submitted follow-up started a new turn.
-                    self.watch.note(RecoveryOutcome::Started, seen.now);
                     self.human_typed_idle = false;
-                } else {
-                    self.watch.note(RecoveryOutcome::Withdrawn, seen.now);
                 }
             } else if self.human_typed_idle {
                 // A person-started turn resets the consecutive follow-up streak.
@@ -598,7 +581,6 @@ impl AutoFollowup {
                     // submitted line in a fresh transcript can prove it.
                     // Neither a blank editor nor a changed footer can.
                     if !still_valid || (!seen.clear_to_submit && !seen.working) {
-                        self.watch.note(RecoveryOutcome::Withdrawn, seen.now);
                         self.withheld();
                         return FollowupAction::Nothing;
                     }
@@ -628,7 +610,6 @@ impl AutoFollowup {
                             self.turn_seen = true;
                             self.idle_since = None;
                             self.next_check = None;
-                            self.watch.note(RecoveryOutcome::Started, seen.now);
                             self.pending_paste = None;
                         }
                     }
@@ -645,14 +626,13 @@ impl AutoFollowup {
                 || selection_generation != pending.selection_generation
                 || (screen_settled && (!seen.at_empty_prompt || !seen.clear_to_submit))
             {
-                self.retire_review();
+                self.clear_review();
                 return FollowupAction::Nothing;
             }
             if seen.now >= pending.deadline {
                 if pending.ready.is_none() {
-                    self.review_failed(seen.now, RecoveryOutcome::TimedOut);
+                    self.review_failed(seen.now);
                 } else {
-                    self.watch.note(RecoveryOutcome::Unconfirmed, seen.now);
                     self.clear_review();
                 }
                 return FollowupAction::Nothing;
@@ -663,13 +643,8 @@ impl AutoFollowup {
             if pending.ready.is_none() {
                 match pending.rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => return FollowupAction::Nothing,
-                    Ok(Err(ReviewFailure::Deadline(_))) => {
-                        self.review_failed(seen.now, RecoveryOutcome::TimedOut);
-                        return FollowupAction::Nothing;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected)
-                    | Ok(Err(ReviewFailure::Unavailable(_))) => {
-                        self.review_failed(seen.now, RecoveryOutcome::Unavailable);
+                    Err(mpsc::TryRecvError::Disconnected) | Ok(Err(_)) => {
+                        self.review_failed(seen.now);
                         return FollowupAction::Nothing;
                     }
                     Ok(Ok((verdict, _))) => {
@@ -698,7 +673,7 @@ impl AutoFollowup {
                     }
                 }
                 _ => {
-                    self.retire_review();
+                    self.clear_review();
                     return FollowupAction::Nothing;
                 }
             };
@@ -706,26 +681,18 @@ impl AutoFollowup {
             self.clear_review();
             self.next_check = Some(seen.now + self.pace.idle_recheck);
             let prompt = match verdict {
-                FollowupVerdict::Done { .. } => {
-                    self.watch.note(RecoveryOutcome::Done, seen.now);
-                    return FollowupAction::Nothing;
-                }
-                FollowupVerdict::NeedsPerson { .. } => {
-                    self.watch.note(RecoveryOutcome::NeedsPerson, seen.now);
+                FollowupVerdict::Done { .. } | FollowupVerdict::NeedsPerson { .. } => {
                     return FollowupAction::Nothing;
                 }
                 FollowupVerdict::Followup { prompt, .. } => prompt,
             };
             if check_floor(&prompt).is_some() {
-                self.watch.note(RecoveryOutcome::Withheld, seen.now);
                 return FollowupAction::Nothing;
             }
             let Ok(line) = format_followup_line(&prompt) else {
-                self.watch.note(RecoveryOutcome::Withheld, seen.now);
                 return FollowupAction::Nothing;
             };
             let Ok(bytes) = modes.typed_text(&line) else {
-                self.watch.note(RecoveryOutcome::Withheld, seen.now);
                 return FollowupAction::Nothing;
             };
             self.consecutive = self.consecutive.saturating_add(1);
@@ -747,11 +714,10 @@ impl AutoFollowup {
         // Do not resurrect a review after a dialog or a long sleep.
         if let Some((_, due)) = self.retry.as_ref() {
             if blocked || (screen_settled && (!seen.at_empty_prompt || !seen.clear_to_submit)) {
-                self.retire_review();
+                self.clear_review();
                 return FollowupAction::Nothing;
             }
             if seen.now >= *due + self.pace.idle_recheck.max(self.pace.answer_grace * 3) {
-                self.watch.note(RecoveryOutcome::Unavailable, seen.now);
                 self.clear_review();
                 return FollowupAction::Nothing;
             }
@@ -799,7 +765,7 @@ impl AutoFollowup {
                 || turn.from_screen_tail
                 || self.review_evidence != Some(turn.evidence()))
         {
-            self.retire_review();
+            self.clear_review();
             return FollowupAction::Nothing;
         }
         if turn.has_active_background {
@@ -829,14 +795,7 @@ impl AutoFollowup {
             self.consecutive = 0;
         }
 
-        let kind = if self.recap.is_some() {
-            RecoveryKind::RecapReview
-        } else {
-            RecoveryKind::Followup
-        };
         if self.consecutive >= self.max_consecutive {
-            self.watch.begin(kind, seen.now);
-            self.watch.note(RecoveryOutcome::Capped, seen.now);
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         }
@@ -867,7 +826,7 @@ impl AutoFollowup {
             .as_deref()
             .is_some_and(|p| p.trim_start().starts_with("Vapor:"))
         {
-            self.retire_review();
+            self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         }
@@ -884,8 +843,6 @@ impl AutoFollowup {
                     && !source.has_active_background
                     && !self.is_evaluated(&source.id)
             }) else {
-                self.watch.begin(kind, seen.now);
-                self.watch.note(RecoveryOutcome::Withheld, seen.now);
                 self.recap = None;
                 self.remember_evaluated(turn.id);
                 return FollowupAction::Nothing;
@@ -918,8 +875,6 @@ impl AutoFollowup {
         // An explicit, unanswered form outranks any interpretation of
         // the final text. Keep this a local observation. The client owns it.
         if turn.has_pending_question {
-            self.watch.begin(kind, seen.now);
-            self.watch.note(RecoveryOutcome::NeedsPerson, seen.now);
             self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
@@ -944,17 +899,10 @@ impl AutoFollowup {
             auto_followups_so_far: self.consecutive,
             max_auto_followups: self.max_consecutive,
         }) else {
-            self.watch.begin(kind, seen.now);
-            self.watch.note(RecoveryOutcome::AnswersTooLong, seen.now);
             self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         };
-        if self.retry.is_some() {
-            self.watch.note(RecoveryOutcome::Retrying, seen.now);
-        } else {
-            self.watch.begin(kind, seen.now);
-        }
         self.review_evidence = Some(evidence);
         FollowupAction::StartJudge {
             turn_id: turn.id,
