@@ -8,8 +8,8 @@ use crate::grid::{Grid, Safe};
 use crate::layout::{Frame, Row, Spot, What, is_pill};
 use crate::motion;
 use crate::pictures::{self, Album, Picture, Shown};
-use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
-use crate::view::{CellWidth, FIELD, Form, Ground, Tone};
+use crate::theme::{ACCENT, Look, MARKED, Paint, Paper, Rgb, SHOWN, Theme};
+use crate::view::{CellWidth, FIELD, Form, Ground, Mark, Tone};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
@@ -19,8 +19,6 @@ pub struct Canvas {
     pub grid: Grid,
     pub pictures: Vec<Shown>,
     pub cursor: Option<(u16, u16)>,
-    /// The terminal has to say where the pointer is, because a preview follows it.
-    pub follows: bool,
     /// The cells with the sign of something that works.
     works: Vec<(u16, u16)>,
 }
@@ -31,11 +29,10 @@ impl Canvas {
             grid: Grid::new(frame.cols, rows),
             pictures: Vec::new(),
             cursor: None,
-            follows: frame.previews,
             works: Vec::new(),
         };
         let papers = Papers::new(theme);
-        let line = papers.own.line();
+        let line = papers.own().line();
         for (x, rows) in &frame.thumbs {
             for y in rows.clone() {
                 let sign = Safe::new("▕");
@@ -55,7 +52,8 @@ impl Canvas {
             let y = row.y;
             let (own, ground) = papers.of(row, lit);
             if row.form == Form::Rule {
-                canvas.rule(row, if row.lit { papers.own.mark() } else { line });
+                let line = if row.lit { papers.own().mark() } else { line };
+                canvas.rule(row, line);
             }
             if let Some(look) = own.fill() {
                 canvas.grid.fill(row.shaded(lit), y, look);
@@ -115,19 +113,23 @@ impl Canvas {
                 self.pictures.push(Shown { x, y, picture });
             }
         };
+        let look = |tone: Tone| {
+            let mut look = paper.look(tone);
+            if matches!(row.form, Form::Rule | Form::Title) {
+                // Only the heading above the highlight stands out.
+                match tone {
+                    Tone::Name | Tone::Title if row.lit => look.bold = true,
+                    Tone::Name | Tone::Title | Tone::Text if !row.lit => {
+                        look = paper.look(Tone::Dim);
+                    }
+                    _ => {}
+                }
+            }
+            look
+        };
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                let mut look = paper.look(*tone);
-                if matches!(row.form, Form::Rule | Form::Title) {
-                    // Only the heading above the highlight stands out.
-                    match tone {
-                        Tone::Name | Tone::Title if row.lit => look.bold = true,
-                        Tone::Name | Tone::Title | Tone::Text if !row.lit => {
-                            look = paper.look(Tone::Dim);
-                        }
-                        _ => {}
-                    }
-                }
+                let look = look(*tone);
                 if *tone == Tone::Name {
                     put(0, &Safe::new(&text.as_str().to_uppercase()), look);
                 } else {
@@ -179,62 +181,62 @@ impl Canvas {
                     put(x, &Safe::new(&words), look);
                 }
             }
-            (What::Mark(client), Some(colors)) => {
-                let color = colors.ink;
-                show(
-                    spot.x,
-                    Picture::Mark {
-                        client: *client,
-                        color,
-                    },
-                );
+            (What::Mark(mark), art) => {
+                let look = look(match mark {
+                    Mark::Vapor => Tone::Title,
+                    Mark::Client(_) => Tone::Dim,
+                });
+                if let Some(colors) = art {
+                    let color = match look.ink {
+                        Some(Paint::Rgb(color)) => color,
+                        _ => colors.ink,
+                    };
+                    let picture = Picture::Mark { mark: *mark, color };
+                    let beside = (picture.cells() - mark.cells()) / 2;
+                    show(spot.x.saturating_sub(beside), picture);
+                } else if *mark == Mark::Vapor {
+                    put(0, &Safe::new(Mark::SIGN), look);
+                }
             }
-            (What::Mark(_), None) => {}
         }
     }
 }
 
 /// What rows stand on.
 struct Papers {
-    own: Paper,
     heading: Paper,
-    marked: Paper,
-    shown: Paper,
-    soft: Option<Paper>,
-    alarm: Option<Paper>,
-    alarm_shown: Paper,
+    /// Each ground as it is, under the pointer, and under the highlight.
+    grounds: [[Paper; 3]; 3],
 }
 
 impl Papers {
     fn new(theme: &Theme) -> Self {
+        let shades = |ground| [0.0, SHOWN, MARKED].map(|more| theme.ground(ground, more));
         Self {
-            own: theme.paper(),
             heading: theme.heading(),
-            marked: theme.marked(),
-            shown: theme.shown(),
-            soft: theme.ground(Ground::Soft),
-            alarm: theme.ground(Ground::Alarm),
-            alarm_shown: theme.alarm_shown(),
+            grounds: [Ground::None, Ground::Soft, Ground::Alarm].map(shades),
         }
     }
 
-    /// What lies behind a row, and the ground on top of that.
+    /// The terminal's own background.
+    const fn own(&self) -> &Paper {
+        &self.grounds[0][0]
+    }
+
+    /// What lies behind a row, and the ground on top of that. All of a low tile is one ground,
+    /// so the ground itself gets stronger. Others stand on the shade of their row.
     fn of(&self, row: &Row, lit: bool) -> (&Paper, Option<&Paper>) {
-        // The highlight covers a whole tile. One that needs the person stays red, only stronger.
-        let covered = row.wide && (lit || row.shown);
-        let own = match row.form {
-            Form::Title if row.lit => &self.heading,
-            Form::Row if covered && row.ground == Ground::Alarm => &self.alarm_shown,
-            Form::Row if covered || lit => &self.marked,
-            Form::Row if row.shown => &self.shown,
-            _ => &self.own,
-        };
-        let ground = match row.ground {
-            Ground::Soft => self.soft.as_ref(),
-            Ground::Alarm => self.alarm.as_ref(),
-            Ground::None => None,
-        };
-        (own, ground.filter(|_| !covered))
+        let ground = &self.grounds[row.ground as usize];
+        let shade = if lit { 2 } else { usize::from(row.shown) };
+        match row.form {
+            Form::Title if row.lit => (&self.heading, None),
+            Form::Row if row.wide => (&ground[shade], None),
+            Form::Row => {
+                let brings = row.ground != Ground::None;
+                (&self.grounds[0][shade], brings.then_some(&ground[0]))
+            }
+            _ => (self.own(), None),
+        }
     }
 }
 
@@ -287,7 +289,6 @@ impl Painter {
     /// An empty screen, and the bytes that make it one.
     fn wipe(&mut self, (cols, rows): (u16, u16), out: &mut String) -> Canvas {
         out.push_str("\x1b[0m\x1b[2J\x1b[?25l");
-        out.push_str(CLICKS);
         if let Some(Paint::Rgb(Rgb([r, g, b]))) = self.theme.paper().mark().ink {
             let _ = write!(out, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x07");
         }
@@ -296,7 +297,6 @@ impl Painter {
             grid: Grid::new(cols, rows),
             pictures: Vec::new(),
             cursor: None,
-            follows: false,
             works: Vec::new(),
         }
     }
@@ -398,9 +398,6 @@ impl Painter {
         if new.pictures != old.pictures {
             self.album.changes(&new.pictures, self.cell, &mut out);
         }
-        if new.follows != old.follows {
-            out.push_str(if new.follows { MOVES } else { CLICKS });
-        }
         // A ripple that has faded can't be seen, so it goes when something else changes.
         if let Some((id, end)) = self.ripple
             && ms >= end
@@ -428,12 +425,6 @@ impl Painter {
         together(&out)
     }
 }
-
-/// The terminal says when the pointer comes to another cell.
-const MOVES: &str = "\x1b[?1003h";
-/// It reports only clicks and the wheel. Some terminals know one of the two modes at a time,
-/// so clicks have to be asked for again.
-const CLICKS: &str = "\x1b[?1003l\x1b[?1000h";
 
 /// The guard also has to finish a frame when a signal interrupts its write.
 pub(crate) const END_FRAME: &str = "\x1b[?2026l";
@@ -553,17 +544,19 @@ mod tests {
         assert_eq!(next, "\x1b[?2026h\x1b[2;6He\x1b[2;6H\x1b[?2026l");
     }
 
+    // [screen.tap]
     #[test]
-    fn a_low_tile_that_needs_you_gets_redder_under_the_highlight() {
+    fn every_ground_gets_stronger_under_the_pointer_and_more_so_under_the_highlight() {
         use crate::theme::Paint;
 
-        let red = |ground, marked| {
+        // How far a tile is from the background, and how red it is.
+        let shade = |ground, shown, marked| {
             let mut frame = frame("Fix", false);
             let tile = frame.rows.iter_mut().find(|r| r.key == "s").unwrap();
             tile.region = Region::Tiles;
             tile.wide = true;
             tile.ground = ground;
-            tile.marked = marked;
+            (tile.shown, tile.marked) = (shown, marked);
             let cells = tile.around();
             let canvas = Canvas::new(&frame, 6, &theme());
             let title = canvas
@@ -572,16 +565,23 @@ mod tests {
                 .into_iter()
                 .find(|run| run.text.contains("9 working"))
                 .unwrap();
-            assert_eq!(title.x..title.x + title.width, cells);
-            let Some(Paint::Rgb(Rgb([r, g, _]))) = title.look.paper else {
-                panic!("the tile has no background");
+            let Some(Paint::Rgb(Rgb([r, g, b]))) = title.look.paper else {
+                return (0, 0);
             };
-            r.saturating_sub(g)
+            assert_eq!(title.x..title.x + title.width, cells);
+            let paper = theme().shades().unwrap().paper;
+            (b.abs_diff(paper.0[2]), r.saturating_sub(g))
         };
-        let alarm = red(Ground::Alarm, false);
-        assert!(alarm > 0);
-        assert!(red(Ground::Alarm, true) > alarm);
-        assert_eq!(red(Ground::Soft, true), 0);
+        for ground in [Ground::None, Ground::Soft, Ground::Alarm] {
+            let [rest, shown, marked] = [(false, false), (true, false), (true, true)]
+                .map(|(shown, marked)| shade(ground, shown, marked));
+            if ground == Ground::Alarm {
+                assert!(0 < rest.1 && rest.1 < shown.1 && shown.1 < marked.1);
+            } else {
+                assert!(rest.0 < shown.0 && shown.0 < marked.0, "{ground:?}");
+                assert_eq!([rest.1, shown.1, marked.1], [0; 3]);
+            }
+        }
     }
 
     #[test]
@@ -645,7 +645,7 @@ mod tests {
         .place(30, 9, &mut Scroll::default());
         assert_eq!(frame.lit().iter().filter(|lit| **lit).count(), 4);
         let canvas = Canvas::new(&frame, 9, &theme());
-        let shade = theme().marked().fill().unwrap().paper;
+        let shade = theme().ground(Ground::None, MARKED).fill().unwrap().paper;
         let runs = canvas.grid.runs();
         let shaded = runs.iter().filter(|run| run.look.paper == shade);
         let mut cells = [0; 9];
@@ -657,23 +657,6 @@ mod tests {
         assert_eq!(cells[first..first + 5], [across, across, across, across, 0]);
         let marks = canvas.grid.text().matches('▸').count();
         assert_eq!(marks, 1, "only its first row has the sign");
-    }
-
-    // [screen.tap]
-    #[test]
-    fn the_terminal_says_where_the_pointer_is_only_while_a_preview_follows_it() {
-        let mut painter = Painter::new(theme());
-        let mut frame = frame("Fix", true);
-        assert!(!painter.draw(&frame, 6, 0).contains(MOVES));
-        frame.previews = true;
-        assert!(painter.draw(&frame, 6, 0).contains(MOVES));
-        assert_eq!(painter.draw(&frame, 6, 0), "");
-        // An editor had the terminal in between, so it has to be asked again.
-        painter.forget();
-        assert!(painter.draw(&frame, 6, 0).contains(MOVES));
-        frame.previews = false;
-        let narrow = painter.draw(&frame, 6, 0);
-        assert!(narrow.contains(CLICKS) && !narrow.contains(MOVES));
     }
 
     #[test]
@@ -691,7 +674,7 @@ mod tests {
         let row = Line::new(
             "s",
             vec![
-                Piece::Mark(Client::Claude),
+                Piece::Mark(Mark::Client(Client::Claude)),
                 Piece::new(Tone::Working, " ● "),
                 Piece::new(Tone::On, " Opus "),
                 Piece::new(Tone::Dim, " Fable "),
@@ -841,6 +824,39 @@ mod tests {
         painter.elsewhere = true;
         painter.draw(&at_work(true), 6, 0);
         assert_eq!(painter.wake_at(), Some(motion::SLOW));
+    }
+
+    #[test]
+    fn vapors_own_mark_stands_where_its_sign_would() {
+        use crate::fit::Token;
+        use crate::view::Head;
+
+        for (tall, y, sign) in [(false, 0, 3), (true, 1, 1)] {
+            let canvas = |theme: Theme| {
+                let head = Head::of(Which::Prompt).left(vec![Token::new(Tone::Title, "Claude")]);
+                let stack = Stack {
+                    head: head.rows(56, tall, true),
+                    tall,
+                    ..Stack::default()
+                };
+                let frame = stack.place(60, 6, &mut Scroll::default());
+                Canvas::new(&frame, 6, &theme)
+            };
+            let row = |canvas: &Canvas| canvas.grid.text().lines().nth(y).unwrap().to_owned();
+            let words = canvas(theme());
+            assert!(words.pictures.is_empty());
+            let at = row(&words).chars().position(|c| c == '≋');
+            assert_eq!(at, Some(sign), "{}", row(&words));
+
+            // The picture is a little wider than the sign. All words stay where they are.
+            let drawn = canvas(with_pictures());
+            assert_eq!(row(&drawn), row(&words).replace('≋', " "));
+            let [mark] = &drawn.pictures[..] else {
+                panic!("{:?}", drawn.pictures);
+            };
+            let middle = usize::from(mark.x + mark.picture.cells() / 2);
+            assert_eq!((middle, usize::from(mark.y)), (sign, y));
+        }
     }
 
     #[test]

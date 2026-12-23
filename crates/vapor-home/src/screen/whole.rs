@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::first_run::{FirstRun, Found, Here, Startup};
-use crate::layout::What;
+use crate::layout::{Spot, What};
 use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
@@ -169,7 +169,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => proptest::sample::select(vec![
             Code::Backspace, Code::Delete, Code::Home, Code::End, Code::PageUp, Code::PageDown,
         ]),
-        3 => proptest::sample::select(vec!['a', ' ', '/', '@', '鍵', '1']).prop_map(Code::Char),
+        3 => proptest::sample::select(vec!['a', ' ', '/', '@', '鍵', '1', '?']).prop_map(Code::Char),
     ];
     let ctrl =
         proptest::sample::select(vec!['a', 'c', 'e', 'f', 'g', 'k', 'n', 'p', 'u', 'w', 'y']);
@@ -447,7 +447,8 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
             // The wheel chose the place, or the list in setup is open from its top.
-            let freely = screen.scroll.free || screen.tiles.scroll.free;
+            let freely =
+                screen.scroll.free || screen.tiles.scroll.free || screen.help.is_some();
             screen.stale = true;
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
@@ -549,7 +550,9 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
     let mut screen = Screen::new(parts, None, None);
     let shown = |screen: &mut Screen| {
-        let mut parts: Vec<_> = screen.frame().rows.iter().map(|row| row.which).collect();
+        let rows = screen.frame().rows.iter();
+        let rows = rows.filter(|row| row.form == Form::Row);
+        let mut parts: Vec<_> = rows.map(|row| row.which).collect();
         parts.dedup();
         parts
     };
@@ -566,6 +569,25 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
         let spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
         let end = spots.map(|spot| spot.x + spot.width).max();
         assert_eq!(end, Some(64), "at {cols}");
+    }
+}
+
+// [usage.first-run]
+#[test]
+fn the_first_screen_says_its_name_and_what_enter_does() {
+    for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
+        let mut screen = opened(sample::first_run(), false, cols, rows);
+        let shown = text(&mut screen);
+        let top: Vec<_> = shown.lines().take(3).collect();
+        assert!(top.concat().contains("≋"), "{cols}x{rows}\n{shown}");
+        assert!(top.concat().contains("VAPOR"), "{cols}x{rows}\n{shown}");
+        assert!(shown.ends_with("↵ add\n"), "{cols}x{rows}\n{shown}");
+        press(&mut screen, Code::Up, 1_000);
+        assert_eq!(screen.focus, Which::Prompt);
+        let shown = text(&mut screen);
+        assert!(shown.ends_with("↵ add a login\n"), "{cols}x{rows}\n{shown}");
+        press(&mut screen, Code::Enter, 2_000);
+        assert_eq!(screen.focus, Which::Setup);
     }
 }
 
@@ -1038,6 +1060,218 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
+// [screen.wide]
+#[test]
+fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
+    for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        for finds in [false, true] {
+            if finds {
+                let find = Key {
+                    ctrl: true,
+                    ..Key::plain(Code::Char('f'))
+                };
+                screen.input(Input::Key(find), 1_000);
+            }
+            let rows = screen.frame().rows.iter();
+            let rows = rows.filter(|row| row.region == Region::Tiles);
+            let (above, tiles): (Vec<&Row>, Vec<&Row>) = rows.partition(|row| row.y < top);
+            let from = tiles.iter().map(|row| row.margins.across().start).min();
+            let end = tiles.iter().map(|row| row.margins.across().end).max();
+            let above = above.into_iter();
+            let (head, field): (Vec<&Row>, Vec<&Row>) = above.partition(|row| row.y + 1 < top);
+            assert_eq!(head.len(), usize::from(top - 1), "{cols} columns");
+            for row in &head {
+                assert_eq!(row.margins.across(), from.unwrap()..end.unwrap());
+            }
+            assert_eq!(head[0].lit, finds);
+            assert_eq!(field.len(), usize::from(finds));
+            assert!(field.iter().all(|row| row.cursor.is_some()));
+            assert_eq!(tiles.iter().map(|row| row.y).min(), Some(top));
+        }
+    }
+}
+
+const ASKS: Code = Code::Char('?');
+
+/// The part whose heading has the heavy line. Exactly one has it.
+fn lit(screen: &mut Screen) -> Which {
+    let rows = screen.frame().rows.iter();
+    let lit = rows.filter(|row| row.form == Form::Rule && row.lit);
+    let lit: Vec<_> = lit.map(|row| row.which).collect();
+    assert_eq!(lit.len(), 1, "{lit:?}");
+    lit[0]
+}
+
+// [screen.rows]
+#[test]
+fn the_arrows_reach_every_part_and_the_heavy_line_goes_along() {
+    let sizes = [(36, 24), (54, 24), (54, 40), (54, 60), (104, 39), (315, 87)];
+    for (cols, rows) in sizes {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        let mut way = vec![lit(&mut screen)];
+        let mut walk = |screen: &mut Screen, code, from: u64| {
+            for nth in 0..60 {
+                press(screen, code, from + 1_000 * nth);
+                let here = lit(screen);
+                assert_eq!(here, screen.focus, "{cols}x{rows}");
+                if way.last() != Some(&here) {
+                    way.push(here);
+                }
+            }
+            std::mem::take(&mut way)
+        };
+        let mut down = walk(&mut screen, Code::Down, 1_000);
+        // The sessions stand at the right of all others there.
+        let mut order = vec![Which::Prompt, Which::Queue, Which::Missions, Which::Usage];
+        order.insert(if screen.has_tiles() { 4 } else { 2 }, Which::Sessions);
+        assert_eq!(down, order, "{cols}x{rows}");
+        down.reverse();
+        assert_eq!(walk(&mut screen, Code::Up, 100_000), down, "{cols}x{rows}");
+    }
+}
+
+// [screen.rows]
+#[test]
+fn nothing_gets_lost_while_the_headings_get_tall_and_short_again() {
+    let down = |times| vec![Key::plain(Code::Down); times];
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    let ways = [
+        ("a text", vec![]),
+        ("the models", vec![Key::plain(Code::Tab)]),
+        ("a row", down(2)),
+        ("the last row", down(60)),
+        ("all sessions", vec![find, Key::plain(Code::Down)]),
+        ("the keys", [down(2), vec![Key::plain(ASKS)]].concat()),
+    ];
+    let days: [fn() -> Home; 3] = [sample::busy, sample::quiet, || sample::many(40)];
+    for home in days {
+        for (name, keys) in &ways {
+            let mut screen = opened(home(), true, 54, 24);
+            let tall = (24..99).find(|rows| {
+                screen.resize(54, *rows);
+                screen.frame();
+                screen.tall
+            });
+            let tall = tall.expect("a pane that is high enough");
+            screen.resize(54, tall - 1);
+            screen.input(Input::Paste("Fix it".into()), 500);
+            for (nth, key) in (1..).zip(keys) {
+                screen.input(Input::Key(*key), nth * 1_000);
+            }
+            let seen = |screen: &mut Screen, rows| {
+                screen.resize(54, rows);
+                let frame = screen.frame();
+                let main = frame.main().map(|at| frame.rows[at].key.clone());
+                (main, draft(screen), screen.help.is_some(), screen.focus)
+            };
+            let before = seen(&mut screen, tall - 1);
+            let words = text(&mut screen);
+            assert_eq!(seen(&mut screen, tall + 1), before, "{name} at {tall}");
+            assert_eq!(seen(&mut screen, tall - 1), before, "{name} at {tall}");
+            assert_eq!(text(&mut screen), words, "{name} at {tall}");
+        }
+    }
+}
+
+/// The page with the keys is open.
+fn has_keys(screen: &mut Screen) -> bool {
+    text(screen).contains("KEYS")
+}
+
+#[test]
+fn a_question_mark_shows_the_keys_where_no_text_is() {
+    for (down, cols, rows) in [(0, 54, 40), (1, 54, 24), (1, 156, 82), (5, 104, 39)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        for nth in 0..down {
+            press(&mut screen, Code::Down, 100 + nth);
+        }
+        let before = text(&mut screen);
+        for (nth, close) in (1_u64..).zip([Code::Esc, Code::Enter, ASKS]) {
+            assert!(press(&mut screen, ASKS, 5_000 * nth).is_empty());
+            assert!(has_keys(&mut screen), "{cols}x{rows} after {down}");
+            // Right after the first one, a second question mark could still be a text.
+            let sent = press(&mut screen, close, 5_000 * nth + 1_000);
+            assert!(sent.is_empty(), "it only closes: {sent:?}");
+            assert_eq!(text(&mut screen), before);
+        }
+        // Enter that is held down doesn't press the button that the page hid.
+        press(&mut screen, ASKS, 30_000);
+        press(&mut screen, Code::Enter, 31_000);
+        assert!(press(&mut screen, Code::Enter, 31_100).is_empty());
+
+        // A tap closes it too, wherever it lands.
+        press(&mut screen, ASKS, 40_000);
+        screen.input(Input::Tap { col: 5, row: 9 }, 41_000);
+        assert_eq!(text(&mut screen), before);
+    }
+}
+
+// [screen.letters]
+#[test]
+fn a_question_mark_in_a_text_is_a_letter() {
+    let mut screen = opened(sample::busy(), true, 54, 40);
+    press(&mut screen, Code::Char('a'), 1_000);
+    press(&mut screen, ASKS, 3_000);
+    assert_eq!(
+        (draft(&screen), has_keys(&mut screen)),
+        ("a?".into(), false)
+    );
+
+    // It can also be the first letter, wherever the highlight is.
+    for (down, start) in [(0, 0), (1, 10_000)] {
+        let mut screen = opened(sample::busy(), true, 54, 40);
+        for _ in 0..down {
+            press(&mut screen, Code::Down, start + 100);
+        }
+        press(&mut screen, ASKS, start + 1_000);
+        assert!(has_keys(&mut screen));
+        press(&mut screen, Code::Char('a'), start + 1_200);
+        press(&mut screen, Code::Char('b'), start + 1_300);
+        assert_eq!(
+            (draft(&screen), has_keys(&mut screen)),
+            ("?ab".into(), false)
+        );
+    }
+
+    // Whoever has read the page starts with the next letter.
+    let mut screen = opened(sample::busy(), true, 54, 40);
+    press(&mut screen, ASKS, 1_000);
+    press(&mut screen, Code::Char('b'), 9_000);
+    assert_eq!((draft(&screen), has_keys(&mut screen)), ("b".into(), false));
+}
+
+#[test]
+fn a_key_that_the_page_names_works_from_there() {
+    let mut screen = opened(sample::busy(), true, 54, 40);
+    press(&mut screen, ASKS, 1_000);
+    press(&mut screen, Code::Tab, 9_000);
+    assert!(text(&mut screen).contains("MODELS"));
+}
+
+#[test]
+fn a_slash_among_the_rows_searches_the_sessions() {
+    for (cols, rows) in [(54, 40), (156, 82)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        press(&mut screen, Code::Down, 1_000);
+        assert_eq!(screen.focus, Which::Queue);
+        press(&mut screen, Code::Char('/'), 2_000);
+        for (nth, letter) in (0..).zip("lock".chars()) {
+            press(&mut screen, Code::Char(letter), 3_000 + nth);
+        }
+        assert_eq!((screen.focus, draft(&screen)), (Which::Sessions, "".into()));
+        assert!(text(&mut screen).contains("lock"));
+
+        // In the prompt it is a letter, and so it is where no session can be found.
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        press(&mut screen, Code::Char('/'), 1_000);
+        assert_eq!((screen.focus, draft(&screen)), (Which::Prompt, "/".into()));
+    }
+}
+
 // [screen.rows] [sessions.count]
 #[test]
 fn a_few_sessions_stay_in_view_in_every_low_pane() {
@@ -1223,6 +1457,255 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         assert_eq!((target.which, target.key.clone()), first);
         assert!(!screen.board && !screen.parts[Which::Sessions as usize].open());
     }
+    // A pane without room for that line says it in the last row.
+    let mut screen = opened(sample::busy(), true, 54, 8);
+    assert!(text(&mut screen).ends_with("↵ start\n"));
+    press(&mut screen, Code::Tab, 1_000);
+    let words = text(&mut screen);
+    assert!(words.ends_with(" ◆ 4 need you\n"), "{words}");
+    screen.input(Input::Tap { col: 50, row: 7 }, 9_000);
+    screen.frame();
+    assert_eq!((screen.board, screen.focus), (false, Which::Queue));
+}
+
+// [screen.wide]
+#[test]
+fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
+    for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
+        let ends = |home: Home| {
+            let mut screen = opened(home, true, cols, rows);
+            let text = text(&mut screen);
+            let (side, main) = (screen.columns.side.unwrap(), screen.columns.main);
+            let end = text.lines().last().unwrap().chars().count();
+            (
+                end,
+                usize::from(side.left + side.width),
+                usize::from(main.left + main.width),
+            )
+        };
+        let (busy, side, _) = ends(sample::busy());
+        assert_eq!(busy, side, "{cols}x{rows}");
+        let (quiet, _, main) = ends(sample::quiet());
+        assert_eq!(quiet, main, "{cols}x{rows}");
+    }
+}
+
+/// A screen with the parts that ship, after the daemon's first answer.
+fn on_a_day(home: Home, cols: u16, rows: u16) -> Screen {
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(sample::NOW, 0);
+    screen.resize(cols, rows);
+    screen.daemon(all(home), 0);
+    screen
+}
+
+/// The requests that got an answer.
+fn answered(effects: &[Effect]) -> Vec<&str> {
+    let ids = effects.iter().filter_map(|effect| match effect {
+        Effect::Ask(_, HomeRequest::Answer { need, .. }) => Some(need.as_str()),
+        _ => None,
+    });
+    ids.collect()
+}
+
+// [screen.rows]
+#[test]
+fn each_of_twenty_requests_opens_with_its_answers_in_view() {
+    let titles = [
+        "a".into(),
+        "👩‍🚀 鍵を回す 🇧🇷".into(),
+        "Rotate the keys ".repeat(5),
+    ];
+    for (cols, rows) in [(36, 20), (54, 24), (54, 40), (104, 39), (156, 82)] {
+        let mut home = sample::busy();
+        let some = std::mem::take(&mut home.needs);
+        let needs = (0..20).map(|n| Need {
+            id: format!("n{n}"),
+            from: titles[n % titles.len()].clone(),
+            ..some[n % some.len()].clone()
+        });
+        home.needs = needs.collect();
+        let mut screen = on_a_day(home, cols, rows);
+        for n in 0..20 {
+            press(&mut screen, Code::Down, 1_000 * (n + 1));
+            let own = format!("n{n} ");
+            let frame = screen.frame();
+            let main = &frame.rows[frame.main().unwrap()];
+            assert!(main.key.starts_with(&own), "{cols}x{rows}: {}", main.key);
+            let has = |tone| {
+                frame.rows.iter().any(|row| {
+                    let mut spots = row.spots.iter();
+                    let same = |spot: &Spot| matches!(&spot.what, What::Words(_, t) if *t == tone);
+                    row.region == Region::Main && row.key.starts_with(&own) && spots.any(same)
+                })
+            };
+            assert!(has(Tone::Title), "{cols}x{rows}: the title of {n}");
+            let answers = main.cursor.is_some() || has(Tone::On);
+            assert!(answers, "{cols}x{rows}: the answers of {n}");
+        }
+        press(&mut screen, Code::Down, 30_000);
+        assert_ne!(screen.focus, Which::Queue, "{cols}x{rows}");
+    }
+}
+
+// [screen.rows]
+#[test]
+fn requests_stand_on_rows_that_nothing_else_needs() {
+    let mut home = sample::busy();
+    let first = home.needs[0].clone();
+    let needs = (0..7).map(|n| Need {
+        id: format!("n{n}"),
+        from: format!("Request {n}"),
+        ..first.clone()
+    });
+    home.needs = needs.collect();
+    let mut screen = on_a_day(home, 219, 60);
+    press(&mut screen, Code::Down, 1_000);
+    let words = text(&mut screen);
+    for n in 0..7 {
+        assert!(words.contains(&format!("Request {n}")), "{words}");
+    }
+}
+
+// [screen.rows]
+#[test]
+fn the_heading_of_the_preview_stands_beside_that_of_the_prompt() {
+    // The row and the form of its words, and the first row under it.
+    let low = ((0, Form::Rule), 1);
+    let tall = ((1, Form::Title), 3);
+    for (cols, rows, (heading, under)) in [(104, 39, low), (156, 82, tall), (219, 60, tall)] {
+        let mut home = sample::busy();
+        home.needs[0].text = "./step\n".repeat(200);
+        let mut screen = on_a_day(home, cols, rows);
+        let seen = |screen: &mut Screen| {
+            let side = |row: &&Row| row.region == Region::Side;
+            let side: Vec<_> = screen.frame().rows.iter().filter(side).cloned().collect();
+            let title = |spot: &Spot| {
+                matches!(&spot.what, What::Words(text, Tone::Title)
+                    if text.as_str() == "Rotate the signing keys")
+            };
+            let head = side.iter().find(|row| row.spots.iter().any(title));
+            let first = side.iter().find(|row| row.form == Form::Row);
+            let first = first.map(|row| (row.y, row.spots.clone())).unwrap();
+            (head.map(|row| (row.y, row.form)), first)
+        };
+        let (head, first) = seen(&mut screen);
+        assert_eq!((head, first.0), (Some(heading), under), "{cols}x{rows}");
+        let col = screen.columns.side.unwrap().left;
+        screen.input(Input::Wheel { by: 40, col }, 1_000);
+        let (head, later) = seen(&mut screen);
+        assert_eq!((head, later.0), (Some(heading), under), "it stays");
+        assert_ne!(later.1, first.1, "what is under it scrolls");
+    }
+}
+
+// [queue.show-all] [queue.unsure]
+#[test]
+fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
+    let mut home = sample::busy();
+    home.needs.truncate(1);
+    home.needs[0].text = (0..400).map(|n| format!("rm part-{n}\n")).collect();
+    let mut screen = on_a_day(home, 36, 20);
+    press(&mut screen, Code::Down, 1_000);
+    assert!(text(&mut screen).contains("Show all (400 lines)"));
+    let mut read = HashSet::new();
+    // Enter shows all of it, and each Down after that goes on by a page.
+    let sent = (3..200).find(|n| {
+        let words = text(&mut screen);
+        let words = words.split_whitespace();
+        let parts = words.filter_map(|word| word.strip_prefix("part-"));
+        read.extend(parts.map(str::to_owned));
+        let code = if n % 2 == 0 { Code::Down } else { Code::Enter };
+        !answered(&press(&mut screen, code, 1_000 * n)).is_empty()
+    });
+    assert!(sent.is_some(), "it never gets to the answers");
+    assert_eq!(read.len(), 400);
+}
+
+// [screen.guard]
+#[test]
+fn two_requests_that_arrive_under_enter_wait_for_another_one() {
+    for (cols, rows) in [(36, 20), (54, 24), (54, 40), (104, 39)] {
+        let mut home = sample::busy();
+        let mut others = home.clone();
+        home.needs.truncate(1);
+        let mut screen = on_a_day(home, cols, rows);
+        press(&mut screen, Code::Down, 1_000);
+        // Someone answers the first one in its pane, and the same message brings two more.
+        others.needs = others.needs[1..3].to_vec();
+        others.version += 1;
+        let next = others.needs[0].id.clone();
+        screen.daemon(all(others), 2_000);
+        screen.frame();
+        for ms in [2_010, 2_399] {
+            let sent = press(&mut screen, Code::Enter, ms);
+            assert_eq!(answered(&sent), [""; 0], "{cols}x{rows}");
+        }
+        let sent = press(&mut screen, Code::Enter, 2_900);
+        assert_eq!(answered(&sent), [next.as_str()], "{cols}x{rows}");
+    }
+}
+
+// [screen.rows]
+#[test]
+fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
+    for (cols, rows) in [(40, 24), (54, 24), (54, 40), (104, 39)] {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let mut screen = on_a_day(home, cols, rows);
+        let below = |screen: &mut Screen| {
+            let rows = screen.frame().rows.iter().filter(|row| {
+                row.region == Region::Main && !matches!(row.which, Which::Prompt | Which::Queue)
+            });
+            rows.map(|row| (row.y, row.key.clone())).collect::<Vec<_>>()
+        };
+        press(&mut screen, Code::Down, 1_000);
+        let before = below(&mut screen);
+        let sent = press(&mut screen, Code::Enter, 2_000);
+        assert_eq!(answered(&sent).len(), 1, "{cols}x{rows}");
+        assert!(text(&mut screen).contains("✓ All clear"), "{cols}x{rows}");
+        assert_eq!(
+            screen.focus,
+            Which::Prompt,
+            "nothing there is for the keyboard"
+        );
+        assert_eq!(below(&mut screen), before, "{cols}x{rows}");
+        screen.clock(sample::NOW + 2, 0);
+        assert!(!text(&mut screen).contains("All clear"), "{cols}x{rows}");
+        assert!(below(&mut screen)[0].0 <= before[0].0, "{cols}x{rows}");
+    }
+}
+
+// [screen.tap]
+#[test]
+fn a_tap_counts_although_a_new_second_moves_its_row_away() {
+    let mut home = sample::busy();
+    home.needs.truncate(1);
+    let mut screen = on_a_day(home, 54, 40);
+    press(&mut screen, Code::Down, 1_000);
+    press(&mut screen, Code::Enter, 2_000);
+    let session = |screen: &mut Screen| {
+        let rows = screen.frame().rows.iter();
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s3");
+        rows.next().map(|row| (row.margins.left + 4, row.y))
+    };
+    assert!(text(&mut screen).contains("✓ All clear"));
+    let (col, row) = session(&mut screen).unwrap();
+    let opens = |screen: &mut Screen, ms| {
+        screen.input(Input::Tap { col, row }, ms);
+        let mut effects = screen.effects().into_iter();
+        effects.find_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Open { session, .. }) => Some(session),
+            _ => None,
+        })
+    };
+    screen.clock(sample::NOW + 2, 0);
+    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s3"));
+    assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
+    // The second half of a double-click hits a row that nobody aimed at.
+    assert_eq!(opens(&mut screen, 4_150), None);
+    let other = opens(&mut screen, 5_000);
+    assert!(other.is_some_and(|other| other != "s3"));
 }
 
 // [screen.tap] [screen.letters]

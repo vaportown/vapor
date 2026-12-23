@@ -37,7 +37,7 @@ use vapor_proto::home::{
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
-     [--state careful|queue|needs|offline|prompt|started|uncounted]
+     [--state careful|queue|needs|twenty|long-request|offline|prompt|started|uncounted]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -48,6 +48,8 @@ struct Shot {
     light: bool,
     /// As in a terminal that shows no pictures.
     plain: bool,
+    /// How many colors the terminal has.
+    depth: Depth,
     color: bool,
     state: String,
     text: Option<String>,
@@ -65,6 +67,7 @@ impl Default for Shot {
             rows: 30,
             light: false,
             plain: false,
+            depth: Depth::Full,
             color: false,
             state: "busy".into(),
             text: None,
@@ -117,6 +120,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let small = [
         ("busy", "busy", "", "", ""),
         ("quiet", "quiet", "", "", ""),
+        ("keys", "busy", "", "down ?", ""),
         ("first-run", "first-run", "", "", ""),
         ("sign-in", "sign-in", "", "", ""),
         ("no-rex", "no-rex", "", "", ""),
@@ -144,6 +148,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("needs", "needs", "", "", ""),
+        ("keys", "busy", "", "down ?", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
@@ -182,8 +187,16 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs-edit", "needs", "", "down", ""),
         ("needs-question", "needs", "", "down down", ""),
         ("needs-sign-in", "needs", "", "down down down", ""),
+        ("needs-twenty", "twenty", "", "down down down", ""),
+        ("needs-long", "long-request", "", "", ""),
+        ("needs-long-read", "long-request", "", "enter", ""),
     ];
-    let beside = [(36, 20, false), (54, 24, false), (54, 40, false)];
+    let beside = [
+        (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
+        (84, 40, false),
+    ];
     // What Vapor does by itself, before the first session and later.
     let settings = [
         ("defaults", "defaults", "", "", ""),
@@ -281,6 +294,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (104, 39, false),
         (156, 82, false),
     ];
+    // Panes so low that the lists have to give way.
+    let short = [
+        ("short", "busy", "", "", ""),
+        ("short-quiet", "quiet", "", "", ""),
+        ("short-crowd", "crowd", "", "down", ""),
+    ];
+    let low = [
+        (36, 12, false),
+        (54, 8, false),
+        (54, 15, false),
+        (156, 15, false),
+    ];
     // For the README: the list beside a request, narrow enough that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
@@ -318,6 +343,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(missions.iter().map(|view| (view, &lists[..])))
+        .chain(short.iter().map(|view| (view, &low[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
@@ -353,6 +379,27 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             let _ = writeln!(text, "{name}\n{edge}\n{}{edge}\n", canvas.grid.text());
             // The same with color codes, for a page that shows a terminal.
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
+        }
+    }
+    // The same day in terminals that can do less.
+    for (name, depth) in [
+        ("no-pictures", Depth::Full),
+        ("few-colors", Depth::Few),
+        ("no-colors", Depth::None),
+    ] {
+        for (cols, rows) in [(54, 40), (156, 82)] {
+            let shot = Shot {
+                cols,
+                rows,
+                plain: true,
+                depth,
+                keys: "down".into(),
+                ..Shot::default()
+            };
+            let (canvas, theme) = shot.draw()?;
+            let name = format!("{name}-{cols}x{rows}.svg");
+            std::fs::write(folder.join(&name), draw_svg(&canvas, &theme, &shot))?;
+            let _ = writeln!(page, "<img src=\"{name}\" alt=\"{name}\">");
         }
     }
     // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
@@ -434,6 +481,8 @@ impl Shot {
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "needs" => (needs(), "Fix the flaky upload test"),
+            "twenty" => (twenty(), ""),
+            "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
             "uncounted" => (uncounted(), ""),
@@ -489,7 +538,8 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        if matches!(self.state.as_str(), "queue" | "needs") {
+        let queue = ["queue", "needs", "twenty", "long-request"];
+        if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
@@ -527,10 +577,11 @@ impl Shot {
                 ink: Rgb(ink),
                 paper: Rgb(paper),
             }),
-            depth: Depth::Full,
+            depth: self.depth,
             pictures: !self.plain && !self.color,
             motion: true,
         };
+        screen.show_pictures(theme.draws());
         let mut canvas = Canvas::new(screen.frame(), self.rows, &theme);
         canvas.turn(0);
         Ok((canvas, theme))
@@ -657,6 +708,41 @@ fn needs() -> Home {
     };
     home.needs.swap(1, 2);
     home.needs.extend([login, work, error]);
+    for need in &mut home.needs {
+        // The daemon takes the client from the session, and a login's item has none.
+        let mut sessions = home.sessions.iter();
+        let session = sessions.find(|session| need.session.as_ref() == Some(&session.id));
+        need.client = session.map(|session| session.client);
+    }
+    home
+}
+
+/// Twenty requests, with titles of one letter, of eighty cells, and with signs of two cells.
+fn twenty() -> Home {
+    let mut home = needs();
+    let titles = [
+        "a",
+        "👩‍🚀 鍵を回す 🇧🇷",
+        "Rotate every signing key on each host that still uses the old one, then tell all",
+        "Name the new settings page",
+    ];
+    let some = std::mem::take(&mut home.needs);
+    let needs = (0..20).map(|n| Need {
+        id: format!("need-{n}"),
+        from: titles[n % titles.len()].into(),
+        ..some[n % some.len()].clone()
+    });
+    home.needs = needs.collect();
+    home
+}
+
+/// A request with far more lines than any pane has rows.
+fn long_request() -> Home {
+    let mut home = needs();
+    let lines = (1..=400).map(|n| format!("rm -f build/part-{n:03}.o"));
+    home.needs[0].text = lines.collect::<Vec<_>>().join("\n");
+    home.needs[0].held = None;
+    home.needs[0].care = false;
     home
 }
 
@@ -812,23 +898,13 @@ fn png(picture: &Picture) -> String {
     KNOWN.with_borrow_mut(|known| known.entry(picture.clone()).or_insert_with(pack).clone())
 }
 
-/// The line that a terminal draws from edge to edge of a cell, so that the rows join.
-fn hairline(sign: char, x: f32, y: f32) -> Option<String> {
-    let (end, below) = (x + CELL.0, y + CELL.1);
-    let (cx, cy, r) = (x + CELL.0 / 2.0, y + CELL.1 / 2.0, CELL.0 / 2.0);
-    Some(match sign {
-        '─' | '━' => format!("M{x:.2} {cy:.2}H{end:.2}"),
-        '│' => format!("M{cx:.2} {y:.2}V{below:.2}"),
-        '╭' => format!(
-            "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
-            cy + r
-        ),
-        '╰' => format!(
-            "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
-            cy - r
-        ),
-        _ => return None,
-    })
+/// How wide the line is that a terminal draws for this sign, from edge to edge of a cell.
+fn hairline(sign: char) -> Option<f32> {
+    match sign {
+        '─' => Some(1.2),
+        '━' => Some(2.4),
+        _ => None,
+    }
 }
 
 /// A cell, in the units of the drawing. The letters of the font are 0.602 em wide.
@@ -836,6 +912,14 @@ const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
 
 fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
+    // The numbered colors that a theme uses, as most terminals show them.
+    let indexed = |index| match index {
+        1 => Rgb([205, 49, 49]),
+        2 => Rgb([13, 188, 121]),
+        3 => Rgb([229, 229, 16]),
+        202 => Rgb([255, 95, 0]),
+        _ => Rgb([0, 0, 0]),
+    };
     let hex = |Rgb([r, g, b]): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
     let colors = theme.colors.expect("the example sets its colors");
     let (ink, paper) = (hex(colors.ink), hex(colors.paper));
@@ -849,12 +933,17 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     );
     let color = |paint: Option<Paint>, own: &str| match paint {
         Some(Paint::Rgb(color)) => hex(color),
-        _ => own.to_owned(),
+        Some(Paint::Index(index)) => hex(indexed(index)),
+        None => own.to_owned(),
     };
     let runs = canvas.grid.runs();
     let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
-    // As in the terminal: the cells' own color, the pictures, and the words above them.
-    for run in &runs {
+    // As in the terminal: the cells' own color, the pictures, and the words above them. A pill
+    // comes after the shades, or the next one covers its end.
+    let pill = Some(Paint::Rgb(ACCENT));
+    let shades = runs.iter().filter(|run| run.look.paper != pill);
+    let pills = runs.iter().filter(|run| run.look.paper == pill);
+    for run in shades.chain(pills) {
         let (x, y) = place(run.x, run.y);
         if run.look.paper.is_some() || run.look.swap {
             let fill = if run.look.swap {
@@ -909,17 +998,20 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
                 "▕" => Some((0.875, 0.125)),
                 _ => None,
             };
-            let start = x + at as f32 * CELL.0;
-            let hairlines: Option<String> = (0..)
-                .zip(letters.chars())
-                .map(|(nth, sign)| hairline(sign, start + nth as f32 * CELL.0, y))
-                .collect();
-            if let Some(path) = hairlines.filter(|path| !path.is_empty()) {
-                let wide = if letters.starts_with('━') { 2.4 } else { 1.2 };
-                let _ = writeln!(
-                    out,
-                    "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"{wide}\"/>"
-                );
+            let lines: Option<Vec<f32>> = letters.chars().map(hairline).collect();
+            if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
+                let mut start = x + at as f32 * CELL.0;
+                for same in lines.chunk_by(|a, b| a == b) {
+                    let end = start + same.len() as f32 * CELL.0;
+                    let _ = writeln!(
+                        out,
+                        "<path d=\"M{start:.2} {:.2}H{end:.2}\" stroke=\"{fill}\" \
+                         stroke-width=\"{}\"{faint}/>",
+                        y + CELL.1 / 2.0,
+                        same[0],
+                    );
+                    start = end;
+                }
             } else if let Some((from, part)) = block {
                 let _ = writeln!(
                     out,
