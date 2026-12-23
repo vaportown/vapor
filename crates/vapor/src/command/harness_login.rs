@@ -29,6 +29,9 @@ because the code of an older email is refused.";
 
 const USAGE: &str = "usage: vapor harness login <claude|codex|antigravity|harness-id>";
 
+const ELSEWHERE: &str = "This signs in on the computer that Vapor's daemon runs on. Run it there, \
+or unset VAPOR_DAEMON_URL to use the daemon of this computer.";
+
 /// Whose login to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Who {
@@ -63,7 +66,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Option<Who>, S
 
 /// Signs in, and returns the exit status: 0 once the login is ready to use.
 pub(super) async fn run(who: Who) -> Result<i32, String> {
-    let home = crate::client::local_person_home("Signing in")?;
+    crate::client::require_person_context("Signing in")?;
+    crate::client::local_endpoint().map_err(|_| ELSEWHERE)?;
+    let home = vapor_os::paths::local_client_home().ok_or("Set HOME first.")?;
     let client = VaporClient::from_env()?;
     SignIn {
         client,
@@ -841,83 +846,11 @@ impl Person {
 mod tests {
     use super::*;
     use crate::client::LocalPoolStore;
-    use std::{env, fs};
+    use crate::onboarding::stand_in::{Home, alone, alone_in_shell};
+    use std::fs;
     use vapor_core::contracts::PoolTransport;
 
-    /// Like Claude Code on a Mac, this keeps the login of a named folder apart from the login
-    /// of its own folder. Each sign-in takes the next account from the file `next`.
-    const CLAUDE: &str = r#"#!/bin/sh
-login="$HOME/.claude/own-login"
-[ -z "$CLAUDE_CONFIG_DIR" ] || login="$CLAUDE_CONFIG_DIR/named-login"
-echo "claude $* in ${CLAUDE_CONFIG_DIR:-its own folder}" >> "$HOME/calls"
-case "$1 $2" in
-"auth status")
-    [ -f "$login" ] || { echo '{"loggedIn":false}'; exit 1; }
-    who=$(cat "$login")
-    echo "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"${who%/*}\",\"orgId\":\"${who#*/}\"}" ;;
-"auth login") . "$HOME/sign-in" ;;
-"auth logout") rm -f "$login" ;;
-*) exit 9 ;;
-esac
-"#;
-
-    const CODEX: &str = r#"#!/bin/sh
-login="$CODEX_HOME/auth.json"
-case "$*" in
-login)
-    echo "codex login in $CODEX_HOME" >> "$HOME/calls"
-    . "$HOME/sign-in" ;;
-app-server*)
-    account=null
-    [ ! -f "$login" ] || account="{\"type\":\"chatgpt\",\"email\":\"$(cat "$login")\",\"accountId\":\"$(cat "$login")\"}"
-    while IFS= read -r line; do
-        case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
-        id=${line#'{"id":'}
-        case "$line" in
-        *'"method":"account/read"'*) out="{\"account\":$account}" ;;
-        *'"method":"account/rateLimits/read"'*) out="{\"accountId\":\"$(cat "$login")\"}" ;;
-        *) out='{}' ;;
-        esac
-        echo "{\"id\":${id%%,*},\"result\":$out}"
-    done ;;
-*) exit 9 ;;
-esac
-"#;
-
-    const AGY: &str = r#"#!/bin/sh
-login="$HOME/.gemini/antigravity-cli/login"
-echo "agy $*" >> "$HOME/calls"
-case "$*" in
-"login --status")
-    [ -f "$login" ] || { echo "Not signed in."; exit 1; }
-    echo "Signed in as $(cat "$login") (Google OAuth)." ;;
-login) . "$HOME/sign-in" ;;
-logout) rm "$login" ;;
-*) exit 9 ;;
-esac
-"#;
-
-    /// What the person does in the browser: pick the next account, or give up.
-    const SIGN_IN: &str = r#"
-who=$(head -n 1 "$HOME/next")
-tail -n +2 "$HOME/next" > "$HOME/rest"
-mv "$HOME/rest" "$HOME/next"
-[ -n "$who" ] && [ "$who" != "give up" ] || exit 1
-mkdir -p "${login%/*}"
-echo "$who" > "$login"
-"#;
-
-    struct Home(PathBuf);
-
     impl Home {
-        fn person_picks(&self, accounts: &[&str]) {
-            fs::write(self.0.join("next"), accounts.join("\n") + "\n").unwrap();
-        }
-
-        fn store(&self) -> LocalPoolStore {
-            LocalPoolStore::open(self.0.join(".config/vapor/pool.json")).unwrap()
-        }
-
         async fn login(&self, who: Who, answers: &[&'static str]) -> Result<i32, String> {
             self.login_with(self.store(), who, answers).await
         }
@@ -936,83 +869,10 @@ echo "$who" > "$login"
             .run(who)
             .await
         }
-
-        /// Each login's ID, name, and folder below the home folder.
-        fn logins(&self) -> Vec<(String, String, Option<String>)> {
-            let rows = self.store().snapshot().unwrap().accounts;
-            rows.into_iter()
-                .map(|row| {
-                    let folder = row.config_dir.map(|dir| {
-                        let below = Path::new(&dir).strip_prefix(&self.0).unwrap();
-                        below.to_str().unwrap().to_owned()
-                    });
-                    (row.id.0, row.label, folder)
-                })
-                .collect()
-        }
-
-        fn row(&self, id: &str) -> AccountRecord {
-            let rows = self.store().snapshot().unwrap().accounts;
-            rows.into_iter().find(|row| row.id.0 == id).unwrap()
-        }
-
-        fn calls(&self, containing: &str) -> usize {
-            let calls = fs::read_to_string(self.0.join("calls")).unwrap_or_default();
-            calls
-                .lines()
-                .filter(|call| call.contains(containing))
-                .count()
-        }
     }
 
     fn login(id: &str, name: &str, folder: Option<&str>) -> (String, String, Option<String>) {
         (id.into(), name.into(), folder.map(str::to_owned))
-    }
-
-    /// Runs the test `name` in a process of its own, where the home folder is empty and the
-    /// clients are stand-ins.
-    fn alone<F: Future<Output = ()>>(name: &str, test: impl FnOnce(Home) -> F) {
-        alone_in_shell(name, &[], test);
-    }
-
-    /// Like [`alone`], in a shell that names folders below the home folder.
-    fn alone_in_shell<F: Future<Output = ()>>(
-        name: &str,
-        folders: &[(&str, &str)],
-        test: impl FnOnce(Home) -> F,
-    ) {
-        const HOME: &str = "VAPOR_SIGN_IN_TEST_HOME";
-        if let Some(home) = env::var_os(HOME) {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            return runtime.block_on(test(Home(home.into())));
-        }
-        let folder = tempfile::tempdir().unwrap();
-        let home = folder.path().canonicalize().unwrap();
-        fs::write(home.join("sign-in"), SIGN_IN).unwrap();
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let mut again = std::process::Command::new(env::current_exe().unwrap());
-        again
-            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
-            .env_clear()
-            .envs([("PATH", "/usr/bin:/bin")])
-            .envs([(HOME, &home), ("HOME", &home)])
-            .envs(folders.iter().map(|(name, below)| (name, home.join(below))));
-        for (variable, client, script) in [
-            ("VAPOR_CLAUDE_BIN", "claude", CLAUDE),
-            ("VAPOR_CODEX_BIN", "codex", CODEX),
-            ("VAPOR_AGY_BIN", "agy", AGY),
-        ] {
-            let program = home.join(client);
-            vapor_test_support::write_executable(&program, script, 0o755);
-            again.env(variable, program);
-        }
-        let ended = again.output().unwrap();
-        let said = String::from_utf8_lossy(&ended.stdout);
-        let failed = String::from_utf8_lossy(&ended.stderr);
-        assert!(
-            ended.status.success() && said.contains("1 passed"),
-            "{said}\n{failed}"
-        );
     }
 
     #[test]
@@ -1045,131 +905,118 @@ echo "$who" > "$login"
 
     #[test]
     fn the_first_login_uses_the_clients_own_folder_and_the_next_one_gets_a_folder() {
-        alone(
-            "the_first_login_uses_the_clients_own_folder_and_the_next_one_gets_a_folder",
-            |home| async move {
-                home.person_picks(&["ann@example.com/1", "bob@example.com/1"]);
-                let claude = || Who::New(ProviderKind::Claude);
-                assert_eq!(home.login(claude(), &[]).await, Ok(0));
-                assert_eq!(home.login(claude(), &[]).await, Ok(0));
-                assert_eq!(home.calls("auth login --claudeai in its own folder"), 1);
+        alone(|home| async move {
+            home.person_picks(&["ann@example.com/1", "bob@example.com/1"]);
+            let claude = || Who::New(ProviderKind::Claude);
+            assert_eq!(home.login(claude(), &[]).await, Ok(0));
+            assert_eq!(home.login(claude(), &[]).await, Ok(0));
+            assert_eq!(home.calls("auth login --claudeai in its own folder"), 1);
 
-                home.person_picks(&["ann@example.com", "bob@example.com"]);
-                let codex = || Who::New(ProviderKind::Codex);
-                assert_eq!(home.login(codex(), &[]).await, Ok(0));
-                assert_eq!(home.login(codex(), &[]).await, Ok(0));
-                let second = ".config/vapor/profiles/codex/1";
-                assert!(home.0.join(second).join("config.toml").is_file());
+            home.person_picks(&["ann@example.com", "bob@example.com"]);
+            let codex = || Who::New(ProviderKind::Codex);
+            assert_eq!(home.login(codex(), &[]).await, Ok(0));
+            assert_eq!(home.login(codex(), &[]).await, Ok(0));
+            let second = ".config/vapor/profiles/codex/1";
+            assert!(home.0.join(second).join("config.toml").is_file());
 
-                assert_eq!(
-                    home.logins(),
-                    [
-                        login("claude:ann-example", "ann@example.com", Some(".claude")),
-                        login(
-                            "claude:bob-example",
-                            "bob@example.com",
-                            Some(".config/vapor/profiles/claude/1")
-                        ),
-                        login("codex:ann-example", "ann@example.com", Some(".codex")),
-                        login("codex:bob-example", "bob@example.com", Some(second)),
-                    ]
-                );
-            },
-        );
+            assert_eq!(
+                home.logins(),
+                [
+                    login("claude:ann-example", "ann@example.com", Some(".claude")),
+                    login(
+                        "claude:bob-example",
+                        "bob@example.com",
+                        Some(".config/vapor/profiles/claude/1")
+                    ),
+                    login("codex:ann-example", "ann@example.com", Some(".codex")),
+                    login("codex:bob-example", "bob@example.com", Some(second)),
+                ]
+            );
+        });
     }
 
     #[test]
     fn a_login_the_client_already_has_needs_no_new_sign_in() {
-        alone(
-            "a_login_the_client_already_has_needs_no_new_sign_in",
-            |home| async move {
-                fs::create_dir(home.0.join(".claude")).unwrap();
-                fs::write(home.0.join(".claude/own-login"), "ann@example.com/1").unwrap();
-                let claude = || Who::New(ProviderKind::Claude);
-                // Asked, and stopped: nothing changes.
-                assert_eq!(home.login(claude(), &[]).await, Ok(1));
-                assert_eq!(home.logins(), []);
-                // "n" leaves that login alone and signs in to another account.
-                home.person_picks(&["bob@example.com/1"]);
-                assert_eq!(home.login(claude(), &["n"]).await, Ok(0));
-                assert_eq!(home.calls("auth login"), 1);
-                // Enter adds it.
-                assert_eq!(home.login(claude(), &[""]).await, Ok(0));
-                assert_eq!(home.calls("auth login"), 1);
-                assert_eq!(
-                    home.logins(),
-                    [
-                        login("claude:ann-example", "ann@example.com", Some(".claude")),
-                        login(
-                            "claude:bob-example",
-                            "bob@example.com",
-                            Some(".config/vapor/profiles/claude/1")
-                        ),
-                    ]
-                );
-            },
-        );
+        alone(|home| async move {
+            home.uses_claude("ann@example.com/1");
+            let claude = || Who::New(ProviderKind::Claude);
+            // Asked, and stopped: nothing changes.
+            assert_eq!(home.login(claude(), &[]).await, Ok(1));
+            assert_eq!(home.logins(), []);
+            // "n" leaves that login alone and signs in to another account.
+            home.person_picks(&["bob@example.com/1"]);
+            assert_eq!(home.login(claude(), &["n"]).await, Ok(0));
+            assert_eq!(home.calls("auth login"), 1);
+            // Enter adds it.
+            assert_eq!(home.login(claude(), &[""]).await, Ok(0));
+            assert_eq!(home.calls("auth login"), 1);
+            assert_eq!(
+                home.logins(),
+                [
+                    login("claude:ann-example", "ann@example.com", Some(".claude")),
+                    login(
+                        "claude:bob-example",
+                        "bob@example.com",
+                        Some(".config/vapor/profiles/claude/1")
+                    ),
+                ]
+            );
+        });
     }
 
     #[test]
     fn an_account_is_added_once_and_a_failed_sign_in_leaves_no_folder() {
-        alone(
-            "an_account_is_added_once_and_a_failed_sign_in_leaves_no_folder",
-            |home| async move {
-                let claude = || Who::New(ProviderKind::Claude);
-                home.person_picks(&["give up", "ann@example.com/1"]);
-                assert_eq!(home.login(claude(), &[""]).await, Ok(0));
-                let folders = home.0.join(".config/vapor/profiles/claude");
-                let left = || fs::read_dir(&folders).unwrap().count();
-                // The same account, and then the person stops.
-                home.person_picks(&["ann@example.com/1"]);
-                assert_eq!(home.login(claude(), &[]).await, Ok(1));
-                assert_eq!((home.logins().len(), left()), (1, 0));
-                // On a Mac the login is outside the folder, so the client removes it.
-                assert_eq!(home.calls("auth logout in "), 1);
-                assert_eq!(home.calls("auth logout in its own folder"), 0);
-                // The same address in another organization is another login.
-                home.person_picks(&["ann@example.com/2"]);
-                assert_eq!(home.login(claude(), &[]).await, Ok(0));
-                assert_eq!((home.logins().len(), left()), (2, 1));
-            },
-        );
+        alone(|home| async move {
+            let claude = || Who::New(ProviderKind::Claude);
+            home.person_picks(&["give up", "ann@example.com/1"]);
+            assert_eq!(home.login(claude(), &[""]).await, Ok(0));
+            let folders = home.0.join(".config/vapor/profiles/claude");
+            let left = || fs::read_dir(&folders).unwrap().count();
+            // The same account, and then the person stops.
+            home.person_picks(&["ann@example.com/1"]);
+            assert_eq!(home.login(claude(), &[]).await, Ok(1));
+            assert_eq!((home.logins().len(), left()), (1, 0));
+            // On a Mac the login is outside the folder, so the client removes it.
+            assert_eq!(home.calls("auth logout in "), 1);
+            assert_eq!(home.calls("auth logout in its own folder"), 0);
+            // The same address in another organization is another login.
+            home.person_picks(&["ann@example.com/2"]);
+            assert_eq!(home.login(claude(), &[]).await, Ok(0));
+            assert_eq!((home.logins().len(), left()), (2, 1));
+        });
     }
 
     #[test]
     fn signing_in_again_asks_for_the_same_account() {
-        alone(
-            "signing_in_again_asks_for_the_same_account",
-            |home| async move {
-                home.person_picks(&["ann@example.com/1"]);
-                assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
-                let again = || Who::Harness("claude:ann-example".into());
-                let mut row = home.row("claude:ann-example");
-                row.readiness = AccountReadiness::SignedOut;
-                home.store().upsert_account(row).unwrap();
-                // Another account signs in. The login says so until the right one is back.
-                home.person_picks(&["bob@example.com/1"]);
-                assert_eq!(home.login(again(), &[]).await, Ok(1));
-                assert_eq!(home.row("claude:ann-example").label, "bob@example.com");
-                let mut row = home.row("claude:ann-example");
-                row.label = "ann@example.com".into();
-                home.store().upsert_account(row).unwrap();
-                home.person_picks(&["bob@example.com/1", "ann@example.com/1"]);
-                assert_eq!(home.login(again(), &[""]).await, Ok(0));
-                let row = home.row("claude:ann-example");
-                assert_eq!(row.label, "ann@example.com");
-                assert_eq!(row.readiness, AccountReadiness::Ready);
-                assert_eq!(home.calls("--email ann@example.com in its own folder"), 3);
-                // The other organization of the same address isn't this login.
-                home.person_picks(&["ann@example.com/2"]);
-                assert_eq!(home.login(again(), &[]).await, Ok(1));
-                assert!(
-                    home.login(Who::Harness("claude:x".into()), &[])
-                        .await
-                        .is_err()
-                );
-            },
-        );
+        alone(|home| async move {
+            home.person_picks(&["ann@example.com/1"]);
+            assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
+            let again = || Who::Harness("claude:ann-example".into());
+            let mut row = home.row("claude:ann-example");
+            row.readiness = AccountReadiness::SignedOut;
+            home.store().upsert_account(row).unwrap();
+            // Another account signs in. The login says so until the right one is back.
+            home.person_picks(&["bob@example.com/1"]);
+            assert_eq!(home.login(again(), &[]).await, Ok(1));
+            assert_eq!(home.row("claude:ann-example").label, "bob@example.com");
+            let mut row = home.row("claude:ann-example");
+            row.label = "ann@example.com".into();
+            home.store().upsert_account(row).unwrap();
+            home.person_picks(&["bob@example.com/1", "ann@example.com/1"]);
+            assert_eq!(home.login(again(), &[""]).await, Ok(0));
+            let row = home.row("claude:ann-example");
+            assert_eq!(row.label, "ann@example.com");
+            assert_eq!(row.readiness, AccountReadiness::Ready);
+            assert_eq!(home.calls("--email ann@example.com in its own folder"), 3);
+            // The other organization of the same address isn't this login.
+            home.person_picks(&["ann@example.com/2"]);
+            assert_eq!(home.login(again(), &[]).await, Ok(1));
+            assert!(
+                home.login(Who::Harness("claude:x".into()), &[])
+                    .await
+                    .is_err()
+            );
+        });
     }
 
     /// Vapor 0.7 saved this for `vapor harness add --provider claude`, and it kept no trace of
@@ -1190,90 +1037,80 @@ echo "$who" > "$login"
 
     #[test]
     fn signing_in_to_a_login_without_a_folder_saves_its_folder() {
-        alone(
-            "signing_in_to_a_login_without_a_folder_saves_its_folder",
-            |home| async move {
-                as_0_7_saved(&home, "ann@example.com (local)");
-                home.person_picks(&["ann@example.com/1"]);
-                let old = || Who::Harness("claude:old".into());
-                assert_eq!(home.login(old(), &[]).await, Ok(0));
-                assert_eq!(home.calls("--email ann@example.com in its own folder"), 1);
-                let saved = [login(
-                    "claude:old",
-                    "ann@example.com (local)",
-                    Some(".claude"),
-                )];
-                assert_eq!(home.logins(), saved);
-            },
-        );
+        alone(|home| async move {
+            as_0_7_saved(&home, "ann@example.com (local)");
+            home.person_picks(&["ann@example.com/1"]);
+            let old = || Who::Harness("claude:old".into());
+            assert_eq!(home.login(old(), &[]).await, Ok(0));
+            assert_eq!(home.calls("--email ann@example.com in its own folder"), 1);
+            let saved = [login(
+                "claude:old",
+                "ann@example.com (local)",
+                Some(".claude"),
+            )];
+            assert_eq!(home.logins(), saved);
+        });
     }
 
     #[test]
     fn the_folder_that_the_shell_names_is_saved_with_the_login() {
-        alone_in_shell(
-            "the_folder_that_the_shell_names_is_saved_with_the_login",
-            &[("CLAUDE_CONFIG_DIR", "mine")],
-            |home| async move {
-                fs::create_dir(home.0.join("mine")).unwrap();
-                fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
-                let shell = async || {
-                    let client = VaporClient::standalone(home.store());
-                    logins::save_shell_folder(&client, &home.0).await.unwrap()
-                };
-                // The login that used the shell's folder all along gets it, whatever its name.
-                as_0_7_saved(&home, "Claude (default)");
-                assert!(shell().await.is_some());
-                let saved = [login("claude:old", "Claude (default)", Some("mine"))];
-                assert_eq!(home.logins(), saved);
-                assert!(shell().await.is_none(), "it is saved now");
-                // One that is called by another address isn't that login.
-                home.store()
-                    .remove_account(&AccountId("claude:old".into()), true)
-                    .unwrap();
-                as_0_7_saved(&home, "bob@example.com");
-                assert!(shell().await.is_some());
-                assert_eq!(
-                    home.logins(),
-                    [
-                        login("claude:ann-example", "ann@example.com", Some("mine")),
-                        login("claude:old", "bob@example.com", None),
-                    ]
-                );
-                assert_eq!(home.calls("auth login"), 0);
-            },
-        );
+        alone_in_shell(&[("CLAUDE_CONFIG_DIR", "mine")], |home| async move {
+            fs::create_dir(home.0.join("mine")).unwrap();
+            fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
+            let shell = async || {
+                let client = VaporClient::standalone(home.store());
+                logins::save_shell_folder(&client, &home.0).await.unwrap()
+            };
+            // The login that used the shell's folder all along gets it, whatever its name.
+            as_0_7_saved(&home, "Claude (default)");
+            assert!(shell().await.is_some());
+            let saved = [login("claude:old", "Claude (default)", Some("mine"))];
+            assert_eq!(home.logins(), saved);
+            assert!(shell().await.is_none(), "it is saved now");
+            // One that is called by another address isn't that login.
+            home.store()
+                .remove_account(&AccountId("claude:old".into()), true)
+                .unwrap();
+            as_0_7_saved(&home, "bob@example.com");
+            assert!(shell().await.is_some());
+            assert_eq!(
+                home.logins(),
+                [
+                    login("claude:ann-example", "ann@example.com", Some("mine")),
+                    login("claude:old", "bob@example.com", None),
+                ]
+            );
+            assert_eq!(home.calls("auth login"), 0);
+        });
     }
 
     #[test]
     fn signing_in_again_ends_a_hold_that_was_about_the_sign_in() {
-        alone(
-            "signing_in_again_ends_a_hold_that_was_about_the_sign_in",
-            |home| async move {
+        alone(|home| async move {
+            home.person_picks(&["ann@example.com/1"]);
+            assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
+            let id = AccountId("claude:ann-example".into());
+            let signs_in = async |reason: &str, answers: &[&'static str]| {
+                let store = home.store();
+                store.hold_account(&id, reason.into()).unwrap();
+                drop(store);
                 home.person_picks(&["ann@example.com/1"]);
-                assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
-                let id = AccountId("claude:ann-example".into());
-                let signs_in = async |reason: &str, answers: &[&'static str]| {
-                    let store = home.store();
-                    store.hold_account(&id, reason.into()).unwrap();
-                    drop(store);
-                    home.person_picks(&["ann@example.com/1"]);
-                    let again = Who::Harness(id.0.clone());
-                    assert_eq!(home.login(again, answers).await, Ok(0), "{reason}");
-                    home.row(&id.0).readiness
-                };
-                for reason in ["Signed out", "OAuth token expired", "needs /login"] {
-                    assert_eq!(signs_in(reason, &[]).await, AccountReadiness::Ready);
-                }
-                // Whoever set another hold may still want it.
-                let other = "Keep this login for the design review";
-                let held = AccountReadiness::Held {
-                    reason: other.into(),
-                };
-                assert_eq!(signs_in(other, &["n"]).await, held);
-                assert_eq!(signs_in(other, &[]).await, held, "nobody answers");
-                assert_eq!(signs_in(other, &[""]).await, AccountReadiness::Ready);
-            },
-        );
+                let again = Who::Harness(id.0.clone());
+                assert_eq!(home.login(again, answers).await, Ok(0), "{reason}");
+                home.row(&id.0).readiness
+            };
+            for reason in ["Signed out", "OAuth token expired", "needs /login"] {
+                assert_eq!(signs_in(reason, &[]).await, AccountReadiness::Ready);
+            }
+            // Whoever set another hold may still want it.
+            let other = "Keep this login for the design review";
+            let held = AccountReadiness::Held {
+                reason: other.into(),
+            };
+            assert_eq!(signs_in(other, &["n"]).await, held);
+            assert_eq!(signs_in(other, &[]).await, held, "nobody answers");
+            assert_eq!(signs_in(other, &[""]).await, AccountReadiness::Ready);
+        });
         let until = vapor_core::ranking::hold_readiness("signed out".into(), Some(9));
         assert_eq!(hold(&until), Some("signed out"));
         assert_eq!(hold(&AccountReadiness::SignedOut), None);
@@ -1281,64 +1118,61 @@ echo "$who" > "$login"
 
     #[test]
     fn antigravity_says_which_login_it_replaces_first() {
-        alone(
-            "antigravity_says_which_login_it_replaces_first",
-            |home| async move {
-                let agy = || Who::New(ProviderKind::Antigravity);
-                home.person_picks(&["ann@example.com"]);
-                assert_eq!(home.login(agy(), &[]).await, Ok(0));
-                let state = |id: &str| {
-                    let meta = ExclusiveSlotMeta::from_record(&home.row(id)).unwrap();
-                    (meta.state, meta.email.unwrap())
-                };
-                let active = |email: &str| (ExclusiveSlotState::Active, email.to_owned());
-                let parked = |email: &str| (ExclusiveSlotState::Parked, email.to_owned());
-                assert_eq!(state("agy:ann-example"), active("ann@example.com"));
+        alone(|home| async move {
+            let agy = || Who::New(ProviderKind::Antigravity);
+            home.person_picks(&["ann@example.com"]);
+            assert_eq!(home.login(agy(), &[]).await, Ok(0));
+            let state = |id: &str| {
+                let meta = ExclusiveSlotMeta::from_record(&home.row(id)).unwrap();
+                (meta.state, meta.email.unwrap())
+            };
+            let active = |email: &str| (ExclusiveSlotState::Active, email.to_owned());
+            let parked = |email: &str| (ExclusiveSlotState::Parked, email.to_owned());
+            assert_eq!(state("agy:ann-example"), active("ann@example.com"));
 
-                // Nothing is signed out before the person agrees, or while a session runs.
-                home.person_picks(&["bob@example.com"]);
-                assert_eq!(home.login(agy(), &[]).await, Ok(1));
-                let busy = home.store();
-                let session = vapor_proto::AcquireLeaseRequest {
-                    session_id: vapor_proto::SessionId("session".into()),
-                    host_id: vapor_proto::HostId("local".into()),
-                    provider: ProviderKind::Antigravity,
-                    tier: vapor_proto::ModelTier::Frontier,
-                    exclude_accounts: Vec::new(),
-                    allow_model_fallback: true,
-                    allow_cross_provider: false,
-                    has_queued_images: false,
-                    ttl_secs: 600,
-                };
-                assert!(busy.acquire_lease(session).unwrap().is_some());
-                assert_eq!(home.login_with(busy, agy(), &[""]).await, Ok(1));
-                // Nor while Vapor itself changes the login.
-                let ann = home.row("agy:ann-example");
-                let mut moving = ann.clone();
-                let mut meta = slot(&moving);
-                meta.state = ExclusiveSlotState::Switching;
-                meta.apply_to_record(&mut moving);
-                home.store().upsert_account(moving).unwrap();
-                assert_eq!(home.login(agy(), &[""]).await, Ok(1));
-                assert_eq!(home.calls("agy logout"), 0);
-                home.store().upsert_account(ann).unwrap();
+            // Nothing is signed out before the person agrees, or while a session runs.
+            home.person_picks(&["bob@example.com"]);
+            assert_eq!(home.login(agy(), &[]).await, Ok(1));
+            let busy = home.store();
+            let session = vapor_proto::AcquireLeaseRequest {
+                session_id: vapor_proto::SessionId("session".into()),
+                host_id: vapor_proto::HostId("local".into()),
+                provider: ProviderKind::Antigravity,
+                tier: vapor_proto::ModelTier::Frontier,
+                exclude_accounts: Vec::new(),
+                allow_model_fallback: true,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 600,
+            };
+            assert!(busy.acquire_lease(session).unwrap().is_some());
+            assert_eq!(home.login_with(busy, agy(), &[""]).await, Ok(1));
+            // Nor while Vapor itself changes the login.
+            let ann = home.row("agy:ann-example");
+            let mut moving = ann.clone();
+            let mut meta = slot(&moving);
+            meta.state = ExclusiveSlotState::Switching;
+            meta.apply_to_record(&mut moving);
+            home.store().upsert_account(moving).unwrap();
+            assert_eq!(home.login(agy(), &[""]).await, Ok(1));
+            assert_eq!(home.calls("agy logout"), 0);
+            home.store().upsert_account(ann).unwrap();
 
-                assert_eq!(home.login(agy(), &[""]).await, Ok(0));
-                assert_eq!(home.calls("agy logout"), 1);
-                assert_eq!(state("agy:ann-example"), parked("ann@example.com"));
-                assert_eq!(state("agy:bob-example"), active("bob@example.com"));
+            assert_eq!(home.login(agy(), &[""]).await, Ok(0));
+            assert_eq!(home.calls("agy logout"), 1);
+            assert_eq!(state("agy:ann-example"), parked("ann@example.com"));
+            assert_eq!(state("agy:bob-example"), active("bob@example.com"));
 
-                // Back to the first one, which `vapor harness login <id>` also does.
-                home.person_picks(&["ann@example.com"]);
-                let ann = Who::Harness("agy:ann-example".into());
-                assert_eq!(home.login(ann.clone(), &[""]).await, Ok(0));
-                assert_eq!(state("agy:ann-example"), active("ann@example.com"));
-                assert_eq!(state("agy:bob-example"), parked("bob@example.com"));
-                // It is active now, so there is nothing to do.
-                assert_eq!(home.login(ann, &[]).await, Ok(0));
-                assert_eq!(home.calls("agy logout"), 2);
-            },
-        );
+            // Back to the first one, which `vapor harness login <id>` also does.
+            home.person_picks(&["ann@example.com"]);
+            let ann = Who::Harness("agy:ann-example".into());
+            assert_eq!(home.login(ann.clone(), &[""]).await, Ok(0));
+            assert_eq!(state("agy:ann-example"), active("ann@example.com"));
+            assert_eq!(state("agy:bob-example"), parked("bob@example.com"));
+            // It is active now, so there is nothing to do.
+            assert_eq!(home.login(ann, &[]).await, Ok(0));
+            assert_eq!(home.calls("agy logout"), 2);
+        });
     }
 
     #[test]
@@ -1354,6 +1188,7 @@ echo "$who" > "$login"
         let mut local = logins::record(&place, &account("ann@example.com"));
         local.id = AccountId("agy:local".into());
         local.label = "Antigravity (local)".into();
+        local.facets.clear();
         let (ann, bob) = (account("Ann@example.com"), account("bob@example.com"));
         let (parked, active) = active_login(vec![local.clone()], None, Some(&ann), &bob, 7);
         assert_eq!(parked.len(), 1);
@@ -1362,10 +1197,9 @@ echo "$who" > "$login"
         assert!(matches!(active, Active::New(row) if row.id.0 == "agy:bob-example"));
         // With nobody signed in before, it is the login that just signed in, also when another
         // one was active and the person asked for this one.
-        let mut other = logins::record(&place, &account("cat@example.com"));
+        let other = logins::record(&place, &account("cat@example.com"));
         let asked = local.id.clone();
         let alone = active_login(vec![local.clone()], None, None, &bob, 7);
-        slot(&other).apply_to_record(&mut other);
         let among = active_login(vec![other, local], Some(&asked), None, &bob, 7);
         for ((parked, active), others) in [(alone, 0), (among, 1)] {
             assert_eq!(parked.len(), others);
@@ -1380,30 +1214,27 @@ echo "$who" > "$login"
 
     #[test]
     fn a_client_that_is_missing_or_silent_is_named() {
-        alone(
-            "a_client_that_is_missing_or_silent_is_named",
-            |home| async move {
-                let script = |who| {
-                    SignIn {
-                        client: VaporClient::standalone(home.store()),
-                        home: home.0.clone(),
-                        person: Person::Away,
-                    }
-                    .run(who)
-                };
-                fs::remove_file(home.0.join("codex")).unwrap();
-                let why = script(Who::New(ProviderKind::Codex)).await.unwrap_err();
-                assert!(why.contains("Codex isn't installed"), "{why}");
-                assert!(why.contains("https://"), "{why}");
-                // A script can't confirm that a login goes away, so nothing goes.
-                home.person_picks(&["ann@example.com"]);
-                let agy = || Who::New(ProviderKind::Antigravity);
-                assert_eq!(script(agy()).await, Ok(0));
-                let why = script(agy()).await.unwrap_err();
-                assert!(why.contains("Signing in replaces ann@example.com"), "{why}");
-                assert_eq!(home.calls("agy logout"), 0);
-                assert!(!home.0.join(".config/vapor/profiles").exists());
-            },
-        );
+        alone(|home| async move {
+            let script = |who| {
+                SignIn {
+                    client: VaporClient::standalone(home.store()),
+                    home: home.0.clone(),
+                    person: Person::Away,
+                }
+                .run(who)
+            };
+            fs::remove_file(home.0.join("bin/codex")).unwrap();
+            let why = script(Who::New(ProviderKind::Codex)).await.unwrap_err();
+            assert!(why.contains("Codex isn't installed"), "{why}");
+            assert!(why.contains("https://"), "{why}");
+            // A script can't confirm that a login goes away, so nothing goes.
+            home.person_picks(&["ann@example.com"]);
+            let agy = || Who::New(ProviderKind::Antigravity);
+            assert_eq!(script(agy()).await, Ok(0));
+            let why = script(agy()).await.unwrap_err();
+            assert!(why.contains("Signing in replaces ann@example.com"), "{why}");
+            assert_eq!(home.calls("agy logout"), 0);
+            assert!(!home.0.join(".config/vapor/profiles").exists());
+        });
     }
 }

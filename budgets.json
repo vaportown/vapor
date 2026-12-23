@@ -16,10 +16,6 @@
       "unit": "ms",
       "note": "From a key press to the next frame, including opening and closing the session list."
     },
-    "route_dispatch_us_p99": {
-      "max": 6,
-      "unit": "us"
-    },
     "approval_menu_ms_p95": {
       "max": 1.5,
       "unit": "ms"

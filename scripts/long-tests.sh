@@ -38,23 +38,13 @@ VAPORD_LONG_RUN=(
   probe::tests::probes_native_claude_and_codex_with_json_fallback
   probe::tests::refresh_reads_the_sign_in_of_a_claude_harness_with_no_profile_directory
   probe::tests::refresh_respects_native_claude_signout_and_profile_scope
+  rex_client::tests::a_recovery_tab_is_asked_for_again_only_after_a_lost_answer
   rex_client::tests::a_rex_query_that_never_answers_is_stopped_at_the_deadline
-  rex_client::tests::cli_rex_client_list_sessions_inspects_and_focus_skips_cli_clients
   rex_client::tests::focus_is_one_rex_call
   rex_client::tests::focus_reports_an_app_that_did_not_switch_and_a_closed_session
   rex_client::tests::focus_with_no_rex_server_finds_no_session
-  rex_client::tests::list_sessions_inspects_sessions_together
-  rex_client::tests::missing_replies::a_legacy_rex_gets_only_one_launch_after_a_lost_reply
-  rex_client::tests::missing_replies::a_post_send_disconnect_uses_the_guarded_replay
-  rex_client::tests::missing_replies::a_recorded_launch_recovers_the_same_request_on_the_same_rex_instance
-  rex_client::tests::missing_replies::a_resume_retries_the_exact_rex_request_after_a_lost_acknowledgement
-  rex_client::tests::missing_replies::a_split_never_confirms_or_closes_the_anchor_as_the_new_pane
-  rex_client::tests::missing_replies::an_unresponsive_initial_resume_leaves_the_launch_uncertain
-  rex_client::tests::missing_replies::focus_that_gets_no_answer_fails_and_starts_nothing_more
-  rex_client::tests::missing_replies::refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch
-  rex_client::tests::missing_replies::retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection
-  scoped_settings::tests::mission_selection_uses_the_release_available_after_preview
-  state::slot_owner::preview_admission_and_lease_agree_across_a_restart
+  rex_client::tests::focus_that_gets_no_answer_fails_and_starts_nothing_more
+  state::slot_owner::only_the_named_login_gets_a_lease_across_a_restart
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 

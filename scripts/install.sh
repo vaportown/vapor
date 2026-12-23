@@ -255,15 +255,54 @@ write_receipt() {
     mv -f "$receipt_tmp" "$config_dir/install.json"
 }
 
-# Says what a running vapord does after an upgrade: it restarts into the new release once
-# no session is running, and an older one needs `vapor daemon restart`.
+# The program that the system starts when the person logs in, if Vapor's service is installed.
+service_program() {
+    if [ "$(uname -s)" = Darwin ]; then
+        sed -n '/<key>ProgramArguments</,/<\/string>/s/.*<string>\(.*\)<\/string>.*/\1/p' \
+            "$HOME/Library/LaunchAgents/town.vapor.vapord.plist"
+    else
+        sed -n 's/^ExecStart="\([^"]*\)".*/\1/p' \
+            "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/vapord.service"
+    fi 2>/dev/null
+}
+
+# Says what becomes of the daemon after an update. A service from another install, such as a
+# removed package, would never start this one.
 report_daemon() {
+    program="$(service_program)" || program=""
+    if [ -n "$program" ] && ! [ "$program" -ef "$INSTALL_DIR/vapord" ]; then
+        log ""
+        log "Vapor's service starts another copy, ${program}."
+        log "To start this one instead, run \`vapor daemon install\`."
+        return
+    fi
     running="$(curl -fsS --max-time 2 http://127.0.0.1:7845/v1/health 2>/dev/null | \
         sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || running=""
     [ -n "$running" ] && [ "$running" != "${version#v}" ] || return 0
     log ""
-    log "vapord ${running} is running. A vapord that has \`vapor update\` restarts into ${version#v} by itself"
-    log "once no session is running; run \`vapor daemon restart\` to restart it now."
+    log "Vapor's daemon runs ${running}. It restarts into ${version#v} by itself once no session"
+    log "is running. To restart it sooner, run \`vapor daemon restart\`."
+}
+
+# Says one thing to do next. With --open, Vapor opens by itself.
+next_step() {
+    run=vapor
+    found="$(command -v vapor)" || found=""
+    if ! [ "$found" -ef "$INSTALL_DIR/vapor" ]; then
+        run="${INSTALL_DIR}/vapor"
+        log ""
+        if [ -n "$found" ]; then
+            log "Your shell finds another copy first, ${found}."
+        else
+            log "Your shell doesn't look for programs in that folder."
+        fi
+        log "To run this one as \`vapor\`, add this line to your shell's profile:"
+        log "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    fi
+    [ "${1:-}" != --open ] || return 0
+    log ""
+    log "Next, run:"
+    log "  ${run}"
 }
 
 sha256_file() {
@@ -492,8 +531,7 @@ install_vapor() {
         # no folder `current` may name is ever moved or removed here.
         release_name="${version#v}"
         [ ! -e "$versions_dir/$release_name" ] || release_name="${version#v}+r$(date +%s)p$$"
-        release_dir="$versions_dir/$release_name"
-        mv "$version_stage" "$release_dir"
+        mv "$version_stage" "$versions_dir/$release_name"
         version_stage=""
         previous_current="$(readlink "$data_dir/current" 2>/dev/null || true)"
         publishing=true
@@ -503,7 +541,6 @@ install_vapor() {
         # one gets `current` first, so each link it publishes leads to a whole release.
         [ -n "$previous_current" ] || publish_current
     else
-        release_dir="$INSTALL_DIR"
         publishing=true
     fi
     for name in $names; do
@@ -528,31 +565,9 @@ install_vapor() {
     [ "$layout" = plain ] || exec 8>&-
 
     log ""
-    if [ "$layout" = linked ]; then
-        log "Installed vapor and vapord ${version#v} to ${INSTALL_DIR} (programs in ${release_dir})"
-    else
-        log "Installed vapor and vapord ${version#v} to ${INSTALL_DIR}"
-    fi
+    log "Installed Vapor ${version#v} in ${INSTALL_DIR}."
     report_daemon
-
-    case ":${PATH}:" in
-        *":${INSTALL_DIR}:"*)
-            ;;
-        *)
-            log ""
-            log "Add ${INSTALL_DIR} to your PATH:"
-            log "  export PATH=\"${INSTALL_DIR}:\$PATH\""
-            ;;
-    esac
-
-    [ "${1:-}" != --open ] || return 0
-    log ""
-    log "Next steps:"
-    log "  1. Add your signed-in harnesses:  vapor harness import"
-    log "  2. Open the live pool TUI:        vapor"
-    log "  3. Start a session:               vapor claude  (or: vapor codex, vapor agy)"
-    log ""
-    log "Update later with: vapor update"
+    next_step "${1:-}"
 }
 
 main() {

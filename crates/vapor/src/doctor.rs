@@ -133,7 +133,8 @@ async fn examine(
         };
         let health = client.health_info().await.ok().flatten();
         let version = health.map(|health| health.version);
-        let daemon = service(version.as_deref(), service_file.is_file());
+        let gone = crate::daemon::missing_program(service_file);
+        let daemon = service(version.as_deref(), service_file.is_file(), gone.as_deref());
         let logins = match version {
             None => Vec::new(),
             Some(_) => match client.snapshot().await {
@@ -162,8 +163,17 @@ pub(crate) fn service_file(home: &Path) -> PathBuf {
     }
 }
 
-fn service(running: Option<&str>, installed: bool) -> Check {
+fn service(running: Option<&str>, installed: bool, gone: Option<&Path>) -> Check {
     const OWN: &str = env!("CARGO_PKG_VERSION");
+    if let Some(program) = gone {
+        let program = terminal_safe(&program.to_string_lossy());
+        let says = format!("Vapor's service starts {program}, which is gone.");
+        let fix = "Run `vapor daemon install`.";
+        return match running {
+            None => Check::error("daemon", says, fix),
+            Some(_) => Check::warn("daemon", says, fix),
+        };
+    }
     let log = if crate::systemd::applies() {
         "`journalctl --user -u vapord`"
     } else {
@@ -387,7 +397,7 @@ mod tests {
     fn each_state_of_the_daemon_has_one_next_step() {
         let own = env!("CARGO_PKG_VERSION");
         let step = |running, installed| {
-            let check = service(running, installed);
+            let check = service(running, installed, None);
             (check.status, check.fix)
         };
         let run = |command: &str| Some(format!("Run `vapor daemon {command}`."));
@@ -405,6 +415,16 @@ mod tests {
         let (status, fix) = step(None, true);
         assert_eq!(status, CheckStatus::Error);
         assert!(fix.unwrap().starts_with("Run `vapor daemon start`."));
+        // Also while an old copy runs, because a restart would only end it.
+        for (running, mark) in [(None, "✗"), (Some("0.0.1"), "⚠")] {
+            assert_eq!(
+                says(&[service(running, true, Some(Path::new("/old/vapord")))]),
+                format!(
+                    "{mark} Vapor's service starts /old/vapord, which is gone.\n  \
+                     Run `vapor daemon install`.\n"
+                )
+            );
+        }
     }
 
     #[test]

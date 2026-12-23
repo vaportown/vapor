@@ -43,25 +43,22 @@ pub(crate) fn read(
 
 fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
     let panes = Panes::of(layout);
-    let (mut sessions, conversations): (Vec<_>, Vec<_>) = state
+    let (mut sessions, sources): (Vec<_>, Vec<_>) = state
         .with_tasks(|tasks| {
             tasks
                 .records()
                 .filter(|task| is_here(state, task) && state_of(task) != SessionState::Closed)
-                .map(|task| (session(task, &panes), conversation(task)))
+                .map(|task| (session(task, &panes), Source::of(task)))
                 .unzip()
         })
         .unwrap_or_default();
 
     let kept = state.home_kept();
-    let ids: Vec<_> = conversations.iter().flatten().map(String::as_str).collect();
-    let mut lanes = kept.lanes(state, &ids).into_iter();
+    let stories = kept.stories(state, &sources);
     let mut chapters = Vec::new();
-    for (session, conversation) in sessions.iter_mut().zip(&conversations) {
+    for (session, story) in sessions.iter_mut().zip(&stories) {
         session.updated = kept.since(&session.id, session.state, session.updated);
-        if let Some(lane) = conversation.as_ref().and_then(|_| lanes.next()) {
-            lane.fill(session, &mut chapters);
-        }
+        story.fill(session, &mut chapters);
     }
     // Reading the models costs something, and a session rarely waits for usage.
     if sessions.iter().any(|session| session.state == WAITS) {
@@ -96,14 +93,12 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
     let mut rows = Vec::new();
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
-            let session = session(task, &panes);
-            match conversation(task) {
-                // A mission lists its closed sessions itself.
-                Some(_) if is_closed(&session) && session.mission.is_some() => {}
-                Some(id) => rows.push((session, id)),
-                // It has only just started, so its conversation has no ID yet.
-                None if !is_closed(&session) => rows.push((session, task.id.clone())),
-                None => {}
+            let (session, source) = (session(task, &panes), Source::of(task));
+            // Without its conversation it can't be reopened, and a mission lists its closed
+            // sessions itself.
+            let lost = source.conversation.is_none() || session.mission.is_some();
+            if !(is_closed(&session) && lost) {
+                rows.push((session, source));
             }
         }
     });
@@ -111,17 +106,20 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
     // A conversation may have a record for each time it was resumed. The open one stands for
     // all, or else the newest.
     let mut seen = HashSet::new();
-    rows.retain(|(_, id)| seen.insert(id.clone()));
+    rows.retain(|(_, source)| match &source.conversation {
+        Some(id) => seen.insert(id.clone()),
+        None => true,
+    });
     rows.retain(|(session, _)| open_too || is_closed(session));
 
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
     for some in rows.chunks(16) {
-        let ids: Vec<_> = some.iter().map(|(_, id)| id.as_str()).collect();
-        let lanes = state.home_kept().lanes(state, &ids);
-        for ((session, _), lane) in some.iter().zip(lanes) {
-            if let Some(hit) = lane.find(&query, &session.title) {
-                found.push((hit.rank(), session, lane));
+        let sources = some.iter().map(|(_, source)| source);
+        let stories = state.home_kept().stories(state, sources);
+        for ((session, _), story) in some.iter().zip(stories) {
+            if let Some(hit) = story.find(&query, &session.title) {
+                found.push((hit.rank(), session, story));
             }
         }
         if query.is_empty() && found.len() >= CLOSED {
@@ -132,9 +130,9 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
     found.sort_by_key(|(rank, ..)| *rank);
     let mut chapters = Vec::new();
     let best = found.into_iter().take(CLOSED);
-    let sessions = best.map(|(_, session, lane)| {
+    let sessions = best.map(|(_, session, story)| {
         let mut session = session.clone();
-        lane.fill(&mut session, &mut chapters);
+        story.fill(&mut session, &mut chapters);
         session
     });
     (sessions.collect(), chapters)
@@ -142,14 +140,11 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
 
 /// Every chapter of these sessions, closed ones too.
 pub(crate) fn chapters_of(state: &DaemonState, tasks: &[TaskRecord]) -> Vec<Chapter> {
-    let (sessions, ids): (Vec<_>, Vec<_>) = tasks
-        .iter()
-        .filter_map(|task| Some((&task.id, conversation(task)?)))
-        .unzip();
-    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-    let lanes = state.home_kept().lanes(state, &ids);
-    let each = sessions.into_iter().zip(&lanes);
-    each.flat_map(|(id, lane)| lane.chapters(id)).collect()
+    let sources: Vec<_> = tasks.iter().map(Source::of).collect();
+    let stories = state.home_kept().stories(state, &sources);
+    let each = tasks.iter().zip(&stories);
+    each.flat_map(|(task, story)| story.numbered(&task.id))
+        .collect()
 }
 
 /// The title that people read for this session, wherever it appears.
@@ -157,15 +152,14 @@ pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
     Panes::of(rex_link::layout(state).as_deref()).title(task)
 }
 
-/// A summary of this conversation was written. Its first chapter gives the session a better
-/// title than its prompt did.
-pub(crate) async fn summarized(state: &DaemonState, id: &str, conversation: &str) {
+/// A summary of this session was written. Its first chapter gives the session a better title
+/// than its prompt did.
+pub(crate) async fn summarized(state: &DaemonState, id: &str) {
     super::touch(state);
-    let reader = state.clone();
-    let (id, conversation) = (id.to_owned(), conversation.to_owned());
+    let (reader, id) = (state.clone(), id.to_owned());
     let titles = crate::blocking::run(move || {
         let layout = rex_link::layout(&reader);
-        let (old, new) = better_title(&reader, layout.as_deref(), &id, &conversation)?;
+        let (old, new) = better_title(&reader, layout.as_deref(), &id)?;
         Some((id, old, new))
     });
     if let Ok(Some((id, old, new))) = titles.await {
@@ -179,17 +173,17 @@ fn better_title(
     state: &DaemonState,
     layout: Option<&Layout>,
     id: &str,
-    conversation: &str,
 ) -> Option<(String, String)> {
     let task = state.get_task(id)?;
     // A mission names its own sessions, and a person may name a pane in Rex.
     if mission_of(&task).is_some() || Panes::of(layout).named(&task).is_some() {
         return None;
     }
-    let lane = state.home_kept().lanes(state, &[conversation]).pop()?;
-    let mut titles = lane
-        .chapters
-        .iter()
+    let source = Source::of(&task);
+    let story = state.home_kept().stories(state, [&source]).pop()?;
+    let mut titles = story
+        .chapters()
+        .into_iter()
         .map(|chapter| &chapter.title)
         .filter(|title| is_written(title));
     let first = titles.next()?;
@@ -210,6 +204,12 @@ pub(crate) fn note(state: &DaemonState, task: &TaskRecord) {
     }
 }
 
+/// The database knows now which conversation this session went on with, and which came before.
+pub(crate) fn moved(state: &DaemonState, id: &str) {
+    lock(&state.home_kept().past).remove(id);
+    super::touch(state);
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -218,6 +218,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub(crate) struct Kept {
     since: Mutex<HashMap<String, (SessionState, Secs)>>,
+    /// The conversations that each session has had, oldest first.
+    past: Mutex<HashMap<String, Vec<String>>>,
     shelf: Mutex<Shelf>,
 }
 
@@ -235,12 +237,66 @@ impl Kept {
         }
     }
 
-    /// What was written about each of these conversations.
-    fn lanes(&self, state: &DaemonState, ids: &[&str]) -> Vec<Arc<Lane>> {
+    /// What was written about each of these sessions.
+    fn stories<'a>(
+        &self,
+        state: &DaemonState,
+        sources: impl IntoIterator<Item = &'a Source>,
+    ) -> Vec<Story> {
+        let mut past = lock(&self.past);
+        let talks = sources.into_iter().map(|of| of.talks(state, &mut past));
+        let talks: Vec<_> = talks.collect();
+        drop(past);
         let mut shelf = lock(&self.shelf);
         shelf.check(state);
         let host = &state.host_id().0;
-        ids.iter().map(|id| shelf.lane(host, id)).collect()
+        let stories = talks.iter().map(|talks| {
+            let lanes = talks.iter().map(|id| shelf.lane(host, id));
+            Story(lanes.collect())
+        });
+        stories.collect()
+    }
+}
+
+/// What the chapters of a session are found by.
+struct Source {
+    session: String,
+    wrapper: Option<String>,
+    conversation: Option<String>,
+}
+
+impl Source {
+    fn of(task: &TaskRecord) -> Self {
+        Self {
+            session: task.id.clone(),
+            wrapper: task.session_id.as_ref().map(|wrapper| wrapper.0.clone()),
+            conversation: conversation(task),
+        }
+    }
+
+    /// The conversations that the session has had, oldest first. Every switch to another
+    /// client starts a new one, and a switch to another login may do so too.
+    fn talks(&self, state: &DaemonState, past: &mut HashMap<String, Vec<String>>) -> Vec<String> {
+        let known = past.get(&self.session);
+        // Until the next client starts, the session has no conversation.
+        let Some(now) = &self.conversation else {
+            return known.cloned().unwrap_or_default();
+        };
+        if let Some(known) = known.filter(|known| known.last() == Some(now)) {
+            return known.clone();
+        }
+        let (host, wrapper) = (&state.host_id().0, self.wrapper.as_deref());
+        let earlier = state.vapor_store().ok().and_then(|db| {
+            db.earlier_chapter_sources(host, &self.session, wrapper.unwrap_or_default(), now)
+                .ok()
+        });
+        // What can't be read now is read again next time.
+        let Some(mut talks) = earlier else {
+            return vec![now.clone()];
+        };
+        talks.push(now.clone());
+        past.insert(self.session.clone(), talks.clone());
+        talks
     }
 }
 
@@ -314,18 +370,24 @@ impl Shelf {
 }
 
 /// What was written about one conversation.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 struct Lane {
     chapters: Vec<Written>,
-    /// The newest turn, in one line.
-    newest: String,
+    /// When the newest turn started, and what it did in one line.
+    newest: (Secs, String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Written {
     title: String,
     summary: String,
-    at: Secs,
+    /// When each of its turns started.
+    turns: Vec<Secs>,
+}
+
+impl Written {
+    fn at(&self) -> Secs {
+        self.turns.last().copied().unwrap_or_default()
+    }
 }
 
 /// Vapor writes a note where a summary would be when a turn failed or was too long.
@@ -337,48 +399,82 @@ impl Lane {
     fn of(turns: Vec<DigestTurn>) -> Self {
         let mut lane = Self::default();
         for turn in turns {
+            // The last turn of a chapter has its title and its summary.
+            let before = lane.chapters.pop_if(|_| !turn.starts_chapter);
+            let mut turns = before.map_or_else(Vec::new, |chapter| chapter.turns);
+            turns.push(turn.started_at_secs);
             let title = turn.chapter_title;
-            let chapter = Written {
+            lane.chapters.push(Written {
                 title: title
                     .or_else(|| title_from_intent(&turn.chapter_so_far))
                     .unwrap_or_default(),
                 summary: turn.chapter_so_far,
-                at: turn.started_at_secs,
-            };
-            match lane.chapters.last_mut() {
-                // The last turn of a chapter has its title and its summary.
-                Some(last) if !turn.starts_chapter => *last = chapter,
-                _ => lane.chapters.push(chapter),
-            }
+                turns,
+            });
             if is_written(&turn.short_turn) {
-                lane.newest = turn.short_turn;
+                lane.newest = (turn.started_at_secs, turn.short_turn);
             }
         }
         lane
     }
+}
 
-    fn fill(&self, session: &mut Session, chapters: &mut Vec<Chapter>) {
-        if !self.newest.is_empty() {
-            session.summary = self.newest.clone();
+/// What was written about a session: a lane for each conversation that it has had, oldest
+/// first.
+struct Story(Vec<Arc<Lane>>);
+
+impl Story {
+    /// All chapters, oldest first. When a session goes on with another login, the client copies
+    /// the conversation. The copy repeats every turn, with its old time, so that a chapter may
+    /// be told twice. The first telling stays, unless the chapter went on in the copy.
+    fn chapters(&self) -> Vec<&Written> {
+        let turns = |chapters: &[&Written]| -> HashSet<Secs> {
+            let turns = chapters.iter().flat_map(|chapter| &chapter.turns);
+            turns.copied().collect()
+        };
+        let mut all: Vec<&Written> = Vec::new();
+        for lane in &self.0 {
+            let told = turns(&all);
+            let mut new: Vec<_> = lane.chapters.iter().collect();
+            new.retain(|chapter| !told.contains(&chapter.at()));
+            let went_on = turns(&new);
+            all.retain(|chapter| !went_on.contains(&chapter.at()));
+            all.extend(new);
         }
-        chapters.extend(self.chapters(&session.id));
+        all.sort_by_key(|chapter| chapter.at());
+        all
     }
 
-    fn chapters(&self, session: &str) -> impl Iterator<Item = Chapter> {
-        let numbered = self.chapters.iter().zip(1..);
+    /// The newest turn, in one line.
+    fn newest(&self) -> &str {
+        let newest = self.0.iter().max_by_key(|lane| lane.newest.0);
+        newest.map_or("", |lane| &lane.newest.1)
+    }
+
+    fn fill(&self, session: &mut Session, chapters: &mut Vec<Chapter>) {
+        let newest = self.newest();
+        if !newest.is_empty() {
+            session.summary = newest.to_owned();
+        }
+        chapters.extend(self.numbered(&session.id));
+    }
+
+    fn numbered(&self, session: &str) -> impl Iterator<Item = Chapter> {
+        let numbered = self.chapters().into_iter().zip(1..);
         numbered.map(move |(chapter, number)| Chapter {
             session: session.to_owned(),
             number,
             title: chapter.title.clone(),
             summary: chapter.summary.clone(),
-            at: chapter.at,
+            at: chapter.at(),
         })
     }
 
     fn find(&self, query: &Query, title: &str) -> Option<Found> {
-        let chapters = self.chapters.iter().rev();
+        let chapters = self.chapters();
+        let chapters = chapters.iter().rev();
         let chapters = chapters.map(|chapter| (&*chapter.title, &*chapter.summary));
-        query.find(title, chapters, &self.newest)
+        query.find(title, chapters, self.newest())
     }
 }
 
@@ -622,4 +718,4 @@ pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
 
 #[cfg(test)]
 #[path = "sessions_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

@@ -490,3 +490,71 @@ fn a_name_from_a_person_stands_out_from_vapors_own() {
         assert_eq!(row(pane, tab).as_deref(), named, "{pane}, {tab}");
     }
 }
+
+/// Ends the Rex server that a test started.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// How long a person waits for a jump inside a group. It starts a Rex server of its own, so
+/// that it never touches the person's:
+/// `VAPOR_TEST_REX=/path/to/rex cargo test --release -p vapord --lib two_hundred_jumps -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "needs a Rex install; set VAPOR_TEST_REX"]
+async fn two_hundred_jumps_on_a_rex_server() {
+    let rex = std::env::var("VAPOR_TEST_REX").expect("VAPOR_TEST_REX is the path of rex");
+    // The path of a socket has to be short.
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    let home = folder.path().display();
+    let program = folder.path().join("rex");
+    let private = format!(
+        "#!/bin/sh\nexec env -i PATH=/usr/bin:/bin SHELL=/bin/sh HOME='{home}' \
+         REX_RUNTIME_DIR='{home}' REX_SERVER='unix://{home}/s.sock' '{rex}' \"$@\"\n"
+    );
+    vapor_test_support::write_executable(&program, private, 0o755);
+    let server = ["server", "run", "--restore=false", "--listen"];
+    let server = Command::new(&program)
+        .args(server)
+        .arg(format!("unix://{home}/s.sock"))
+        .args(["--state-dir", &format!("{home}/state")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let _server = Server(server.unwrap());
+    let state = DaemonState::new(Default::default(), None, None)
+        .with_home_dir(folder.path().to_owned())
+        .with_rex_client(Arc::new(crate::rex_client::CliRexClient::with_binary(
+            program,
+        )));
+    keep_open(&state);
+    until(&state, Rex::Connected).await;
+    let mut blocks = Vec::new();
+    for key in ["one", "two"] {
+        let pane = NewPane {
+            command: vec!["/bin/sleep".into(), "600".into()],
+            ..new_pane(key)
+        };
+        match open(&state, pane).await.unwrap() {
+            Opened::Pane { block, .. } => blocks.push(block),
+            Opened::Unsure => panic!("Rex didn't say whether it opened a pane"),
+        }
+    }
+    let listed = || layout(&state).is_some_and(|now| blocks.iter().all(|b| now.pane(b).is_some()));
+    reported(&state, listed).await;
+    let mut took = Vec::new();
+    for turn in 0..200 {
+        let (from, to) = (&blocks[(turn + 1) % 2], &blocks[turn % 2]);
+        let began = Instant::now();
+        focus(&state, to, Some(from)).await.unwrap();
+        took.push(began.elapsed());
+    }
+    took.sort();
+    let [median, most, slowest] = [100, 189, 199].map(|n| took[n]);
+    println!("200 jumps: median {median:?}, 95% within {most:?}, slowest {slowest:?}");
+    assert!(median < Duration::from_millis(20));
+}
