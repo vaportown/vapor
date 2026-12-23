@@ -6,7 +6,8 @@ set -eu
 mode=
 if test -f "$CODEX_HOME/mode"; then IFS= read -r mode < "$CODEX_HOME/mode" || :; fi
 case "$*" in
-    *'model_provider="openai"'*'forced_login_method="chatgpt"'*'--disable shell_tool'*'--disable hooks'*'app-server --listen stdio://') ;;
+    *cli_auth_credentials_store*) exit 81 ;;
+    *'model_provider="openai"'*'forced_login_method="chatgpt"'*'chatgpt_base_url="https://chatgpt.com/backend-api/"'*'--disable shell_tool'*'--disable hooks'*'app-server --listen stdio://') ;;
     *) exit 82 ;;
 esac
 test "$HOME" != "$CODEX_HOME"
@@ -20,9 +21,11 @@ receive initialize
 send '{"id":1,"result":{}}'
 receive initialized
 receive config/read
+store=file
+if test "$mode" = keyring; then store=keyring; fi
 redirect=null
 if test "$mode" = redirect; then redirect='"https://example.invalid"'; fi
-send '{"id":2,"result":{"config":{"model_provider":"openai","forced_login_method":"chatgpt","chatgpt_base_url":"https://chatgpt.com/backend-api/","cli_auth_credentials_store":"file","model_providers":{},"openai_base_url":'"$redirect"',"history":{"persistence":"none"},"web_search":"disabled","notify":[],"mcp_servers":{},"analytics":{"enabled":false},"feedback":{"enabled":false},"otel":{"log_user_prompt":false,"exporter":"none","trace_exporter":"none","metrics_exporter":"none"},"features":{"sleep_tool":false,"apps":false,"browser_use":false,"computer_use":false,"goals":false,"hooks":false,"image_generation":false,"memories":false,"multi_agent":false,"plugins":false,"shell_tool":false,"unbounded_connection_retries":false,"unified_exec":false,"view_image":false}}}}'
+send '{"id":2,"result":{"config":{"model_provider":"openai","forced_login_method":"chatgpt","chatgpt_base_url":"https://chatgpt.com/backend-api/","cli_auth_credentials_store":"'"$store"'","model_providers":{},"openai_base_url":'"$redirect"',"history":{"persistence":"none"},"web_search":"disabled","notify":[],"mcp_servers":{},"analytics":{"enabled":false},"feedback":{"enabled":false},"otel":{"log_user_prompt":false,"exporter":"none","trace_exporter":"none","metrics_exporter":"none"},"features":{"sleep_tool":false,"apps":false,"browser_use":false,"computer_use":false,"goals":false,"hooks":false,"image_generation":false,"memories":false,"multi_agent":false,"plugins":false,"shell_tool":false,"unbounded_connection_retries":false,"unified_exec":false,"view_image":false}}}}'
 receive thread/start
 case "$packet" in
     *'"allowProviderModelFallback":false'*'"dynamicTools":[]'*'"environments":[]'*'"isolatedDynamicTools":true'*'"model":"gpt-6.1-terra"'*'"runtimeWorkspaceRoots":[]'*) ;;
