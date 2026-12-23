@@ -8,8 +8,11 @@
 use super::at_limit::{Question, Waits};
 use super::*;
 use vapor_core::order::{Answer, Step};
+use vapor_core::strength::{self, Fit};
+use vapor_proto::settings::Quality;
 use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
 use vapor_providers::host_identity;
+use vapor_providers::model_cache::Lists;
 
 #[derive(Clone)]
 pub(super) struct Refusal {
@@ -212,6 +215,24 @@ fn saved_same_client(path: &Path) -> Option<bool> {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// Whether the session would go on with less on this login of another client: with a
+    /// smaller model than the client's first one, or at a lower level. Nobody chose that, so
+    /// the session goes to the next login, or waits.
+    pub(super) fn runs_less_on(&self, login: &AccountRecord, lists: &Lists) -> bool {
+        let home = self.config.provider;
+        if login.provider == home {
+            return false;
+        }
+        let ran = || self.kept.borrow().get(&home)?.started(home);
+        let best = || strength::start(model_cache::client(home), Quality::Best);
+        let found = self.picked().or_else(ran).or_else(best).and_then(|wish| {
+            let offered = |family| lists.offer(&login.id, family).map(|offer| offer.efforts);
+            let client = model_cache::client(login.provider);
+            strength::counterpart(&wish, client, Quality::Best, offered)
+        });
+        found.is_none_or(|found| found.fit == Fit::Weaker)
+    }
+
     fn policy_file(&self) -> Option<PathBuf> {
         if !self.config.allow_cross_provider {
             return None;

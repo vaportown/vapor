@@ -19,6 +19,53 @@ fn login(id: &str, week: Option<u16>) -> AccountRecord {
     login
 }
 
+// [limit.other-client]
+/// One login of the next client lacks its first model, and one has it at a lower level. Both
+/// would come before the one that has what the session needs.
+#[test]
+fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
+    use vapor_proto::dispatch::Started;
+    use vapor_proto::home::{Effort, Family};
+    let dir = tempfile::tempdir().unwrap();
+    let all = &["low", "high", "max"][..];
+    offers(
+        dir.path(),
+        &[
+            ("codex:1-small", "sol", "gpt-6.2-sol", all),
+            ("codex:2-low", "astra", "gpt-6.3-astra", &all[..2]),
+            ("codex:3-equal", "astra", "gpt-6.3-astra", all),
+            ("claude:full", "opus", "claude-opus-5-6", all),
+        ],
+    );
+    let mut full = login("claude:full", Some(10_000));
+    full.provider = ProviderKind::Claude;
+    let logins = ["codex:1-small", "codex:2-low", "codex:3-equal"].map(|id| login(id, Some(0)));
+    let goes = |logins: &[AccountRecord], worker: bool, effort: Effort| {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.worker = worker;
+        let opus = Started::new(Family::Opus, Some(effort));
+        config.started = Some((dir.path().to_owned(), opus));
+        let store = LocalPoolStore::in_memory();
+        for login in logins.iter().chain([&full]) {
+            store.upsert_account(login.clone()).unwrap();
+        }
+        let runner = PtySessionRunner::new(config, store);
+        let mut request = asks(&runner.config);
+        request.exclude_accounts.push(full.id.clone());
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((before, false))).unwrap();
+        lease.map(|lease| lease.account_id.0)
+    };
+    for worker in [false, true] {
+        let equal = Some("codex:3-equal".to_owned());
+        assert_eq!(goes(&logins, worker, Effort::Max), equal);
+        assert_eq!(goes(&logins[..2], worker, Effort::Max), None);
+        // There the lower level is all that the session needs.
+        let low = Some("codex:2-low".to_owned());
+        assert_eq!(goes(&logins, worker, Effort::High), low);
+    }
+}
+
 // [missions.wait]
 #[test]
 fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
