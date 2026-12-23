@@ -475,7 +475,7 @@ mod tests {
                      VALUES('core','core_tasks','waiting','upsert','');
                  INSERT INTO plugin_forum__threads VALUES('t','p','A','open','a','','{}',1,1);
                  INSERT INTO mission_records VALUES('m','host','p','{}',NULL,NULL,NULL);
-                 INSERT INTO _vapor_meta VALUES('sync.session_facets','on');"
+                 UPDATE _vapor_meta SET value='on' WHERE key='sync.session_facets';"
             ))
             .unwrap();
         drop(store);
