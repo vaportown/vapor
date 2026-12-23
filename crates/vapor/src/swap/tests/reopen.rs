@@ -328,6 +328,41 @@ fn a_restored_session_leaves_the_copy_of_another_session_alone() {
     }
 }
 
+/// `/cd` and a worktree move a conversation of Claude Code to another folder, and only there it
+/// opens. Rex brings its pane back in the folder where the session started.
+#[test]
+fn a_session_opens_again_in_the_folder_to_which_it_moved() {
+    for by in ["Rex", "Vapor", "a person"] {
+        let dir = unique_temp_dir("reopened-in-another-folder");
+        let cwd = dir.to_string_lossy().into_owned();
+        fs::write(dir.join("tools.json"), "{}").unwrap();
+        fs::create_dir(dir.join("moved")).unwrap();
+        let moved = format!("{cwd}/moved");
+        let logins = full_and_free(ProviderKind::Claude, &dir);
+        let file = vapor_providers::claude::conversation_path(Path::new(""), &moved, CONVERSATION);
+        let had = dir.join("full").join(&file);
+        fs::create_dir_all(had.parent().unwrap()).unwrap();
+        let rows = [&cwd, &moved].map(|cwd| serde_json::json!({"type": "user", "cwd": cwd}));
+        fs::write(&had, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+        let (mut config, restore) = reopened(by, &logins[0], &cwd, &file);
+        let tools = ["--mcp-config", "tools.json"].map(str::to_owned);
+        config.extra_args.splice(0..0, tools);
+        if let Some(saved) = &restore {
+            let known = crate::rex::recovery::verify_account(saved, &logins[0]);
+            assert_eq!(known, Ok(()));
+        }
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_rex_recovery(true, restore, None);
+        for login in &logins {
+            let spec = runner.build_spawn_spec(login, true).unwrap();
+            assert_eq!(spec.cwd, moved, "{by}");
+            let tools = format!("{cwd}/tools.json");
+            assert!(spec.argv.contains(&tools), "{by}: {:?}", spec.argv);
+            assert!(dir.join(&login.id.0).join(&file).is_file(), "{by}");
+        }
+    }
+}
+
 /// Claude Code cuts the name of a project whose folder has a long path, and ends it with a
 /// number made from the whole path.
 #[test]

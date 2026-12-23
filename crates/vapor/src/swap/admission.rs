@@ -169,6 +169,9 @@ pub(super) fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
+        if rep.end_answered_question(now) {
+            view = ScreenView::read(rep);
+        }
         rep.observe_launch_choice(gate, &view, 0);
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;
@@ -197,10 +200,12 @@ pub(super) fn wait_for_replacement_admission(
         // The conversation goes on, however long it is.
         let question = vapor_vt::read_resume_question(&rep.screen);
         let quiet = now.duration_since(rep.last_output);
-        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes)
-            && !matches!(rep.send_keys_if(key, || true), Ok(true))
-        {
-            resumes.key_withheld();
+        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes) {
+            if !matches!(rep.send_keys_if(key, || true), Ok(true)) {
+                resumes.key_withheld();
+            } else if key == b"\r" {
+                rep.pressed_enter();
+            }
         }
         if question.is_some() && resumes.answering(now) {
             continue;
@@ -293,32 +298,42 @@ impl WalkEvidence<'_> {
     }
 }
 
-/// Lives on the original limit latch, across redraws and pool changes.
-/// A retry always re-enters normal selection and admission. It cannot
-/// send input to a previous replacement or claim a second reset.
+/// How many walks at this limit missed a login that can have room. Lives on the original limit
+/// latch, across redraws and pool changes. A retry always re-enters normal selection and
+/// admission. It cannot send input to a previous replacement or claim a second reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum StartupRetry {
-    #[default]
-    Available,
-    Spent,
-}
+pub(super) struct StartupRetry(u32);
 
 impl StartupRetry {
-    pub(super) fn schedule(&mut self, waiting: &mut Park, misses: &[(String, SwitchMiss)]) -> bool {
-        if *self != Self::Available
-            || !misses
-                .iter()
-                .any(|(_, miss)| *miss == SwitchMiss::StartupFailed)
-            || misses
-                .iter()
-                .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
-        {
-            return false;
+    #[cfg(test)]
+    pub(super) const NONE: Self = Self(0);
+    /// How soon the first retry follows a client that ended at its start, or a pool that did
+    /// not answer.
+    pub(super) const QUICK: Duration = Duration::from_secs(3);
+
+    /// When to try again after a walk that missed a login for another reason than its limit.
+    /// Such a login has its room still, so no change in the pool wakes the session for it. Each
+    /// time it waits twice as long.
+    pub(super) fn after(
+        &mut self,
+        misses: &[(String, SwitchMiss)],
+        pace: Pace,
+    ) -> Option<Duration> {
+        let any = |is: fn(&SwitchMiss) -> bool| misses.iter().any(|(_, miss)| is(miss));
+        if !any(|miss| *miss != SwitchMiss::Limited) {
+            return None;
         }
-        *self = Self::Spent;
-        waiting.rewalk_at = waiting
-            .rewalk_at
-            .min(Instant::now() + Duration::from_secs(3));
-        true
+        let before = self.0;
+        self.0 = before.saturating_add(1);
+        if before == 0
+            && any(|miss| matches!(miss, SwitchMiss::StartupFailed | SwitchMiss::NoAnswer))
+            && !any(|miss| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
+        {
+            return Some(Self::QUICK);
+        }
+        let longer = pace
+            .rewalk_floor
+            .saturating_mul(2u32.saturating_pow(before));
+        Some(longer.min(pace.rewalk_unknown.max(pace.rewalk_floor)))
     }
 }
