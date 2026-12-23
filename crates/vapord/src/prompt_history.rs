@@ -91,6 +91,7 @@ pub(crate) async fn registration(
             && let Ok(db) = state.vapor_store()
         {
             let _ = db.remember_chapter_source(&state.host_id().0, &task, &birth, &sid);
+            crate::home::sessions::moved(&state, &task.id);
         }
     })
     .await;
