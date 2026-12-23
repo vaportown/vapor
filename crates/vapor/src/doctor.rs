@@ -10,7 +10,7 @@ pub(crate) mod codex;
 
 use crate::client::VaporClient;
 use crate::onboarding::logins;
-use crate::shared::terminal_safe;
+use crate::shared::label;
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -62,25 +62,26 @@ pub struct Check {
     pub fix: Option<String>,
 }
 
+/// The words can hold names and reasons that somebody else chose.
 impl Check {
-    fn fine(name: &'static str, says: impl Into<String>) -> Self {
+    fn fine(name: &'static str, says: impl AsRef<str>) -> Self {
         Self {
             name,
             status: CheckStatus::Ok,
-            says: says.into(),
+            says: label(says.as_ref()),
             fix: None,
         }
     }
 
-    fn warn(name: &'static str, says: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn warn(name: &'static str, says: impl AsRef<str>, fix: impl AsRef<str>) -> Self {
         Self {
             status: CheckStatus::Warn,
-            fix: Some(fix.into()),
+            fix: Some(label(fix.as_ref())),
             ..Self::fine(name, says)
         }
     }
 
-    fn error(name: &'static str, says: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn error(name: &'static str, says: impl AsRef<str>, fix: impl AsRef<str>) -> Self {
         Self {
             status: CheckStatus::Error,
             ..Self::warn(name, says, fix)
@@ -141,7 +142,7 @@ async fn examine(
                 Ok(pool) => login_checks(&pool, home),
                 Err(why) => vec![Check::error(
                     "logins",
-                    format!("Vapor couldn't read its logins: {}.", terminal_safe(&why)),
+                    format!("Vapor couldn't read its logins: {why}."),
                     "Run `vapor daemon restart`.",
                 )],
             },
@@ -166,8 +167,10 @@ pub(crate) fn service_file(home: &Path) -> PathBuf {
 fn service(running: Option<&str>, installed: bool, gone: Option<&Path>) -> Check {
     const OWN: &str = env!("CARGO_PKG_VERSION");
     if let Some(program) = gone {
-        let program = terminal_safe(&program.to_string_lossy());
-        let says = format!("Vapor's service starts {program}, which is gone.");
+        let says = format!(
+            "Vapor's service starts {}, which is gone.",
+            program.display()
+        );
         let fix = "Run `vapor daemon install`.";
         return match running {
             None => Check::error("daemon", says, fix),
@@ -192,10 +195,7 @@ fn service(running: Option<&str>, installed: bool, gone: Option<&Path>) -> Check
         ),
         Some(version) if version != OWN => Check::warn(
             "daemon",
-            format!(
-                "The daemon runs Vapor {}, and this command is Vapor {OWN}.",
-                terminal_safe(version)
-            ),
+            format!("The daemon runs Vapor {version}, and this command is Vapor {OWN}."),
             "Run `vapor daemon restart`.",
         ),
         Some(_) if !installed => Check::warn(
@@ -298,9 +298,8 @@ fn login_checks(pool: &PoolSnapshot, home: &Path) -> Vec<Check> {
 
 /// What a person has to know about this login, or nothing when it works.
 fn login_check(row: &AccountRecord) -> Option<Check> {
-    let id = terminal_safe(&row.id.0);
+    let id = &row.id.0;
     if let Some(reason) = logins::hold(&row.readiness) {
-        let reason = terminal_safe(reason);
         let reason = reason.trim_end_matches('.');
         return Some(Check::fine(
             "logins",
@@ -327,7 +326,6 @@ fn login_check(row: &AccountRecord) -> Option<Check> {
 /// How a client's requests for permission are answered in sessions that Vapor starts.
 fn permissions(mode: ApprovalMode, problems: &[String]) -> Check {
     if let Some(problem) = problems.first() {
-        let problem = terminal_safe(problem);
         let problem = problem.trim_end_matches("; using off");
         let fix = if problem.contains("VAPOR_APPROVALS") {
             "Set VAPOR_APPROVALS to `auto`, `review`, or `off`."
@@ -476,7 +474,7 @@ mod tests {
         for until in [None, Some(9)] {
             assert_eq!(
                 shown(hold_readiness("for \x1b[2Jwork.".into(), until)),
-                "✓ claude:a is on hold: for [2Jwork. To end it, run `vapor harness unhold claude:a`.\n"
+                "✓ claude:a is on hold: for  [2Jwork. To end it, run `vapor harness unhold claude:a`.\n"
             );
         }
     }
