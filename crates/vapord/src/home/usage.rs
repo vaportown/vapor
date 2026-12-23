@@ -136,8 +136,9 @@ impl Notes {
         is_new
     }
 
-    /// The person took this login out of Vapor.
-    pub(crate) fn login_left(&self, login: AccountRecord) {
+    /// The person took this login out of Vapor. Nobody counts its sessions from here on.
+    pub(crate) fn login_left(&self, mut login: AccountRecord) {
+        login.active_sessions = 0;
         lock(&self.left).push(login);
     }
 
