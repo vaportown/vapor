@@ -3,7 +3,7 @@
 
 //! Antigravity writes a row for each step, and the results of a step's calls right after it.
 
-use super::{Shelf, came_back, edited, printed, unsuccessful_edit, whole};
+use super::{Shelf, came_back, edited, printed, unsuccessful, whole};
 use crate::completed_turn::agy_step_text;
 use serde_json::Value;
 use vapor_proto::home::{LineKind, Moment, MomentKind};
@@ -29,7 +29,12 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             }
         }
         _ => {
-            if let Some(moment) = shelf.result(&step.to_string(), row["status"] != "RUNNING") {
+            let status = row["status"].as_str().unwrap_or_default();
+            let finished = matches!(
+                status,
+                "DONE" | "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" | "INTERRUPTED" | "HALTED"
+            );
+            if let Some(moment) = shelf.result(&step.to_string(), finished) {
                 result(moment, row, text);
             }
         }
@@ -83,12 +88,20 @@ fn replaced(edit: &Value) -> Vec<(LineKind, &str)> {
 }
 
 fn result(moment: &mut Moment, row: &Value, text: &str) {
-    if row["status"] != "DONE" && row["status"] != "RUNNING" {
-        if moment.kind == MomentKind::Edited {
-            let refused = matches!(row["status"].as_str(), Some("CANCELED" | "CANCELLED"));
-            return unsuccessful_edit(moment, refused);
+    let text = unframed(text);
+    if matches!(moment.kind, MomentKind::Ran | MomentKind::Edited) {
+        let message = text.trim_start();
+        let message = message.strip_prefix("Error: ").unwrap_or(message);
+        let refused = matches!(row["status"].as_str(), Some("CANCELED" | "CANCELLED"))
+            || message.starts_with("User denied permission")
+            || message.starts_with("user denied permission")
+            || message.starts_with("The user declined this action");
+        if refused || row["status"] != "DONE" {
+            return unsuccessful(moment, refused);
         }
-        return came_back(moment, unframed(text), LineKind::Failed);
+    }
+    if row["status"] != "DONE" && row["status"] != "RUNNING" {
+        return came_back(moment, text, LineKind::Failed);
     }
     match moment.kind {
         MomentKind::Ran => {
@@ -102,7 +115,7 @@ fn result(moment: &mut Moment, row: &Value, text: &str) {
             let code = code.and_then(|rest| rest.split_once('.')?.0.parse().ok());
             printed(moment, output, code.unwrap_or_default());
         }
-        MomentKind::Used => came_back(moment, unframed(text), LineKind::Plain),
+        MomentKind::Used => came_back(moment, text, LineKind::Plain),
         _ => {}
     }
 }
