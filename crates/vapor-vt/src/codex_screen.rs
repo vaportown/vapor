@@ -2851,7 +2851,7 @@ mod tests {
 
     #[test]
     fn wrapped_main_badge_requires_the_complete_codex_footer() {
-        use crate::{CodexState, ProviderKind, VtScreen, classify_codex, prompt_echo};
+        use crate::{CodexState, PromptEcho, ProviderKind, VtScreen, classify_codex, prompt_echo};
 
         let rule = "─".repeat(80);
         let frame = [
@@ -2903,10 +2903,12 @@ mod tests {
             80,
         );
         assert_eq!(classify_codex(&hidden), CodexState::Unknown);
-        assert_eq!(
-            prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(4777)),
-            None
-        );
+        for (count, echo) in [(4777, Some(PromptEcho::Complete)), (4776, None)] {
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(count)),
+                echo
+            );
+        }
     }
 
     #[test]

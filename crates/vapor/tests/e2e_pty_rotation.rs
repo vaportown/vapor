@@ -5023,6 +5023,41 @@ perl -0777 -e '
         );
     }
 
+    // [limit.wait] The replacement draws the pasted text as a label, and no word of it.
+    fn real_pty_rotation_sends_a_handoff_that_the_replacement_folds() {
+        let dir = unique_temp_dir("rotation-fold");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  print $idle;
+  {PASTED_LINE}
+  $idle =~ s/❯ /❯ [Pasted text #1]/;
+  print $idle;
+  {SEPARATE_ENTER}
+  print $working, "\r\nFOLD_SENT";
+' '{idle}' '{working}'
+"#
+            ),
+        );
+        let (events, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, QUICK_STEP, None, sink);
+        assert!(captured.contains("FOLD_SENT"), "{captured}");
+        assert!(
+            !handoff_statuses(&events.lock().unwrap())
+                .iter()
+                .any(|(activity, _)| *activity == SessionActivity::NeedsYou)
+        );
+    }
+
     fn real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing() {
         let dir = unique_temp_dir("rotation-redraw");
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
@@ -9925,7 +9960,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_cross_provider_rotation(false, CodexStartup::Erased);
     }
 
-    fn real_pty_codex_paste_count_matching_the_handoff_gets_no_enter() {
+    fn real_pty_codex_paste_count_matching_the_handoff_gets_its_enter() {
         check_cross_provider_rotation(false, CodexStartup::PasteCount);
     }
 
@@ -10166,13 +10201,15 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                     )
                 }
                 CodexStartup::Erased | CodexStartup::PasteCount => {
-                    let draft = if startup == CodexStartup::PasteCount {
-                        r#"my $label = "[Pasted Content " . length($line) . " chars]";
-                           print "\033[2J\033[H› $label\r\n\r\n  GPT-6.3-Astra persistent · ~/src/demo\r\n";"#
+                    let (draft, keys) = if startup == CodexStartup::PasteCount {
+                        let draft = r#"my $label = "[Pasted Content " . length($line) . " chars]";
+                           print "\033[2J\033[H› $label\r\n\r\n  GPT-6.3-Astra persistent · ~/src/demo\r\n";"#;
+                        (draft, 1)
                     } else {
-                        r#"print "\033[2J\033[H>_ OpenAI Codex (v0.178.0)";
+                        let draft = r#"print "\033[2J\033[H>_ OpenAI Codex (v0.178.0)";
                            select undef, undef, undef, 0.20;
-                           print $empty;"#
+                           print $empty;"#;
+                        (draft, 0)
                     };
                     format!(
                         r#"perl -0777 -e '
@@ -10183,7 +10220,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                             {PASTED_LINE}
                             {draft}
                             my $read = sysread(STDIN, my $key, 1);
-                            exit 5 unless defined $read && $read == 0;
+                            exit 5 unless defined $read && $read == {keys};
+                            exit 6 unless !{keys} || $key eq "\r";
                         ' '{idle}' '{painted}' || exit $?"#
                     )
                 }
@@ -14338,7 +14376,13 @@ exit 8
             ("a background report", &refusal, idle, claude_report()),
             ("its own refusal", &None, refused, claude_refusal()),
         ] {
-            let (starts, _) = claude_move_with_a_row(before.as_ref(), screen, &row, TAKES_A_LINE);
+            let (starts, _) = claude_move_with_rows(
+                before.as_ref(),
+                screen,
+                WHILE_IT_MOVES,
+                &[row],
+                TAKES_A_LINE,
+            );
             if starts != 1 {
                 wrong.push(format!(
                     "after {what} the next client started {starts} times"
@@ -14346,6 +14390,34 @@ exit 8
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Claude Code can draw a refusal before it saves the request, too. The file ends with the
+    /// answer before it then. The next client starts once, and goes on with that request.
+    fn real_pty_claude_saves_a_request_after_its_refusal_is_drawn() {
+        let answer = serde_json::json!({
+            "type": "assistant", "timestamp": "NOW", "sessionId": "SESSION",
+            "message": {
+                "id": "msg_done", "role": "assistant", "model": "claude-opus-5-6",
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": "Moved."}],
+            },
+        });
+        let request = serde_json::json!({
+            "type": "user", "timestamp": "NOW", "sessionId": "SESSION",
+            "message": {"role": "user", "content": "Now move the import."},
+        });
+        let (starts, received) = claude_move_with_rows(
+            Some(&answer),
+            samples::CLAUDE_LIMIT_HISTORY,
+            "sleep 0.1",
+            &[request, claude_refusal()],
+            TAKES_A_LINE,
+        );
+        assert_eq!(starts, 1, "{received:?}");
+        assert!(
+            received.starts_with("Continue the interrupted turn"),
+            "{received:?}"
+        );
     }
 
     /// What a login at its limit answers, as the client writes it into the conversation.
@@ -14390,13 +14462,17 @@ perl -0777 -e '
 ' idle working
 "#;
 
-    /// Moves a Claude session that adds `row` to its file while the next client starts. Returns
-    /// how often the next client was started and what it took. The row `before` is there from
-    /// the start.
-    fn claude_move_with_a_row(
+    /// The client saves its rows when the next one has started.
+    const WHILE_IT_MOVES: &str = "while [ ! -e starts ]; do sleep 0.02; done";
+
+    /// Moves a Claude session that adds `rows` to its file `when` its refusal is on the screen.
+    /// Returns how often the next client was started and what it took. The row `before` is there
+    /// from the start.
+    fn claude_move_with_rows(
         before: Option<&serde_json::Value>,
         screen: &str,
-        row: &serde_json::Value,
+        when: &str,
+        rows: &[serde_json::Value],
         takes: &str,
     ) -> (usize, String) {
         let dir = unique_temp_dir("row-without-turn");
@@ -14413,7 +14489,8 @@ perl -0777 -e '
         fs::write(dir.join("history"), history).unwrap();
         let before = before.map_or(String::new(), |row| format!("{row}\n"));
         fs::write(dir.join("before"), before).unwrap();
-        fs::write(dir.join("row"), format!("{row}\n")).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(dir.join("rows"), rows).unwrap();
         let limited = frame_file(&dir, "limited", screen);
         fs::write(dir.join("idle"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("working"), samples::CLAUDE_WORKING).unwrap();
@@ -14432,8 +14509,8 @@ cat history > "$log"
 save before
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 cat '{limited}'
-while [ ! -e starts ]; do sleep 0.02; done
-save row
+{when}
+save rows
 : > added
 IFS= read -r unexpected || :
 exit 8
@@ -14565,8 +14642,13 @@ exit 8
             (claude_report(), "(exit code 0)"),
         ] {
             let refusal = claude_refusal();
-            let (starts, received) =
-                claude_move_with_a_row(Some(&refusal), samples::CLAUDE_IDLE, &row, TAKES_ALL);
+            let (starts, received) = claude_move_with_rows(
+                Some(&refusal),
+                samples::CLAUDE_IDLE,
+                WHILE_IT_MOVES,
+                &[row],
+                TAKES_ALL,
+            );
             assert_eq!(starts, 1);
             assert_eq!(received.matches(words).count(), 1, "{received:?}");
         }
@@ -15432,6 +15514,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_person_at_the_pane_waits_for_no_other_session,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
+        real_pty_claude_saves_a_request_after_its_refusal_is_drawn,
         real_pty_a_message_that_arrives_during_a_move_reaches_the_next_client,
         real_pty_a_long_conversation_moves_while_its_client_keeps_writing,
         real_pty_a_long_conversation_moves_from_a_refusal_above_the_prompt,
@@ -15528,7 +15611,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_codex_animated_logo_allows_one_paste_and_enter,
         real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
-        real_pty_codex_paste_count_matching_the_handoff_gets_no_enter,
+        real_pty_codex_paste_count_matching_the_handoff_gets_its_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
         real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
         real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log,
@@ -15556,6 +15639,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_rotation_sends_a_handoff_that_the_replacement_folds,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_claude_startup_redraw_waits_for_the_pasted_handoff,
         real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff,
