@@ -783,7 +783,7 @@ class Client:
             if work:
                 lines += [f"✽ {self.words or 'Thinking'}… ({secs}s · ↓ 1.2k tokens)", ""]
             beside = len(self.helpers) + bool(self.shell)
-            lines += [self.top(w), *self.box(w), rule, "  esc to interrupt" if work else f"  {beside} background task{'s' * (beside > 1)} · ↓ to manage" if beside else "  ? for shortcuts"]
+            lines += [self.title_rule(w), *self.box(w), rule, "  esc to interrupt" if work else f"  {beside} background task{'s' * (beside > 1)} · ↓ to manage" if beside else "  ? for shortcuts"]
             lines += ["  ⏺ main"] * bool(self.helpers) + [f"  ◯ general-purpose  {name}" for _, _, name in self.helpers]
         elif NAME == "codex":
             if work:
@@ -796,7 +796,7 @@ class Client:
             lines += [rule, *self.box(w), rule, f"{left}{'auto · Gemini 4 Carbon · medium':>{max(33, min(w, 60) - len(left))}}"]
         return lines
 
-    def top(self, w):
+    def title_rule(self, w):
         """The rule above Claude's prompt has the title of a copied conversation."""
         title = self.title if len(self.title) < w - 3 else self.title[:w - 5] + "…"
         return f"{'─' * (w - len(title) - 3)} {title} ─" if title else "─" * w
@@ -835,7 +835,7 @@ class Client:
         if NAME == "claude":
             if self.pointer < 0:
                 unasked = [f"∷ Usage limit reached · set to continue automatically at {clock}", ""] if "hit your" in self.said[-1][1] else []
-                return unasked + [self.top(w), *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
+                return unasked + [self.title_rule(w), *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
                                   f"    Continuing automatically at {clock} · esc to cancel · /usage-credits to continue now"]
             rows = ["Stop and wait for limit to reset", f"Wait here, then continue automatically at {clock}", "Switch to usage credits"]
             return ["▔" * w, "  What do you want to do?", ""] + [f"  {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
