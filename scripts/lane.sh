@@ -55,8 +55,6 @@ speed() {
   [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
   step speed cargo test --release -p vapor-home -- --ignored --nocapture
   grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out"
-  step start bash -c 'cargo build --release -p vapor && python3 -I scripts/time-home.py target/release/vapor'
-  grep 'PERF_NOTE' "$RUNNER_TEMP/start.log" >> "$out"
 }
 
 case "$1" in
