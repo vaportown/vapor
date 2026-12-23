@@ -525,6 +525,8 @@ pub struct RunnerConfig {
     pub(crate) settings: Option<(settings::Reader, settings::SessionSettings)>,
     /// Request the provider reviewer for launches authorized to use native Auto Review.
     pub native_auto_review: bool,
+    /// The saved options that this release can't use, by name. The session's record lists them.
+    pub(crate) left_out: Vec<String>,
     /// How long a failed turn waits before it is retried, and how often.
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
@@ -597,6 +599,7 @@ impl RunnerConfig {
             approvals: ApprovalSettings::default(),
             settings: None,
             native_auto_review: false,
+            left_out: Vec::new(),
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
         }
@@ -5236,7 +5239,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         resume.clone_from(copy);
                     }
-                    let handed = handover::Handover {
+                    let mut handed = handover::Handover {
                         protocol: handover::PROTOCOL,
                         from_version: env!("CARGO_PKG_VERSION").to_owned(),
                         session_id: self.config.session_id.clone(),
@@ -5264,8 +5267,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         kept: self.kept.borrow().clone(),
                         home: self.home.get(),
                     };
+                    let agreed = handover::confirms(&program, &handed);
+                    // The daemon can have renewed these two during the check.
+                    handed.reports = carry().0;
+                    let renewed = heartbeat.current();
                     let _ = host_out.flush();
-                    if input.current() && active.output_current() {
+                    if agreed
+                        && let Some(lease) = renewed
+                        && input.current()
+                        && active.output_current()
+                    {
+                        handed.lease = lease;
                         // Returns only when the new release did not start.
                         let _failed = handover::exec(&program, &handed);
                         handover_at = now + handover_timing.check_every * 60;
@@ -16542,7 +16554,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             if typed {
                 config.extra_args = vec!["--model".into(), "opus".into()];
             }
-            crate::rex::recovery::apply(&mut config, &saved).unwrap();
+            crate::rex::recovery::apply(&mut config, &saved);
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             if recorded {
                 let record = running::Kept::of(
@@ -18103,7 +18115,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 account: login.id.clone(),
             });
             if let Some(options) = &options {
-                crate::rex::recovery::apply(&mut config, options).unwrap();
+                crate::rex::recovery::apply(&mut config, options);
             }
             config.primer = false;
             let store = LocalPoolStore::in_memory();
@@ -18183,7 +18195,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             permissions: "auto".into(),
             ..Default::default()
         };
-        crate::rex::recovery::apply(&mut config, &saved).unwrap();
+        crate::rex::recovery::apply(&mut config, &saved);
         let store = LocalPoolStore::in_memory();
         store.upsert_account(login.clone()).unwrap();
         let runner = PtySessionRunner::new(config, store);

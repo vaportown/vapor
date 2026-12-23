@@ -11,31 +11,40 @@
 //! modes, and roles the daemon issued to this wrapper. The new program reads it once,
 //! redraws the client, and carries on supervising it.
 //!
-//! The new release is asked first, in a separate process, whether it accepts this
-//! message's protocol and can list the logins, so an older or broken release is never given
-//! the terminal. Once a release has it, the client runs on whatever else goes wrong: what
-//! the new program can't find out, it takes from the message, and tries again later.
+//! The new release is asked first, in a separate process. It gets the very message, and says
+//! yes when it can read it and list the logins, so a release that can't take the session is
+//! never given the terminal. Once a release has it, the client runs on whatever else goes
+//! wrong: what the new program can't find out, it takes from the message, and tries again
+//! later. A saved option that it doesn't know is left out, and the session's record says so.
 
 use crate::client::{ReportCarry, VaporClient};
 use crate::host_tty::HostCarry;
 use crate::session_approval::ReviewRoute;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vapor_core::contracts::{PoolTransport as _, SpawnSpec};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, Lease, ProviderKind, SessionId};
 
 /// The variable naming the pipe that holds the message, in the new program.
 pub(crate) const HANDOVER_ENV: &str = "VAPOR_HANDOVER_FD";
 
-/// The hidden command a release answers with success when it accepts a protocol.
+/// The hidden command a release answers with success when it can take a session over.
 pub(crate) const CHECK_COMMAND: &str = "__handover-check";
+
+/// Follows the protocol when the message itself is on the standard input. A session of version
+/// 0.8.0 or earlier names only the protocol.
+const WITH_MESSAGE: &str = "-";
 
 /// The message format this build writes and reads.
 pub(crate) const PROTOCOL: u32 = 1;
 
-/// The longest message a new program reads.
-const MAX_MESSAGE: usize = 4096;
+/// The longest message a new program reads: what a pipe takes on macOS and Linux.
+const MAX_MESSAGE: usize = 64 * 1024;
+
+/// How long a release may take to answer. The session draws nothing meanwhile.
+const ANSWER: Duration = Duration::from_secs(5);
 
 /// The folder of a login that nobody could name. Nothing is ever found below it, so the
 /// session follows no records, rather than those of another login.
@@ -81,10 +90,19 @@ fn program_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Whether a protocol is one this build reads. A yes to [`CHECK_COMMAND`] also needs
+/// Whether this build can read what [`CHECK_COMMAND`] asks about. A yes also needs
 /// [`lists_logins`].
-pub(crate) fn accepts(protocol: &str) -> bool {
-    protocol.trim().parse::<u32>().ok() == Some(PROTOCOL)
+pub(crate) fn accepts(asked: &[String], message: impl Read) -> bool {
+    let reads = |protocol: &str| protocol.trim().parse::<u32>().ok() == Some(PROTOCOL);
+    match asked {
+        [protocol] => reads(protocol),
+        [protocol, follows] if follows == WITH_MESSAGE => {
+            let mut bytes = vapor_os::secrets::Zeroizing::new(Vec::new());
+            let got = message.take(MAX_MESSAGE as u64 + 1).read_to_end(&mut bytes);
+            reads(protocol) && got.is_ok_and(|len| len <= MAX_MESSAGE) && parse(&bytes).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// Whether the logins can be read now. The session that asks draws nothing until it has the
@@ -186,7 +204,7 @@ pub(crate) struct Opening {
     pub started: Option<vapor_proto::dispatch::Started>,
     pub resume: Option<super::ResumeConversation>,
     pub allow_cross_provider: bool,
-    pub options: Option<vapor_providers::rex_recovery::Options>,
+    pub options: Option<vapor_providers::session_options::Saved>,
     pub native_review: bool,
     pub mission: Option<vapor_proto::home::Role>,
     pub recoverable: bool,
@@ -287,14 +305,7 @@ fn read(value: &str) -> Result<Handover, String> {
         vapor_os::pty_handover::read_payload(fd, MAX_MESSAGE)
             .map_err(|e| format!("The handed session could not be read: {e}"))?,
     );
-    let handover: Handover = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("The handed session could not be read: {e}"))?;
-    if handover.protocol != PROTOCOL {
-        return Err(format!(
-            "The handed session uses protocol {}, and this release reads {PROTOCOL}.",
-            handover.protocol
-        ));
-    }
+    let handover = parse(&bytes)?;
     if let Some(fd) = handover.opening.as_ref().and_then(|o| o.receipt_fd) {
         // Only the wrapper holds the claim. Later clients must not inherit it.
         let _ = vapor_os::pty_handover::close_on_exec(fd);
@@ -302,13 +313,24 @@ fn read(value: &str) -> Result<Handover, String> {
     Ok(handover)
 }
 
-/// The newer release's `vapor` to move to, if one is installed and accepts this build's
-/// message. Reads local files and runs the release once to ask.
+fn parse(message: &[u8]) -> Result<Handover, String> {
+    let handover: Handover = serde_json::from_slice(message)
+        .map_err(|e| format!("The handed session could not be read: {e}"))?;
+    if handover.protocol != PROTOCOL {
+        return Err(format!(
+            "The handed session uses protocol {}, and this release reads {PROTOCOL}.",
+            handover.protocol
+        ));
+    }
+    Ok(handover)
+}
+
+/// The newer release's `vapor` to move to, if one is installed.
 pub(crate) fn target(running: &str) -> Option<PathBuf> {
     if let Some(program) = program_override() {
         // A test moves the session once: the copy it moved to is the newest.
         let handed = std::env::var_os(HANDOVER_ENV).is_some();
-        return (!handed && confirms(&program)).then_some(program);
+        return (!handed).then_some(program);
     }
     let ctx = vapor_update::Context::discover(running).ok()?;
     if ctx.plain || ctx.settings.updates_disabled {
@@ -318,20 +340,22 @@ pub(crate) fn target(running: &str) -> Option<PathBuf> {
     if release.version <= ctx.running {
         return None;
     }
-    let program = ctx.layout.release_dir(&release).join("vapor");
-    confirms(&program).then_some(program)
+    Some(ctx.layout.release_dir(&release).join("vapor"))
 }
 
-/// Whether `program` runs and accepts this build's protocol.
-fn confirms(program: &Path) -> bool {
-    std::process::Command::new(program)
-        .args([CHECK_COMMAND, &PROTOCOL.to_string()])
-        .env_remove(HANDOVER_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+/// Whether `program` runs and can take over the session that `handover` describes.
+pub(crate) fn confirms(program: &Path, handover: &Handover) -> bool {
+    let Ok(message) = serde_json::to_vec(handover).map(vapor_os::secrets::Zeroizing::new) else {
+        return false;
+    };
+    let mut asks = std::process::Command::new(program);
+    asks.args([CHECK_COMMAND, &PROTOCOL.to_string(), WITH_MESSAGE])
+        .env_remove(HANDOVER_ENV);
+    let start = Instant::now();
+    vapor_os::command_output::capture_with_input(&mut asks, &message, MAX_MESSAGE, || {
+        start.elapsed() > ANSWER
+    })
+    .is_ok_and(|answer| answer.status.success())
 }
 
 /// Replaces this process with `program`, which takes over the session `handover`
@@ -381,13 +405,75 @@ pub(crate) fn exec(program: &Path, handover: &Handover) -> String {
 mod tests {
     use super::*;
 
+    /// What version 0.8.0 writes, with every part and every option that it can carry. This text
+    /// never changes: a session of that version runs until somebody closes it.
+    const FROM_0_8_0: &str = r#"{"protocol":1,"from_version":"0.8.0","session_id":"vapor-1-2",
+        "master_fd":9,"child_pid":42,"lease":{"token":3,"session_id":"vapor-1-2",
+        "host_id":"local","account_id":"codex:work","provider":"codex","tier":"frontier",
+        "acquired_at_secs":1,"expires_at_secs":2},"account_id":"codex:work","swap_epoch":2,
+        "client":{"provider":"codex","program":"codex","cwd":"/tmp","home":"/tmp/home",
+        "config_dir":"/tmp/login","started_at_ms":5,"model":"gpt-6.3-astra",
+        "explicit_id":null,"native_id":"abc","collect":true,"index_metadata":true,
+        "modes":[27],"review_route":"native","resumed":"abc","forks":false,
+        "only_opened":true},"host":{"attrs":[1],"modes":[27]},"reports":{
+        "wrapper":["w","s"],"session_token":["t","s"],"enrollment":["a","b",1,2]},
+        "opening":{"provider":"claude","task_id":"task-1","receipt_fd":10,
+        "started":{"family":"opus","effort":"max","ultra":true,"persistent":true,
+        "release":"claude-opus-5-5"},"resume":{"id":"abc","account":"claude:work"},
+        "allow_cross_provider":true,"options":{"model":"claude-opus-5-5","effort":"max",
+        "sandbox":"read-only","approval":"never","mode":"plan",
+        "permissions":"no-copy:fixed-review","native_review":true,"launch_questions":true,
+        "retries":true,"followup":true,"primer":true},"native_review":true,
+        "mission":"worker","recoverable":true},"chosen":{"model":"gpt-6.3-astra",
+        "effort":"max","ultracode":true,"older":"gpt-6.1-terra","lower":"high",
+        "switch":false},"held":{"chosen":"plan","last":"read","given":"refuse",
+        "replaced":true,"said":true,"seen":true},"access_key":"key",
+        "limited":{"claude:home":7},"kept":{"claude":{"model":"claude-opus-5-5",
+        "effort":"xhigh","ultracode":null,"older":null,"lower":null}}}"#;
+
     #[test]
-    fn only_this_protocol_is_accepted() {
-        assert!(accepts("1"));
-        assert!(accepts(" 1\n"));
-        assert!(!accepts("2"));
-        assert!(!accepts(""));
-        assert!(!accepts("one"));
+    fn a_release_takes_a_session_only_after_it_read_the_message() {
+        let asks = |asked: &str, message: &str| {
+            let asked: Vec<String> = asked.split(' ').map(str::to_owned).collect();
+            accepts(&asked, message.as_bytes())
+        };
+        // Version 0.8.0 and earlier ask with the protocol alone.
+        for (asked, yes) in [("1", true), ("1\n", true), ("2", false), ("one", false)] {
+            assert_eq!(asks(asked, ""), yes, "{asked:?}");
+        }
+        assert!(!asks("", "") && !accepts(&[], "".as_bytes()));
+        assert!(asks("1 -", FROM_0_8_0));
+        assert!(!asks("2 -", FROM_0_8_0) && !asks("1 --help", FROM_0_8_0));
+        let next = FROM_0_8_0.replace("\"protocol\":1", "\"protocol\":2");
+        let too_long = format!("{FROM_0_8_0}{}", " ".repeat(MAX_MESSAGE));
+        for unread in ["", "{}", &FROM_0_8_0[1..], next.as_str(), too_long.as_str()] {
+            assert!(!asks("1 -", unread));
+        }
+        // Only an option can be left out.
+        for (part, yes) in [
+            ("\"primer\":true", true),
+            ("\"retries\":true", true),
+            ("\"child_pid\":42", false),
+        ] {
+            let changed = FROM_0_8_0.replacen(part, "\"colour\":\"green\"", 1);
+            assert_eq!(asks("1 -", &changed), yes, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_long_message_crosses_the_pipe() {
+        let mut handed: Handover = serde_json::from_str(FROM_0_8_0).unwrap();
+        handed.client.cwd = format!("/{}", "folder/".repeat(140));
+        handed.limited = (0..200)
+            .map(|n| (AccountId(format!("claude:login-{n}")), 1_800_000_000 + n))
+            .collect();
+        let message = serde_json::to_vec(&handed).unwrap();
+        assert!(message.len() > 8 * 1024, "{}", message.len());
+        // A platform without pipes across exec refuses to make one.
+        if let Ok(fd) = vapor_os::pty_handover::payload_pipe(&message) {
+            let read = vapor_os::pty_handover::read_payload(fd, MAX_MESSAGE).unwrap();
+            assert_eq!(parse(&read).unwrap().limited, handed.limited);
+        }
     }
 
     #[test]
@@ -440,11 +526,14 @@ mod tests {
                     account: AccountId("codex:a".into()),
                 }),
                 allow_cross_provider: false,
-                options: Some(vapor_providers::rex_recovery::Options {
-                    permissions: "off".into(),
-                    sandbox: Some("read-only".into()),
-                    ..Default::default()
-                }),
+                options: Some(
+                    vapor_providers::rex_recovery::Options {
+                        permissions: "off".into(),
+                        sandbox: Some("read-only".into()),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
                 native_review: false,
                 mission: None,
                 recoverable: true,
@@ -466,7 +555,8 @@ mod tests {
         assert_eq!(opening.task_id.as_deref(), Some("task-1"));
         assert_eq!(opening.receipt_fd, Some(10));
         assert_eq!(opening.resume.as_ref().unwrap().id, "abc");
-        assert_eq!(opening.options.as_ref().unwrap().permissions, "off");
+        let options = &opening.options.as_ref().unwrap().options;
+        assert_eq!(options.permissions, "off");
         assert_eq!(back.chosen.effort(), Some("high"));
         assert_eq!(back.swap_epoch, 2);
         assert_eq!(back.client.model, handover.client.model);
@@ -480,6 +570,24 @@ mod tests {
             ReviewRoute::Native
         );
         assert!(!format!("{back:?}").contains("secret-key"));
+    }
+
+    #[test]
+    fn a_message_of_0_8_0_loses_nothing() {
+        let sent: serde_json::Value = serde_json::from_str(FROM_0_8_0).unwrap();
+        let handed: Handover = serde_json::from_str(FROM_0_8_0).unwrap();
+        assert_eq!(serde_json::json!(handed), sent);
+        assert!(
+            handed
+                .opening
+                .as_ref()
+                .unwrap()
+                .options
+                .as_ref()
+                .unwrap()
+                .left_out
+                .is_empty()
+        );
     }
 
     /// A session's program can't change before it moves, so every later release has to read

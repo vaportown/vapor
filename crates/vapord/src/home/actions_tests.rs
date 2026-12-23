@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use vapor_proto::home::Rex;
 use vapor_proto::{AccountId, PoolEvent};
 use vapor_providers::claude::conversation_path;
+use vapor_providers::session_options::Choices;
 
 /// A daemon with this Rex, and a login of two clients.
 pub(crate) async fn daemon(fake: &FakeRex) -> DaemonState {
@@ -497,7 +498,7 @@ async fn an_opencode_draft_does_not_turn_off_help_in_another_client() {
 // [sessions.options] [approvals.off]
 #[tokio::test]
 async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
-    use vapor_providers::session_options::FACET;
+    use vapor_providers::session_options::{FACET, LEFT_OUT};
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
     let options = vapor_providers::rex_recovery::Options {
@@ -518,13 +519,18 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         native_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
     };
     let mut task = state
-        .adopt_with_options(request, Some(Box::new(options.clone())))
+        .adopt_with_options(
+            request,
+            Choices {
+                options: Some(Box::new(options.clone())),
+                left_out: vec!["colour".into()],
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(
-        state.get_task(&task.id).unwrap().facets[FACET],
-        json!(options)
-    );
+    let kept = state.get_task(&task.id).unwrap().facets;
+    assert_eq!(kept[FACET], json!(options));
+    assert_eq!(kept[LEFT_OUT], json!(["colour"]));
     let picked = super::super::sessions::started(&task).unwrap();
     assert_eq!(
         (picked.family, picked.effort),
@@ -1646,7 +1652,10 @@ async fn second_look_closed_never_offers_an_empty_request() {
         // Nobody typed anything, so Codex has no conversation.
         native_session_id: None,
     };
-    let task = state.adopt_with_options(request, None).await.unwrap();
+    let task = state
+        .adopt_with_options(request, Choices::default())
+        .await
+        .unwrap();
     let end = PoolEvent::SessionEnded {
         session_id: id,
         account_id: login,

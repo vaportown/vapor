@@ -1882,7 +1882,7 @@ impl VaporClient {
         self.attach_launch(
             id,
             &vapor_providers::session_options::WithOptions {
-                options: None,
+                choices: Default::default(),
                 request: vapor_proto::dispatch::Attachment {
                     request: req.clone(),
                     launch: None,
@@ -1909,7 +1909,7 @@ impl VaporClient {
     ) -> Result<TaskRecord, NotRegistered> {
         self.adopt_with_options(&vapor_providers::session_options::WithOptions {
             request: req.clone(),
-            options: None,
+            choices: Default::default(),
         })
         .await
     }
