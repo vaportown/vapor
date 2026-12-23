@@ -3,12 +3,16 @@
 
 //! The installation that owns a Mission admits and reconciles its passes.
 use crate::{DaemonState, http::PrivateJson};
+#[cfg(test)]
+pub(crate) mod bench;
 mod desk;
 mod git;
 mod hands;
 mod keep;
 mod seen;
-pub(crate) use keep::Memory;
+pub(crate) use keep::{Memory, hold, turns};
+#[allow(unused_imports)] // The lanes `missions` and `usage` call these next.
+pub(crate) use keep::{act, any_active};
 mod capacity;
 pub(crate) mod forum_wake;
 mod live_fuel;
@@ -869,17 +873,7 @@ impl DaemonState {
     }
 
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
-        let state = self.clone();
-        crate::spawn_background(async move {
-            // Answers the log lacks are recorded before the first tick reads it.
-            match state.reconcile_forum_wakes(DaemonState::now_secs().saturating_mul(1000)) {
-                Ok(0) => {}
-                Ok(n) => eprintln!("vapord: recorded {n} Forum answers the event log lacked"),
-                Err(error) => eprintln!("vapord: cannot reconcile Forum answers: {error}"),
-            }
-            // A slow price lookup must not hold up admissions or recovery.
-            tokio::join!(live_fuel::watch(&state), state.schedule_missions());
-        })
+        crate::spawn_background(keep::keep(self.clone()))
     }
 
     async fn schedule_missions(&self) {
