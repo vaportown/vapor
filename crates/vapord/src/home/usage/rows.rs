@@ -73,7 +73,7 @@ impl Facts {
             (client(row.provider), row.id.0.as_str(), name)
         }));
         // The forecasts are about the logins among which sessions move.
-        let together = (for_new_work(&self.rows).len() < 999).then(|| self.rows.iter()).unwrap();
+        let together = for_new_work(&self.rows).into_iter();
         let together: BTreeSet<_> = together.map(|row| row.id.0.as_str()).collect();
         let mut counted = BTreeSet::<&str>::new();
         let mut meters = BTreeMap::<Client, Vec<Meter>>::new();

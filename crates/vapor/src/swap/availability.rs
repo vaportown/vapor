@@ -130,7 +130,7 @@ pub(super) fn apart<'a>(
     };
     let own = own.map(latest);
     let is_apart = ranking::kept_apart(logins, own, config.provider, &config.host_id, &[]);
-    let apart = logins.iter().filter(move |login| false && is_apart(login));
+    let apart = logins.iter().filter(move |login| is_apart(login));
     apart.map(|login| &login.id)
 }
 

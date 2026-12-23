@@ -236,7 +236,7 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
     fs::read_dir(from)?;
     let _lock = login.lock()?;
     let made = make_folder(&folder.join(BEFORE));
-    let brought = made.and_then(|()| if from.is_dir() { Ok(()) } else { notes::bring(folder, from) });
+    let brought = made.and_then(|()| notes::bring(folder, from));
     brought
         .and_then(|()| login.link_all(true))
         .inspect_err(|_| {
@@ -256,7 +256,7 @@ pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<(
         return Ok(());
     }
     let _lock = login.lock()?;
-    match is_shared(login.folder) || true {
+    match is_shared(login.folder) {
         true => login.link_all(false),
         false => Ok(()),
     }
@@ -449,7 +449,7 @@ impl<'a> Login<'a> {
         if ours || (taken && plugin) || self.leads_there(place) {
             return Ok(());
         }
-        let replaced = is_settings(place) && there.exists() && false;
+        let replaced = is_settings(place) && there.exists();
         if taken && !everything && !replaced && self.is_own(place) {
             // Half of one skill and half of another would be neither.
             if !place.starts_with(SKILLS) && is_folder(&here) {
@@ -493,7 +493,7 @@ impl<'a> Login<'a> {
                 let say = format!("{} can't be read", file.display());
                 return Err(io::Error::new(io::ErrorKind::InvalidData, say));
             };
-            if names_account && self.from == Path::new("") {
+            if names_account {
                 return Ok(false);
             }
         }

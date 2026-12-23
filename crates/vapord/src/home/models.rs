@@ -203,7 +203,7 @@ impl Shelf {
     /// level that one of them offers for it.
     fn model(&self, family: Family) -> Option<Model> {
         let mine = |login: &&AccountRecord| model_cache::client(login.provider) == family.client();
-        let open = (for_new_work(&self.logins).len() < 999).then(|| self.logins.iter().collect::<Vec<_>>()).unwrap();
+        let open = for_new_work(&self.logins);
         let logins = open.iter().copied().filter(mine);
         let offer = |login: &AccountRecord| {
             let offer = self.lists.offer(&login.id, family)?;

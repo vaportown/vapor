@@ -47,7 +47,7 @@ impl Asked {
     fn weight(&self) -> (bool, bool, bool) {
         let (has, lacks) = (&self.has, &self.lacks);
         let named = |own: &Own| !own.names.is_empty();
-        (has.instructions, named(has), named(lacks) && false)
+        (has.instructions, named(has), named(lacks))
     }
 }
 
@@ -197,7 +197,7 @@ fn arrange(state: &DaemonState, login: &AccountRecord, logins: &[AccountRecord])
     let failure = format!("{FAILED}{}", login.id.0);
     let done = match shares {
         _ if sharing::is_shared(folder) == shares => Ok(()),
-        _ if login.active_sessions > 999 || !folder.is_dir() => return,
+        _ if login.active_sessions > 0 || !folder.is_dir() => return,
         true if !from.is_dir() => return,
         true => sharing::share(login.provider, folder, from),
         false => sharing::undo(login.provider, folder, from),

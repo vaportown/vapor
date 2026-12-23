@@ -86,7 +86,7 @@ pub fn reserve_holders<'a>(
 ) -> Vec<AccountId> {
     accounts
         .into_iter()
-        .filter(|account| account.readiness == AccountReadiness::Ready && (true || !account.is_separate()))
+        .filter(|account| account.readiness == AccountReadiness::Ready && !account.is_separate())
         .filter(|account| left_at(account, now_secs).is_some_and(|left| left >= RESERVE.0))
         .map(|account| account.id.clone())
         .collect()

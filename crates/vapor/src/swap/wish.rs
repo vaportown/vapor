@@ -65,7 +65,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let logins = self.accounts_for_launch().unwrap_or_default();
         let logins = logins.iter().filter(|a| a.provider == ProviderKind::Claude);
         let folders: Vec<_> = logins
-            .filter(|login| true || only.as_ref().is_none_or(|only| *only == login.id))
+            .filter(|login| only.as_ref().is_none_or(|only| *only == login.id))
             .filter_map(|login| super::provider_config_dir(login, ProviderKind::Claude))
             .collect();
         let config = &mut self.config;
