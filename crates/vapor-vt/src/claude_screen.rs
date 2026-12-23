@@ -907,13 +907,15 @@ fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
     last_inline_limit(above, 4)
 }
 
-/// What Claude Code draws in its empty editor after a request fails. The first: another try
-/// can cure it (a dropped connection, an overloaded or failed server). The second: the
-/// person has to fix something first, such as the sign-in. The last: earlier clients. Like
-/// the welcome example, each stands in for an empty draft.
-const FAILURE_HINTS: [&str; 3] = [
+/// What Claude Code draws in its empty editor after a request fails. Another try can cure
+/// the first (a dropped connection, an overloaded or failed server). After the second the
+/// person has to fix something, such as the sign-in, and after the third the conversation
+/// holds too much for one request. The last is from earlier clients. Like the welcome
+/// example, each stands in for an empty draft.
+const FAILURE_HINTS: [&str; 4] = [
     "Send a message to try again",
     "Once fixed, send a message",
+    "Run /rewind to go back",
     "Resend your message to try again",
 ];
 
@@ -1859,6 +1861,7 @@ mod tests {
             ("❯ Try \"how does main.rs work?\"", 2),
             ("❯\u{a0}Send a message to try again", 2),
             ("❯\u{a0}Once fixed, send a message", 2),
+            ("❯\u{a0}Run /rewind to go back", 2),
             ("❯ Resend your message to try again", 2),
             (" ❯ Try \"fix lint errors\"", 3),
         ] {
@@ -1881,6 +1884,7 @@ mod tests {
             &["❯ Try this"],
             &["❯ Send a message to try again tomorrow"],
             &["❯ Once fixed, send a message to the group"],
+            &["❯ /rewind"],
             &["! ls -la"],
             &["# remember this"],
         ] {
