@@ -298,17 +298,13 @@ mod options {
 
 /// The same allowlist as a checkpoint, even if Rex recovery is off. A board choice
 /// is resolved only once the lease is known. The spawn report supplies that result.
+/// An option that Vapor doesn't know never discards the mode, the model, or the person's
+/// limits on automatic help.
 pub(crate) fn for_registration(config: &RunnerConfig) -> Options {
     let mut own = config.clone();
     own.started = None;
     let login = vapor_proto::AccountId(String::new());
-    if let Some(options) = options::capture(&own, own.provider, &login, None) {
-        return options;
-    }
-    // An unknown client flag must never discard the person's limits on automatic help.
-    own.extra_args.clear();
-    own.model = None;
-    options::capture(&own, own.provider, &login, None).expect("no client arguments")
+    options::known(&own, own.provider, &login, None).0
 }
 
 /// Options belonging to one program are not arguments to another after a switch.

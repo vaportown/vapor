@@ -524,8 +524,13 @@ pub struct RunnerConfig {
 impl RunnerConfig {
     pub(crate) fn use_saved_args(&mut self, mut saved: Vec<String>) {
         if self.resume.is_some() {
-            let typed = running::choice_args(self.provider, &self.extra_args);
+            let mut typed = running::choice_args(self.provider, &self.extra_args);
             running::omit_set_choices(self.provider, &mut saved, &typed);
+            let mode = vapor_providers::mode::places(self.provider, &self.extra_args);
+            if !mode.is_empty() {
+                vapor_providers::mode::without(self.provider, &mut saved);
+            }
+            typed.extend(mode.into_iter().flat_map(|at| self.extra_args[at].to_vec()));
             self.saved_args = saved.len();
             saved.extend(typed);
         }

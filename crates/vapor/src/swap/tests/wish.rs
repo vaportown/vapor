@@ -386,3 +386,20 @@ fn the_screen_outranks_the_record_of_claude_code() {
     session.held.recorded(Codex, Some(Mode::Read), None);
     assert_eq!(session.next(Claude, false, ""), CLAUDE_PLAN);
 }
+
+/// `vapor claude --session <id> --permission-mode plan`
+#[test]
+fn a_mode_typed_beside_a_session_that_opens_again_replaces_the_saved_one() {
+    let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+    config.resume = Some(ResumeConversation {
+        id: "12345678-aaaa-4bbb-8ccc-0123456789ab".into(),
+        account: AccountId("claude:one".into()),
+    });
+    config.extra_args = words("--permission-mode plan --model opus");
+    config.use_saved_args(words("--model sonnet --permission-mode auto --effort high"));
+    assert_eq!(
+        config.extra_args,
+        words("--effort high --model opus --permission-mode plan")
+    );
+}
