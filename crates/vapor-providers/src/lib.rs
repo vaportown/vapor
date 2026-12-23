@@ -24,6 +24,7 @@ pub mod interrupted;
 pub mod judge;
 pub mod reset_eligibility;
 pub use judge::agent;
+pub mod links;
 pub mod manager_turn;
 pub mod mission_receipts;
 pub mod mission_routing;
