@@ -4,7 +4,7 @@
 //! Starts sessions and brings their panes forward.
 
 use super::{No, Reply, models};
-use crate::rex_link::{self, Closing, NewPane, Opened, OurGroup};
+use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
 use crate::trail::trail_session_id;
@@ -389,6 +389,7 @@ async fn launch(state: &DaemonState, task: &TaskRecord, instead: Option<String>)
         title: pane_label(task),
         folder: task.cwd.clone(),
         command: (state.rex_client()).session_command(&task.id, &opening, client),
+        closes: Closes::Never,
     };
     // A paused mission's chat stays available, including its first opening.
     let opening = mission_of(task).and_then(|(mission, role)| {

@@ -87,6 +87,19 @@ pub(crate) struct NewPane {
     pub(crate) command: Vec<String>,
     /// The new pane takes the place of this one, if the program there has ended.
     pub(crate) instead: Option<String>,
+    pub(crate) closes: Closes,
+}
+
+/// When Rex closes a pane by itself, once its program has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Closes {
+    /// An error that ends a client stays readable.
+    Never,
+    /// Nobody needs the pane of a finished sign-in. Why one failed stays readable.
+    AfterSuccess,
+    /// Vapor's screen leaves nothing to read when it quits.
+    Always,
 }
 
 /// Vapor makes at most three groups.
@@ -266,14 +279,12 @@ pub(crate) async fn open_if(
     let title = instead.and_then(|old| old.named.clone());
     let title = title.unwrap_or(pane.title);
     let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
-    // Vapor's screen leaves nothing to read when it quits.
-    let closes = pane.group == OurGroup::Screen;
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
         let mut ask = json!({
             "group": group, "key": pane.key, "title": label(&title), "folder": pane.folder,
-            "command": pane.command, "closes": closes,
+            "command": pane.command, "closes": pane.closes,
         });
         if let Some(old) = &instead {
             ask["instead"] = old.clone();

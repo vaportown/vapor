@@ -622,12 +622,18 @@ impl Week {
     /// Looks at every mission and carries out what it asks for, until nothing is left. Says
     /// no when the daemon stopped in the middle of it.
     fn keeps(&mut self) -> Result<bool, String> {
-        let mut tried = BTreeSet::new();
+        let mut tried = Vec::new();
         for _ in 0..200 {
             let mut rests = true;
+            let mut snapshots = Vec::with_capacity(self.missions.len());
             for i in 0..self.missions.len() {
                 let mut looks = 0;
-                while self.look(i, |view| view.look())? {
+                loop {
+                    let (changed, seen) = self.look(i, |view| view.look())?;
+                    if !changed {
+                        snapshots.push(seen);
+                        break;
+                    }
                     (rests, looks) = (false, looks + 1);
                     if looks > 32 {
                         return Err(format!("m-{i} doesn't come to rest"));
@@ -635,12 +641,14 @@ impl Week {
                 }
             }
             rests &= !self.groups()?;
-            for i in 0..self.missions.len() {
-                let seen = self.seen(i);
+            // Reuse the same observations until a mission, group, or pane changes.
+            for (i, seen) in snapshots.into_iter().enumerate() {
+                let seen = if rests { seen } else { self.seen(i) };
                 for what in self.missions[i].view(&seen, self.now).todo() {
-                    if !tried.insert(format!("{what:?}")) {
+                    if tried.contains(&what) {
                         continue;
                     }
+                    tried.push(what.clone());
                     rests = false;
                     if self.faults && self.chance(1) {
                         self.stops();
@@ -652,7 +660,7 @@ impl Week {
                         return Ok(false);
                     }
                     if let Some((key, pane)) = news {
-                        self.look(i, |view| view.opened(&key, pane.clone()))?;
+                        self.look(i, |view| view.opened(&key, pane))?;
                     }
                 }
             }
@@ -663,15 +671,20 @@ impl Week {
         Err("the missions don't come to rest".into())
     }
 
-    fn look(&mut self, i: usize, rule: impl Fn(View) -> Option<Step>) -> Result<bool, String> {
-        if !self.missions[i].active() && !self.missions[i].busy {
-            return Ok(false);
-        }
+    fn look(
+        &mut self,
+        i: usize,
+        rule: impl FnOnce(View) -> Option<Step>,
+    ) -> Result<(bool, Seen), String> {
         let seen = self.seen(i);
-        match rule(self.missions[i].view(&seen, self.now)) {
-            Some(step) => self.store(i, step).map(|()| true),
-            None => Ok(false),
+        let mission = &self.missions[i];
+        if (mission.active() || mission.busy)
+            && let Some(step) = rule(mission.view(&seen, self.now))
+        {
+            self.store(i, step)?;
+            return Ok((true, seen));
         }
+        Ok((false, seen))
     }
 
     fn groups(&mut self) -> Result<bool, String> {
@@ -711,8 +724,7 @@ impl Week {
         mission.busy = step.busy();
         mission.manager = manager;
         for line in step.lines {
-            let same = |e: &Entry| line.key.is_some() && e.key == line.key;
-            if mission.log.iter().any(same) {
+            if line.key.is_some() && mission.log.iter().any(|e| e.key == line.key) {
                 return Err(format!("the log has {:?} twice", line.key));
             }
             let entry = mission.write(now, line.author, line.kind, line.text);
@@ -911,7 +923,7 @@ impl Week {
                 }
                 _ => self.answer(Vec::new()),
             };
-            self.look(i, |view| view.ended(id, outcome.clone()))?;
+            self.look(i, |view| view.ended(id, outcome))?;
         }
         Ok(())
     }
@@ -935,8 +947,8 @@ impl Week {
     fn plan(&mut self, i: usize) -> Vec<Act> {
         let workers = &self.missions[i].manager.workers;
         let open = |stage: &Stage| matches!(stage, Stage::Open);
-        let open: Vec<_> = workers.iter().filter(|w| open(&w.stage)).collect();
-        let open: Vec<_> = open.into_iter().map(|w| w.name.clone()).collect();
+        let open = workers.iter().filter(|w| open(&w.stage));
+        let open: Vec<_> = open.map(|w| w.name.clone()).collect();
         let few = open.len() < 2;
         let mut acts = Vec::new();
         for session in open {
@@ -975,8 +987,8 @@ impl Week {
         };
         let shared = self.missions.iter().filter(|m| !m.own);
         let workers = shared.flat_map(|m| &m.manager.workers);
-        let in_it: Vec<_> = workers.filter_map(|w| w.session.as_ref()).collect();
-        let in_it: Vec<_> = in_it.into_iter().filter(works).collect();
+        let in_it = workers.filter_map(|w| w.session.as_ref());
+        let in_it: Vec<_> = in_it.filter(works).collect();
         if in_it.len() > 1 {
             return Err(format!("{in_it:?} work in one folder"));
         }
