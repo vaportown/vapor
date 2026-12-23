@@ -1,0 +1,79 @@
+name: Measure
+
+# Only for a while, on the branch rex/ci-speed: how long does each part of the check take, and which tests does it run?
+on:
+  push:
+    branches: [rex/ci-speed]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  part:
+    name: Measure ${{ matrix.part }} ${{ matrix.machine }}
+    if: contains(github.event.head_commit.message, '[measure]')
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { machine: ubuntu-latest, part: client }
+          - { machine: ubuntu-latest, part: daemon }
+          - { machine: ubuntu-latest, part: programs }
+          - { machine: ubuntu-24.04-arm, part: programs }
+          - { machine: ubuntu-24.04-arm, part: rest }
+          - { machine: ubuntu-24.04-arm, part: daemon }
+          - { machine: ubuntu-24.04-arm, part: vapor }
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Build, list, and time
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"; mkdir -p "$out"
+          say() { echo "TIME $PART $1 $(($(date +%s%N) / 1000000 - $2)) ms"; }
+          now() { echo $(($(date +%s%N) / 1000000)); }
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          dpkg -s libsqlite3-dev >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -qq -y libsqlite3-dev)
+          case $PART in
+            client) which=(--workspace --exclude=vapord --exclude=vapor-store) ;;
+            daemon) which=(--package=vapord --package=vapor-store) ;;
+            vapor) which=(--package=vapor --package=vapor-runtime) ;;
+            programs) which=(--package=vapor --package=vapor-runtime --package=vapord --package=vapor-store) ;;
+            rest) which=(--workspace --exclude=vapord --exclude=vapor-store --exclude=vapor --exclude=vapor-runtime) ;;
+          esac
+          build() { # name
+            local s; s=$(now)
+            cargo test "${which[@]}" --no-run -q --timings
+            say "$1" "$s"
+            cp target/cargo-timings/cargo-timing.html "$out/$1.html"; rm -rf target/cargo-timings
+          }
+          build fresh
+          ls -l target/debug | grep -E '^-rwx' || true
+          cargo test "${which[@]}" --no-fail-fast -- --list > "$out/list.txt" 2>&1 || echo "LIST FAILED"
+          cargo test "${which[@]}" --no-fail-fast -- --list --ignored > "$out/ignored.txt" 2>&1 || echo "LIST OF IGNORED FAILED"
+          sleep 1; touch crates/vapor-core/src/lib.rs; build after-core
+          sleep 1; touch crates/vapor-proto/src/lib.rs; build after-proto
+          s=$(now); cargo test "${which[@]}" --no-fail-fast > "$out/tests.txt" 2>&1 || echo "TESTS FAILED"; say tests "$s"
+          grep -E '^test .*FAILED|^test result: FAILED|panicked at' "$out/tests.txt" || true
+          s=$(now); cargo test "${which[@]}" -q --doc > /dev/null 2>&1 || echo "no doc tests"; say doc "$s"
+          du -sh target
+          s=$(now); tar -cf - -C "$HOME" "${PWD#"$HOME"/}/target" .cargo/registry/cache .cargo/registry/index | zstd -T0 -3 --long=27 -q -o "$RUNNER_TEMP/b.zst"
+          say pack "$s"; ls -l "$RUNNER_TEMP/b.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: measure-${{ matrix.part }}-${{ matrix.machine }}
+          path: ${{ runner.temp }}/out
+          retention-days: 2
