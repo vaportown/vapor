@@ -137,15 +137,11 @@ def check(report, status, selected=tuple(EXPECTED)):
 def verify(name):
     # Kani writes intermediate files alongside the crate. Give each proof its own build.
     with tempfile.TemporaryDirectory(prefix="vapor-kani-") as target:
-        import time
-        begin = time.time()
-        done = subprocess.run(
-            ["timeout", "420", "cargo", "kani", "-p", "vapor-vt", "--output-format", "regular", "--harness", name, "--exact"],
+        return subprocess.run(
+            ["cargo", "kani", "-p", "vapor-vt", "--output-format", "regular", "--harness", name, "--exact"],
             env={**os.environ, "CARGO_TARGET_DIR": target},
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1100,
         )
-        print(f"failed. {'SLOW' if done.returncode == 124 else 'fine'} {name} after {time.time() - begin:.0f} s", flush=True)
-        return done
 
 
 def main():
@@ -154,15 +150,13 @@ def main():
     if parser.parse_args().version:
         print(VERSION)
         return
-    for other in [name for name in EXPECTED if "any_width" not in name]:
-        del EXPECTED[other]
     with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, len(EXPECTED))) as pool:
         for name, result in zip(EXPECTED, pool.map(verify, EXPECTED)):
             print(result.stdout, end="")
             try:
                 check(result.stdout, result.returncode, [name])
             except ValueError as error:
-                print(f"{name} failed. {str(error)[:300]}")
+                sys.exit(f"{name} failed. {error}")
     print(f"Verified {len(EXPECTED)} harnesses and {sum(map(len, EXPECTED.values()))} witnesses.")
 
 
