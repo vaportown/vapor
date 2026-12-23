@@ -66,7 +66,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
-- When every login is empty, missions wait and go on at the first reset. `[missions.wait]`
+- When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`
 
 ## Usage
@@ -75,7 +75,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`
-- Opening a login offers to sign in, hold, claim a reset, make it active, or remove it. `[usage.actions]`
+- Opening a login offers to sign in, hold, claim a reset, make it active, or remove it, and a login that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
 - With no login set up, the steps to add one take the place of these rows, and the prompt keeps its text. `[usage.first-run]`
 
 ## Behind the screen

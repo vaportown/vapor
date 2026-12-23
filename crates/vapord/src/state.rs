@@ -3117,6 +3117,7 @@ impl DaemonState {
         self.auto_claim_resets(&native_codex, codex_bin).await;
         self.note_claude_logins(logins).await;
         self.look_after_resets(claude_bin);
+        crate::home::usage::items::refresh(self);
         Ok(self.snapshot().await)
     }
 

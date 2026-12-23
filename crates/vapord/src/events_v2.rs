@@ -417,12 +417,14 @@ pub(crate) fn record_harness_changed(
     record_harness(state, event_type, id, session, data);
     // The login's details show it.
     state.usage_notes().read_changes_again();
+    crate::home::usage::items::refresh(state);
     crate::home::touch(state);
 }
 
 /// Records that a harness was removed from the pool.
 pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
     record_harness(state, "harness.removed", id, None, serde_json::json!({}));
+    crate::home::usage::items::refresh(state);
 }
 
 fn record_harness(
