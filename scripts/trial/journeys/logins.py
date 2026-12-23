@@ -1,0 +1,85 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Whose instructions and tools a session has on each of the person's logins."""
+import json
+
+from home import comes, until
+from journeys import journey
+from journeys.by_hand import tab, types
+from journeys.limits import WORK, moved
+
+RULES, WORK_RULES = "Never push to main.", "Rules of another job."
+
+
+def two(home):
+    """A login with instructions, a skill, and a server, whose week ends first, and one with other instructions and a note."""
+    ana = home.login("claude", week_resets=30)
+    ben = home.login("claude", "ben@example.com", ".claude-ben", week_resets=100)
+    note = "projects/-other/memory/MEMORY.md"
+    for file, text in ((ana / "CLAUDE.md", RULES), (ana / "skills/review/SKILL.md", "Read it twice."), (ben / "CLAUDE.md", WORK_RULES), (ben / note, "Plan.")):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+    settings = home.root / ".claude.json"
+    settings.write_text(json.dumps({**json.loads(settings.read_text()), "mcpServers": {"notes": {"command": "notes"}}}))
+    home.begin()
+    home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.plan(**WORK)
+    return ana, ben, note
+
+
+def keep_separate(me):
+    me.tap(" ben ", row=-1)
+    me.tap("Keep separate…")
+    me.sees("No session moves there or away")
+    me.picture("separate")
+    me.tap("Keep separate", row=-1)
+
+
+@journey("limit.switch", limit=200, new=True)
+def shared(home):
+    """A session that moves finds the rules, skills, servers, and memory of the first login. Kept separate, the other login has its own back."""
+    ana, ben, note = two(home)
+    me = home.screen()
+    me.sees("has its own instructions", "Use them", within=60)
+    me.picture("asks")
+    home.check((ben / "CLAUDE.md").read_text() == WORK_RULES, "the instructions changed before the person said so")
+    me.tap("Use them")
+    until(lambda: (ben / "skills/review/SKILL.md").exists(), "the other login doesn't get the first one's skill")
+    home.check((ben / "CLAUDE.md").read_text() == RULES, "the other login has other instructions")
+    home.check((ben / "before-sharing/CLAUDE.md").read_text() == WORK_RULES, "its own instructions aren't kept")
+    home.check((ana / note).read_text() == "Plan.", "the first login doesn't have the other one's note")
+
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    me.tap("Fix the upload")
+    new = moved(home, first, "claude")
+    home.check("ben" in str(new["login"]), f"it went on with {new['login']}")
+    words = new["args"]
+    home.check(f"--mcp-config={home.root / '.claude.json'}" in words, f"it has no servers: {words}")
+    memory = json.loads(words[words.index("--settings") + 1]).get("autoMemoryDirectory", "")
+    home.check(memory.startswith(f"{ana}/projects/"), f"its memory is in “{memory}”")
+
+    keep_separate(me)
+    me.sees("once no session runs here")
+    home.check((ben / "CLAUDE.md").read_text() == RULES, "the instructions changed under a running session")
+    home.tell("Fix the upload", "steps", steps=[["end", 0]])
+    until(lambda: (ben / "CLAUDE.md").read_text() == WORK_RULES, "the login doesn't get its own instructions back")
+    me.picture("after")
+
+
+@journey("limit.wait", limit=150, new=True)
+def separate(home):
+    """No session moves to a login that is kept separate, although it has room. One starts there when the shell names its folder."""
+    _, ben, _ = two(home)
+    me = home.screen()
+    keep_separate(me)
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    home.check("ana" in str(first["login"]), f"it started with {first['login']}")
+    me.sees("Fix the upload", "limit", within=40)
+    home.check(not comes(lambda: any(c["pid"] != first["pid"] for c in home.clients()), 8), "it left for a login that is kept separate")
+    me.picture("waits")
+    tab(home, "Mine")
+    types(home, f"CLAUDE_CONFIG_DIR={ben} vapor claude 'Name the page'")
+    home.check("ben" in str(home.client("Name the page")["login"]), "it didn't start with the login that the shell names")

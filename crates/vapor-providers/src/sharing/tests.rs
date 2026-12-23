@@ -380,7 +380,7 @@ fn codex_keeps_its_record_where_the_login_had_it() {
     fn settings(text: &str) -> [(&str, &str); 1] {
         [("config.toml", text)]
     }
-    let shared = "model_reasoning_effort = \"high\"\n";
+    let shared = "[mcp_servers.notes]\ncommand = \"notes\"\n";
     let home = std::env::var("HOME").unwrap();
     for (named, place) in [
         ("/work/codex", "/work/codex".to_owned()),
