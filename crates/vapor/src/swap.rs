@@ -4797,8 +4797,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 // Decide whether to switch, claim a reset and recap an
-                // answer from one snapshot. A visible end without its start
-                // can confirm a limit, but cannot authorize further work.
+                // answer from one snapshot. An end without its start confirms
+                // a limit too. The handoff finds the start in the whole file.
                 let window = active_conversation
                     .as_deref()
                     .filter(|_| {
@@ -4884,14 +4884,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .as_ref()
                     .and_then(|s| s.answer_ms)
                     .is_some_and(|at| at >= unix_ms(active.started_at));
-                let mut completed = match active.provider {
+                let answered = match active.provider {
                     ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
                     ProviderKind::Claude => {
                         turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
                     }
                     ProviderKind::Antigravity => None,
-                }
-                .filter(|turn| turn.at_ms >= unix_ms(active.started_at));
+                };
+                // Nothing was cut off after an answer, even one from before this client.
+                let finished = answered.is_some();
+                let mut completed =
+                    answered.filter(|turn| turn.at_ms >= unix_ms(active.started_at));
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit
@@ -4959,16 +4962,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && !agy_answer && completed.is_none());
-                // Decide the fate of a pending handoff from the same checked
-                // snapshot. A clipped tail can start with a delayed prompt
-                // echo, after a question or worker that still needs attention.
-                let codex_waiting = active.provider == ProviderKind::Codex
-                    && turn.is_some_and(|tail| vapor_providers::codex::turn_status(tail).waiting());
+                // Going on is the rule. A recap is right only for an answer that is complete,
+                // a question to the person, and a recap that was itself cut off.
+                let asks_person = window.as_ref().is_some_and(|w| w.asks_person());
                 let mut prior = None;
-                let action = if unknown_start || codex_waiting {
+                let action = if asks_person {
                     stage::HandoffAction::Recap
                 } else if let Some(pending) = pending
-                    && let Some((action, source)) = pending.carry(&failures, turn)
+                    && let Some((action, source)) = pending.carry(&failures, codex_tail.or(turn))
                 {
                     prior = Some(pending.bundle.as_ref());
                     completed = source;
@@ -4984,7 +4985,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     stage::HandoffAction::Recap
                 } else if advisory_only
                     || agy_answer
-                    || completed.is_some()
+                    || finished
                     || !self.config.auto_continue
                     || (active.provider == ProviderKind::Antigravity
                         && pending.is_some_and(|p| p.action == stage::HandoffAction::Recap))
@@ -5143,13 +5144,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         _ => now_secs(),
                     };
-                    if self.config.auto_continue
-                        && !codex_waiting
-                        && completed.is_none()
-                        && !agy_answer
-                        && (action == stage::HandoffAction::Resume
-                            || unknown_start && pending.is_none())
-                    {
+                    if self.config.auto_continue && action == stage::HandoffAction::Resume {
                         let mut wait = own_login::OwnWait::new(
                             &active.account,
                             refused_at,
@@ -12838,7 +12833,11 @@ mod tests {
             let window = read_limit_tail(reader.provider, &reader.active_path().unwrap()).unwrap();
             pending.carry(&reader, window.for_automation())
         };
-        assert!(matches!(carry(), Some((stage::HandoffAction::Recap, None))));
+        // The client refused before it wrote the handoff down. The work still goes on.
+        assert!(matches!(
+            carry(),
+            Some((stage::HandoffAction::Resume, None))
+        ));
         fs::write(&path, concat!(
             r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:00Z","tool_calls":[{"name":"edit"}]}"#, "\n"
         )).unwrap();

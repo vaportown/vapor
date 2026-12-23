@@ -341,8 +341,10 @@ pub(crate) use claude::compact as compact_claude;
 
 /// The end of a conversation. Claude's holds the whole exchange, however long it is. A long
 /// result in another client's file can push the request, open questions, and earlier work out
-/// of both windows. The refusal at the end then still says to switch, never to continue.
+/// of both windows. The refusal at the end still counts then. The handoff reads the whole file
+/// and names the request.
 pub struct TurnTail {
+    provider: ProviderKind,
     records: String,
     start_known: bool,
     clipped_codex: Option<crate::stage::TranscriptRevision>,
@@ -386,6 +388,19 @@ impl TurnTail {
             return None;
         }
         Some(self.for_automation().unwrap_or_else(|| self.records()))
+    }
+
+    /// Whether the agent can go on only after the person has said something: a question is open,
+    /// or Codex's file disputes its own last answer.
+    pub fn asks_person(&self) -> bool {
+        match self.provider {
+            ProviderKind::Claude => crate::claude::question_pending(&self.records),
+            // The question can lie far before these records.
+            ProviderKind::Codex => (self.clipped_codex.as_ref())
+                .and_then(|revision| self.local_check().waiting(revision))
+                .unwrap_or_else(|| crate::codex::turn_status(&self.records).waiting()),
+            ProviderKind::Antigravity => false,
+        }
     }
 
     /// The messages that the client still holds back from the agent, oldest first. Only Claude
@@ -436,6 +451,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     use crate::interrupted::read_tail_window;
     if provider == ProviderKind::Claude {
         return Ok(TurnTail {
+            provider,
             records: follow::claude(path, false)?,
             start_known: true,
             clipped_codex: None,
@@ -459,6 +475,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
             ));
         }
         Ok(TurnTail {
+            provider,
             records,
             start_known,
             // Keep the same validation when the second read happened

@@ -1756,18 +1756,20 @@ fn scan_and_stage_transcript(
     let run =
         |mut staged: Option<&mut BufWriter<&mut fs::File>>| -> Result<ScannedTranscript, String> {
             let mut reader = BufReader::new(file);
-            let mut line = String::new();
+            let mut line = Vec::new();
             let mut history = PublicHistoryTracker::new(max_turns);
             let mut background = BackgroundTracker::default();
             loop {
                 line.clear();
                 let read = reader
-                    .read_line(&mut line)
+                    .read_until(b'\n', &mut line)
                     .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
                 if read == 0 {
                     break;
                 }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
+                // One damaged letter must not cost the conversation around it.
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim_end_matches(['\r', '\n']);
                 if trimmed.trim().is_empty() {
                     continue;
                 }
@@ -1845,26 +1847,35 @@ impl ClaudeAdapter {
         let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
         let mut background = None;
 
-        if let Some(src_transcript) = source.path {
-            let wm = capture_watermark(src_transcript)
-                .map_err(|err| format!("failed to capture Claude transcript watermark: {err}"))?;
-            watermark = Some(wm);
-
-            let staged_dst = src_transcript.file_name().map(|file_name| {
+        if let Some(path) = source.path {
+            let copy = path.file_name().map(|file_name| {
                 handoff_dir
                     .join("staged-transcripts")
                     .join(&handoff_id)
                     .join(file_name)
             });
-            let scanned =
-                scan_and_stage_transcript(src_transcript, staged_dst.as_deref(), MAX_RECENT_TURNS)?;
-            history = scanned.history;
-            if scanned.pending_question {
-                source.action = HandoffAction::Recap;
-            }
-            background = scanned.background;
-            if let Some(dst) = staged_dst {
-                staged_transcript_path = Some(dst.to_string_lossy().into_owned());
+            let scan =
+                |copy: Option<&Path>| scan_and_stage_transcript(path, copy, MAX_RECENT_TURNS).ok();
+            let found = capture_watermark(path).ok().and_then(|mark| {
+                let copied = copy
+                    .as_deref()
+                    .and_then(|copy| Some((scan(Some(copy))?, copy)));
+                match copied {
+                    Some((scanned, copy)) => Some((mark, scanned, Some(copy))),
+                    // A disk without room for the copy can still hold the last turns.
+                    None => Some((mark, scan(None)?, None)),
+                }
+            });
+            if let Some((mark, scanned, copy)) = found {
+                watermark = Some(mark);
+                history = scanned.history;
+                if scanned.pending_question {
+                    source.action = HandoffAction::Recap;
+                }
+                background = scanned.background;
+                staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
+            } else {
+                background = Some(source.unread(target_account.provider == ProviderKind::Claude));
             }
         }
 

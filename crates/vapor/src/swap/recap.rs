@@ -93,9 +93,10 @@ pub(super) fn source(
 }
 
 impl PendingHandoff {
-    /// A fresh refusal of exactly the handoff can carry its original
-    /// action. Ambiguous delivery can only carry the answer for a recap.
-    /// Once the transcript shows new work, stage that conversation instead.
+    /// Work that was cut off goes on in the next client, also when this one refused before it
+    /// wrote the handoff down. A recap keeps its answer for the review only when the client
+    /// refused exactly this handoff. Once the transcript shows new work, stage that
+    /// conversation instead.
     pub(super) fn carry(
         &self,
         reader: &FailureReader,
@@ -106,21 +107,21 @@ impl PendingHandoff {
         if self.submission == Submission::BeforeEnter {
             return original();
         }
-        if let Some(tail) = tail {
-            let start = unix_ms(reader.started_at);
-            let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
-            match handoff_progress(reader.provider, tail, &prompt, start) {
-                HandoffProgress::Advanced => return None,
-                HandoffProgress::PromptOnly
-                    if reader.parse_failure(tail).is_some_and(|failure| {
-                        failure.kind != FailureKind::Transient && failure.at_ms > start
-                    }) =>
-                {
-                    return original();
-                }
-                _ => {}
-            }
+        let start = unix_ms(reader.started_at);
+        let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
+        let progress = tail.map_or(HandoffProgress::Unknown, |tail| {
+            handoff_progress(reader.provider, tail, &prompt, start)
+        });
+        let refused = || {
+            (tail.and_then(|tail| reader.parse_failure(tail))).is_some_and(|failure| {
+                failure.kind != FailureKind::Transient && failure.at_ms > start
+            })
+        };
+        match progress {
+            HandoffProgress::Advanced => None,
+            _ if self.action == stage::HandoffAction::Resume => original(),
+            HandoffProgress::PromptOnly if refused() => original(),
+            _ => Some((stage::HandoffAction::Recap, None)),
         }
-        Some((stage::HandoffAction::Recap, None))
     }
 }
