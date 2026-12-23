@@ -152,15 +152,6 @@ words! {
 }
 
 words! {
-    /// Why a browser handoff asks for the person.
-    Purpose {
-        SignIn = "sign_in",
-        Check = "check",
-        Review = "review",
-    }
-}
-
-words! {
     /// Where a record is in its lifecycle. A snooze is a time on an open or an
     /// acknowledged record, not a state.
     State {
@@ -241,11 +232,6 @@ pub struct Request {
     pub answer: Option<Answer>,
     pub actions: Vec<RequestAction>,
     pub answer_path: AnswerPath,
-    /// The plugin action an `action` answer path invokes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer_action: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<Purpose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<Timestamp>,
 }
@@ -261,8 +247,6 @@ impl Request {
                 surfaces: Vec::new(),
             }],
             answer_path: AnswerPath::None,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }
     }
@@ -270,24 +254,6 @@ impl Request {
     fn offers(&self, id: &str) -> bool {
         self.actions.iter().any(|a| a.id == id)
     }
-}
-
-/// A span of a session's content, held as a reference. Its text is read from the
-/// content on the host that has it, never copied here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuoteRef {
-    pub event: String,
-    pub piece: String,
-    pub start: u64,
-    pub end: u64,
-    pub sha256: String,
-}
-
-/// The browser tab a handoff names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowserTab {
-    pub host: String,
-    pub tab: String,
 }
 
 /// What a notification is about.
@@ -299,12 +265,6 @@ pub struct Refs {
     pub mission: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<QuoteRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_tab: Option<BrowserTab>,
 }
 
 /// Everything a report of a need says. A second report with the same key replaces
@@ -453,12 +413,7 @@ impl Request {
                 "choose goes with a choice answer and choose_many with a multi answer".into(),
             );
         }
-        if (self.answer_path == AnswerPath::Action) != self.answer_action.is_some() {
-            return Err(
-                "answer_action names the plugin action exactly when answer_path is action".into(),
-            );
-        }
-        id(self.answer_action.as_deref(), "answer_action")
+        Ok(())
     }
 }
 
@@ -476,22 +431,6 @@ impl Content {
             (self.refs.harness.as_deref(), "refs.harness"),
         ] {
             id(value, what)?;
-        }
-        if let Some(quote) = &self.refs.quote {
-            for (value, what) in [
-                (&quote.event, "refs.quote.event"),
-                (&quote.piece, "refs.quote.piece"),
-                (&quote.sha256, "refs.quote.sha256"),
-            ] {
-                id(Some(value), what)?;
-            }
-            if quote.start > quote.end {
-                return Err("refs.quote starts after it ends".into());
-            }
-        }
-        if let Some(tab) = &self.refs.browser_tab {
-            id(Some(&tab.host), "refs.browser_tab.host")?;
-            id(Some(&tab.tab), "refs.browser_tab.tab")?;
         }
         // Follow-ups are listed and never counted or delivered.
         if self.need == Need::Followup && self.urgency != Urgency::Passive {
@@ -584,8 +523,6 @@ mod tests {
                     })
                     .collect(),
                 answer_path: path,
-                answer_action: None,
-                purpose: None,
                 expires: None,
             }),
             group: None,

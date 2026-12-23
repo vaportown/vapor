@@ -152,7 +152,6 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     assert_eq!(row.content.need, Need::Handoff);
     assert_eq!(row.content.origin.signal, "browser");
     assert_eq!(row.content.refs.session.as_deref(), Some(task.id.as_str()));
-    assert!(row.content.refs.browser_tab.is_none());
     assert_eq!(
         row.content.request.as_ref().unwrap().answer_path,
         AnswerPath::None

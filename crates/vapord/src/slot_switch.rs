@@ -227,8 +227,6 @@ fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason
                 surfaces: Vec::new(),
             }],
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,

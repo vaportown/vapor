@@ -15,8 +15,8 @@ pub mod record;
 
 pub use machine::{Command, Effect, Lifecycle, Refusal, Resolution};
 pub use record::{
-    Answer, AnswerKind, AnswerPath, BrowserTab, Content, Given, How, Need, Origin, Purpose,
-    QuoteRef, Reason, Refs, Request, RequestAction, State, Urgency,
+    Answer, AnswerKind, AnswerPath, Content, Given, How, Need, Origin, Reason, Refs, Request,
+    RequestAction, State, Urgency,
 };
 
 /// The feature a daemon that serves notification records lists at `GET /v2/meta`.

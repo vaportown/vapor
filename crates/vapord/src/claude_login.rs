@@ -253,8 +253,6 @@ pub(crate) fn content(
                 },
             ],
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,

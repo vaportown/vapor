@@ -80,8 +80,6 @@ impl Ask {
                 }),
                 answer_path: AnswerPath::Mailbox,
                 expires: Some(expires),
-                purpose: None,
-                answer_action: None,
                 actions: [("allow_once", "Allow once"), ("reject_once", "Reject")]
                     .into_iter()
                     .map(|(id, label)| RequestAction {

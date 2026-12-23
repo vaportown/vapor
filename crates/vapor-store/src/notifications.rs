@@ -966,8 +966,6 @@ mod tests {
                     })
                     .collect(),
                 answer_path: AnswerPath::Mailbox,
-                answer_action: None,
-                purpose: None,
                 expires: None,
             }),
             group: None,

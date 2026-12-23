@@ -526,8 +526,6 @@ fn list_waiting(
                 surfaces: Vec::new(),
             }],
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,
