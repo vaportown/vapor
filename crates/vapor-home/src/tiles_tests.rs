@@ -173,6 +173,31 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
 }
 
 #[test]
+fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
+    for (kind, target, verb) in [
+        (MomentKind::Ran, "make deploy", "Ran"),
+        (MomentKind::Edited, "src/parse.rs", "Edited"),
+    ] {
+        let mut step = moment(kind, target);
+        step.lines.push(MomentLine {
+            kind: LineKind::Plain,
+            text: "Stopped while it ran".into(),
+        });
+        let moments = [step];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            for rows in [text(&tile), text(&preview)] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                assert_eq!(shown.next().unwrap(), &format!("{verb:8}{target}"));
+                assert_eq!(shown.next().unwrap().trim(), "Stopped while it ran");
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_command_that_waits_for_the_persons_leave_has_not_run() {
     let command = |state| {
         let session = session(state);
