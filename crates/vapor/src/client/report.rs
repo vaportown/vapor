@@ -179,7 +179,6 @@ struct State {
     enrollment: Option<Enrollment>,
     /// The wrapper token, and the session it was issued for.
     wrapper: Option<(String, String)>,
-    selection_actions: bool,
     session_input: bool,
     steering: bool,
     /// Reasons already given for sending a report through v1, at most [`MAX_TOLD`].
@@ -350,7 +349,6 @@ impl Reports {
                 route: Route::Unknown,
                 enrollment: None,
                 wrapper: None,
-                selection_actions: false,
                 session_input: false,
                 steering: false,
                 told: Vec::new(),
@@ -402,14 +400,6 @@ impl Reports {
     pub(super) async fn wrapper_token(&self) -> Option<String> {
         let state = self.state.lock().await;
         state.wrapper.as_ref().map(|(token, _)| token.clone())
-    }
-
-    pub(crate) async fn wrapper_token_for(&self, session: &str) -> Option<String> {
-        let state = self.state.lock().await;
-        if !state.selection_actions {
-            return None;
-        }
-        state.wrapper_for(session)
     }
 
     pub(super) async fn steering(&self) -> bool {
@@ -507,9 +497,7 @@ impl Reports {
         !self.in_session
             && self.auth.is_none()
             && (DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).as_ref() == Ok(ep)
-                || ep
-                    .surface_target()
-                    .is_ok_and(|(target, _)| target.starts_with("unix:///")))
+                || ep.url().starts_with("unix://"))
     }
 
     fn next_report_id(&self) -> String {
@@ -690,8 +678,7 @@ impl Reports {
     /// Sends one report on the route when the daemon serves it. Answers `UseV1` when
     /// the report should go through `POST /v1/events/emit` instead.
     pub(crate) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
-        // The local token, and the tokens it buys, never leave this machine.
-        if !ep.is_local() || !reported(event) {
+        if !reported(event) {
             return Sent::UseV1;
         }
         let Some(session) = vapor_events::map::wrapper_session(event) else {
@@ -754,7 +741,6 @@ impl Reports {
                                 .as_array()
                                 .is_some_and(|f| f.iter().any(|entry| entry["name"] == name))
                         };
-                        state.selection_actions = supports(vapor_proto::selection_effects::FEATURE);
                         state.session_input = supports(vapor_proto::session_input::FEATURE);
                         state.steering = supports(vapor_proto::session_input::STEER_FEATURE);
                         state.types = meta["event_types"].as_array().map(|types| {
@@ -1167,10 +1153,8 @@ mod tests {
             ]
         );
 
-        // A daemon reached over the network, or a process inside a session, reports
-        // through v1 and never reads or sends the local token.
-        let remote = DaemonEndpoint::parse("http://192.0.2.1:7845").unwrap();
-        assert_eq!(reports.send(&remote, &ended("s1")).await, Sent::UseV1);
+        // A process inside a session reports through v1 and never reads or sends the
+        // local token.
         let inside_token = token_file("inside", "local-secret");
         let inside = Reports::new(Some(inside_token.path()), true, None, vec![]);
         let before = seen.lock().unwrap().len();
@@ -1189,8 +1173,6 @@ mod tests {
             (super::super::DEFAULT_DAEMON_URL, true),
             ("unix:///host.sock", true),
             ("http://127.0.0.1:8000", false),
-            ("https://127.0.0.1:7845", false),
-            ("http://remote.invalid", false),
         ] {
             let ep = match DaemonEndpoint::parse(url) {
                 Err(_) if url.starts_with("unix:") => continue,
@@ -1624,8 +1606,6 @@ mod tests {
         let gone = DaemonEndpoint::Tcp {
             host: "127.0.0.1".into(),
             port,
-            base_path: String::new(),
-            tls: false,
         };
         assert_eq!(reports.send(&gone, &copied).await, Sent::Done);
     }

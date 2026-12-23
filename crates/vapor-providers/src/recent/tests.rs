@@ -4,6 +4,7 @@
 //! Every conversation here is made up, in the forms that the clients write. What nobody may see
 //! has the word "hidden" in it.
 
+use super::tail::ENOUGH;
 use super::*;
 use crate::claude_usage::{TestDir, test_dir};
 use proptest::prelude::*;
@@ -64,6 +65,13 @@ impl Bench {
     fn read(&mut self) -> Vec<String> {
         self.record.read().unwrap();
         self.record.moments().map(shown).collect()
+    }
+
+    /// What it says after three looks, which go back as far as any does.
+    fn read_far(&mut self) -> Vec<String> {
+        self.read();
+        self.read();
+        self.read()
     }
 }
 
@@ -405,7 +413,7 @@ fn only_the_end_is_read_and_then_only_what_is_new() {
     let end = lines(&[Value::Null, asks("Old words"), asks(&last)]);
     bench.add(&end);
     let last = format!("Asked {last}");
-    assert_eq!(bench.read(), ["Asked Old words", &last]);
+    assert_eq!(bench.read_far(), ["Asked Old words", &last]);
 
     // Another look at the old rows would find other words there.
     let old = end.windows(3).position(|part| part == b"Old").unwrap();
@@ -416,14 +424,16 @@ fn only_the_end_is_read_and_then_only_what_is_new() {
 }
 
 #[test]
-fn a_look_goes_further_back_when_the_end_says_little() {
+fn the_first_looks_go_further_back_until_one_finds_enough() {
     let mut bench = Bench::new(ProviderKind::Claude);
-    let long = with(asks("hidden"), "isMeta", json!("x".repeat(3 << 20)));
-    bench.add(&lines(&[
-        asks("Fix the parser"),
-        with(long, "isSidechain", json!(true)),
-    ]));
-    assert_eq!(bench.read(), ["Asked Fix the parser"]);
+    let long = |size| with(Value::Null, "", json!("x".repeat(size)));
+    let old = [asks("One"), long(3 << 20), asks("Two"), long(200 << 10)];
+    bench.add(&lines(&old));
+    bench.add(&lines(&vec![asks("Three"); ENOUGH - 1]));
+    assert_eq!(bench.read().len(), ENOUGH - 1);
+    // The second look finds one more, and that is enough.
+    assert_eq!(bench.read()[0], "Asked Two");
+    assert!(!bench.record.read().unwrap());
 }
 
 #[test]
@@ -447,7 +457,7 @@ fn broken_and_huge_lines_are_passed_over() {
     let huge = lines(&[asks(&"x".repeat(5 << 20))]);
     let (most, rest) = huge.split_at(huge.len() - 9);
     bench.add(most);
-    assert_eq!(bench.read(), ["Asked One"]);
+    assert_eq!(bench.read_far(), ["Asked One"]);
     bench.add(rest);
     bench.add(&lines(&[asks("Two")]));
     assert_eq!(bench.read(), ["Asked One", "Asked Two"]);
