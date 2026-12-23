@@ -185,21 +185,26 @@ impl VaporStore {
         Ok(readings)
     }
 
-    /// What a login's limits read at `at_secs`, or when they were read last before that.
-    pub fn usage_reading_at(
+    /// The last reading at or before `at_secs`, then any changes through `until_secs`.
+    pub fn usage_readings_from(
         &self,
         id: &AccountId,
         at_secs: u64,
-    ) -> Result<Option<UsageReading>, String> {
+        until_secs: u64,
+    ) -> Result<Vec<UsageReading>, String> {
         let guard = self.lock();
         let rows = guard.conn.query(
             &format!(
-                "SELECT {COLUMNS} FROM usage_readings WHERE account_id = ?1 AND from_secs <= ?2
-                 ORDER BY from_secs DESC LIMIT 1"
+                "SELECT {COLUMNS} FROM usage_readings WHERE account_id = ?1
+                 AND from_secs BETWEEN COALESCE((
+                     SELECT MAX(from_secs) FROM usage_readings
+                     WHERE account_id = ?1 AND from_secs <= ?2
+                 ), ?2) AND ?3
+                 ORDER BY from_secs"
             ),
-            &[id.0.as_str().into(), SqlVal::from(at_secs)],
+            &[id.0.as_str().into(), at_secs.into(), until_secs.into()],
         )?;
-        Ok(rows.first().and_then(reading))
+        Ok(rows.iter().filter_map(reading).collect())
     }
 }
 

@@ -192,6 +192,10 @@ pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) 
 
 /// Brings the pane of a sign-in forward, in the app that shows Vapor's screen.
 pub(crate) async fn focus_sign_in(state: &DaemonState, block: &str) -> Result<(), No> {
+    appears(state, block).await;
+    if layout(state).is_none_or(|seen| seen.pane(block).is_none()) {
+        return Err(uncertain_sign_in());
+    }
     let from = state.rex_link().now().screen.clone();
     let elsewhere = bring(state, block, from.as_deref(), true, "The sign-in").await?;
     elsewhere.map_or(Ok(()), Err)
@@ -261,6 +265,42 @@ async fn bring(
 /// nothing will. Hold [`DaemonState::session_turn`] around it.
 pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, No> {
     open_if(state, pane, |send| send()).await
+}
+
+/// A sign-in has no session wrapper to report its pane. Rex returns the original
+/// answer when we promptly repeat the same opening key on the same server.
+pub(crate) async fn open_sign_in(state: &DaemonState, pane: NewPane) -> Result<String, No> {
+    ready(state).await?;
+    let server = started(state);
+    let block = match open(state, pane.clone()).await? {
+        Opened::Pane { block, .. } => Some(block),
+        Opened::Unsure => {
+            let retry = async {
+                let link = state.rex_link();
+                let mut rex = link.rex.subscribe();
+                // A lost reply can wake us before the old connection reports its end.
+                rex.wait_for(|status| *status == Rex::Connected && link.now().commands.is_some())
+                    .await
+                    .ok()?;
+                if started(state)? != server? {
+                    return None;
+                }
+                match open(state, pane).await.ok()? {
+                    Opened::Pane { block, .. } => Some(block),
+                    Opened::Unsure => None,
+                }
+            };
+            time::timeout(JUMP, retry).await.ok().flatten()
+        }
+    };
+    block.ok_or_else(uncertain_sign_in)
+}
+
+fn uncertain_sign_in() -> No {
+    No::new(
+        Refusal::Rex,
+        "Vapor couldn't tell whether Rex opened the sign-in. Check Rex before trying again.",
+    )
 }
 
 /// Like [`open`], but `wanted` gets the function that sends the request, and calls it only when
