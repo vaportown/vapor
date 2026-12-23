@@ -370,8 +370,8 @@ class Screen:
         self.last = time.monotonic_ns()
 
     def text(self, cols=None):
-        """Everything on the screen, or in its first `cols` columns, in one line, with one space between words."""
-        return " ".join(" ".join(row[:cols] for row in self.rows()).split())
+        """The words on the screen, or in its first `cols` columns, in one line, with one space between them."""
+        return " ".join(re.sub("[─━▕]", " ", " ".join(row[:cols] for row in self.rows())).split())
 
     def rows(self):
         return self.tape.read().text().splitlines()
