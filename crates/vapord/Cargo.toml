@@ -44,7 +44,6 @@ vapor-vt.workspace = true
 vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
-vapor-files.workspace = true
 vapor-store = { workspace = true, features = ["test-template"] }
 vapor-os = { workspace = true, features = ["test-store"] }
 rusqlite = "0.41"
