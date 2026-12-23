@@ -231,7 +231,7 @@ def another_terminal(home):
     home.picture("one-line", app.text())
 
     types(home, elsewhere)
-    wrong.tries("Rex shows the screen", home.front, "Describe the work")
+    wrong.tries("Rex shows the screen", home.front, "Describe the work", vapor=True)
     app.show(*place)
     wrong.tries("its shell is back again", ready, app)
 

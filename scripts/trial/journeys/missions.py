@@ -8,7 +8,7 @@ from home import choice, comes, until
 from journeys import journey
 
 
-@journey("missions.list", "missions.next-check", "missions.any-client", "missions.stop", limit=330)
+@journey("missions.list", "missions.wait", "missions.any-client", "missions.stop", limit=330)
 def from_brief_to_archive(home):
     home.login("claude")
     home.login("codex")
