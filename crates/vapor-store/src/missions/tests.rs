@@ -464,6 +464,53 @@ fn an_unknown_log_entry_stops_only_its_mission_until_it_can_be_read() {
 }
 
 #[test]
+fn a_broken_log_cannot_hide_a_decision_or_keep_the_manager_rereading_it() {
+    let db = store();
+    let bad = start(&db, "a");
+    let good = start(&db, "b");
+    assert!(db.step_mission(HOST, &step(&bad), NOW).unwrap());
+    let answer = line(Author::Person, EntryKind::Answer, "Wait.");
+    db.add_to_mission(&bad.id, &answer, NOW).unwrap();
+    let before = db.managed_mission(&bad.id).unwrap().unwrap();
+    let mut ahead = step(&before.mission);
+    ahead.read_to += 1;
+    assert!(db.step_mission(HOST, &ahead, NOW).is_err());
+    let change = |sql: &str| {
+        db.write_missions(|conn| conn.execute(sql, &[bad.id.as_str().into()]))
+            .unwrap();
+    };
+    for (damage, repair) in [
+        (
+            "UPDATE mission_log SET seq=3 WHERE mission_id=?1 AND seq=2",
+            "UPDATE mission_log SET seq=2 WHERE mission_id=?1 AND seq=3",
+        ),
+        (
+            "UPDATE mission_log SET text=x'FF' WHERE mission_id=?1 AND seq=2",
+            "UPDATE mission_log SET text='Wait.' WHERE mission_id=?1 AND seq=2",
+        ),
+        (
+            "UPDATE missions SET read_to=3 WHERE id=?1",
+            "UPDATE missions SET read_to=1 WHERE id=?1",
+        ),
+        (
+            "UPDATE missions SET read_to='unknown' WHERE id=?1",
+            "UPDATE missions SET read_to=1 WHERE id=?1",
+        ),
+    ] {
+        change(damage);
+        let managed = db.managed_missions().unwrap();
+        assert_eq!(managed.len(), 1, "{damage}");
+        assert_eq!(managed[0].mission, good);
+        assert!(db.step_mission(HOST, &step(&before.mission), NOW).is_err());
+        let shown = db.list_missions(Some(&bad.id), 1).unwrap();
+        assert_eq!(shown[0].mission.status, Status::Paused);
+        assert!(shown[0].mission.status_line.contains("log"));
+        change(repair);
+        assert_eq!(db.managed_mission(&bad.id).unwrap().unwrap(), before);
+    }
+}
+
+#[test]
 fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     let db = store();
     let owner = start(&db, "owner");

@@ -159,6 +159,9 @@ fn mission(row: &SqlRow) -> Result<MissionRecord, String> {
     if status == Status::Active && number(row, 7).is_none() {
         return Err("Vapor can't read the time of this mission's next check.".into());
     }
+    if !matches!((number(row, 13), number(row, 18)), (Some(read), Some(last)) if read <= last) {
+        return Err("Vapor can't tell how much of this mission's log was read.".into());
+    }
     Ok(record(row, status))
 }
 
@@ -203,14 +206,31 @@ fn log_problem(conn: &SqliteConn, mission: &MissionRecord) -> Result<Option<Stri
         return Ok(None);
     }
     let rows = conn.query_cached(
-        "SELECT min(seq),author,kind FROM mission_log WHERE mission_id=?1 AND seq>?2
-         GROUP BY author,kind ORDER BY min(seq)",
-        &[mission.id.as_str().into(), mission.read_to.into()],
+        "SELECT min(seq),author,kind,count(*),
+                typeof(seq)='integer' AND typeof(text)='text' AS readable
+         FROM mission_log WHERE mission_id=?1 AND seq>?2 AND seq<=?3
+         GROUP BY author,kind,readable ORDER BY min(seq)",
+        &[
+            mission.id.as_str().into(),
+            mission.read_to.into(),
+            mission.last_line.into(),
+        ],
     )?;
-    let unknown = rows
-        .iter()
-        .find(|row| labels(row.text(1), row.text(2)).is_none());
-    Ok(unknown.map(|row| format!("Vapor can't read log entry {}.", row.get_u64(0))))
+    let mut count = 0;
+    for row in rows {
+        if row.get_i64(4) == 0 || labels(row.text(1), row.text(2)).is_none() {
+            return Ok(Some(format!(
+                "Vapor can't read log entry {}.",
+                row.get_u64(0)
+            )));
+        }
+        count += row.get_u64(3);
+    }
+    // The manager stops at a gap. A missing row would keep it reading the same page.
+    if count != mission.last_line - mission.read_to {
+        return Ok(Some("An entry is missing from this mission's log.".into()));
+    }
+    Ok(None)
 }
 
 /// A decoding problem belongs to this mission. A database error still fails the read.
@@ -958,6 +978,9 @@ impl VaporStore {
             let old = get(conn, &step.id)?;
             if old.revision != step.revision {
                 return Ok(false);
+            }
+            if step.read_to > old.last_line {
+                return Err("The manager tried to mark a future log entry as read.".into());
             }
             if let Some(why) = log_problem(conn, &old)? {
                 return Err(why);
