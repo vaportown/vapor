@@ -479,7 +479,7 @@ mod tests {
         }
     }
 
-    // [screen.guard]
+    // [screen.guard] [usage.first-run]
     #[test]
     fn enter_for_setup_cannot_send_the_draft_when_the_first_login_arrives() {
         let mut screen = Screen::new(parts(), None, None);
