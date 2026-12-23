@@ -100,7 +100,7 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
                 Duration::from_secs(1),
                 &SessionApproval::new(false),
                 FolderAnswerer::finished(Instant::now()),
-                || true,
+                |_, _| true,
             );
             assert_eq!(
                 matches!(result, AdmissionResult::Exited),
@@ -2516,7 +2516,7 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(
             result,
@@ -2543,7 +2543,7 @@ fn the_time_for_a_new_client_runs_from_its_first_words() {
             Duration::ZERO,
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || wanted,
+            |_, _| wanted,
         )
     };
     assert!(matches!(start("", true), AdmissionResult::Admitted));
@@ -2564,7 +2564,7 @@ fn a_new_client_that_has_ended_is_given_up_at_once() {
         Duration::from_secs(10),
         &SessionApproval::new(true),
         FolderAnswerer::finished(Instant::now()),
-        || true,
+        |_, _| true,
     );
     assert!(matches!(result, AdmissionResult::TimedOut));
     assert!(begun.elapsed() < Duration::from_secs(5));
@@ -2587,7 +2587,7 @@ fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
-        || true,
+        |_, _| true,
     );
     assert!(matches!(result, AdmissionResult::Admitted));
     assert!(written.0.lock().unwrap().is_empty());
@@ -2613,7 +2613,7 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(written.text().is_empty());
         assert!(matches!(
@@ -2647,7 +2647,7 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(written.text().is_empty());
         let asked = match admission {

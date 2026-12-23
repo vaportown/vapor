@@ -7072,7 +7072,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     /// the next switch resumes the copy rather than the original. The conversation's
     /// background agents and kept tool outputs follow it to each harness and to the copy.
     fn real_pty_rotation_copies_a_conversation_another_account_started() {
-        copies_a_conversation("account-copy", samples::CLAUDE_LIMIT_HISTORY, 200);
+        copies_a_conversation("account-copy", samples::CLAUDE_LIMIT_HISTORY, 200, false);
+    }
+
+    /// Nobody sees the next client before it takes over, so nobody can answer it when Vapor's
+    /// picture of its second question is wrong. It says that a dialog is open, and Vapor has it
+    /// draw its screen again.
+    fn real_pty_a_question_that_vapor_lost_in_the_next_client_is_answered() {
+        copies_a_conversation("lost-copy", samples::CLAUDE_LIMIT_HISTORY, 200, true);
     }
 
     /// Claude Code puts the first hundred letters of the first message and " (Branch)"
@@ -7087,10 +7094,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
              ❯ \r\n{}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)",
             "─".repeat(120)
         );
-        copies_a_conversation("titled-copy", &frame, 120);
+        copies_a_conversation("titled-copy", &frame, 120, false);
     }
 
-    fn copies_a_conversation(name: &str, idle: &str, cols: u16) {
+    fn copies_a_conversation(name: &str, idle: &str, cols: u16, lost: bool) {
         let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
@@ -7117,9 +7124,15 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", idle);
+        // The client takes its report back once its questions are answered.
+        let answered = if lost {
+            "\x1b]7501;state=clear\x07"
+        } else {
+            ""
+        };
+        let idle = frame_file(&dir, "idle", &format!("{answered}{idle}"));
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
-        let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+        let mut frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
             .iter()
             .enumerate()
             .map(|(i, (confirm, pointer))| {
@@ -7130,20 +7143,36 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                 )
             })
             .collect();
+        if lost {
+            let picture = account_copy_frame(true, 1).replace("Continue\r\n", "\r\n");
+            frames.push(frame_file(
+                &dir,
+                "copy-lost",
+                &format!(
+                    "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07{picture}"
+                ),
+            ));
+        }
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
         // One reader handles the five menu frames. Spawning a pipeline for
         // each key could use up the admission window before the last choice.
+        // A sixth frame is what Vapor makes of the fourth until it is drawn again.
         let menu = r#"perl -0777 -e '
             use strict;
             $| = 1;
             my @frames = <>;
-            my @seen;
+            my $lost = @frames > 5 ? pop @frames : "";
+            my ($now, @seen);
+            $SIG{WINCH} = sub { print $now };
             for my $n (3, 3, 1, 3, 1) {
-                print shift @frames;
+                $now = shift @frames;
+                print $lost && @frames == 1 ? $lost : $now;
                 my $key = "";
                 while (length($key) < $n) {
-                    sysread(STDIN, $key, $n - length($key), length($key)) or exit 4;
+                    my $got = sysread(STDIN, $key, $n - length($key), length($key));
+                    next if !defined $got && $!{EINTR};
+                    exit 4 unless $got;
                 }
                 push @seen, unpack("H*", $key);
             }
@@ -7163,7 +7192,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}/{agent}\" ] || {{ printf 'B_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -icanon -echo\n\
-                 {menu} '{f0}' '{f1}' '{f2}' '{f3}' '{f4}' || exit $?\n\
+                 {menu} '{frames}' || exit $?\n\
                  IFS= read -r keys < copy-keys || exit 4\n\
                  printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
@@ -7177,11 +7206,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  cat '{limit}'\n\
                  sleep 30\n",
                 found = found.display(),
-                f0 = frames[0],
-                f1 = frames[1],
-                f2 = frames[2],
-                f3 = frames[3],
-                f4 = frames[4],
+                frames = frames.join("' '"),
             ),
         );
         let script_c = dir.join("mock_claude_c.sh");
@@ -7311,6 +7336,17 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             vapor_proto::NativeSessionCopyOutcome::Continued
         );
         assert!(copies[0].copied_at_secs > 0);
+        let helped = lost.then_some((vapor_proto::ScreenDoubt::Dialog, true));
+        assert_eq!(redraws(&events.lock().unwrap()), Vec::from_iter(helped));
+    }
+
+    /// Why clients had to draw their screens again, and whether Vapor could read them then.
+    fn redraws(events: &[PoolEvent]) -> Vec<(vapor_proto::ScreenDoubt, bool)> {
+        let redrawn = events.iter().filter_map(|event| match event {
+            PoolEvent::ScreenRedrawn(redraw) => Some((redraw.why, redraw.helped)),
+            _ => None,
+        });
+        redrawn.collect()
     }
 
     /// Runs a Claude session over harnesses `claude:a`, `claude:b` and so on, each launch
@@ -8182,14 +8218,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let screen = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{screen}");
         assert!(screen.contains("COPIED"), "{screen}");
-        let events = events.lock().unwrap();
-        let redrawn: Vec<_> = (events.iter())
-            .filter_map(|event| match event {
-                PoolEvent::ScreenRedrawn(redraw) => Some((redraw.why, redraw.helped)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(redrawn, [(vapor_proto::ScreenDoubt::Dialog, true)]);
+        assert_eq!(
+            redraws(&events.lock().unwrap()),
+            [(vapor_proto::ScreenDoubt::Dialog, true)]
+        );
     }
 
     /// The limit menu as Claude Code 2.1.341 draws it at a weekly limit with no known reset
@@ -13158,6 +13190,7 @@ exit 8
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered,
+        real_pty_a_question_that_vapor_lost_in_the_next_client_is_answered,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
