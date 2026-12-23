@@ -909,7 +909,7 @@ pub(super) fn started(task: &TaskRecord) -> Option<Started> {
         let effort = vapor_proto::home::Effort::ALL
             .into_iter()
             .find(|e| saved["effort"] == e.name());
-        Some(Started { family, effort })
+        Some(Started::new(family, effort))
     })
 }
 
