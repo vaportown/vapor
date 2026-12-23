@@ -1516,6 +1516,99 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
 }
 
 #[test]
+fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    let conversation = vapor_vt::samples::CLAUDE_LIMIT_HISTORY.as_bytes();
+    let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
+    pty.draw(conversation);
+    assert!(limited(&pty), "a client that opened nothing");
+    pty.opening_history = Some(0);
+    // A client draws the conversation again after its window changed.
+    for _ in 0..2 {
+        pty.draw(conversation);
+        assert!(!limited(&pty));
+    }
+    // A newer release of Vapor that takes the client over has to know it, too.
+    assert!(pty.client_carry().only_opened);
+    pty.enters_written.set(1);
+    assert!(limited(&pty));
+    assert!(!pty.client_carry().only_opened);
+}
+
+#[test]
+fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
+    let next = claude_account("claude:next", dir.path(), AccountReadiness::Ready);
+    let bundle = |action, note: Option<String>| {
+        let mut bundle = claude::ClaudeAdapter::build_session_handoff(
+            &SessionId("fixture".into()),
+            dir.path().to_str().unwrap(),
+            &source,
+            &next,
+            "Limit reached",
+            dir.path(),
+            stage::HandoffSource {
+                path: None,
+                action,
+                previous: None,
+            },
+        )
+        .unwrap();
+        bundle.background_note = note;
+        bundle
+    };
+    let (cut_off, finished) = (stage::HandoffAction::Resume, stage::HandoffAction::Recap);
+    let note = || Some("Two shells ended. Start them again.".to_owned());
+    let long = || {
+        Some(format!(
+            "Two shells ended. {}.",
+            "Start them again ".repeat(80)
+        ))
+    };
+    for (action, note, typed) in [
+        (cut_off, None, Some(CONTINUE_PROMPT.to_owned())),
+        (
+            cut_off,
+            note(),
+            Some(format!(
+                "{CONTINUE_PROMPT} Two shells ended. Start them again."
+            )),
+        ),
+        (
+            cut_off,
+            long(),
+            Some(format!("{CONTINUE_PROMPT} Two shells ended.")),
+        ),
+        (finished, None, None),
+        (
+            finished,
+            note(),
+            Some("Vapor: Two shells ended. Start them again.".into()),
+        ),
+    ] {
+        assert_eq!(recap::go_on(&bundle(action, note)), typed);
+    }
+
+    let mut waiting: Vec<claude::Waiting> = serde_json::from_value(serde_json::json!([
+        {"text": "Also cover the timeout.", "typed": true},
+        {"text": "<task-notification>done</task-notification>", "typed": false},
+    ]))
+    .unwrap();
+    let typed = |waiting: &[claude::Waiting], same| -> Vec<String> {
+        recap::waiting(waiting, same)
+            .map(|prompt| prompt.text)
+            .collect()
+    };
+    // The file for another client holds what is not from the person.
+    assert_eq!(typed(&waiting, false), ["Also cover the timeout."]);
+    let both = typed(&waiting, true);
+    assert_eq!(both[0], "Also cover the timeout.");
+    assert!(both[1].starts_with("Vapor: ") && both[1].contains("The person did not write it."));
+    assert!(both[1].ends_with(&waiting.pop().unwrap().text));
+}
+
+#[test]
 fn the_launch_request_survives_a_second_limit_without_replacing_a_recorded_turn() {
     let dir = tempfile::tempdir().unwrap();
     let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);

@@ -2401,6 +2401,23 @@ mod tests {
     }
 
     #[test]
+    fn a_client_opens_a_conversation_only_when_it_is_told_to() {
+        for line in [
+            &["--continue"][..],
+            &["-c"],
+            &["--model", "opus", "--resume"],
+            &["-r", "the export"],
+            &["--resume=0f8e6c1a-1111-4222-8333-444455556666"],
+            &["--from-pr", "7"],
+        ] {
+            assert!(opens_conversation(&args(line)), "{line:?}");
+        }
+        for line in [&["--session-id", "x"][..], &["--", "--resume"], &["fix it"]] {
+            assert!(!opens_conversation(&args(line)), "{line:?}");
+        }
+    }
+
+    #[test]
     fn a_resumed_conversation_is_found_and_replaced_in_its_own_spelling() {
         let id = "0f8e6c1a-1111-4222-8333-444455556666";
         let branch = "0f8e6c1a-9999-4222-8333-444455556666";

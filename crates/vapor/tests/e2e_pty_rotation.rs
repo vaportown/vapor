@@ -1320,6 +1320,18 @@ exec perl -e '
 echo '{reply}' >> "$project/$id.jsonl""#
             );
         }
+        // An open question is the person's to answer, so nothing is typed after it.
+        let open = matches!(question, ClaudeQuestion::Partial);
+        let takes = if open {
+            format!(
+                "stty raw -echo min 0 time 10\ncat '{idle}'\ndd count=1 of=received 2>/dev/null"
+            )
+        } else {
+            format!(
+                "stty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
+                 printf '%s' \"$line\" > received"
+            )
+        };
         // Two conversations in one project. An idle redraw erases the inline
         // notice. No switch is safe until the client's own id matches again.
         write_executable_script(
@@ -1363,10 +1375,7 @@ case " $* " in
   *" --resume $id "*) test -s "$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl" || exit 5;;
   *) exit 6;;
 esac
-stty -echo
-cat '{idle}'
-IFS= read -r line || exit 3
-printf '%s' "$line" > received
+{takes}
 "#
             ),
         );
@@ -1385,33 +1394,14 @@ printf '%s' "$line" > received
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
         assert_eq!(outcome.exit_code, 0, "{output}");
         let received = fs::read_to_string(dir.join("received")).unwrap();
-        if matches!(question, ClaudeQuestion::Partial) {
-            assert!(
-                vapor_providers::stage::is_recap_prompt(&received),
-                "{received}"
-            );
-        } else {
-            assert!(received.contains("Resume only"), "{received}");
-        }
-        let saved = fs::read_dir(dir.join("handoffs"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|p| p.extension().is_some_and(|x| x == "json"))
-            .unwrap();
-        let bundle: vapor_proto::HandoffBundle =
-            serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
-        assert_eq!(bundle.active_prompt.as_deref(), Some("Finish the export."));
-        if matches!(question, ClaudeQuestion::None) {
-            assert_eq!(bundle.recent_turns.len(), 1);
-        } else {
-            let context = serde_json::to_string(&bundle.recent_turns).unwrap();
-            assert!(context.contains("CSV") && !context.contains("tool details"));
-            assert_eq!(
-                context.contains("Local"),
-                matches!(question, ClaudeQuestion::Answered)
-            );
-        }
+        assert_eq!(received, if open { "" } else { CONTINUE_PROMPT });
+        // The conversation itself is open there, so no file about it is left.
+        assert!(
+            !fs::read_dir(dir.join("handoffs"))
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|x| x == "json"))
+        );
     }
 
     fn real_pty_antigravity_quota_hands_the_visible_work_to_codex() {
@@ -6418,8 +6408,12 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         (outcome, host_out.as_string(), events, spawned)
     }
 
+    /// A request that the client has not answered, as its conversation holds it.
+    const ASKED: &str =
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Finish the export.\"}}\n";
+
     /// On resume Claude Code updates the file time and redraws the previous
-    /// login's refusal above the empty prompt before taking the handoff.
+    /// login's refusal above the empty prompt before it is told to go on.
     fn resuming_client(dir: &Path, name: &str, id: &str, slug: &str, done: &str) -> PathBuf {
         let idle = frame_file(dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
         let working = frame_file(dir, "working", samples::CLAUDE_WORKING);
@@ -6471,7 +6465,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         fs::create_dir_all(&projects_b).unwrap();
         fs::write(
             projects_a.join(format!("{original}.jsonl")),
-            "{\"type\":\"session-owner\",\"accountUuid\":\"a\",\"sessionId\":\"x\"}\n{\"type\":\"user\",\"uuid\":\"m-1\"}\n",
+            "{\"type\":\"session-owner\",\"accountUuid\":\"a\",\"sessionId\":\"x\"}\n{\"type\":\"user\",\"uuid\":\"m-1\",\"message\":{\"role\":\"user\",\"content\":\"Finish the export.\"}}\n",
         )
         .unwrap();
         let auxiliary = Path::new(original).join("subagents/agent-test.jsonl");
@@ -6599,7 +6593,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let projects_a = cfg_a.join("projects").join(&slug);
         fs::create_dir_all(&projects_a).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
-        fs::write(projects_a.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        fs::write(projects_a.join(format!("{original}.jsonl")), ASKED).unwrap();
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(
@@ -6650,7 +6644,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
         let projects_a = cfg_a.join("projects").join(&slug);
         fs::create_dir_all(&projects_a).unwrap();
-        fs::write(projects_a.join(format!("{original}.jsonl")), "{}\n").unwrap();
+        fs::write(projects_a.join(format!("{original}.jsonl")), ASKED).unwrap();
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
@@ -6693,7 +6687,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                     .join(format!("{original}.jsonl"))
             )
             .unwrap(),
-            "{}\n{\"type\":\"user\"}\n"
+            format!("{ASKED}{{\"type\":\"user\"}}\n")
         );
         let left: Vec<_> = events
             .iter()
@@ -6762,7 +6756,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  cat '{f3}'\n{k3}\ncat '{f4}'\n{k1}\n\
                  printf '{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
-                 printf '{{}}\\n' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
+                 printf '%s' '{ASKED}' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
                  n=0; while [ ! -f '{recorded}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_RECORDED\\r\\n'; exit 9; }}; sleep 0.02; done\n\
                  cat '{limit}'\nsleep 30\n",
                 fork_file = fork_file.display(),
@@ -6929,7 +6923,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  fork=$(for a in \"$@\"; do [ -n \"$next\" ] && {{ echo \"$a\"; break; }}; [ \"$a\" = --session-id ] && next=1; done)\n\
                  printf '%s' \"$fork\" > '{fork_file}'\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork/{kept}\" ] || {{ printf 'A_NO_TOOL_RESULTS\\r\\n'; exit 10; }}\n\
-                 printf '{{}}\\n' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
+                 printf '%s' '{ASKED}' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\"\n\
                  cat '{limit}'\nsleep 30\n",
                 fork_file = fork_file.display(),
             ),
@@ -10636,9 +10630,26 @@ perl -0777 -e '
     /// typed into the next login's client. The file has the shape that Claude Code gives it:
     /// `history`, then the refusal as the client's own reply, then an empty prompt.
     fn claude_handoff_after(label: &str, history: &[serde_json::Value]) -> String {
+        let takes = "stty -echo\ncat idle\n\
+             IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n";
+        claude_typed_after(label, history, None, samples::CLAUDE_IDLE, takes).0
+    }
+
+    /// As above, for a client that works in `folder` below the launch folder by then, and
+    /// shows `screen` at its limit. `takes` is what the next client does: it writes what it
+    /// reads to the file `received`. The second value names the logins that were at a limit.
+    fn claude_typed_after(
+        label: &str,
+        history: &[serde_json::Value],
+        folder: Option<&str>,
+        screen: &str,
+        takes: &str,
+    ) -> (String, Vec<String>) {
         let dir = unique_temp_dir(label);
-        let cwd = dir.to_string_lossy().into_owned();
-        let slug = slug_for_cwd(&cwd);
+        let here = folder.map_or_else(|| dir.to_path_buf(), |folder| dir.join(folder));
+        fs::create_dir_all(&here).unwrap();
+        let here = here.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&here);
         let (a, b) = (dir.join("a"), dir.join("b"));
         fs::create_dir_all(a.join("projects").join(&slug)).unwrap();
         fs::create_dir_all(a.join("sessions")).unwrap();
@@ -10647,7 +10658,7 @@ perl -0777 -e '
         let rows: String = history.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&before, rows).unwrap();
         let before = before.display();
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let screen = frame_file(&dir, "at-limit", screen);
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
             &first,
@@ -10661,32 +10672,36 @@ log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 cat '{before}' > "$log"
 now=$({STAMP})
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
-echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
-cat '{idle}'
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{here}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{screen}'
 IFS= read -r unexpected || :
 exit 8
 "#
             ),
         );
-        write_executable_script(
-            &second,
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
-                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
-            ),
-        );
-        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        fs::write(dir.join("idle"), samples::CLAUDE_IDLE).unwrap();
+        fs::write(dir.join("working"), samples::CLAUDE_WORKING).unwrap();
+        fs::write(dir.join("history-end"), samples::CLAUDE_LIMIT_HISTORY).unwrap();
+        write_executable_script(&second, &format!("#!/bin/sh\n{WATCHDOG}\n{takes}"));
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.pace = fast_pace();
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
-        let (result, output, _, _) = run_claude_pool(
+        let (result, output, events, _) = run_claude_pool(
             config,
             &[("claude:a", &a, &first), ("claude:b", &b, &second)],
         );
         let outcome = result.unwrap();
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
         assert_eq!(outcome.exit_code, 0, "{output}");
-        fs::read_to_string(dir.join("received")).unwrap()
+        let limits = events
+            .into_iter()
+            .filter_map(|event| match event {
+                PoolEvent::LimitHit { account_id, .. } => Some(account_id.0),
+                _ => None,
+            })
+            .collect();
+        (fs::read_to_string(dir.join("received")).unwrap(), limits)
     }
 
     /// One request, and `steps` commands that the agent ran for it, with 64 KB of output each.
@@ -10718,7 +10733,7 @@ exit 8
                 "claude-long-turn",
                 &claude_turn("Move the export to the new interface.", steps),
             );
-            if !typed.contains("Resume only the interrupted request") {
+            if typed != CONTINUE_PROMPT {
                 lost.push(format!("after {steps} commands Vapor typed: {typed}"));
             }
         }
@@ -10741,11 +10756,82 @@ exit 8
             }}));
             history.extend(claude_turn(message, 2));
             let typed = claude_handoff_after("claude-vapor-message", &history);
-            if !typed.contains("Resume only the interrupted request") {
+            if typed != CONTINUE_PROMPT {
                 lost.push(format!("after {message:?} Vapor typed: {typed}"));
             }
         }
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// The person types while Claude Code works, and it keeps the message until the turn ends.
+    /// The limit ends that turn. The next login gets the message once, typed or in the handoff
+    /// file. It never gets one that they took back.
+    fn real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit() {
+        const WAITS: &str = "Also cover the timeout.";
+        const TAKEN_BACK: &str = "Rename the module, too.";
+        let queue = |operation: &str, content: &str| {
+            serde_json::json!({"type":"queue-operation","operation":operation,
+                "sessionId":"SESSION","content":content})
+        };
+        let mut history = claude_turn("Move the export to the new interface.", 1);
+        history.extend([
+            queue("enqueue", WAITS),
+            queue("enqueue", TAKEN_BACK),
+            queue("remove", TAKEN_BACK),
+        ]);
+        // It answers each line for a moment, and leaves four quiet seconds after the last one.
+        let takes = r#"stty raw -echo min 0 time 40
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  open my $received, ">", "received" or die;
+  print $idle;
+  my $typed = "";
+  while (sysread(STDIN, my $keys, 65536)) {
+    syswrite $received, $keys;
+    $typed .= $keys;
+    next unless $keys =~ /\r/;
+    print $working;
+    last if $typed =~ /cover the timeout/;
+    select undef, undef, undef, 0.3;
+    print $idle;
+  }
+' idle working
+cat handoffs/* >> received 2>/dev/null || :
+"#;
+        let (given, _) = claude_typed_after(
+            "claude-waiting-message",
+            &history,
+            None,
+            samples::CLAUDE_IDLE,
+            takes,
+        );
+        let start: String = given.chars().take(3000).collect();
+        assert_eq!(given.matches(WAITS).count(), 1, "{start}");
+        assert!(!given.contains(TAKEN_BACK), "{start}");
+    }
+
+    /// A session that had finished is the same conversation on the next login, so nothing is
+    /// typed into it. The refusal that the conversation ends with is the last login's.
+    fn real_pty_claude_session_that_had_finished_moves_without_a_word() {
+        let mut history = claude_turn("Move the export to the new interface.", 1);
+        history.push(serde_json::json!({"type":"assistant","message":{
+            "id":"msg_done","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"The export is moved."}]
+        }}));
+        // It draws the conversation twice, as a client does after its window changed.
+        let takes = "stty raw -echo min 0 time 15\ncat history-end\nsleep 0.3\ncat history-end\n\
+             dd count=1 of=received 2>/dev/null\n";
+        let (typed, limits) = claude_typed_after(
+            "claude-finished",
+            &history,
+            None,
+            samples::CLAUDE_IDLE,
+            takes,
+        );
+        assert_eq!(typed, "");
+        assert_eq!(limits, ["claude:a"]);
     }
 
     /// `vapor claude --continue` and `vapor claude --resume` open a conversation of the login
@@ -11329,8 +11415,7 @@ exit 8
             .unwrap();
         assert!(dir.join("lost").exists(), "{}", screen.as_string());
         let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
-        let goes_on = outcome.active_account_id.0 == "claude:b"
-            && received.contains("Resume only the interrupted request");
+        let goes_on = outcome.active_account_id.0 == "claude:b" && received == CONTINUE_PROMPT;
         let events = events.lock().unwrap();
         if unknown {
             assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
@@ -11404,6 +11489,8 @@ exit 8
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
+        real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
+        real_pty_claude_session_that_had_finished_moves_without_a_word,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,

@@ -6979,7 +6979,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
         let mut anew = false;
-        // Whether the replacement opens the same conversation, which needs no file to read.
+        // Whether the replacement opens the same conversation, which needs no file to read. One
+        // that never worked on the handoff it got has to hear of it again.
         let mut goes_on = false;
         let input = evidence.input_at_detection;
         let withdraw = |rotation: &mut InPlaceRotation| {
@@ -7245,8 +7246,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         || !rotation.queued_prompts().is_empty()
                         || !evidence.waiting.is_empty()
                         || active.keeper.as_ref().is_some_and(|k| k.waits());
-                    goes_on = matches!(next, NextConversation::Running(_));
-                    let falls_back = work && goes_on;
+                    let same = matches!(next, NextConversation::Running(_));
+                    goes_on = same && evidence.source.previous.is_none();
+                    let falls_back = work && same;
                     unopened.retain(|id| *id != lease.account_id);
                     self.next_conversation.replace(next);
                     staged = Some(handoff);
@@ -9206,7 +9208,13 @@ impl BeforeSwap {
             .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
         // A noisy client may keep its queue nonempty indefinitely.
         // Withdraw the walk if a bounded pass cannot reach the last frame.
-        let caught_up = active.drain_before_key(host_out, false)?;
+        let mut caught_up = active.drain_before_key(host_out, false)?;
+        // A client that failed can have ended before the end of its output is in.
+        let until = Instant::now() + Duration::from_millis(250);
+        while caught_up && Instant::now() < until && !matches!(active.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(5));
+            caught_up = active.drain_before_key(host_out, false)?;
+        }
 
         let check_view = ScreenView::read(active);
         let failed_exit = !caught_up
