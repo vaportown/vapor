@@ -39,8 +39,8 @@ use serde_json::Value;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
     MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RERUN_INCOMPLETE, RERUN_PASSED,
-    RERUN_PENDING, facet, job_ref, judge_lines, message_key, next_poll_secs, sanitize_check_name,
-    split_message_key, step, valid_repo, valid_sha,
+    RERUN_PENDING, ReviewBlock, facet, job_ref, judge_lines, message_key, next_poll_secs,
+    sanitize_check_name, split_message_key, step, valid_repo, valid_sha,
 };
 use vapor_proto::{
     LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
@@ -119,15 +119,6 @@ pub type MergeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MergeFailure>>
 pub trait Forge: Send + Sync {
     /// The pull request as it stands.
     fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView>;
-    /// Older in-memory forges supply the two parts of their snapshot separately.
-    #[doc(hidden)]
-    fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
-        Box::pin(async { Err("checks need a commit ID".into()) })
-    }
-    #[doc(hidden)]
-    fn required<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<String>> {
-        Box::pin(async { Err("required checks need a commit ID".into()) })
-    }
     /// The commit a workflow run was started for.
     fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String>;
     /// The end of the log of a failed job.
@@ -143,33 +134,20 @@ pub trait Forge: Send + Sync {
     fn pr_for_url<'a>(&'a self, _url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
         self.pr(repo, pr)
     }
-    /// Read the head and fetch checks by its ID. Only the in-memory test
-    /// forges use the default, where the answers belong to one fixture.
+    /// Read the review decision together with the last head and label check.
+    fn reviewed_pr_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, PrView>;
+    /// Read the head and fetch its checks and their required flags by commit ID.
     fn head_and_checks<'a>(
         &'a self,
         url: &'a str,
         repo: &'a str,
         pr: u64,
-        known: Option<(String, Vec<String>)>,
-    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
-        Box::pin(async move {
-            let view = self.pr_for_url(url, repo, pr).await?;
-            let sha = view.head_sha.clone();
-            let checks = self.checks(repo, pr).await?;
-            let required = match known {
-                Some((head, names)) if head == sha => names,
-                _ => self.required(repo, pr).await?,
-            };
-            Ok((
-                view,
-                CommitChecks {
-                    sha,
-                    checks,
-                    required,
-                },
-            ))
-        })
-    }
+    ) -> ForgeFuture<'a, (PrView, CommitChecks)>;
     fn queue_merge_for_url<'a>(
         &'a self,
         _url: &'a str,
@@ -251,18 +229,12 @@ fn gh_failure(out: &ProcessOutput) -> String {
     }
 }
 
-/// Runs `gh` with `args` as its argument list (setting `GH_HOST` for custom
-/// GitHub Enterprise hosts) and returns what it printed, whatever its exit status.
-/// The call is stopped, with everything it started, after [`GH_SECS`].
-async fn gh_on_host(
-    host: Option<&str>,
-    args: &[&str],
-    keep: Keep,
-) -> Result<ProcessOutput, String> {
-    let bin = find_gh().ok_or("the gh command is not installed where vapord can find it")?;
+fn gh_command(bin: &Path, host: Option<&str>, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(bin);
     command
         .args(args)
+        .env("GH_HOST", host.unwrap_or("github.com"))
+        .env_remove("GH_REPO")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -271,12 +243,20 @@ async fn gh_on_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(h) = host.filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("github.com")) {
-        command.env("GH_HOST", h);
-    }
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command
+    command
+}
+
+/// Runs `gh` on the landing's host, regardless of the daemon's environment.
+/// The call is stopped, with everything it started, after [`GH_SECS`].
+async fn gh_on_host(
+    host: Option<&str>,
+    args: &[&str],
+    keep: Keep,
+) -> Result<ProcessOutput, String> {
+    let bin = find_gh().ok_or("the gh command is not installed where vapord can find it")?;
+    let mut child = gh_command(&bin, host, args)
         .spawn()
         .map_err(|err| format!("gh could not start: {}", err.kind()))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(GH_SECS);
@@ -330,10 +310,21 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
     if !valid_sha(head_sha) {
         return Err("gh printed a head commit that is not a commit id".into());
     }
-    let labels = value
-        .get("labels")
-        .and_then(Value::as_array)
-        .ok_or("gh printed a pull request without labels")?
+    // gh pr view flattens the labels, but GraphQL returns a connection.
+    let labels = &value["labels"];
+    let labels = match labels.as_array() {
+        Some(nodes) => nodes,
+        None => {
+            let nodes = labels["nodes"]
+                .as_array()
+                .ok_or("gh printed a pull request without labels")?;
+            if labels["totalCount"].as_u64() != Some(nodes.len() as u64) {
+                return Err("GitHub returned incomplete pull request labels".into());
+            }
+            nodes
+        }
+    };
+    let labels = labels
         .iter()
         .map(|label| text(label, "name", "a label").map(str::to_owned))
         .collect::<Result<Vec<_>, _>>()?;
@@ -356,7 +347,59 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
         labels,
         auto_merge,
         conflicting,
+        review: None,
     })
+}
+
+/// GitHub may give no overall decision when reviews are optional. A request
+/// for changes from any reviewer still counts, including on a later page.
+fn parse_reviewed_pr(out: &str, pr: u64) -> Result<PrView, String> {
+    let answer = json(out, "pull request reviews")?;
+    let incomplete = "GitHub returned incomplete pull request reviews";
+    let pages = answer.as_array().ok_or(incomplete)?;
+    let mut snapshot = None;
+    let mut requested = false;
+    let mut total = None;
+    let mut seen = 0;
+    for (index, page) in pages.iter().enumerate() {
+        if page.get("errors").is_some() {
+            return Err(incomplete.into());
+        }
+        let value = page
+            .pointer("/data/repository/pullRequest")
+            .ok_or(incomplete)?;
+        let mut view = parse_view(value, pr)?;
+        view.review = match value.get("reviewDecision") {
+            Some(Value::Null) => None,
+            Some(Value::String(word)) => match word.as_str() {
+                "CHANGES_REQUESTED" => Some(ReviewBlock::ChangesRequested),
+                "REVIEW_REQUIRED" => Some(ReviewBlock::Required),
+                "APPROVED" => None,
+                _ => return Err("GitHub returned an unknown review decision".into()),
+            },
+            _ => return Err(incomplete.into()),
+        };
+        if snapshot.as_ref().is_some_and(|previous| previous != &view) {
+            return Err(incomplete.into());
+        }
+        snapshot = Some(view);
+        for review in page_nodes(&value["latestReviews"], index + 1 < pages.len(), &mut total)? {
+            seen += 1;
+            match text(review, "state", "a review")? {
+                "CHANGES_REQUESTED" => requested = true,
+                "APPROVED" | "COMMENTED" | "DISMISSED" | "PENDING" => {}
+                _ => return Err("GitHub returned an unknown review state".into()),
+            }
+        }
+    }
+    if total != Some(seen) {
+        return Err(incomplete.into());
+    }
+    let mut view = snapshot.ok_or(incomplete)?;
+    if requested {
+        view.review = Some(ReviewBlock::ChangesRequested);
+    }
+    Ok(view)
 }
 
 /// The rollup contains both Actions runs and statuses posted by other services.
@@ -394,6 +437,23 @@ fn check_context(node: &Value) -> Result<Check, String> {
     })
 }
 
+fn page_nodes<'a>(
+    connection: &'a Value,
+    more: bool,
+    total: &mut Option<u64>,
+) -> Result<&'a [Value], String> {
+    let incomplete = "GitHub returned an incomplete page";
+    let count = connection["totalCount"].as_u64().ok_or(incomplete)?;
+    if total
+        .replace(count)
+        .is_some_and(|previous| previous != count)
+        || connection["pageInfo"]["hasNextPage"].as_bool() != Some(more)
+    {
+        return Err(incomplete.into());
+    }
+    Ok(connection["nodes"].as_array().ok_or(incomplete)?)
+}
+
 /// `gh api --paginate --slurp` returns one array. Reject partial results,
 /// including a later page for another commit, before exposing any check.
 fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String> {
@@ -421,16 +481,7 @@ fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String
         if rollup.is_null() && pages.len() == 1 {
             break;
         }
-        let contexts = &rollup["contexts"];
-        let count = contexts["totalCount"].as_u64().ok_or(incomplete)?;
-        if total
-            .replace(count)
-            .is_some_and(|previous| previous != count)
-            || contexts["pageInfo"]["hasNextPage"].as_bool() != Some(index + 1 < pages.len())
-        {
-            return Err(incomplete.into());
-        }
-        for node in contexts["nodes"].as_array().ok_or(incomplete)? {
+        for node in page_nodes(&rollup["contexts"], index + 1 < pages.len(), &mut total)? {
             let check = check_context(node)?;
             if node["isRequired"].as_bool().ok_or(incomplete)? {
                 required.push(check.name.clone());
@@ -466,6 +517,20 @@ fn pr_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 7] {
     ["pr", "view", number, "-R", repo, "--json", fields]
 }
 
+const REVIEWED_PR: &str = r#"query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      number state isDraft headRefOid mergeable mergeStateStatus reviewDecision
+      autoMergeRequest { enabledAt }
+      labels(first:100) { totalCount nodes { name } }
+      latestReviews(first:100, after:$endCursor) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { state }
+      }
+    }
+  }
+}"#;
+
 const COMMIT_CHECKS: &str = r#"query($owner:String!, $name:String!, $oid:GitObjectID!, $pr:ID!, $endCursor:String) {
   repository(owner:$owner, name:$name) {
     object(oid:$oid) {
@@ -492,27 +557,52 @@ const COMMIT_CHECKS: &str = r#"query($owner:String!, $name:String!, $oid:GitObje
   }
 }"#;
 
-fn checks_args(repo: &str, id: &str, sha: &str) -> Result<Vec<String>, String> {
-    if !valid_repo(repo) || id.is_empty() || !valid_sha(sha) {
-        return Err("The checks need a repository, pull request ID, and commit ID.".into());
+fn graphql_args(repo: &str, query: &str) -> Result<Vec<String>, String> {
+    if !valid_repo(repo) {
+        return Err("GitHub needs a repository owner and name.".into());
     }
     let (owner, name) = repo.split_once('/').ok_or("missing repository owner")?;
-    let mut args = vec![
+    Ok(vec![
         "api".into(),
         "graphql".into(),
         "--paginate".into(),
         "--slurp".into(),
-    ];
-    for (key, value) in [
-        ("query", COMMIT_CHECKS),
-        ("owner", owner),
-        ("name", name),
-        ("oid", sha),
-        ("pr", id),
-    ] {
-        args.extend(["-f".into(), format!("{key}={value}")]);
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("owner={owner}"),
+        "-f".into(),
+        format!("name={name}"),
+    ])
+}
+
+fn checks_args(repo: &str, id: &str, sha: &str) -> Result<Vec<String>, String> {
+    if id.is_empty() || !valid_sha(sha) {
+        return Err("The checks need a pull request ID and commit ID.".into());
     }
+    let mut args = graphql_args(repo, COMMIT_CHECKS)?;
+    args.extend([
+        "-f".into(),
+        format!("oid={sha}"),
+        "-f".into(),
+        format!("pr={id}"),
+    ]);
     Ok(args)
+}
+
+fn review_args(repo: &str, pr: u64) -> Result<Vec<String>, String> {
+    let mut args = graphql_args(repo, REVIEWED_PR)?;
+    args.extend(["-F".into(), format!("number={pr}")]);
+    Ok(args)
+}
+
+async fn graphql_on_host(host: Option<&str>, args: &[String]) -> Result<String, String> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let out = gh_json_on_host(host, &args).await?;
+    if !out.status.success() {
+        return Err(gh_failure(&out));
+    }
+    Ok(out.stdout)
 }
 
 fn run_args<'a>(run: &'a str, repo: &'a str) -> [&'a str; 7] {
@@ -704,12 +794,24 @@ impl Forge for GhForge {
         })
     }
 
+    fn reviewed_pr_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, PrView> {
+        Box::pin(async move {
+            let host = ghe_host_for_url(url)?;
+            let out = graphql_on_host(host.as_deref(), &review_args(repo, pr)?).await?;
+            parse_reviewed_pr(&out, pr)
+        })
+    }
+
     fn head_and_checks<'a>(
         &'a self,
         url: &'a str,
         repo: &'a str,
         pr: u64,
-        _known: Option<(String, Vec<String>)>,
     ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
         Box::pin(async move {
             let host = ghe_host_for_url(url)?;
@@ -717,13 +819,8 @@ impl Forge for GhForge {
             let value = Self::view_on_host(host, repo, pr).await?;
             let view = parse_view(&value, pr)?;
             let id = text(&value, "id", "a pull request")?;
-            let args = checks_args(repo, id, &view.head_sha)?;
-            let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let out = gh_json_on_host(host, &args).await?;
-            if !out.status.success() {
-                return Err(gh_failure(&out));
-            }
-            let reply = parse_commit_checks(&out.stdout, &view.head_sha)?;
+            let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
+            let reply = parse_commit_checks(&out, &view.head_sha)?;
             Ok((view, reply))
         })
     }
@@ -895,9 +992,6 @@ pub(crate) struct LandingNotes {
     waiters: StdMutex<HashMap<String, LandingWaiters>>,
     /// The landings being advanced or cancelled at this moment: one at a time each.
     busy: StdMutex<HashSet<String>>,
-    /// Cached names for forges that read them separately. GitHub supplies
-    /// a fresh required flag with each check.
-    required: StdMutex<HashMap<String, (String, Vec<String>)>>,
     /// When ended landings were last pruned, in seconds.
     swept: std::sync::atomic::AtomicU64,
     /// Monotonic floor from observed `landing_tick` timestamps, keeping lease
@@ -953,14 +1047,9 @@ impl LandingNotes {
         })
     }
 
-    fn required(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Vec<String>)>> {
-        self.required.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Drops what is kept about a landing that is over, keeping active waiter
     /// leases and unacknowledged held notifications until acknowledged or expired.
     fn forget(&self, id: &str) {
-        self.required().remove(id);
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(id) {
             entry.last_merge_refusal = None;
@@ -1237,6 +1326,8 @@ pub enum LandError {
     UnknownWaiter,
     /// The pull request's landing is being cancelled, so nothing joins it. 409.
     Cancelling,
+    /// The local key is occupied by a different pull request URL. 409.
+    DifferentUrl,
     /// The forge could not be read. 502.
     Forge(String),
     /// The store failed. 500.
@@ -1251,7 +1342,7 @@ impl LandError {
             Self::UnknownSession | Self::UnknownLanding | Self::UnknownWaiter => {
                 StatusCode::NOT_FOUND
             }
-            Self::Cancelling => StatusCode::CONFLICT,
+            Self::Cancelling | Self::DifferentUrl => StatusCode::CONFLICT,
             Self::Forge(_) => StatusCode::BAD_GATEWAY,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -1269,6 +1360,9 @@ impl std::fmt::Display for LandError {
             }
             Self::UnknownLanding => f.write_str("no landing has this id"),
             Self::UnknownWaiter => f.write_str("no active waiter has this id"),
+            Self::DifferentUrl => f.write_str(
+                "Vapor already watches this repository and number on a different host or at a different URL. Check `vapor land --list` before changing the watch.",
+            ),
             Self::Cancelling => f.write_str(
                 "the landing of this pull request is being cancelled; run `vapor land` again once `vapor land --list` shows it ended",
             ),
@@ -1288,7 +1382,71 @@ fn store_error(err: impl std::fmt::Display) -> LandError {
 
 /// The address of a pull request on GitHub.
 fn pr_url(repo: &str, pr: u64) -> String {
-    format!("https://github.com/{repo}/pull/{pr}")
+    vapor_core::forge::canonical_change_request_url(vapor_proto::ForgeKind::GitHub, "", repo, pr)
+}
+
+fn landing_target(req: &LandRequest) -> Result<(String, String), LandError> {
+    if req.pr == 0 || req.pr > MAX_PR {
+        return Err(LandError::Invalid(
+            "pr must be a pull request number".into(),
+        ));
+    }
+    let (repo, url) = if req.url.trim().is_empty() {
+        if !valid_repo(&req.repo) {
+            return Err(LandError::Invalid(
+                "repo must be owner/name, as GitHub writes it".into(),
+            ));
+        }
+        let repo = req.repo.to_ascii_lowercase();
+        let url = pr_url(&repo, req.pr);
+        (repo, url)
+    } else {
+        let parsed =
+            vapor_core::forge::parse_change_request_url(req.url.trim(), None).map_err(|_| {
+                LandError::Invalid(format!(
+                    "url must be a GitHub pull request URL: {}",
+                    req.url
+                ))
+            })?;
+        if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
+            return Err(LandError::Invalid(format!(
+                "url {} does not match repo {}#{}",
+                parsed.url, req.repo, req.pr
+            )));
+        }
+        (parsed.repo, parsed.url)
+    };
+    Ok((repo, url))
+}
+
+/// Refuse a conflict before contacting the forge. The store checks again
+/// inside the transaction in case another registration won during the read.
+fn active_landing(
+    db: &VaporStore,
+    host: &str,
+    repo: &str,
+    pr: u64,
+    url: &str,
+) -> Result<Option<LandingRow>, LandError> {
+    let active = db
+        .landing_for_pr(host, repo, pr)
+        .map_err(store_error)?
+        .filter(|row| row.next_poll.is_some());
+    if active.as_ref().is_some_and(|row| row.url != url) {
+        return Err(LandError::DifferentUrl);
+    }
+    Ok(active)
+}
+
+fn joined(result: Result<LandingJoin, String>) -> Result<(LandingRow, bool), LandError> {
+    match result.map_err(store_error)? {
+        LandingJoin::Joined(row, created) => Ok((*row, created)),
+        LandingJoin::DifferentUrl => Err(LandError::DifferentUrl),
+        LandingJoin::Cancelling => Err(LandError::Cancelling),
+        LandingJoin::ForeignSession => Err(LandError::Forbidden(
+            "another session owns the active landing for this pull request".into(),
+        )),
+    }
 }
 
 /// A new landing id: `l-` and 16 hex digits from the system's random source.
@@ -1915,38 +2073,22 @@ pub(crate) fn plan_inbox(
     Ok(plan)
 }
 
-/// One complete read of the forge for landing `id`, or
-/// [`Observation::ForgeError`] when any part of it failed.
+/// Read the pull request and its checks, returning [`Observation::ForgeError`]
+/// if any part of the read fails.
 ///
 /// GitHub returns the checks with their commit ID. Before allowing a merge,
-/// read the head again for fresh labels, draft state, and branch changes.
-async fn observe(
-    forge: &dyn Forge,
-    notes: &LandingNotes,
-    id: &str,
-    url: &str,
-    repo: &str,
-    pr: u64,
-) -> Observation {
+/// read the head again for fresh reviews, labels, draft state, and branch changes.
+async fn observe(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observation {
     let read = async {
-        let known = notes.required().get(id).cloned();
-        let (mut view, reply) = forge.head_and_checks(url, repo, pr, known).await?;
+        let (mut view, reply) = forge.head_and_checks(url, repo, pr).await?;
         if !reply.checks.iter().any(|c| c.bucket.failed()) {
-            let again = forge.pr_for_url(url, repo, pr).await?;
+            let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
             if again.head_sha != view.head_sha {
                 return Err("the head commit moved while its checks were read".to_owned());
             }
             view = again;
         }
-        let poll = reply.into_poll(view);
-        if let Observation::Poll { pr, required, .. } = &poll
-            && !required.is_empty()
-        {
-            notes
-                .required()
-                .insert(id.to_owned(), (pr.head_sha.clone(), required.clone()));
-        }
-        Ok(poll)
+        Ok(reply.into_poll(view))
     };
     match read.await {
         Ok(seen) => seen,
@@ -2109,40 +2251,12 @@ impl DaemonState {
     /// or signed-out `gh` refuses the request while the agent that asked is in its
     /// turn and can watch the checks itself.
     pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {
-        if req.pr == 0 || req.pr > MAX_PR {
-            return Err(LandError::Invalid(
-                "pr must be a pull request number".into(),
-            ));
-        }
-        let (repo, url) = if req.url.trim().is_empty() {
-            if !valid_repo(&req.repo) {
-                return Err(LandError::Invalid(
-                    "repo must be owner/name, as GitHub writes it".into(),
-                ));
-            }
-            let repo = req.repo.to_ascii_lowercase();
-            let url = pr_url(&repo, req.pr);
-            (repo, url)
-        } else {
-            let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
-                .map_err(|_| {
-                    LandError::Invalid(format!(
-                        "url must be a GitHub pull request URL: {}",
-                        req.url
-                    ))
-                })?;
-            if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
-                return Err(LandError::Invalid(format!(
-                    "url {} does not match repo {}#{}",
-                    parsed.url, req.repo, req.pr
-                )));
-            }
-            (parsed.repo, parsed.url)
-        };
+        let (repo, url) = landing_target(&req)?;
         let (session, wrapper) = self
             .landing_session(&req)
             .ok_or(LandError::UnknownSession)?;
         let db = self.landing_store()?;
+        let _ = active_landing(&db, &self.host_id().0, &repo, req.pr, &url)?;
         let recipient = db.landing_recipient(&session, wrapper.as_deref());
         // A wrapper that says it types its lines is believed before it first asks
         // for one: it asks only while its session is idle, and this one is not.
@@ -2181,12 +2295,8 @@ impl DaemonState {
         };
         // A cancel that waits to be carried out wins: nothing joins that landing,
         // and the pull request is landed again once it ended.
-        let LandingJoin::Joined(row, created) = db
-            .landing_join_after_lookup(&new, false, now, Some(recipient))
-            .map_err(store_error)?
-        else {
-            return Err(LandError::Cancelling);
-        };
+        let (row, created) =
+            joined(db.landing_join_after_lookup(&new, false, now, Some(recipient)))?;
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
             // The store decides the merge setting and strategy: a session that joined
             // to watch only or explicitly upgraded with `--merge` changed them, and the
@@ -2327,45 +2437,13 @@ impl DaemonState {
             }
             crate::tokens::Writer::Person => (self.landing_session(&req), false),
         };
-        if req.pr == 0 || req.pr > MAX_PR {
-            return Err(LandError::Invalid(
-                "pr must be a pull request number".into(),
-            ));
-        }
-        let (repo, url) = if req.url.trim().is_empty() {
-            if !valid_repo(&req.repo) {
-                return Err(LandError::Invalid(
-                    "repo must be owner/name, as GitHub writes it".into(),
-                ));
-            }
-            let repo = req.repo.to_ascii_lowercase();
-            let url = pr_url(&repo, req.pr);
-            (repo, url)
-        } else {
-            let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
-                .map_err(|_| {
-                    LandError::Invalid(format!(
-                        "url must be a GitHub pull request URL: {}",
-                        req.url
-                    ))
-                })?;
-            if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
-                return Err(LandError::Invalid(format!(
-                    "url {} does not match repo {}#{}",
-                    parsed.url, req.repo, req.pr
-                )));
-            }
-            (parsed.repo, parsed.url)
-        };
+        let (repo, url) = landing_target(&req)?;
         let db = self.landing_store()?;
         let host = self.host_id().0.clone();
+        let pre_row = active_landing(&db, &host, &repo, req.pr, &url)?;
         let recipient = bound
             .as_ref()
             .map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
-        let pre_row = db
-            .landing_for_pr(&host, &repo, req.pr)
-            .map_err(store_error)?
-            .filter(|r| r.next_poll.is_some());
         if forbid_foreign_session
             && let Some(ref active) = pre_row
             && !active.sessions.is_empty()
@@ -2419,18 +2497,12 @@ impl DaemonState {
             state_json: &state_json,
             session: session_pair,
         };
-        let (mut row, created) = match db
-            .landing_join_after_lookup(&new, forbid_foreign_session, now, recipient.clone())
-            .map_err(store_error)?
-        {
-            LandingJoin::Joined(joined, created) => (*joined, created),
-            LandingJoin::Cancelling => return Err(LandError::Cancelling),
-            LandingJoin::ForeignSession => {
-                return Err(LandError::Forbidden(
-                    "another session owns the active landing for this pull request".into(),
-                ));
-            }
-        };
+        let (mut row, created) = joined(db.landing_join_after_lookup(
+            &new,
+            forbid_foreign_session,
+            now,
+            recipient.clone(),
+        ))?;
         let explicit_expected = req.expected_head_sha.as_deref().filter(|s| valid_sha(s));
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_row.as_ref().and_then(|r| r.head_sha.as_deref());
@@ -2706,6 +2778,13 @@ impl DaemonState {
                 )),
                 record,
             ));
+        }
+
+        if want_merge && core_detail == ReviewBlock::ChangesRequested.detail() {
+            let summary = format!(
+                "A reviewer requested changes on pull request {repo}#{pr} ({sha}). Address the feedback and ask for another review. Vapor keeps watching."
+            );
+            return Ok((Some((1, summary)), record));
         }
 
         if !want_merge {
@@ -3199,7 +3278,7 @@ impl DaemonState {
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
         } else {
-            observe(forge, notes, id, &due.url, &due.repo, due.pr).await
+            observe(forge, &due.url, &due.repo, due.pr).await
         };
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
@@ -3599,6 +3678,60 @@ mod tests {
         }
     }
 
+    fn review_page(decision: Value, states: &[&str], total: usize, more: bool) -> Value {
+        let mut view: Value = serde_json::from_str(PR_OPEN).unwrap();
+        let labels = view["labels"].take();
+        view["labels"] = serde_json::json!({"totalCount":2,"nodes":labels});
+        view["reviewDecision"] = decision;
+        let nodes: Vec<_> = states
+            .iter()
+            .map(|s| serde_json::json!({"state":s}))
+            .collect();
+        view["latestReviews"] = serde_json::json!({
+            "totalCount":total, "pageInfo":{"hasNextPage":more}, "nodes":nodes,
+        });
+        serde_json::json!({"data":{"repository":{"pullRequest":view}}})
+    }
+
+    #[test]
+    fn only_a_blocking_review_stops_a_merge() {
+        let review = |decision: Value| {
+            let page = review_page(decision, &[], 0, false);
+            parse_reviewed_pr(&serde_json::json!([page]).to_string(), 20)
+        };
+        let open = parse_pr(PR_OPEN, 20).unwrap();
+        assert_eq!(review(Value::Null).unwrap(), open);
+        assert_eq!(review("APPROVED".into()).unwrap(), open);
+        assert_eq!(
+            review("CHANGES_REQUESTED".into()).unwrap().review,
+            Some(ReviewBlock::ChangesRequested)
+        );
+        assert_eq!(
+            review("REVIEW_REQUIRED".into()).unwrap().review,
+            Some(ReviewBlock::Required)
+        );
+        assert!(review("UNKNOWN".into()).is_err());
+    }
+
+    #[test]
+    fn optional_reviews_on_every_page_count_and_partial_answers_cannot_allow_a_merge() {
+        let mut pages = vec![review_page(Value::Null, &["APPROVED"], 2, true)];
+        let read = |pages: &[Value]| parse_reviewed_pr(&serde_json::to_string(pages).unwrap(), 20);
+        assert!(read(&pages).is_err());
+        pages.push(review_page(Value::Null, &["CHANGES_REQUESTED"], 2, false));
+        assert_eq!(
+            read(&pages).unwrap().review,
+            Some(ReviewBlock::ChangesRequested)
+        );
+        pages[1] = review_page(Value::Null, &["DISMISSED"], 2, false);
+        assert_eq!(read(&pages).unwrap().review, None);
+        pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = SHA_NEXT.into();
+        assert!(read(&pages).is_err());
+        pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = HEAD.into();
+        pages[1]["data"]["repository"]["pullRequest"]["labels"]["totalCount"] = 3.into();
+        assert!(read(&pages).is_err());
+    }
+
     #[test]
     fn commit_checks_include_required_flags_statuses_and_job_links() {
         let runs: Value = serde_json::from_str(CHECKS).unwrap();
@@ -3692,6 +3825,22 @@ mod tests {
     }
 
     #[test]
+    fn gh_uses_the_landings_host_even_for_github_com() {
+        for host in ["github.com", "git.example"] {
+            let url = format!("https://{host}/team/api/pull/7");
+            let selected = ghe_host_for_url(&url).unwrap();
+            let command = gh_command(Path::new("gh"), selected.as_deref(), &["pr", "view"]);
+            let mut env = command.as_std().get_envs();
+            assert_eq!(
+                env.find(|(key, _)| *key == "GH_HOST")
+                    .and_then(|(_, value)| value),
+                Some(std::ffi::OsStr::new(host))
+            );
+        }
+        assert!(ghe_host_for_url("https://gitlab.com/team/api/-/merge_requests/7").is_err());
+    }
+
+    #[test]
     fn each_gh_call_has_its_exact_arguments_and_only_the_merge_changes_anything() {
         let repo = "vaportown/vapor";
         let args = checks_args(repo, "PR_84", HEAD).unwrap();
@@ -3704,6 +3853,14 @@ mod tests {
             format!("-f owner=vaportown -f name=vapor -f oid={HEAD} -f pr=PR_84")
         );
         assert!(checks_args(repo, "PR_84", "HEAD").is_err());
+        let reviews = review_args(repo, 84).unwrap();
+        assert_eq!(&reviews[..4], ["api", "graphql", "--paginate", "--slurp"]);
+        assert!(reviews[5].contains("reviewDecision"));
+        assert!(reviews[5].contains("latestReviews(first:100, after:$endCursor)"));
+        assert_eq!(
+            reviews[6..].join(" "),
+            "-f owner=vaportown -f name=vapor -F number=84"
+        );
         let calls = [
             pr_args("84", repo).join(" "),
             run_args("7001", repo).join(" "),
@@ -4055,6 +4212,7 @@ mod tests {
                 labels: Vec::new(),
                 auto_merge: false,
                 conflicting: false,
+                review: None,
             };
             let seen = Observation::Poll {
                 pr: merged,
@@ -4272,6 +4430,7 @@ mod tests {
                 labels: Vec::new(),
                 auto_merge: false,
                 conflicting: false,
+                review: None,
             };
             let seen = Observation::Poll {
                 pr,
@@ -4379,6 +4538,7 @@ mod tests {
     struct WaitForgeState {
         reset_during_read: Option<(VaporStore, String)>,
         pr: PrView,
+        review: Option<ReviewBlock>,
         checks_sha: Option<String>,
         checks: Vec<Check>,
         required: Vec<String>,
@@ -4394,6 +4554,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self(StdMutex::new(WaitForgeState {
                 reset_during_read: None,
+                review: None,
                 checks_sha: None,
                 pr: PrView {
                     state: PrState::Open,
@@ -4402,6 +4563,7 @@ mod tests {
                     labels: Vec::new(),
                     auto_merge: false,
                     conflicting: false,
+                    review: None,
                 },
                 checks: vec![Check {
                     name: "Required".into(),
@@ -4435,12 +4597,24 @@ mod tests {
                 Ok(view)
             })
         }
+        fn reviewed_pr_for_url<'a>(
+            &'a self,
+            _: &'a str,
+            repo: &'a str,
+            pr: u64,
+        ) -> ForgeFuture<'a, PrView> {
+            Box::pin(async move {
+                let mut view = self.pr(repo, pr).await?;
+                view.review = self.0.lock().unwrap().review;
+                Ok(view)
+            })
+        }
+
         fn head_and_checks<'a>(
             &'a self,
             _: &'a str,
             _: &'a str,
             _: u64,
-            _: Option<(String, Vec<String>)>,
         ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
             let f = self.0.lock().unwrap();
             let view = f.pr.clone();
@@ -4657,6 +4831,65 @@ mod tests {
         assert!(h.forge.0.lock().unwrap().merges.is_empty());
         h.forge.update(|f| f.checks_sha = None);
         h.state.landing_tick(now + 605).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+    }
+
+    #[tokio::test]
+    async fn a_review_on_the_last_read_blocks_the_merge_and_explains_why_to_the_waiter() {
+        let h = WaitHarness::new().await;
+        h.adopt_session("original").await;
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        let mut request = wait_for_original();
+        request.merge = true;
+        let started = h
+            .state
+            .register_waiting_landing(&writer, request)
+            .await
+            .unwrap();
+        let poll = || {
+            h.state.wait_landing(
+                &writer,
+                &started.landing.id,
+                LandingWaitPollRequest {
+                    waiter_id: started.waiter_id.clone(),
+                    timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            )
+        };
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| {
+            f.checks[0].bucket = Bucket::Pass;
+            f.review = Some(ReviewBlock::Required);
+        });
+        h.state.landing_tick(now + 2).await.unwrap();
+        let waiting = poll().await.unwrap();
+        assert!(!waiting.done);
+        assert!(waiting.landing.detail.contains("review"));
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+
+        h.forge
+            .update(|f| f.review = Some(ReviewBlock::ChangesRequested));
+        h.state.landing_tick(now + 23).await.unwrap();
+        let blocked = poll().await.unwrap();
+        assert!(blocked.done && blocked.exit_code == 1);
+        assert!(
+            blocked.summary.contains("requested changes"),
+            "{}",
+            blocked.summary
+        );
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+        let db = h.state.landing_store().unwrap();
+        let (checks_only, _) = h
+            .state
+            .evaluate_wait(&db, &started.landing.id, None, false)
+            .unwrap();
+        assert!(matches!(checks_only, Some((0, _))));
+
+        h.forge.update(|f| f.review = None);
+        h.state.landing_tick(now + 44).await.unwrap();
         assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
     }
 
