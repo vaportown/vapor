@@ -34,14 +34,11 @@ fn a_program_left_behind_stays_with_the_wrapper_and_is_cleared_when_it_ends() {
     line();
     let mut helper = Command::new("true").spawn().unwrap();
     let me = std::process::id();
+    process::clear_orphans(&[client.id()]);
     for pid in left {
         assert_eq!(peer::parent_pid(pid), Some(me));
         assert_eq!(peer::belongs_to(pid, &[me]), Some(true));
-    }
-
-    process::clear_orphans(&[client.id()]);
-    for pid in left {
-        assert_eq!(peer::parent_pid(pid), Some(me), "it still runs");
+        assert!(process::footprint_bytes(pid).is_some(), "it still runs");
         // SAFETY: this signals a program that this test started.
         unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
         assert!(ended(pid));
