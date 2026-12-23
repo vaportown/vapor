@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path};
 use vapor_core::choice;
 use vapor_core::dispatch::extract_at_project;
+use vapor_core::strength;
 use vapor_proto::dispatch::{
     DispatchRoute, ModelChoice, ReceiptAction, RoutedDispatchRequest, RoutedDispatchResponse,
 };
@@ -74,12 +75,6 @@ async fn dispatch(
     }
     if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&req.prompt) {
         return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, &reason));
-    }
-    if req.route.ultra {
-        return Err(refused(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
-        ));
     }
     let receipt = req.receipt.clone();
     let started = state.dispatch_routed(req).await;
@@ -141,6 +136,10 @@ impl DaemonState {
         let client = req.provider.map(model_cache::client);
         let family = family(&choices, req.route.choice, client)
             .ok_or_else(|| refuse("Vapor doesn't offer this model. Choose another one."))?;
+        if req.route.ultra && !models::has_ultra(self, family) {
+            let why = format!("No login offers {} with Ultra.", family.name());
+            return Err(refuse(&why));
+        }
         let home = self.effective_home_dir();
         let folder = folder(&home, &choices, &req).map_err(|why| refuse(&why))?;
         let new = NewSession {
@@ -148,7 +147,8 @@ impl DaemonState {
             prompt: req.prompt,
             title: None,
             family,
-            effort: Some(choice::usual(&choices, family)),
+            effort: None,
+            ultra: req.route.ultra,
             folder,
             mission: None,
         };
@@ -175,7 +175,8 @@ fn confirmed(task: Option<TaskRecord>) -> Result<DispatchResponse, DispatchError
 }
 
 /// The model that a request means. One that names only a client gets the model that the person
-/// uses there, and a level is that client's first, second, or third model.
+/// uses there. The words frontier, standard, and light mean the first, the second, and the last
+/// of the models that Vapor may choose for that client, so they never mean Fable.
 fn family(choices: &Choices, choice: ModelChoice, client: Option<Client>) -> Option<Family> {
     let own = match choices.default.target {
         Target::Model(family) => family,
@@ -183,8 +184,10 @@ fn family(choices: &Choices, choice: ModelChoice, client: Option<Client>) -> Opt
     };
     let client = client.unwrap_or(own.client());
     let level = |at: usize| {
-        let mut models = Family::ALL.into_iter().filter(|f| f.client() == client);
-        models.nth(at)
+        let models = strength::models(client);
+        let listed = models.get(at).or(models.last()).copied();
+        // OpenCode's models cost money for each request, so only the person's own counts.
+        Some(listed.unwrap_or_else(|| choice::first_model(choices, client)))
     };
     match choice {
         ModelChoice::Auto if own.client() == client => Some(own),
@@ -277,7 +280,7 @@ mod tests {
             (None, 401),
             (Some(wrapper.as_str()), 403),
             (Some(session.as_str()), 403),
-            // The person passes both guards, and only the unavailable mode stops this start.
+            // The person passes both guards, and only the missing login stops this start.
             (Some("local-test"), 422),
         ] {
             let (status, _) = send(&app, "/v2/dispatch", token, &body).await;
@@ -443,6 +446,7 @@ mod tests {
         choices.default = Choice {
             target: default,
             effort: None,
+            ultra: false,
             folder: None,
         };
         choices
@@ -459,8 +463,8 @@ mod tests {
             (Auto, Some(Client::Claude), Some(Family::Opus)),
             (Auto, Some(Client::Codex), Some(Family::Terra)),
             (Auto, Some(Client::Antigravity), Some(Family::Neon)),
-            (Frontier, None, Some(Family::Fable)),
-            (Standard, Some(Client::Antigravity), Some(Family::Neon)),
+            (Frontier, None, Some(Family::Opus)),
+            (Standard, Some(Client::Antigravity), Some(Family::Carbon)),
             (Light, Some(Client::Codex), Some(Family::Terra)),
             (Astra, None, Some(Family::Astra)),
             // Nobody can pick it, and another model must not start in its place.
