@@ -956,7 +956,7 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
         known => known,
     };
     if let Some(task) = known {
-        if conversation(&task).is_none() {
+        if conversation(&task).is_none() && ended(&task).is_some() {
             return Err(No::new(
                 Refusal::Failed,
                 "This session has no saved conversation, so review its request in Closed on the Vapor screen.",

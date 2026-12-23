@@ -943,6 +943,36 @@ mod tests {
         // The same ID cannot create an effect from a different request body.
         assert!(accept_once(&state, &writer, &limit(&leased, "other"), &mut effect).is_ok());
         assert!(effect.is_none());
+
+        // Losing the sign-in is a refusal by this login, with no quota cooldown.
+        let reason = vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED;
+        state
+            .note_limit_seen(&owner, &unrelated, provider, reason)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.account(&unrelated).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::Ready
+        );
+        state
+            .note_limit_seen(&owner, &leased, provider, reason)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.account(&leased).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::SignedOut
+        );
+        let key = format!("{}{}", crate::claude_login::KEY_PREFIX, leased.0);
+        let db = state.vapor_store().unwrap();
+        let item = db.unresolved_notification(&key).unwrap().unwrap();
+        assert_eq!(item.content.need, vapor_notify::Need::Auth);
+        state.note_claude_logins(vec![(leased.clone(), None)]).await;
+        assert!(db.unresolved_notification(&key).unwrap().is_some());
+        let mut back = state.account(&leased).await.unwrap();
+        back.readiness = vapor_proto::AccountReadiness::Ready;
+        state.upsert_account(back).await.unwrap();
+        state.note_claude_logins(vec![(leased, None)]).await;
+        assert!(db.unresolved_notification(&key).unwrap().is_none());
     }
 
     fn accepted(state: &DaemonState, writer: &Writer, report: &[u8]) -> Value {

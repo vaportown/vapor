@@ -250,6 +250,54 @@ fn the_time_moves_only_when_the_state_does() {
     assert_eq!(report(TaskState::Working, 950), 950);
 }
 
+/// After a restart of the daemon, so also after every update, each wrapper registers again.
+#[tokio::test]
+async fn a_restart_of_the_daemon_does_not_make_a_resting_session_new() {
+    // What the last daemon wrote down is all that this one knows.
+    let book = Book::new();
+    let (state, pid) = (&book.state, std::process::id());
+    let login = AccountId("claude:one".into());
+    let saved = |id: &str, origin: TaskOrigin, number: u32| {
+        let mut task = task(id);
+        (task.state, task.headline, task.origin) = (TaskState::Idle, "Ready".into(), origin);
+        (task.pid, task.account_id) = (Some(pid), Some(login.clone()));
+        task.host_id = Some(state.host_id().clone());
+        task.session_id = Some(SessionId(id.into()));
+        let facet = json!({"provider": "claude", "id": native(number), "account_id": login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
+        put(state, &task);
+    };
+    saved("one", TaskOrigin::Terminal, 1);
+    saved("two", TaskOrigin::Dispatch, 2);
+    let adopted = vapor_proto::AdoptSessionRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("one".into()),
+        account_id: login.clone(),
+        provider: ProviderKind::Claude,
+        cwd: "/work/api".into(),
+        rex_session: None,
+        rex_block: None,
+        native_session_id: Some(native(1)),
+    };
+    state.adopt_session(adopted).await.unwrap();
+    let attached = vapor_proto::AttachTaskRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("two".into()),
+        account_id: login.clone(),
+        rex_block: None,
+        native_session_id: Some(native(2)),
+    };
+    state.attach_task("two", attached).await.unwrap().unwrap();
+
+    let shown = open(state, None).1.into_iter();
+    let mut shown: Vec<_> = shown.map(|s| (s.id, s.state, s.updated)).collect();
+    shown.sort_by(|a, b| a.0.cmp(&b.0));
+    let rests = |id: &str| (id.to_owned(), SessionState::Done, 20);
+    assert_eq!(shown, [rests("one"), rests("two")]);
+}
+
 // [prompt.newest]
 #[test]
 fn a_registration_shows_what_ran_without_changing_the_request() {
@@ -645,6 +693,43 @@ fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
     let id = book.talk(&mut old, 1);
     book.write(&id, 1, "Find the race", None);
     assert_eq!(summary(), "Turn 1 ended.");
+}
+
+// [sessions.reopen] Only interrupted work or a pending request gets a mark.
+#[test]
+fn second_look_a_finished_session_does_not_read_cut_off_after_a_restart_of_rex() {
+    let book = Book::new();
+    for (id, state, number) in [
+        ("busy", TaskState::Working, 1),
+        ("idle", TaskState::Idle, 2),
+        ("waiting", TaskState::Waiting, 3),
+    ] {
+        let mut own = task(id);
+        let session = SessionId(id.into());
+        own.state = state;
+        own.rex_block = Some(id.into());
+        own.session_id = Some(session.clone());
+        own.account_id = Some(AccountId("claude:a".into()));
+        put(&book.state, &own);
+        let mut tasks = book.state.hold_tasks();
+        let conversation = native(number);
+        let lost = tasks.lost_with_recovery(&session, 30, Some(&conversation));
+        assert_eq!(lost.unwrap().state, TaskState::Failed);
+    }
+    let (mut rows, _) = matching(&book.state, "", false);
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| (&*r.id, r.cut_off, &*r.summary))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("busy", true, ""),
+            ("idle", false, ""),
+            ("waiting", true, "")
+        ]
+    );
 }
 
 #[test]

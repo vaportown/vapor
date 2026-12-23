@@ -612,11 +612,37 @@ fn second_look_a_worker_waits_for_the_daemons_restart_after_an_update() {
     bed.clients([says("w1 has it.", T0 + DAY, hire())]);
     bed.wait(120);
     bed.wait(30);
+    let worker = bed.worker(&id);
+    assert_eq!(worker.stage, Stage::Queued);
+    assert_eq!(worker.failed, 0);
+    assert!(!worker.no_usage);
     // The daemon restarts, and the two fit again.
     install(env!("CARGO_PKG_VERSION"));
     bed.wait(60);
     let problems = bed.log(&id, EntryKind::Problem);
     assert_eq!(bed.worker(&id).stage, Stage::Open, "{problems:?}");
+}
+
+// [missions.wait] The wrapper is missing, but both logins have room.
+#[test]
+fn second_look_a_worker_without_a_program_does_not_wait_for_usage() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.stand.world().checks_program = true;
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
+    let (mission, manager) = bed.mission(&id);
+    let state = vapor_core::missions::shown(&mission, &manager, false, |_| None);
+    let problems = bed.log(&id, EntryKind::Problem);
+    assert!(
+        problems.iter().any(|line| line.contains("vapor update")),
+        "{problems:?}"
+    );
+    assert!(
+        !matches!(state, MissionState::WaitingForUsage { .. }),
+        "{state:?}"
+    );
 }
 
 // [missions.recover] [missions.any-client]
