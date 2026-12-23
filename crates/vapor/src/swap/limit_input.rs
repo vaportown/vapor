@@ -390,7 +390,8 @@ impl LivePty {
                 if bytes == b"\r" {
                     self.enters_written.set(self.enters_written.get() + 1);
                 } else {
-                    self.pastes_written.set(self.pastes_written.get() + 1);
+                    // Delivery can consume a welcome redraw before returning.
+                    self.paste_screen = Some(self.last_change);
                 }
                 return Ok(true);
             }

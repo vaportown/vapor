@@ -4,19 +4,22 @@
 //! An OpenCode session that Vapor's screen or a mission started in a Rex pane.
 
 use super::{Action, Conversation, finish, personal};
-use crate::client::VaporClient;
-use crate::command::own_record;
+use crate::client::{VaporClient, spawn_session_task};
+use crate::command::{
+    own_record,
+    to_daemon::{self, Registration, ToDaemon},
+};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
-use vapor_proto::dispatch::Started;
+use vapor_proto::dispatch::{Attachment, Launched, Started};
 use vapor_proto::home::{Client, Family};
 use vapor_proto::{
     AccountId, AttachTaskRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
     SessionId, TaskAttention, TaskRecord,
 };
-use vapor_providers::{host_identity, mission_receipts, model_cache};
+use vapor_providers::{host_identity, mission_receipts, model_cache, session_options::WithOptions};
 
 /// How long the model rests before the session waits for the person. OpenCode sends the next
 /// request of the same turn sooner.
@@ -69,7 +72,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let prompted = conversation.prompt.is_some();
     let native = conversation.id.clone();
-    let mut request = AttachTaskRequest {
+    let request = AttachTaskRequest {
         pid,
         host_id: host_identity::load_host_id(&home),
         session_id: session.clone(),
@@ -80,77 +83,107 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
             .contains_key(vapor_proto::RESUME_FACET)
             .then(|| native.clone()),
     };
-    if let Err(error) = client.attach_task(id, &request).await {
-        eprintln!("vapor: warning: failed to attach session `{id}`: {error}");
-    }
-    let status = |activity, attention| PoolEvent::SessionStatus {
-        session_id: session.clone(),
-        activity,
-        attention,
-        detail: None,
-    };
-    // The person agrees to the cost here, and may be looking at something else.
-    let asks = TaskAttention {
-        kind: AttentionKind::Question,
-        message: "OpenCode asks before it starts.".into(),
-        since_secs: now,
-    };
-    let event = status(SessionActivity::NeedsYou, Some(asks));
-    let _ = client.emit_event(&event).await;
-    let say = async |activity| {
-        let _ = client.emit_event(&status(activity, None)).await;
-    };
+    let (says, messages) = mpsc::unbounded_channel();
+    let mut sender = spawn_session_task(
+        &tokio::runtime::Handle::current(),
+        to_daemon::tell(client, session.0.clone(), messages, Default::default()),
+    );
+    let mut reports = Reports { id, request, says };
+    reports.starting(now);
     let started = match action(&home, &task) {
         Ok(action) => personal(action, Some(conversation)).await,
         Err(why) => Err(why),
     };
-    let result = if let Ok(Some(running)) = &started {
-        let launch = vapor_proto::dispatch::Launched {
-            client: Client::OpenCode,
-            model: running.model().to_owned(),
-            effort: None,
-            changed: false,
-        };
-        request.native_session_id = Some(native);
-        let options = vapor_providers::rex_recovery::Options {
-            model: Some(launch.model.clone()),
-            permissions: "off".into(),
-            ..Default::default()
-        };
-        let attachment = vapor_providers::session_options::WithOptions {
-            request: vapor_proto::dispatch::Attachment {
-                request,
-                launch: Some(launch),
-            },
-            options: Some(Box::new(options)),
-        };
-        // The broker must serve the client even if the daemon stops answering.
-        let work = run_client(started, prompted, say);
-        tokio::pin!(work);
-        tokio::select! {
-            result = &mut work => result,
-            _ = client.attach_launch(id, &attachment) => work.await,
-        }
-    } else {
-        run_client(started, prompted, say).await
-    };
-    let ended = PoolEvent::SessionEnded {
-        session_id: session.clone(),
+    if let Ok(Some(running)) = &started {
+        reports.launched(native, running.model().to_owned());
+    }
+    let result = run_client(started, prompted, &reports).await;
+    reports.event(PoolEvent::SessionEnded {
+        session_id: session,
         account_id: login(),
         provider: ProviderKind::Claude,
         cwd: task.cwd,
         exit_code: *result.as_ref().unwrap_or(&1),
         transcript_path: None,
         duration_secs: began.elapsed().as_secs(),
-    };
-    let _ = client.emit_event(&ended).await;
+    });
+    drop(reports);
+    // Allow the final report to reach a local daemon, but never wait for a retry.
+    if timeout(Duration::from_millis(250), &mut sender)
+        .await
+        .is_err()
+    {
+        sender.abort();
+    }
     result
+}
+
+/// The broker must keep serving the client while the daemon is away.
+struct Reports<'a> {
+    id: &'a str,
+    request: AttachTaskRequest,
+    says: mpsc::UnboundedSender<ToDaemon>,
+}
+
+impl Reports<'_> {
+    fn starting(&self, now: u64) {
+        self.attach(None);
+        // The person agrees to the cost here, and may be looking at something else.
+        let asks = TaskAttention {
+            kind: AttentionKind::Question,
+            message: "OpenCode asks before it starts.".into(),
+            since_secs: now,
+        };
+        self.status(SessionActivity::NeedsYou, Some(asks));
+    }
+
+    fn launched(&mut self, native: String, model: String) {
+        self.request.native_session_id = Some(native);
+        self.attach(Some(Launched {
+            client: Client::OpenCode,
+            model,
+            effort: None,
+            changed: false,
+        }));
+    }
+
+    fn attach(&self, launch: Option<Launched>) {
+        let options = launch.as_ref().map(|ran| {
+            Box::new(vapor_providers::rex_recovery::Options {
+                model: Some(ran.model.clone()),
+                permissions: "off".into(),
+                ..Default::default()
+            })
+        });
+        let attachment = WithOptions {
+            request: Attachment {
+                request: self.request.clone(),
+                launch,
+            },
+            options,
+        };
+        let registration = Registration::Attach(self.id.to_owned(), attachment);
+        let _ = self.says.send(ToDaemon::Register(registration));
+    }
+
+    fn status(&self, activity: SessionActivity, attention: Option<TaskAttention>) {
+        self.event(PoolEvent::SessionStatus {
+            session_id: self.request.session_id.clone(),
+            activity,
+            attention,
+            detail: None,
+        });
+    }
+
+    fn event(&self, event: PoolEvent) {
+        let _ = self.says.send(ToDaemon::Event(Box::new(event), None));
+    }
 }
 
 async fn run_client(
     started: Result<Option<super::Running>, String>,
     prompted: bool,
-    say: impl AsyncFn(SessionActivity),
+    reports: &Reports<'_>,
 ) -> Result<i32, String> {
     let Some(running) = started? else {
         // Report an interrupt to the shell and the mission. No client ran a turn.
@@ -161,34 +194,30 @@ async fn run_client(
     tokio::pin!(finished);
     tokio::select! {
         result = &mut finished => result,
-        () = follow(works, prompted, say) => finished.await,
+        () = follow(works, prompted, reports) => finished.await,
     }
 }
 
 /// A resumed conversation waits for input. With an initial prompt, OpenCode needs a moment
 /// to send it and already counts as working.
-async fn follow(
-    mut works: watch::Receiver<bool>,
-    prompted: bool,
-    say: impl AsyncFn(SessionActivity),
-) {
+async fn follow(mut works: watch::Receiver<bool>, prompted: bool, reports: &Reports<'_>) {
     if !prompted {
-        say(SessionActivity::Idle).await;
+        reports.status(SessionActivity::Idle, None);
         if works.wait_for(|works| *works).await.is_err() {
             return;
         }
     }
-    say(SessionActivity::Working).await;
+    reports.status(SessionActivity::Working, None);
     let mut begins = works.wait_for(|works| *works).await.is_ok();
     while begins && works.wait_for(|works| !works).await.is_ok() {
         let next = timeout(REST, works.wait_for(|works| *works)).await;
         begins = match next.map(|next| next.is_ok()) {
             Ok(begins) => begins,
             Err(_) => {
-                say(SessionActivity::Idle).await;
+                reports.status(SessionActivity::Idle, None);
                 let begins = works.wait_for(|works| *works).await.is_ok();
                 if begins {
-                    say(SessionActivity::Working).await;
+                    reports.status(SessionActivity::Working, None);
                 }
                 begins
             }
@@ -245,7 +274,7 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::cell::RefCell;
+    use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::time::sleep;
 
     #[tokio::test]
@@ -273,26 +302,53 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    fn reports() -> (Reports<'static>, UnboundedReceiver<ToDaemon>) {
+        let (says, messages) = mpsc::unbounded_channel();
+        let request = AttachTaskRequest {
+            pid: 11,
+            host_id: None,
+            session_id: SessionId("s".into()),
+            account_id: login(),
+            rex_block: None,
+            native_session_id: None,
+        };
+        (
+            Reports {
+                id: "task",
+                request,
+                says,
+            },
+            messages,
+        )
+    }
+
+    fn activity(messages: &mut UnboundedReceiver<ToDaemon>) -> SessionActivity {
+        let ToDaemon::Event(event, None) = messages.try_recv().unwrap() else {
+            panic!("expected a status without a reply channel");
+        };
+        let PoolEvent::SessionStatus { activity, .. } = *event else {
+            panic!("expected a session status");
+        };
+        activity
+    }
+
     #[tokio::test]
     async fn canceling_setup_reports_an_interruption_without_starting_a_client() {
-        async fn unexpected(_: SessionActivity) {
-            panic!("no client started");
-        }
-        assert_eq!(run_client(Ok(None), true, unexpected).await, Ok(130));
+        let (reports, messages) = reports();
+        assert_eq!(run_client(Ok(None), true, &reports).await, Ok(130));
         let error = "Could not start OpenCode.".to_owned();
         assert_eq!(
-            run_client(Err(error.clone()), true, unexpected).await,
+            run_client(Err(error.clone()), true, &reports).await,
             Err(error)
         );
+        assert!(messages.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
         let works = watch::Sender::new(false);
-        let said = RefCell::new(Vec::new());
-        let followed = follow(works.subscribe(), true, async |activity| {
-            said.borrow_mut().push(activity);
-        });
+        let (reports, mut messages) = reports();
+        let followed = follow(works.subscribe(), true, &reports);
         let played = async move {
             sleep(REST * 2).await;
             for rest in [REST / 2, REST * 2, REST / 2] {
@@ -303,21 +359,57 @@ mod tests {
             }
         };
         tokio::join!(followed, played);
-        let (idle, working) = (SessionActivity::Idle, SessionActivity::Working);
-        assert_eq!(said.into_inner(), [working, idle, working]);
+        for expected in [
+            SessionActivity::Working,
+            SessionActivity::Idle,
+            SessionActivity::Working,
+        ] {
+            assert_eq!(activity(&mut messages), expected);
+        }
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn setup_queues_the_question_then_the_new_conversation_without_a_daemon_reply() {
+        let (mut reports, mut messages) = reports();
+        reports.starting(1);
+        let native = "ses_abcdefghijklmnopqrstuvwxyz";
+        reports.launched(native.into(), "local-test".into());
+
+        let attach = |messages: &mut UnboundedReceiver<ToDaemon>| {
+            let ToDaemon::Register(Registration::Attach(_, attachment)) =
+                messages.try_recv().unwrap()
+            else {
+                panic!("expected an attachment");
+            };
+            attachment
+        };
+        assert_eq!(
+            attach(&mut messages).request.request.native_session_id,
+            None
+        );
+        assert_eq!(activity(&mut messages), SessionActivity::NeedsYou);
+        let launched = attach(&mut messages);
+        assert_eq!(
+            launched.request.request.native_session_id.as_deref(),
+            Some(native)
+        );
+        assert_eq!(
+            launched.options.unwrap().model.as_deref(),
+            Some("local-test")
+        );
+        assert!(messages.is_empty());
     }
 
     // [sessions.reopen]
     #[tokio::test]
     async fn a_resumed_conversation_waits_for_input() {
-        let (works, activity) = watch::channel(false);
+        let (reports, mut messages) = reports();
+        let (works, working) = watch::channel(false);
         drop(works);
-        let said = RefCell::new(Vec::new());
-        follow(activity, false, async |activity| {
-            said.borrow_mut().push(activity);
-        })
-        .await;
-        assert_eq!(said.into_inner(), [SessionActivity::Idle]);
+        follow(working, false, &reports).await;
+        assert_eq!(activity(&mut messages), SessionActivity::Idle);
+        assert!(messages.is_empty());
     }
 
     // [sessions.reopen]

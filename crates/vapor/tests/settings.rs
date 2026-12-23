@@ -91,10 +91,28 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
     );
 }
 
+fn feed_with_quality(quality: Option<QualityRow>) -> String {
+    let mut home = Home::empty();
+    home.settings.rows.push(Row {
+        setting: Setting::ClaimResets,
+        on: true,
+        fixed: None,
+    });
+    home.settings.quality = quality;
+    let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+    format!("{line}\n")
+}
+
 #[test]
 fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
     let dir = tempfile::tempdir().unwrap();
     for reported in [None, Some(Quality::Best), Some(Quality::Balanced)] {
+        let feed = feed_with_quality(reported.map(|value| QualityRow {
+            value,
+            fixed: None,
+            best: "strongest choice".into(),
+            balanced: "usual choice".into(),
+        }));
         let at = stand_in::serve(move |asked| {
             if asked.what == format!("POST {}", wire::ACT) {
                 assert_eq!(
@@ -108,20 +126,7 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
                 asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
                 return;
             }
-            let mut home = Home::empty();
-            home.settings.rows.push(Row {
-                setting: Setting::ClaimResets,
-                on: true,
-                fixed: None,
-            });
-            home.settings.quality = reported.map(|value| QualityRow {
-                value,
-                fixed: None,
-                best: "strongest choice".into(),
-                balanced: "usual choice".into(),
-            });
-            let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
-            asked.answer(200, &format!("{line}\n"));
+            asked.answer(200, &feed);
         });
         let list = command(&dir, at, "").output().unwrap();
         assert!(list.status.success());
@@ -148,16 +153,28 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
             let out = command(&dir, at, "model-quality").output().unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
             assert!(out.status.success() && text.contains(value.says()));
-            assert!(text.contains("choice") && !text.contains("claim-resets"));
+            assert_eq!(text.contains("strongest choice"), value == Quality::Best);
+            assert_eq!(text.contains("usual choice"), value == Quality::Balanced);
+            assert!(!text.contains("claim-resets"));
         }
     }
 }
 
 #[test]
-fn a_failed_quality_save_shows_the_services_reason() {
+fn quality_shows_why_it_is_fixed_on_read_and_write() {
     let dir = tempfile::tempdir().unwrap();
-    let reason = "Vapor couldn't save settings.json.";
+    let reason = "Vapor couldn't read settings.json.";
+    let feed = feed_with_quality(Some(QualityRow {
+        value: Quality::Best,
+        fixed: Some(reason.into()),
+        best: String::new(),
+        balanced: String::new(),
+    }));
     let at = stand_in::serve(move |asked| {
+        if asked.what.starts_with("GET ") {
+            asked.answer(200, &feed);
+            return;
+        }
         assert_eq!(asked.what, format!("POST {}", wire::ACT));
         let reply = HomeReply::Refused {
             why: wire::Refusal::Failed,
@@ -165,6 +182,12 @@ fn a_failed_quality_save_shows_the_services_reason() {
         };
         asked.answer(200, &serde_json::to_string(&reply).unwrap());
     });
+    for args in ["", "model-quality"] {
+        let out = command(&dir, at, args).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with(Quality::LABEL) && text.contains(reason));
+    }
     let out = command(&dir, at, "model-quality best --json")
         .output()
         .unwrap();

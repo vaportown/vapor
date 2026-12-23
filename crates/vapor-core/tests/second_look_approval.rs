@@ -137,6 +137,16 @@ fn the_same_programs_still_read_without_a_judge() {
         "git remote -v",
         "git remote get-url origin",
         "jq .version package.json",
+        "file -b app",
+        "diff -u old new",
+        "nm -g app",
+        "otool -L app",
+        "strings -a app",
+        "find src -type f -name '*.rs'",
+        "fd -t f pattern src",
+        "ps -eo pid,command",
+        "printf '%s\\n' hello",
+        "date -u +%F",
     ] {
         for level in [Elevated, Fast] {
             let decision = check_reading(Command, line, &FACTS, Some(level));
@@ -144,6 +154,213 @@ fn the_same_programs_still_read_without_a_judge() {
                 matches!(decision, ReadingDecision::Allow(_)),
                 "{line}: {decision:?}"
             );
+        }
+    }
+}
+
+// [approvals.person]
+#[test]
+fn jq_environment_reads_always_need_the_person() {
+    for line in [
+        "jq -n env",
+        "jq -n '$ENV'",
+        "jq -r 'env.GITHUB_TOKEN'",
+        "command jq -n '($ENV | keys)'",
+        "cat input | jq '[env] | .[]'",
+        "sudo -u user jq -n env",
+        "jq -n '1>0 | env'",
+        "ENV=local; jq -n '$ENV'",
+        "filter=env; jq -n \"$filter\"",
+    ] {
+        for level in [None, Some(Elevated), Some(Fast)] {
+            assert!(
+                matches!(
+                    check_reading(Command, line, &FACTS, level),
+                    ReadingDecision::Block(_)
+                ),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn options_cannot_hide_a_program_or_an_output_file() {
+    for line in [
+        "git log --outp=log",
+        "git grep -nOtool needle",
+        "git fetch ext::tool",
+        "git remote -v rename a b",
+        "git commit -m ok --no-ver",
+        "rg --pre-proc tool word",
+        "rg $OPTIONS needle",
+        "sort --comp=tool file",
+        "uniq -c - out",
+        "uniq input -c",
+        "uniq *.txt",
+        "uniq '>' out",
+        "tree --out report",
+        "jq -f filter.jq data",
+        "go test -exec tool",
+        "go build -o=../other ./cmd/tool",
+        "go build -o out -o ../other ./cmd/tool",
+        "go fmt ../other",
+        "cd src; go build -o ../tool ./cmd",
+        "npx prettier --write ../other",
+        "bunx eslint --fix ../other",
+        "npm run format -- ../other",
+        "pnpm lint --fix ../other",
+        "cargo fmt -- ../other.rs",
+        "rustfmt /Users/me/other.rs",
+        "ruff format ../other",
+        "biome format --write ../other",
+        "eslint --output-file=../report src",
+    ] {
+        assert!(
+            !matches!(
+                check_reading(Command, line, &FACTS, Some(Fast)),
+                ReadingDecision::Allow(_)
+            ),
+            "{line}"
+        );
+    }
+}
+
+// [approvals.judge]
+#[test]
+fn inspection_commands_cannot_launch_helpers_or_write_files_without_review() {
+    for line in [
+        "file -C -m magic",
+        "file --compile --magic-file=magic",
+        "file -bz archive",
+        "diff -ul old new",
+        "diff --paginate old new",
+        "nm --plugin=./reader.so app",
+        "nm @options",
+        "strings @options",
+        "otool @options",
+        "ldd ./app",
+        "fd --exec-batch tool",
+        "find . -fprintf report %p",
+        "printf '%n' PATH",
+        "printf '%d' 'PATH=1'",
+        "date -s tomorrow",
+        "cd - && touch outside",
+        "touch -- -folder/../../outside",
+    ] {
+        for level in [Elevated, Fast] {
+            assert!(
+                !matches!(
+                    check_reading(Command, line, &FACTS, Some(level)),
+                    ReadingDecision::Allow(_)
+                ),
+                "{line}"
+            );
+        }
+    }
+}
+
+// [approvals.person]
+#[test]
+fn a_process_environment_column_goes_to_the_person() {
+    for line in [
+        "ps -eo pid,environ",
+        "ps -oenviron",
+        "ps --format=environ=vars",
+        "ps eww",
+        "ps -E",
+        "ps eww123",
+    ] {
+        assert!(
+            matches!(
+                check_reading(Command, line, &FACTS, None),
+                ReadingDecision::Block(_)
+            ),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn build_and_test_options_cannot_choose_another_program_or_output_directory() {
+    for line in [
+        "cargo doc --open",
+        "cargo build --target-dir ../outside",
+        "cargo test -- --logfile ../outside",
+        "cargo clippy -- -o ../outside",
+        "cargo +./toolchain test",
+        "npm test --script-shell=./runner",
+        "pnpm run test -- --outputFile ../outside",
+        "yarn run build --cwd ../outside",
+        "bun build src/app.ts --outfile ../outside",
+        "tsc --outFile ../outside",
+        "npx tsc @options",
+        "jest --setupFiles ./setup.js",
+        "bunx vitest --outputFile=../outside",
+        "pytest --basetemp=../outside",
+        "pytest -p plugin",
+        "mypy --html-report ../outside",
+        "flake8 --output-file=../outside",
+        "swift build -Xswiftc -load-plugin-library",
+        "swift build @options",
+        "lake build --dir ../outside",
+        "xcodebuild CC=./compiler",
+        "kani --target-dir ../outside",
+    ] {
+        assert!(
+            !matches!(
+                check_reading(Command, line, &FACTS, Some(Fast)),
+                ReadingDecision::Allow(_)
+            ),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn routine_workspace_builds_and_edits_still_pass_only_at_fast() {
+    for line in [
+        "git fetch origin",
+        "git switch -c topic",
+        "git commit -m 'fix tests'",
+        "go test ./...",
+        "go build -o bin/tool ./cmd/tool",
+        "go build -o=bin/tool ./cmd/tool",
+        "prettier --write src/app.js",
+        "black src",
+        "npx eslint --fix src/app.js",
+        "cargo fmt --all -- --check",
+        "npm run format -- src/app.js",
+        "cargo +stable test --locked --workspace",
+        "cargo test -p vapor-core -- --nocapture",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "npx tsc --noEmit",
+        "bunx vitest run",
+        "pytest -q tests",
+        "swift build --product Tool",
+        "lake build",
+        "xcodebuild -list",
+    ] {
+        let decision = check_reading(Command, line, &FACTS, Some(Fast));
+        assert!(
+            matches!(decision, ReadingDecision::Allow(_)),
+            "{line}: {decision:?}"
+        );
+        assert_eq!(
+            check_reading(Command, line, &FACTS, Some(Elevated)),
+            ReadingDecision::Review,
+            "{line}"
+        );
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn an_unlisted_long_option_needs_review(suffix in "[a-z]{1,12}") {
+        for command in ["git status", "git grep", "git commit", "rg", "sort", "uniq", "tree", "jq", "go build"] {
+            let line = format!("{command} --unknown-{suffix} file");
+            let decision = check_reading(Command, &line, &FACTS, Some(Fast));
+            proptest::prop_assert!(!matches!(decision, ReadingDecision::Allow(_)), "{}", line);
         }
     }
 }
@@ -162,4 +379,43 @@ fn a_tag_by_its_short_name_goes_to_the_person_too() {
     .filter(|line| check_reading(Command, line, &FACTS, None) == ReadingDecision::Review)
     .collect();
     assert!(judged.is_empty(), "only a judge sees these: {judged:#?}");
+}
+
+// [approvals.person]
+#[test]
+fn a_short_version_tag_is_recognized_by_the_remote_destination() {
+    for line in [
+        "git push -d origin v1",
+        "git push --force-with-lease origin 1.2.3",
+        "git push origin :2026.12",
+        "git push --repo=origin +HEAD:v1-rc.1",
+        "git push -f origin topic HEAD:1.2.3-rc.1",
+        "git push origin +topic:2026.12-rc.1",
+        "git push origin :V2.0.1+build.4",
+    ] {
+        assert!(
+            matches!(
+                check_reading(Command, line, &FACTS, Some(Fast)),
+                ReadingDecision::Block(_)
+            ),
+            "{line}"
+        );
+    }
+    for line in [
+        "git push origin v1.2.3",
+        "git push origin topic:2026.12",
+        "git push origin +v1.2.3:topic",
+        "git push --delete origin refs/heads/v1",
+        "git push -f origin HEAD:heads/1.2.3",
+        "git push origin :feature/v1.2.3",
+        "git push -f origin vnext",
+        "git push -f origin 123-fix",
+        "git tag -d v1.2.3",
+    ] {
+        assert_eq!(
+            check_reading(Command, line, &FACTS, Some(Fast)),
+            ReadingDecision::Review,
+            "{line}"
+        );
+    }
 }

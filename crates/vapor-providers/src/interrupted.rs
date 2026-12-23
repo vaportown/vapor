@@ -55,7 +55,7 @@ pub const DEFAULT_TAIL_BYTES: usize = 512 * 1024;
 const FIRST_WAIT_MS: u64 = 15_000;
 const LONGEST_WAIT_MS: u64 = 30 * 60_000;
 /// Failures count toward the wait for this long, and an older failure is left to the person.
-const WINDOW_MS: u64 = 6 * 3_600_000;
+pub(crate) const WINDOW_MS: u64 = 6 * 3_600_000;
 /// The most failures a window holds before another retry.
 const MOST_FAILURES: u32 = 12;
 
@@ -187,14 +187,14 @@ fn claude_high_load(row: &Value) -> bool {
     claude_error_words(row).any(|words| words.contains(" is experiencing high load"))
 }
 
-fn claude_failed(row: &Value) -> bool {
+pub(crate) fn claude_failed(row: &Value) -> bool {
     row["type"] == "assistant" && row["isApiErrorMessage"] == true
 }
 
 /// Whether Claude's record of a failed request names a failure that asking again can get
 /// past: the server failed, was overloaded or never answered, the connection was lost, or the
 /// server held requests back for a moment.
-fn claude_transient(row: &Value) -> bool {
+pub(crate) fn claude_transient(row: &Value) -> bool {
     if !claude_failed(row) {
         return false;
     }
@@ -245,7 +245,7 @@ fn claude_synthetic_usage_limit_notice(words: &str) -> bool {
 
 /// Whether Claude's record of a failed request says the account is out of usage: the limit's
 /// own kind, its quota figures, its reset time, or an inline `<synthetic>` usage-limit notice.
-fn claude_usage_limit(row: &Value) -> bool {
+pub(crate) fn claude_usage_limit(row: &Value) -> bool {
     if claude_failed(row)
         && row["error"] == "rate_limit"
         && (row["apiError"] == "usage_limit_reached"
@@ -292,10 +292,10 @@ fn claude_summary(row: &Value, kind: FailureKind) -> String {
 /// it is complete.
 ///
 /// The failure is the latest `assistant` row with `isApiErrorMessage`. Rows of helper agents
-/// (`isSidechain`, `agentId`), the client's own notes on the ended turn (`system` rows of
-/// subtype `turn_duration`, `stop_hook_summary`, `away_summary`) and its bookkeeping rows
-/// may follow it. Any other `user`, `assistant`, `attachment`, `system` or `queue-operation`
-/// row answers the failure, and nothing is reported.
+/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, and its bookkeeping
+/// may follow it. A message that waits in the client goes on after a server error, and leaves
+/// a usage limit as it is. Any other `user`, `assistant`, `attachment`, `system` or
+/// `queue-operation` row answers the failure, and nothing is reported.
 ///
 /// Rows are not matched against a session id, so the caller must pass the transcript of the
 /// terminal's own conversation, and [`ContinuationPolicy::decide`] must be told when that
@@ -312,15 +312,13 @@ pub fn claude_session_failure(transcript_tail: &str, session: &str) -> Option<Tu
 }
 
 fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFailure> {
+    let rows = crate::completed_turn::compact_claude(transcript_tail)?;
     let mut latest: Option<TurnFailure> = None;
-    for line in transcript_tail.strip_suffix('\n')?.rsplit('\n') {
-        // The first record of a tail can be cut short. Nothing before it is read.
+    let mut waiting = false;
+    for line in rows.lines().rev() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
-        if row["isSidechain"] == true || !row["agentId"].is_null() {
-            continue;
-        }
         if let Some(latest) = &mut latest {
             if claude_transient(&row)
                 && let Some(at_ms) = record_ms(&row["timestamp"])
@@ -354,19 +352,14 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
                 if kind == FailureKind::UsageLimit {
                     return Some(failure);
                 }
-                if crate::claude::question_pending(transcript_tail) {
+                if waiting || crate::claude::question_pending(&rows) {
                     return None;
                 }
                 latest = Some(failure);
             }
-            // The client's own notes on the turn that ended.
-            Some("system")
-                if matches!(
-                    row["subtype"].as_str(),
-                    Some("turn_duration" | "stop_hook_summary" | "away_summary")
-                ) => {}
-            // Anything else in the conversation answers the failure: a typed or queued
-            // message, a command, an attachment, a reply, a compaction.
+            Some("queue-operation") if row["operation"] == "enqueue" => waiting = true,
+            // Anything else in the conversation answers the failure: a typed message, a
+            // command, an attachment, a reply, a compaction.
             Some("user" | "assistant" | "attachment" | "system" | "queue-operation") => {
                 return None;
             }
@@ -948,6 +941,11 @@ pub fn handoff_progress(
     if !tail.ends_with('\n') {
         return Unknown;
     }
+    let rows = match provider {
+        ProviderKind::Claude => crate::completed_turn::compact_claude(tail),
+        _ => None,
+    };
+    let tail = rows.as_deref().unwrap_or(tail);
     // Both representations of one request may arrive on opposite sides
     // of real work. Only its first copy can establish prompt-only delivery.
     let mut submitted = false;
@@ -1018,6 +1016,7 @@ pub fn handoff_progress(
                     .map_or(Unknown, |t| request(&t.text)),
                 Some("assistant") if claude_usage_limit(&row) => continue,
                 Some("assistant") => progress,
+                Some("queue-operation") if row["operation"] == "enqueue" => continue,
                 Some("attachment" | "queue-operation") => Unknown,
                 _ => continue,
             },

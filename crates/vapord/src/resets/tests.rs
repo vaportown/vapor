@@ -625,7 +625,7 @@ async fn a_claim_counts_when_the_meter_that_ran_out_falls_by_five_points() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_claim_can_restore_only_the_five_hours() {
+async fn only_a_receipt_lets_the_five_hours_prove_a_weekly_claim() {
     let scene = Scene::new(1_200).await;
     let mut row = scene.state.account(&scene.id).await.unwrap();
     row.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
@@ -644,6 +644,15 @@ async fn a_claim_can_restore_only_the_five_hours() {
         .as_mut()
         .unwrap()
         .reading = Arc::new(move || (ORG.into(), after.clone()));
+    scene.state.confirm(&row, &attempt, "").await;
+    assert_eq!(scene.state.account(&scene.id).await.unwrap(), row);
+    assert!(scene.items()[0].0.contains("did nothing"));
+
+    // With "Limits reset" from Claude, either window can show the drop.
+    let attempt = Attempt {
+        confirmed_at: Some(attempt.pressed_at),
+        ..attempt
+    };
     scene.state.confirm(&row, &attempt, "").await;
     let current = scene.state.account(&scene.id).await.unwrap();
     assert_eq!(current.readiness, AccountReadiness::Ready);
@@ -771,8 +780,13 @@ fn with_five_hours(scene: &Scene, used: u16) {
 #[tokio::test(start_paused = true)]
 async fn a_weekly_reset_is_judged_by_the_week() {
     // Just before the limit, and at the last call for an offer that ends within the hour.
-    for (five_hours, week, last_call) in [(10_000, 9_900, false), (6_000, 4_000, true)] {
+    for (five_hours, week, last_call, receipt) in [
+        (10_000, 9_900, false, false),
+        (9_800, 9_700, true, true),
+        (6_000, 4_000, true, false),
+    ] {
         let scene = Scene::new(week).await;
+        scene.change(|account| account.confirms = receipt);
         if last_call {
             let ends = (DaemonState::now_secs() + HOUR) / 60 * 60;
             scene.change(|account| account.offers = vec![row(ends)]);
@@ -784,6 +798,11 @@ async fn a_weekly_reset_is_judged_by_the_week() {
             (scene.presses(), scene.items(), scene.used().await),
             (1, vec![], 0),
             "five hours {five_hours}, week {week}"
+        );
+        let login = scene.state.account(&scene.id).await.unwrap();
+        assert_eq!(
+            login.usage.unwrap().five_hour.unwrap().used,
+            BasisPoints(five_hours)
         );
     }
 }
