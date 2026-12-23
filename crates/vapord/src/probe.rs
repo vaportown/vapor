@@ -3062,6 +3062,91 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         }
     }
 
+    /// A login whose session stopped at a limit after `before` was read.
+    fn at_a_limit(provider: ProviderKind, before: UsageSnapshot, until: u64) -> AccountRecord {
+        let noted = before.observed_at_secs + 30;
+        let mut ledger = vapor_core::lease::PoolLedger::new();
+        let mut row = sample_account("a", "a", provider);
+        let id = row.id.clone();
+        row.usage = Some(before);
+        ledger.upsert_account(row);
+        ledger.note_account_limit(&id, until, noted).unwrap()
+    }
+
+    fn five_hours(used: u16, resets: u64) -> Option<QuotaWindow> {
+        Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 5 * 3_600,
+        })
+    }
+
+    fn week(used: u16, resets: u64) -> Option<QuotaWindow> {
+        Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: WEEKLY_WINDOW_SECS,
+        })
+    }
+
+    // [usage.login] After a real reset Claude says: "Limits reset. Your weekly limits start
+    // fresh. Your week still resets Dec 28 at 7:00 PM." Only the use falls.
+    #[test]
+    fn a_reset_by_hand_ends_the_pause_although_the_week_keeps_its_end() {
+        let now = 1_800_000_000;
+        let monday = now + 5 * 86_400;
+        for (used, until) in [(9_700, now + 3_000), (10_000, monday)] {
+            let before = UsageSnapshot {
+                observed_at_secs: now - 600,
+                weekly: week(used, monday),
+                ..Default::default()
+            };
+            let limited = at_a_limit(ProviderKind::Claude, before, until);
+            let fresh = UsageSnapshot {
+                observed_at_secs: now,
+                weekly: week(0, monday),
+                ..Default::default()
+            };
+            assert!(
+                session_window_renewed(&limited, &fresh, now),
+                "the week went from {used} to 0 and has room again"
+            );
+        }
+    }
+
+    // [usage.login] The reset time of an unused window moves with every reading. That says
+    // nothing about the week that ran out.
+    #[test]
+    fn an_unused_window_that_slides_along_is_no_reset() {
+        let now = 1_800_000_000;
+        let week_end = now + 3 * 86_400;
+        let read = |at: u64| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: five_hours(0, at + 5 * 3_600),
+            weekly: week(9_900, week_end),
+            ..Default::default()
+        };
+        let limited = at_a_limit(ProviderKind::Codex, read(now - 600), now + 3_000);
+        assert!(!session_window_renewed(&limited, &read(now), now));
+    }
+
+    // [usage.login] A new week doesn't bring back a session window that ran out.
+    #[test]
+    fn a_new_week_leaves_the_limit_of_five_hours_alone() {
+        let now = 1_800_000_000;
+        let (soon, week_end) = (now + 2_400, now + 3 * 86_400);
+        let read = |at, session, used, end| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: five_hours(session, soon),
+            weekly: week(used, end),
+            ..Default::default()
+        };
+        let before = read(now - 600, 9_700, 6_000, week_end);
+        let limited = at_a_limit(ProviderKind::Claude, before, soon);
+        let after = read(now, 9_800, 100, now + WEEKLY_WINDOW_SECS);
+        assert!(!session_window_renewed(&limited, &after, now));
+    }
+
     #[test]
     fn stale_codex_session_limit_clears_only_on_different_open_window() {
         let stale_codex_session_limit = |readiness: &AccountReadiness,

@@ -681,6 +681,86 @@ async fn a_confirmation_cannot_release_another_login_or_organization() {
     assert!(scene.items().is_empty());
 }
 
+/// Claude's words after a real reset: "Limits reset. Your weekly limits start fresh. Your week
+/// still resets Dec 28 at 7:00 PM." The use falls, and the end of the week stays.
+fn keep_the_end_of_the_week(scene: &Scene) {
+    let account = Arc::clone(&scene.account);
+    let end = lock(&account).resets;
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || {
+        let mut report = reading(&lock(&account));
+        report.snapshot.weekly.as_mut().unwrap().resets_at_secs = Some(end);
+        (ORG.into(), report)
+    });
+}
+
+// [usage.login] The reset worked and the login has its whole week again. Nobody has to look at
+// a page, and the new numbers are there at once.
+#[tokio::test(start_paused = true)]
+async fn a_claimed_week_that_keeps_its_end_counts() {
+    for confirms in [false, true] {
+        let scene = Scene::new(10_000).await;
+        scene.state.note_login_limit(&scene.id).await;
+        keep_the_end_of_the_week(&scene);
+        scene.change(|account| account.confirms = confirms);
+        scene.pass().await;
+        scene.rest().await;
+        let row = scene.state.account(&scene.id).await.unwrap();
+        assert_eq!(scene.presses(), 1);
+        assert_eq!(scene.items(), vec![], "the page answered: {confirms}");
+        assert_eq!(row.readiness, AccountReadiness::Ready);
+        assert!(row.usage.unwrap().weekly.is_some(), "the new week was read");
+    }
+}
+
+/// What the daemon notes when a session of the login stops at a limit.
+fn a_session_stops(state: &DaemonState, id: &AccountId) {
+    let now = DaemonState::now_secs();
+    let mut ledger = state.ledger().try_write().unwrap();
+    ledger.note_account_limit(id, now + HOUR, now).unwrap();
+}
+
+// [usage.login] Vapor claims just before the limit, and the sessions go on meanwhile. One that
+// stops during the claim gets the new week like the others.
+#[tokio::test(start_paused = true)]
+async fn a_limit_reached_during_the_claim_ends_with_it() {
+    let scene = Scene::new(9_900).await;
+    let (state, id) = (scene.state.clone(), scene.id.clone());
+    let account = Arc::clone(&scene.account);
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || {
+        if !stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            a_session_stops(&state, &id);
+        }
+        (ORG.into(), reading(&lock(&account)))
+    });
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+    let row = scene.state.account(&scene.id).await.unwrap();
+    assert_eq!(row.readiness, AccountReadiness::Ready);
+}
+
+// [usage.login] The person hears of a press that did nothing, whatever a session did meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_did_nothing_is_said_after_a_limit_too() {
+    let scene = Scene::new(9_900).await;
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let attempt = scene.attempt(&row, false).await;
+    a_session_stops(&scene.state, &scene.id);
+    scene.state.confirm(&row, &attempt, "").await;
+    let items = scene.items();
+    assert!(
+        items.iter().any(|(words, _)| words.contains("did nothing")),
+        "{items:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_claim_waiting_for_the_meter_respects_a_change_of_mind() {
     let scene = Scene::new(9_800).await;
