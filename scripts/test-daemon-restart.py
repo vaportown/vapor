@@ -36,6 +36,8 @@ while IFS= read -r line; do
     quit) exit 3 ;;
     ask) vapor ask --no-wait "Which color?" > "$HOME/ask" 2>&1; line="ask $?" ;;
     permit) vapor ask --permission "Write fixture.txt?" > "$HOME/permit" 2>&1; line="permit $?" ;;
+    wait) (vapor ask "Which tool?"; echo "exit $?") > "$HOME/wait" 2>&1 & ;;
+    list) vapor notification ls --all > "$HOME/list" 2>&1; line="list $?" ;;
     idle|working) screen=$line ;;
   esac
   say "$line"
@@ -60,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                VAPOR_DAEMON_URL=f"unix://{address}")
     command = [programs / "vapord", "--state", home / ".config/vapor/pool.json", "--probe-interval-secs", "600"]
     shown = bytearray()
-    terminal = wrapper = daemon = None
+    terminal = wrapper = daemon = own = None
 
     def send(method, path, body=None):
         """Sends the person's request and returns its connection. Nothing while no daemon runs."""
@@ -118,15 +120,25 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         answer = rf"({answer or line}) from {client}\.".encode()
         return until(line, lambda: re.search(answer, shown[before:]))[1].decode()
 
-    def decide(action):
-        """Answers the permission that a command in the session waits for, as the person would."""
-        def waiting():
-            open_ones = ask("GET", "/v2/notifications")["notifications"]
-            return [one["id"] for one in open_ones if one["title"] == "Write fixture.txt?"]
-        [request] = until("a request", waiting)
-        done = subprocess.run([programs / "vapor", "notification", "answer", request, "--action", action], env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    def person(*words):
+        """Runs a command in a terminal of the person's own."""
+        done = subprocess.run([programs / "vapor", *words], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=20)
         assert done.returncode == 0, done
+        return done.stdout
+
+    def waiting(title):
+        open_ones = ask("GET", "/v2/notifications")["notifications"]
+        return [one["id"] for one in open_ones if one["title"] == title]
+
+    def decide(title, *answer):
+        """Answers what a command waits for, as the person would."""
+        [request] = until(title, lambda: waiting(title))
+        person("notification", "answer", request, *answer)
+
+    def asked(listed):
+        """The questions in a list."""
+        return {one["title"] for one in json.loads(listed)["notifications"]}
 
     with open(home / "log", "w") as log:
         try:
@@ -145,6 +157,12 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert known["pid"] == wrapper, known
 
             for end, action, code in ((signal.SIGKILL, "allow_once", 0), (signal.SIGTERM, "reject_once", 6)):
+                # A question of the session and one of the person's own terminal wait all the while.
+                says("wait")
+                own = subprocess.Popen([programs / "vapor", "ask", "Which branch?"], env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for title in ("Which tool?", "Which branch?"):
+                    until(title, lambda: waiting(title))
                 # Neither a reading nor a request that waits for it keeps an update from going on.
                 waits = send("POST", "/v1/probe")
                 until("a reading", lambda: str(daemon.pid) in (home / "readings").read_text().split())
@@ -161,8 +179,20 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                     says(state)
                     until(state, lambda: session()["state"] == state)
                 assert says("ask", r"ask \d+") == "ask 0", (home / "ask").read_text()
-                permit = says("permit", r"permit \d+", lambda: decide(action))
+                permit = says("permit", r"permit \d+", lambda: decide("Write fixture.txt?", "--action", action))
                 assert permit == f"permit {code}", (home / "permit").read_text()
+                # Both get their answers from the next daemon.
+                for title in ("Which tool?", "Which branch?"):
+                    decide(title, "--reply", f"The answer to {title}")
+                until("the end of the wait", lambda: "exit" in (home / "wait").read_text())
+                for title, got in (("Which tool?", (home / "wait").read_text()),
+                                   ("Which branch?", own.communicate(timeout=20)[0] + f"exit {own.returncode}")):
+                    assert f"The answer to {title}" in got and got.rstrip().endswith("exit 0"), (title, got)
+                # A session reads what it asked itself, and the person reads everything.
+                assert says("list", r"list \d+") == "list 0", (home / "list").read_text()
+                its, listed = {"Which color?", "Write fixture.txt?", "Which tool?"}, asked((home / "list").read_text())
+                assert its <= listed and "Which branch?" not in listed, listed
+                assert its | {"Which branch?"} <= asked(person("notification", "ls", "--all"))
 
             # The same database never gets a second daemon.
             second = subprocess.run([*command, "--socket", home / "second.sock"], env=env,
@@ -182,8 +212,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                     os.close(terminal)  # Or the wait below never ends on a Mac, and hides what failed.
                 os.kill(wrapper, signal.SIGKILL)
                 os.waitpid(wrapper, 0)
-            if daemon:
-                daemon.kill()
-                daemon.wait()
-print("A session went on through two restarts of its daemon, a command in it got the person's answers, "
-      "and its database had one daemon at a time.")
+            for left in filter(None, (own, daemon)):
+                left.kill()
+                left.wait()
+print("A session went on through two restarts of its daemon, commands in it and beside it got the person's "
+      "answers, the session read only its own questions, and its database had one daemon at a time.")

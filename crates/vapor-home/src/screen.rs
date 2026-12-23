@@ -58,6 +58,9 @@ const LOOK: u64 = 100;
 const FOOT: [u16; 2] = [12, 6];
 /// From this height on, headings take three rows.
 const TALL: u16 = 38;
+/// Rows of the sessions that the empty rows of a small pane make way for: four of them, and
+/// the count of the others.
+const SOME: usize = 5;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
 const END_PASTE: &str = "end-paste";
@@ -149,12 +152,26 @@ struct Sessions {
 /// The sessions whose words the daemon sends.
 #[derive(Debug, Default)]
 struct Look {
-    wanted: Vec<String>,
+    wanted: InView,
     /// What this feed was asked for.
-    sent: Option<Vec<String>>,
+    sent: Option<InView>,
     /// A full refresh on the same feed may need to stop the previous look.
     reset: bool,
     due: Option<u64>,
+}
+
+/// The sessions in view, each one in one of the lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct InView {
+    /// Those whose last words are in view, too, in a tile or in the preview.
+    sessions: Vec<String>,
+    rows: Vec<String>,
+}
+
+impl InView {
+    const fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.rows.is_empty()
+    }
 }
 
 /// Words in the place of the choice line.
@@ -668,8 +685,9 @@ impl Screen {
         }
         self.frame = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
         self.frame.cols = self.cols;
-        self.foot();
+        // The highlight may move on to another tile here, and the foot is about where it stands.
         self.wall();
+        self.foot();
         self.beside();
         self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
@@ -800,15 +818,16 @@ impl Screen {
         let room = rows.saturating_sub(used);
         self.room = u16::try_from(room).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
-        if !large {
-            // Every part is as short as it can be.
-        } else if let Some(rooms) = self.closed.filter(|_| self.open.is_some()) {
+        if only.is_some() || self.first_run() {
+            // One list has the whole pane.
+        } else if let Some(rooms) = self.closed.filter(|_| large && self.open.is_some()) {
             self.rooms = rooms;
         } else {
             // Without the prompt, its choice, and the empty rows above and under them.
             let all = rows.saturating_sub(3 + own.max(1));
-            self.share(all, (head.len() - own + board.len()).saturating_sub(2));
-            self.closed = Some(self.rooms);
+            let more = (head.len() - own + board.len()).saturating_sub(2);
+            self.share(all, more, large);
+            self.closed = large.then_some(self.rooms);
         }
         let parts = match only {
             None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
@@ -902,13 +921,16 @@ impl Screen {
         }
     }
 
-    /// Gives the closed parts of a large pane the rows that their short forms leave free. Each
-    /// hears about those that its heading and the empty row above don't take.
+    /// Gives the closed parts the rows that their short forms leave free. Each hears about
+    /// those that its heading and the empty row above don't take.
     ///
-    /// The queue has a fifth of the pane, and what the others don't take. They never get rows
-    /// from it or lose some to it, so nothing moves when a request comes. `more` rows of the
-    /// prompt come out of what the queue has.
-    fn share(&mut self, all: usize, more: usize) {
+    /// In a large pane the queue has a fifth of the rows, and what the others don't take. They
+    /// never get rows from it or lose some to it, so nothing moves when a request comes. `more`
+    /// rows of the prompt come out of what the queue has.
+    ///
+    /// A small pane has nothing to set aside. There the prompt and the queue take what they
+    /// need, the others stay short, and the list of the sessions gets the rest.
+    fn share(&mut self, all: usize, more: usize, large: bool) {
         const REST: [Which; 4] = [Which::Sessions, Which::Missions, Which::Setup, Which::Usage];
         let tall = self.rows >= TALL;
         // The rows of a part, and those above its own.
@@ -923,17 +945,30 @@ impl Screen {
         };
         let room = |rows: usize| u16::try_from(rows).ok();
         let (first, above) = rows(self, Which::Queue);
-        let kept = (all / 5).max(7).max(first);
         let short = REST.map(|which| rows(self, which));
         let least: usize = short.iter().map(|(rows, _)| rows).sum();
-        let Some(mut spare) = all.checked_sub(kept + least) else {
+        let kept = match large {
+            true => (all / 5).max(7).max(first),
+            false => first + more,
+        };
+        // A few sessions matter more than the empty rows between the parts of a small pane.
+        let parts = short.iter().filter(|(rows, _)| *rows > 0).count();
+        let gaps = match large || !tall || self.columns.main.cols <= 50 {
+            true => 0,
+            false => parts,
+        };
+        let Some(free) = (all + gaps).checked_sub(kept + least) else {
             return;
         };
+        let mut spare = free.saturating_sub(gaps).max(free.min(SOME));
         for (which, (short, above)) in REST.into_iter().zip(short) {
             if short > 0 {
                 let had = short + spare;
                 self.rooms[which as usize] = room(had - above);
                 spare = had.saturating_sub(rows(self, which).0);
+            }
+            if !large {
+                return;
             }
         }
         let queue = (kept + spare).saturating_sub(more).max(first);
@@ -1127,12 +1162,19 @@ impl Screen {
         let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
         let places = self.tiles.wall.places.iter();
         let tall = places.filter(|p| p.is_tall() && p.top < end && p.top + p.rows > start);
-        let mut wanted: Vec<_> = tall.map(|p| p.key.clone()).collect();
+        let mut sessions: Vec<_> = tall.map(|p| p.key.clone()).collect();
         if let Some((which, key)) = &self.side.shown {
-            wanted.extend(self.parts[*which as usize].looks_at(key, &self.home));
+            sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
         }
-        wanted.sort_unstable();
-        wanted.dedup();
+        sessions.sort_unstable();
+        sessions.dedup();
+        let rows = self.frame.rows.iter();
+        let rows = rows.filter(|row| row.which == Which::Sessions && row.region == Region::Main);
+        let mut rows: Vec<_> = rows.map(|row| row.key.clone()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.retain(|id| self.home.session(id).is_some() && !sessions.contains(id));
+        let wanted = InView { sessions, rows };
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
@@ -1152,14 +1194,15 @@ impl Screen {
         if self.look.due.take_if(|due| self.ms >= *due).is_none() {
             return;
         }
-        let sessions = self.look.wanted.clone();
-        self.look.sent = Some(sessions.clone());
+        let look = self.look.wanted.clone();
+        self.look.sent = Some(look.clone());
         self.look.reset = false;
+        let InView { sessions, rows } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
-        self.home.live.retain(|now| sessions.contains(&now.id));
+        let seen = |id: &String| sessions.contains(id) || rows.contains(id);
+        self.home.live.retain(|now| seen(&now.id));
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
-        let rows = Vec::new();
         let look = HomeRequest::Look { sessions, rows };
         self.effects.push(Effect::Ask(self.asked_so_far, look));
     }
@@ -1712,7 +1755,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
-                self.look.reset |= self.look.sent.take().is_some_and(|ids| !ids.is_empty());
+                self.look.reset |= self.look.sent.take().is_some_and(|look| !look.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {

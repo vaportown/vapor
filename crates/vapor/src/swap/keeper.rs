@@ -305,7 +305,7 @@ impl LivePty {
         }
         // Never miss a brief working frame between timed editor checks.
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
-        let working = self.native_activity() == SessionActivity::Working
+        let working = self.turn_activity() == SessionActivity::Working
             || (complete && at_work(view.classification));
         let typed = pending.pasted_on.is_some();
         if (typed || kind == Kind::Own)
@@ -348,7 +348,7 @@ impl LivePty {
             || !complete
             || !self.output_current()
             || self.reserved()
-            || self.native_activity() != SessionActivity::Idle
+            || self.turn_activity() != SessionActivity::Idle
             || view.person_question()
             || view.approval.is_some()
             || view.folder_question.is_some()
