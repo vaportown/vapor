@@ -3670,7 +3670,6 @@ exit 3
     }
 
     /// Whoever asked for a pass got the old numbers of every login while one didn't answer.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_login_that_never_answers_cannot_hold_the_pass() {
         let home = tempfile::tempdir().unwrap();
