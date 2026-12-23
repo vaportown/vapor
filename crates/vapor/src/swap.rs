@@ -3798,13 +3798,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let exit_code = loop {
             self.observe_limit(&active, &mut failures, park.is_some());
             let mut client_reported = false;
-            if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
-                active.redraw_restore = None;
+            if active.regains(self.size.get()) {
                 approver.withdraw_offer();
-                active.resize(self.size.get());
                 view = ScreenView::read(&active);
             }
-            let draws_again = self.look_again(&mut active, &view, &router, |client| {
+            let draws_again = self.look_again(&mut active, &view, Some(&router), |client| {
                 let parked = parked_transcript_failure.as_ref();
                 (client.provider == ProviderKind::Claude && failures.child_pid.is_some())
                     .then(|| failures.read_fresh_usage_limit(client.last_change))
@@ -6684,7 +6682,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn admit_replacement(
         &self,
         rep: &mut LivePty,
-        wanted: impl FnMut() -> bool,
+        mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
         let answerer = self.folder_answerer(asks, rep, Instant::now());
@@ -6693,7 +6691,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.admission_timeout,
             &self.approval_control,
             answerer,
-            wanted,
+            |rep, view| {
+                rep.regains(self.size.get());
+                self.look_again(rep, view, None, |_| None);
+                wanted()
+            },
         )
     }
 
@@ -15971,7 +15973,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(result, AdmissionResult::Limited(_)));
 
@@ -15983,7 +15985,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
     }
@@ -16015,7 +16017,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         client.join().unwrap();
         assert!(matches!(result, AdmissionResult::Admitted));
@@ -16030,7 +16032,7 @@ mod tests {
             Duration::from_millis(200),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert_eq!(written.text(), "\x1b");
@@ -16123,7 +16125,7 @@ mod tests {
                     Duration::from_secs(1),
                     &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
-                    || true,
+                    |_, _| true,
                 );
                 assert_eq!(
                     matches!(result, AdmissionResult::Admitted),
@@ -19306,7 +19308,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 Duration::from_secs(1),
                 &SessionApproval::new(true),
                 FolderAnswerer::finished(Instant::now()),
-                || true,
+                |_, _| true,
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);

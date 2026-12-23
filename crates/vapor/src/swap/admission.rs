@@ -64,15 +64,15 @@ impl StartQuestion {
 }
 
 /// Waits for a replacement client to reach an empty prompt, for `timeout` from its first
-/// words and as long as it is `wanted`. It is not attached to the host terminal yet, so
-/// nothing but this loop can answer its capability query or the folder question it asks at
-/// launch.
+/// words and as long as it is `wanted`, which sees the client at each turn. It is not attached
+/// to the host terminal yet, so nothing but this loop can answer its capability query or the
+/// folder question it asks at launch.
 pub(super) fn wait_for_replacement_admission(
     rep: &mut LivePty,
     timeout: Duration,
     gate: &SessionApproval,
     mut answerer: FolderAnswerer,
-    mut wanted: impl FnMut() -> bool,
+    mut wanted: impl FnMut(&mut LivePty, &ScreenView) -> bool,
 ) -> AdmissionResult {
     let begun = Instant::now();
     let mut looked_up = Duration::ZERO;
@@ -88,7 +88,7 @@ pub(super) fn wait_for_replacement_admission(
     let mut last_recap_escape: Option<Instant> = None;
 
     loop {
-        if !wanted() {
+        if !wanted(rep, &view) {
             return AdmissionResult::Unwanted;
         }
         let now = Instant::now();
