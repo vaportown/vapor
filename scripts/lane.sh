@@ -157,9 +157,10 @@ case "$1" in
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
     complete
     step tests-daemon cargo test "${which[@]}" --no-fail-fast || failed=1
-    # The one that is skipped needs Rex.
+    # Those that are skipped need Rex or a real login.
     long tests-long-daemon cargo test "${which[@]}" --no-fail-fast --lib --test daemon_api -- \
-      --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server || failed=1
+      --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
+      --skip missions::desk::tests::a_real_client_takes_a_turn || failed=1
     exit "$failed" ;;
   test-client)
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0

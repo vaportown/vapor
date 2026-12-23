@@ -32,7 +32,7 @@ use vapor_home::view::{Code, Key, Which};
 use vapor_proto::home::{Client, Home, LoginState, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|quiet|low|queue|first-run|sign-in|no-rex|summaries|key]
+     [--state busy|many|rough|morning|quiet|low|queue|first-run|sign-in|no-rex|summaries|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
@@ -135,6 +135,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("busy", "busy", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("many", "many", "", "", ""),
+        ("morning", "morning", "", "", ""),
         ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("first-run", "first-run", "", "", ""),
@@ -250,6 +251,7 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
+            "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
