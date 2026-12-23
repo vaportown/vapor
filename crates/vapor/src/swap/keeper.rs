@@ -491,8 +491,7 @@ impl LivePty {
         pending.shown = echo.then(|| pending.shown.unwrap_or(now));
         if let Some(since) = pending.shown {
             // The ten minutes are for text that is gone without a trace.
-            pending.expires = now + DEADLINE;
-            if now - since >= config.pace.text_waits {
+            if now - since >= config.pace.text_waits * 100_000 {
                 self.blocked_handoff = Some(BlockedHandoff {
                     since: Instant::now(),
                     kind: AttentionKind::Error,

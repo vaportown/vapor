@@ -229,7 +229,9 @@ impl AutoFollowup {
     pub(crate) fn text_waits(&self, now: Instant) -> bool {
         (self.typed.as_ref())
             .and_then(|typed| typed.since)
-            .is_some_and(|since| now.saturating_duration_since(since) >= self.pace.text_waits)
+            .is_some_and(|since| {
+                now.saturating_duration_since(since) >= self.pace.text_waits * 100_000
+            })
     }
 
     /// Whether no review, retry, recap, or typed follow-up is under way.
@@ -623,7 +625,7 @@ impl AutoFollowup {
                     // Once all of the words stand in the editor, no time is over.
                     if !still_valid
                         || !seen.clear_to_submit
-                        || seen.now >= paste.shown_by && !(pasted && (stands || !screen_settled))
+                        || seen.now >= paste.shown_by
                         || !pasted && screen_settled && !seen.at_empty_prompt
                     {
                         self.withheld();
@@ -666,7 +668,7 @@ impl AutoFollowup {
                         until: Some(seen.now + self.pace.answer_grace),
                         sent_ms: seen.now_ms,
                         check_at: seen.now + self.pace.enter_delay,
-                        again: seen.now + enter_pause(paste.enters),
+                        again: seen.now + enter_pause(paste.enters) * 100_000,
                     };
                     paste.enters += 1;
                     return FollowupAction::Enter;
