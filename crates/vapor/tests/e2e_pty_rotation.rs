@@ -7899,14 +7899,16 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Vec<PoolEvent>,
         Vec<(String, Option<String>)>,
     ) {
-        run_claude_pool_and_report(config, harnesses, |_| {})
+        run_claude_pool_and_report(config, harnesses, None, |_| {})
     }
 
-    /// The same, with what the session reports about its limits.
+    /// The same, with what the session reports about its limits. The last login can join once a
+    /// file exists.
     #[allow(clippy::type_complexity)]
     fn run_claude_pool_and_report(
         config: RunnerConfig,
         harnesses: &[(&str, &Path, &Path)],
+        joins: Option<PathBuf>,
         report: impl Fn(vapor_proto::LimitProgress) + Send + Sync + 'static,
     ) -> (
         Result<vapor::SessionOutcome, String>,
@@ -7916,6 +7918,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     ) {
         let store = LocalPoolStore::in_memory();
         let mut scripts = Vec::new();
+        let mut late = None;
         for (id, cfg, script) in harnesses {
             let mut account = make_claude_account(id, &format!("Account {id}"), cfg);
             if id.starts_with("codex") {
@@ -7923,14 +7926,24 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             } else if id.starts_with("antigravity") {
                 account.provider = ProviderKind::Antigravity;
             }
-            store.upsert_account(account).unwrap();
             scripts.push((id.to_string(), script.to_string_lossy().into_owned()));
+            if joins.is_some() && scripts.len() == harnesses.len() {
+                account.usage = Some(claude_reading(0, 10, 10));
+                late = Some(account);
+            } else {
+                store.upsert_account(account).unwrap();
+            }
         }
+        let pool = ChangingPool {
+            store,
+            when: joins.unwrap_or_default(),
+            then: Mutex::new(late),
+        };
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
         let (events, sink) = event_log();
         let host_out = SharedBuf::default();
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = scripts
                     .iter()
@@ -12531,7 +12544,8 @@ perl -0777 -e '
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
-        /// What Antigravity does when its login comes first, until it reaches a limit of its own.
+        /// What Antigravity does until it reaches a limit of its own. The next login only joins
+        /// once this client runs, because it would come first.
         between: Option<&'a str>,
         /// The next login.
         next: &'a str,
@@ -12638,9 +12652,12 @@ exit 8
             if self.refused {
                 pool.push(("claude:c", c.as_path(), last));
             }
-            let script = dir.join("between");
+            let (script, began) = (dir.join("between"), dir.join("began"));
             if let Some(does) = self.between {
-                write_executable_script(&script, &format!("#!/bin/sh\n{WATCHDOG}\n{does}"));
+                write_executable_script(
+                    &script,
+                    &format!("#!/bin/sh\n{WATCHDOG}\n: > '{}'\n{does}", began.display()),
+                );
                 pool.insert(
                     1,
                     ("antigravity:a", antigravity.as_path(), script.as_path()),
@@ -12648,8 +12665,9 @@ exit 8
             }
             let ended = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&ended);
+            let joins = self.between.map(|_| began);
             let (result, output, events, _) =
-                run_claude_pool_and_report(config, &pool, move |facts| {
+                run_claude_pool_and_report(config, &pool, joins, move |facts| {
                     seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
                 });
             let outcome = result.unwrap();
