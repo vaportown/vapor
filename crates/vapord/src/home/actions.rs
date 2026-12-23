@@ -550,6 +550,7 @@ async fn launch(
     instead: Option<String>,
     program: String,
 ) -> Result<(), No> {
+    use super::needs::lost;
     let started = Started::of(task).map(|started| started.family.client());
     let client = match (started, task.provider) {
         (Some(Client::OpenCode), _) => "opencode",
@@ -594,15 +595,23 @@ async fn launch(
     };
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
-        Ok(Opened::Pane { group, block }) if task.rex_block.is_none() => {
-            task.rex_session.clone_from(group);
-            task.rex_block = Some(block.clone());
+        Ok(Opened::Pane { group, block }) => {
+            task.facets.remove(lost::RETRY);
+            if task.rex_block.is_none() {
+                task.rex_session.clone_from(group);
+                task.rex_block = Some(block.clone());
+            }
         }
-        Ok(_) => {}
-        Err(_) => {
+        Ok(Opened::Unsure) => {}
+        Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
             task.headline = "Rex didn't open a pane.".into();
+            if lost::refused(task, &no.1) {
+                // The same key may be tried again because Rex definitely opened nothing.
+                task.facets.remove(OPENING);
+            }
         }
+        Err(_) => {}
     };
     state.change_session(&task.id, change).await;
     if opened.is_ok() {
@@ -828,6 +837,14 @@ async fn reopen_inner(
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
+        use super::needs::lost;
+        // Check before asking a shell to leave its pane.
+        if let Some(task) = state.get_task(&id)
+            && ended(&task).is_some()
+            && successor(&state, &task).is_none()
+        {
+            lost::folder(&state, &task.cwd)?;
+        }
         let old = leaves(&state, &id).await;
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
@@ -845,14 +862,17 @@ async fn reopen_inner(
                 "The session changed. Open it again from Closed.",
             ));
         }
+        lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
         let program = session_program(&state).await?;
+        let mut next = task.clone();
+        DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
         let run = state.saved_run(&task).await;
-        let mut next = task.clone();
         let checkpoint = run.as_ref().map(|run| run.options.clone());
         recover_limits(&state, &mut next, checkpoint).await?;
         open_again(&mut next, &key, prompt);
+        lost::remember(&task, &mut next);
         let task = state.save_opening(task, next).await.map_err(|_| {
             No::new(
                 Refusal::Failed,

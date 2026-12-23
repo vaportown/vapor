@@ -18,10 +18,18 @@
   const around = (button) => {
     let el = button;
     while (el !== settings && !/\b(Expires|use by)\b/.test(words(el))) el = el.parentElement;
-    return words(el).slice(0, 500);
+    const text = words(el), label = words(button);
+    if (text.length > 500 || !text.endsWith(label)) return ''; // Never cut off a price.
+    // A clipped span can run into the label without a space in innerText.
+    const tail = button.lastElementChild && words(button.lastElementChild);
+    if (tail && label === 'Reset for free' + tail) {
+      return text.slice(0, -tail.length) + ' ' + tail;
+    }
+    return text;
   };
+  // Rust checks the entire row, including any words after "free".
   const buttons = settings ? [...settings.querySelectorAll('button')].filter((el) =>
-    shown(el) && !el.matches(':disabled, [aria-disabled="true"]') && words(el) === 'Reset for free') : [];
+    shown(el) && !el.matches(':disabled, [aria-disabled="true"]') && words(el).startsWith('Reset for free')) : [];
   if (row) {
     const button = location.origin === 'https://claude.ai' && buttons.find((el) => around(el) === row);
     if (button) button.click();
@@ -32,7 +40,7 @@
     title: document.title,
     loaded: Boolean((document.body?.innerText || '').trim()),
     text: settings ? words(settings).slice(0, 8000) : '',
-    rows: buttons.map(around),
+    rows: buttons.map(around).filter(Boolean),
     dialogs: dialogs.filter((el) => !settings || !(el.contains(settings) || settings.contains(el)))
       .map((el) => words(el).slice(0, 500)),
   });

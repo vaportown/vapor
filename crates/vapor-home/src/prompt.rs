@@ -415,6 +415,25 @@ impl Prompt {
         }
     }
 
+    fn insert_paste(&mut self, text: &str, home: &Home, cx: &Cx, whole: bool) -> Did {
+        self.hush(cx);
+        self.started = None;
+        if let Under::Folders(folders, _) = &mut self.under {
+            folders.paste(text);
+            return Did::Done;
+        }
+        // A name at the edge of a fragment may be in the middle of the paste.
+        if !whole {
+            let fits = self.field.paste(text);
+            return self.pasted(&[], fits, home);
+        }
+        let (before, after) = self.field.text().split_at(self.field.at());
+        let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
+        let (names, rest) = names::split(text, home, start, end);
+        let fits = self.field.paste(rest);
+        self.pasted(&names, fits, home)
+    }
+
     /// Text came in one piece, with these names at its ends.
     fn pasted(&mut self, names: &[Word], fits: bool, home: &Home) -> Did {
         self.detach_empty_request();
@@ -753,17 +772,11 @@ impl Part for Prompt {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
-        self.hush(cx);
-        self.started = None;
-        if let Under::Folders(folders, _) = &mut self.under {
-            folders.paste(text);
-            return Did::Done;
-        }
-        let (before, after) = self.field.text().split_at(self.field.at());
-        let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
-        let (names, rest) = names::split(text, home, start, end);
-        let fits = self.field.paste(rest);
-        self.pasted(&names, fits, home)
+        self.insert_paste(text, home, cx, true)
+    }
+
+    fn paste_fragment(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        self.insert_paste(text, home, cx, false)
     }
 
     fn edited(&mut self, text: String, home: &Home, _cx: &Cx) -> Did {
