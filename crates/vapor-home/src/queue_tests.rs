@@ -267,8 +267,7 @@ fn one_item_is_open_and_the_others_have_a_row_each() {
 
     // Without the list, the rows follow the highlight.
     press(&mut queue, &home, &[Code::Down]);
-    let end = "\
- ? Add rate limits · Which store should hold the counters? |Cdx · 4m
+    let end = " ? Add rate limits · Which store should hold the counters? |Cdx · 4m
  ? Name the new page · What should the page be called? |Cdx · 4m
 >? Compare two libraries |Cdx · 4m
    Signed out. Sign in to continue.  [Open]   Later";
