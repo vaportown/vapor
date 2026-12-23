@@ -318,8 +318,19 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 15, false),
     ];
     // For the README: the list beside a request, narrow enough that people can read it there.
-    let readme = [("readme", "nine", "", "", "")];
-    let page_wide = [(150, 50, false), (150, 50, true)];
+    let readme = [
+        ("readme", "nine", "", "", ""),
+        ("readme-session", "nine", "", "down down down down down", ""),
+        ("readme-pointed", "nine", "", "", "Draft the 2.4"),
+    ];
+    let page_wide = [
+        (150, 50, false),
+        (150, 50, true),
+        (150, 60, false),
+        (132, 56, false),
+        (120, 50, false),
+        (120, 60, false),
+    ];
     // The prompt at the widths of a pane in Rex.
     let prompt = [
         ("prompt", "prompt", "", "", ""),
