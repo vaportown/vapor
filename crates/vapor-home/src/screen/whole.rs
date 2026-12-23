@@ -990,6 +990,23 @@ fn a_few_sessions_stay_in_view_in_every_low_pane() {
     }
 }
 
+// [screen.rows] [missions.list]
+#[test]
+fn a_mission_has_a_row_where_headings_just_got_tall() {
+    for (cols, logins) in [(60, 3), (104, 3), (80, 8)] {
+        for rows in 38..=50 {
+            let mut home = sample::busy();
+            home.needs.truncate(2);
+            home.sessions.truncate(5);
+            home.missions.truncate(1);
+            home.usage.logins.truncate(logins);
+            let mut screen = opened(home, true, cols, rows);
+            let shown = filled(screen.frame()).any(|row| row.key == "m0");
+            assert!(shown, "{cols}x{rows}\n{}", text(&mut screen));
+        }
+    }
+}
+
 // [screen.wide]
 #[test]
 fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
