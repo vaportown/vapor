@@ -116,12 +116,15 @@ fn marked(marks: &Marks, layout: &Layout) -> Option<String> {
 async fn find(state: &DaemonState) -> Result<Option<String>, No> {
     let link = state.rex_link();
     let now = layout(state).unwrap_or_default();
-    let (open, marked) = {
+    let (running, marked) = {
         let known = link.now();
         (known.screen.clone(), marked(&known.marks, &now))
     };
-    if open.as_ref().is_some_and(|block| now.pane(block).is_some()) {
-        return Ok(open);
+    if running
+        .as_ref()
+        .is_some_and(|block| now.pane(block).is_some())
+    {
+        return Ok(running);
     }
     let Some(block) = marked else {
         return Ok(None);

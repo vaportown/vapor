@@ -1,27 +1,37 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A key in Rex that goes to Vapor's screen from every group. It belongs in the person's own
-//! settings for Rex, where Vapor writes only after a yes.
+//! What the person's own settings for Rex do for Vapor: Remote Control lets it switch groups,
+//! and a key goes to its screen from every group. Vapor writes there only after a yes.
 
 use super::find_rex_binary;
+use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+const CONTROL: &str = include_str!("control.lua");
 /// It needs no Remote Control, because here Rex's app itself asks to switch groups.
-const LINES: &str = include_str!("key.lua");
+const KEY: &str = include_str!("key.lua");
 /// Rex has the key when its settings name the file that the daemon keeps for it.
 const MARK: &str = "/vapor/rex-screen";
 /// Rex's own way back works in every group, and nobody has to set it up.
 const BACK: &str =
     "Option+Command+[ goes back to the pane you came from. Rex has that key already.";
 
+/// Whether Rex's app on this computer lets Vapor switch groups. `None` means that no app
+/// answered.
+pub(crate) fn remote_control() -> Option<bool> {
+    let answer = ask(&find_rex_binary()?, &["do", "-e", CONTROL]).ok()?;
+    let answer: Value = serde_json::from_str(&answer).ok()?;
+    answer["remote_control"].as_bool()
+}
+
 /// `vapor rex key`: the lines go to standard output, so that a person can append them to the
 /// file.
-pub(crate) fn print() -> Result<(), String> {
-    print!("{}", lines(&program()?));
+pub(crate) fn print_key() -> Result<(), String> {
+    print!("{}", key(&program()?));
     eprintln!(
         "\nAdd these lines to Rex's settings file, ~/.config/rex/init.lua. Then run \
          `rex config reload`.\n{BACK}"
@@ -29,19 +39,25 @@ pub(crate) fn print() -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn has_key() -> bool {
+    let file = find_rex_binary().and_then(|rex| settings(&rex).ok());
+    let text = file.and_then(|file| fs::read(file).ok());
+    text.is_some_and(|text| String::from_utf8_lossy(&text).contains(MARK))
+}
+
 /// Adds the key to Rex's settings. The person said yes to that.
-pub(crate) fn add() -> Result<(), String> {
+pub(crate) fn add_key() -> Result<(), String> {
     let rex = find_rex_binary().ok_or("Rex isn't installed.")?;
     let file = settings(&rex)?;
-    append(&file, &lines(&program()?), || {
+    append(&file, &key(&program()?), || {
         ask(&rex, &["config", "check"])?;
         ask(&rex, &["config", "reload"]).map(drop)
     })
 }
 
-fn lines(vapor: &Path) -> String {
-    let path = serde_json::Value::from(vapor.to_string_lossy());
-    LINES.replace("\"VAPOR\"", &path.to_string())
+fn key(vapor: &Path) -> String {
+    let path = Value::from(vapor.to_string_lossy());
+    KEY.replace("\"VAPOR\"", &path.to_string())
 }
 
 /// The path that stays the same when Vapor is updated.
@@ -108,7 +124,7 @@ fn ask(rex: &Path, words: &[&str]) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let why = String::from_utf8_lossy(&out.stderr);
-    Err(format!("Rex refused its settings: {}", why.trim()))
+    Err(format!("Rex refused: {}", why.trim()))
 }
 
 #[cfg(test)]
@@ -117,7 +133,7 @@ mod tests {
 
     #[test]
     fn the_lines_name_the_program_and_the_file_that_the_daemon_keeps() {
-        let lines = lines(Path::new("/Users/a \"b\"/bin/vapor"));
+        let lines = key(Path::new("/Users/a \"b\"/bin/vapor"));
         assert!(lines.contains(r#"rex.exec{ "/Users/a \"b\"/bin/vapor", "rex", "open" }"#));
         assert!(lines.contains(MARK) && !lines.contains("VAPOR"), "{lines}");
         assert!(lines.contains("rex.bind(\"cmd+j\", \"vapor\")"));

@@ -130,9 +130,9 @@ local run = {}
 -- The app in which the person uses Vapor's screen. Without one, each app on this computer: one
 -- on another device would change a screen that nobody here is looking at.
 local function apps(from)
-  if owner_of[from] then return { owner_of[from] } end
   local listed, here = rex.call("client.list", { kinds = { "app" } }), {}
   for _, app in ipairs(listed and listed.clients or {}) do
+    if app.client_id == owner_of[from] then return { app.client_id } end
     if app.principal and app.principal.transport == "unix" and app.connection_state ~= "lost" then
       here[#here + 1] = app.client_id
     end
@@ -183,6 +183,13 @@ function run.group(ask)
   return made and { group = made.session_id }, why
 end
 
+-- This connection owns each pane that it makes. The app sets the size of a pane only when it
+-- owns it, or when nobody does.
+local function opened(group, made)
+  rex.call("session.disown_block", { session_id = group, block_ids = made.block_ids })
+  return { group = group, block = made.block_ids[1] }
+end
+
 function run.open(ask)
   local layout = { block = {
     flavor = "com.superlogical.terminal.shell",
@@ -202,14 +209,15 @@ function run.open(ask)
     })
     if made then
       rex.call("block.close", { session_id = old.group, block_id = old.block })
-      return { group = old.group, block = made.block_ids[1] }
+      return opened(old.group, made)
     end
   end
   local made, why = rex.call("session.new_window", {
     session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
     idempotency_key = ask.key,
   })
-  return made and { group = ask.group, block = made.block_ids[1] }, why
+  if not made then return nil, why end
+  return opened(ask.group, made)
 end
 
 function run.close(ask)
