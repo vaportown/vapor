@@ -124,6 +124,7 @@ impl Session {
             at,
             size: PANE,
             answering: self.approver.answering(at),
+            keys: self.router.input_generation(),
             input: self.router.selection().generation,
             typing: self.typing,
             person: &self.router.input,
@@ -407,6 +408,47 @@ fn a_click_during_a_look_goes_nowhere() {
         session.router.forward(click.as_bytes());
         assert_eq!(session.keys(), format!("{click}{click}"));
     }
+}
+
+// The person moves the pointer over the pane on the way to Vapor's own screen.
+#[test]
+fn a_pointer_that_crosses_the_pane_takes_no_answer_away() {
+    for recorded in &RECORDED {
+        let mut session = Session::new(recorded, ApprovalMode::Off);
+        session.waits(20);
+        session.redraws(recorded.large, LARGE);
+        session.redraws(recorded.small, SMALL);
+        let offered = session.offered();
+        assert!(offered.is_some());
+        session.router.forward(b"\x1b[<35;10;5M");
+        session.waits(3_000);
+        assert_eq!(session.size(), SMALL, "one look is enough");
+        assert_eq!(session.offered(), offered);
+    }
+}
+
+// A key can end the look before the client has read its size. It finds the one that it had.
+#[test]
+fn a_client_that_missed_the_look_draws_again() {
+    let [recorded, ..] = &RECORDED;
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    session.waits(20);
+    assert_eq!(session.size(), LARGE);
+    session.typing = true;
+    session.waits(20);
+    assert_eq!(session.size(), SMALL);
+    assert!(ScreenView::read(&session.pty).approval.is_none());
+    session.waits(2_100);
+    assert_eq!(
+        session.size(),
+        (SMALL.0 - 1, SMALL.1),
+        "a size that is new to it"
+    );
+    assert!(session.pty.redraw_restore.take().is_some());
+    session.pty.resize(PANE);
+    session.draws(recorded.small);
+    session.waits(40);
+    assert!(ScreenView::read(&session.pty).approval.is_some());
 }
 
 #[test]
