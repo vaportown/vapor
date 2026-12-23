@@ -360,8 +360,8 @@ report_daemon() {
     running="$(printf '%s\n' "$health" | LC_ALL=C sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || return 0
     [ "$running" != "${version#v}" ] && valid_version "$running" || return 0
     log ""
-    log "Vapor's daemon runs ${running}. It restarts into ${version#v} by itself once its work"
-    log "is done. To restart it sooner, run \`vapor daemon restart\`."
+    log "Vapor's daemon runs ${running}. ${version#v} takes its place by itself, and your sessions"
+    log "go on."
 }
 
 # Says one thing to do next. With --open, Vapor opens by itself.

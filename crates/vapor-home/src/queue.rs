@@ -842,7 +842,9 @@ impl Part for Queue {
         }
         lines.extend(answers);
         let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
-        let record = tiles::record(&before, cx.width + INDENT, left);
+        let recent = need.session.as_ref().and_then(|id| home.recent(id));
+        let more = recent.is_some_and(|recent| recent.more);
+        let record = tiles::record(&before, cx.width + INDENT, left, more);
         if !record.is_empty() {
             lines.push(Line::blank());
             lines.extend(record);
