@@ -192,10 +192,9 @@ def judged(home):
     tests_judged(home, "claude", "codex")
 
 
-# Not in the list until 0.8.2, because it fails and should: Vapor leaves this menu to the person, although its hook said yes.
-# @journey("approvals.judge", "approvals.person", limit=150, new=True)
+@journey("approvals.judge", "approvals.person", limit=150, new=True)
 def judged_antigravity(home):
-    """The same in Antigravity, which shows its menu also after a yes of Vapor's hook. So Vapor presses the key, too."""
+    """The same in Antigravity. Its menu comes whatever a hook says, so Vapor reads it and presses the key."""
     tests_judged(home, "agy")
 
 
