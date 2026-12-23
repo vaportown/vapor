@@ -6,7 +6,7 @@
 use super::{No, Reply};
 use crate::events_v2::record_harness_changed;
 use crate::http::DEFAULT_HOLD_REASON;
-use crate::rex_link::{self, NewPane, Opened, OurGroup};
+use crate::rex_link::{self, Closes, NewPane, Opened, OurGroup};
 use crate::state::{DaemonState, PROBE_REPLY_WAIT, RemoveAccountStateError};
 use crate::tokens::Writer;
 use std::io;
@@ -141,6 +141,7 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
             folder: state.effective_home_dir().to_string_lossy().into_owned(),
             command: state.rex_client().vapor_command(&command),
             instead: None,
+            closes: Closes::AfterSuccess,
         };
         let opened = rex_link::open(&state, pane).await?;
         drop(turn);
@@ -270,6 +271,7 @@ mod tests {
             let asked = rex.lock().unwrap().clone();
             let open = asked.iter().find(|ask| ask["run"] == "open").unwrap();
             assert_eq!(open["title"], title);
+            assert_eq!(open["closes"], "after_success");
             let command: Vec<_> = open["command"].as_array().unwrap().iter().collect();
             assert_eq!(command[command.len() - 3..], ["harness", "login", login]);
             // The command refuses to run inside a session.

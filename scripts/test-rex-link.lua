@@ -136,3 +136,20 @@ assert(close("gone").no and not rex_2.did("block.close"), "it closed a pane that
 assert(not close("runs").done.stays and rex_2.did("block.close").block_id == "runs")
 assert(not close("over").done.stays and rex_2.did("block.close").block_id == "over")
 rex_2.stop()
+
+local rex_3 = start({})
+-- Rex closes a pane whose program has ended, unless the program failed quickly.
+local function stays(closes, code)
+  rex_3.ask({ run = "open", group = "g", closes = closes })
+  local exit = rex_3.did("session.new_window").layout.block.options.exit
+  local ran = 600000
+  return not exit.on_completion or code ~= 0 and ran <= (exit.quick_exit_threshold_ms or 250)
+end
+assert(not stays("after_success", 0), "nobody needs the tab of a finished sign-in")
+assert(stays("after_success", 1), "nobody can read why the sign-in failed")
+assert(stays("never", 0) and stays("never", 1) and not stays("always", 1))
+-- After a restart, Rex has a shell in that tab.
+rex_3.panes["new tab"] = shell("$ git commit ")
+local left = rex_3.ask({ run = "close", group = "g", block = "new tab" })
+assert(left.done.stays and not rex_3.did("block.close"), "somebody is typing in the tab of the sign-in")
+rex_3.stop()
