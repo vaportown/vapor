@@ -905,7 +905,7 @@ async fn display_pending(
 
 async fn redact(state: &DaemonState, text: &mut String) -> bool {
     match state
-        .checked_name_text(history::scrub(&std::mem::take(text)))
+        .checked_name_text(history::scrub(&vapor_core::secrets::redact_secrets(text)))
         .await
     {
         Ok(clean) => {

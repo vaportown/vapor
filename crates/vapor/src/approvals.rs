@@ -1812,22 +1812,28 @@ impl Pending {
                 return None;
             }
             readings::Decision::Review(branch) => {
-                let tail = redact_secrets(&screen_tail());
-                let task = facts.task.as_deref().map(redact_secrets);
                 let prompt = judge_prompt_with_branch(
                     &ApprovalContext {
                         client: record.provider.as_str(),
                         kind: record.kind,
-                        request: &record.summary,
-                        client_reason: record.client_reason.as_deref(),
+                        request: &self.request.summary,
+                        client_reason: self.request.reason.as_deref(),
                         cwd: &facts.cwd,
-                        task: task.as_deref(),
-                        screen_tail: &tail,
+                        task: facts.task.as_deref(),
+                        screen_tail: &screen_tail(),
                     },
                     branch.as_deref(),
                 );
-                self.phase = Phase::Judging;
-                return Some((record.approval_id.clone(), prompt));
+                match prompt {
+                    Ok(prompt) => {
+                        self.phase = Phase::Judging;
+                        return Some((record.approval_id.clone(), prompt));
+                    }
+                    Err(reason) => (
+                        ReviewCause::FixedRule,
+                        format!("Vapor's fixed rules: {reason}"),
+                    ),
+                }
             }
         };
         self.cause = Some(cause);
@@ -2571,6 +2577,18 @@ mod tests {
         let step = rig.at(0, Some(&r), None);
         assert!(step.judge.is_none());
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn a_request_that_mixes_a_secret_with_code_goes_to_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("TOKEN=$(node x.js) ./run", 0);
+        let step = rig.at(0, Some(&r), None);
+        assert!(step.judge.is_none());
+        let record = step.records.last().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        let reason = record.rationale.as_deref().unwrap();
+        assert!(reason.contains("token holds code"), "{reason}");
     }
 
     // Regression: secrets in the command, the client's reason and the task reached the
