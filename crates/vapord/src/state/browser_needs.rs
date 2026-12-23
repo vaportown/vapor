@@ -369,14 +369,6 @@ impl DaemonState {
         self.present_browser(&mut response.task);
         response
     }
-
-    pub(crate) fn presented_tasks(&self) -> Vec<TaskRecord> {
-        let mut tasks = self.list_tasks();
-        for task in &mut tasks {
-            self.present_browser(task);
-        }
-        tasks
-    }
 }
 
 // Only the local default runs this monitor. A person may point the CLI
