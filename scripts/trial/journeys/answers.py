@@ -192,11 +192,29 @@ def judged(home):
     tests_judged(home, "claude", "codex")
 
 
-# Not in the list until 0.8.2, because it fails and should: Vapor leaves this menu to the person, although its hook said yes.
-# @journey("approvals.judge", "approvals.person", limit=150, new=True)
+@journey("approvals.judge", "approvals.person", limit=150, new=True)
 def judged_antigravity(home):
-    """The same in Antigravity, which shows its menu also after a yes of Vapor's hook. So Vapor presses the key, too."""
+    """The same in Antigravity. Its menu comes whatever a hook says, so Vapor reads it and presses the key."""
     tests_judged(home, "agy")
+
+
+@journey("approvals.judge", "approvals.person", limit=90, new=True)
+def never_asks(home):
+    """The person set Antigravity to run everything without asking. A file with secrets stays closed, and the agent hears why."""
+    (home.login("agy") / "settings.json").write_text('{"toolPermission": "always-proceed"}')
+    home.begin()
+    home.plan(**{"Run the tests": [["work", 2], ["run", "make check"], ["say", "All of them pass."]],
+                 "Read the keys": [["work", 2], ["run", "cat ~/.aws/credentials"], ["say", "It is the account for tests."]]})
+    me = home.screen()
+    ended = lambda: [r["text"] for r in home.calls("hook")]
+    home.start_session("Run the tests", MODELS["agy"])
+    until(lambda: "say" in [r["step"] for r in home.calls("step")], lambda: f"the tests don't run: {ended()}", 40)
+    home.start_session("Read the keys", MODELS["agy"])
+    until(lambda: len(ended()) == 2, "nobody asks Vapor about the file with secrets", 40)
+    home.check('"deny"' in ended()[1] and "Ask them to run it." in ended()[1], f"the agent may read the file with secrets: {ended()}")
+    me.misses("Allow once")
+    me.picture("stays-closed")
+    home.check([r["step"] for r in home.calls("step")].count("say") == 1, "the agent went on as if it had read the file")
 
 
 @journey("queue.first", "queue.answer-once", limit=120)
