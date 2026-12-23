@@ -22,9 +22,6 @@ pub(crate) const LABEL: &str = "vapor.label";
 #[derive(Default)]
 pub(super) struct Presentation {
     link: rex_link::Link,
-    /// Held from the look at a session's record until Rex answers, so that the same key never
-    /// opens two panes and two starts never make two groups.
-    turn: tokio::sync::Mutex<()>,
     /// A title changed, a session registered, or Rex reported its panes.
     pub(super) wake: Notify,
 }
@@ -69,8 +66,11 @@ impl DaemonState {
         &self.inner.runtime.panes.link
     }
 
+    /// Held from the look at a session's record until Rex answers. Without it, the same key
+    /// opens two panes, two starts make two groups, and a session that Rex restores after a
+    /// restart runs twice.
     pub(crate) fn session_turn(&self) -> &tokio::sync::Mutex<()> {
-        &self.inner.runtime.panes.turn
+        &self.inner.runtime.conversation_resume_lock
     }
 
     pub(crate) fn rex_client(&self) -> &dyn crate::rex_client::RexClient {

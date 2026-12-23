@@ -26,7 +26,7 @@ const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --wo
 
 /// Ignored for another reason and left out of the list: it needs a Rex install, which CI
 /// does not have, and is run by hand.
-const BY_HAND: &[&str] = &["rex_client::tests::focus_script_on_a_rex_server"];
+const BY_HAND: &[&str] = &["rex_link::tests::two_hundred_jumps_on_a_rex_server"];
 
 /// The names between `VAPORD_LONG_RUN=(` and `)` in the script.
 fn listed(script: &str) -> Vec<String> {
