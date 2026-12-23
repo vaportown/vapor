@@ -9,6 +9,8 @@ vapor land --list
 
 Pass the pull request number or full GitHub URL to select a different request. Use `vapor land --no-merge --wait` outside a wrapped session to wait for the result in the foreground. A failed check, conflict, blocked merge, or cancellation gives a nonzero exit.
 
+When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one.
+
 For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host.
 
 ## Merge after review

@@ -1502,23 +1502,25 @@ pub(crate) fn command_floor(
         if let Some(reason) = deletes(&words, &cwd, home, left_folder) {
             return Some(reason);
         }
-        // A command that switches branch, folder or repository before it pushes pushes
-        // from somewhere the floor does not know.
-        let push = words
-            .iter()
-            .position(|w| matches!(w.as_str(), "push" | "send-pack"))
-            .unwrap_or(words.len());
-        if moves_branch(&words[..push]) {
-            branch = None;
-        }
-        if force_pushes_default(&words, branch) {
+        if push_needs_person(&words, &mut branch) {
             return Some(PUSH);
-        }
-        if moves_branch(&words) {
-            branch = None;
         }
         if prints_environment(strip_wrappers(&words)) {
             return Some(ENVIRONMENT);
+        }
+    }
+    // The commands inside substitutions were checked above. Also read the
+    // outer push with the refspec and any following flags still together.
+    if (line.contains("push") || line.contains("send-pack"))
+        && (line.contains("$(") || line.contains('`'))
+    {
+        let outer = push_with_substitutions(line);
+        let mut branch = facts.branch;
+        for part in segments(&outer) {
+            let (words, _) = split_redirects(words(&part));
+            if push_needs_person(&words, &mut branch) {
+                return Some(PUSH);
+            }
         }
     }
     None
@@ -1636,40 +1638,48 @@ fn substitutions(word: &str) -> Vec<String> {
 
 fn scan_substitutions(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let chars: Vec<char> = word.chars().collect();
+    visit_substitutions(word, |_, command| out.push(command.to_owned()));
+    out
+}
+
+/// Visit the text before each substitution and the command inside it.
+/// Return the text after the last one. Only ASCII delimiters split the string.
+fn visit_substitutions(word: &str, mut visit: impl FnMut(&str, &str)) -> &str {
+    let bytes = word.as_bytes();
+    let mut last = 0;
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-            let mut depth = 0;
+    while i < bytes.len() {
+        let (start, end) = if bytes[i..].starts_with(b"$(") {
+            let mut depth = 1;
             let start = i + 2;
-            let mut end = chars.len();
-            for (j, &c) in chars.iter().enumerate().skip(i + 1) {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
+            let mut end = start;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'(' => depth += 1,
+                    b')' => {
                         depth -= 1;
                         if depth == 0 {
-                            end = j;
                             break;
                         }
                     }
                     _ => {}
                 }
+                end += 1;
             }
-            out.push(chars[start..end.max(start)].iter().collect());
-            i = end + 1;
-        } else if chars[i] == '`' {
-            let end = chars[i + 1..]
-                .iter()
-                .position(|&c| c == '`')
-                .map_or(chars.len(), |p| i + 1 + p);
-            out.push(chars[i + 1..end].iter().collect());
-            i = end + 1;
+            (start, end)
+        } else if bytes[i] == b'`' {
+            let start = i + 1;
+            let end = word[start..].find('`').map_or(bytes.len(), |n| start + n);
+            (start, end)
         } else {
             i += 1;
-        }
+            continue;
+        };
+        visit(&word[last..i], &word[start..end]);
+        last = (end + 1).min(bytes.len());
+        i = last;
     }
-    out
+    &word[last..]
 }
 
 /// The command lines `sh -c`, `bash -c` and `eval` in `words` run, wherever they stand.
@@ -2560,6 +2570,42 @@ fn default_branch(branch: &str) -> bool {
     DEFAULT_BRANCHES.contains(&branch.as_str()) || branch.starts_with("release/")
 }
 
+/// Only a direct query for the current branch tells us what the shell
+/// substitutes. A wildcard already means an unknown destination to the floor.
+fn push_with_substitutions(line: &str) -> String {
+    let mut outer = String::with_capacity(line.len());
+    let tail = visit_substitutions(line, |before, command| {
+        outer.push_str(before);
+        outer.push_str(match command.trim() {
+            "git branch --show-current"
+            | "git symbolic-ref --short HEAD"
+            | "git rev-parse --abbrev-ref HEAD" => "HEAD",
+            _ => "*",
+        });
+    });
+    outer.push_str(tail);
+    outer
+}
+
+fn push_needs_person(words: &[String], branch: &mut Option<&str>) -> bool {
+    // A switch before the push invalidates the checkout for this push and
+    // later ones. A switch after it affects only the later ones.
+    let push = words
+        .iter()
+        .position(|w| matches!(w.as_str(), "push" | "send-pack"))
+        .unwrap_or(words.len());
+    if moves_branch(&words[..push]) {
+        *branch = None;
+    }
+    if force_pushes_default(words, *branch) {
+        return true;
+    }
+    if moves_branch(words) {
+        *branch = None;
+    }
+    false
+}
+
 /// A forced update or deletion of a remote tag, a default branch, or a branch
 /// we cannot identify. An implicit push uses the checkout when we know it.
 fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
@@ -3140,6 +3186,16 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn substitutions_keep_nested_commands_and_an_unfinished_tail() {
+        let line = "α$(echo $(printf β))γ`printf δ`ε$(printf ζ";
+        assert_eq!(
+            substitutions(line),
+            ["echo $(printf β)", "printf δ", "printf ζ"]
+        );
+        assert_eq!(push_with_substitutions(line), "α*γ*ε*");
     }
 
     #[test]
@@ -3784,7 +3840,7 @@ mod tests {
 
     // Regression: a branch the shell fills in was read as a branch of that name.
     #[test]
-    fn a_branch_the_shell_fills_in_is_the_one_checked_out() {
+    fn a_branch_the_shell_fills_in_may_be_protected() {
         let on_main = FloorFacts {
             cwd: CWD,
             home: HOME,
@@ -3804,6 +3860,44 @@ mod tests {
                 "{command}"
             );
             assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // Splitting at the substitution used to lose both its result and any
+    // destination or force flag that followed it.
+    #[test]
+    fn a_computed_push_destination_is_unknown_even_on_a_feature_branch() {
+        let facts = FloorFacts {
+            cwd: CWD,
+            home: HOME,
+            branch: Some("topic"),
+            links: None,
+        };
+        for command in [
+            "git push -f origin $(printf main)",
+            "git push --force origin \"$(printf main)\"",
+            "git push origin +HEAD:$(printf 'release/β')",
+            "git push origin :`printf main`",
+            "git push origin $(printf main) --force-with-lease",
+            "git push -f origin $(git branch --show-current):main",
+            "cd other && git push origin $(git branch --show-current) --force",
+            "git push origin $(printf $(printf main)) -f",
+            "git push origin $(git branch --show-current) --force && git push -f origin $(printf main)",
+        ] {
+            assert_eq!(
+                hard_floor_with(Command, command, &facts),
+                Some(PUSH),
+                "{command}"
+            );
+        }
+        for command in [
+            "git push origin $(printf main)",
+            "git push -f origin $(git branch --show-current)",
+            "git push -f origin \"$(git symbolic-ref --short HEAD)\"",
+            "git push origin +`git rev-parse --abbrev-ref HEAD`",
+            "git push origin $(git branch --show-current):topic --force",
+        ] {
+            assert_eq!(hard_floor_with(Command, command, &facts), None, "{command}");
         }
     }
 
