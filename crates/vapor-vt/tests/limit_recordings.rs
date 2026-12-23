@@ -1,14 +1,57 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Antigravity CLI 1.6.3 against a stand-in service with made-up names.
+//! Antigravity CLI 1.6.3 and Claude Code 2.1.357 against a stand-in service with made-up names.
 
-use vapor_vt::{AntigravityState, VtScreen, antigravity_limit_id, classify_antigravity};
+use vapor_vt::{
+    AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, VtScreen, antigravity_limit_id,
+    classify_antigravity, classify_claude_code, claude_limited_model, offers_paid_usage,
+    read_claude_limit_menu,
+};
 
 fn replay(bytes: &[u8]) -> VtScreen {
     let mut screen = VtScreen::new(40, 120, 0);
     screen.feed(bytes);
     screen
+}
+
+#[test]
+fn a_limit_on_one_model_names_the_model() {
+    let weekly = include_bytes!("fixtures/limits/claude-week-claimed.raw");
+    for (bytes, model) in [
+        (
+            &include_bytes!("fixtures/limits/claude-opus-limit.raw")[..],
+            Some("Opus"),
+        ),
+        (
+            &include_bytes!("fixtures/limits/claude-opus-limit-fallback-flag.raw")[..],
+            Some("Opus"),
+        ),
+        (&weekly[..5_689], None),
+    ] {
+        let (partial, end) = bytes.split_at(bytes.len() - b"\x1b[?2026l".len());
+        let mut screen = replay(partial);
+        assert_eq!(claude_limited_model(&screen), None);
+        screen.feed(end);
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::LimitDialog);
+        assert_eq!(
+            read_claude_limit_menu(&screen).unwrap().step_to_wait(),
+            FolderStep::MoveDown
+        );
+        assert!(offers_paid_usage(&screen));
+        assert_eq!(
+            claude_limited_model(&screen),
+            model.map(|name| LimitedModel::Named(name.into()))
+        );
+    }
+    for (at, state) in [
+        (7_404, ClaudeCodeState::ClientResetWait),
+        (8_649, ClaudeCodeState::EmptyInputBox),
+    ] {
+        let screen = replay(&weekly[..at]);
+        assert_eq!(classify_claude_code(&screen), state);
+        assert_eq!(claude_limited_model(&screen), None);
+    }
 }
 
 #[test]

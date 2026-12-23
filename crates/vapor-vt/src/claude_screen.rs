@@ -75,10 +75,9 @@ pub(crate) struct FolderReading {
     pub accept: usize,
 }
 
-/// The rule the client draws across the terminal over a dialog: dashes only, from the first
-/// column.
-fn is_frame_rule(line: &str) -> bool {
-    line.chars().count() >= 8 && line.chars().all(|c| c == '─')
+/// The client repeats one character from the first column across the dialog.
+fn is_frame_rule(line: &str, glyph: char) -> bool {
+    line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
 }
 
 /// Whether `next`, a trimmed row, can carry on the paragraph that `row` ends in a terminal
@@ -256,7 +255,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     let rule = (first.saturating_sub(RULE_REACH)..first)
         .rev()
         .find(|row| drawn_as_rule(rows[*row]) || rows[*row].contains(FOLDER_POINTER))
-        .filter(|row| is_frame_rule(rows[*row]))?;
+        .filter(|row| is_frame_rule(rows[*row], '─'))?;
     let names_a_folder = |row: usize| rows[row].trim_start().starts_with(['/', '~']);
     let title = rule + 1;
     if title >= first || blank(title) || names_a_folder(title) {
@@ -480,7 +479,7 @@ fn is_composer_top_banner(line: &str) -> bool {
         || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))
 }
 
-fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
+fn inline_limit_ending_at(above: &[String], end: usize) -> Option<&[String]> {
     let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
     for start in (earliest..=end).rev() {
         if let Some((lead, body)) = inline_gutter_body(&above[start]) {
@@ -494,13 +493,14 @@ fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
                     && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷', '…'])
                     && !contains_ci(trimmed, "ctrl+o to expand")
             });
-            return cont_valid && matches_inline_limit_words(body, cont);
+            return (cont_valid && matches_inline_limit_words(body, cont))
+                .then_some(&above[start..=end]);
         }
         if is_blank(&above[start]) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
 /// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
@@ -512,7 +512,7 @@ fn inline_limit_notice(above: &[String]) -> bool {
     else {
         return false;
     };
-    if inline_limit_notice_ending_at(above, end) {
+    if inline_limit_ending_at(above, end).is_some() {
         return true;
     }
     if end + 1 == above.len() && is_composer_top_banner(&above[end]) {
@@ -521,7 +521,7 @@ fn inline_limit_notice(above: &[String]) -> bool {
             .rev()
             .find(|&r| !is_blank(&before[r]))
         {
-            return inline_limit_notice_ending_at(before, prev_end);
+            return inline_limit_ending_at(before, prev_end).is_some();
         }
     }
     false
@@ -725,7 +725,7 @@ pub(crate) fn limit_menu(lines: &[String]) -> Option<LimitMenu> {
 /// The model a limit stopped, as Claude's model-limit menu names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimitedModel {
-    /// The menu's heading names the model: `You've hit your Fable limit`.
+    /// The refusal names the model, as in `You've hit your Fable limit`.
     Named(String),
     /// Older clients say `You've hit your limit for this model.` and name none.
     Unnamed,
@@ -737,12 +737,24 @@ const HEADING_ROWS: usize = 3;
 /// Longest model name read from a heading. Claude Code names a family (`Fable`, `Opus`).
 const MODEL_NAME_CHARS: usize = 24;
 
-/// The model a Claude model-limit menu at the foot of the screen names, read only from
-/// the block right above its choices. `None` when the screen does not end in that menu,
-/// or when its heading, if in view, does not say the limit is on one model.
+/// Claude Code 2.1.357 puts a question in the heading and leaves the refusal above
+/// the menu's rule. A tall pane can have many blank rows between them. Only the
+/// last inline notice can name the model, even if an earlier one is still visible.
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
     let (heading, _) = model_limit_parts(lines)?;
-    let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+    let last = heading.last()?;
+    let rows = if eq_norm_words(last, "What do you want to do?") {
+        let question = lines.iter().rposition(|row| row == last)?;
+        let (rule, above) = lines[..question].split_last()?;
+        let rule = rule.trim_end();
+        if !is_frame_rule(rule, '▔') && !is_frame_rule(rule, '─') {
+            return None;
+        }
+        let end = above.iter().rposition(|row| !is_blank(row))?;
+        inline_limit_ending_at(above, end)?
+    } else {
+        &heading[heading.len().saturating_sub(HEADING_ROWS)..]
+    };
     let text = rows
         .iter()
         .map(|row| row.trim())
@@ -1830,6 +1842,30 @@ mod tests {
             menu(&["  You've hit your", "  Fable limit"]),
             named("Fable")
         );
+        // The newer menu leaves the refusal in the conversation above its rule.
+        let question = "  What do you want to do?";
+        let notice = "  ⎿  You’ve hit your Sonnet limit · resets 10pm";
+        assert_eq!(
+            menu(&[
+                "  ⎿  You’ve hit your Sonnet",
+                "     limit · resets 10pm",
+                "",
+                RULE,
+                question
+            ]),
+            named("Sonnet")
+        );
+        assert_eq!(menu(&[notice, RULE, question]), named("Sonnet"));
+        for newer in [
+            "❯ A new request",
+            "⏺ A later answer",
+            "  ⎿  You've hit your weekly limit · resets 10pm",
+            "  ⎿  You've hit your Fable limit",
+        ] {
+            assert_eq!(menu(&[notice, newer, "", RULE, question]), None, "{newer}");
+        }
+        assert_eq!(menu(&[notice, "", question]), None);
+        assert_eq!(menu(&[notice, "────", question]), None);
         // Older clients do not name the model.
         assert_eq!(
             menu(&["  You've hit your limit for this model."]),
