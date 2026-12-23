@@ -609,6 +609,10 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert!(bed.log(&id, EntryKind::Result).is_empty());
     assert_eq!(bed.panes().len(), 2);
     assert_eq!(bed.worker(&id).failed, 1);
+    // The new client remembers nothing, so it hears what its work is too.
+    let again = bed.stand.world().said.last().unwrap().1.clone();
+    assert!(again.contains("Fix uploads."), "{again}");
+    assert!(again.ends_with("then carry on."), "{again}");
 
     assert!(bed.stand.world().running.remove(&worker));
     bed.stand

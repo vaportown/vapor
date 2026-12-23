@@ -328,6 +328,29 @@ async fn a_closed_session_comes_back_with_its_conversation() {
 }
 
 #[tokio::test]
+async fn a_client_without_its_conversation_begins_with_the_new_words() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    for (key, words, prompt) in [
+        ("key-2", None, "Fix the build"),
+        ("key-3", Some("Write the docs"), "Write the docs"),
+    ] {
+        let mut task = working(&state);
+        task.state = TaskState::Exited;
+        task.facets.remove(NATIVE_SESSION_FACET);
+        state.hold_tasks().upsert(task);
+        let words = words.map(str::to_owned);
+        reopen(&state, "one", key, words).await.unwrap();
+        let task = state.get_task("one").unwrap();
+        assert_eq!(task.state, TaskState::Launching);
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(task.facets.get(RESUME_FACET), None);
+    }
+}
+
+#[tokio::test]
 async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -743,22 +766,26 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
     let _rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let mut events = state.subscribe();
-    begin(&state, session("key", "Fix the build"))
-        .await
-        .unwrap();
-    // Nothing waits for real when the clock stands still.
-    tokio::time::pause();
-    while ended(&state.get_task("key").unwrap()).is_none() {
-        events.recv().await.unwrap();
+    // The manager of a mission looks after its workers, and not after its first chat.
+    let chat = Some(("mission-1".to_owned(), Role::Chat));
+    for (key, mission) in [("key", None), ("mission-1-chat", chat)] {
+        let new = || NewSession {
+            mission: mission.clone(),
+            ..session(key, "Fix the build")
+        };
+        begin(&state, new()).await.unwrap();
+        // Nothing waits for real when the clock stands still.
+        tokio::time::pause();
+        while ended(&state.get_task(key).unwrap()).is_none() {
+            events.recv().await.unwrap();
+        }
+        tokio::time::resume();
+        let task = state.get_task(key).unwrap();
+        assert_eq!(task.headline, "It never started.");
+        // The same request can try again.
+        begin(&state, new()).await.unwrap();
+        assert_eq!(ended(&state.get_task(key).unwrap()), None);
     }
-    tokio::time::resume();
-    let task = state.get_task("key").unwrap();
-    assert_eq!(task.headline, "It never started.");
-    // The same request can try again.
-    begin(&state, session("key", "Fix the build"))
-        .await
-        .unwrap();
-    assert_eq!(ended(&state.get_task("key").unwrap()), None);
 }
 
 #[test]
