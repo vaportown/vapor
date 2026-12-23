@@ -1357,7 +1357,13 @@ impl Screen {
         let InView { sessions, rows } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
         let seen = |id: &String| sessions.contains(id) || rows.contains(id);
-        self.home.live.retain(|now| seen(&now.id));
+        let shown = &self.frame.rows;
+        self.home.live.retain(|now| {
+            let stays = seen(&now.id);
+            // Nobody asks about a closed session, and its row may be in view.
+            self.stale |= !stays && shown.iter().any(|row| row.key == now.id);
+            stays
+        });
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look { sessions, rows };
@@ -1969,6 +1975,12 @@ impl Screen {
             match then {
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => self.move_to(which),
+                Then::Tap(which, tap) => {
+                    self.move_to(which);
+                    let cx = self.cx(which);
+                    let did = self.parts[which as usize].tap(&tap, &self.home, &cx);
+                    self.done(which, did);
+                }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
