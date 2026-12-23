@@ -208,9 +208,15 @@ impl Theme {
         self.paper_of(|c| c.paper.toward(ACCENT, 0.06))
     }
 
-    /// The shade behind the item that the preview shows.
-    pub fn shown(&self) -> Paper {
+    /// The shade behind the item with the highlight.
+    pub fn marked(&self) -> Paper {
         self.paper_of(|c| c.shade(0.09))
+    }
+
+    /// The lighter shade behind the item under the pointer, or another one that the preview
+    /// shows.
+    pub fn shown(&self) -> Paper {
+        self.paper_of(|c| c.shade(0.045))
     }
 
     /// What a row brings to stand on, if it brings something.
@@ -491,8 +497,8 @@ mod tests {
             // The same on the terminal's own background and on each shade.
             let theme = Theme { colors: Some(colors), ..Theme::default() };
             let grounds = [Ground::Soft, Ground::Alarm].map(|g| theme.ground(g).unwrap());
-            let papers = [theme.paper(), theme.heading(), theme.shown(), theme.alarm_shown()];
-            for on in grounds.into_iter().chain(papers) {
+            let papers = [theme.heading(), theme.marked(), theme.shown(), theme.alarm_shown()];
+            for on in [theme.paper()].into_iter().chain(grounds).chain(papers) {
                 let paper = on.inks.unwrap().colors.paper;
                 for tone in [Tone::Dim, Tone::Quiet] {
                     let Some(Paint::Rgb(words)) = on.look(tone).ink else { panic!() };

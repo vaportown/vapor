@@ -583,7 +583,7 @@ mod tests {
         let says = |model: &str, effort: &str| Running {
             model: Some(model.into()),
             effort: Some(effort.into()),
-            ultracode: None,
+            ..Running::default()
         };
         let (all, less) = (
             "--model claude-opus-5-6 --effort max",

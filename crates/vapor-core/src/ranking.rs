@@ -221,13 +221,12 @@ pub fn lifts_at(readiness: &AccountReadiness) -> Option<u64> {
     }
 }
 
-/// Until when a harness whose session showed a usage limit is kept out of routing: the
-/// latest reset among its full meters (whole-harness or per model), else the earliest reset
-/// any meter names capped at an hour (`LIMIT_SEEN_SECS`), else an hour. A limit the client
-/// showed outranks a meter that says there is room without locking a harness out for days
-/// when no meter is full.
+/// Until when a harness whose session showed a usage limit is kept out of routing: the end of
+/// that limit ([`limit_lifts_at`]), else the earliest reset a meter names capped at an hour
+/// (`LIMIT_SEEN_SECS`), else an hour. A limit the client showed outranks a meter that says
+/// there is room without locking a harness out for days when no meter is full.
 pub fn limit_seen_until(account: &AccountRecord, now_secs: u64) -> u64 {
-    last_full(account, now_secs).unwrap_or_else(|| {
+    limit_lifts_at(account, now_secs).unwrap_or_else(|| {
         let hour = now_secs.saturating_add(LIMIT_SEEN_SECS);
         let resets = resets(account, now_secs).map(|(at, _)| at);
         resets.fold(hour, u64::min)
@@ -240,21 +239,21 @@ pub fn limit_is_a_guess(account: &AccountRecord, now_secs: u64) -> bool {
     let AccountReadiness::Limited { reason, .. } = &account.readiness else {
         return false;
     };
-    reason == LIMIT_SEEN && last_full(account, now_secs).is_none()
+    reason == LIMIT_SEEN && limit_lifts_at(account, now_secs).is_none()
 }
 
-/// The latest reset among the full meters of a login, the ones for some models included.
-fn last_full(account: &AccountRecord, now_secs: u64) -> Option<u64> {
+/// When the limit of a login ends: the latest reset among its full meters, or `None` when no
+/// meter is full or none names a reset. The meter of one model never counts, because it closes
+/// the login only for that model. Antigravity's own two meters are those of the Gemini models.
+pub fn limit_lifts_at(account: &AccountRecord, now_secs: u64) -> Option<u64> {
     let full = resets(account, now_secs).filter(|(_, used)| *used >= BasisPoints::FULL);
     full.map(|(at, _)| at).max()
 }
 
-/// The resets still to come that a login's meters name, each with what is used.
+/// The resets still to come that a login's own meters name, each with what is used.
 fn resets(account: &AccountRecord, now_secs: u64) -> impl Iterator<Item = (u64, BasisPoints)> + '_ {
     account.usage.iter().flat_map(move |usage| {
-        let groups = usage.groups.iter();
-        let groups = groups.flat_map(|g| g.five_hour.iter().chain(&g.weekly));
-        let windows = usage.five_hour.iter().chain(&usage.weekly).chain(groups);
+        let windows = usage.five_hour.iter().chain(&usage.weekly);
         windows.filter_map(move |window| {
             let at = window.resets_at_secs.filter(|&at| at > now_secs)?;
             Some((at, window.used))
@@ -346,7 +345,7 @@ mod tests {
         // No meter: an hour.
         assert_eq!(limit_seen_until(&account, 100), 3_700);
         assert_eq!(limit_seen_until(&account, u64::MAX - 1), u64::MAX);
-        // The meter that says there is room is wrong, and a model meter is full: its reset.
+        // The full week of one model closes the login only for that model.
         account.usage = Some(UsageSnapshot {
             observed_at_secs: 100,
             five_hour: Some(window(2_000, Some(1_000))),
@@ -359,22 +358,25 @@ mod tests {
             }],
             earned_reset_available: false,
         });
-        assert_eq!(limit_seen_until(&account, 100), 80_000);
-        // A full model window outlasts a full summary. Neither holds past its reset.
-        account.usage.as_mut().unwrap().five_hour = Some(window(10_000, Some(1_000)));
-        assert_eq!(limit_seen_until(&account, 100), 80_000);
-        assert_eq!(limit_seen_until(&account, 80_000), 83_600);
-        account.usage.as_mut().unwrap().five_hour = Some(window(2_000, Some(1_000)));
         account.readiness = AccountReadiness::Limited {
-            resets_at_secs: Some(80_000),
+            resets_at_secs: Some(1_000),
             reason: LIMIT_SEEN.into(),
         };
-        assert!(!limit_is_a_guess(&account, 100), "a full meter names it");
-        // No meter is full: earliest reset if within an hour, otherwise capped at an hour.
-        account.usage.as_mut().unwrap().groups.clear();
         assert!(limit_is_a_guess(&account, 100));
+        // No meter is full: earliest reset if within an hour, otherwise capped at an hour.
         assert_eq!(limit_seen_until(&account, 100), 1_000);
         assert_eq!(limit_seen_until(&account, 1_000), 4_600);
+        // The latest full meter names the end, and none holds past its reset.
+        account.usage.as_mut().unwrap().five_hour = Some(window(10_000, Some(1_000)));
+        assert_eq!(limit_seen_until(&account, 100), 1_000);
+        account.usage.as_mut().unwrap().weekly = Some(window(10_000, Some(90_000)));
+        assert_eq!(limit_seen_until(&account, 100), 90_000);
+        assert!(!limit_is_a_guess(&account, 100), "a full meter names it");
+        assert_eq!(limit_seen_until(&account, 90_000), 93_600);
+        // A full meter without a reset says nothing about the end.
+        account.usage.as_mut().unwrap().weekly = Some(window(10_000, None));
+        assert_eq!(limit_lifts_at(&account, 1_000), None);
+        account.usage.as_mut().unwrap().weekly = Some(window(5_100, Some(90_000)));
         // Only a multi-day weekly meter with headroom: cap cooldown at an hour, not days.
         account.usage.as_mut().unwrap().five_hour = None;
         assert_eq!(limit_seen_until(&account, 100), 3_700);
