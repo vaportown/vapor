@@ -1161,8 +1161,9 @@ class Client:
         full = [(login[key + "_resets"], key) for key in ("five", "week") if login.get(key, 0) >= 100 and login.get(key + "_resets", 0) > time.time()]
         self.save_late(full)
         self.write("user", prompt)
-        if full:
-            return self.refuse(*max(full))
+        if full:  # A refusal needs its way from the server, too.
+            self.steps = [["work", 0.4], ["refused", *max(full)]]
+            return self.next()
         plans = read(f"{X}/plan.json", {})
         self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
         self.next()
@@ -1235,6 +1236,8 @@ class Client:
             LOGIN.update({key: 100, **({key + "_resets": -int(-(time.time() + more[1]) // 60) * 60} if more[1:] else {})})
             save(LOGIN, f"{CFG}/trial.json")
             self.refuse(LOGIN[key + "_resets"], key)
+        elif what == "refused":
+            self.refuse(*more)
         elif what == "end":
             self.code = more[0] if more else 0
         elif what == "wait":
@@ -1485,7 +1488,7 @@ class Client:
                     asked = True
                     self.ask_terminal()
                 self.report()
-                if self.late:
+                if self.late and self.state == "limit":
                     time.sleep(0.07 + secrets.randbelow(31) / 1000)
                     late, self.late = self.late, None
                     for row in late:
