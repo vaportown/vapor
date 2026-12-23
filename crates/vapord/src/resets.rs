@@ -9,7 +9,7 @@
 //! it. What Vapor can't or may not claim becomes one item in the person's queue, with the
 //! address. A temporary block gets another look in 15 minutes or at the last call.
 
-mod codex;
+pub(crate) mod codex;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use vapor_core::order::{Claims, as_good_as_full, pays};
 use vapor_core::usage_outlook::{day, day_and_time};
 use vapor_events::Timestamp;
 use vapor_notify::{
@@ -24,7 +25,7 @@ use vapor_notify::{
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
-    PoolEvent, ProviderKind, UsageSnapshot,
+    PoolEvent, ProviderKind, QuotaWindow, UsageSnapshot,
 };
 use vapor_providers::claude_auth;
 use vapor_providers::claude_reset::{
@@ -173,12 +174,14 @@ fn utc_offset(at: u64) -> i32 {
     vapor_os::terminal::utc_offset(at).unwrap_or(0)
 }
 
-/// The share of the week that is used, and when the week resets by itself.
-fn week(usage: Option<&UsageSnapshot>, now: u64) -> (BasisPoints, Option<u64>) {
-    let week = usage.and_then(|usage| usage.weekly.as_ref());
+/// Claude's week as it is now. One that is over, or that nobody has read, is unused.
+fn week(usage: Option<&UsageSnapshot>, now: u64) -> QuotaWindow {
+    let week = usage.and_then(|usage| usage.weekly.clone());
     let week = week.filter(|week| week.resets_at_secs.is_none_or(|at| at > now));
-    week.map_or((BasisPoints::ZERO, None), |week| {
-        (week.used, week.resets_at_secs)
+    week.unwrap_or(QuotaWindow {
+        used: BasisPoints::ZERO,
+        resets_at_secs: None,
+        window_secs: 7 * DAY,
     })
 }
 
@@ -191,27 +194,19 @@ struct Attempt {
     confirmed_at: Option<u64>,
 }
 
-/// Several sessions use a few percent between two readings.
-fn nearly_empty(used: BasisPoints, sessions: u32) -> bool {
-    used.0 >= if sessions > 1 { 9_700 } else { 9_900 }
-}
-
-/// Whether to use a reset now: just before the limit, or else before the offer ends if at least
-/// a third of the week comes back. Near the week's own reset, the offer waits for the next week.
-/// In its last hour there is nothing left to keep it for, so any share that comes back will do.
+/// Whether to use a reset now although no session asks: just before the limit, or else before
+/// the offer ends.
 fn due(
-    (used, resets): (BasisPoints, Option<u64>),
+    client: ProviderKind,
+    week: &QuotaWindow,
     sessions: u32,
     ends: Option<u64>,
     now: u64,
     utc_offset: fn(u64) -> i32,
 ) -> bool {
-    let over = |secs| resets.is_none_or(|at| at > now + secs);
     let last_call = ends.is_some_and(|ends| now >= last_call(ends, utc_offset));
-    let last_hour = ends.is_some_and(|ends| now + HOUR >= ends);
-    (nearly_empty(used, sessions) && over(DAY))
-        || (last_call && used.0 >= 3_333 && over(HOUR))
-        || (last_hour && used > BasisPoints::ZERO)
+    let pays = |claims| pays(client, week, claims, ends, sessions, now);
+    pays(Claims::Unasked) || (last_call && pays(Claims::LastCall))
 }
 
 /// The last sensible time to use an offer: two hours before it ends, or 9pm before a night in
@@ -422,7 +417,7 @@ impl DaemonState {
             settle(self, &key(RESULT, id));
             notes.note(id, |seen| seen.awaiting_week = false);
         }
-        let nearly_empty = nearly_empty(week.0, row.active_sessions);
+        let nearly_empty = as_good_as_full(&week, row.active_sessions, now);
         // Claude can add a reset between looks. A session limit can outdate an empty list.
         if (seen.look <= now && (!at_limit || seen.unread.is_some()))
             || (at_limit && seen.no_offers)
@@ -461,18 +456,28 @@ impl DaemonState {
             return self.remind_blocked(&row, now);
         }
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
-            if has_week && week.0.0 < 5_000 {
+            if has_week && week.used.0 < 5_000 {
                 settle(self, &key(RESULT, id));
             }
-            let matters = due(week, row.active_sessions, None, now, utc_offset);
+            let matters = due(
+                row.provider,
+                &week,
+                row.active_sessions,
+                None,
+                now,
+                utc_offset,
+            );
             match seen.unread.filter(|_| matters) {
                 None => settle(self, &key(ASK, id)),
                 Some(problem) => self.ask_once(&key(ASK, id), None, unsure(&row, problem)),
             }
             return;
         };
-        let due = at_limit || due(week, row.active_sessions, ends, now, utc_offset);
-        if !due {
+        let due = || {
+            let sessions = row.active_sessions;
+            due(row.provider, &week, sessions, ends, now, utc_offset)
+        };
+        if !at_limit && !due() {
             return settle(self, &key(ASK, id));
         }
         if self.has_tried(id, ends, now) {
@@ -497,7 +502,7 @@ impl DaemonState {
         } else if seen.claim > now {
             return;
         } else {
-            match self.claim(&row, ClaimRequester::Unattended, bin).await {
+            match self.claim(&row, None, bin).await {
                 Ok(())
                 | Err(
                     Stop::NotDue
@@ -602,7 +607,7 @@ impl DaemonState {
         let claimed = crate::spawn_background(async move {
             let turn = tokio::time::timeout(turn_within, state.resets().turn.lock());
             let _turn = turn.await.map_err(|_| Stop::Busy)?;
-            state.claim(&row, by, &claude_auth::bin()).await
+            state.claim(&row, Some(by), &claude_auth::bin()).await
         });
         let stop = claimed.await.unwrap_or(Err(Stop::NoAnswer)).err();
         ClaimResetResponse {
@@ -634,8 +639,13 @@ impl DaemonState {
         }
     }
 
-    /// Uses a reset. The caller has the turn.
-    async fn claim(&self, row: &AccountRecord, by: ClaimRequester, bin: &str) -> Result<(), Stop> {
+    /// Uses a reset, for whoever asked for it. The caller has the turn.
+    async fn claim(
+        &self,
+        row: &AccountRecord,
+        asked: Option<ClaimRequester>,
+        bin: &str,
+    ) -> Result<(), Stop> {
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
         let claiming = self.claiming(id);
@@ -659,6 +669,7 @@ impl DaemonState {
         }
         let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
         let journal = self.reset_journal();
+        let by = asked.unwrap_or(ClaimRequester::Unattended);
         let person = by == ClaimRequester::Person;
         let within = if person { PERSON_WITHIN } else { VISIT_WITHIN };
         let (login, before, verified_at) = if person && !needs_reading(&journal, &id.0) {
@@ -688,13 +699,11 @@ impl DaemonState {
                 })
                 .ok_or(Stop::NoAnswer)?;
             if !person {
-                if !due(
-                    (week.used, week.resets_at_secs),
-                    row.active_sessions,
-                    ends.flatten(),
-                    now,
-                    utc_offset,
-                ) {
+                let (client, sessions, ends) = (row.provider, row.active_sessions, ends.flatten());
+                // A session at its limit asks for what is worth less to others.
+                let wanted =
+                    asked.is_some() && pays(client, week, Claims::Asked, ends, sessions, now);
+                if !wanted && !due(client, week, sessions, ends, now, utc_offset) {
                     return Err(Stop::NotDue);
                 }
                 // The person may have turned claims off during the usage check.

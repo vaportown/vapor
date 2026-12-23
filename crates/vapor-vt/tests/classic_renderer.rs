@@ -8,6 +8,7 @@
 //! The screens were recorded in a terminal of 40 rows against a stand-in service with made-up
 //! names. One title is short and the other fills its rule.
 
+use unicode_width::UnicodeWidthStr as _;
 use vapor_vt::{
     AccountCopyStage, ApprovalKind, ClaudeCodeState, ClientDialog, LimitMenu, LimitedModel,
     ProviderKind, VtScreen, classify_claude_code, claude_limited_model, client_dialog_lines,
@@ -204,7 +205,7 @@ fn a_title_under_a_dialog_changes_no_reading() {
             "Upgrade the ☕ credits page",
             &"Dinner plans ".repeat(9),
         ] {
-            let dashes = 117 - title.chars().count();
+            let dashes = 117 - title.width();
             let rule = format!("{} {title} ─", "─".repeat(dashes));
             let titled: Vec<&str> = rows.iter().map(String::as_str).chain([&*rule]).collect();
             assert_eq!(

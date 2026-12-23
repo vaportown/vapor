@@ -245,7 +245,7 @@ impl Scene {
 
     async fn used(&self) -> u16 {
         let row = self.state.account(&self.id).await.unwrap();
-        week(row.usage.as_ref(), DaemonState::now_secs()).0.0
+        week(row.usage.as_ref(), DaemonState::now_secs()).used.0
     }
 
     /// Lets everything in the background end. The clock stands still, so this takes no time.
@@ -312,8 +312,13 @@ fn a_reset_is_for_the_moment_before_the_limit_or_before_it_ends() {
     // Thursday, 17 December 2026, 3pm UTC.
     let now = 1_797_519_600;
     let due = |used, sessions, resets, ends: Option<u64>| {
-        let week = (BasisPoints(used), Some(now + resets));
-        due(week, sessions, ends.map(|ends| now + ends), now, |_| 0)
+        let week = QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + resets),
+            window_secs: 7 * DAY,
+        };
+        let (claude, ends) = (ProviderKind::Claude, ends.map(|ends| now + ends));
+        due(claude, &week, sessions, ends, now, |_| 0)
     };
     let (far, never) = (3 * DAY, None);
     assert!(!due(9_800, 1, far, never));
@@ -611,6 +616,32 @@ async fn a_session_cannot_press_between_scheduled_looks() {
     assert_eq!(ask().await.unwrap().status, ClaimResetStatus::Submitted);
     scene.rest().await;
     assert_eq!(scene.presses(), 1);
+}
+
+// [limit.claim] [limit.wait]
+/// By itself, Vapor keeps a reset on the last day of the week. A session that found no room
+/// anywhere asks for it all the same.
+#[tokio::test(start_paused = true)]
+async fn a_session_at_its_limit_gets_a_reset_that_vapor_would_keep() {
+    use ClaimResetStatus::{NotClaimed, Submitted};
+    for (used, hours, answer) in [
+        (10_000, 20, Submitted),
+        (10_000, 1, NotClaimed),
+        (8_000, 90, NotClaimed),
+    ] {
+        let scene = Scene::new(used).await;
+        scene.change(|account| account.resets = DaemonState::now_secs() + hours * HOUR);
+        scene.read(1).await;
+        scene.pass().await;
+        scene.rest().await;
+        assert_eq!(scene.presses(), 0, "{used} used, {hours} hours left");
+        let claim = scene
+            .state
+            .claim_reset(&scene.id, ClaimRequester::Unattended);
+        assert_eq!(claim.await.unwrap().status, answer, "{hours} hours left");
+        scene.rest().await;
+        assert_eq!(scene.presses(), usize::from(answer == Submitted));
+    }
 }
 
 #[test]

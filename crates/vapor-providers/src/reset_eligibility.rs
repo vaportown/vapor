@@ -3,7 +3,7 @@
 
 use vapor_proto::{BasisPoints, ProviderKind, QuotaWindow, UsageSnapshot};
 
-const MAX_READING_AGE_SECS: u64 = 30;
+pub(crate) const MAX_READING_AGE_SECS: u64 = 30;
 pub const KEEP_RESET_REASON: &str = "Keep the reset until a usage window it covers is exhausted.";
 
 /// Only a fresh native reading can authorize spending a reset. Each deadline
