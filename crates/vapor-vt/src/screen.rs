@@ -129,9 +129,9 @@ pub struct VtScreen {
     synchronized_since: Option<u64>,
     /// The screen epoch right after the last change of width, until something is drawn.
     resize_epoch: Option<u64>,
-    /// Rows that can still contain part of a menu from a different size.
-    /// Only erasing through the bottom or scrolling replaces whole rows.
-    pub(crate) stale_rows: usize,
+    /// Whether a row can still contain part of a menu from a different size. Only an erase of
+    /// the whole row, or scrolling, replaces it.
+    stale: Vec<bool>,
     /// Monotonically incremented whenever the visible screen changes.
     pub screen_epoch: u64,
 }
@@ -164,7 +164,7 @@ impl VtScreen {
             status_frames: VecDeque::new(),
             synchronized_since: None,
             resize_epoch: None,
-            stale_rows: 0,
+            stale: vec![false; rows],
             screen_epoch: 0,
         }
     }
@@ -212,7 +212,7 @@ impl VtScreen {
             self.grid.push(vec![' '; cols]);
         }
         self.rows = rows;
-        self.stale_rows = rows;
+        self.stale = vec![true; rows];
 
         self.cursor_row = self.cursor_row.min(self.rows - 1);
         self.cursor_col = self.cursor_col.min(self.cols - 1);
@@ -229,6 +229,15 @@ impl VtScreen {
     #[must_use]
     pub fn drawn_since_resize(&self) -> bool {
         self.resize_epoch != Some(self.screen_epoch)
+    }
+
+    /// How many rows, from the top, reach to the last one that can still contain part of a
+    /// menu from a different size.
+    pub(crate) fn stale_rows(&self) -> usize {
+        self.stale
+            .iter()
+            .rposition(|stale| *stale)
+            .map_or(0, |last| last + 1)
     }
 
     /// The screen epoch at the start of the current synchronized update (DEC
@@ -525,7 +534,7 @@ impl VtScreen {
                 self.wrap_pending = false;
                 self.synchronized_since = None;
                 self.resize_epoch = None;
-                self.stale_rows = 0;
+                self.stale.fill(false);
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
             }
@@ -719,7 +728,7 @@ impl VtScreen {
         match mode {
             0 => {
                 let first_whole = self.cursor_row + usize::from(self.cursor_col != 0);
-                self.stale_rows = self.stale_rows.min(first_whole);
+                self.stale[first_whole..].fill(false);
                 for col in self.cursor_col..self.cols {
                     if self.grid[self.cursor_row][col] != ' ' {
                         self.grid[self.cursor_row][col] = ' ';
@@ -754,7 +763,7 @@ impl VtScreen {
             2 | 3 => {
                 // ED 3 can clear just the scrollback on the host.
                 if mode == 2 {
-                    self.stale_rows = 0;
+                    self.stale.fill(false);
                 }
                 for row in 0..self.rows {
                     for cell in &mut self.grid[row] {
@@ -798,6 +807,7 @@ impl VtScreen {
                 }
             }
             2 => {
+                self.stale[self.cursor_row] = false;
                 for cell in row.iter_mut() {
                     if *cell != ' ' {
                         *cell = ' ';
@@ -839,7 +849,8 @@ impl VtScreen {
             self.cursor_row += 1;
         } else {
             self.grid.rotate_left(1);
-            self.stale_rows = self.stale_rows.saturating_sub(1);
+            self.stale.rotate_left(1);
+            self.stale[self.rows - 1] = false;
             let bottom = &mut self.grid[self.rows - 1];
             if self.max_scrollback == 0 {
                 bottom.fill(' ');
@@ -882,7 +893,7 @@ mod kani_proofs {
         assert_eq!(screen.rows(), rows);
         assert_eq!(screen.cols(), cols);
         assert_eq!(screen.grid().len(), rows);
-        assert!(screen.stale_rows <= rows);
+        assert_eq!(screen.stale.len(), rows);
         for row in screen.grid() {
             assert_eq!(row.len(), cols);
         }

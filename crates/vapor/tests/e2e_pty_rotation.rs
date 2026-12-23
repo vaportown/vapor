@@ -11649,6 +11649,98 @@ printf '%s' "$line" > received
         assert!(stayed.is_empty(), "{}", stayed.join("\n"));
     }
 
+    /// Claude Code opens the conversation of another login as a copy with its own ID, and the
+    /// original stops growing. The login after that one has to open the copy, or what was said
+    /// in between is lost. Only the client knows which copy is its own: here it works in a
+    /// worktree, and another session makes a copy in the same moment.
+    fn real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between() {
+        const FIRST: &str = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        const SECOND: &str = "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab";
+        const OTHER: &str = "0f8e6c1a-cccc-4bbb-8ccc-0123456789ab";
+        let dir = unique_temp_dir("two-moves");
+        let tree = dir.join(".claude/worktrees/export");
+        fs::create_dir_all(&tree).unwrap();
+        let tree = tree.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&tree);
+        let [a, b, c] = ["a", "b", "c"].map(|login| dir.join(login));
+        for login in [&a, &b, &c] {
+            fs::create_dir_all(login.join("sessions")).unwrap();
+        }
+        let owned =
+            format!(r#"{{"type":"session-owner","accountUuid":"a","sessionId":"{FIRST}"}}"#);
+        let projects = a.join("projects").join(&slug);
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(
+            projects.join(format!("{FIRST}.jsonl")),
+            format!("{owned}\n{ASKED}"),
+        )
+        .unwrap();
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let opened = |id: &str| {
+            format!(
+                r#"echo '{{"pid":'$$',"sessionId":"{id}","cwd":"{tree}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json""#
+            )
+        };
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n{}\ncat '{limit}'\nsleep 30\n",
+                opened(FIRST)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+case " $* " in *" --resume {FIRST} "*) ;; *) printf 'B_ARGS: %s\r\n' "$*"; exit 7;; esac
+cd "$CLAUDE_CONFIG_DIR/projects/{slug}" && [ -s {FIRST}.jsonl ] || {{ printf 'B_NOT_PLACED\r\n'; exit 8; }}
+for copy in {SECOND} {OTHER}; do
+  echo '{{"type":"session-owner","accountUuid":"b","sessionId":"'$copy'"}}' > $copy.jsonl
+  echo '{{"type":"user","message":{{"role":"user","content":"Finish the export."}},"forkedFrom":{{"sessionId":"{FIRST}"}}}}' >> $copy.jsonl
+done
+{opened}
+stty -echo
+cat '{idle}'
+IFS= read -r line && [ -n "$line" ] || exit 11
+echo '{{"type":"user","message":{{"role":"user","content":"Add the totals too."}}}}' >> {SECOND}.jsonl
+cat '{working}'
+sleep 0.2
+cat '{limit}'
+sleep 30
+"#,
+                opened = opened(SECOND),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY),
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+            ),
+        );
+        let third = resuming_client(&dir, "C", SECOND, &slug, "C_RESUMED_COPY");
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.extra_args = vec!["--resume".into(), FIRST.into()];
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let (outcome, captured, _, _) = run_claude_pool(
+            config,
+            &[
+                ("claude:a", &a, &first),
+                ("claude:b", &b, &second),
+                ("claude:c", &c, &third),
+            ],
+        );
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.exit_code, 0, "{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(2), "{captured}");
+        assert!(captured.contains("C_RESUMED_COPY"), "{captured}");
+        let taken = c
+            .join("projects")
+            .join(&slug)
+            .join(format!("{SECOND}.jsonl"));
+        let taken = fs::read_to_string(taken).unwrap();
+        assert!(taken.contains("Add the totals too."), "{taken}");
+    }
+
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
     /// the handoff, and a session that has nothing to do stays where it is.
@@ -12355,6 +12447,7 @@ exit 8
         real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
+        real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
