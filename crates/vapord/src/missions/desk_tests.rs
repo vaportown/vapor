@@ -12,7 +12,8 @@ use std::process::Command;
 use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
-use vapor_proto::home::{Client, Family};
+use vapor_proto::dispatch::Started;
+use vapor_proto::home::{Client, Family, MissionAct};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, SessionId,
@@ -159,11 +160,19 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            // Its conversation, with the login that has it.
-            let conversation = format!("00000000-0000-4000-8000-{:012x}", self.world().said.len());
-            let conversation = json!({"id": conversation, "account_id": "claude:a"});
-            task.facets
-                .insert(NATIVE_SESSION_FACET.into(), conversation);
+            let started = Started {
+                family: new.family,
+                effort: new.effort,
+            };
+            task.facets.insert(Started::FACET.into(), json!(started));
+            if new.family.client() != Client::OpenCode {
+                // Its conversation, with the login that has it.
+                let number = self.world().said.len();
+                let conversation = format!("00000000-0000-4000-8000-{number:012x}");
+                let conversation = json!({"id": conversation, "account_id": "claude:a"});
+                task.facets
+                    .insert(NATIVE_SESSION_FACET.into(), conversation);
+            }
             self.tokio.block_on(self.state.add_session(task)).unwrap();
             self.world().said.push((id.clone(), new.prompt));
             self.pane(&id, &id);
@@ -414,6 +423,35 @@ impl Bed {
         self.run();
     }
 
+    /// Stop after the scheduler approves a worker, before it asks Rex.
+    fn pending_start(&self) -> Task {
+        self.clients([says("w1 has it.", self.now() + DAY, hire())]);
+        *lock(&self.stand.now) += 120;
+        let turn = self
+            .desk
+            .look(self.clock())
+            .unwrap()
+            .into_iter()
+            .find(|task| matches!(task, Task::Think { .. }))
+            .expect("the manager's turn");
+        let answer = self.desk.carry_out(&turn, self.clock());
+        self.desk.hear(answer, self.clock());
+        self.desk
+            .look(self.clock())
+            .unwrap()
+            .into_iter()
+            .find(|task| {
+                matches!(
+                    task,
+                    Task::Do {
+                        what: Do::Open { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("the start")
+    }
+
     /// A mission whose manager started a worker, which is at work.
     fn works(&self, title: &str) -> String {
         let id = self.start(title);
@@ -499,6 +537,39 @@ fn a_worker_that_crashes_goes_on_with_its_conversation() {
     assert_eq!(bed.mission(&id).0.status_line, "The upload test is fixed.");
 }
 
+// [missions.recover] [missions.any-client]
+#[test]
+fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let hire = json!([{
+        "do": "start", "client": "opencode", "model": "local", "brief": "Fix uploads."
+    }]);
+    bed.clients([says("w1 has it.", T0 + DAY, hire)]);
+    bed.wait(120);
+    bed.wait(30);
+    let worker = bed.worker(&id).session.unwrap();
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Idle);
+    bed.run();
+    bed.wait(60);
+    assert!(bed.worker(&id).owes);
+
+    bed.crash(&worker);
+    bed.run();
+    assert!(bed.log(&id, EntryKind::Result).is_empty());
+    assert_eq!(bed.panes().len(), 2);
+    assert_eq!(bed.worker(&id).failed, 1);
+
+    assert!(bed.stand.world().running.remove(&worker));
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Exited);
+    bed.run();
+    assert!(!bed.worker(&id).owes);
+    assert_eq!(bed.worker(&id).failed, 0);
+    assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
+}
+
 #[test]
 fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     let bed = Bed::new();
@@ -545,33 +616,142 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
 }
 
+// [missions.stop]
+#[test]
+fn a_pause_archive_or_stop_cancels_a_pending_worker() {
+    for decision in [Some(MissionAct::Pause), Some(MissionAct::Archive), None] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let start = bed.pending_start();
+        if let Some(act) = decision {
+            bed.db()
+                .set_mission(&bed.desk.state.host_id().0, &id, act, bed.now())
+                .unwrap();
+        } else {
+            let stop = Act::Stop {
+                session: "w1".into(),
+            };
+            crate::missions::act(&bed.desk.state, &id, &Author::Person, &stop).unwrap();
+        }
+        let news = bed.desk.carry_out(&start, bed.clock());
+        bed.desk.hear(news, bed.clock());
+        assert!(bed.panes().is_empty());
+    }
+}
+
+#[test]
+fn only_the_current_opening_can_send_while_mission_writes_wait() {
+    use crate::missions::hands::dispatch;
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let path = bed.desk.state.database_path().unwrap();
+    let db = SqliteConn::open_file(&path).unwrap();
+    let writer = SqliteConn::open_file(&path).unwrap();
+    let send = |key: &str| {
+        dispatch(&db, &id, Role::Worker, key, || {
+            assert!(
+                writer.try_immediate().is_err(),
+                "a pause could slip through"
+            );
+        })
+        .unwrap()
+    };
+    assert_eq!(send("stale"), None);
+    assert_eq!(send(&start.key()), Some(()));
+    bed.db()
+        .set_mission(
+            &bed.desk.state.host_id().0,
+            &id,
+            MissionAct::Pause,
+            bed.now(),
+        )
+        .unwrap();
+    assert_eq!(send(&start.key()), None);
+}
+
+#[tokio::test]
+async fn settling_a_mission_closes_the_unclaimed_pane_only() {
+    use crate::home::actions::settle;
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    for (id, block) in [("late", "b-1"), ("claimed", "b-2")] {
+        let mut worker = task(id);
+        worker.state = TaskState::Launching;
+        worker.rex_block = Some(block.into());
+        worker.facets.insert(FACET.into(), facet("m", Role::Worker));
+        worker.facets.insert("vapor.opening".into(), id.into());
+        state.add_session(worker).await.unwrap();
+    }
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::claim(&home, "claimed", 1));
+    assert_eq!(
+        settle(&state, "claimed").await,
+        Settled::Started("claimed".into())
+    );
+    assert_eq!(settle(&state, "late").await, Settled::Never);
+    assert!(!mission_receipts::claim(&home, "late", 1));
+    let asked = rex.lock().unwrap();
+    let closed: Vec<_> = asked
+        .iter()
+        .filter(|ask| ask["run"] == "close")
+        .map(|ask| &ask["block"])
+        .collect();
+    assert_eq!(closed, [&json!("b-1")]);
+}
+
+#[test]
+fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
+    for (started, early) in [(false, true), (true, true), (false, false), (true, false)] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let start = bed.pending_start();
+        bed.stand.world().stuck = !started;
+        let reply = bed.desk.carry_out(&start, bed.clock());
+        let pause = || {
+            bed.db()
+                .set_mission(
+                    &bed.desk.state.host_id().0,
+                    &id,
+                    MissionAct::Pause,
+                    bed.now(),
+                )
+                .unwrap()
+        };
+        if early {
+            pause();
+        }
+        bed.desk.hear(reply, bed.clock());
+        if !early {
+            pause();
+        }
+        bed.run();
+        assert_eq!(bed.stand.world().running.contains(&start.key()), started);
+        let stage = if started { Stage::Open } else { Stage::Queued };
+        assert_eq!(bed.worker(&id).stage, stage);
+    }
+}
+
 // [missions.start-once]
 #[test]
 fn a_start_that_nobody_heard_of_happens_once() {
     let mut bed = Bed::new();
     let id = bed.start("Uploads");
-    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
-    *lock(&bed.stand.now) += 120;
-    let opens = |task: &Task| {
-        let open = |what: &Do| matches!(what, Do::Open { .. });
-        matches!(task, Task::Do { what, .. } if open(what))
-    };
-    let mut left = None;
-    while left.is_none() {
-        for task in bed.desk.look(bed.clock()).unwrap() {
-            if opens(&task) {
-                left = Some(task);
-                break;
-            }
-            let news = bed.desk.carry_out(&task, bed.clock());
-            bed.desk.hear(news, bed.clock());
-        }
-    }
+    let left = bed.pending_start();
     // The first daemon stops before it asks Rex, the second one before it hears the answer.
     bed.restart();
     let again = bed.desk.look(bed.clock()).unwrap();
-    let again = again.iter().find(|task| opens(task)).expect("the start");
-    assert_eq!(again.key(), left.unwrap().key());
+    let again = again
+        .iter()
+        .find(|task| task.key() == left.key())
+        .expect("the same start");
     let _unheard = bed.desk.carry_out(again, bed.clock());
     bed.restart();
     bed.wait(30);
@@ -775,6 +955,27 @@ fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {
 }
 
 #[test]
+fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let receipt = folder_of(&bed.desk.state).join("starts").join(start.key());
+    std::fs::create_dir_all(&receipt).unwrap();
+    for _ in 0..2 {
+        let news = bed.desk.carry_out(&start, bed.clock());
+        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if !why.is_empty()));
+        bed.desk.hear(news, bed.clock());
+    }
+    assert!(bed.panes().is_empty());
+    assert_eq!(bed.worker(&id).failed, 0);
+    assert_eq!(bed.log(&id, EntryKind::Problem).len(), 1);
+    std::fs::remove_dir(receipt).unwrap();
+    bed.wait(30);
+    assert_eq!(bed.panes(), [start.key()]);
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+}
+
+#[test]
 fn a_worker_waits_for_a_login_and_starts_by_itself() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
@@ -856,19 +1057,61 @@ fn three_managers_think_at_a_time_and_none_begins_while_an_update_waits() {
     assert_eq!(ids.iter().filter(|id| left(id)).count(), 1);
 }
 
+fn git(at: &Path, args: &[&str]) {
+    let own = [
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    let mut git = Command::new("git");
+    let done = git.arg("-C").arg(at).args(own).args(args).output();
+    assert!(done.unwrap().status.success(), "git {args:?}");
+}
+
+fn repository(bed: &Bed) -> PathBuf {
+    let app = bed.home.path().join("work");
+    std::fs::create_dir_all(&app).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
+    app
+}
+
+#[test]
+fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+
+    // Git stops recognizing the repository after the scheduler allowed a worktree.
+    let head = app.join(".git/HEAD");
+    let saved = app.join(".git/saved");
+    std::fs::rename(&head, &saved).unwrap();
+    let news = bed.desk.carry_out(&start, bed.clock());
+    assert!(news.is_later());
+    bed.desk.hear(news, bed.clock());
+    assert!(bed.panes().is_empty());
+
+    // Even without the first probe in memory, an unreadable repository must wait.
+    bed.restart();
+    bed.wait(30);
+    assert!(bed.panes().is_empty());
+    std::fs::rename(saved, head).unwrap();
+    bed.wait(60);
+    assert_eq!(bed.panes(), [start.key()]);
+    let session = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&session).unwrap();
+    let copy = PathBuf::from(task.cwd);
+    assert!(copy != app && copy.join(".git").is_file());
+}
+
 #[test]
 fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     let bed = Bed::new();
-    let app = bed.home.path().join("work");
-    std::fs::create_dir_all(&app).unwrap();
-    let git = |at: &Path, args: &[&str]| {
-        let own = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
-        let mut git = Command::new("git");
-        let done = git.arg("-C").arg(at).args(own).args(args).output();
-        assert!(done.unwrap().status.success(), "git {args:?}");
-    };
-    git(&app, &["init", "-q", "-b", "main"]);
-    git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
+    let app = repository(&bed);
     let id = bed.works("Uploads");
     let worker = bed.worker(&id).session.unwrap();
     let task = bed.stand.state.get_task(&worker).unwrap();

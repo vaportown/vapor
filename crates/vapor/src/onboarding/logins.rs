@@ -99,6 +99,11 @@ impl Account {
     }
 }
 
+/// A shell override can help find a login, but it doesn't say where Vapor saved it.
+pub(crate) fn saved_folder(row: &AccountRecord) -> Option<&str> {
+    row.config_dir.as_deref().filter(|dir| !dir.is_empty())
+}
+
 impl Place {
     /// The place a client uses when nobody names a folder.
     pub(crate) fn own(client: ProviderKind, home: &Path) -> Self {
@@ -118,8 +123,7 @@ impl Place {
 
     /// The place of a login that Vapor has.
     pub(crate) fn of(row: &AccountRecord, home: &Path) -> Self {
-        let named = row.config_dir.as_deref().filter(|dir| !dir.is_empty());
-        match (row.provider, named) {
+        match (row.provider, saved_folder(row)) {
             (ProviderKind::Claude | ProviderKind::Codex, Some(dir)) => Self {
                 client: row.provider,
                 folder: Some(dir.into()),
@@ -268,7 +272,8 @@ pub(crate) fn hold(readiness: &AccountReadiness) -> Option<&str> {
     }
 }
 
-/// Whether Vapor set this login aside until somebody signs in again.
+/// Vapor records sign-in problems as signed out or as a provider restriction without
+/// a reset. A person's hold is Held or has a deadline, regardless of the reason.
 pub(crate) fn needed_sign_in(readiness: &AccountReadiness) -> bool {
     match readiness {
         AccountReadiness::SignedOut => true,
@@ -320,11 +325,9 @@ pub(crate) async fn shell_login(
         folder: Some(folder),
     };
     let mut rows = rows(client.snapshot().await?, ProviderKind::Claude, home);
-    let has_folder = |row: &AccountRecord| row.config_dir.as_deref().is_some_and(|d| !d.is_empty());
-    if rows
-        .iter()
-        .any(|row| has_folder(row) && Place::of(row, home).shares_files_with(&place, home))
-    {
+    if rows.iter().any(|row| {
+        saved_folder(row).is_some() && Place::of(row, home).shares_files_with(&place, home)
+    }) {
         return Ok(None);
     }
     let (asked, at) = (place.clone(), home.to_owned());
@@ -334,7 +337,7 @@ pub(crate) async fn shell_login(
     };
     // Vapor 0.7 saved no folder for this login, and its sessions used the shell's.
     let theirs = |row: &AccountRecord| {
-        !has_folder(row)
+        saved_folder(row).is_none()
             && address(row).is_none_or(|address| address.eq_ignore_ascii_case(&account.email))
     };
     let new = record(&place, &account);

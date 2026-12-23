@@ -566,27 +566,29 @@ fn routes_at(
 /// the session's usage counts for its login. All other overrides require separate evidence.
 pub fn metered_options<'a>(kind: ProviderKind, options: impl Iterator<Item = &'a str>) -> bool {
     let args: Vec<_> = options.take(8).collect();
+    // Until a login has listed its models, Claude Code gets a family's name.
+    let ours = |model: &str| {
+        ModelFamily::release(model).is_some_and(|(f, _)| f.provider() == kind)
+            || kind == ProviderKind::Claude && ["fable", "opus", "sonnet"].contains(&model)
+    };
     match args.as_slice() {
         ["--settings", consent] if kind == ProviderKind::Claude => *consent == WORKFLOW_CONSENT,
         ["--model", _, "--settings", consent] if kind == ProviderKind::Claude => {
             *consent == WORKFLOW_CONSENT
         }
         ["--model", model, "--effort", effort] if kind == ProviderKind::Claude => {
-            EFFORTS.contains(effort)
-                && ModelFamily::release(model).is_some_and(|(f, _)| f.provider() == kind)
+            EFFORTS.contains(effort) && ours(model)
         }
         ["--model", model, "--effort", effort, "--settings", settings]
             if kind == ProviderKind::Claude =>
         {
-            *settings == WORKFLOW_CONSENT
-                && EFFORTS.contains(effort)
-                && ModelFamily::release(model).is_some_and(|(f, _)| f.provider() == kind)
+            *settings == WORKFLOW_CONSENT && EFFORTS.contains(effort) && ours(model)
         }
         ["--model", model, "-c", setting] if kind == ProviderKind::Codex => {
             EFFORTS
                 .iter()
                 .any(|e| *setting == format!("model_reasoning_effort=\"{e}\""))
-                && ModelFamily::release(model).is_some_and(|(f, _)| f.provider() == kind)
+                && ours(model)
         }
         _ => false,
     }
