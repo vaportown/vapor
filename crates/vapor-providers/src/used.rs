@@ -343,6 +343,8 @@ struct Came<'a> {
     #[serde(rename = "requestId", borrow)]
     request: Option<Cow<'a, str>>,
     usage: Option<ClaudeUsage>,
+    #[serde(rename = "isAborted")]
+    stopped: Option<bool>,
 }
 
 /// One row says which model was asked, the next what it was asked, and a later one what came.
@@ -368,8 +370,11 @@ fn claude_call(line: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
         memory.calls.drain(..old);
         return None;
     };
-    // Without a request there was no answer. A call that was stopped may still have cost.
-    let (request, usage) = (came.request?, came.usage?);
+    // Without a request there was no answer, and an error costs nothing. A call that was
+    // stopped may have cost something, also when its numbers never came.
+    let stopped = came.stopped == Some(true);
+    let usage = came.usage.or(stopped.then(ClaudeUsage::default));
+    let (request, usage) = (came.request?, usage?);
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     let model = asked(memory).unwrap_or_default();
     Some(claude_answers(&request, at, &model, usage))

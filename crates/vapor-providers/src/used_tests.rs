@@ -241,6 +241,18 @@ fn a_call_that_shortens_a_conversation_has_the_model_it_was_sent_to() {
 }
 
 #[test]
+fn a_call_that_was_stopped_before_its_numbers_came_says_that_something_is_missing() {
+    let stopped = json!({"requestId": "req-7", "isAnswered": false, "isAborted": true});
+    let mut refused = stopped.clone();
+    refused["isAborted"] = json!(false);
+    refused["status"] = json!(529);
+    let rows = [call("a", stopped), call("b", refused)].concat();
+    let answers = read(Writer::ClaudeCalls, &rows);
+    assert_eq!((answers.len(), answers[0].tokens), (1, None));
+    assert_eq!(answers[0].model, "claude-opus-5-6");
+}
+
+#[test]
 fn a_call_that_names_no_row_has_no_model() {
     let [_, _, came] = call(
         "a",
