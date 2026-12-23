@@ -9,7 +9,7 @@
 
 use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
-use crate::keys::{ASK_STATUS, Input, Parser};
+use crate::keys::{Input, Parser};
 use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
@@ -157,9 +157,9 @@ pub enum Ended {
 
 /// The terminal's text color and background, in case the person changes them.
 const ASK_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
-/// When to check whether a lone Esc was the Esc key.
+/// A lone Esc after this long is the Esc key.
 const ESC: u64 = 30;
-/// When to check whether the end of pasted text got lost.
+/// Recover the text if the end of a paste hasn't arrived after this much silence.
 const PASTE: u64 = 10_000;
 /// Input that arrives together is drawn together, but never later than this.
 const TOGETHER: u64 = 8;
@@ -337,9 +337,7 @@ fn drive_loop<'a>(
         let ms = clock.ms();
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
-            if parser.idle(&mut inputs) {
-                host.write(ASK_STATUS)?;
-            }
+            parser.settle(&mut inputs);
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
                 screen.input(input, ms);
@@ -402,7 +400,13 @@ fn drive_loop<'a>(
         }
         feed.drawn(link, &screen);
     };
-    let _ = host.write(painter.close().as_bytes());
+    let mut last = painter.close();
+    if ended == Ended::Exit(Exit::Restart) {
+        // A terminal without an alternate screen would leave the old setup buttons
+        // under the new program's question about restarting the service.
+        last.push_str("\x1b[2J\x1b[H");
+    }
+    let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
         let _ = into.send(Save {
             screen: screen.save(own.look(options)),
@@ -861,6 +865,24 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_clears_the_old_screen_before_the_next_program_prints() {
+        let show = show(Options::default());
+        let mut terminal = VtScreen::new(24, 80, 0);
+        terminal.feed(show.written.recv().unwrap().as_bytes());
+        assert!(!terminal.visible_lines().concat().trim().is_empty());
+
+        let (ended, last) = show.end(Event::Daemon(1, FromDaemon::Restart));
+        assert_eq!(ended, Ended::Exit(Exit::Restart));
+        terminal.feed(last.as_bytes());
+        assert!(terminal.visible_lines().concat().trim().is_empty());
+        terminal.feed(b"Waiting for the service");
+        assert_eq!(
+            terminal.visible_lines().join("\n").trim_end(),
+            "Waiting for the service"
+        );
+    }
+
+    #[test]
     fn a_missed_change_opens_another_feed_and_the_old_one_stops_counting() {
         let folder = tempfile::tempdir().unwrap();
         let saved = folder.path().join("screen.json");
@@ -1075,10 +1097,15 @@ mod tests {
 
     // [screen.letters]
     #[test]
-    fn no_pause_in_a_paste_can_press_enter() {
+    fn no_pause_in_a_paste_marker_can_press_enter() {
         let paste = b"\x1b[200~hello\rworld\x1b[201~";
         for cut in 1..paste.len() {
-            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE, PASTE + 1] {
+            // Silence ends the body, but a split marker may still finish afterwards.
+            let marker = cut < b"\x1b[200~".len() || cut > paste.len() - b"\x1b[201~".len();
+            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE]
+                .into_iter()
+                .chain(marker.then_some(PASTE + 1))
+            {
                 let home = HomeEvent::All(Box::new(sample::quiet()));
                 let at = 500 + pause;
                 let events = vec![
@@ -1123,16 +1150,20 @@ mod tests {
 
     #[test]
     fn silence_or_escape_recovers_an_unfinished_paste_without_sending_it() {
-        for (end, wait) in [("", 10_001), ("\x1b", 50), ("\x1b[27u", 50)] {
+        for (end, wait) in [
+            ("", PASTE + 1),
+            ("\x1b[20", PASTE + 1),
+            ("\x1b", 50),
+            ("\x1b[27u", 50),
+        ] {
             let home = HomeEvent::All(Box::new(sample::quiet()));
             let events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 (500, Event::Bytes(b"\x1b[200~violet\rindigo".into())),
                 (600, Event::Bytes(end.into())),
-                (600 + wait, Event::Bytes(b"\x1b[0n\x7f".into())),
+                (600 + wait, Event::Bytes(b"\x7f".into())),
             ];
             let played = play(events, 700 + wait);
-            assert!(played.written.iter().any(|s| s.as_bytes() == ASK_STATUS));
             assert!(played.requests.is_empty());
             let shown = played.shown;
             assert!(
