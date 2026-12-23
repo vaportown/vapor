@@ -7,6 +7,8 @@ out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
 daemon=(vapord vapor-store)
 
 restore() { # part
+  # The check itself starts a new file. This line stays only when the job never gets there.
+  echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
   local id="" base name
   for name in "base-$1" base-test; do
@@ -14,7 +16,13 @@ restore() { # part
       --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
   done
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
-  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
+  # Up to 4 GB. A download that stalls for 30 seconds starts again once.
+  if ! curl -fsSL --retry 1 --retry-all-errors --speed-limit 1000000 --speed-time 30 --config - \
+    -o "$RUNNER_TEMP/base.zip" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+    <<< "header = \"Authorization: Bearer $GH_TOKEN\""; then
+    rm -f "$RUNNER_TEMP/base.zip"
+    echo "The saved build did not arrive. This run compiles everything."; return 0
+  fi
   unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | zstd -dc | tar -xf - -C "$HOME"
   rm "$RUNNER_TEMP/base.zip"
   # Cargo rebuilds a file that is newer than its last build. Make every file old,
