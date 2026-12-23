@@ -2149,6 +2149,11 @@ impl VaporClient {
         self.report_event(event, &mut None).await.map(|_| ())
     }
 
+    /// The session sender is the sole listener for a lost wrapper registration.
+    pub(crate) fn daemon_restarted(&self) -> &tokio::sync::Notify {
+        &self.reports.restarted
+    }
+
     /// Keep `retry_id` with this event until acknowledged. A new state gets its own ID.
     pub(crate) async fn report_event(
         &self,
