@@ -628,6 +628,7 @@ fn an_answer_that_doesnt_fit_is_refused() {
 fn a_worker_runs_on_any_client() {
     for model in Family::ALL {
         let mut bed = Bed::new();
+        bed.mission.models = vec![model];
         bed.wait(120);
         let start = Act::Start {
             client: model.client(),
@@ -639,6 +640,80 @@ fn a_worker_runs_on_any_client() {
         assert_eq!(bed.worker("w1").model, model);
         assert_eq!(bed.todo(), [open(W1, "w1", None)]);
     }
+}
+
+// A manager decides alone, so it takes nothing weaker than the person's own model.
+#[test]
+fn a_manager_hires_nothing_weaker_than_the_persons_model() {
+    for (model, allowed) in [
+        (Family::Opus, true),
+        (Family::Astra, true),
+        (Family::Neon, true),
+        (Family::Fable, false),
+        (Family::Sonnet, false),
+        (Family::Sol, false),
+        (Family::Terra, false),
+        (Family::Helium, false),
+    ] {
+        let mut bed = Bed::new();
+        assert_eq!(bed.seen.usual, Family::Opus);
+        assert!(bed.mission.models.is_empty());
+        bed.wait(120);
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        let hired = bed.manager.workers.len();
+        assert_eq!(hired, usize::from(allowed), "{model:?}");
+    }
+}
+
+#[test]
+fn a_worker_can_move_up_on_its_client_or_take_the_first_model_elsewhere() {
+    let mut bed = Bed::new();
+    bed.seen.usual = Family::Sol;
+    for (model, allowed) in [
+        (Family::Astra, true),
+        (Family::Sol, true),
+        (Family::Terra, false),
+        (Family::Opus, true),
+        (Family::Sonnet, false),
+        (Family::Neon, true),
+        (Family::Carbon, false),
+    ] {
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        assert_eq!(
+            bed.view().act(&Author::Manager, &start).is_ok(),
+            allowed,
+            "{model:?}"
+        );
+    }
+}
+
+#[test]
+fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
+    let mut bed = Bed::new();
+    bed.seen.usual = Family::DeepSeek;
+    let start = Act::Start {
+        client: Client::OpenCode,
+        model: Family::DeepSeek,
+        effort: None,
+        brief: "Fix it.".into(),
+    };
+    assert_eq!(model_for(&[], Some(bed.seen.usual)), Family::Opus);
+    for by in [Author::Manager, Author::Chat, Author::Person] {
+        assert!(bed.view().act(&by, &start).is_err());
+    }
+    bed.mission.models = vec![Family::Opus, Family::DeepSeek];
+    assert!(bed.view().act(&Author::Manager, &start).is_ok());
 }
 
 #[test]
