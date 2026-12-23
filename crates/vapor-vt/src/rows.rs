@@ -7,135 +7,150 @@
 //! phrase: every helper answers a question about one row, and the readers decide which rows
 //! are the client's own by where they sit.
 
-/// Columns a character takes in a terminal: zero for combining and zero-width characters,
-/// two for East Asian wide and emoji, one otherwise.
-pub(crate) const fn display_width(ch: char) -> usize {
-    let u = ch as u32;
-    if matches!(
-        u,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0x200B..=0x200D
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0xFEFF
-    ) {
-        return 0;
-    }
-    if matches!(
-        u,
-        0x1100..=0x115F
-            | 0x2E80..=0x303E
-            | 0x3040..=0x33BF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-    ) {
-        return 2;
-    }
-    1
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+/// Where a character goes in its row, as the clients count when they wrap their text and name
+/// a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// It has one column of its own, or two if it is wide.
+    Own(usize),
+    /// It belongs to the character before it, which gets this many more columns.
+    Joins(usize),
+    /// It takes no column, and no character stands before it.
+    Nowhere,
 }
 
-/// Whether every terminal gives `ch` one column. Marks, joiners, and selectors take none, and
-/// emoji and East Asian wide characters take two. The scripts from Devanagari to Khmer hold
-/// marks in most words, so none of their characters count.
-pub(crate) const fn one_column(ch: char) -> bool {
-    (ch < '\u{300}' && ch != '\u{ad}')
-        || !matches!(
-            ch as u32,
-            0xAD
-                | 0x300..=0x36F
-                | 0x483..=0x489
-                | 0x591..=0x5C7
-                | 0x600..=0x605
-                | 0x610..=0x61C
-                | 0x64B..=0x65F
-                | 0x670
-                | 0x6D6..=0x6ED
-                | 0x700..=0x109F
-                | 0x1100..=0x11FF
-                | 0x135D..=0x135F
-                | 0x1700..=0x1CFF
-                | 0x1DC0..=0x1DFF
-                | 0x200B..=0x200F
-                | 0x2028..=0x202E
-                | 0x2060..=0x206F
-                | 0x20D0..=0x20FF
-                | 0x231A..=0x231B
-                | 0x2329..=0x232A
-                | 0x23E9..=0x23EC
-                | 0x23F0
-                | 0x23F3
-                | 0x25FD..=0x25FE
-                | 0x2614..=0x2615
-                | 0x2630..=0x2637
-                | 0x2648..=0x2653
-                | 0x267F
-                | 0x268A..=0x268F
-                | 0x2693
-                | 0x26A1
-                | 0x26AA..=0x26AB
-                | 0x26BD..=0x26BE
-                | 0x26C4..=0x26C5
-                | 0x26CE
-                | 0x26D4
-                | 0x26EA
-                | 0x26F2..=0x26F3
-                | 0x26F5
-                | 0x26FA
-                | 0x26FD
-                | 0x2705
-                | 0x270A..=0x270B
-                | 0x2728
-                | 0x274C
-                | 0x274E
-                | 0x2753..=0x2755
-                | 0x2757
-                | 0x2795..=0x2797
-                | 0x27B0
-                | 0x27BF
-                | 0x2B1B..=0x2B1C
-                | 0x2B50
-                | 0x2B55
-                | 0x2CEF..=0x2CF1
-                | 0x2D7F
-                | 0x2DE0..=0x2DFF
-                | 0x2E80..=0x303E
-                | 0x3040..=0xA4CF
-                | 0xA66F..=0xA67D
-                | 0xA69E..=0xA69F
-                | 0xA6F0..=0xA6F1
-                | 0xA800..=0xD7FF
-                | 0xF900..=0xFAFF
-                | 0xFB1E
-                | 0xFE00..=0xFE6F
-                | 0xFEFF..=0xFF60
-                | 0xFF9E..=0xFFA0
-                | 0xFFE0..=0xFFE6
-                | 0xFFF0..=0xFFFB
-                | 0x1_0000..
-        )
+/// The last character with columns of its own, and what joined it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cluster {
+    base: Option<char>,
+    columns: usize,
+    /// A joiner came last. An emoji after it is drawn into the same columns.
+    joiner: bool,
+}
+
+impl Cluster {
+    /// A character of ASCII takes one column.
+    pub(crate) const fn ascii(base: Option<char>) -> Self {
+        Self {
+            base,
+            columns: 1,
+            joiner: false,
+        }
+    }
+
+    /// Adds the next character of a row. Also tells how many columns more or fewer another
+    /// program can give it.
+    pub(crate) fn add(&mut self, ch: char) -> (Place, usize) {
+        let emoji = |ch: char| {
+            matches!(
+                ch,
+                '\u{2194}'..='\u{21aa}'
+                    | '\u{2300}'..='\u{23ff}'
+                    | '\u{25aa}'..='\u{27bf}'
+                    | '\u{2b05}'..='\u{2b55}'
+                    | '\u{1f000}'..='\u{1faff}'
+            )
+        };
+        let own = ch.width().unwrap_or(1).min(2);
+        let joined = std::mem::replace(&mut self.joiner, ch == '\u{200d}') && emoji(ch);
+        let more = match self.base {
+            // Joined emoji are drawn as one.
+            Some(base) if joined && self.columns == 2 && emoji(base) => Some(0),
+            // The selector makes an emoji of a sign, and a skin tone colors the emoji before it.
+            Some(base) if matches!(ch, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}') => {
+                let both = String::from_iter([base, ch]).width();
+                (both <= 2).then(|| both.saturating_sub(self.columns))
+            }
+            Some(_) if own == 0 => Some(0),
+            _ => None,
+        };
+        let slack = slack(ch).max(usize::from(joined && more.is_none()));
+        let Some(more) = more else {
+            if own == 0 {
+                return (Place::Nowhere, slack.max(1));
+            }
+            (self.base, self.columns) = (Some(ch), own);
+            return (Place::Own(own), slack);
+        };
+        self.columns += more;
+        if ch == '\u{200b}' {
+            // Antigravity sets joined emoji apart with this space, which takes no column.
+            *self = Self::default();
+        }
+        (Place::Joins(more), slack)
+    }
+}
+
+/// How many columns more or fewer than here a program can give to `ch`. It can have no width by
+/// itself, belong to a script whose letters and marks join in many ways, or be a newer emoji
+/// than some programs know.
+const fn slack(ch: char) -> usize {
+    match ch as u32 {
+        0x2E3A..=0x2E3B | 0x302E..=0x302F | 0x3164 => 3,
+        0x80..=0x9F
+        | 0xAD
+        | 0x600..=0x605
+        | 0x61C
+        | 0x6DD
+        | 0x70F
+        | 0x870..=0xDFF
+        | 0xE33
+        | 0xEB3
+        | 0xF00..=0x109F
+        | 0x1160..=0x11FF
+        | 0x1700..=0x1CFF
+        | 0x2028..=0x202E
+        | 0x2060..=0x206F
+        | 0x2630..=0x2637
+        | 0x268A..=0x268F
+        | 0x2D7F
+        | 0x302A..=0x302D
+        | 0x3099..=0x309A
+        | 0x31E4..=0x31E5
+        | 0x4DC0..=0x4DFF
+        | 0xA800..=0xABFF
+        | 0xD7B0..=0xD7FF
+        | 0xE000..=0xF8FF
+        | 0xFE00..=0xFE0E
+        | 0xFEFF
+        | 0xFF9E..=0xFFA0
+        | 0xFFF0..=0xFFFB
+        | 0x1_0000..=0x1_EFFF
+        | 0x1_F6D8
+        | 0x1_FA89..=0x1_FA8F
+        | 0x1_FABE
+        | 0x1_FAC6..=0x1_FACD
+        | 0x1_FADC..=0x1_FADF
+        | 0x1_FAE9..=0x1_FAEF
+        | 0xE_0000.. => 1,
+        _ => 0,
+    }
+}
+
+/// The columns that `text` takes, and how many more another program can give it.
+fn measure(text: &str) -> (usize, usize) {
+    let mut cluster = Cluster::default();
+    text.chars().fold((0, 0), |(columns, more), ch| {
+        let (place, slack) = cluster.add(ch);
+        let own = match place {
+            Place::Own(own) | Place::Joins(own) => own,
+            Place::Nowhere => 0,
+        };
+        (columns + own, more + slack)
+    })
 }
 
 /// The columns `text` takes as the client measured it when it wrapped its rows.
 pub(crate) fn text_width(text: &str) -> usize {
-    text.chars().map(display_width).sum()
+    measure(text).0
 }
 
-/// The furthest column `text` can reach. [`crate::VtScreen`] stores one character per cell
-/// whatever its width, so a row is as wide as its character count there and as wide as its
-/// display width in the client's own arithmetic. A check for text that reaches the
-/// terminal's edge takes the larger of the two.
+/// The furthest column `text` can reach, for a check whether it fills its row.
 pub(crate) fn reach(text: &str) -> usize {
-    text_width(text).max(text.chars().count())
+    let (columns, more) = measure(text);
+    columns + more
 }
 
 /// Leading spaces of a row.
@@ -586,15 +601,51 @@ pub(crate) fn is_dialog_hint(line: &str) -> bool {
 mod tests {
     use super::*;
 
+    // Recorded: Codex and Claude Code print the first form of an emoji. Antigravity drops the
+    // selector and sets joined emoji apart.
     #[test]
-    fn widths_follow_the_terminal_and_the_grid() {
-        assert_eq!(text_width("abc"), 3);
-        assert_eq!(text_width("日本"), 4);
-        assert_eq!(text_width("a\u{200c}b"), 2);
-        // The grid keeps a zero-width character in a cell of its own.
-        assert_eq!(reach("a\u{200c}b"), 3);
-        assert_eq!(reach("日本"), 4);
+    fn text_is_as_wide_as_the_clients_count_it() {
+        for (text, columns) in [
+            ("abc", 3),
+            ("⏺ ❯ ─ ✓ “a” …", 13),
+            ("日本", 4),
+            ("ｱ、", 3),
+            ("e\u{301}a\u{200c}b", 3),
+            ("✅🥱", 4),
+            ("❤\u{fe0f}⚠\u{fe0f}", 4),
+            ("❤⚠", 2),
+            ("✅\u{fe0f}", 2),
+            ("1\u{fe0f}\u{20e3}", 2),
+            ("1\u{20e3}", 1),
+            ("🇯🇵", 2),
+            ("👍🏽✌🏽", 4),
+            ("👍\u{200b}🏽", 4),
+            ("a🏽", 3),
+            ("👨\u{200d}👩\u{200d}👧", 2),
+            ("👨\u{200d}\u{200b}👩\u{200d}\u{200b}👧", 6),
+            ("❤\u{fe0f}\u{200d}🔥🕵🏽\u{200d}♀\u{fe0f}", 4),
+            ("✅\u{200d}a", 3),
+        ] {
+            assert_eq!(text_width(text), columns, "{text:?}");
+            assert_eq!(reach(text), columns, "{text:?}");
+        }
         assert_eq!(indent("   x "), 3);
+    }
+
+    #[test]
+    fn a_disputed_width_reaches_further_than_the_text() {
+        for (text, columns) in [
+            ("🫩", 1),
+            ("\u{ad}", 0),
+            ("\u{301}", 0),
+            ("क\u{94d}ष", 2),
+            ("❤\u{200d}🔥", 3),
+            ("⌚\u{fe0e}", 2),
+            ("\u{17d8}", 2),
+        ] {
+            assert_eq!(text_width(text), columns, "{text:?}");
+            assert!(reach(text) > columns, "{text:?}");
+        }
     }
 
     #[test]

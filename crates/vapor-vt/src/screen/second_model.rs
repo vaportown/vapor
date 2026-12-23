@@ -2,17 +2,48 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A second model of a terminal, to hold [`VtScreen`] against. It has no parser and is slow:
-//! a control is a value, and rows and characters move one at a time.
+//! a control is a value, and rows and characters move one at a time. It knows how wide each
+//! text is, and does one thing or the other where terminals differ.
 
-use super::VtScreen;
+use std::ops::Range;
+
+use super::{VtScreen, WIDE_END};
 use proptest::prelude::*;
 
 /// Drawn before the test begins, for another width. No control draws it again.
 const OLD: char = '#';
 
+/// Each has a width that everybody agrees on. The last ones begin with a narrow character that
+/// gets wider.
+const TEXTS: [(&str, usize); 11] = [
+    ("a", 1),
+    ("b", 1),
+    (" ", 1),
+    ("─", 1),
+    ("e\u{301}", 1),
+    ("日", 2),
+    ("✅", 2),
+    ("👍🏽", 2),
+    ("👨\u{200d}👩", 2),
+    ("❤\u{fe0f}", 2),
+    ("1\u{fe0f}\u{20e3}", 2),
+];
+
+/// Each with a width that some terminal gives it. The mark belongs to the text before it, and
+/// is disputed where there is none.
+const DISPUTED: [(&str, usize); 6] = [
+    ("🫩", 1),
+    ("🫩", 2),
+    ("\u{ad}", 0),
+    ("\u{ad}", 1),
+    ("क", 2),
+    (MARK, 0),
+];
+const MARK: &str = "\u{301}";
+
 #[derive(Clone, Debug)]
 enum Control {
-    Text(char),
+    Text(&'static str, usize),
     /// Return, line feed, backspace, or tab.
     Byte(u8),
     Escape(u8),
@@ -24,7 +55,7 @@ enum Control {
 impl Control {
     fn bytes(&self) -> Vec<u8> {
         match self {
-            Self::Text(ch) => ch.to_string().into_bytes(),
+            Self::Text(text, _) => text.as_bytes().to_vec(),
             Self::Byte(byte) => vec![*byte],
             Self::Escape(last) => vec![0x1b, *last],
             Self::Csi(numbers, last) => {
@@ -39,11 +70,11 @@ impl Control {
     }
 }
 
-fn control() -> impl Strategy<Value = Control> {
+fn control(texts: Vec<(&'static str, usize)>) -> impl Strategy<Value = Control> {
     use prop::sample::select;
     let number = prop_oneof![12 => 0u16..=9, 1 => Just(300u16)];
     prop_oneof![
-        8 => select(vec!['a', 'b', ' ', '─']).prop_map(Control::Text),
+        10 => select(texts).prop_map(|(text, width)| Control::Text(text, width)),
         3 => select(b"\r\n\x08\t".to_vec()).prop_map(Control::Byte),
         3 => select(b"78DEM".to_vec()).prop_map(Control::Escape),
         12 => (
@@ -58,11 +89,22 @@ fn control() -> impl Strategy<Value = Control> {
     ]
 }
 
+/// A character with its marks, or `None` where the one before it goes on.
+type Cell = Option<String>;
+
+fn blank() -> Cell {
+    Some(" ".to_owned())
+}
+
 struct Second {
     height: usize,
     width: usize,
+    /// Where terminals differ, this one does what tmux does, and otherwise what xterm does.
+    tmux: bool,
+    /// Something happened that terminals differ about.
+    disputed: bool,
     /// The main screen and the alternate one, each with what it saved of the cursor.
-    screens: [Vec<Vec<char>>; 2],
+    screens: [Vec<Vec<Cell>>; 2],
     saved: [(usize, usize, bool); 2],
     shown: usize,
     row: usize,
@@ -73,15 +115,20 @@ struct Second {
     bottom: usize,
     wraps: bool,
     inserts: bool,
-    last: Option<char>,
+    /// The last character with columns of its own, for `CSI b`, and its width.
+    last: Option<(&'static str, usize)>,
+    /// Text came last. A mark after it joins it.
+    joins: bool,
 }
 
 impl Second {
-    fn blank(height: usize, width: usize) -> Self {
+    fn blank(height: usize, width: usize, tmux: bool) -> Self {
         Self {
             height,
             width,
-            screens: [(); 2].map(|()| vec![vec![' '; width]; height]),
+            tmux,
+            disputed: false,
+            screens: [(); 2].map(|()| vec![vec![blank(); width]; height]),
             saved: [(0, 0, false); 2],
             shown: 0,
             row: 0,
@@ -92,17 +139,28 @@ impl Second {
             wraps: true,
             inserts: false,
             last: None,
+            joins: false,
         }
     }
 
-    fn rows(&mut self) -> &mut Vec<Vec<char>> {
+    fn rows(&mut self) -> &mut Vec<Vec<Cell>> {
         &mut self.screens[self.shown]
+    }
+
+    /// The text of a row, without the blanks at its end.
+    fn line(&self, row: usize) -> String {
+        let text: String = self.screens[self.shown][row]
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        text.trim_end_matches(' ').to_owned()
     }
 
     /// Takes a row out and puts a blank one in, `times` times.
     fn shift(&mut self, times: usize, out: usize, back: usize) {
         for _ in 0..times.min(self.height) {
-            let blank = vec![' '; self.width];
+            let blank = vec![blank(); self.width];
             self.rows().remove(out);
             self.rows().insert(back, blank);
         }
@@ -117,22 +175,94 @@ impl Second {
         }
     }
 
-    fn text(&mut self, ch: char) {
-        if self.full && self.wraps {
-            self.col = 0;
-            self.down();
+    /// Whether the character before column `at` goes on in it.
+    fn goes_on(&mut self, row: usize, at: usize) -> bool {
+        matches!(self.rows()[row].get(at), Some(None))
+    }
+
+    /// Blanks a character that goes on at `at`.
+    fn halve(&mut self, row: usize, at: usize) {
+        if self.goes_on(row, at) {
+            self.rows()[row][at - 1..=at].fill(blank());
         }
-        let (row, col, width, inserts) = (self.row, self.col, self.width, self.inserts);
-        let cells = &mut self.rows()[row];
-        if inserts {
-            cells.insert(col, ch);
-            cells.truncate(width);
-        } else {
-            cells[col] = ch;
+    }
+
+    fn erase(&mut self, row: usize, cells: Range<usize>) {
+        if self.goes_on(row, cells.start) || self.goes_on(row, cells.end) {
+            self.disputed = true;
+            self.halve(row, cells.end);
+            if !self.tmux {
+                self.halve(row, cells.start);
+            }
         }
-        self.full = col + 1 == width;
-        self.col += usize::from(!self.full);
-        self.last = Some(ch);
+        self.rows()[row][cells].fill(blank());
+    }
+
+    fn insert(&mut self, n: usize) {
+        let (row, col, width) = (self.row, self.col, self.width);
+        self.disputed |= self.goes_on(row, col);
+        self.halve(row, col);
+        self.erase(row, width - n..width);
+        self.rows()[row][col..].rotate_right(n);
+    }
+
+    fn text(&mut self, text: &'static str, width: usize) {
+        let joins = std::mem::replace(&mut self.joins, true);
+        self.disputed |= text != MARK && DISPUTED.iter().any(|(disputed, _)| *disputed == text);
+        if width == 0 {
+            if joins {
+                let row = self.row;
+                let mut col = self.col - usize::from(!self.full);
+                while self.goes_on(row, col) {
+                    col -= 1;
+                }
+                if let Some(cell) = &mut self.rows()[row][col] {
+                    cell.push_str(text);
+                }
+            } else {
+                self.disputed = true;
+                self.joins = false;
+            }
+            return;
+        }
+        // The first character comes alone, and the others can make it wider.
+        let grows = width == 2 && text.starts_with(['❤', '1']);
+        let first = text.chars().next().map_or(0, char::len_utf8);
+        if text != "\u{ad}" {
+            self.last = Some((&text[..first], if grows { 1 } else { width }));
+        }
+        self.disputed |= grows && self.inserts;
+        let room = self.width - self.col - usize::from(self.full);
+        if width > room {
+            self.disputed |= width == 2 && (!self.wraps || (grows && room == 1));
+            if self.wraps {
+                if room == 1 {
+                    let (row, col) = (self.row, self.col);
+                    self.disputed |= self.rows()[row][col] != blank();
+                    if !self.tmux {
+                        self.rows()[row][col] = blank();
+                    }
+                }
+                self.col = 0;
+                self.down();
+            } else if self.tmux && width == 2 {
+                return;
+            } else {
+                self.col = self.width - width;
+            }
+        }
+        if self.inserts {
+            self.insert(width);
+        }
+        let (row, col) = (self.row, self.col);
+        self.halve(row, col);
+        self.halve(row, col + width);
+        self.rows()[row][col] = Some(text.to_owned());
+        if width == 2 {
+            self.rows()[row][col + 1] = None;
+        }
+        self.full = col + width == self.width;
+        self.col = col + width - usize::from(self.full);
     }
 
     fn save(&mut self) {
@@ -149,7 +279,7 @@ impl Second {
     }
 
     fn clear(&mut self) {
-        self.rows().iter_mut().for_each(|row| row.fill(' '));
+        self.rows().iter_mut().for_each(|row| row.fill(blank()));
     }
 
     fn mode(&mut self, mode: u16, on: bool) {
@@ -226,41 +356,32 @@ impl Second {
                 }
             }
             b'J' | b'K' => {
-                let mode = number(0);
-                for (y, cells) in self.rows().iter_mut().enumerate() {
-                    for (x, cell) in cells.iter_mut().enumerate() {
-                        let erased = (last == b'J' || y == row)
-                            && match mode {
-                                0 => (y, x) >= (row, col),
-                                1 => (y, x) <= (row, col),
-                                2 => true,
-                                3 => last == b'J',
-                                _ => false,
-                            };
-                        if erased {
-                            *cell = ' ';
-                        }
-                    }
+                let whole = last == b'J';
+                for y in 0..height {
+                    let cells = match number(0) {
+                        0 if y == row => col..width,
+                        1 if y == row => 0..col + 1,
+                        0 if whole && y > row => 0..width,
+                        1 if whole && y < row => 0..width,
+                        2 if whole || y == row => 0..width,
+                        _ => continue,
+                    };
+                    self.erase(y, cells);
                 }
             }
-            b'X' | b'P' | b'@' => {
-                let cells = &mut self.rows()[row];
-                for at in 0..n.min(width - col) {
-                    match last {
-                        b'X' => cells[col + at] = ' ',
-                        b'P' => {
-                            cells.remove(col);
-                            cells.push(' ');
-                        }
-                        _ => {
-                            cells.insert(col, ' ');
-                            cells.pop();
-                        }
-                    }
+            b'X' | b'P' => {
+                let n = n.min(width - col);
+                self.erase(row, col..col + n);
+                if last == b'P' {
+                    self.rows()[row][col..].rotate_left(n);
                 }
             }
+            b'@' => self.insert(n.min(width - col)),
             b'L' | b'M' if (self.top..=self.bottom).contains(&row) => {
-                self.col = 0;
+                self.disputed |= col > 0;
+                if !self.tmux {
+                    self.col = 0;
+                }
                 let bottom = self.bottom;
                 let (out, back) = if last == b'L' {
                     (bottom, row)
@@ -286,9 +407,9 @@ impl Second {
             b'u' => self.restore(),
             b'h' | b'l' if number(0) == 4 => self.inserts = last == b'h',
             b'b' => {
-                if let Some(ch) = self.last {
+                if let Some((text, columns)) = self.last {
                     for _ in 0..n.min(height * width) {
-                        self.text(ch);
+                        self.text(text, columns);
                     }
                 }
             }
@@ -310,8 +431,11 @@ impl Second {
     }
 
     fn apply(&mut self, control: &Control) {
+        if !matches!(control, Control::Text(..)) {
+            self.joins = false;
+        }
         match control {
-            Control::Text(ch) => self.text(*ch),
+            Control::Text(text, width) => self.text(*text, *width),
             Control::Byte(b'\r') => (self.col, self.full) = (0, false),
             Control::Byte(b'\n') | Control::Escape(b'D') => self.down(),
             Control::Byte(b'\t') => self.tab(),
@@ -331,9 +455,9 @@ impl Second {
                 self.row = self.row.max(1) - 1;
             }
             Control::Escape(_) => {
-                let last = self.last;
-                *self = Self::blank(self.height, self.width);
-                self.last = last;
+                let (last, disputed) = (self.last, self.disputed);
+                *self = Self::blank(self.height, self.width, self.tmux);
+                (self.last, self.disputed) = (last, disputed);
             }
             Control::Csi(numbers, last) => self.csi(numbers, *last),
             Control::Mode(mode, on) => self.mode(*mode, *on),
@@ -345,15 +469,20 @@ impl Second {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Both models show the same after every control, however the bytes arrive. A picture
-    /// that changed has a new epoch, and a row with text from before the new width stays
-    /// marked wherever it moves to.
+    /// Both models show the same after every control, however the bytes arrive. Only a row
+    /// that is marked can differ, and none is marked before something happens that terminals
+    /// differ about. A picture that changed has a new epoch, and a row with text from before
+    /// the new width stays marked wherever it moves to.
     // [terminal.safe]
     #[test]
     fn rows_and_characters_move_as_in_a_second_model(
         height in 1usize..=7,
         width in 2usize..=19,
-        controls in prop::collection::vec(control(), 0..=60),
+        tmux in any::<bool>(),
+        controls in prop_oneof![
+            prop::collection::vec(control(TEXTS.to_vec()), 0..=60),
+            prop::collection::vec(control([&TEXTS[..], &DISPUTED].concat()), 0..=60),
+        ],
         chunks in prop::collection::vec(1usize..=7, 1..=8),
     ) {
         let mut screen = VtScreen::new(height, width - 1, 3);
@@ -361,30 +490,43 @@ proptest! {
         screen.resize(height, width);
         screen.feed(b"\x1b[Ha");
         let mut whole = screen.clone();
-        let mut second = Second::blank(height, width);
+        let mut second = Second::blank(height, width, tmux);
         for row in second.rows() {
-            row[..width - 1].fill(OLD);
+            row[..width - 1].fill(Some(OLD.to_string()));
         }
-        second.text('a');
+        second.text("a", 1);
 
         let mut stream = Vec::new();
         for control in &controls {
             let bytes = control.bytes();
-            let before = (screen.grid.clone(), screen.screen_epoch);
+            let before = (screen.visible_lines(), screen.screen_epoch);
             screen.feed(&bytes);
             second.apply(control);
             stream.extend(bytes);
-            prop_assert_eq!(&screen.grid, second.rows(), "{:?}", control);
-            let cursor = (second.row, second.col, second.full);
-            prop_assert_eq!(
-                (screen.cursor_row, screen.cursor_col, screen.wrap_pending),
-                cursor,
-                "{:?}", control
-            );
-            prop_assert!(screen.grid == before.0 || screen.screen_epoch > before.1);
-            for (row, state) in screen.grid.iter().zip(&screen.states) {
-                prop_assert!(state.stale || !row.contains(&OLD), "{:?}", control);
+            let lines = screen.visible_lines();
+            for (row, (state, cells)) in screen.states.iter().zip(&screen.grid).enumerate() {
+                prop_assert!(state.stale || !cells.contains(&OLD), "{:?}", control);
+                prop_assert!(!state.uneven || second.disputed, "{:?}", control);
+                if state.uneven {
+                    continue;
+                }
+                prop_assert_eq!(&lines[row], &second.line(row), "{:?}", control);
+                let goes_on = |col| second.screens[second.shown][row][col].is_none();
+                for (col, cell) in cells.iter().enumerate() {
+                    prop_assert_eq!(*cell == WIDE_END, goes_on(col), "{:?}", control);
+                }
             }
+            if !second.disputed {
+                prop_assert_eq!((screen.drift, screen.lost), (0, false), "{:?}", control);
+            }
+            if !screen.lost {
+                prop_assert_eq!(screen.cursor_row, second.row, "{:?}", control);
+                if screen.drift == 0 {
+                    let cursor = (screen.cursor_col, screen.wrap_pending);
+                    prop_assert_eq!(cursor, (second.col, second.full), "{:?}", control);
+                }
+            }
+            prop_assert!(lines == before.0 || screen.screen_epoch > before.1);
         }
         let mut chunks = chunks.iter().cycle();
         let mut rest = &stream[..];
