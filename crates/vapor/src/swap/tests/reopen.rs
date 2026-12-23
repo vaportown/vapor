@@ -238,7 +238,7 @@ fn a_restored_session_opens_the_copy_that_was_made_for_its_login() {
         let logins = full_and_free(ProviderKind::Claude, &dir);
         let file = |id: &str| vapor_providers::claude::conversation_path(Path::new(""), &cwd, id);
         let row = |at: &str, from: Option<&str>| {
-            let from = from.map(|id| serde_json::json!({"sessionId": id}));
+            let from = from.map(|id| serde_json::json!({"sessionId": id, "messageUuid": at}));
             serde_json::json!({"type": "user", "uuid": at, "timestamp": at, "forkedFrom": from})
         };
         let (early, late) = ("2026-12-23T08:00:00.000Z", "2026-12-23T14:00:00.000Z");
@@ -257,6 +257,8 @@ fn a_restored_session_opens_the_copy_that_was_made_for_its_login() {
             let rows: String = rows.map(|row| format!("{row}\n")).collect();
             fs::write(path, rows).unwrap();
         }
+        let account = serde_json::json!({"oauthAccount": {"accountUuid": "full"}});
+        fs::write(dir.join("full/.claude.json"), account.to_string()).unwrap();
         let (config, restore) = reopened("Rex", &logins[0], &cwd, &file(CONVERSATION));
         let runner =
             PtySessionRunner::new(config, pool(&logins)).with_rex_recovery(true, restore, None);
@@ -267,6 +269,55 @@ fn a_restored_session_opens_the_copy_that_was_made_for_its_login() {
             let has = dir.join(login.id.0.as_str()).join(file(expected));
             assert!(has.is_file(), "{made_for}: {}", login.id.0);
         }
+    }
+}
+
+/// Another session began from the same conversation on a second login, and moved to this login
+/// later, so its files are here too. After a restart Rex brings both panes back, and two clients
+/// never write to one conversation.
+#[test]
+fn a_restored_session_leaves_the_copy_of_another_session_alone() {
+    const THERE: &str = "01a29d9f-6a00-7222-8333-444455557777";
+    const MOVED: &str = "01a29d9f-6a00-7222-8333-444455558888";
+    let row = |hour: u8, from: Option<&str>| {
+        let at = format!("2026-12-23T{hour:02}:00:00.000Z");
+        let from = from.map(|id| serde_json::json!({"sessionId": id, "messageUuid": at}));
+        serde_json::json!({"type": "user", "uuid": at, "timestamp": at, "forkedFrom": from})
+    };
+    for (case, mine) in [
+        ("went on", vec![row(8, None), row(12, None)]),
+        ("stood idle", vec![row(8, None)]),
+    ] {
+        let dir = unique_temp_dir("restored-beside-a-copy");
+        let cwd = dir.to_string_lossy().into_owned();
+        let logins = full_and_free(ProviderKind::Claude, &dir);
+        let file = |id: &str| vapor_providers::claude::conversation_path(Path::new(""), &cwd, id);
+        let there = vec![row(8, Some(CONVERSATION)), row(10, None)];
+        let moved = vec![row(8, Some(THERE)), row(10, Some(THERE)), row(14, None)];
+        for (id, owner, rows) in [
+            (CONVERSATION, "full", mine),
+            (THERE, "another", there),
+            (MOVED, "full", moved),
+        ] {
+            let path = dir.join("full").join(file(id));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let owner = serde_json::json!({"type": "session-owner", "accountUuid": owner});
+            let rows = std::iter::once(owner).chain(rows);
+            let rows: String = rows.map(|row| format!("{row}\n")).collect();
+            fs::write(path, rows).unwrap();
+        }
+        let account = serde_json::json!({"oauthAccount": {"accountUuid": "full"}});
+        fs::write(dir.join("full/.claude.json"), account.to_string()).unwrap();
+        let (config, restore) = reopened("Rex", &logins[0], &cwd, &file(CONVERSATION));
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_rex_recovery(true, restore, None);
+        let argv = runner.build_spawn_spec(&logins[0], true).unwrap().argv;
+        let opens = argv.windows(2).find(|pair| pair[0] == "--resume");
+        assert_eq!(
+            opens.map(|pair| pair[1].as_str()),
+            Some(CONVERSATION),
+            "{case}"
+        );
     }
 }
 

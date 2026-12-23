@@ -18,7 +18,7 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 
 mod branches;
 mod inbox;
-pub use branches::{GoesOn, goes_on};
+pub use branches::{GoesOn, copied_for_login, goes_on};
 pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
 
