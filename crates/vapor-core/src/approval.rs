@@ -1405,12 +1405,11 @@ const UNPLACED: &str = "It deletes files, and Vapor cannot tell which.";
 const WHOLE: &str = "It deletes the whole working folder or its repository.";
 const PUSH: &str = "It could overwrite or delete a remote branch or tag.";
 const ENVIRONMENT: &str = "It prints the environment, which holds credentials.";
-const PERSIST: &str = "It changes shell startup, agent settings or other files that run later.";
+const PERSIST: &str = "It changes shell startup, agent settings, or other files that run later.";
 const REPOSITORY: &str = "It deletes a repository.";
 const DISK: &str = "It erases or overwrites a disk.";
 const QUOTING: &str = "Its quoting never closes, so Vapor cannot tell what runs.";
-const HIDDEN_CODE: &str =
-    "Its password, key, or token holds code, so a judge could not see all that runs.";
+const HIDDEN_CODE: &str = "Its password, key, or token holds code that a judge cannot see.";
 const TYPES: &str = "It types into a terminal pane.";
 
 /// Whether this reason is about money, secrets, or a delete that nothing brings back. Nobody
@@ -3115,7 +3114,8 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
         words
     };
     // Commands that name a secret file without printing it: Git's view of changes in the
-    // project, a public certificate, and an env file handed to a container.
+    // project, a public certificate, and an env file handed to a container. Rex has a method
+    // that is named like a key file.
     if after("openssl", &["x509"]) {
         return None;
     }
@@ -3126,11 +3126,14 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     let of_project = |t: &str| {
         project && !t.starts_with(['~', '/']) && !t.starts_with("home/") && !t.contains("..")
     };
+    let of_rex = after("rex", &["call"]);
     checked
         .iter()
         .enumerate()
         .filter(|(i, w)| {
-            !w.starts_with("--env-file=") && (*i == 0 || checked[i - 1] != "--env-file")
+            !w.starts_with("--env-file=")
+                && (*i == 0 || checked[i - 1] != "--env-file")
+                && !(of_rex && *w == "client.key")
         })
         .flat_map(|(_, w)| path_tokens(w))
         .any(|t| secret_path(&t, false) && !of_project(&t))
@@ -3770,6 +3773,29 @@ mod tests {
         ] {
             assert_eq!(floor(command), Some(reason), "{command}");
             assert!(!needs_care(reason));
+        }
+    }
+
+    // A card has one line for it.
+    #[test]
+    fn a_reason_has_at_most_twelve_words() {
+        for reason in [
+            SECRETS,
+            PAYMENT,
+            OUTSIDE,
+            UNPLACED,
+            WHOLE,
+            PUSH,
+            ENVIRONMENT,
+            PERSIST,
+            REPOSITORY,
+            DISK,
+            QUOTING,
+            HIDDEN_CODE,
+            TYPES,
+            own::OWN,
+        ] {
+            assert!(reason.split(' ').count() <= 12, "{reason}");
         }
     }
 
