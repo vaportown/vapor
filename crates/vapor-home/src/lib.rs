@@ -41,6 +41,7 @@ pub mod queue;
 
 pub mod find;
 pub mod sessions;
+pub mod tiles;
 
 pub mod missions;
 

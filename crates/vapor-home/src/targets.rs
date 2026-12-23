@@ -7,8 +7,9 @@
 //! or that moved, takes no tap for a moment, and Enter can't answer it. Nobody can have read
 //! words that have only just come into view, so they take no answer either.
 
-use crate::layout::{Frame, Row, What};
+use crate::layout::{Frame, Region, Row, What};
 use crate::view::{Tap, Tone, Which};
+use std::collections::HashMap;
 
 /// How long, in milliseconds, a row must have stood still.
 pub const HOLD: u64 = 400;
@@ -25,13 +26,12 @@ pub struct Hit {
 
 /// Finds what stands at this cell.
 pub fn hit(frame: &Frame, col: u16, row: u16) -> Option<Hit> {
-    let narrow = frame.margins.cols <= 50;
-    let mut at = usize::from(row);
+    let narrow = frame.cols <= 50;
+    let there = |y| frame.at(col, y).filter(|at| !is_empty(&frame.rows[*at]));
     // On a narrow pane, the blank row under a line is there for a thumb.
-    if narrow && at > 0 && frame.rows.get(at).is_none_or(is_empty) {
-        at -= 1;
-    }
-    let row = frame.rows.get(at)?;
+    let above = row.checked_sub(1).filter(|_| narrow);
+    let at = there(row).or_else(|| there(above?))?;
+    let row = &frame.rows[at];
     let reach = if narrow { 2 } else { 0 };
     let tap = row
         .spots
@@ -60,6 +60,8 @@ fn is_empty(row: &Row) -> bool {
 
 #[derive(Debug)]
 struct Seen {
+    /// The same item can stand in the list and beside it. Each of the two has its own rows.
+    region: Region,
     which: Which,
     key: String,
     /// Counts the rows of one item.
@@ -67,13 +69,22 @@ struct Seen {
     /// A question has its words: the same prompt with another command in it is a new question.
     words: String,
     asks: bool,
-    /// How many rows it stands under the highlight.
-    from: isize,
+    /// The first cell of its column, and its row.
+    place: (u16, u16),
+    /// How far it stands from the highlight.
+    from: (i32, i32),
     /// Since when it has stood in this place.
     still: u64,
     /// When the daemon brought it or moved it away from the highlight, or when words that
     /// have to be read came into view.
     came: Option<u64>,
+}
+
+impl Seen {
+    /// The item that the row belongs to.
+    fn item(&self) -> (Region, Which, &str) {
+        (self.region, self.which, &self.key)
+    }
 }
 
 /// When each row on screen came to its place.
@@ -88,32 +99,39 @@ impl Targets {
     /// Notes a new frame. `by_daemon` says that the person didn't cause it.
     pub fn note(&mut self, frame: &Frame, ms: u64, by_daemon: bool) {
         let target = frame.target().unwrap_or(0);
-        let mut rows: Vec<Seen> = Vec::with_capacity(frame.rows.len());
-        for (i, row) in frame.rows.iter().enumerate() {
+        let place = |row: &Row| (row.margins.from, row.y);
+        let (x, y) = frame.rows.get(target).map_or((0, 0), place);
+        let before: HashMap<_, _> = self.rows.iter().map(|s| ((s.item(), s.nth), s)).collect();
+        let mut counts = HashMap::new();
+        let mut rows = Vec::with_capacity(frame.rows.len());
+        for row in &frame.rows {
             let words = if row.which == Which::Queue {
                 words(row)
             } else {
                 String::new()
             };
-            let above = rows.iter();
-            let nth = above
-                .filter(|s| (s.which, &s.key) == (row.which, &row.key))
-                .count();
-            let from = i as isize - target as isize;
-            let same = |old: &&Seen| {
-                (old.which, &old.key, old.nth, &old.words) == (row.which, &row.key, nth, &words)
-            };
-            let still = self.rows.get(i).filter(same).map_or(ms, |old| old.still);
+            let item = row.item();
+            let count = counts.entry(item).or_insert(0);
+            let nth = *count;
+            *count += 1;
+            let place = place(row);
+            let away = |at: u16, target: u16| i32::from(at) - i32::from(target);
+            let from = (away(place.0, x), away(place.1, y));
+            let old = before.get(&(item, nth));
+            let old = old.filter(|old| old.words == words);
+            let still = old.filter(|old| old.place == place);
+            let still = still.map_or(ms, |old| old.still);
             // The person may move the highlight meanwhile. That doesn't make a row older.
-            let old = self.rows.iter().find(same);
             let old = old.filter(|old| !by_daemon || old.from == from);
             let came = old.map_or((by_daemon || row.asks).then_some(ms), |old| old.came);
             rows.push(Seen {
+                region: row.region,
                 which: row.which,
                 key: row.key.clone(),
                 nth,
                 words,
                 asks: row.asks,
+                place,
                 from,
                 still,
                 came,
@@ -122,12 +140,10 @@ impl Targets {
         *self = Self { rows, target };
     }
 
-    /// The rows in view of the item that this row belongs to.
+    /// The rows in view of the item that this row belongs to, in the same region.
     fn item(&self, row: usize) -> impl Iterator<Item = &Seen> {
-        let of = self.rows.get(row).map(|s| (s.which, &s.key));
-        self.rows
-            .iter()
-            .filter(move |s| Some((s.which, &s.key)) == of)
+        let of = self.rows.get(row).map(Seen::item);
+        self.rows.iter().filter(move |s| Some(s.item()) == of)
     }
 
     /// The row, and the words that it is about, have stood still long enough for a tap.
