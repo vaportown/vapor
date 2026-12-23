@@ -1896,7 +1896,9 @@ impl Screen {
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
-        (self.by_daemon, self.stale) = (true, true);
+        // What somebody says is their own doing, like a key, so Enter needn't wait after it.
+        self.by_daemon |= !self.parts.iter().any(|part| part.is_busy());
+        self.stale = true;
         // What a thread has read or heard is for one of these two.
         for which in [Which::Prompt, Which::Queue] {
             let cx = self.cx(which);

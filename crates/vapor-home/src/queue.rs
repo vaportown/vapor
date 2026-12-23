@@ -1476,6 +1476,9 @@ impl Part for Queue {
             }
             let field = self.written.entry(version(need)).or_default();
             if self.voice.key(key, field) {
+                if !self.voice.is_open() {
+                    self.spoken = None;
+                }
                 return Did::Done;
             }
         }

@@ -2650,6 +2650,13 @@ fn f2_speaks_only_into_a_field() {
     // Esc ends the voice first, and then it closes the field.
     press(&mut queue, &home, &[Code::Esc]);
     assert_eq!(voice.now().state, State::Off);
+    assert!(!queue.is_busy() && queue.spoken.is_none());
+    // A second F2 says no to a download.
+    press(&mut queue, &home, &[Code::F2]);
+    voice.say(r#"{"is":"missing","language":"German","megabytes":600}"#);
+    assert_eq!(voice.now().state, State::Asking);
+    press(&mut queue, &home, &[Code::F2]);
+    assert!(!queue.is_busy() && queue.spoken.is_none());
     ends(&queue, "F2 voice · ↵ send · Esc back");
     press(&mut queue, &home, &[Code::Esc]);
     ends(&queue, "↵ write");

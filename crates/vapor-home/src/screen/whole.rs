@@ -10,7 +10,7 @@ use crate::layout::{Spot, What};
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
-use crate::voice::Voice;
+use crate::voice::{State, Voice};
 use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -1279,16 +1279,25 @@ fn a_spoken_answer_goes_out_by_itself_when_its_last_words_have_come() {
         screen.prepare();
         screen.input(Input::Key(Key::plain(code)), 1_000 * (n as u64 + 1));
     }
-    voice.say(r#"{"is":"listening"}"#);
-    screen.learned(3_000);
+    let hear = |screen: &mut Screen, lines: &[&str], ms| {
+        lines.iter().for_each(|line| voice.say(line));
+        screen.learned(ms);
+        screen.frame();
+    };
+    hear(&mut screen, &[r#"{"is":"listening"}"#], 3_000);
     assert!(screen.restart_at() > 3_000, "a restart would cut them off");
-    screen.prepare();
-    screen.input(Input::Key(Key::plain(Code::Enter)), 4_000);
-    assert_eq!(answered(&screen.effects()), [""; 0]);
-    voice.say(r#"{"is":"words","text":"Not before Monday."}"#);
-    voice.say(r#"{"is":"over"}"#);
-    screen.learned(4_300);
-    screen.prepare();
+    // Nobody waits before Enter until their own words have stood there for a moment.
+    hear(&mut screen, &[r#"{"is":"words","text":"Not"}"#], 3_800);
+    let draft = r#"{"is":"draft","text":"before Monday"}"#;
+    hear(&mut screen, &[draft], 3_950);
+    let sent = press(&mut screen, Code::Enter, 4_000);
+    assert!(answered(&sent).is_empty());
+    assert_eq!(voice.now().state, State::Finishing);
+    let last = [
+        r#"{"is":"words","text":"before Monday."}"#,
+        r#"{"is":"over"}"#,
+    ];
+    hear(&mut screen, &last, 4_300);
     let effects = screen.effects();
     let given = effects.iter().filter_map(|effect| match effect {
         Effect::Ask(_, HomeRequest::Answer { given, .. }) => Some(given),
@@ -1296,6 +1305,12 @@ fn a_spoken_answer_goes_out_by_itself_when_its_last_words_have_come() {
     });
     let text = Given::Text("Not before Monday.".into());
     assert_eq!(given.collect::<Vec<_>>(), [&text]);
+    assert_eq!(screen.restart_at(), 0);
+    // The next request has come by itself, so another Enter waits until somebody has seen it.
+    let sent = press(&mut screen, Code::Enter, 4_400);
+    assert!(answered(&sent).is_empty());
+    let sent = press(&mut screen, Code::Enter, 4_900);
+    assert_eq!(answered(&sent).len(), 1);
 }
 
 // [queue.show-all] [queue.unsure]

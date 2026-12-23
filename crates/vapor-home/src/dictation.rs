@@ -94,9 +94,10 @@ impl Dictation {
         self.spoken.as_ref().map_or("", |spoken| &spoken.next)
     }
 
-    /// The last words haven't come yet. Vapor doesn't restart until then.
+    /// Somebody speaks, or [`Dictation::hear`] hasn't given the end of it yet. Vapor doesn't
+    /// restart until then.
     pub fn is_open(&self) -> bool {
-        self.speaking().is_some()
+        self.spoken.is_some()
     }
 
     fn speaking(&self) -> Option<Now> {
@@ -133,7 +134,10 @@ impl Dictation {
             State::Listening => voice.pause(),
             State::Paused => voice.resume(),
             State::Starting => voice.finish(),
-            State::Asking => voice.cancel(),
+            State::Asking => {
+                voice.cancel();
+                self.spoken = None;
+            }
             State::Finishing => {}
         }
     }
