@@ -277,13 +277,27 @@ pub fn read_visible_approval(
     }
     let stale = screen.stale_rows();
     let fresh = lines.get(stale..)?;
-    let menu = read_approval_request_lines(provider, fresh, screen.cols())?;
+    let mut menu = read_approval_request_lines(provider, fresh, screen.cols())?;
     // A request that is taller than the terminal leaves no stale row above it.
     if stale != 0
         && (menu.only_its_end()
             || read_approval_request_lines(provider, lines, screen.cols())? != menu)
     {
         return None;
+    }
+    // A judge or an answer from outside would go by text that the terminal can show in another
+    // way. The request is certain when the rows below the last uneven one hold all of it.
+    let uneven = screen.uneven_rows(match provider {
+        ProviderKind::ClaudeCode => above_title_rule(lines).len(),
+        _ => lines.len(),
+    });
+    if menu.unclear.is_none()
+        && uneven > stale
+        && read_approval_request_lines(provider, &lines[uneven..], screen.cols()).as_ref()
+            != Some(&menu)
+    {
+        menu.unclear = Some(UNEVEN);
+        menu.shown = None;
     }
     Some(menu)
 }
@@ -822,6 +836,7 @@ const TOO_MANY_BREAKS: &str = "The command wraps in too many places to read ever
 const CUT_SHORT: &str = "The request is longer than Vapor reads.";
 const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
 const HIDDEN_TEXT: &str = "The request holds characters that hide or reorder text.";
+const UNEVEN: &str = "The request has a character that can take another place on the terminal.";
 const SPREAD: &str =
     "What is asked for may be wrapped or cut, or runs onto rows Vapor does not expect.";
 /// The top of the request is off the screen, or it has none that Vapor knows.
