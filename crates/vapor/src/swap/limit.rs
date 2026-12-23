@@ -183,6 +183,7 @@ impl LimitLatch {
 
 impl FailureReader {
     pub(super) fn read_with_len(&mut self, last_output: Instant) -> Option<(TurnFailure, u64)> {
+        self.reading = false;
         let path = self.resolve_path(last_output)?;
         let revision = stage::TranscriptRevision::read(&path).ok()?;
         let len = revision.watermark.byte_len;
@@ -191,7 +192,9 @@ impl FailureReader {
         {
             return failure.clone().map(|f| (f, len));
         }
-        let tail = read_turn_tail(self.provider, &path).ok()?;
+        let tail = read_turn_tail(self.provider, &path);
+        self.reading = tail.as_ref().is_err_and(needs_another_look);
+        let tail = tail.ok()?;
         let failure = tail
             .for_failure()
             .and_then(|records| self.parse_failure(records))
