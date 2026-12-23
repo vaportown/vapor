@@ -5439,9 +5439,9 @@ mod tests {
             "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
         }))
         .unwrap();
-        login.set_sharing(Sharing::With("/home/ann/.claude"));
+        login.set_sharing(Sharing::With("/home/dev/.claude"));
         let before = state.upsert_account(login).await.unwrap();
-        assert_eq!(before.sharing(), Sharing::With("/home/ann/.claude"));
+        assert_eq!(before.sharing(), Sharing::With("/home/dev/.claude"));
 
         let mut events = state.subscribe();
         let separate = state.set_sharing(&before.id, Sharing::Separate).await;

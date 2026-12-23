@@ -190,12 +190,12 @@ mod tests {
     #[test]
     fn sessions_move_between_logins_until_the_person_keeps_one_separate() {
         let first = login("claude:a", None);
-        let shared = json!({"mode": "shared", "from": "/Users/ann/.claude"});
+        let shared = json!({"mode": "shared", "from": "/Users/dev/.claude"});
         let shared = login("claude:b", Some(shared));
         let kept = login("claude:c", Some(json!({"mode": "kept"})));
         let separate = login("claude:d", Some(json!({"mode": "separate"})));
         assert_eq!(first.sharing(), Sharing::Undecided);
-        assert_eq!(shared.sharing(), Sharing::With("/Users/ann/.claude"));
+        assert_eq!(shared.sharing(), Sharing::With("/Users/dev/.claude"));
         assert_eq!(kept.sharing(), Sharing::Kept);
         assert_eq!(separate.sharing(), Sharing::Separate);
 
@@ -219,7 +219,7 @@ mod tests {
         assert!(!later.takes_session_from(Some(&first)));
         assert!(!first.takes_session_from(Some(&later)));
 
-        later.set_sharing(Sharing::With("/Users/ann/.claude"));
+        later.set_sharing(Sharing::With("/Users/dev/.claude"));
         later.set_sharing(Sharing::Separate);
         let text = serde_json::to_string(&later).unwrap();
         let again: AccountRecord = serde_json::from_str(&text).unwrap();
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn an_old_view_of_a_login_never_undoes_what_the_person_chose_since() {
         let mut before = login("claude:a", None);
-        before.set_sharing(Sharing::With("/Users/ann/.claude"));
+        before.set_sharing(Sharing::With("/Users/dev/.claude"));
         let mut chosen = before.clone();
         chosen.set_sharing(Sharing::Separate);
         before.keep_sharing_of(&chosen);

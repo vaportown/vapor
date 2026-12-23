@@ -3721,7 +3721,7 @@ exit 1
 
         for edit in [AccountEdit::SignIn, AccountEdit::Replace] {
             let mut before = sample_account(&saved.id.0);
-            before.set_sharing(Sharing::With("/home/ann/.claude"));
+            before.set_sharing(Sharing::With("/home/dev/.claude"));
             let again = store.save_account(before, edit).unwrap();
             assert_eq!(again.sharing(), Sharing::Separate);
         }
