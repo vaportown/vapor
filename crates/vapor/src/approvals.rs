@@ -2557,6 +2557,7 @@ mod tests {
             cwd: "/Users/me/src/app",
             home: Some("/Users/me"),
             branch: Some("feature/x"),
+            links: None,
         };
         for rows in cases {
             let mut claude = vec![

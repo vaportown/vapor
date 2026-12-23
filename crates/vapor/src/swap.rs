@@ -5968,6 +5968,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         cwd: &context.facts.cwd,
                         home: context.facts.home.as_deref(),
                         branch: branch.as_deref(),
+                        links: None,
                     };
                     vapor_core::followup::followup_floor(prompt, &floor_facts)
                 };

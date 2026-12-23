@@ -996,6 +996,7 @@ mod tests {
             cwd: "/Users/dev/src/vapor",
             home: Some("/Users/dev"),
             branch: Some("feat/auto-followup"),
+            links: None,
         }
     }
 
