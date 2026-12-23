@@ -24,8 +24,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use vapor_core::find::{At, CLOSED, Found, How, Query, Text};
 use vapor_proto::home::{
-    Chapter, Client, Home, HomeReply, HomeRequest, Mission, MissionState, Place, SUMMARY_FUEL,
-    Session, SessionState, Summaries,
+    Chapter, Home, HomeReply, HomeRequest, Mission, MissionState, Place, Session, SessionState,
 };
 
 /// The headings of the sessions that aren't in Rex. They start folded.
@@ -33,9 +32,6 @@ const OUTSIDE: &str = "outside";
 const GONE: &str = "closed";
 /// With less room than this, the model leaves its place to the title.
 const WIDE: u16 = 64;
-/// The offer to write chapter summaries.
-const OFF: &str = "Chapter summaries are off, so a search finds only titles.";
-const YES: &str = " Turn on ";
 
 /// Something that can have the highlight.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,8 +43,6 @@ enum Item {
     Session(String),
     /// A chapter of a session, by its number.
     Chapter(String, u32),
-    /// The offer to write chapter summaries.
-    Offer,
 }
 
 /// The sessions that the list shows.
@@ -113,8 +107,6 @@ pub struct Sessions {
     asked: Option<(u64, String)>,
     /// It was away then.
     unanswered: bool,
-    /// Someone turned to the offer of summaries under a search, so it says what a yes means.
-    reads: bool,
 }
 
 // ---- What there is ----
@@ -335,24 +327,6 @@ impl Sessions {
     fn answered(&self) -> bool {
         self.closed_for.as_deref() == Some(self.field.text().trim())
     }
-
-    /// The offer to write summaries stays until the person answers it. After a no, it is back
-    /// where summaries would have helped: under a search that found nothing.
-    fn offers(&self, home: &Home) -> bool {
-        let mut logins = home.usage.logins.iter();
-        match home.summaries {
-            Summaries::On => false,
-            Summaries::Off if !logins.any(|login| login.client == Client::Claude) => false,
-            _ if self.searches() => self.found.is_empty() && self.answered(),
-            summaries => self.can_fold() && summaries == Summaries::NotAsked,
-        }
-    }
-
-    /// Whether the offer says what a yes means once it has the highlight. Under a search that
-    /// found nothing, the highlight comes there by itself, so there it waits for a first yes.
-    fn explains(&self) -> bool {
-        self.reads || !self.searches()
-    }
 }
 
 // ---- The rows ----
@@ -438,9 +412,6 @@ impl Sessions {
                 let edges = (joins(i.wrapping_sub(1), i), joins(i, i + 1));
                 self.session(&draw, session, edges, &mut rows);
             }
-        }
-        if self.offers(home) {
-            self.offer(home, cx, &mut rows);
         }
         rows
     }
@@ -715,44 +686,6 @@ impl Sessions {
             }));
         }
     }
-
-    /// The offer to write summaries. It says what a yes means before anyone can say yes.
-    fn offer(&self, home: &Home, cx: &Cx, rows: &mut Vec<Row>) {
-        let width = usize::from(cx.width);
-        let line = |piece| Line {
-            tap: Some(Tap("offer".into())),
-            ..Line::new("offer", vec![piece])
-        };
-        let say = |text| line(Piece::new(Tone::Dim, text));
-        let off = wrap(OFF, width.saturating_sub(YES.len()), 0);
-        let mut lines: Vec<_> = off.into_iter().map(say).collect();
-        if self.at == Item::Offer && self.explains() {
-            lines.extend(wrap(&means(home), width, 0).into_iter().map(|text| Line {
-                asks: true,
-                ..say(text)
-            }));
-            lines.push(line(Piece::new(Tone::On, YES)));
-        } else {
-            lines[0].right = vec![Piece::new(Tone::Text, YES.trim())];
-        }
-        rows.push((None, Line::blank()));
-        let first = rows.len();
-        rows.extend(lines.into_iter().map(|line| (None, line)));
-        rows[first].0 = Some(Item::Offer);
-    }
-}
-
-/// What a yes to summaries means.
-fn means(home: &Home) -> String {
-    let logins = home.usage.logins.iter();
-    let logins = match logins.filter(|l| l.client == Client::Claude).count() {
-        0 | 1 => "your Claude login pays",
-        _ => "your Claude logins pay",
-    };
-    format!(
-        "Vapor can write them for new sessions. It sends text from the sessions of every client to \
-         Claude, and {logins}: at most {SUMMARY_FUEL} cents a day at API prices."
-    )
 }
 
 // ---- What the person does ----
@@ -797,7 +730,6 @@ impl Sessions {
             Item::Count => true,
             Item::Head(head) => sections.iter().any(|section| section.head == *head),
             Item::Session(id) | Item::Chapter(id, _) => sessions.any(|session| session.id == *id),
-            Item::Offer => self.offers(home),
         }
     }
 
@@ -815,7 +747,6 @@ impl Sessions {
 
     /// The person changed the search.
     fn typed(&mut self, home: &Home, cx: &Cx) {
-        self.reads = false;
         self.look(home);
         self.best(home, cx);
     }
@@ -845,7 +776,7 @@ impl Sessions {
     }
 
     fn close(&mut self, cx: &Cx) {
-        (self.open, self.reads) = (false, false);
+        self.open = false;
         self.show = Show::All;
         self.told.clear();
         self.field.take();
@@ -908,13 +839,6 @@ impl Sessions {
         }
     }
 
-    /// A yes to the offer. The first one may only show what it means.
-    fn accept(&mut self) -> Did {
-        let explained = self.explains();
-        self.reads = true;
-        if explained { turn_on() } else { Did::Done }
-    }
-
     fn turn(&mut self, head: &str) {
         if !self.turned.remove(head) {
             self.turned.insert(head.into());
@@ -969,7 +893,6 @@ impl Sessions {
             }
             (Code::Enter, Item::Session(id) | Item::Chapter(id, _)) => return open(home, &id),
             (Code::Enter, Item::Head(head)) => self.turn(&head),
-            (Code::Enter, Item::Offer) => return self.accept(),
             (Code::Right, Item::Head(head)) if self.folded(&head) => self.turn(&head),
             (Code::Left, Item::Head(head)) if !self.folded(&head) => self.turn(&head),
             (Code::Right, Item::Session(id)) => {
@@ -1000,10 +923,6 @@ impl Sessions {
     }
 }
 
-fn turn_on() -> Did {
-    Did::And(Then::Ask(HomeRequest::Summaries { on: true }))
-}
-
 impl Part for Sessions {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let mut rows = self.rows(home, cx);
@@ -1024,7 +943,6 @@ impl Part for Sessions {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        let was = self.at.clone();
         let mut did = Did::Done;
         match tap.0.split_once(' ').unwrap_or((&tap.0, "")) {
             ("list" | "find", _) => self.start(home, cx),
@@ -1039,10 +957,6 @@ impl Part for Sessions {
                 self.at = Item::Session(id.into());
                 did = open(home, id);
             }
-            // The first tap shows what a yes means, and the second one says yes.
-            ("offer", _) if was == Item::Offer && !cx.tiles => did = self.accept(),
-            ("offer", _) => (self.at, self.reads) = (Item::Offer, true),
-            ("yes", _) => did = turn_on(),
             _ => {
                 self.field.tap(tap, cell, cx);
             }
