@@ -14,20 +14,25 @@ pub enum Fallback {
     Codex,
     Agy,
     Opencode,
+    /// The settings screen names Antigravity. Keep the earlier agy grant on Hydrogen.
+    Helium,
 }
 
 impl Fallback {
     pub const SUPPORTED: [Self; 3] = [Self::Codex, Self::Agy, Self::Opencode];
+    pub const SESSION_WRITERS: [Self; 2] = [Self::Codex, Self::Helium];
 
     pub fn subscription(&self) -> bool {
-        matches!(self, Self::Codex | Self::Agy)
+        matches!(self, Self::Codex | Self::Agy | Self::Helium)
     }
 
     pub fn valid(destinations: &[Self], source: &str, choice: &Choice) -> bool {
         destinations.is_empty()
             || (source == "all"
                 && choice == &Choice::default()
-                && destinations.windows(2).all(|pair| pair[0] < pair[1]))
+                && (destinations == Self::SESSION_WRITERS
+                    || (!destinations.contains(&Self::Helium)
+                        && destinations.windows(2).all(|pair| pair[0] < pair[1]))))
     }
 
     fn permits(self, model: &str) -> bool {
@@ -49,6 +54,7 @@ impl Fallback {
         match self {
             Self::Codex => release("gpt-", "-terra"),
             Self::Agy => release("gemini-", "-hydrogen-low"),
+            Self::Helium => model == "gemini-helium-low",
             Self::Opencode => model.strip_prefix("ollama:").is_some_and(|id| {
                 !id.is_empty()
                     && id
@@ -66,7 +72,7 @@ impl Policy {
         std::iter::once(ProviderKind::Claude)
             .chain(self.fallbacks.iter().filter_map(|f| match f {
                 Fallback::Codex => Some(ProviderKind::Codex),
-                Fallback::Agy => Some(ProviderKind::Antigravity),
+                Fallback::Agy | Fallback::Helium => Some(ProviderKind::Antigravity),
                 Fallback::Opencode => None,
             }))
             .collect()
@@ -121,6 +127,32 @@ mod tests {
             choice: Choice::default(),
             expected_revision: Some(revision),
         }
+    }
+
+    #[test]
+    fn helium_needs_its_own_grant_and_shares_the_summary_limits() {
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        let save = |revision, destinations: &[Fallback]| {
+            db.configure_summary_destinations("fixture", settings(revision), Some(destinations), 10)
+        };
+        let old = save(0, &[Fallback::Agy]).unwrap();
+        assert!(!old.permits_model("gemini-helium-low"));
+        assert!(save(1, &[Fallback::Agy, Fallback::Helium]).is_err());
+        let granted = save(1, &[Fallback::Codex, Fallback::Helium]).unwrap();
+        assert_eq!(granted.daily_microfuel, 20_000_000);
+        assert_eq!(granted.per_turn_microfuel, 2_000_000);
+        assert_eq!(
+            granted.vendors(),
+            [
+                ProviderKind::Claude,
+                ProviderKind::Codex,
+                ProviderKind::Antigravity
+            ]
+        );
+        assert!(granted.permits_model("gemini-helium-low"));
+        assert!(granted.permits_model("gpt-6.1-terra"));
+        assert!(!granted.permits_model("gemini-helium-high"));
+        assert!(!granted.permits_model("gemini-4-hydrogen-low"));
     }
 
     #[test]

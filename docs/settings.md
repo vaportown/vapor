@@ -15,7 +15,7 @@ vapor settings claim-resets off
 
 Use `on` to turn it back on. Add `--json` to print the whole list, including whether you’ve confirmed it. The command needs the local daemon. If it’s stopped, run `vapor daemon start`.
 
-If sessions wait an hour without a new summary, **Summarize sessions** shows why and when Vapor will try again. Run `vapor settings summarize-sessions` to read the same note. You can still turn summaries off.
+With summaries on, run `vapor settings summarize-sessions` to see which clients may read session text and how much they can use each day. If sessions wait an hour without a new summary, the note explains the delay and when Vapor will try again. You can still turn summaries off.
 
 ## What each setting controls
 

@@ -40,7 +40,9 @@ def closed(home):
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")
         home.front(title, "Done.", picture=f"again-{client}")
         opened = home.app.front_tab()
-        home.check(choice(again["args"]) == choice(first["args"]), f"it had {choice(first['args'])} and has {choice(again['args'])}")
+        # Vapor may name the release that the conversation ran with where it named the family before.
+        had, has = ((c["model"], choice(c["args"])[1]) for c in (first, again))
+        home.check(has == had, f"it had {had} and has {has}")
         me.misses(f"{listed} closed")
         if listed == 1:
             home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it", finding=74)
