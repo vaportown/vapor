@@ -448,6 +448,40 @@ async fn a_worker_leaves_a_login_billed_per_token_to_the_person() {
     assert_eq!(opus(&[]), on_plan);
 }
 
+// [limit.switch]
+/// A start that names no login uses none that is billed per token. So the screen doesn't promise
+/// room there, or the pane would open and end at once, after the prompt has left the screen.
+#[tokio::test]
+async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
+    let place = Place::new();
+    let claude = ProviderKind::Claude;
+    place
+        .login("claude:paid", claude, AccountReadiness::Ready)
+        .await;
+    place.answers(&[
+        ("claude:paid", "opus", "claude-opus-5-6"),
+        ("claude:plan", "opus", "claude-opus-5-6"),
+        ("codex:plan", "astra", "gpt-6.3-astra"),
+    ]);
+    let start = |login| launch(&place.1, Family::Opus, login).map_err(|no| no.0);
+    assert_eq!(start(None), Ok(()), "the client has no other login");
+
+    let soon = DaemonState::now_secs() + 90_000;
+    let codex = ProviderKind::Codex;
+    place.week("claude:plan", BasisPoints::FULL, soon).await;
+    place
+        .week_for("codex:plan", codex, BasisPoints::ZERO, soon)
+        .await;
+    assert_eq!(start(Some("claude:paid")), Ok(()), "the person chose it");
+    let astra = board(&place.1).1.instead.map(|instead| instead.choice);
+    let astra = astra.map(|choice| choice.target);
+    assert_eq!(
+        (start(None), astra),
+        (Err(Refusal::UsedUp), Some(Target::Model(Family::Astra))),
+        "Astra stands in for Opus"
+    );
+}
+
 #[tokio::test]
 async fn a_signed_out_login_keeps_its_row_and_starts_nothing() {
     let place = Place::new();

@@ -137,6 +137,22 @@ def stands_in(home):
     home.check(new["client"] == "codex" and "astra" in str(got[0]), f"Astra started {new['client']} with {got}")
 
 
+@journey("prompt.default", limit=100)
+def stays(home):
+    """With "Switch logins" off, nothing stands in for a default without room. It says so, and Enter starts nothing."""
+    home.login("claude", five=100, five_resets=1.5)
+    home.login("codex")
+    home.begin()
+    home.vapor("settings", "switch-logins", "off")
+    me = home.screen()
+    me.sees("Claude · Opus", "5h limit")
+    me.picture("stays")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("No login has room for", "Fix the upload")
+    home.check(not home.calls("prompt"), "a client got the prompt although nobody chose it")
+
+
 @journey("prompt.start", "screen.restart", limit=120)
 def two_enters(home):
     """The second Enter comes before the first one is answered. Then the screen ends with a prompt that wasn't sent."""

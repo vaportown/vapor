@@ -536,8 +536,9 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         let share = if self.on(Rule::Third) { THIRD } else { SEVENTH };
         let day = if self.on(Rule::DayAhead) { DAY } else { HOUR };
         let is_own = |login: &Login| login.id == session.login;
-        let first =
-            mine().filter(|login| is_own(login) && self.on(Rule::OwnReset) || self.last_day(login));
+        let first = mine().filter(|login| {
+            is_own(login) && self.on(Rule::OwnReset) || self.last_day(login) && self.equal(login)
+        });
         if let Some(step) = self.best_claim(first, share, day) {
             return say(2, step);
         }

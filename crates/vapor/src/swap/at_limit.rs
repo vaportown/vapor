@@ -126,7 +126,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     model = Some(named.clone());
                 }
                 let mut login = describe(row, model.as_deref(), now);
-                login.per_token = pool.person_only(&self.config, row);
+                login.per_token = pool.person_only(&self.config, row, true);
                 if login.id == *own {
                     if login.door != Door::Shut || own_door == Door::Open {
                         login.door = own_door;
@@ -217,10 +217,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         offered.collect()
     }
 
-    /// Whether a login offers less than the session runs, when that opens again.
-    pub(super) fn opens_with_less_on(&self, login: &AccountRecord, lists: &Lists) -> bool {
-        let wanted = self.at_home().filter(|_| login.provider == self.home());
-        wanted.is_some_and(|wanted| !self.lists_it(&login.id, &wanted, lists))
+    /// Whether a login offers less than the session runs, when that opens again. That is enough
+    /// where no login of the client has the model, apart from those on hold or signed out.
+    pub(super) fn opens_with_less_on(
+        &self,
+        login: &AccountRecord,
+        lists: &Lists,
+        pool: &Snapshot,
+    ) -> bool {
+        let Some(wanted) = self.at_home().filter(|_| login.provider == self.home()) else {
+            return false;
+        };
+        let has_it = |other: &AccountRecord| {
+            let shut = other.readiness == AccountReadiness::SignedOut
+                || ranking::operator_hold(&other.readiness);
+            other.provider == login.provider && !shut && self.lists_it(&other.id, &wanted, lists)
+        };
+        !self.lists_it(&login.id, &wanted, lists) && pool.accounts.iter().any(has_it)
     }
 
     /// Whether a login of the client that the session began in has its model at its level: the
