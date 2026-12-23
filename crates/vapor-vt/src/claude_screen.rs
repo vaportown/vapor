@@ -13,10 +13,10 @@
 //! missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, hint_clauses, indent,
-    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char, reach,
-    split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
-    text_width,
+    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, eq_norm_words_iter,
+    hint_clauses, indent, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
+    norm_char, reach, split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words,
+    strip_suffix_norm, text_width,
 };
 
 /// The client's own accepting choice. An accepting choice on the screen's last row is read
@@ -410,24 +410,96 @@ const LIMIT_NOTICE: &str = "Usage limit reached";
 /// Rows under the notice that belong to it: its waiting row, which can wrap once.
 const LIMIT_NOTICE_ROWS: usize = 2;
 
+/// Claude can keep working when it starts spending credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeLimitNotice {
+    Refusal,
+    UsageCredits,
+}
+
+impl ClaudeLimitNotice {
+    #[must_use]
+    pub fn using_credits(self) -> bool {
+        self == Self::UsageCredits
+    }
+}
+
+impl crate::VtScreen {
+    /// Read the notice at the composer separately from keyboard state. A menu offering
+    /// credits says nothing about whether the client has started spending them.
+    #[must_use]
+    pub fn claude_limit_notice(&self) -> Option<ClaudeLimitNotice> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = self.visible_lines();
+        let (editor, status) = composer_with_status(&lines)?;
+        if status.first().is_some_and(|row| using_credits(row)) {
+            return Some(ClaudeLimitNotice::UsageCredits);
+        }
+        (editor.limit_notice
+            && !editor.working
+            && (editor.empty || editor.placeholder == Some(self.cursor())))
+        .then_some(ClaudeLimitNotice::Refusal)
+    }
+}
+
+fn notice_body(row: &str) -> &str {
+    let row = row.trim();
+    row.strip_prefix('⚠').map_or(row, str::trim_start)
+}
+
+fn using_credits(row: &str) -> bool {
+    let mut parts = notice_body(row).split(is_hint_separator);
+    let message = parts.next().unwrap_or_default();
+    if ![
+        "Now using usage credits",
+        "You're now using usage credits",
+        "Continuing with usage credits",
+        "Now using extra usage",
+        "You're now using extra usage",
+    ]
+    .iter()
+    .any(|phrase| eq_norm_words(message, phrase))
+    {
+        return false;
+    }
+    parts.next().is_none_or(|reset| {
+        parts.next().is_none()
+            && ["Your 5-hour limit resets", "Your weekly limit resets"]
+                .iter()
+                .any(|prefix| {
+                    strip_prefix_norm_words(reset, prefix)
+                        .is_some_and(|when| !when.trim().is_empty())
+                })
+    })
+}
+
 /// Claude Code's notice that a usage limit stopped this session, as the client draws it on
 /// the first row under its composer: a warning sign, its own words and the reset time when
 /// it knows it. A notice that says more, a wrap-up that is still running or work continuing
 /// at lower priority, does not stop the session.
 fn limit_notice(row: &str) -> bool {
-    let row = row.trim();
-    let row = row.strip_prefix('⚠').map_or(row, str::trim_start);
+    let row = notice_body(row);
     strip_prefix_norm_words(row, LIMIT_NOTICE).is_some_and(|rest| {
         let rest = rest.trim_start();
         if rest.is_empty() {
             return true;
         }
-        let mut chars = rest.chars();
-        chars.next().is_some_and(is_hint_separator)
-            && strip_prefix_norm_words(chars.as_str(), "limit resets").is_some_and(|when| {
-                let when = when.trim();
-                !when.is_empty() && !when.chars().any(is_hint_separator)
-            })
+        let again = strip_prefix_norm_words(rest, "again");
+        let Some(detail) = again
+            .unwrap_or(rest)
+            .trim_start()
+            .strip_prefix(is_hint_separator)
+        else {
+            return false;
+        };
+        let has_time = |prefix| {
+            strip_prefix_norm_words(detail, prefix)
+                .is_some_and(|when| !when.trim().is_empty() && !when.chars().any(is_hint_separator))
+        };
+        (again.is_none() && has_time("limit resets"))
+            || has_time("set to continue automatically at")
     })
 }
 
@@ -455,6 +527,25 @@ const INLINE_LIMIT_ROWS: usize = 6;
 
 fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
     if cont.is_empty() && limit_notice(first) {
+        return true;
+    }
+    // Some refusals give no reset time. Match the whole response, including wrapped rows.
+    let words = first
+        .split_whitespace()
+        .chain(cont.iter().flat_map(|row| row.split_whitespace()));
+    if [
+        "You've hit your limit",
+        "You've hit your usage limit",
+        "You've hit your session limit",
+        "You've hit your channel's monthly spend limit.",
+        "You're out of usage credits · /usage-credits to buy more",
+        "You're out of usage credits. Switch to another model",
+        "You're out of usage credits. /model to switch models.",
+        "You're out of extra usage",
+        "Your organization is out of usage credits. Contact your admin to add more.",
+        "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
+        "Your organization is out of usage credits for Claude Code · Add credits",
+    ].iter().any(|text| eq_norm_words_iter(words.clone(), text)) {
         return true;
     }
     let Some(rest) = strip_prefix_norm_words(first, "You've hit your") else {
@@ -597,6 +688,10 @@ pub fn claude_limit_in_history(lines: &[String]) -> bool {
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
 /// `⎿` limit response directly above an idle composer's top rule.
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
+    composer_with_status(lines).map(|(editor, _)| editor)
+}
+
+fn composer_with_status(lines: &[String]) -> Option<(Composer, &[String])> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
     let status_limit_notice = status.first().is_some_and(|l| limit_notice(l));
@@ -638,13 +733,20 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
             .rev()
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
-    let limit_notice = status_limit_notice || (!working && inline_limit_notice(&lines[..top]));
-    Some(Composer {
-        empty,
-        placeholder,
-        working,
-        limit_notice,
-    })
+    // A paid continuation can leave the earlier refusal above the editor.
+    let limit_notice = status_limit_notice
+        || (!working
+            && inline_limit_notice(&lines[..top])
+            && !status.first().is_some_and(|row| using_credits(row)));
+    Some((
+        Composer {
+            empty,
+            placeholder,
+            working,
+            limit_notice,
+        },
+        status,
+    ))
 }
 
 /// A numbered or pointed row of the limit menu, with the label a wrapped row adds to.
@@ -1566,6 +1668,12 @@ mod tests {
         assert_eq!(noticed(&[NOTICE, WAITING]), Some(true));
         assert_eq!(noticed(&[NOTICE]), Some(true));
         assert_eq!(noticed(&["  Usage limit reached"]), Some(true));
+        for notice in [
+            "Usage limit reached · set to continue automatically at 10pm",
+            "Usage limit reached again · set to continue automatically at 10pm",
+        ] {
+            assert_eq!(noticed(&[notice]), Some(true));
+        }
         // The waiting row can wrap once.
         assert_eq!(
             noticed(&[
@@ -1580,9 +1688,14 @@ mod tests {
             "  ⚠ Usage limit reached · limit resets 10pm · wrapping up",
             "  ⚠ Usage limit reached soon",
             "  ⚠ Usage limit reached · limit resets ",
+            "  Usage limit reached again · set to continue automatically at",
+            "  Usage limit reached · wrapping up",
+            "  Usage limit reached · brief included wrap-up, then usage credits",
+            "  Fable limit reached · continuing on Opus",
             "  Approaching usage limit · resets 10pm",
         ] {
             assert_eq!(noticed(&[other]), Some(false), "{other}");
+            assert!(!using_credits(other));
         }
         // Lower down it is some other status row.
         assert_eq!(noticed(&["  ⏵⏵ auto mode on", NOTICE]), Some(false));
@@ -1595,6 +1708,51 @@ mod tests {
         // Above the composer the same words are conversation.
         let quoted = composed(&[NOTICE, WAITING], &["❯ "], &STATUS);
         assert_eq!(composer(&quoted), Some(IDLE));
+    }
+
+    #[test]
+    fn an_offer_or_an_incomplete_notice_does_not_mean_paid_use() {
+        for row in [
+            "Switch to usage credits",
+            "Add funds to continue with usage credits",
+            "Now using usage credits?",
+            "You're now using usage credits · Your 5-hour limit resets",
+            "Now using usage credits · Your weekly limit resets 2pm · press Enter",
+        ] {
+            assert!(!using_credits(row), "{row}");
+        }
+    }
+
+    #[test]
+    fn some_inline_refusals_have_no_reset_time() {
+        for body in [
+            "You've hit your limit",
+            "You've hit your usage limit",
+            "You've hit your session limit",
+            "You've hit your channel's monthly spend limit.",
+            "You've hit your monthly spend limit · /usage-credits to raise it",
+            "You're out of usage credits · /usage-credits to buy more",
+            "You're out of usage credits. Switch to another model",
+            "You're out of usage credits. /model to switch models.",
+            "You're out of extra usage",
+            "Your organization is out of usage credits. Contact your admin to add more.",
+            "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
+            "Your organization is out of usage credits for Claude Code · Add credits",
+        ] {
+            let inline = format!("  ⎿  {body}");
+            assert!(inline_limit_notice(&screen(&[&inline])), "{body}");
+        }
+        assert!(inline_limit_notice(&screen(&[
+            "  ⎿  You’re out of usage credits ·",
+            "     /usage-credits to buy more",
+        ])));
+        for body in [
+            "You've hit your fast limit",
+            "You've hit your limit soon",
+            "You're out of usage credits?",
+        ] {
+            assert!(!matches_inline_limit_words(body, &[]), "{body}");
+        }
     }
 
     #[test]

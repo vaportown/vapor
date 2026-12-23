@@ -97,8 +97,8 @@ pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
         return None;
     }
     let rows = read_composer_rows(lines, false)?;
-    // A changed footer cannot restore the third-party allowance for an Opus retry.
-    if rows.limit?.third_party_only() {
+    // A changed footer cannot restore the third-party allowance or pay a bill.
+    if matches!(rows.limit?.scope, Scope::ThirdParty | Scope::Billing) {
         return None;
     }
     quota_id(rows.before)
@@ -315,6 +315,7 @@ enum Scope {
     Individual,
     ThirdParty,
     Model,
+    Billing,
 }
 
 /// What Antigravity refused and how long it says to wait from the first sight of this ID.
@@ -336,7 +337,7 @@ impl AntigravityLimit {
     }
 }
 
-const PRO_LIMIT: AntigravityLimit = AntigravityLimit {
+const INDIVIDUAL_LIMIT: AntigravityLimit = AntigravityLimit {
     scope: Scope::Individual,
     reset_after_secs: None,
 };
@@ -351,7 +352,7 @@ impl crate::VtScreen {
         let lines = self.visible_lines();
         match composer_rows(&lines) {
             Some(rows) => rows.limit,
-            None => pro_picker(&lines).then_some(PRO_LIMIT),
+            None => pro_picker(&lines).then_some(INDIVIDUAL_LIMIT),
         }
     }
 }
@@ -381,20 +382,26 @@ fn quota_refusal(before: &[String], picker_reset: Option<&str>) -> Option<Antigr
         return None;
     }
     let notice = &block[..id];
-    if pro_quota(notice, picker_reset) {
-        return Some(PRO_LIMIT);
+    if quota_with_clock(notice, picker_reset) {
+        return Some(INDIVIDUAL_LIMIT);
     }
     picker_reset.is_none().then(|| usage_limit(notice))?
 }
 
 fn usage_limit(rows: &[String]) -> Option<AntigravityLimit> {
     let mut words = rows.iter().flat_map(|line| line.split_whitespace());
-    if eq_norm_words_iter(
-        words.clone(),
-        "⚠ You have exhausted your quota on this model.",
-    ) {
+    if let Some(scope) = [
+        (Scope::Model, "⚠ You have exhausted your quota on this model."),
+        (Scope::Individual, "⚠ You've reached your quota limit."),
+        (Scope::Individual, "⚠ You've reached your Google AI Pro quota limit."),
+        (Scope::Individual, "⚠ You've reached your Google AI Ultra quota limit."),
+        (Scope::Individual, "⚠ 5-hour usage limit reached"),
+        (Scope::Billing, "⚠ Your AI credits balance is too low to continue."),
+        (Scope::Billing, "⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds."),
+        (Scope::Billing, "⚠ your organization's AI spending limit was reached; ask your admin to raise it"),
+    ].into_iter().find_map(|(scope, text)| eq_norm_words_iter(words.clone(), text).then_some(scope)) {
         return Some(AntigravityLimit {
-            scope: Scope::Model,
+            scope,
             reset_after_secs: None,
         });
     }
@@ -459,14 +466,11 @@ fn pro_reset_date(month: &str, day: &str) -> bool {
 
 /// The Pro client gives a local clock time, sometimes with a date, and a
 /// wrapped upgrade link. The picker must repeat the complete reset.
-fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
-    let Some(offer) = rows
+fn quota_with_clock(rows: &[String], picker_reset: Option<&str>) -> bool {
+    let offer = rows
         .iter()
-        .position(|row| row.trim_end() == "Upgrade to AI Ultra:")
-    else {
-        return false;
-    };
-    let mut words = rows[..offer]
+        .position(|row| row.trim_end() == "Upgrade to AI Ultra:");
+    let mut words = rows[..offer.unwrap_or(rows.len())]
         .iter()
         .flat_map(|line| line.split_whitespace());
     let Some(period @ ("AM" | "PM")) = words.next_back().and_then(|w| w.strip_suffix('.')) else {
@@ -492,23 +496,34 @@ fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
     } else {
         picker_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
     };
-    matches_picker
-        && hours.len() <= 2
-        && hours.bytes().all(|b| b.is_ascii_digit())
-        && matches!(hours.parse::<u8>(), Ok(1..=12))
-        && matches!(minutes.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
-        && eq_norm_words_iter(
-            words,
-            "⚠ You've reached your Google AI Pro quota limit. Resets",
-        )
-        && rows[offer + 1..]
+    if !matches_picker
+        || hours.len() > 2
+        || !hours.bytes().all(|b| b.is_ascii_digit())
+        || !matches!(hours.parse::<u8>(), Ok(1..=12))
+        || !matches!(minutes.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
+    {
+        return false;
+    }
+    let Some(offer) = offer else {
+        return picker_reset.is_none()
+            && [
+                "⚠ You've reached your quota limit. Resets",
+                "⚠ You've reached your Google AI Ultra quota limit. Resets",
+            ]
             .iter()
-            .flat_map(|row| row.trim_end().bytes())
-            .eq(
-                b"https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit"
-                    .iter()
-                    .copied(),
-            )
+            .any(|text| eq_norm_words_iter(words.clone(), text));
+    };
+    eq_norm_words_iter(
+        words,
+        "⚠ You've reached your Google AI Pro quota limit. Resets",
+    ) && rows[offer + 1..]
+        .iter()
+        .flat_map(|row| row.trim_end().bytes())
+        .eq(
+            b"https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit"
+                .iter()
+                .copied(),
+        )
 }
 
 const PRO_HEADING: &str = "Quota limit reached (Google AI Pro)";
@@ -717,6 +732,60 @@ mod tests {
             let time = format!("{days}d{hours}h{minutes}m{seconds}s");
             let total = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
             proptest::prop_assert_eq!(reset_seconds(&time), Some(total));
+        }
+    }
+
+    #[test]
+    fn short_quota_and_billing_refusals_need_an_error_id() {
+        for (notice, scope) in [
+            ("⚠ You've reached your quota limit.", Scope::Individual),
+            (
+                "⚠ You've reached your Google AI Pro quota limit.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Google AI Ultra quota limit.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your quota limit. Resets 1:25 PM.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Google AI Ultra quota limit. Resets 9:05 AM.",
+                Scope::Individual,
+            ),
+            ("⚠ 5-hour usage limit reached", Scope::Individual),
+            (
+                "⚠ Your AI credits balance is too low to continue.",
+                Scope::Billing,
+            ),
+            (
+                "⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+                Scope::Billing,
+            ),
+            (
+                "⚠ your organization's AI spending limit was reached; ask your admin to raise it",
+                Scope::Billing,
+            ),
+        ] {
+            let mut rows = screen(&[
+                notice,
+                "Error ID: 11111111-2222-4333-8444-555555555555-1234",
+                "",
+                RULE,
+                ">",
+                RULE,
+                FOOTER,
+            ]);
+            let limit = composer_rows(&rows).unwrap().limit.unwrap();
+            assert_eq!(limit.scope, scope, "{notice}");
+            assert_eq!(limit.reset_after_secs, None);
+            if scope == Scope::Billing {
+                assert_eq!(gemini_editor(&rows), None);
+            }
+            rows.remove(1);
+            assert_eq!(composer(&rows), Some(Composer::Empty), "{notice}");
         }
     }
 

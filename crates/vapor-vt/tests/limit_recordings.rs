@@ -39,6 +39,7 @@ fn a_limit_on_one_model_names_the_model() {
             FolderStep::MoveDown
         );
         assert!(offers_paid_usage(&screen));
+        assert!(screen.claude_limit_notice().is_none());
         assert_eq!(
             claude_limited_model(&screen),
             model.map(|name| LimitedModel::Named(name.into()))
@@ -52,6 +53,75 @@ fn a_limit_on_one_model_names_the_model() {
         assert_eq!(classify_claude_code(&screen), state);
         assert_eq!(claude_limited_model(&screen), None);
     }
+}
+
+#[test]
+fn a_reset_wait_ends_without_spending_credits() {
+    use ClaudeCodeState::{ClientResetWait, EmptyInputBox, LimitDialog};
+    let auto = include_bytes!("fixtures/limits/claude-week-auto.raw");
+    let again = include_bytes!("fixtures/limits/claude-week-again.raw");
+    let agents = include_bytes!("fixtures/limits/claude-helpers-agents.raw");
+    let workflow = include_bytes!("fixtures/limits/claude-helpers-workflow.raw");
+    for (bytes, at, state) in [
+        (&auto[..], 4_760, ClientResetWait),
+        (auto, 5_950, EmptyInputBox),
+        (again, 6_194, ClientResetWait),
+        (again, 7_912, ClientResetWait),
+        (again, 13_767, LimitDialog),
+        (agents, 6_959, EmptyInputBox),
+        (agents, 9_302, LimitDialog),
+        (agents, 17_869, ClientResetWait),
+        (agents, 23_135, EmptyInputBox),
+        (workflow, 5_612, EmptyInputBox),
+        (workflow, 7_352, LimitDialog),
+        (workflow, 9_218, ClientResetWait),
+        (workflow, 10_455, EmptyInputBox),
+    ] {
+        let screen = replay(&bytes[..at]);
+        assert_eq!(classify_claude_code(&screen), state, "byte {at}");
+        assert_eq!(
+            screen
+                .claude_limit_notice()
+                .map(|notice| notice.using_credits()),
+            (state == ClientResetWait).then_some(false),
+            "byte {at}"
+        );
+    }
+}
+
+#[test]
+fn claude_can_spend_credits_while_still_working() {
+    // Synthetic status rows. The recordings above only show offers to switch.
+    for notice in [
+        "Now using usage credits",
+        "⚠ You're now using usage credits · Your 5-hour limit resets 10pm",
+        "You’re now using extra usage · Your weekly limit resets Wed 8pm",
+        "Now using extra usage",
+        "Continuing with usage credits",
+    ] {
+        let frame = format!(
+            "\x1b[?2026h──────────────\r\n❯ \r\n──────────────\r\n  {notice}\r\n  esc to interrupt"
+        );
+        let mut screen = replay(frame.as_bytes());
+        assert!(screen.claude_limit_notice().is_none());
+        screen.feed(b"\x1b[?2026l");
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Working);
+        assert!(
+            screen.claude_limit_notice().unwrap().using_credits(),
+            "{notice}"
+        );
+        screen.feed(b"\r\x1b[2K");
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox
+        );
+        assert!(screen.claude_limit_notice().unwrap().using_credits());
+    }
+    let paid = replay(
+        "  ⎿  You've hit your weekly limit · resets 10pm\r\n──────────────\r\n❯ \r\n──────────────\r\n  Now using usage credits".as_bytes(),
+    );
+    assert_eq!(classify_claude_code(&paid), ClaudeCodeState::EmptyInputBox);
+    assert!(paid.claude_limit_notice().unwrap().using_credits());
 }
 
 #[test]
