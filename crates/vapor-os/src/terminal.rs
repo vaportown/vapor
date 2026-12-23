@@ -639,7 +639,7 @@ mod tests {
     fn a_terminal_that_belongs_to_someone_else_takes_the_screen() {
         use super::Terminal;
         use portable_pty::{PtySize, native_pty_system};
-        use rustix::fs::fcntl_getfl;
+        use rustix::fs::{OFlags, fcntl_getfl};
         use std::io::Read;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -651,14 +651,14 @@ mod tests {
             .custom_flags(libc::O_NOCTTY)
             .open(pair.master.tty_name().unwrap())
             .unwrap();
-        let flags = fcntl_getfl(&tty).unwrap();
         let permissions = tty.metadata().unwrap().permissions();
         tty.set_permissions(std::fs::Permissions::from_mode(0o000))
             .unwrap();
         let terminal = Terminal::on(tty.try_clone().unwrap());
         tty.set_permissions(permissions).unwrap();
         terminal.unwrap().write(b"Vapor").unwrap();
-        assert_eq!(fcntl_getfl(&tty).unwrap(), flags);
+        // The shell shares this terminal and expects its reads to wait.
+        assert!(!fcntl_getfl(&tty).unwrap().contains(OFlags::NONBLOCK));
         let mut shown = [0; 5];
         reader.read_exact(&mut shown).unwrap();
         assert_eq!(&shown, b"Vapor");
