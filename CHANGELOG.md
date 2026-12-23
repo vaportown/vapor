@@ -30,7 +30,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 - Vapor's service could stop answering for good while it answered a client's question about a folder. It doesn't any more.
 - When Claude Code reports a dialog, a limit, or the end of its turn and Vapor sees nothing of it, Vapor has it draw its screen again.
-- A session could stand at its limit beside a login with room, because Claude Code drew a line in the moment of the switch, or because one start failed. Vapor tries again, and the pane names the login.
+- A session could stand at its limit beside a login with room, because Claude Code drew a line in the moment of the switch, or because one start failed. Vapor tries again, and the pane names the login. If that login doesn't trust a folder from `--add-dir`, the session moves without the folder, and the pane says so.
 - A menu in Claude Code, or words that Vapor had typed for a session, could wait until you came, because the client passed over Vapor's key. Vapor waits until the client takes keys, and tells you if its words still stand there after a minute.
 - `vapor claude --resume` and `--continue` could open a conversation that a running session had open, and both wrote into it. They name that session instead.
 - A Codex conversation that the next login can't read goes on in a new one. A long turn could make a session open another conversation at a switch, and doesn't any more.
@@ -38,7 +38,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - A reopened Antigravity session runs its own model again, and not the one that you chose last in another session.
 - A message that waited in Claude Code during a switch could reach the next client twice.
 - A script that waits in `vapor ask` gets its answer also after its terminal has closed or Vapor's service has restarted.
-- The forecast counted two entries of one account as two logins, so “Depleted” came too early.
+- The forecast counted two entries of one account as two logins, so “Depleted” came too early. When every login of one client was empty, it left out the work that moves to the next client, so that date came too late.
 - A mission's fuel counts every call that an answer of Claude Code took, and says “at least” for fast mode.
 
 ## 0.8.0 (prerelease)
