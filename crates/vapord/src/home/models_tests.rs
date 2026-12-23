@@ -109,6 +109,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
     Choice {
         target: Target::Model(family),
         effort: Some(effort),
+        ultra: false,
         folder: Some(folder.into()),
     }
 }
@@ -163,19 +164,15 @@ async fn a_login_with_an_older_release_or_a_lower_level_comes_after_the_others()
     let opus = || read(&place.1).remove(0).models.remove(0);
     let all = [Effort::Low, Effort::High, Effort::Max];
     assert_eq!(opus().efforts, all, "ultra belongs to the older release");
-    assert_eq!(opus().order, ["claude:low", "claude:max", "claude:old"]);
-
-    // Highlighting max must work before the person makes it the default.
+    // Max is the usual level, so the login that lacks it comes later.
+    assert_eq!(opus().order, ["claude:max", "claude:low", "claude:old"]);
+    assert_eq!(opus().order_for(Some(Effort::Max), false), opus().order);
     assert_eq!(
-        opus().order_for(Some(Effort::Max)),
-        ["claude:max", "claude:low", "claude:old"]
-    );
-    assert_eq!(
-        opus().order_for(Some(Effort::High)),
+        opus().order_for(Some(Effort::High), false),
         ["claude:low", "claude:max", "claude:old"]
     );
 
-    // A session takes the logins in the same order.
+    // A session that names no level takes the logins as for one that both of them have.
     let mut request = AcquireLeaseRequest {
         session_id: SessionId("one".into()),
         host_id: place.1.host_id().clone(),
@@ -187,7 +184,7 @@ async fn a_login_with_an_older_release_or_a_lower_level_comes_after_the_others()
         has_queued_images: false,
         ttl_secs: 60,
     };
-    for login in &opus().order[..2] {
+    for login in &opus().order_for(Some(Effort::High), false)[..2] {
         let lease = place.1.acquire_lease(request.clone()).await.unwrap();
         assert_eq!(&lease.unwrap().account_id.0, login);
         request.exclude_accounts.push(AccountId(login.clone()));
@@ -319,7 +316,7 @@ async fn a_waiting_session_names_the_first_reset_it_can_use() {
         RESUME_FACET.into(),
         json!({"id":"saved","account_id":"claude:a"}),
     );
-    assert_eq!(shown(&waiting), at(same));
+    assert_eq!(shown(&waiting), at(other));
     waiting.facets.remove(RESUME_FACET);
     place.write(
         ".config/vapor/settings.json",
@@ -473,8 +470,8 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
     place
         .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
         .await;
-    assert_eq!(default(&place.1).target, Target::Model(Family::Sol));
-    assert_eq!(default(&place.1).effort, Some(Effort::High));
+    assert_eq!(default(&place.1).target, Target::Model(Family::Astra));
+    assert_eq!(default(&place.1).effort, Some(Effort::Max));
 
     let astra = choice(Family::Astra, Effort::Max, "/src/api");
     assert_eq!(
@@ -567,6 +564,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
         choice: Choice {
             target: Target::Mission,
             effort: None,
+            ultra: false,
             folder: Some(folder.clone().into()),
         },
     };
