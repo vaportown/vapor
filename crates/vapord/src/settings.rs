@@ -656,6 +656,41 @@ mod tests {
         assert_eq!(after.since, before.since);
     }
 
+    /// Second look at digest. The setup of 0.7.75 to 0.7.85 had "Claude Code only" chosen
+    /// beforehand, with the limits of today. Whoever took it as it was then says yes to a sentence
+    /// that names three readers and leaves out no session.
+    #[tokio::test]
+    async fn second_look_the_usual_yes_of_an_older_release_gets_what_the_new_sentence_says() {
+        let dir = crate::TempDir::new("summary-older-yes");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&host, "claude", 20, 2, 1).unwrap();
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let policy = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        let sessions = ["claude", "codex", "antigravity"].map(|of| policy.allows_provider(of));
+        assert_eq!((sessions, policy.vendors().len()), ([true; 3], 3));
+        // The Claude Code sessions that already run still get their chapters.
+        assert_eq!(policy.since, 1);
+    }
+
+    /// Until that yes, the setting must not look as if it held for every session.
+    #[tokio::test]
+    async fn second_look_the_setting_says_that_only_claude_code_sessions_are_summarized() {
+        let dir = crate::TempDir::new("summary-claude-code-only");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "claude", 20, 2, 1)
+            .unwrap();
+        let settings = read(&state);
+        let note = settings.row(SummarizeSessions).unwrap().says();
+        assert!(note.contains("Claude Code"), "{note}");
+    }
+
     #[test]
     fn summary_cost_delays_name_the_limit_and_the_retry_time() {
         for (issue, reason, retry) in [
