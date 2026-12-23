@@ -8988,24 +8988,46 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
 
     // [limit.wait]
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        check_new_capacity(Some("No login has room. Vapor will try again"));
+        check_new_capacity(NewCapacity::AddedAfter(
+            "No login has room. Vapor will try again",
+        ));
     }
 
     /// The failed lease and the wait notice are separate. A new harness
     /// in that gap was never considered by the failed search.
     fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
-        check_new_capacity(Some(&vapor_vt::encode_osc_7501(
+        check_new_capacity(NewCapacity::AddedAfter(&vapor_vt::encode_osc_7501(
             vapor_vt::ProgramStatus::Blocked,
             "No login has room.",
         )));
     }
 
     fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
-        check_new_capacity(None);
+        check_new_capacity(NewCapacity::SecondStart);
+    }
+
+    /// The login has room before and after, so nothing in the pool can wake the session.
+    fn real_pty_moves_to_a_harness_whose_client_was_late_once() {
+        check_new_capacity(NewCapacity::LateOnce);
+    }
+
+    enum NewCapacity<'a> {
+        /// The second harness joins the pool when the terminal shows this.
+        AddedAfter(&'a str),
+        /// Its client ends at its first start.
+        SecondStart,
+        /// Its client doesn't reach its prompt at its first start.
+        LateOnce,
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn check_new_capacity(add_after: Option<&str>) {
+    fn check_new_capacity(new: NewCapacity) {
+        let (add_after, first_start) = match new {
+            NewCapacity::AddedAfter(text) => (Some(text), ""),
+            NewCapacity::SecondStart => (None, "exit 18"),
+            NewCapacity::LateOnce => (None, "exec sleep 30"),
+        };
+        let late = matches!(new, NewCapacity::LateOnce);
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -9038,10 +9060,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
         );
         // Launch the existing candidate twice without changing the pool.
-        // The first process exits before any editor or input is available.
+        // The first process offers no editor and takes no input.
         let startup = if add_after.is_none() {
             format!(
-                "if mkdir '{}/first-try' 2>/dev/null; then printf 'Starting'; exit 18; fi",
+                "if mkdir '{}/first-try' 2>/dev/null; then printf 'Starting'; {first_start}; fi",
                 dir.display()
             )
         } else {
@@ -9060,6 +9082,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.pace = fast_pace();
         config.pace.idle_recheck = Duration::from_secs(1);
         config.pace.rewalk_floor = Duration::from_secs(60);
+        if late {
+            config.admission_timeout = Duration::from_secs(2);
+            config.pace.rewalk_floor = Duration::from_millis(200);
+        }
         let (events, emit) = event_log();
         let outcome = PtySessionRunner::new(config, client)
             .with_event_callback(emit)
@@ -9077,12 +9103,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let captured = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{captured}");
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
-        let notice = if add_after.is_none() {
-            "A replacement failed to start"
-        } else {
-            "No login has room. Vapor will try again"
+        let notice = match new {
+            NewCapacity::AddedAfter(_) => "No login has room. Vapor will try again",
+            NewCapacity::SecondStart => "A replacement failed to start",
+            NewCapacity::LateOnce => "codex:b did not reach its prompt. Vapor will try again",
         };
-        assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        // On a busy machine the second start can be late too.
+        let notices = captured.matches(notice).count();
+        assert!(notices == 1 || late && notices > 1, "{captured}");
         assert!(
             !captured.contains("Press Enter to try the mission reserve."),
             "{captured}"
@@ -13085,6 +13113,7 @@ exit 8
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_moves_to_a_new_harness_after_a_single_startup_exit,
+        real_pty_moves_to_a_harness_whose_client_was_late_once,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         real_pty_limit_menu_yields_to_input_with_an_available_replacement,

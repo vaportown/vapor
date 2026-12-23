@@ -1361,46 +1361,39 @@ mod tests {
         assert!(watch.update(ready(1, 0)));
     }
 
+    /// Whoever had room and did not take over is tried again, and each time later. A login at its
+    /// limit waits for its reset.
     #[test]
-    fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
-        use SwitchMiss::{Asks, DidNotStart, Limited, StartupFailed};
+    fn a_login_with_room_is_tried_again_after_ever_longer_waits() {
+        use SwitchMiss::{Asks, CodexRefused, DidNotStart, Limited, StartupFailed};
         let asks = Asks(StartQuestion::Hooks, "codex".into());
-        let runner = runner();
-        let a = account("a");
-        let (mut park, _) = runner.park_at_limit(&a, false, 7, &Snapshot::default());
-        let normal = park.rewalk_at;
-        let mut launch = StartupRetry::default();
-        let misses = |kinds: &[SwitchMiss]| {
-            kinds
-                .iter()
-                .map(|kind| ("b".into(), kind.clone()))
-                .collect::<Vec<_>>()
+        let pace = Pace::default();
+        let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
+            let named = kinds.iter().map(|kind| ("b".into(), kind.clone()));
+            named.collect()
         };
-        for ineligible in [
-            vec![],
-            vec![Limited],
+        let mut retry = StartupRetry::default();
+        assert_eq!(retry.after(&[], pace), None);
+        assert_eq!(retry.after(&misses(&[Limited, Limited]), pace), None);
+        // Only a client that ended by itself gets its second start at once, and only one.
+        let ended = misses(&[Limited, StartupFailed]);
+        assert_eq!(retry.after(&ended, pace), Some(StartupRetry::QUICK));
+        let minutes = |n| Some(Duration::from_secs(n * 60));
+        assert_eq!(retry.after(&ended, pace), minutes(2));
+        for late in [
             vec![DidNotStart],
             vec![asks.clone()],
+            vec![CodexRefused("why".into())],
             vec![StartupFailed, DidNotStart],
             vec![asks, StartupFailed],
         ] {
-            assert!(!launch.schedule(&mut park, &misses(&ineligible)));
-            assert_eq!(park.rewalk_at, normal);
+            let mut retry = StartupRetry::default();
+            let waits = [1, 2, 4, 8, 16, 30, 30].map(minutes);
+            assert_eq!(waits.map(|_| retry.after(&misses(&late), pace)), waits);
         }
-        let transient = misses(&[Limited, StartupFailed]);
-        let now = Instant::now();
-        assert!(launch.schedule(&mut park, &transient));
-        assert!(park.rewalk_at >= now + Duration::from_secs(3));
-        assert!(park.rewalk_at < normal);
-        assert!(!launch.schedule(&mut park, &transient));
-        park.rewalk_at = normal;
-        assert!(!launch.schedule(&mut park, &transient));
-        assert_eq!(park.rewalk_at, normal);
-
-        let earlier = Instant::now() + Duration::from_secs(1);
-        park.rewalk_at = earlier;
-        assert!(StartupRetry::default().schedule(&mut park, &transient));
-        assert_eq!(park.rewalk_at, earlier);
+        let mut long_ago = StartupRetry::default();
+        (0..100).for_each(|_| drop(long_ago.after(&ended, pace)));
+        assert_eq!(long_ago.after(&ended, pace), minutes(30));
     }
 
     #[test]
