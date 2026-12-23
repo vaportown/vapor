@@ -2031,8 +2031,32 @@ fn look_b_a_number_that_was_raised_and_lowered_again() {
     two.share().unwrap();
     assert!(hides(&two));
     write(&two.first, &[("settings.json", LONG)]);
+    starts_with_081(&two);
+    write(&two.first, &[("settings.json", "{}")]);
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), LONG);
+    // A newer version's start makes the link, and then an old session finds the others.
+    write(&two.first, &[("settings.json", LONG)]);
+    two.refresh();
     assert!(!hides(&two));
     starts_with_081(&two);
+    write(&two.first, &[("settings.json", "{}")]);
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), LONG);
+}
+
+/// The same after the small release, which writes nothing down.
+#[test]
+fn look_b_a_number_that_was_raised_and_lowered_after_the_small_release() {
+    let mine = [("settings.json", LONG), ("projects/a/b.jsonl", "{}")];
+    let two = Two::claude(&[("settings.json", "{}")], &mine);
+    two.share().unwrap();
+    fs::remove_file(two.second.join(MARK)).unwrap();
+    fs::create_dir_all(two.second.join(BEFORE)).unwrap();
+    write(&two.first, &[("settings.json", LONG)]);
+    starts_with_081(&two);
+    two.refresh();
+    assert!(!hides(&two));
     write(&two.first, &[("settings.json", "{}")]);
     two.refresh();
     assert_eq!(read(&two.second, "settings.json"), LONG);
