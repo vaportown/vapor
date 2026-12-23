@@ -49,6 +49,7 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             b"\t".to_vec(),
             b"\x1b".to_vec(),
             b"\x1b(B".to_vec(),
+            b"\x1bM".to_vec(),
             // Synchronized output: a frame's start and end.
             b"\x1b[?2026h".to_vec(),
             b"\x1b[?2026l".to_vec(),
@@ -59,7 +60,7 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             prop::collection::vec(0u16..=300, 0..=4),
             prop::sample::select(vec![
                 b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'd', b'H', b'f', b'J', b'K', b'm', b'h',
-                b'l',
+                b'l', b'X', b'P', b'@', b'L', b'M', b'S', b'T', b'I', b'Z', b'`', b'b',
             ]),
         )
             .prop_map(|(prefix, params, final_byte)| {

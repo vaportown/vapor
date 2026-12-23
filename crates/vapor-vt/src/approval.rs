@@ -214,8 +214,14 @@ impl ApprovalRequest {
     pub fn could_be(&self, other: &Self) -> bool {
         // Another width breaks the rows in other places.
         let compact = |text: &str| -> String { text.split_whitespace().collect() };
+        // Antigravity puts three dots after the last row that fits.
+        let seen = |part: &str| {
+            let mut rows = compact(part);
+            rows.truncate(rows.strip_suffix("...").map_or(rows.len(), str::len));
+            rows
+        };
         let holds = |whole: &Self, part: &str| {
-            let part = compact(part);
+            let part = seen(part);
             compact(&whole.summary).contains(&part)
                 || match &whole.shown {
                     Some(shown) => compact(&shown.text).contains(&part),
@@ -230,7 +236,7 @@ impl ApprovalRequest {
                 (Some(part), None) => holds(other, part),
                 (None, Some(part)) => holds(self, part),
                 (Some(one), Some(two)) => {
-                    let (one, two) = (compact(one), compact(two));
+                    let (one, two) = (seen(one), seen(two));
                     one.contains(&two) || two.contains(&one)
                 }
             }
@@ -271,13 +277,27 @@ pub fn read_visible_approval(
     }
     let stale = screen.stale_rows();
     let fresh = lines.get(stale..)?;
-    let menu = read_approval_request_lines(provider, fresh, screen.cols())?;
+    let mut menu = read_approval_request_lines(provider, fresh, screen.cols())?;
     // A request that is taller than the terminal leaves no stale row above it.
     if stale != 0
         && (menu.only_its_end()
             || read_approval_request_lines(provider, lines, screen.cols())? != menu)
     {
         return None;
+    }
+    // A judge or an answer from outside would go by text that the terminal can show in another
+    // way. The request is certain when the rows below the last uneven one hold all of it.
+    let uneven = screen.uneven_rows(match provider {
+        ProviderKind::ClaudeCode => above_title_rule(lines).len(),
+        _ => lines.len(),
+    });
+    if menu.unclear.is_none()
+        && uneven > stale
+        && read_approval_request_lines(provider, &lines[uneven..], screen.cols()).as_ref()
+            != Some(&menu)
+    {
+        menu.unclear = Some(UNEVEN);
+        menu.shown = None;
     }
     Some(menu)
 }
@@ -816,6 +836,7 @@ const TOO_MANY_BREAKS: &str = "The command wraps in too many places to read ever
 const CUT_SHORT: &str = "The request is longer than Vapor reads.";
 const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
 const HIDDEN_TEXT: &str = "The request holds characters that hide or reorder text.";
+const UNEVEN: &str = "The request has a character that can take another place on the terminal.";
 const SPREAD: &str =
     "What is asked for may be wrapped or cut, or runs onto rows Vapor does not expect.";
 /// The top of the request is off the screen, or it has none that Vapor knows.
@@ -992,12 +1013,39 @@ fn is_claude_approval_hint(hint: &str) -> bool {
     let Some(first) = clauses.next() else {
         return false;
     };
+    // Only "Yes" and "No" can be amended. On the choices between them the row starts with
+    // one of these, and a narrow terminal leaves out the report.
+    if eq_norm_words(first, "Esc to cancel")
+        || strip_suffix_norm(first, "to report unwanted prompt").is_some_and(is_shortcut)
+    {
+        return true;
+    }
     (eq_norm_words(first, "↑/↓ to navigate") || eq_norm_words(first, "↑/↓ navigate"))
         && clauses.any(|clause| {
             eq_norm_words(clause, "enter to confirm")
                 || eq_norm_words(clause, "enter to select")
                 || eq_norm_words(clause, "tab to amend")
         })
+}
+
+/// Whether `text` names keys to press, such as "ctrl+x r".
+fn is_shortcut(text: &str) -> bool {
+    let mut keys = text.split_whitespace().peekable();
+    keys.peek().is_some() && keys.all(|key| key.contains('+') || key.chars().count() == 1)
+}
+
+/// Where the keys under Claude Code's choices start. When they wrap, their last row alone can
+/// look like the short form, so the longest reading below the last choice counts.
+fn claude_key_row(rows: &[&str]) -> Option<usize> {
+    let choice = |row: &str| {
+        let label = unpointed(row, '❯').1;
+        label.starts_with(|first: char| first.is_ascii_digit())
+    };
+    (rows.len().saturating_sub(4)..rows.len())
+        .rev()
+        .take_while(|&at| !choice(rows[at]))
+        .filter(|&at| is_claude_approval_hint(&prose(&rows[at..])))
+        .last()
 }
 
 /// The choices above `end` of a menu that Claude Code draws without numbers. Each starts with
@@ -1030,7 +1078,7 @@ fn unnumbered<'a>(rows: &[&'a str], end: usize) -> Option<Vec<Choice<'a>>> {
 /// the choices and the key row. Both are for the person. Claude Code indents all that it was
 /// given to show, so only a rule from the left edge is its own.
 fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
-    let mut end = key_row(rows, is_claude_approval_hint)?;
+    let mut end = claude_key_row(rows)?;
     let mut cut = false;
     while end > 0 && claude_cut_mark(rows[end - 1]) {
         end -= 1;

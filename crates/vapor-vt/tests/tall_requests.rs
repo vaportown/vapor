@@ -360,9 +360,7 @@ macro_rules! recorded {
     };
 }
 
-/// Each recorded request, with one more row of it off the screen each time.
-#[test]
-fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
+fn recorded_requests() -> impl Iterator<Item = (ProviderKind, &'static str, &'static [u8])> {
     let claude = recorded!(
         ClaudeCode,
         "claude-bash",
@@ -397,7 +395,13 @@ fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
         "antigravity-long-command",
         "antigravity-reasoned"
     );
-    for (provider, name, bytes) in claude.into_iter().chain(codex).chain(antigravity) {
+    claude.into_iter().chain(codex).chain(antigravity)
+}
+
+/// Each recorded request, with one more row of it off the screen each time.
+#[test]
+fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
+    for (provider, name, bytes) in recorded_requests() {
         let mut screen = VtScreen::new(40, 120, 0);
         screen.feed(bytes);
         let rows = screen.visible_lines();
@@ -426,41 +430,155 @@ fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
     }
 }
 
+/// An emoji takes two columns on a terminal, and a mark takes none. What the client draws
+/// after one can stand in another place there than Vapor believes.
+// [queue.unsure]
+#[test]
+fn a_request_with_a_character_of_another_width_waits_for_the_person() {
+    let certain = |request: &ApprovalRequest| request.once_choice().is_some();
+    for provider in PROVIDERS {
+        let read = |screen: &VtScreen| read_approval_request(provider, screen).expect("a request");
+        for (text, width) in [("🥱", 2), ("日本", 4), ("e\u{301}", 1), ("❤\u{fe0f}", 2)] {
+            let command = format!("echo {text} item 2");
+            let mut rows = Dialog::about(provider, &[&command], 80).rows;
+            let mut screen = VtScreen::new(24, 80, 0);
+            screen.feed(rows.join("\r\n").as_bytes());
+            assert_eq!(read(&screen).summary, command, "{provider:?}");
+            assert!(!certain(&read(&screen)), "{provider:?}: {text:?}");
+            // The client corrects the last digit, so a terminal shows "item 3".
+            let at = rows.iter().position(|row| row.contains(text)).unwrap();
+            let digit = rows[at].chars().count() - text.chars().count() + width;
+            screen.feed(format!("\x1b[{};{digit}H3", at + 1).as_bytes());
+            let request = read(&screen);
+            let right = request.summary == format!("echo {text} item 3");
+            assert_eq!(right, text.chars().count() == width, "{text:?}");
+            assert!(!certain(&request) && request.shown.is_none(), "{text:?}");
+            assert_eq!(request.part, None);
+            // Such characters above the dialog say nothing about it, and neither does a row
+            // that was drawn anew from its start.
+            rows[at] = rows[at].replace(text, "✓ → … · “a”");
+            screen.feed(b"\x1b[2J\x1b[H");
+            screen.feed(format!("{text} Done\r\n\r\n{text}\r\x1b[K").as_bytes());
+            screen.feed(rows.join("\r\n").as_bytes());
+            assert!(certain(&read(&screen)), "{provider:?}: {text:?}");
+        }
+    }
+    // The title of a session can stand in the last row.
+    let mut rows = Dialog::about(ClaudeCode, &["echo item 2"], 80).rows;
+    rows.push(format!("{} 🥱 Dinner ─", "─".repeat(68)));
+    let mut screen = VtScreen::new(24, 80, 0);
+    screen.feed(rows.join("\r\n").as_bytes());
+    assert!(certain(
+        &read_approval_request(ClaudeCode, &screen).unwrap()
+    ));
+}
+
+/// Each recorded request, with an emoji in one of the rows that is replaced at once by what
+/// the row had before.
+#[test]
+fn a_recorded_request_is_certain_while_no_row_of_it_had_such_a_character() {
+    for (provider, name, bytes) in recorded_requests() {
+        let mut screen = VtScreen::new(40, 120, 0);
+        screen.feed(bytes);
+        let whole = read_approval_request(provider, &screen).expect(name);
+        if whole.once_choice().is_none() {
+            continue;
+        }
+        let mut rows = 0;
+        for (at, row) in screen.visible_lines().iter().enumerate() {
+            let first = row.chars().next().unwrap_or(' ');
+            let mut again = screen.clone();
+            again.feed(format!("\x1b[{};1H🥱\r{first}", at + 1).as_bytes());
+            assert_eq!(again.grid(), screen.grid());
+            let request = read_approval_request(provider, &again).expect(name);
+            if request == whole {
+                assert_eq!(
+                    rows, 0,
+                    "{name}: row {at} is below the first row of the request"
+                );
+            } else {
+                rows += 1;
+                assert_eq!(request.summary, whole.summary);
+                assert!(request.once_choice().is_none() && request.shown.is_none());
+            }
+        }
+        // The title, the request, the question, and every choice.
+        assert!(rows >= whole.choice_count + 3, "{name}: {rows}");
+    }
+}
+
+/// A client whose request is too long for 80x24, in a pane that is resized while it waits.
+struct Resized {
+    provider: ProviderKind,
+    recording: &'static [u8],
+    /// Where the screens at 80x24, 80x60, 120x60, and 80x24 again are complete.
+    screens: [usize; 4],
+    starts: &'static str,
+    ends: &'static str,
+}
+
+/// Claude Code 2.1.357, Codex 0.179.0, and Antigravity 1.6.3. After a new size, Codex and
+/// Antigravity erase the screen, and Claude Code erases row by row.
+const RESIZED: [Resized; 3] = [
+    Resized {
+        provider: ClaudeCode,
+        recording: include_bytes!("fixtures/claude-tall-request-80x24.raw"),
+        screens: [4_625, 9_127, 14_606, 16_502],
+        starts: "python3 - <<'EOF'\n",
+        ends: "\nEOF",
+    },
+    Resized {
+        provider: Codex,
+        recording: include_bytes!("fixtures/codex-tall-request-80x24.raw"),
+        screens: [17_272, 20_495, 24_660, 26_745],
+        starts: "python3 - <<'EOF'\n",
+        ends: "\nEOF",
+    },
+    Resized {
+        provider: Antigravity,
+        recording: include_bytes!("fixtures/antigravity-tall-request-80x24.raw"),
+        screens: [8_071, 12_673, 18_559, 21_777],
+        starts: "wc -w menu/part-1.txt",
+        ends: "menu/part-35.txt > made-up.txt",
+    },
+];
+
+#[test]
+fn every_client_shows_the_whole_request_in_a_pane_that_grew() {
+    for client in RESIZED {
+        let provider = client.provider;
+        let read = |screen: &VtScreen| read_approval_request(provider, screen);
+        let mut screen = VtScreen::new(24, 80, 0);
+        let mut drawn = client.screens[0];
+        screen.feed(&client.recording[..drawn]);
+        let small = read(&screen).unwrap_or_else(|| panic!("{provider:?} waits"));
+        assert!(small.part.is_some(), "{provider:?}: {small:?}");
+        assert_eq!(small.once_choice(), None, "{provider:?}");
+        let sizes = [(80, 60), (120, 60), (80, 24)];
+        for ((cols, rows), until) in sizes.into_iter().zip(&client.screens[1..]) {
+            let at = format!("{provider:?} at {cols}x{rows}");
+            screen.resize(rows, cols);
+            assert_eq!(read(&screen), None, "{at} has drawn nothing");
+            screen.feed(&client.recording[drawn..*until]);
+            drawn = *until;
+            let seen = read(&screen).unwrap_or_else(|| panic!("{at} waits"));
+            if rows == 24 {
+                assert_eq!(seen, small, "{at}");
+                continue;
+            }
+            assert!(seen.once_choice().is_some(), "{at}: {seen:?}");
+            assert!(seen.part.is_none() && small.could_be(&seen), "{at}");
+            let text = seen.shown.expect("the whole text").text;
+            assert!(text.starts_with(client.starts), "{at}: {text}");
+            assert!(text.ends_with(client.ends), "{at}: {text}");
+        }
+        assert_eq!(drawn, client.recording.len());
+    }
+}
+
 /// Claude Code 2.1.357 in auto mode, when it can't check actions: "No" comes first, and the
 /// choices have no numbers. The names in the recording are made up.
 // [queue.unsure]
-/// A recording of Claude Code 2.1.357 in a pane whose size changes under the request. The
-/// client draws on the alternate screen, and after a change it erases row by row.
-#[test]
-fn claude_code_shows_the_whole_request_in_a_pane_that_grew() {
-    let recording = include_bytes!("fixtures/claude-tall-request-80x24.raw");
-    let read = |screen: &VtScreen| read_approval_request(ClaudeCode, screen);
-    let mut screen = VtScreen::new(24, 80, 0);
-    let mut drawn = 4625;
-    screen.feed(&recording[..drawn]);
-    let end = read(&screen).expect("the end of the request");
-    assert!(end.part.is_some() && end.once_choice().is_none());
-    for (cols, rows, until) in [(80, 60, 9127), (120, 60, 14606), (80, 24, 16502)] {
-        screen.resize(rows, cols);
-        assert_eq!(
-            read(&screen),
-            None,
-            "the client has drawn nothing for {cols}x{rows}"
-        );
-        screen.feed(&recording[drawn..until]);
-        drawn = until;
-        let seen = read(&screen).expect("the request");
-        if rows == 24 {
-            assert_eq!(seen, end);
-        } else {
-            assert!(seen.once_choice().is_some(), "{cols}x{rows}: {seen:?}");
-            assert!(seen.part.is_none() && end.could_be(&seen));
-            assert!(seen.shown.unwrap().text.starts_with("python3 - <<'EOF'"));
-        }
-    }
-    assert_eq!(drawn, recording.len());
-}
-
 #[test]
 fn a_permission_menu_with_no_first_waits_for_the_person() {
     let bytes = include_bytes!("fixtures/limits/claude-menu-no-first.raw");

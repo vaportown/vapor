@@ -498,7 +498,9 @@ impl Said {
         };
         let words = [message.unwrap_or_default(), trouble].join("\n");
         let words = (words + &String::from_utf8_lossy(noise)).to_lowercase();
-        let has = |phrases: &[&str]| phrases.iter().any(|phrase| words.contains(phrase));
+        // A turn that ended in good order met no limit, whatever its model says about one.
+        let has =
+            |phrases: &[&str]| !self.done && phrases.iter().any(|phrase| words.contains(phrase));
         if has(&["rate_limit_error", "hit your limit"]) || has(QUOTA_ERROR_PATTERNS) {
             Outcome::Limit
         } else if has(&["not logged in", "authentication_error", "invalid bearer"]) {

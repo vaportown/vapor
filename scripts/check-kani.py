@@ -23,6 +23,9 @@ EXPECTED = {
     "screen::kani_proofs::proof_arbitrary_byte_feed_invariants": (
         "byte input advances epoch",
     ),
+    "screen::kani_proofs::proof_escaped_byte_invariants": (
+        "escape moves the rows down",
+    ),
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
     ),
