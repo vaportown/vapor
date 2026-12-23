@@ -71,6 +71,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         choices: models::choices_for(state, &models),
         models,
         recent: Vec::new(),
+        live: Vec::new(),
     }
 }
 
@@ -95,7 +96,7 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
-    if let HomeRequest::Look { sessions } = &request {
+    if let HomeRequest::Look { sessions, .. } = &request {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         state
