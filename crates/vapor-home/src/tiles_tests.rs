@@ -442,18 +442,21 @@ fn a_long_edit_says_how_many_of_its_lines_are_missing() {
         kind: LineKind::Added,
         text: format!("line {n}"),
     };
-    let last = |added| {
+    let last = |added, rows| {
         let edit = Moment {
             lines: (1..=24).map(line).collect(),
             added: Some(added),
             removed: Some(0),
             ..moment(MomentKind::Edited, "notes.md")
         };
-        text(&told(&edit, 60)).pop().unwrap()
+        let rows = text(&record(&[edit], 64, rows, false));
+        rows[rows.len() - 2].clone()
     };
-    assert_eq!(last(24), "        + line 24");
-    assert_eq!(last(25), "        1 more line");
-    assert_eq!(last(200), "        176 more lines");
+    assert_eq!(last(24, 90), "        + line 24");
+    assert_eq!(last(25, 90), "        1 more line");
+    assert_eq!(last(200, 90), "        176 more lines");
+    // The same count when the preview has no room for the ones that came.
+    assert_eq!(last(200, 12), "        192 more lines");
 }
 
 #[test]
@@ -567,7 +570,7 @@ proptest! {
         let fits = width >= 14 && usize::from(rows) >= above + 5;
         let happened = past(&session, Some(&recent));
         if let Some(last) = happened.last().filter(|_| fits) {
-            let newest = &text(&told(last, usize::from(width).saturating_sub(4)))[0];
+            let newest = &text(&told(last, usize::from(width).saturating_sub(4)).0)[0];
             prop_assert!(text(&shown).contains(newest), "{newest:?} {:?}", text(&shown));
         }
     }
