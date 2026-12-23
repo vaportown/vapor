@@ -296,7 +296,7 @@ pub enum SessionState {
 }
 
 impl SessionState {
-    /// The count reads "9 working / 3 done". Anything unfinished counts as working.
+    /// The count reads "9 working · 3 done". Anything unfinished counts as working.
     pub const fn counts_as_working(self) -> bool {
         matches!(
             self,
