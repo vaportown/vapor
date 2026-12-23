@@ -595,6 +595,44 @@ mod tests {
         ));
     }
 
+    // [screen.letters]
+    #[test]
+    fn the_search_keeps_the_cursor_when_the_last_session_and_login_go_away() {
+        let all = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let find = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('f'))
+        };
+        for cols in [40, 60, 80, 220] {
+            for before in ["", "api"] {
+                let mut screen = Screen::new(parts(), None, None);
+                screen.clock(sample::NOW, 0);
+                screen.resize(cols, 30);
+                screen.daemon(all(sample::morning(0)), 0);
+                screen.input(Input::Paste("draft".into()), 500);
+                screen.input(Input::Key(find), 1_000);
+                if !before.is_empty() {
+                    screen.input(Input::Paste(before.into()), 1_100);
+                }
+                screen.frame();
+                screen.daemon(all(sample::quiet()), 1_500);
+                screen.frame();
+                screen.daemon(all(sample::first_run()), 2_000);
+                screen.frame();
+                screen.input(Input::Paste("example".into()), 2_500);
+                let frame = screen.frame();
+                let field = frame.rows.iter().find(|r| r.cursor.is_some()).unwrap();
+                assert_eq!(field.which, Which::Sessions);
+                assert_eq!(field.key, "find");
+                let expected = format!("{before}example");
+                assert!(field.spots.iter().any(|spot| {
+                    matches!(&spot.what, What::Words(text, _) if text.as_str() == expected)
+                }));
+                assert_eq!(screen.save(None).parts["prompt"]["field"]["text"], "draft");
+            }
+        }
+    }
+
     // [screen.guard]
     #[test]
     fn enter_for_the_last_tile_cannot_start_the_draft_when_it_disappears() {
