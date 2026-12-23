@@ -333,7 +333,6 @@ fn next(home: &Path, action: Action, pool: PoolSnapshot) -> Step {
     Step::Routing {
         unavailable: pool.accounts.len() - ready.len(),
         ready,
-        preferences: vapor_providers::mission_routing::load_preferences(home).ok(),
     }
 }
 
@@ -604,7 +603,6 @@ mod tests {
                 Ok(Step::Routing {
                     ready: vec![ProviderKind::Codex; 2],
                     unavailable: 1,
-                    preferences: Some(Default::default()),
                 })
             );
             assert_eq!(action(Action::Check).await, Ok(Step::Workspace));

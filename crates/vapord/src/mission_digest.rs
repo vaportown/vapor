@@ -14,10 +14,10 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
+use vapor_core::mission_routing::ModelFamily;
 use vapor_proto::{
     AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind, SessionId,
-    chapters::SummaryObservation, missions::WorkClass,
+    chapters::SummaryObservation,
 };
 use vapor_providers::{
     claude_usage::SummaryWindows,
@@ -412,21 +412,8 @@ pub(crate) async fn qualified_helper(
         if fallback {
             return mission_routing::fallback_summary_routes(&home, &candidates, family);
         }
-        if family == ModelFamily::Sonnet {
-            return mission_routing::summary_routes(
-                &home,
-                &candidates,
-                mission_routing::SummaryCheck::Confirm,
-            );
-        }
-        let prefs = MissionRoutingPreferences::fixed_order(vec![family]);
-        mission_routing::resolve_for_admission(
-            &home,
-            &home,
-            WorkClass::Routine,
-            &candidates,
-            &prefs,
-        )
+        let check = mission_routing::SummaryCheck::Confirm;
+        mission_routing::summary_routes(&home, &candidates, check)
     })
     .await
     .ok()

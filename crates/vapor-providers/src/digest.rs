@@ -7,7 +7,6 @@
 
 pub(crate) mod agy;
 mod codex;
-pub mod edit;
 use crate::claude_usage::CLAUDE_USAGE_FLAGS;
 use crate::judge::run_isolated;
 use serde::{Deserialize, Serialize};
@@ -185,15 +184,7 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
 }
 
 fn argv(model: &str, effort: &str, reserved_microfuel: u64) -> Vec<String> {
-    helper_argv(
-        model,
-        effort,
-        reserved_microfuel,
-        "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.",
-    )
-}
-
-fn helper_argv(model: &str, effort: &str, reserved_microfuel: u64, system: &str) -> Vec<String> {
+    let system = "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.";
     let usd = format!(
         "{}.{:08}",
         reserved_microfuel / 100_000_000,

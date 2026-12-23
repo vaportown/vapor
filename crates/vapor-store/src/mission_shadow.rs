@@ -1,21 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What is left of the mission actor's shadow: stubs for callers, and the switch and
-//! the identifier that tests of the summary chain use.
+//! What is left of the mission actor's shadow: the switch and the identifier that tests of
+//! the summary chain use.
 
 use super::VaporStore;
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::Serialize;
-
-#[derive(Default, Debug, PartialEq, Eq, Serialize)]
-pub struct ImplicitMissionPlan {
-    pub sessions: u64,
-    pub with_stay: u64,
-    pub v1_passes: u64,
-    pub to_create: u64,
-    pub anomalies: Vec<String>,
-}
 
 impl VaporStore {
     /// Enables just the host-local shadow on this store handle. New stores start off.
@@ -48,24 +38,6 @@ pub(super) fn mint_id(now_secs: u64) -> Result<String, String> {
         id.push(char::from(digits[((value >> (place * 5)) & 31) as usize]));
     }
     Ok(id)
-}
-
-pub fn migration_plan(_: &std::path::Path, _: &str) -> Result<ImplicitMissionPlan, String> {
-    Ok(ImplicitMissionPlan::default())
-}
-
-pub fn configured(_: &std::path::Path) -> bool {
-    false
-}
-
-impl VaporStore {
-    pub fn mission_shadow_enabled(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mission_shadow_host
-            .is_some()
-    }
 }
 
 #[cfg(test)]
