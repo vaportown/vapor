@@ -4242,23 +4242,11 @@ impl DaemonState {
             self.probe_before_cross_provider(&req).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
-        let closed = crate::missions::closed_to(self, &req.session_id, &self.accounts().await);
+        let closed = crate::missions::closed_to(self, &req.session_id).await;
+        req.exclude_accounts.extend(closed);
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
-            if !closed.is_empty() {
-                // It can stay in the client where it is.
-                let own = |lease: &&Lease| {
-                    lease.session_id == req.session_id && lease.expires_at_secs > now
-                };
-                let here = ledger
-                    .leases()
-                    .find(own)
-                    .map_or(req.provider, |l| l.provider);
-                let others = ledger.accounts().filter(|a| a.provider != here);
-                let others = others.filter(|a| closed.contains(&a.id));
-                req.exclude_accounts.extend(others.map(|a| a.id.clone()));
-            }
             // A live lease identifies a move even for wrappers predating the
             // setting. Initial placement can also have exclusions.
             if !switching
