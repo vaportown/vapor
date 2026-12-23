@@ -149,7 +149,9 @@ impl AccountRecord {
             _ => Default::default(),
         };
         saved.insert("mode".into(), mode.into());
-        saved.remove("from");
+        for name in ["from", "uses"] {
+            saved.remove(name);
+        }
         if let Some(folder) = from {
             saved.insert("uses".into(), folder.into());
         }
