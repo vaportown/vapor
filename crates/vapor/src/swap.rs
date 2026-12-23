@@ -10480,6 +10480,72 @@ mod tests {
         assert_eq!(written.text(), "\x1b[B\r");
     }
 
+    // [missions.reserve]
+    #[test]
+    fn a_lost_renewal_reply_cannot_spend_the_mission_reserve() {
+        use vapor_core::Renewal as Answer;
+        use vapor_proto::Lease;
+
+        struct Reply(Option<Answer>);
+        impl PoolTransport for Reply {
+            fn renew_or_leave(&self, token: LeaseToken, ttl: u64) -> Result<Answer, String> {
+                assert_eq!((token, ttl), (LeaseToken(7), 300));
+                self.0.ok_or_else(|| "no reply".into())
+            }
+            fn renew_lease(&self, token: LeaseToken, ttl: u64) -> Result<bool, String> {
+                Ok(self.renew_or_leave(token, ttl)? != Answer::Lost)
+            }
+            fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+                panic!("the client must keep its lease")
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                assert_eq!(self.0, Some(Answer::Lost));
+                Ok(vec![])
+            }
+            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+                panic!("the client must keep its lease")
+            }
+        }
+
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let heartbeat = LeaseHeartbeat::default();
+        heartbeat.shared.0.lock().unwrap().renewal = Some(renewal::test_renewal(None));
+        pty.heartbeat = Some(Arc::clone(&heartbeat.shared));
+        let renew = |now, reply| {
+            renewal::tick(&heartbeat.shared, &Reply(reply), 300, now);
+            let lease = heartbeat.current().unwrap();
+            assert_eq!(lease.token, LeaseToken(7));
+            lease.expires_at_secs
+        };
+        let send = |bytes: &[u8]| {
+            pty.send_turn(bytes, &router, router.input_generation())
+                .unwrap()
+        };
+
+        assert!(send(b"Next"));
+        assert_eq!(renew(100, Some(Answer::Leave)), 400);
+        assert!(!send(b"\r"));
+        // Neither a lost reply nor the passage of the lease deadline grants permission.
+        for at in [200, 203, 401] {
+            assert_eq!(renew(at, None), 400);
+            assert!(!send(b"\r"));
+        }
+        assert_eq!(written.text(), "Next");
+        router.forward(b"\r");
+        assert_eq!(written.text(), "Next\r");
+        assert_eq!(renew(403, Some(Answer::Kept)), 400);
+        assert!(!send(b"Again"));
+        assert_eq!(renew(404, Some(Answer::Kept)), 704);
+        assert!(send(b"Again"));
+        assert_eq!(written.text(), "Next\rAgain");
+
+        // An expired lease with no replacement gives no permission either.
+        assert_eq!(renew(504, Some(Answer::Leave)), 804);
+        assert_eq!(renew(805, Some(Answer::Lost)), 804);
+        assert!(!send(b"\r"));
+    }
+
     #[test]
     fn sleep_past_expiry_recounts_the_same_login_and_keeps_the_queue() {
         use vapor_proto::QueuedPrompt;
