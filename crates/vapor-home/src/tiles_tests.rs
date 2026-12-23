@@ -281,6 +281,19 @@ fn the_title_of_a_closed_session_is_dim_in_a_list_only() {
 }
 
 #[test]
+fn a_closed_session_says_when_it_ended() {
+    let ended = |ago| {
+        let closed = Session {
+            updated: NOW - ago,
+            ..session(SessionState::Closed)
+        };
+        text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
+    };
+    assert_eq!(ended(11 * 60), "  Fix the flaky upload test  3:09pm");
+    assert_eq!(ended(2 * 86_400), "  Fix the flaky upload test  22 Dec");
+}
+
+#[test]
 fn the_preview_has_the_chapters_and_the_whole_record() {
     let home = busy();
     let session = session(SessionState::Working);

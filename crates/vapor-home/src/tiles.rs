@@ -287,7 +287,7 @@ fn open(session: &Session) -> Tap {
 
 fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
     let updated = match session.state {
-        SessionState::Closed => day(session.updated, cx.utc_offset),
+        SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
     let mut left = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
