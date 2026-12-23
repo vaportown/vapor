@@ -1117,7 +1117,8 @@ impl Screen {
     }
 
     /// An open list and the board can fill a small pane, also while something needs the person.
-    /// The line above the last row says so, or the last row itself.
+    /// The line above the last row says so, or the last row itself, with the sign of the
+    /// heading that has no room.
     fn count_hidden(&self) -> Option<Line> {
         let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
         if self.frame.rows.iter().any(asks) {
@@ -1130,10 +1131,7 @@ impl Screen {
             1 => " 1 needs you".into(),
             count => format!(" {count} need you"),
         };
-        let words = vec![
-            Piece::state(SessionState::NeedsYou),
-            Piece::new(Tone::Text, words),
-        ];
+        let words = vec![Head::of(Which::Queue).sign, Piece::new(Tone::Text, words)];
         Some(Line {
             tap: first.tap,
             ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)

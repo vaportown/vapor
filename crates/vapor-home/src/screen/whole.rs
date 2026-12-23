@@ -1474,7 +1474,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         let line = usize::from(rows) - 2;
         assert_ne!(before[line - 1], "", "it fills the pane");
         assert_eq!(before[line], "─".repeat(80));
-        for (count, words) in [(1, " ◆ 1 needs you"), (3, " ◆ 3 need you")] {
+        for (count, words) in [(1, " ! 1 needs you"), (3, " ! 3 need you")] {
             let now = ask(&mut screen, count, 3_000);
             let words = format!("{words:─>77} ──");
             assert_eq!((&now[..line], &now[line]), (&before[..line], &words));
@@ -1496,7 +1496,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert!(text(&mut screen).ends_with("↵ start\n"));
     press(&mut screen, Code::Tab, 1_000);
     let words = text(&mut screen);
-    assert!(words.ends_with(" ◆ 4 need you\n"), "{words}");
+    assert!(words.ends_with(" ! 4 need you\n"), "{words}");
     screen.input(Input::Tap { col: 50, row: 7 }, 9_000);
     screen.frame();
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));

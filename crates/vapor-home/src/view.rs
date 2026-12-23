@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,8 +53,9 @@ pub enum Tone {
     Working,
     /// The microphone is open. This `●` is orange.
     Live,
-    /// Something has stopped, and only the person can get it going again. This is red, and
-    /// nothing else is: what goes on by itself, such as at the next reset, is dim.
+    /// The sign of a request with a high risk, or of something that failed. This is red. Any
+    /// other request has an amber sign or one in the color of text, and what goes on by itself,
+    /// such as at the next reset, has a dim one.
     NeedsYou,
     Done,
     /// The same red for words, such as those of a refused prompt or a signed-out login.
@@ -159,18 +160,6 @@ impl Piece {
             tone,
             tap: Some(Tap(tap.into())),
         }
-    }
-
-    /// The mark of a question or a mission.
-    pub fn state(state: SessionState) -> Self {
-        let (tone, mark) = match state {
-            SessionState::Working => (Tone::Working, "●"),
-            SessionState::NeedsYou => (Tone::NeedsYou, "◆"),
-            SessionState::WaitingForUsage { .. } => (Tone::Dim, "◇"),
-            SessionState::Done => (Tone::Done, "○"),
-            SessionState::Closed => (Tone::Text, " "),
-        };
-        Self::new(tone, mark)
     }
 
     /// Cells it takes on screen.
