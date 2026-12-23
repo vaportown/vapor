@@ -19,6 +19,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 - A full five-hour limit alone never uses up a free reset. Vapor claims one when a full week stops work, or when the offer is about to expire.
 - In a new conversation after a limit, the client goes on with the work that was cut off. After a finished answer or an open question, it recaps instead. If Vapor couldn't read the old conversation, **Needs you** says so.
+- Claude Code spends credits without asking once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits as at any other limit. What you send after that goes on, and so does a turn for which you chose the credits yourself.
 - When no login of its client has room, a session goes on in Codex before Antigravity, and never with a smaller model. Sessions that reach a limit together go to different logins.
 - A mission uses a login that is billed per token only if none of your other logins could run it.
 - Vapor answers Codex's folder question on Linux, too, and asks you before a session works in a folder that none of your logins trusts. If one of your Codex logins has the folder as `untrusted`, the question waits for you on every Codex login.
@@ -28,6 +29,9 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - When Claude Code reports a dialog, a limit, or the end of its turn and Vapor sees nothing of it, Vapor has it draw its screen again.
 - A session could stand at its limit beside a login with room, because Claude Code drew a line in the moment of the switch, or because one start failed. Vapor tries again, and the pane names the login.
 - Claude Code passes over a key that comes right after it opens a menu, so the menu could stay open until you came. Vapor waits until the menu takes keys, and presses again if it has to.
+- When a pane got wider, the highlight of a long request could move from “Show all” to “Allow once”. It stays on the same answer.
+- A reopened Antigravity session runs its own model again, and not the one that you chose last in another session.
+- A message that waited in Claude Code during a switch could reach the next client twice.
 - A script that waits in `vapor ask` gets its answer also after its terminal has closed or Vapor's service has restarted.
 - A mission's fuel counts every call that an answer of Claude Code took, and says “at least” for fast mode.
 
