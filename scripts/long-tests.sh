@@ -38,8 +38,6 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
-  missions::tests::lost_launch_claim_refunds_once_and_fences_a_late_wrapper
-  missions::tests::mission_authority_checkpoint_and_incomplete_receipt_survive_recovery
   plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
   plugins::tests::hook_group_rejects_a_live_child_outside_its_owned_group
   plugins::tests::routing_execution_deadline_kills_and_reaps_the_owned_child

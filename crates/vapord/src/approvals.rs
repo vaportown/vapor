@@ -799,24 +799,6 @@ async fn review_hook(
         }
     };
     let revision = policy.revision;
-    let host_id = state.host_id().0.clone();
-    for candidate_run in [wrapper_session.as_str(), task.id.as_str()] {
-        match db.mission_run(&host_id, candidate_run) {
-            Ok(Some(run)) if run.waits_for_mailbox() => {
-                return Ok(ask_response(
-                    "This pass received a private answer. You decide in the terminal.",
-                    None,
-                ));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                return Ok(ask_response(
-                    "Could not verify Mission mailbox confinement; deferring to interactive prompt.",
-                    None,
-                ));
-            }
-        }
-    }
 
     let session_account = task.account_id.clone().unwrap_or_else(|| {
         AccountId(format!(

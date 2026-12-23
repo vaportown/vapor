@@ -3713,9 +3713,8 @@ mod tests {
     #[tokio::test]
     async fn output_kept_from_its_end_holds_the_last_bytes_and_counts_the_rest() {
         let bytes: Vec<u8> = (0..100_000u32).map(|n| b'a' + (n % 26) as u8).collect();
-        let read = |keep: u64| {
-            crate::plugins::read_stream(Some(&bytes[..]), Keep::Tail(keep), 0, "stdout")
-        };
+        let read =
+            |keep: u64| crate::plugins::read_stream(Some(&bytes[..]), Keep::Tail(keep), "stdout");
         let (kept, dropped) = read(1_000).await.unwrap();
         assert_eq!(kept, bytes[99_000..]);
         assert_eq!(dropped, 99_000);

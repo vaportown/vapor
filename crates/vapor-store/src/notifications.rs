@@ -562,36 +562,6 @@ pub(crate) fn clear_in(conn: &SqliteConn, w: &Write<'_>, key: &str) -> Result<()
     Ok(())
 }
 
-/// Withdraw only the generation parked by the pass, using the ordinary event log.
-pub(crate) fn withdraw_parked_in(
-    conn: &SqliteConn,
-    host: &str,
-    now: u64,
-    id: &str,
-    seen: u64,
-    origin: &str,
-) -> Result<(), String> {
-    let Some(row) = by(conn, "id=?1", id)? else {
-        return Ok(());
-    };
-    if row.life.resolution.is_some()
-        || row.life.updated.millis() != seen
-        || row.content.refs.session.as_deref() != Some(origin)
-    {
-        return Ok(());
-    }
-    let w = Write {
-        host,
-        writer: "",
-        request_id: None,
-        trust: Trust::Internal,
-        now: Timestamp::from_millis(now.saturating_mul(1000)),
-    };
-    step_in(conn, &w, row, &Step::Resolve(Reason::Withdrawn))?
-        .map_err(|_| "cannot withdraw the parked request".to_owned())?;
-    Ok(())
-}
-
 /// Applies one step to a record in the caller's transaction.
 #[inline(never)]
 fn step_in(
@@ -640,10 +610,7 @@ impl VaporStore {
                 return Ok(answer);
             }
             let (row, opened) = open_in(conn, &w, new_id, key, content)?;
-            let mut response = json!({ "notification": row.view(), "opened": opened });
-            if let Some(wake) = crate::missions::request_wait::proposal(&row) {
-                response["notification"]["mission_next_wake"] = json!(wake);
-            }
+            let response = json!({ "notification": row.view(), "opened": opened });
             remember(conn, &w, "open", &row.id, &response)?;
             Ok(Ok(response))
         })
@@ -908,15 +875,12 @@ impl VaporStore {
             for row in open {
                 let from_reports = row.key.starts_with(&prefix);
                 let keep = current.as_ref().is_some_and(|(key, _)| *key == row.key);
+                // A mission's question outlives the session that asked it, until the mission
+                // is archived.
                 if ended
                     && !from_reports
-                    && row.content.refs.mission.is_some()
-                    && crate::missions::request_wait::keeps_notification(
-                        conn,
-                        session,
-                        &row.id,
-                        row.life.updated.millis(),
-                    )?
+                    && let Some(mission) = &row.content.refs.mission
+                    && crate::missions::is_open(conn, mission)?
                 {
                     continue;
                 }

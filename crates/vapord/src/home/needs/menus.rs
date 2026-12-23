@@ -54,10 +54,18 @@ struct Wrapper {
     /// Its newest report, which is the only one that waits.
     report: u64,
     asked: Option<Asked>,
+    /// A lost confirmation must never make the same menu answerable again.
+    last_sent: Option<u64>,
     pressed: Option<Instant>,
 }
 
 impl Wrapper {
+    fn unanswered(&self) -> Option<&Menu> {
+        self.menu
+            .as_ref()
+            .filter(|menu| self.last_sent.is_none_or(|id| id < menu.id))
+    }
+
     fn settles(&self) -> bool {
         self.pressed.is_some_and(|at| at.elapsed() < SETTLE)
     }
@@ -67,8 +75,6 @@ impl Wrapper {
 struct Asked {
     answer: Answer,
     at: Instant,
-    /// It is sent once. A lost reply then costs an answer, and never presses twice.
-    sent: bool,
     done: oneshot::Sender<bool>,
 }
 
@@ -98,17 +104,18 @@ impl Menus {
     /// `pid` is the process that runs the session now.
     pub(super) fn shown(&self, session: &str, pid: Option<u32>) -> Shown {
         let sessions = self.lock();
-        match sessions.get(session).filter(|w| pid == Some(w.pid)) {
-            Some(Wrapper {
-                menu: Some(menu),
-                instance,
-                ..
-            }) => Shown::Menu {
+        let Some(wrapper) = sessions.get(session).filter(|w| pid == Some(w.pid)) else {
+            return Shown::Nothing;
+        };
+        if let Some(menu) = wrapper.unanswered() {
+            Shown::Menu {
                 menu: menu.clone(),
-                seen: name(instance, menu.id),
-            },
-            Some(w) if w.settles() => Shown::Pressed,
-            _ => Shown::Nothing,
+                seen: name(&wrapper.instance, menu.id),
+            }
+        } else if wrapper.settles() {
+            Shown::Pressed
+        } else {
+            Shown::Nothing
         }
     }
 
@@ -125,6 +132,7 @@ impl Menus {
                 menu: None,
                 report: 0,
                 asked: None,
+                last_sent: None,
                 pressed: None,
             });
         let mut changed = known.menu != report.menu;
@@ -147,18 +155,17 @@ impl Menus {
     /// What to say to report `number`, or `None` while it has nothing to hear.
     fn reply(&self, session: &str, number: u64) -> Option<Reply> {
         let mut sessions = self.lock();
-        let Some(Wrapper {
-            menu: Some(menu),
-            asked,
-            ..
-        }) = sessions.get_mut(session).filter(|w| w.report == number)
+        let Some(wrapper) = sessions
+            .get_mut(session)
+            .filter(|w| w.report == number && w.menu.is_some())
         else {
             return Some(Reply::default());
         };
-        let asked = asked.as_mut().filter(|asked| {
-            !asked.sent && asked.answer.id == menu.id && asked.at.elapsed() < COLLECT
+        let id = wrapper.unanswered()?.id;
+        let asked = wrapper.asked.as_ref().filter(|asked| {
+            asked.answer.id == id && asked.at.elapsed() < COLLECT && !asked.done.is_closed()
         })?;
-        asked.sent = true;
+        wrapper.last_sent = Some(id);
         Some(Reply {
             answer: Some(asked.answer),
         })
@@ -173,8 +180,7 @@ impl Menus {
                 return false;
             };
             let Some(menu) = known
-                .menu
-                .as_ref()
+                .unanswered()
                 .filter(|menu| name(&known.instance, menu.id) == seen)
             else {
                 return false;
@@ -186,7 +192,6 @@ impl Menus {
             known.asked = Some(Asked {
                 answer: Answer { id: menu.id, allow },
                 at: Instant::now(),
-                sent: false,
                 done,
             });
             hears
@@ -242,6 +247,9 @@ pub(crate) async fn report(
     loop {
         moves.borrow_and_update();
         if let Some(reply) = menus.reply(&session, number) {
+            if reply.answer.is_some() {
+                touch(&state);
+            }
             return Ok(Json(reply));
         }
         let waited = tokio::select! {
@@ -359,6 +367,27 @@ mod tests {
         assert!(began.elapsed() >= PRESS);
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         assert_eq!(menus.reply("t", number), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_confirmation_never_allows_a_second_answer() {
+        let menus = Menus::default();
+        let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let seen = name(WRAPPER, 1);
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            assert!(answer(menus.reply("t", number)).unwrap().allow);
+        };
+        tokio::join!(person, wrapper);
+        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+        let (next, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let retry = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            assert_eq!(menus.reply("t", next), None);
+        };
+        assert!(!tokio::join!(retry, wrapper).0);
     }
 
     #[test]
