@@ -946,8 +946,12 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     };
     let runs = canvas.grid.runs();
     let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
-    // As in the terminal: the cells' own color, the pictures, and the words above them.
-    for run in &runs {
+    // As in the terminal: the cells' own color, the pictures, and the words above them. A pill
+    // comes after the shades, or the next one covers its end.
+    let pill = Some(Paint::Rgb(ACCENT));
+    let shades = runs.iter().filter(|run| run.look.paper != pill);
+    let pills = runs.iter().filter(|run| run.look.paper == pill);
+    for run in shades.chain(pills) {
         let (x, y) = place(run.x, run.y);
         if run.look.paper.is_some() || run.look.swap {
             let fill = if run.look.swap {
