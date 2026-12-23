@@ -47,6 +47,7 @@ impl LimitTurns {
             if !already_answered
                 && before.generation == self.seen.wrapping_add(1)
                 && let Some(menu) = &view.approval
+                && !view.remembered
                 && active.provider == ProviderKind::Codex
                 && let Some(key) = before
                     .router
@@ -106,11 +107,19 @@ impl LimitTurns {
             frames -= 1;
             // A complete frame can displace a menu even when another copy of
             // the same request is all that remains at the end of the read.
-            if let Some(offered) = approver.offered_menu()
-                && !vapor_vt::read_approval_request(to_vt_provider(pty.provider), screen)
-                    .is_some_and(|menu| offered.same_menu(&menu))
-            {
-                approver.withdraw_offer();
+            if let Some(offered) = approver.offered_menu() {
+                let menu = vapor_vt::read_approval_request(to_vt_provider(pty.provider), screen);
+                let menu = menu.map(|menu| pty.looks.whole(&menu).unwrap_or(menu));
+                let same = match &menu {
+                    Some(menu) => {
+                        offered.same_menu(menu) || (pty.looks.on() && offered.could_be(menu))
+                    }
+                    // The client draws the menu again for another size.
+                    None => pty.looks.on(),
+                };
+                if !same {
+                    approver.withdraw_offer();
+                }
             }
             if self
                 .shortcut
