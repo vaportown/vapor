@@ -137,6 +137,15 @@ pub struct Cut {
     /// Rows above are hidden. Scrolled to this row, the list shows the whole item.
     pub above: Option<usize>,
     pub below: bool,
+    /// How many of its rows are hidden above, also when the item has no room.
+    pub before: usize,
+}
+
+impl Cut {
+    /// The list could show more of the item than it does.
+    pub const fn hides(&self) -> bool {
+        self.above.is_some() || self.below
+    }
 }
 
 impl Row {
@@ -303,6 +312,7 @@ impl Frame {
             let cut = Cut {
                 above: (fits && place.top < start).then(|| place.top.saturating_sub(1)),
                 below: fits && last > end,
+                before: start.saturating_sub(place.top),
             };
             let mut lines = match &place.name {
                 Some(name) => vec![name.clone()],
@@ -709,6 +719,7 @@ fn view(
         Cut {
             above: (fits && first < start).then_some(from),
             below: fits && last >= end,
+            before: start.saturating_sub(first),
         }
     };
     let cuts: Vec<_> = (at..end.min(list.len())).map(cut).collect();

@@ -614,6 +614,19 @@ fn script() -> Home {
     home
 }
 
+#[test]
+fn what_led_to_a_request_leaves_room_for_older_moments() {
+    let mut home = script();
+    let name = key(&home.needs[0]);
+    let rows = |home: &Home| {
+        let cx = Cx { rows: 40, ..cx(60) };
+        entered(home).preview(&name, home, &cx).len()
+    };
+    assert!(rows(&home) < 40);
+    home.recent[0].more = true;
+    assert_eq!(rows(&home), 40);
+}
+
 // [queue.show-all]
 #[test]
 fn a_long_request_stands_beside_its_answers() {

@@ -163,8 +163,13 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (80, 30, true),
         (80, 12, false),
     ];
+    // For the README: the narrowest window with all columns, so that people can read it there.
+    let readme = [("readme", "busy", "", "", "")];
+    let page_wide = [(150, 50, false), (150, 50, true)];
     let small = small.iter().map(|view| (view, &panes[..]));
-    let views = small.chain(large.iter().map(|view| (view, &windows[..])));
+    let views = small
+        .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
         let _ = writeln!(page, "<h2>{view}</h2>");

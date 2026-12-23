@@ -13,6 +13,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A click or a tap can do everything that a key can do on a row, and pointing at a row changes only the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
+- From 220 columns on, sessions stand side by side, each with what it did last if there is room, and Vapor reads that only for the ones in view. `[screen.wide]`
 - The first frame appears within 50 ms, a key press shows within 8 ms, and an unchanged screen writes nothing. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - A session that asks for something only a person may do is refused. `[screen.person-only]`
@@ -61,6 +62,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
+- A manager's turn has no way to run a command, change a file, or open a web page, whatever the files it reads ask for. It reads nothing outside the mission's folders. `[missions.reads-only]`
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
