@@ -1011,6 +1011,25 @@ fn no_word_of_a_title_gets_lost_between_its_rows() {
 }
 
 #[test]
+fn a_row_names_a_login_once_and_keeps_every_word_of_a_command() {
+    let full = Need {
+        client: None,
+        session: None,
+        ..need(
+            "full",
+            "Claude B",
+            "Claude B has room again. Take it off hold?",
+            Reply::Pane,
+        )
+    };
+    let runs = need("runs", "Run", "Run cargo test", Reply::Pane);
+    let home = home([name(), full, runs]);
+    let rows = draw(&Queue::default(), &home, WIDE);
+    assert!(rows.contains(" Claude B · has room again."), "{rows}");
+    assert!(rows.contains(" Run · Run cargo test"), "{rows}");
+}
+
+#[test]
 fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
     let mut home = script();
     home.needs[0].from = "Rotate the signing keys on every host that uses the old ones, \
