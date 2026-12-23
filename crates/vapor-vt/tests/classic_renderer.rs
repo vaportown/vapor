@@ -142,6 +142,12 @@ fn expected(what: &str, fits: bool) -> Reading {
             ..limit(0)
         },
         "waits" => editor(ClaudeCodeState::ClientResetWait),
+        // The client asks this before it draws an editor, so no title is under it.
+        "folder" => Reading {
+            folder: true,
+            waits: true,
+            ..editor(ClaudeCodeState::FolderTrustDialog)
+        },
         "copy" => copy(AccountCopyStage::OtherAccount, 0),
         "copy-third" => copy(AccountCopyStage::OtherAccount, 2),
         "confirm" => copy(AccountCopyStage::ConfirmCopy, 1),
