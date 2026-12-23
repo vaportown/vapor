@@ -15,14 +15,14 @@ from journeys import journey
 WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
 
 
-def begin(home, *more):
+def begin(home, *more, model="opus"):
     """Rex, Vapor, and a session that will reach its limit, open in front of the person."""
     home.begin()
     for command in more:
         home.vapor(*command)
     home.plan(**WORK)
     me = home.screen()
-    home.start_session("Fix the upload", "opus")
+    home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
     me.tap("Fix the upload")
     home.front("Fix the upload")
@@ -82,6 +82,29 @@ def other_client(home):
     home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}")
     me.sees("Codex")
     me.picture("after")
+
+
+def with_a_label(home, client, model):
+    """The first text for the next client is so long that its editor shows only a label. How long that text is depends on the names of folders,
+    so here the clients fold it from 500 letters on. The real ones do it from 800 (Claude Code) and 1,000 (Codex)."""
+    home.login("claude")
+    home.login("codex")
+    home.set("folds", 500)
+    me, first = begin(home, model=model)
+    new = moved(home, first, client)
+    home.front("Done.", picture="continued")
+    home.check([r["pid"] for r in home.calls("label")] == [new["pid"]], f"no client drew a label, so nothing is proven: {home.calls('label')}")
+    me.sees("1 done")
+
+
+@journey("limit.other-client", limit=150)
+def label_in_codex(home):
+    with_a_label(home, "codex", "opus")
+
+
+@journey("limit.other-client", limit=150)
+def label_in_claude(home):
+    with_a_label(home, "claude", "sol")
 
 
 def nobody_has_room(home, client, model):
@@ -166,7 +189,7 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
+@journey("limit.other-client", "limit.switch", "limit.safe", limit=300)
 def five_to_codex(home):
     """Every login of Claude is used up, three of Codex have little room, a fourth has much but only a smaller model, and Antigravity has much
     and the earliest reset. Five sessions reach the limit together. Nobody touches a key, and each goes on in Codex once, with what it did and
@@ -313,7 +336,7 @@ def redrawn(home):
     return [(row["why"], row["control"], row["helped"]) for row in (json.loads(data) for data, in rows)]
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=240, new=True)
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=240)
 def lost_question(home):
     """Claude draws its second question about the copy with a control that Vapor's model of the screen doesn't know. From then on Vapor's
     picture is wrong, while Claude says that a dialog is open. Vapor has it draw its screen again, once, and reads the question. That
@@ -469,7 +492,7 @@ def free_reset(home):
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
 
 
-@journey("limit.claim", limit=240, new=True)
+@journey("limit.claim", limit=240)
 def codex_free_reset(home):
     """The week of the session's login is used up, days before it ends. Vapor claims its free reset, once, and the session goes on where it is,
     although another login of Codex has room. A third one is used up, too. Its week ends within a day, so its free reset stays."""

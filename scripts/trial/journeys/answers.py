@@ -144,7 +144,7 @@ def long_command(home):
 PARTS = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
 
 
-@journey("queue.show-all", "queue.answer-once", limit=150, new=True)
+@journey("queue.show-all", "queue.answer-once", limit=150)
 def longer_than_its_pane(home):
     """A command that is longer than its pane. The person reads all of it on Vapor's screen, and one answer reaches the client."""
     home.login("claude")
@@ -212,7 +212,8 @@ def tests_judged(home, *clients):
         me.tap("Reject")
         me.misses("cat ~/.aws/credentials", cols=54)
     home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
-    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), f"the clients got {answers(home)}")
+    # The screen lets go of a request at once. In Antigravity four keys follow, one after the other.
+    until(lambda: sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), lambda: f"the clients got {answers(home)}", 10)
 
 
 @journey("approvals.judge", "approvals.person", limit=150, classic=True)
@@ -221,7 +222,7 @@ def judged(home):
     tests_judged(home, "claude", "codex")
 
 
-@journey("approvals.judge", "approvals.person", limit=150, new=True)
+@journey("approvals.judge", "approvals.person", limit=150)
 def judged_antigravity(home):
     """The same in Antigravity. Its menu comes whatever a hook says, so Vapor reads it and presses the key."""
     tests_judged(home, "agy")

@@ -25,19 +25,17 @@ fn unread(row: &AccountRecord) -> bool {
 impl DaemonState {
     async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> Candidates {
         let now = Self::now_secs();
-        let mut preview = {
+        let (moves, mut preview) = {
             let ledger = self.inner.ledger.read().await;
-            if !ledger.leases().any(|lease| {
+            let moves = ledger.leases().any(|lease| {
                 lease.session_id == req.session_id
                     && lease.host_id == req.host_id
                     && lease.provider == req.provider
                     && lease.expires_at_secs > now
                     && req.exclude_accounts.contains(&lease.account_id)
                     && self.local_leases().includes(lease)
-            }) {
-                return Candidates::new();
-            }
-            ledger.clone()
+            });
+            (moves, ledger.clone())
         };
         // Ask a copy. The live pool must not lease the fallback.
         let slot = vapor_providers::antigravity::slot_admission(&preview, req, true, || {
@@ -56,18 +54,18 @@ impl DaemonState {
         let Some(next) = next else {
             return Candidates::new();
         };
-        let leaves = next.provider != req.provider;
+        // A start asks only about a login that nobody has read yet.
+        let leaves = moves && next.provider != req.provider;
         if !leaves && !preview.get_account(&next.account_id).is_some_and(unread) {
             return Candidates::new();
         }
         preview
             .accounts()
             .filter(|row| {
-                let own = row.provider == req.provider;
                 let asked = if leaves {
-                    own || unread(row)
+                    row.provider == req.provider || unread(row)
                 } else {
-                    own && unread(row)
+                    row.provider == next.provider && unread(row)
                 };
                 if !asked
                     || operator_hold(&row.readiness)
@@ -97,7 +95,7 @@ impl DaemonState {
             .collect()
     }
 
-    pub(super) async fn probe_before_move(&self, req: &AcquireLeaseRequest) {
+    pub(super) async fn probe_before_lease(&self, req: &AcquireLeaseRequest) {
         let refresh = async {
             let mut ids = self.rotation_candidates(req).await;
             if ids.is_empty() {
@@ -414,7 +412,7 @@ mod tests {
     async fn a_recovered_login_can_finish_its_seat_check_before_the_switch() {
         let (state, req, id) = fixture().await;
         let probe = state.inner.probe_lock.lock().await;
-        let mut wait = std::pin::pin!(state.probe_before_move(&req));
+        let mut wait = std::pin::pin!(state.probe_before_lease(&req));
         assert!(futures_util::poll!(&mut wait).is_pending());
         tokio::time::advance(Duration::from_millis(300)).await;
         restored_meter(&state, &req, &id).await;
@@ -443,7 +441,7 @@ mod tests {
         for held in [false, true] {
             let (state, req, id) = fixture().await;
             let _busy = state.inner.probe_lock.lock().await;
-            let mut wait = std::pin::pin!(state.probe_before_move(&req));
+            let mut wait = std::pin::pin!(state.probe_before_lease(&req));
             assert!(futures_util::poll!(&mut wait).is_pending());
             restored_meter(&state, &req, &id).await;
             if held {
@@ -585,7 +583,9 @@ mod tests {
         let mut stays = req.clone();
         stays.allow_cross_provider = false;
         from_claude.exclude_accounts.push(own);
-        for request in [&stays, &from_claude] {
+        let mut starts = stays.clone();
+        starts.session_id = SessionId("new".into());
+        for request in [&stays, &from_claude, &starts] {
             let asked = state.rotation_candidates(request).await;
             assert!(asked.into_keys().eq([peer.clone()]));
         }
@@ -594,7 +594,7 @@ mod tests {
             ..Default::default()
         });
         state.ledger().write().await.upsert_account(new);
-        for request in [&stays, &from_claude] {
+        for request in [&stays, &from_claude, &starts] {
             assert!(state.rotation_candidates(request).await.is_empty());
         }
     }

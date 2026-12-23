@@ -27,7 +27,7 @@ def says(me, title, *words, within=20):
     me.home.say("sees under", title, *words)
 
 
-@journey("sessions.live", limit=200, new=True)
+@journey("sessions.live", limit=200)
 def each_client(home):
     """Each client waits for a command, and something else runs beside its turn. The row says both, and never what the command was given."""
     for client in ("claude", "codex", "agy"):
@@ -73,7 +73,7 @@ def each_client(home):
     me.picture("after")
 
 
-@journey(limit=200, new=True)
+@journey(limit=200)
 def two_moves(home):
     """The session moves to another login twice. Each time its row says where to, and nothing else until it is there."""
     claudes(home, "ben", "cem", week_resets=60)
@@ -95,7 +95,7 @@ def two_moves(home):
     me.picture("after")
 
 
-@journey(limit=290, new=True)
+@journey(limit=290)
 def pull_request(home):
     """A session hands over a pull request and ends its turn. The row follows the checks until it is merged."""
     file = home.bin / "gh"

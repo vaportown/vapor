@@ -5572,6 +5572,7 @@ perl -0777 -MIO::Select -e '
             store.upsert_account(account).unwrap();
         }
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        config.pin_initial_provider = true;
         config.session_id = SessionId("e2e-session-credits".to_string());
         config.pace = fast_pace();
         config.pace.enter_delay = step;
@@ -13064,6 +13065,7 @@ exit 8
             write_executable_script(&last, &format!("#!/bin/sh\n{WATCHDOG}\n{}", self.takes));
             let mut config =
                 RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+            config.pin_initial_provider = true;
             config.pace = fast_pace();
             config.primer = false;
             config.handoff_dir = dir.join("handoffs");
