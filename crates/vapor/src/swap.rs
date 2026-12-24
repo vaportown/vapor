@@ -1500,6 +1500,15 @@ impl LivePty {
         answering
     }
 
+    /// Takes what the lookup of the login found, or gives it up after its time. This asks
+    /// neither the service nor the settings, so nobody waits longer for a login than that.
+    fn end_login_lookup(&mut self, now: Instant) {
+        if let Some(login) = self.login_lookup.as_mut().and_then(|l| l.poll(now)) {
+            self.copier.learn_login(login);
+            self.login_lookup = None;
+        }
+    }
+
     /// A person may have typed into an earlier client. Only input while the
     /// copy question is on screen leaves it to them.
     fn answer_copy(
@@ -1519,16 +1528,14 @@ impl LivePty {
             || question.is_some() && selection.is_some_and(|seen| !seen.current());
         // The login is looked up once the client asks, so a launch the client never asks
         // about costs nothing. Until the lookup ends the copier waits.
-        if let Some(lookup) = self.login_lookup.as_mut() {
-            if question.is_some() && !lookup.started() {
-                lookup.start(now);
-                self.copier.await_login();
-            }
-            if let Some(login) = lookup.poll(now) {
-                self.copier.learn_login(login);
-                self.login_lookup = None;
-            }
+        if question.is_some()
+            && let Some(lookup) = self.login_lookup.as_mut()
+            && !lookup.started()
+        {
+            lookup.start(now);
+            self.copier.await_login();
         }
+        self.end_login_lookup(now);
         if let Some(key) = self.copier.observe(
             now,
             question,
@@ -1666,7 +1673,10 @@ impl LivePty {
                     } else if matches!(
                         report.state,
                         ProgramStatus::Working | ProgramStatus::Blocked
-                    ) {
+                    )
+                        // The turn is over, and its record said so first.
+                        && !(self.reported.as_ref()).is_some_and(|r| r.lost_sign_in(&report))
+                    {
                         self.progress_seq = self.progress_seq.wrapping_add(1);
                         self.native_progress = Some(NativeProgress {
                             screen_epoch: self.screen.screen_epoch(),
@@ -2009,12 +2019,18 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
+    /// [`ReportedStatuses::turn_over`], and nothing is known of a client that doesn't report.
+    fn turn_over(&self) -> bool {
+        (self.reported.as_ref()).is_none_or(ReportedStatuses::turn_over)
+    }
+
     /// What the client reports about its turn. Background agents, shells, and workflows
     /// report work too. Once the client refused a turn, only its screen shows that another
     /// one runs.
     fn turn_activity(&self) -> SessionActivity {
         match self.native_activity() {
             SessionActivity::Working if self.refused.get() => SessionActivity::Idle,
+            SessionActivity::NeedsYou if self.turn_over() => SessionActivity::Idle,
             activity => activity,
         }
     }
@@ -2107,7 +2123,7 @@ impl LivePty {
     // refusal may fall between erase and repaint. Wait for visible text
     // because the next rows may ask the person a question.
     fn transcript_limit_frame(&self) -> bool {
-        self.native_activity() == SessionActivity::Idle && self.has_text()
+        self.turn_over() && self.has_text()
     }
 
     fn has_text(&self) -> bool {
@@ -4228,6 +4244,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 keys: router.input_generation(),
                 input: router.selection().generation,
                 typing: router
+                    .typing()
+                    .since_last()
+                    .is_some_and(|ago| ago < look::APART),
+                pointing: router
                     .selection()
                     .since_last()
                     .is_some_and(|ago| ago < look::APART),
@@ -4485,7 +4505,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let transcript_failure = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
-                && active.native_activity() == SessionActivity::Idle
+                && active.turn_over()
                 && rotation.phase() == RotationPhase::Running
                 && !limit.redeemed
                 && !limit.walked

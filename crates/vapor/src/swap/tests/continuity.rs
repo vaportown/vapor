@@ -1468,6 +1468,51 @@ fn a_logged_limit_must_wait_for_the_first_visible_frame() {
     assert!(!pty.transcript_limit_current(u64::MAX));
 }
 
+/// Claude Code says that it waits for the person when its sign-in is gone. Its turn is over then,
+/// and its record named the failure before that report.
+#[test]
+fn a_logged_failure_counts_although_the_client_asks_for_a_sign_in() {
+    use vapor_proto::ScreenDoubt;
+    const SIGN_IN: &[u8] = b"\x1b]7501;state=blocked:app=claude-code:kind=auth:msg=TG9naW4=\x07";
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+    // Without a turn before it, the client can't take a request.
+    pty.draw(SIGN_IN);
+    assert!(pty.delivery_refusal(false, false).is_some());
+    pty.draw(b"\x1b]7501;state=working:app=claude-code\x07");
+    assert!(!pty.transcript_limit_current(u64::MAX));
+    std::thread::sleep(Duration::from_millis(2));
+    let failed_at = unix_ms(SystemTime::now());
+    std::thread::sleep(Duration::from_millis(2));
+    // It can say so more than once.
+    for _ in 0..2 {
+        pty.draw(SIGN_IN);
+        assert_eq!(pty.native_activity(), SessionActivity::NeedsYou);
+        assert!(pty.transcript_limit_current(failed_at));
+        let view = ScreenView::read(&pty);
+        assert!(view.at_empty_prompt);
+        assert_eq!(pty.doubt(&view, |_| None, Instant::now()), None);
+        // Once the person has signed in, the turn goes on right here.
+        assert!(pty.can_continue(&view));
+        assert_eq!(pty.delivery_refusal(false, false), None);
+    }
+    // Questions that only the person can answer hold the session, and so does a turn.
+    let doubt = Some(ScreenDoubt::Dialog);
+    for (report, doubt) in [
+        ("state=blocked:app=claude-code:kind=permission", doubt),
+        ("state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=", doubt),
+        ("state=working:app=claude-code", None),
+    ] {
+        pty.draw(SIGN_IN);
+        pty.draw(format!("\x1b]7501;{report}\x07").as_bytes());
+        assert!(!pty.transcript_limit_current(u64::MAX), "{report}");
+        let view = ScreenView::read(&pty);
+        assert!(!pty.can_continue(&view), "{report}");
+        let seen = pty.doubt(&view, |_| None, Instant::now());
+        assert_eq!(seen.map(|(why, _)| why), doubt, "{report}");
+    }
+}
+
 #[test]
 fn a_known_full_writer_prevents_screen_review_while_the_preview_is_missing() {
     let dir = tempfile::tempdir().unwrap();

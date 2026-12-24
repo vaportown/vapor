@@ -135,7 +135,9 @@ pub(super) fn wait_for_replacement_admission(
             return AdmissionResult::Unwanted;
         }
         // The time spent looking up the login the copy question may be answered for is
-        // not the client's: the deadline moves by it. The lookup ends on its own timeout.
+        // not the client's: the deadline moves by it. The lookup ends on its own timeout,
+        // also while the service is away.
+        rep.end_login_lookup(now);
         if rep.copier.awaits_login() {
             looked_up += now.saturating_duration_since(last);
         }

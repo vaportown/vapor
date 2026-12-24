@@ -153,6 +153,12 @@ def claude_full(home):
         home.start_session(name, "opus", "max")
     until(lambda: len(home.calls("prompt")) == 4 and any(r["step"] == "helpers" for r in home.calls("step")) and any(r["more"] == ["The letter is written."] for r in home.calls("step")),
           "not all four are where they belong", 60)
+
+    def known():
+        """Vapor knows whose each login of Codex is and what it has used, as it does after the first minute. Before that it can't choose by the week."""
+        rows = [row for row in json.loads(home.ask("/v1/snapshot"))["accounts"] if row["provider"] == "codex"]
+        return len(rows) == 3 and all("@" in row["label"] and (row.get("usage") or {}).get("observed_at_secs") for row in rows)
+    until(known, "Vapor doesn't read Codex's logins", 100)
     time.sleep(3)
     old = {c["session"]: c for c in home.clients()}
     upload, letter = (next(s for s, c in old.items() if c["first"] == name) for name in ("Fix the upload", "Write the letter"))

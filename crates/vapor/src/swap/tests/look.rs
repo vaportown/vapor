@@ -64,6 +64,7 @@ struct Session {
     start: Instant,
     now: u64,
     typing: bool,
+    pointing: bool,
     router: InputRouter,
     judged: Vec<(String, String)>,
 }
@@ -88,6 +89,7 @@ impl Session {
             start: Instant::now(),
             now: 0,
             typing: false,
+            pointing: false,
             judged: Vec::new(),
         };
         session.draws(b"\x1b[?1049h");
@@ -127,6 +129,7 @@ impl Session {
             keys: self.router.input_generation(),
             input: self.router.selection().generation,
             typing: self.typing,
+            pointing: self.typing || self.pointing,
             person: &self.router.input,
         };
         if self.pty.look(&mut self.host, &view, occasion).unwrap() {
@@ -427,6 +430,72 @@ fn a_pointer_that_crosses_the_pane_takes_no_answer_away() {
     }
 }
 
+// [queue.unsure]
+/// The mouse crossed the pane in the second before a long request appeared. Nobody typed, so the
+/// request takes the way of every other one: to the rules, to a judge, or to the person.
+#[test]
+fn a_mouse_that_had_just_moved_sends_no_long_request_to_the_person() {
+    for recorded in &RECORDED {
+        let [still, moved] = [false, true].map(|moved| {
+            let mut session = Session::new(recorded, ApprovalMode::Auto);
+            session.pointing = moved;
+            session.waits(300);
+            session.pointing = false;
+            session.waits(20);
+            session.redraws(recorded.large, LARGE);
+            session.redraws(recorded.small, SMALL);
+            session.waits(1_000);
+            let asks = session.approver.waiting_message().is_some();
+            (
+                session.judged.len(),
+                session.approver.answering(session.at()),
+                asks,
+            )
+        });
+        assert_eq!(
+            moved, still,
+            "{:?}: a judge, a key, the person",
+            recorded.provider
+        );
+    }
+}
+
+/// A look starts once the mouse and the client rest. Until then the request waits, but not for
+/// good.
+#[test]
+fn a_long_request_waits_two_seconds_for_its_look_to_start() {
+    for (recorded, mouse) in RECORDED.iter().flat_map(|r| [(r, true), (r, false)]) {
+        let mut session = Session::new(recorded, ApprovalMode::Auto);
+        session.pointing = mouse;
+        let mut heard = None;
+        for _ in 0..150 {
+            if !mouse {
+                // Something in each pass, and the menu stays as it is.
+                session.now += 20;
+                session.draws(b"\x1b7\x1b8");
+                session.now -= 20;
+            }
+            session.waits(20);
+            if session.approver.waiting_message().is_some() {
+                heard.get_or_insert(session.now);
+            }
+        }
+        let which = (recorded.provider, if mouse { "mouse" } else { "client" });
+        assert!(
+            matches!(heard, Some(2_000..=2_100)),
+            "{which:?}: they hear of it after {heard:?} ms"
+        );
+        assert_eq!(session.size(), SMALL, "{which:?}");
+        // Afterwards they get the whole text.
+        session.pointing = false;
+        session.waits(20);
+        session.redraws(recorded.large, LARGE);
+        session.redraws(recorded.small, SMALL);
+        let (_, text) = session.offered().expect("the person can answer it");
+        assert!(has_all(&text, recorded.ends), "{which:?}: {text}");
+    }
+}
+
 // A key can end the look before the client has read its size. It finds the one that it had.
 #[test]
 fn a_client_that_missed_the_look_draws_again() {
@@ -671,13 +740,13 @@ fn a_mouse_that_crosses_the_pane_leaves_the_offered_request_as_it_is() {
     let offered = session.offered();
     assert!(offered.is_some());
     session.router.forward(b"\x1b[<35;10;5M");
-    session.typing = true;
+    session.pointing = true;
     let mut gone = 0;
     for _ in 0..50 {
         session.waits(20);
         gone += u32::from(session.offered().is_none());
     }
-    session.typing = false;
+    session.pointing = false;
     session.waits(20);
     if session.size() == LARGE {
         session.redraws(recorded.large, LARGE);
@@ -727,36 +796,6 @@ fn a_request_stays_in_sight_when_its_client_missed_the_look() {
         session.offered().is_some() || session.approver.waiting_message().is_some(),
         "seven seconds later nobody has heard of the request"
     );
-}
-
-// [queue.unsure]
-/// The mouse crossed the pane in the second before a long request appeared. Nobody typed, so the
-/// request takes the way of every other one: to the rules, to a judge, or to the person.
-#[test]
-fn a_mouse_that_had_just_moved_sends_no_long_request_to_the_person() {
-    for recorded in &RECORDED {
-        let [still, moved] = [false, true].map(|moved| {
-            let mut session = Session::new(recorded, ApprovalMode::Auto);
-            session.typing = moved;
-            session.waits(300);
-            session.typing = false;
-            session.waits(20);
-            session.redraws(recorded.large, LARGE);
-            session.redraws(recorded.small, SMALL);
-            session.waits(1_000);
-            let asks = session.approver.waiting_message().is_some();
-            (
-                session.judged.len(),
-                session.approver.answering(session.at()),
-                asks,
-            )
-        });
-        assert_eq!(
-            moved, still,
-            "{:?}: a judge, a key, the person",
-            recorded.provider
-        );
-    }
 }
 
 /// The rows of `drawn_by_claude`, each put in its place, as a client draws that clears nothing.
@@ -811,7 +850,7 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
         let mut drawing: Vec<u8> = Vec::new();
         // The client waits for its terminal until then.
         let mut waits: Option<u64> = None;
-        let mut typed = None;
+        let (mut typed, mut moved) = (None, None);
         let mut answering = false;
         let mut largest = false;
         let mut restore = None;
@@ -840,6 +879,9 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
             // The person.
             if busy && chance(if on { 12 } else { 200 }) {
                 typed = Some(session.now);
+            }
+            if busy && chance(150) {
+                moved = Some(session.now);
             }
             if busy && chance(if on { 25 } else { 200 }) {
                 pane = PANES[usize::from(chance(2)) + usize::from(chance(2))];
@@ -879,6 +921,7 @@ fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
                 keys: typed.unwrap_or_default(),
                 input: session.router.selection().generation,
                 typing: typed.is_some_and(|at| session.now < at + 1_000),
+                pointing: typed.max(moved).is_some_and(|at| session.now < at + 1_000),
                 person: &session.router.input,
             };
             session
