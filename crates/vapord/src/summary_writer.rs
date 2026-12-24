@@ -1038,17 +1038,25 @@ impl Job<'_> {
         };
         let fallback::Receipt {
             mut attempt,
-            reference,
+            charge,
         } = self
             .dispatch(selection, &record, (generation, prev), (&prompt, &preview))
             .await?;
-        let usage = attempt.usage.take().ok_or("usage")?;
-        let (amount, basis) = match reference {
-            Some(reference) => reference.price(&self.path, &usage).await.ok_or("usage")?,
-            None if usage.input_tokens > 0 && usage.output_tokens > 0 => {
+        let usage = attempt.usage.take();
+        let (amount, basis) = match charge {
+            fallback::Charge::Subscription(reference) => {
+                let usage = usage.ok_or("usage")?;
+                reference.price(&self.path, &usage).await.ok_or("usage")?
+            }
+            // A router receipt (including a definitive refusal at zero)
+            // settles the hold even when there is no publishable answer.
+            fallback::Charge::Router(amount) => (amount, Fallback::FLASH.to_owned()),
+            fallback::Charge::Local
+                if usage.is_some_and(|u| u.input_tokens > 0 && u.output_tokens > 0) =>
+            {
                 (0, "ollama-local".to_owned())
             }
-            None => return Err("usage"),
+            fallback::Charge::Local => return Err("usage"),
         };
         let db = self.db.clone();
         let grant = self.grant.clone();

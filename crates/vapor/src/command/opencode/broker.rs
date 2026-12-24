@@ -14,6 +14,7 @@ use super::{
     wallet::{Wallet, now},
 };
 use crate::command::FileLock;
+pub mod summary;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full, StreamBody};

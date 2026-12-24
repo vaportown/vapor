@@ -247,6 +247,7 @@ fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String 
             Fallback::Codex => "Codex",
             Fallback::Agy | Fallback::Helium => "Antigravity",
             Fallback::Opencode => "local OpenCode",
+            Fallback::FlashZdr => "DeepSeek V4 Flash on Cohere via OpenRouter (paid, ZDR)",
         });
     }
     format!("Session text goes to {readers}, at most {cents} {unit} a day.")

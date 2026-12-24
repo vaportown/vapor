@@ -11,6 +11,7 @@ type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
 enum Helper {
     Subscription(Box<Seat>),
     Local(opencode::LocalModel),
+    Flash(Box<vapor::SummaryRoute>),
 }
 
 // Dispatch consumes the pair. Callers cannot substitute the full input
@@ -22,10 +23,24 @@ pub(super) struct Selection<'i> {
 
 pub(super) struct Receipt {
     pub(super) attempt: Attempt,
-    pub(super) reference: Option<pricing::Reference>,
+    pub(super) charge: Charge,
+}
+
+pub(super) enum Charge {
+    Subscription(pricing::Reference),
+    Local,
+    Router(u64),
 }
 
 impl Job<'_> {
+    /// Only the source login may write for a separate session. Fail closed
+    /// for a removed login, too. Recheck after any model discovery.
+    fn can_share(&self) -> bool {
+        self.state
+            .hold_summary_sharing(&self.approval.job.record)
+            .is_some()
+    }
+
     pub(super) fn fallbacks(&self) -> &[Fallback] {
         &self.approval.job.policy.fallbacks
     }
@@ -72,6 +87,19 @@ impl Job<'_> {
                 return Err("withdrawn");
             }
             let family = match destination {
+                Fallback::FlashZdr | Fallback::Opencode if !self.can_share() => continue,
+                Fallback::FlashZdr => {
+                    if let Some(route) =
+                        vapor::SummaryRoute::prepare(self.grant.max_microfuel).await
+                    {
+                        return Ok(Selection {
+                            helper: Helper::Flash(Box::new(route)),
+                            input,
+                        });
+                    }
+                    blocked = deferral(blocked, "capacity");
+                    continue;
+                }
                 Fallback::Opencode => {
                     if let Some((model, input)) = opencode::probe(input, abbreviated).await {
                         return Ok(Selection {
@@ -177,7 +205,24 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    reference: Some(reference),
+                    charge: Charge::Subscription(reference),
+                })
+            }
+            Helper::Flash(route) => {
+                let send = route.write(input)?;
+                verify.await?;
+                let (attempt, paid) = reads
+                    .call_digest(
+                        record,
+                        prev,
+                        preview,
+                        self.reserve_helper(Fallback::FlashZdr, Fallback::FLASH, lineage),
+                        || send,
+                    )
+                    .await?;
+                Ok(Receipt {
+                    attempt,
+                    charge: Charge::Router(paid),
                 })
             }
             Helper::Local(model) => {
@@ -194,13 +239,13 @@ impl Job<'_> {
                         record,
                         prev,
                         preview,
-                        self.reserve_local(&name, lineage),
+                        self.reserve_helper(Fallback::Opencode, &name, lineage),
                         || prepared.run(),
                     )
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    reference: None,
+                    charge: Charge::Local,
                 })
             }
         }
@@ -219,19 +264,22 @@ impl Job<'_> {
         .ok_or("withdrawn")
     }
 
-    async fn reserve_local(
+    async fn reserve_helper(
         &self,
+        destination: Fallback,
         model: &str,
         lineage: (u64, u64),
     ) -> Result<Reserved, &'static str> {
         let approval = self.approval.clone();
-        if !self.fallbacks().contains(&Fallback::Opencode)
-            || !automatic::current(self.state, &approval).await
-        {
+        if !self.fallbacks().contains(&destination) || !self.can_share() {
             return Err("withdrawn");
         }
         let history = history_op(&self.history, Ok).await?;
+        if !automatic::current(self.state, &approval).await {
+            return Err("withdrawn");
+        }
         let model = model.to_owned();
+        let state = self.state.clone();
         let db = self.db.clone();
         let grant = self.grant.clone();
         crate::blocking::run(move || {
@@ -243,7 +291,14 @@ impl Job<'_> {
                 (&model, "low"),
                 quote,
                 now,
-                |host, session| history.hold_summary_source(host, session),
+                |host, session| {
+                    let Some(history) = history.hold_summary_source(host, session)? else {
+                        return Ok(None);
+                    };
+                    Ok(state
+                        .hold_summary_sharing(&approval.job.record)
+                        .map(|sharing| (history, sharing)))
+                },
             )
         })
         .await
@@ -875,8 +930,54 @@ mod tests {
                 request: "Why?",
                 response: "An answer.",
             };
-            let chosen = job.choose(SessionId(HOST.into()), &input, None).await;
-            chosen.err().expect("nobody can write")
+            if readers.contains(&Fallback::FlashZdr) {
+                assert_eq!(job.can_share(), !logins[0].is_separate());
+                let permit = || state.hold_summary_sharing(&job.approval.job.record);
+                if !logins[0].is_separate() {
+                    let guard = permit().unwrap();
+                    assert!(state.ledger().try_write().is_err());
+                    drop(guard);
+                    let writer = state.ledger().try_write().unwrap();
+                    assert!(permit().is_none());
+                    drop(writer);
+                    let tasks = state.hold_tasks();
+                    assert!(permit().is_none());
+                    drop(tasks);
+                }
+                assert!(state.hold_summary_sharing("gone").is_none());
+                state
+                    .set_sharing(&logins[0].id, vapor_proto::Sharing::Separate)
+                    .await
+                    .unwrap();
+                // Discovery finished before the change. The transaction has
+                // to ask again after it obtains the store lock.
+                assert!(permit().is_none());
+                let result = db
+                    .reserve_summary(
+                        (&job.approval, &job.grant),
+                        (1, 0),
+                        (Fallback::FLASH, "low"),
+                        db.summary_capacity(HOST, 13).unwrap(),
+                        13,
+                        |_, _| Ok(permit()),
+                    )
+                    .unwrap();
+                assert!(matches!(result, Reserved::Refused("withdrawn")));
+                assert!(!db.attempted_summary(HOST, &job.grant, 1, 0).unwrap());
+                for (helper, name) in [
+                    (Fallback::FlashZdr, Fallback::FLASH),
+                    (Fallback::Opencode, "ollama:test"),
+                ] {
+                    assert!(matches!(
+                        job.reserve_helper(helper, name, (1, 0)).await,
+                        Err("withdrawn")
+                    ));
+                }
+            }
+            job.choose(SessionId(HOST.into()), &input, None)
+                .await
+                .err()
+                .expect("nobody can write")
         }
 
         let signed_out = account(AccountReadiness::SignedOut);
@@ -894,6 +995,11 @@ mod tests {
         let work = separate(signed_out.clone());
         let codex_work = separate(codex(AccountReadiness::Ready));
         let more = &Fallback::SESSION_WRITERS;
+        assert_eq!(
+            reason(&[Fallback::Opencode, Fallback::FlashZdr], &[&work]).await,
+            "login"
+        );
+        let _ = reason(&[Fallback::Opencode, Fallback::FlashZdr], &[&signed_out]).await;
         let found = [
             ("Claude", reason(&[], &[&signed_out]).await),
             ("Claude, paused", reason(&[], &[&paused]).await),

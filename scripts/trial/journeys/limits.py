@@ -117,10 +117,12 @@ def nobody_has_room(home, client, model):
     home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
     until(lambda: home.client(first["pid"])["state"] == "limit", "it reaches no limit")
-    me.sees("Fix the upload", "limit")
+    # Usage can say “at limit” while the session is working. Its title can also head a
+    # request in the preview. Open the waiting session from its own row in the list.
+    me.sees("Fix the upload", "limit", "No usage left")
     me.picture("waits")
     home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”")
-    me.tap("Fix the upload")
+    me.tap("No usage left", cols=52)
     home.front("automatically at" if client == "claude" else "try again at", picture="waits")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
     home.check(said[0]["at"] >= reset, f"it went on {reset - said[0]['at']:.0f} s before the reset")
