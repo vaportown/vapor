@@ -6,6 +6,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vapor_providers::opencode::request::Automation;
 
 const SESSION: &str = "disposable-local-capability";
 const GRANT: &str = "synthetic-upstream-credential";
@@ -37,6 +38,7 @@ fn ledger(root: &std::path::Path) -> Wallet {
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
+    CompleteWithoutInlineUsage,
     TrailingUsage,
     TrailingTruncated,
     TrailingToolCall,
@@ -239,7 +241,14 @@ impl Fixture {
                                                 "cost_details":{"upstream_inference_cost":0.03}});
                                         }
                                         let mut wire = format!("data: {event}\n\n");
-                                        if matches!(
+                                        if matches!(mode, Outcome::CompleteWithoutInlineUsage) {
+                                            let terminal = json!({"id":generation,"model":model,
+                                                "object":"chat.completion.chunk","created":1,
+                                                "choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":finish}]});
+                                            wire.push_str(&format!(
+                                                "data: {terminal}\n\ndata: [DONE]\n\n"
+                                            ));
+                                        } else if matches!(
                                             mode,
                                             Outcome::TrailingUsage
                                                 | Outcome::TrailingTruncated
@@ -300,12 +309,17 @@ impl Fixture {
     }
 }
 
-async fn request(session: &Session, listener: &TcpListener, token: &str, extra: &str) -> String {
+async fn request(
+    session: &Arc<Session>,
+    listener: &TcpListener,
+    token: &str,
+    extra: &str,
+) -> String {
     request_prompt(session, listener, token, extra, "private synthetic prompt").await
 }
 
 async fn request_prompt(
-    session: &Session,
+    session: &Arc<Session>,
     listener: &TcpListener,
     token: &str,
     extra: &str,
@@ -340,22 +354,22 @@ async fn request_prompt(
     reply
 }
 
-async fn session(target: Target) -> (Session, TcpListener) {
+async fn session(target: Target) -> (Arc<Session>, TcpListener) {
     session_with(target, SessionPolicy::default()).await
 }
 
-async fn session_with(target: Target, policy: SessionPolicy) -> (Session, TcpListener) {
+async fn session_with(target: Target, policy: SessionPolicy) -> (Arc<Session>, TcpListener) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let client = Client::new(std::process::id(), SESSION, listener.local_addr().unwrap()).unwrap();
     (
-        Session {
+        Arc::new(Session {
             target,
             client,
             policy,
             last_paid: Mutex::new(None),
             works: watch::Sender::new(false),
             asked: watch::Sender::default(),
-        },
+        }),
         listener,
     )
 }
@@ -855,6 +869,24 @@ async fn interrupted_stream_auto_reconciles_on_next_prompt_without_wedging_sessi
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.017000000");
+}
+
+#[tokio::test]
+async fn completed_stream_without_inline_usage_settles_via_generation_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::CompleteWithoutInlineUsage).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert!(
+        reply.contains("fixture-result")
+            && reply.contains("[DONE]")
+            && !reply.contains("\"error\""),
+        "{reply}"
+    );
+    let state = wallet.read().unwrap();
+    assert!(state.pending.is_none());
+    assert_eq!(state.spent.precise(), "$0.014000000");
 }
 
 fn listed(catalog: &Catalog, all: bool) -> Result<String, &'static str> {

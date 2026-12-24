@@ -398,10 +398,10 @@ impl Account {
         Ok(())
     }
 
-    pub(super) async fn status(&self, login: &Login) -> Result<Next, String> {
+    pub(super) async fn reconcile(&self, login: &Login) -> Result<(), String> {
         let current = self.wallet.read()?;
         if current.connection.as_deref() != Some(login.id()) {
-            return Err(manual_review(&current).unwrap_or(CONNECT).into());
+            return Ok(());
         }
         if let Some(h) = current.pending.as_ref()
             && let Some(id) = &h.generation
@@ -418,6 +418,15 @@ impl Account {
             self.wallet
                 .update(|ledger| ledger.settle(h.number, charge, false))?;
         }
+        Ok(())
+    }
+
+    pub(super) async fn status(&self, login: &Login) -> Result<Next, String> {
+        let current = self.wallet.read()?;
+        if current.connection.as_deref() != Some(login.id()) {
+            return Err(manual_review(&current).unwrap_or(CONNECT).into());
+        }
+        self.reconcile(login).await?;
         let ledger = self.wallet.read()?;
         let (stats, balance) = tokio::join!(self.router.usage(login), self.router.balance(login));
         // A refused refresh can suggest login or checkout. Both remain

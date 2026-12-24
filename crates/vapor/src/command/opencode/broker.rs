@@ -40,7 +40,7 @@ use tokio::{
 use vapor_os::{peer, secrets::openrouter::Login};
 use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
-    request::{Automation, INVALID, Prompt, Review},
+    request::{INVALID, Prompt, Review},
     routing::{Catalog, Offer},
     usage::{Balance, LOCAL, Stream, Usage},
 };
@@ -209,14 +209,39 @@ impl Debit {
         })
     }
 
-    fn settle(&self, stream: &Stream) -> Result<(), &'static str> {
-        let charge = stream.receipt().ok_or(PENDING)?;
+    fn settle_charge(&self, charge: Usd) -> Result<(), &'static str> {
         self.wallet
             .update(|ledger| ledger.settle(self.number, charge, false))?;
         if charge > self.offer.maximum {
             return Err(PAUSED);
         }
         Ok(())
+    }
+
+    async fn settle(&self, stream: &Stream, cloud: Option<&Cloud>) -> Result<(), &'static str> {
+        if let Some(charge) = stream.receipt() {
+            return self.settle_charge(charge);
+        }
+        // When a stream finishes cleanly without an inline usage.cost chunk,
+        // fetch the generation receipt before failing the completed turn.
+        if let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref()) {
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if let Ok(receipt) = cloud.router.generation(&cloud.login, id).await
+                    && let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+                        &receipt,
+                        id,
+                        &self.offer.id,
+                        &self.offer.canonical,
+                    )
+                {
+                    return self.settle_charge(charge);
+                }
+            }
+        }
+        Err(PENDING)
     }
 }
 
@@ -243,19 +268,26 @@ impl Drop for Turn {
     }
 }
 
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 async fn relay(
     mut source: Incoming,
     tx: &mpsc::Sender<Bytes>,
-    model: &str,
-    review: Review,
-    automation: Automation,
+    session: &Session,
     debit: Option<&Debit>,
     turn: &mut Turn,
 ) -> Result<(), &'static str> {
     let mut stream = Stream::default();
     let mut stopped = None;
     let interrupted = if debit.is_some() { PENDING } else { LOCAL };
-    while let Some(frame) = timeout(Duration::from_secs(120), source.frame())
+    let model = session.target.model();
+    let review = session.target.review();
+    let automation = session.policy.automation;
+    let cloud = match &session.target {
+        Target::Cloud(cloud) => Some(cloud),
+        Target::Local(_) => None,
+    };
+    while let Some(frame) = timeout(STREAM_IDLE_TIMEOUT, source.frame())
         .await
         .map_err(|_| interrupted)?
     {
@@ -292,7 +324,7 @@ async fn relay(
         }
         if stream.ended() {
             if let Some(d) = debit {
-                d.settle(&stream)?;
+                d.settle(&stream, cloud).await?;
             }
             if let Some(reason) = stopped {
                 return Err(reason);
@@ -313,19 +345,12 @@ fn response(status: StatusCode, value: Value) -> Answer {
         .expect("constant JSON response")
 }
 
-fn stream(
-    source: Incoming,
-    model: String,
-    review: Review,
-    automation: Automation,
-    debit: Option<Debit>,
-    mut turn: Turn,
-) -> Answer {
+fn stream(source: Incoming, session: Arc<Session>, debit: Option<Debit>, mut turn: Turn) -> Answer {
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
         let failed = tokio::select! {
             () = tx.closed() => true,
-            result = relay(source, &tx, &model, review, automation, debit.as_ref(), &mut turn) => {
+            result = relay(source, &tx, &session, debit.as_ref(), &mut turn) => {
                 if let Err(reason) = result {
                     let error = json!({"error":{"message":reason,"code":400}});
                     let event = format!("data: {error}\n\ndata: [DONE]\n\n");
@@ -426,7 +451,7 @@ struct Session {
 
 impl Session {
     async fn request(
-        &self,
+        self: &Arc<Self>,
         request: Request<Incoming>,
         source: SocketAddr,
     ) -> Result<Answer, &'static str> {
@@ -519,17 +544,10 @@ impl Session {
         {
             return Err(if debit.is_some() { PENDING } else { LOCAL });
         }
-        Ok(stream(
-            upstream.into_body(),
-            model.to_owned(),
-            review,
-            self.policy.automation,
-            debit,
-            turn,
-        ))
+        Ok(stream(upstream.into_body(), self.clone(), debit, turn))
     }
 
-    async fn serve(&self, socket: tokio::net::TcpStream, source: SocketAddr) {
+    async fn serve(self: &Arc<Self>, socket: tokio::net::TcpStream, source: SocketAddr) {
         loopback::serve(socket, 32 * 1024, &|request| {
             async move {
                 let result = self

@@ -558,7 +558,14 @@ async fn start_cloud(
 ) -> Result<Option<Running>, String> {
     let router = account.router;
     let wallet = account.wallet.clone();
-    let ledger = wallet.read()?;
+    account.reconcile(&login).await?;
+    let mut ledger = wallet.read()?;
+    if ledger.connection.as_deref() == Some(login.id())
+        && (ledger.pending.is_some() || ledger.paused)
+    {
+        account.resolve()?;
+        ledger = wallet.read()?;
+    }
     broker::ready(&ledger, login.id())?;
     let (catalog, usage, balance) = tokio::try_join!(
         router.catalog(&login),

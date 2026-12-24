@@ -104,11 +104,23 @@ fn combined_charge(credits: &Value, byok: &Value, external: &Value) -> Option<Us
     }
 }
 
+fn generation_ended(data: &Value) -> bool {
+    finished(&data["finish_reason"])
+        || data["cancelled"] == true
+        || data["finish_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        || data["native_finish_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        || data["generation_time"].as_f64().is_some_and(|t| t > 0.0)
+}
+
 pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str) -> Option<Usd> {
     let data = &response["data"];
     if !valid_generation(id)
         || data["id"] != id
-        || (!finished(&data["finish_reason"]) && data["cancelled"] != true)
+        || !generation_ended(data)
         || (data["model"] != model && data["model"] != canonical)
     {
         return None;
@@ -574,6 +586,19 @@ mod tests {
             recovery_charge(&response, "gen-7", "a/model", "a/model-1"),
             None
         );
+        for terminated in [
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":124200.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"native_finish_reason":"timeout"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"network_error"}}),
+        ] {
+            assert_eq!(
+                recovery_charge(&terminated, "gen-7", "a/model", "a/model-1"),
+                Usd::charge(&json!(0.004))
+            );
+        }
         let mut stream = Stream::default();
         let early=b"data: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[],\"usage\":{\"cost\":0,\"is_byok\":false}}\n\ndata: [DONE]\n\n";
         stream.push(early, &offer()).unwrap();
