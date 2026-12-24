@@ -1506,7 +1506,7 @@ impl StatusTracker {
             }
             let signed_out = matches!(desired.attention, Some((AttentionKind::Auth, _)));
             let hold = if signed_out && self.hold.is_none() {
-                self.sign_in_hold
+                self.sign_in_hold.min(self.needs_you_hold)
             } else {
                 self.needs_you_hold
             };
