@@ -1336,6 +1336,29 @@ fn a_session_starts_on_a_separate_login_from_its_page() {
     assert!(!shown(&empty, "claude-b").contains("New session"));
 }
 
+/// Vapor starts none there by itself, and it says that such a session costs money.
+#[test]
+fn a_session_starts_on_a_login_billed_per_token_from_its_page() {
+    let paid = |state| one(|login| (login.by_name, login.state) = (true, state));
+    // Claude Code gives no reading for such a login, and Codex one without limits.
+    for state in [LoginState::Unknown, LoginState::Ready] {
+        let home = paid(state);
+        for width in [40, 80, 120] {
+            let mut part = Usage::default();
+            part.tap(&Tap("login claude-b".into()), &home, &cx(width));
+            let page = text(&part.lines(&home, &cx(width)));
+            let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cost = "Cost each token can cost money, because this login shows no limits. No \
+                        session starts or moves here by itself.";
+            assert!(page.contains(cost), "{page}");
+            assert_eq!(pills(&part, &home, &cx(width))[0], ">New session");
+            let start = press(&mut part, &home, &cx(width), &[Code::Enter]);
+            let chosen = Tap(Hit::Login("claude-b".into()).tap());
+            assert_eq!(start, Did::And(Then::Tap(Which::Prompt, chosen)));
+        }
+    }
+}
+
 #[test]
 fn an_answer_closes_the_login_and_a_refusal_says_why() {
     let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(76));

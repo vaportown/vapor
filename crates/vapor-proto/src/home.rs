@@ -932,6 +932,10 @@ pub struct Login {
     /// and for Antigravity, which has one set of files for all of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<Uses>,
+    /// Each token can cost money there, and its client has another login. A session starts on it
+    /// only if the person names it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub by_name: bool,
     /// What the person or a session did with it last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<Change>,

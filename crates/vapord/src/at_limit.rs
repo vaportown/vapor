@@ -401,5 +401,12 @@ mod tests {
             went.push(lease.unwrap().account_id.0);
         }
         assert_eq!(went, ["claude:included"; 12]);
+        // The person named the other one, so the session leaves out all but that.
+        let mut named = asks(&state, 12);
+        named
+            .exclude_accounts
+            .push(AccountId("claude:included".into()));
+        let lease = state.acquire_lease(named).await.unwrap();
+        assert_eq!(lease.unwrap().account_id.0, "claude:paid");
     }
 }

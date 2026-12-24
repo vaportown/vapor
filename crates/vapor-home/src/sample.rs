@@ -998,6 +998,7 @@ fn made(rows: impl IntoIterator<Item = Made>) -> Vec<Login> {
             claims_itself: used_most,
             sign_in_expires: used_most.then(|| on(5, 15)),
             uses: None,
+            by_name: false,
             changed: used_most.then(|| Change {
                 what: Changed::SignedIn,
                 by: None,

@@ -195,6 +195,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(starts(&[&paid, &full], &typed), None);
     assert_eq!(starts(&[&paid, &full], &stands_in), None, "Vapor chose it");
     assert_eq!(starts(&[&paid, &full], &chosen), paid_id);
+    assert_eq!(starts(&[&paid, &free], &chosen), paid_id);
     assert_eq!(starts(&[&paid, &elsewhere], &typed), paid_id);
     assert_eq!(starts(&[&paid, &out], &typed), paid_id);
     let session = runner(&[&paid, &full], &person);

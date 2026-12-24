@@ -542,9 +542,11 @@ async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
     ]);
     let start = |login| launch(&place.1, Family::Opus, login).map_err(|no| no.0);
     assert_eq!(start(None), Ok(()), "the client has no other login");
+    assert!(!starts_by_name(&place, "claude:paid"));
     let out = AccountReadiness::SignedOut;
     place.login("claude:plan", claude, out).await;
     assert_eq!(start(None), Ok(()), "nobody is signed in on the other one");
+    assert!(!starts_by_name(&place, "claude:paid"));
 
     let soon = DaemonState::now_secs() + 90_000;
     let codex = ProviderKind::Codex;
@@ -553,6 +555,8 @@ async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
         .week_for("codex:plan", codex, BasisPoints::ZERO, soon)
         .await;
     assert_eq!(start(Some("claude:paid")), Ok(()), "the person chose it");
+    assert!(starts_by_name(&place, "claude:paid"));
+    assert!(!starts_by_name(&place, "claude:plan"));
     let astra = board(&place.1).1.instead.map(|instead| instead.choice);
     let astra = astra.map(|choice| choice.target);
     assert_eq!(
@@ -563,6 +567,17 @@ async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
     let why = launch(&place.1, Family::Opus, None).unwrap_err().1;
     let paid = "Only Claude paid has room for Opus";
     assert!(why.starts_with(paid), "{why}");
+
+    let held = vapor_core::ranking::hold_readiness("travel".into(), None);
+    place.login("claude:paid", claude, held).await;
+    assert_eq!(start(Some("claude:paid")), Err(Refusal::UsedUp));
+    assert!(!starts_by_name(&place, "claude:paid"));
+}
+
+/// Whether the login's page offers to start a session there.
+fn starts_by_name(place: &Place, id: &str) -> bool {
+    let logins = usage::read(&place.1).logins;
+    logins.iter().find(|login| login.id == id).unwrap().by_name
 }
 
 // [limit.switch] [usage.same-files]
@@ -582,10 +597,12 @@ async fn a_login_billed_per_token_starts_where_the_only_other_one_is_separate() 
     ]);
     let start = || launch(&place.1, Family::Opus, None).map_err(|no| no.0);
     assert_eq!(start(), Err(Refusal::UsedUp));
+    assert!(starts_by_name(&place, "claude:paid"));
     let work = AccountId("claude:work".into());
     let separate = place.1.set_sharing(&work, vapor_proto::Sharing::Separate);
     separate.await.unwrap();
     assert_eq!(start(), Ok(()));
+    assert!(!starts_by_name(&place, "claude:paid"));
 }
 
 #[tokio::test]

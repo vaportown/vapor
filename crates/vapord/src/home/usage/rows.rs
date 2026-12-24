@@ -153,6 +153,7 @@ impl Facts {
                     .get(crate::claude_login::FACET)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
                 uses: self.uses.get(&row.id).cloned(),
+                by_name: false,
                 changed: self.changed.get(&row.id).cloned(),
                 week: curves::week(&meter, now),
                 day: curves::day(&meter, now),
