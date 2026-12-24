@@ -436,7 +436,7 @@ fn claude_hold(row: &Value) -> Option<&'static str> {
     if !claude_failed(row) {
         return None;
     }
-    if row["error"] == "oauth_org_not_allowed" {
+    if row["error"] == "not a kind of the client" {
         return Some(CLAUDE_PLAN_ENDED);
     }
     let text = claude_error_text(row)?.trim();
