@@ -32,6 +32,8 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - A mission with a limit stood still without a word when Vapor couldn't count what it used. **Needs you** asks after about two minutes.
 - The forecast made a client that takes over others' work last too long.
 - After `vapor update --rollback`, an open screen closed. It goes on in the older release.
+- A session could leave its login right after Vapor had claimed that login's free reset. It stays.
+- After a move, Claude Code waited with background agents that the old login's limit had stopped. It hears that it can go on with them, and Codex and Antigravity hear where to find what is left.
 - If Vapor's service answers nobody for a minute, it starts again.
 
 ## 0.8.2 (prerelease)
