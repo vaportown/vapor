@@ -169,8 +169,8 @@ pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) ->
             let say = paid.map_or(format!("No login has room for {name}."), |login| {
                 let who = usage::items::name(login, &shelf.logins);
                 format!(
-                    "Only {who} has room for {name}, and it can be billed per token. To use it, \
-                     choose New session on its page under Usage."
+                    "Only {who} has room for {name}, and it can be billed per token. Choose New \
+                     session on its page under Usage."
                 )
             });
             (Refusal::UsedUp, say)
