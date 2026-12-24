@@ -565,8 +565,9 @@ async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
         "Astra stands in for Opus"
     );
     let why = launch(&place.1, Family::Opus, None).unwrap_err().1;
-    let paid = "Only Claude paid has room for Opus";
-    assert!(why.starts_with(paid), "{why}");
+    let paid = "Only Claude paid has room for Opus, and it can be billed per token. To use it, \
+                choose New session on its page under Usage.";
+    assert_eq!(why, paid);
 
     let held = vapor_core::ranking::hold_readiness("travel".into(), None);
     place.login("claude:paid", claude, held).await;

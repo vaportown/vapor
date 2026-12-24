@@ -579,24 +579,45 @@ mod tests {
     /// No session starts there by itself while the client has another login.
     #[test]
     fn a_shell_that_names_the_folder_of_a_login_billed_per_token_means_that_login() {
-        alone_in_shell(&[("CLAUDE_CONFIG_DIR", "paid")], |home| async move {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+        let shell = [("CLAUDE_CONFIG_DIR", "paid"), ("CODEX_HOME", "team")];
+        alone_in_shell(&shell, |home| async move {
             let vapor = VaporClient::new("http://127.0.0.1:1", Some(home.store())).unwrap();
-            let named = async || named_in_shell(&vapor, Client::Claude).await;
-            let add = |id: &str, limits: Option<vapor_proto::UsageSnapshot>| {
+            let add = |client: ProviderKind, id: &str, limits: Option<UsageSnapshot>| {
                 let place = home.0.join(id);
                 std::fs::create_dir(&place).unwrap();
                 let login = serde_json::json!({
-                    "id": id, "provider": ProviderKind::Claude, "label": id, "config_dir": place,
+                    "id": id, "provider": client, "label": id, "config_dir": place,
                     "readiness": "ready", "usage": limits, "supports_images": true,
                     "active_sessions": 0, "active_frontier_sessions": 0,
                 });
                 let login = serde_json::from_value(login).unwrap();
                 home.store().upsert_account(login).unwrap();
             };
-            add("paid", None);
-            assert_eq!(named().await, None, "every session starts there");
-            add("plan", Some(Default::default()));
-            assert_eq!(named().await, Some(AccountId("paid".into())));
+            let bare = UsageSnapshot::default();
+            let mut week = bare.clone();
+            week.weekly = Some(QuotaWindow {
+                used: BasisPoints::ZERO,
+                resets_at_secs: None,
+                window_secs: 604_800,
+            });
+            // Claude Code gives no reading for such a login, and Codex one without limits.
+            for (client, provider, paid, limits, plan) in [
+                (Client::Claude, ProviderKind::Claude, "paid", None, "max"),
+                (
+                    Client::Codex,
+                    ProviderKind::Codex,
+                    "team",
+                    Some(bare),
+                    "plus",
+                ),
+            ] {
+                let named = async || named_in_shell(&vapor, client).await;
+                add(provider, paid, limits);
+                assert_eq!(named().await, None, "every session starts there");
+                add(provider, plan, Some(week.clone()));
+                assert_eq!(named().await, Some(AccountId(paid.into())));
+            }
         });
     }
 }
