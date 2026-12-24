@@ -83,6 +83,8 @@ fn quote(data: &Value, max_microfuel: u64) -> Option<Offer> {
     (maximum.microfuel() <= max_microfuel).then(|| Offer {
         id: MODEL.into(),
         canonical: RELEASE.into(),
+        context: INPUT,
+        max_output: OUTPUT,
         input,
         output,
         maximum,

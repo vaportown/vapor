@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const CONTEXT: u64 = 65_536;
 pub const OUTPUT: u64 = 4_096;
+pub const MAX_OUTPUT: u64 = 16_384;
 
 /// A release that was reviewed for tools that edit by approval. Any other
 /// model reads only, even under the same name.
@@ -55,6 +56,8 @@ pub fn valid_model(id: &str) -> bool {
 pub struct Offer {
     pub id: String,
     pub canonical: String,
+    pub context: u64,
+    pub max_output: u64,
     pub input: Usd,
     pub output: Usd,
     pub maximum: Usd,
@@ -136,13 +139,15 @@ impl Offer {
                 .is_some_and(|p| p.iter().any(|s| s == key))
         };
         let context = item["context_length"].as_u64()?;
+        let max_output = match item["top_provider"]["max_completion_tokens"].as_u64() {
+            Some(n) if n < OUTPUT => return None,
+            Some(n) => n.min(MAX_OUTPUT),
+            None => OUTPUT,
+        };
         if item["is_open_weight"] != true
             || !has("tools")
             || !has("max_tokens")
             || !(CONTEXT..=16_777_216).contains(&context)
-            || item["top_provider"]["max_completion_tokens"]
-                .as_u64()
-                .is_some_and(|n| n < OUTPUT)
             || !item["architecture"]["input_modalities"]
                 .as_array()?
                 .iter()
@@ -157,13 +162,15 @@ impl Offer {
         let (input, output) = ceilings(&item["pricing"])?;
         // Reserve the catalog's entire input window, independent of tokenizer.
         // The outbound request carries matching unit price and output ceilings.
-        let maximum = input.times(context)?.plus(output.times(OUTPUT)?)?;
+        let maximum = input.times(context)?.plus(output.times(max_output)?)?;
         if id.ends_with(":free") && maximum != Usd::ZERO {
             return None;
         }
         Some(Self {
             id: id.into(),
             canonical: canonical.into(),
+            context,
+            max_output,
             input,
             output,
             maximum,
@@ -323,9 +330,20 @@ mod tests {
         }
         let offer = catalog.get(MISTRAL).unwrap();
         assert_eq!(offer.provider()["max_price"]["prompt"], "0.100");
+        assert_eq!(offer.context, 131_072);
+        assert_eq!(offer.max_output, OUTPUT);
         assert_eq!(offer.maximum.precise(), "$0.017203200");
         assert!(offer.recognizes(&offer.canonical));
         assert!(!offer.recognizes("fake/auto"));
+
+        let mut large = fixture(KIMI, "0.0000003");
+        large["context_length"] = json!(1_048_576);
+        large["pricing"]["completion"] = json!("0.000008");
+        large["top_provider"] = json!({"max_completion_tokens": 943_718});
+        let large_offer = Offer::parse(&large).unwrap();
+        assert_eq!(large_offer.context, 1_048_576);
+        assert_eq!(large_offer.max_output, MAX_OUTPUT);
+        assert_eq!(large_offer.maximum.precise(), "$0.445644800");
     }
 
     #[test]

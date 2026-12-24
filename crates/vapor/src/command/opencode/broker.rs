@@ -127,8 +127,38 @@ struct Debit {
 }
 
 impl Cloud {
+    /// Settle a prior interrupted generation if OpenRouter already has a final
+    /// receipt for it, so one dropped stream does not wedge the live session.
+    async fn reconcile(&self) -> Result<(), &'static str> {
+        let current = self.wallet.read()?;
+        if current.connection.as_deref() != Some(self.login.id()) || current.paused {
+            return Ok(());
+        }
+        let Some(hold) = current.pending.as_ref() else {
+            return Ok(());
+        };
+        let Some(id) = hold.generation.as_deref() else {
+            return Ok(());
+        };
+        let Ok(receipt) = self.router.generation(&self.login, id).await else {
+            return Ok(());
+        };
+        let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+            &receipt,
+            id,
+            &hold.model,
+            hold.canonical.as_deref().unwrap_or(&hold.model),
+        ) else {
+            return Ok(());
+        };
+        self.wallet
+            .update(|ledger| ledger.settle(hold.number, charge, false))?;
+        Ok(())
+    }
+
     async fn reserve(&self) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
+        self.reconcile().await?;
         ready(&self.wallet.read()?, self.login.id())?;
         let (usage, balance, current) = tokio::try_join!(
             self.router.usage(&self.login),

@@ -42,6 +42,7 @@ enum Outcome {
     TrailingToolCall,
     DirectBilling,
     Interrupted,
+    InterruptedOnce,
     Declined,
     Changed,
     Unavailable,
@@ -254,7 +255,10 @@ impl Fixture {
                                             wire.push_str(&format!(
                                                 "data: {terminal}\n\ndata: {accounting}\n\ndata: [DONE]\n\n"
                                             ));
-                                        } else if !matches!(mode, Outcome::Interrupted) {
+                                        } else if !(matches!(mode, Outcome::Interrupted)
+                                            || (matches!(mode, Outcome::InterruptedOnce)
+                                                && step == 0))
+                                        {
                                             wire.push_str(&format!(
                                                 "data: {receipt}\n\ndata: [DONE]\n\n"
                                             ));
@@ -779,7 +783,14 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
         if matches!(mode, Outcome::Interrupted | Outcome::Unavailable) {
             check_review_before_checkout(&wallet, &fixture).await;
             assert!(reply.contains(PENDING), "{reply}");
-            assert!(request(&s, &l, SESSION, "").await.contains(PENDING));
+            let second = request(&s, &l, SESSION, "").await;
+            if matches!(mode, Outcome::Interrupted) {
+                // Auto-reconciliation settles the interrupted receipt, then the
+                // duplicate guard still stops re-sending the identical prompt.
+                assert!(second.contains(DUPLICATE), "{second}");
+            } else {
+                assert!(second.contains(PENDING), "{second}");
+            }
             assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
         }
         let account = super::super::Account {
@@ -810,6 +821,40 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn interrupted_stream_auto_reconciles_on_next_prompt_without_wedging_session() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::InterruptedOnce).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+
+    let dropped = request_prompt(&s, &l, SESSION, "", "first turn").await;
+    assert!(dropped.contains(PENDING), "{dropped}");
+    assert_eq!(
+        wallet
+            .read()
+            .unwrap()
+            .pending
+            .unwrap()
+            .generation
+            .as_deref(),
+        Some("gen-fixture-0")
+    );
+
+    // A new prompt settles gen-fixture-0 ($0.014) automatically and proceeds.
+    let recovered = request_prompt(&s, &l, SESSION, "", "continue after glitch").await;
+    assert!(
+        recovered.contains("fixture-result")
+            && recovered.contains("[DONE]")
+            && !recovered.contains("\"error\""),
+        "{recovered}"
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    let final_state = wallet.read().unwrap();
+    assert!(final_state.pending.is_none());
+    assert_eq!(final_state.spent.precise(), "$0.017000000");
 }
 
 fn listed(catalog: &Catalog, all: bool) -> Result<String, &'static str> {
@@ -981,6 +1026,14 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     assert_eq!(cfg["compaction"]["auto"], true);
     assert_eq!(cfg["compaction"]["background"], false);
     assert_eq!(cfg["agents"]["build"]["steps"], 24);
+    assert_eq!(
+        cfg["provider"]["openrouter"]["models"][MODEL]["limit"]["context"],
+        131_072
+    );
+    assert_eq!(
+        cfg["provider"]["openrouter"]["models"][MODEL]["limit"]["output"],
+        4_096
+    );
     assert_eq!(cfg["provider"]["openrouter"]["options"]["apiKey"], SESSION);
     assert!(
         cfg["policies"]

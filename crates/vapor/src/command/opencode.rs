@@ -359,9 +359,15 @@ impl Profile {
         token: &str,
         automation: Automation,
     ) -> Command {
-        let (provider, base, context) = match target {
-            Target::Cloud(_) => ("openrouter", "api/v1", CONTEXT),
-            Target::Local(device) => ("ollama", "v1", device.context),
+        let (provider, base, context, output) = match target {
+            Target::Cloud(cloud) => {
+                let (context, output) = cloud
+                    .catalog
+                    .get(&cloud.model)
+                    .map_or((CONTEXT, OUTPUT), |o| (o.context, o.max_output));
+                ("openrouter", "api/v1", context, output)
+            }
+            Target::Local(device) => ("ollama", "v1", device.context, OUTPUT),
         };
         // A replacement authorization gets fresh conversations and caches.
         // Switching models on the same connection preserves the profile.
@@ -379,7 +385,7 @@ impl Profile {
         config["enabled_providers"] = json!([provider]);
         config["provider"][provider] = json!({
             "options":{"baseURL":format!("http://{address}/{base}"),"apiKey":token},
-            "models":{(id):{"name":id,"limit":{"context":context,"output":OUTPUT}}}
+            "models":{(id):{"name":id,"limit":{"context":context,"output":output}}}
         });
         config["permissions"] = target.review().permissions_with(automation.auto_approve);
         config["policies"][1]["resource"] = json!(provider);

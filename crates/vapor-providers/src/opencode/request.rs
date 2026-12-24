@@ -233,7 +233,8 @@ impl Prompt {
     }
 
     pub fn body(self, id: &str, offer: Option<&Offer>) -> Value {
-        let mut request = json!({"model":id,"messages":self.messages,"stream":true,"max_tokens":OUTPUT,
+        let max_tokens = offer.map_or(OUTPUT, |o| o.max_output);
+        let mut request = json!({"model":id,"messages":self.messages,"stream":true,"max_tokens":max_tokens,
             "stream_options":{"include_usage":true}});
         if self.tools.as_array().is_some_and(|a| !a.is_empty()) {
             request["tools"] = self.tools;
