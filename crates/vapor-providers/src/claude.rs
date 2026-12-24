@@ -1165,7 +1165,7 @@ impl BackgroundTracker {
                         let id = id.split('<').next().unwrap_or_default().trim();
                         self.end(id);
                         self.refused.retain(|agent| agent != id);
-                        if refused {
+                        if refused && id.is_empty() {
                             self.refused.push(id.to_owned());
                         }
                     }
