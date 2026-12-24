@@ -247,10 +247,10 @@ const NO_ACCESS: &str = "The plan ended or isn't paid, the organization took the
 /// give the person no renewal or reset action.
 pub(crate) fn provider_held(state: &DaemonState, login: &AccountRecord, reason: &str) {
     settle(state, &format!("{SIGN_IN}{}", login.id.0));
-    let name = client(login.provider).name();
     let (title, body) = if reason == vapor_providers::interrupted::CLAUDE_NO_ACCESS {
-        (format!("This login can't use {name}"), NO_ACCESS)
+        ("This login can't use Claude Code".into(), NO_ACCESS)
     } else {
+        let name = client(login.provider).name();
         (format!("{name} account on hold"), reason)
     };
     let mut notice = item(Some(&login.id), title, body.to_owned(), None);
@@ -361,7 +361,7 @@ mod tests {
     #[tokio::test]
     async fn a_claude_appeal_leaves_the_queue_when_the_login_works_again() {
         use vapor_providers::interrupted::{CLAUDE_ACCOUNT_HELD, CLAUDE_NO_ACCESS};
-        let held = ["Claude Code account on hold", CLAUDE_ACCOUNT_HELD];
+        let held = ["Claude account on hold", CLAUDE_ACCOUNT_HELD];
         leaves_when_it_works_again(CLAUDE_ACCOUNT_HELD, &held).await;
         // Its plan, its seat, or its organization: a sign-in helps with none of them.
         let without = [
