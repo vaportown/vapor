@@ -285,6 +285,18 @@ pub fn unread(account: &AccountRecord) -> bool {
     account.provider == ProviderKind::Codex && account.usage.is_none()
 }
 
+/// Whether a new session goes to this login only if the person names it: each token can cost
+/// money there, and its client has another one that is signed in.
+pub fn only_by_name(login: &AccountRecord, logins: &[AccountRecord]) -> bool {
+    let included = |other: &AccountRecord| {
+        other.provider == login.provider
+            && !per_token(other)
+            && other.readiness != AccountReadiness::SignedOut
+    };
+    let costs = per_token(login) && !unread(login);
+    costs && for_new_work(logins).into_iter().any(included)
+}
+
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
 pub fn is_account_eligible(
     account: &AccountRecord,

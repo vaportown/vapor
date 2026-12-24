@@ -9,7 +9,7 @@ use crate::client::VaporClient;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vapor_core::ranking::timed_hold;
+use vapor_core::ranking::{only_by_name, timed_hold};
 use vapor_os::private_file;
 use vapor_proto::home::Client;
 use vapor_proto::{
@@ -310,9 +310,10 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
     rows
 }
 
-/// The separate login whose folder the person's shell names, as in
-/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`. No session goes there by itself, and the
-/// person just said so. Among the others Vapor picks, whatever the shell names.
+/// The login whose folder the person's shell names, as in
+/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`, if no session goes there by itself: a separate
+/// one, or one that can be billed per token. Among the others Vapor picks, whatever the shell
+/// names.
 pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Option<AccountId> {
     let (client, folder) = match client {
         Client::Claude => (ProviderKind::Claude, claude_auth::inherited_profile()?),
@@ -325,11 +326,12 @@ pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Optio
     };
     let home = vapor_os::paths::local_client_home()?;
     let logins = rows(vapor.snapshot().await.ok()?, client, &home);
-    let is_named = |login: &AccountRecord| {
-        let own = sharing::folder(login, &home).filter(|_| login.is_separate());
+    let is_named = |login: &&AccountRecord| {
+        let own = sharing::folder(login, &home);
+        let own = own.filter(|_| login.is_separate() || only_by_name(login, &logins));
         own.is_some_and(|own| claude_auth::same_folder(&own, &folder))
     };
-    logins.into_iter().find(is_named).map(|login| login.id)
+    logins.iter().find(is_named).map(|login| login.id.clone())
 }
 
 /// The address a saved login belongs to, as far as Vapor knows without asking the client.
@@ -571,6 +573,51 @@ mod tests {
                 assert_eq!(named().await, Some(login.id));
             }
             assert_eq!(named_in_shell(&vapor, Client::Antigravity).await, None);
+        });
+    }
+
+    /// No session starts there by itself while the client has another login.
+    #[test]
+    fn a_shell_that_names_the_folder_of_a_login_billed_per_token_means_that_login() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+        let shell = [("CLAUDE_CONFIG_DIR", "paid"), ("CODEX_HOME", "team")];
+        alone_in_shell(&shell, |home| async move {
+            let vapor = VaporClient::new("http://127.0.0.1:1", Some(home.store())).unwrap();
+            let add = |client: ProviderKind, id: &str, limits: Option<UsageSnapshot>| {
+                let place = home.0.join(id);
+                std::fs::create_dir(&place).unwrap();
+                let login = serde_json::json!({
+                    "id": id, "provider": client, "label": id, "config_dir": place,
+                    "readiness": "ready", "usage": limits, "supports_images": true,
+                    "active_sessions": 0, "active_frontier_sessions": 0,
+                });
+                let login = serde_json::from_value(login).unwrap();
+                home.store().upsert_account(login).unwrap();
+            };
+            let bare = UsageSnapshot::default();
+            let mut week = bare.clone();
+            week.weekly = Some(QuotaWindow {
+                used: BasisPoints::ZERO,
+                resets_at_secs: None,
+                window_secs: 604_800,
+            });
+            // Claude Code gives no reading for such a login, and Codex one without limits.
+            for (client, provider, paid, limits, plan) in [
+                (Client::Claude, ProviderKind::Claude, "paid", None, "max"),
+                (
+                    Client::Codex,
+                    ProviderKind::Codex,
+                    "team",
+                    Some(bare),
+                    "plus",
+                ),
+            ] {
+                let named = async || named_in_shell(&vapor, client).await;
+                add(provider, paid, limits);
+                assert_eq!(named().await, None, "every session starts there");
+                add(provider, plan, Some(week.clone()));
+                assert_eq!(named().await, Some(AccountId(paid.into())));
+            }
         });
     }
 }

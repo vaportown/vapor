@@ -18,7 +18,7 @@ use vapor_core::choice::{self, FOLDERS};
 use vapor_core::order::{self, Offered, Step};
 use vapor_core::ranking::{
     RESERVE, RESERVE_ENDS_SECS, for_new_work, kept_apart, leaves_reserve, lifts_at,
-    limit_is_a_guess, per_token, rank_key, unread,
+    limit_is_a_guess, only_by_name, per_token, rank_key,
 };
 use vapor_core::strength::{self, Fit};
 use vapor_core::usage_outlook::clock;
@@ -29,7 +29,7 @@ use vapor_proto::home::{
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::{Quality, Setting};
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord};
+use vapor_proto::{AccountId, AccountRecord};
 use vapor_providers::at_limit::describe;
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
@@ -169,8 +169,8 @@ pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) ->
             let say = paid.map_or(format!("No login has room for {name}."), |login| {
                 let who = usage::items::name(login, &shelf.logins);
                 format!(
-                    "Only {who} has room for {name}, and it can be billed per token. Choose that \
-                     login to use it."
+                    "Only {who} has room for {name}, and it can be billed per token. Choose New \
+                     session on its page under Usage."
                 )
             });
             (Refusal::UsedUp, say)
@@ -256,13 +256,7 @@ impl Shelf {
     /// The same for a start that names no login. One that is billed per token is left to the
     /// person while its client has another one that is signed in.
     fn room_unnamed(&self, login: &AccountRecord, family: Family) -> Room {
-        let included = |other: &AccountRecord| {
-            other.provider == login.provider
-                && !per_token(other)
-                && other.readiness != AccountReadiness::SignedOut
-        };
-        let paid = self.included_only.is_none() && per_token(login) && !unread(login);
-        if paid && for_new_work(&self.logins).into_iter().any(included) {
+        if self.included_only.is_none() && only_by_name(login, &self.logins) {
             return Room::UsedUp { until: None };
         }
         self.room(login, family)

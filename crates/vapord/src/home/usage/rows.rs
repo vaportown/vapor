@@ -13,7 +13,7 @@ use vapor_core::codes::codes;
 use vapor_core::lease::provider_readiness;
 use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, for_new_work, leaves_reserve, lifts_at,
-    operator_hold, rank_key, reserve_holders,
+    only_by_name, operator_hold, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
 use vapor_proto::home::{
@@ -159,6 +159,7 @@ impl Facts {
                     .filter(|_| served)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
                 uses: self.uses.get(&row.id).cloned(),
+                by_name: row.readiness == AccountReadiness::Ready && only_by_name(row, &self.rows),
                 changed: self.changed.get(&row.id).cloned(),
                 week: curves::week(&meter, now),
                 day: curves::day(&meter, now),
@@ -191,7 +192,8 @@ impl Facts {
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let mine = logins[0].client;
-            let logins = logins.iter().filter(|login| together.contains(&*login.id));
+            let logins = logins.iter();
+            let logins = logins.filter(|l| together.contains(&*l.id) && !l.by_name);
             ClientUse {
                 client: mine,
                 outlook: forecast.clients[&mine],
@@ -777,6 +779,13 @@ mod tests {
         assert_eq!(next(&rows, true).as_deref(), Some("second"));
         rows[1].readiness = AccountReadiness::SignedOut;
         assert_eq!(next(&rows, true), None);
+
+        // Nothing goes by itself to one that is billed per token.
+        let codex = |id| row(id, ProviderKind::Codex, 0, HOUR);
+        let mut paid = codex("paid");
+        paid.usage.as_mut().unwrap().weekly = None;
+        assert_eq!(next(&[codex("empty"), paid.clone()], true), None);
+        assert_eq!(next(&[paid], true).as_deref(), Some("paid"));
 
         // Antigravity allows one sign-in at a time, and Vapor changes it if it may.
         let mut rows = [

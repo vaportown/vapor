@@ -86,6 +86,17 @@ fn a_start_without_a_named_login_costs_nothing_while_an_included_one_has_room() 
     assert_eq!(lease.unwrap().account_id.0, "claude:included");
 }
 
+// [limit.switch]
+/// The person started it on the login that costs money. At a limit it goes on like any other.
+#[test]
+fn a_session_leaves_a_login_billed_per_token_for_an_included_one() {
+    let mut paid = login("claude:paid", 0, None);
+    paid.usage = None;
+    let to = |used| goes(&[], &[paid.clone(), login("claude:plan", used, None)], true);
+    assert_eq!(to(20).as_deref(), Some("claude:plan"));
+    assert_eq!(to(100), None);
+}
+
 /// The login that a session opens again on, after its own one, the first, ran out.
 fn opens_again_on<const N: usize>(
     lists: &[(&str, &str, &str, &[&str])],
