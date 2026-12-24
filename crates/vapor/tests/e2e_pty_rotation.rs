@@ -14368,6 +14368,8 @@ fi
         config.pace = fast_pace();
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
+        // However slow this machine is, the move comes first.
+        config.pace.sign_in_hold = Duration::from_secs(60);
         let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let pool = ChangingPool::new(store, dir.join("lost"), a);
@@ -14451,6 +14453,16 @@ fi
             outcome.active_account_id.0,
             screen.as_string()
         );
+        let asks = |event: &PoolEvent| {
+            matches!(
+                event,
+                PoolEvent::SessionStatus {
+                    attention: Some(_),
+                    ..
+                }
+            )
+        };
+        assert!(alone || !events.iter().any(asks), "{events:?}");
     }
 
     /// While the next client starts, Claude Code adds a row to its own file that begins no turn:
