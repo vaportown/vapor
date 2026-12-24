@@ -2948,6 +2948,53 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
     }
 }
 
+/// Before Vapor answers whether to copy a conversation, it looks up the login. The time of that
+/// isn't the client's. The service goes away meanwhile, and nobody takes the result.
+#[test]
+fn a_hidden_client_whose_login_is_looked_up_never_waits_for_good_either() {
+    use vapor_vt::samples;
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    let gate = SessionApproval::new(true);
+    let (now, pace) = (Instant::now(), Pace::default().faster(20));
+    pty.copier = AccountCopier::new(true, None, now, pace);
+    let (found, rx) = mpsc::channel();
+    pty.login_lookup = Some(LoginLookup {
+        deadline: Some(now + Duration::from_secs(1)),
+        rx: Some(rx),
+        file: None,
+        client: None,
+    });
+    pty.copier.await_login();
+    let mut looks = 0;
+    let result = wait_for_replacement_admission(
+        &mut pty,
+        Duration::from_millis(600),
+        &gate,
+        FolderAnswerer::finished(now),
+        |_, _| {
+            looks += 1;
+            match looks {
+                1 => {
+                    let question = samples::CLAUDE_ACCOUNT_COPY_QUESTION;
+                    reader.send(PtyEvent::Output(question.into())).unwrap();
+                }
+                3 => gate.disconnected(),
+                4 => {
+                    let login = StatusLogin::SignedIn("user@example.com".into());
+                    found.send(login).unwrap();
+                }
+                _ => {}
+            }
+            now.elapsed() < Duration::from_secs(6)
+        },
+    );
+    assert_eq!(written.text(), "");
+    assert!(
+        matches!(result, AdmissionResult::TimedOut),
+        "ten times as long as any other client gets, and it still waits"
+    );
+}
+
 /// After a passing error a session waits up to half an hour for its next try, and the service
 /// can restart in that time. Only the person's own change of the setting ends the wait.
 #[test]

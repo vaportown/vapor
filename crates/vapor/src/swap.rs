@@ -1500,6 +1500,15 @@ impl LivePty {
         answering
     }
 
+    /// Takes what the lookup of the login found, or gives it up after its time. This asks
+    /// neither the service nor the settings, so nobody waits longer for a login than that.
+    fn end_login_lookup(&mut self, now: Instant) {
+        if let Some(login) = self.login_lookup.as_mut().and_then(|l| l.poll(now)) {
+            self.copier.learn_login(login);
+            self.login_lookup = None;
+        }
+    }
+
     /// A person may have typed into an earlier client. Only input while the
     /// copy question is on screen leaves it to them.
     fn answer_copy(
@@ -1519,16 +1528,14 @@ impl LivePty {
             || question.is_some() && selection.is_some_and(|seen| !seen.current());
         // The login is looked up once the client asks, so a launch the client never asks
         // about costs nothing. Until the lookup ends the copier waits.
-        if let Some(lookup) = self.login_lookup.as_mut() {
-            if question.is_some() && !lookup.started() {
-                lookup.start(now);
-                self.copier.await_login();
-            }
-            if let Some(login) = lookup.poll(now) {
-                self.copier.learn_login(login);
-                self.login_lookup = None;
-            }
+        if question.is_some()
+            && let Some(lookup) = self.login_lookup.as_mut()
+            && !lookup.started()
+        {
+            lookup.start(now);
+            self.copier.await_login();
         }
+        self.end_login_lookup(now);
         if let Some(key) = self.copier.observe(
             now,
             question,
@@ -4237,6 +4244,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 keys: router.input_generation(),
                 input: router.selection().generation,
                 typing: router
+                    .typing()
+                    .since_last()
+                    .is_some_and(|ago| ago < look::APART),
+                pointing: router
                     .selection()
                     .since_last()
                     .is_some_and(|ago| ago < look::APART),
