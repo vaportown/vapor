@@ -1196,10 +1196,38 @@ impl BackgroundTracker {
         &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]
     }
 
-    /// What the next client is told about the work that ended with this one. Claude Code tells
-    /// the model to wait with a refused agent until the reset, which the next login doesn't need.
+    /// The newest agents that the login refused, oldest first.
+    fn refused(&self) -> &[String] {
+        &self.refused[self.refused.len().saturating_sub(MAX_BACKGROUND)..]
+    }
+
+    /// What a client of another provider is told about the work that ended with this one. It has
+    /// neither the work nor the tools to resume it. The words of a task stay in the transcript,
+    /// because a typed line counts as the person's.
+    fn note_elsewhere(&self, transcript: Option<&str>) -> Option<String> {
+        let ids = (self.running().iter().map(|work| &work.id))
+            .chain(self.refused())
+            .filter(|id| is_safe_work_token(id))
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>();
+        let read = transcript
+            .map(vapor_core::typed_input::quote_path)
+            .map(|path| format!("Find each task by its ID in {path}. "))
+            .unwrap_or_default();
+        (!ids.is_empty()).then(|| {
+            format!(
+                "Claude Code's background work ended unfinished, and this client can't resume it: {}. {read}Check what it finished, and do the rest here.",
+                ids.join(", ")
+            )
+        })
+    }
+
+    /// What the next Claude Code is told about the work that ended with this one. Claude Code
+    /// tells the model to wait with a refused agent until the reset, which the next login doesn't
+    /// need.
     fn note(&self) -> Option<String> {
-        let refused = self.refused[self.refused.len().saturating_sub(MAX_BACKGROUND)..]
+        let refused = self
+            .refused()
             .iter()
             .filter(|id| is_safe_work_token(id))
             .map(|id| format!("`{id}`"))
@@ -1904,7 +1932,7 @@ impl ProviderAdapter for ClaudeAdapter {
 struct ScannedTranscript {
     history: HandoffHistory,
     pending_question: bool,
-    background: Option<String>,
+    background: BackgroundTracker,
 }
 
 /// Streams a Claude JSONL transcript once: strips base64 media payloads before JSON
@@ -1976,7 +2004,6 @@ fn scan_and_stage_transcript(
                     .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
             }
             let (history, pending_question) = history.finish();
-            let background = background.note();
             Ok(ScannedTranscript {
                 history,
                 pending_question,
@@ -2049,8 +2076,13 @@ impl ClaudeAdapter {
                 if scanned.pending_question {
                     source.action = HandoffAction::Recap;
                 }
-                background = scanned.background;
                 staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
+                background = match target_account.provider {
+                    ProviderKind::Claude => scanned.background.note(),
+                    ProviderKind::Codex | ProviderKind::Antigravity => {
+                        (scanned.background).note_elsewhere(staged_transcript_path.as_deref())
+                    }
+                };
             } else {
                 background = Some(source.unread(&mut history));
             }
@@ -2313,6 +2345,71 @@ mod tests {
         let note = told(&[&at_limit, &resumed, &refusal]).unwrap();
         assert!(note.contains("Background agents: `a1b2`."), "{note}");
         assert!(!note.contains("refused"), "{note}");
+    }
+
+    #[test]
+    fn another_client_reads_where_the_unfinished_background_work_is_described() {
+        // Regression: Codex and Antigravity were told to resume Claude Code's agents with
+        // SendMessage. They have neither those agents nor that tool.
+        let dir = test_dir();
+        let (profile, handoffs) = (dir.join("src-claude"), dir.join("handoffs"));
+        let cwd = "/Users/dev/src/vapor";
+        let project = profile.join("projects").join(slug_for_cwd(cwd));
+        fs::create_dir_all(&project).unwrap();
+        let rows = [
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "Plan the week"}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Agent", "input": {"description": "Sort the menu", "prompt": "Sort it by day"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "sleep 60", "run_in_background": true}}]}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "launched"}]},
+                "toolUseResult": {"status": "async_launched", "agentId": "a1b2", "description": "Sort the menu", "prompt": "Sort it by day"}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "running"}]},
+                "toolUseResult": {"backgroundTaskId": "bash_9"}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content":
+                "<task-notification>\n<task-id>a1b2</task-id>\n<status>failed</status>\n<summary>Agent \"Sort the menu\" failed: You've hit your weekly limit (error type rate_limit, HTTP 429)</summary>\n</task-notification>"}}),
+        ]
+        .map(|row| row.to_string() + "\n")
+        .concat();
+        fs::write(
+            project.join("550e8400-e29b-41d4-a716-446655440099.jsonl"),
+            rows,
+        )
+        .unwrap();
+        let source = claude_account("claude:src", Some(&profile));
+        let handoff = |provider, id: &str| {
+            let target = AccountRecord {
+                provider,
+                ..claude_account(id, None)
+            };
+            let session = SessionId("sess-away".to_string());
+            ClaudeAdapter::new()
+                .build_handoff(&session, cwd, &source, &target, "limit", &handoffs)
+                .unwrap()
+        };
+
+        for (provider, id) in [
+            (ProviderKind::Codex, "codex:b"),
+            (ProviderKind::Antigravity, "antigravity:b"),
+        ] {
+            let bundle = handoff(provider, id);
+            let note = bundle.background_note.unwrap();
+            assert!(!note.contains("SendMessage"), "{note}");
+            assert!(
+                note.contains("`a1b2`") && note.contains("`bash_9`"),
+                "{note}"
+            );
+            // The file that the note names has the whole task. The typed line has none of it.
+            let staged = bundle.staged_transcript_path.unwrap();
+            assert!(note.contains(&staged), "{note}");
+            let task = fs::read_to_string(&staged).unwrap();
+            assert!(
+                (task.lines()).any(|row| row.contains("a1b2") && row.contains("Sort it by day"))
+            );
+            let typed = bundle.continuation_prompt;
+            assert!(!typed.contains("menu") && !note.contains("menu"), "{typed}");
+        }
+        let note = handoff(ProviderKind::Claude, "claude:b").background_note;
+        assert!(note.is_some_and(|note| note.contains("continue each with SendMessage")));
     }
 
     #[test]
