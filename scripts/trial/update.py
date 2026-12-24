@@ -208,7 +208,7 @@ print(json.dumps(answer))'
         self.typed = self.home.screen(f"typed-{self.screens}", command=("vapor",))
         self.home.front("Describe the work", within=60, vapor=True)
         screen = self.home.screen(f"screen-{self.screens}")
-        screen.sees("Describe the work")
+        screen.sees("Describe the work", within=60)  # Vapor itself waits that long for the new service.
         # The prompt comes first, and the rest a moment later.
         until(lambda: any(words in screen.text() for words in ("Keep these", "Add a login…")), "the screen has only the prompt", 40)
         if "Keep these" in screen.text():  # What Vapor does by itself, listed once, with the person's own values.
