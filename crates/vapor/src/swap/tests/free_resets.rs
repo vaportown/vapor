@@ -144,6 +144,82 @@ fn a_session_claims_its_own_free_reset_before_it_leaves() {
     assert!(scene.goes_on());
 }
 
+/// Codex's app server for a login with a full week and a free reset. It confirms the claim once
+/// the test lets it.
+#[cfg(unix)]
+const CODEX: &str = r#"#!/bin/sh
+root=${0%/*}
+used=100 open=false
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"account/read"'*)
+        result='{"account":{"type":"chatgpt","email":"seat@example.com"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        result='{"ordinaryUsageAllowed":'$open',"rateLimits":{"primary":{"usedPercent":'$used',"windowDurationMins":10080,"resetsAt":END}},"rateLimitResetCredits":{"credits":[{"creditId":"free","status":"available","resetType":"codexRateLimits"}]}}' ;;
+    *'"method":"account/rateLimitResetCredit/consume"'*)
+        touch "$root/asked"
+        until [ -f "$root/go" ]; do sleep 0.02; done
+        used=0 open=true
+        result='{"outcome":"reset"}' ;;
+    *) result='{}' ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+// [limit.wait] Vapor is claiming the free reset of a login when a second session there is refused.
+// Codex confirms the claim after that, so the session goes on in the new week. It doesn't leave
+// for another login.
+#[cfg(unix)]
+#[test]
+#[ignore = "waits for the second after a refusal (scripts/long-tests.sh)"]
+fn a_session_refused_during_a_claim_goes_on_in_the_new_week() {
+    use vapor_providers::codex_rpc::{ClaimRequester, claim_codex_reset_sync};
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let (codex, journal) = (file("codex"), file("codex-resets.json"));
+    let end = (now_secs() + 4 * DAY).to_string();
+    vapor_test_support::write_executable(&codex, CODEX.replace("END", &end), 0o755);
+    let began = now_secs();
+    let claim = std::thread::spawn(move || {
+        let (bin, within) = (codex.to_str().unwrap(), Duration::from_secs(15));
+        let by = ClaimRequester::Unattended;
+        claim_codex_reset_sync(bin, None, "codex:a", &journal, began, within, by).unwrap()
+    });
+    while !file("asked").exists() {
+        assert!(!claim.is_finished());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (a, b) = (
+        login("codex:a", 100, free(Some(began))),
+        login("codex:b", 20, None),
+    );
+    let mut scene = Scene::new(&[a.clone(), b], ClaimResetStatus::NotClaimed, None);
+    let refused = now_secs();
+    let wait = own_login::OwnWait::new(&a, refused, None, 0);
+    scene.runner.own_wait.replace(Some(wait));
+    assert_eq!(scene.walk(), None);
+    let _ = scene.says();
+    assert!(!scene.goes_on());
+
+    std::thread::sleep(Duration::from_secs(refused + 1 - began));
+    std::fs::write(file("go"), "").unwrap();
+    let confirmed = claim.join().unwrap();
+    assert_eq!(confirmed.status, ClaimResetStatus::Restored);
+    // The daemon keeps the reading that confirms the claim.
+    let mut back = login("codex:a", 0, None);
+    back.usage = confirmed.updated_usage;
+    scene.runner.transport.upsert_account(back).unwrap();
+    assert_eq!(scene.walk(), None);
+    let _ = scene.says();
+    assert!(scene.goes_on());
+    assert!(scene.claims().is_empty());
+}
+
 // [limit.switch] The daemon claims nothing. The session goes on elsewhere, and doesn't ask again
 // and again while it waits.
 #[test]

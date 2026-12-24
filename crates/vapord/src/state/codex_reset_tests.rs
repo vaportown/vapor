@@ -328,6 +328,42 @@ async fn a_late_reset_leaves_a_repeated_hold_in_effect() {
     assert_eq!(state.account(&account.id).await, Some(held));
 }
 
+// The person puts the login on hold while Codex answers. The reset counts, the hold stays, and
+// nothing is left of the old limit when it ends.
+#[tokio::test]
+async fn a_hold_that_begins_during_a_claim_stays() {
+    let now = DaemonState::now_secs();
+    let new = week(0, now, now + 604_800);
+    for until in [None, Some(now + 600)] {
+        let (state, account, _) = fixture(None).await;
+        let id = &account.id;
+        let claimed = {
+            let mut pool = state.ledger().write().await;
+            let full = week(10_000, now - 60, now + 86_400);
+            pool.update_account_usage(id, full).unwrap();
+            pool.note_account_limit(id, now + 86_400, now).unwrap()
+        };
+        let hold = state.hold_account_until(id, "travel".into(), until);
+        let held = hold.await.unwrap().unwrap().readiness;
+        assert!(vapor_core::ranking::operator_hold(&held));
+        let mut outcome = confirmed();
+        outcome.updated_usage = Some(new.clone());
+        let answer = state.finish_codex_reset(claimed, Ok(outcome));
+        assert_eq!(answer.await.unwrap().status, ClaimResetStatus::Restored);
+        let after = state.account(id).await.unwrap();
+        assert_eq!((after.readiness, after.usage.as_ref()), (held, Some(&new)));
+
+        let mut pool = state.ledger().write().await;
+        if until.is_some() {
+            pool.expire_limits(now + 601);
+        } else {
+            pool.release_account_hold(id, AccountReadiness::Ready, now);
+        }
+        let row = pool.get_account(id).unwrap();
+        assert_eq!(row.readiness, AccountReadiness::Ready);
+    }
+}
+
 #[tokio::test]
 async fn a_confirmed_reset_clears_only_the_quota() {
     for limit in [false, true] {
