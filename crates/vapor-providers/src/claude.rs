@@ -1051,6 +1051,8 @@ pub(crate) struct BackgroundTracker {
     asked: std::collections::HashMap<String, BackgroundWorkKind>,
     started: Vec<BackgroundWork>,
     ended: std::collections::HashSet<String>,
+    /// Agents that their login refused, until the conversation gets an answer again.
+    refused: Vec<String>,
 }
 
 impl BackgroundTracker {
@@ -1062,6 +1064,14 @@ impl BackgroundTracker {
                 }
             }
             return;
+        }
+        // The model that gave this answer has seen the notices before it, and decided.
+        if record["type"] == "assistant"
+            && main_record(record)
+            && record["isApiErrorMessage"] != true
+            && record["message"]["model"] != "<synthetic>"
+        {
+            self.refused.clear();
         }
         let (note, result) = (&record["attachment"], &record["toolUseResult"]);
         // Some work ends without a notice of its own: the agent stopped it, or the client
@@ -1163,8 +1173,15 @@ impl BackgroundTracker {
                     // A client that opens a conversation again names all the shells that ended
                     // with the earlier one in a single notice.
                     let ids = note.split("<status>").next().unwrap_or_default();
+                    let refused = field("status") == Some("failed")
+                        && field("summary").is_some_and(login_refused);
                     for id in ids.split("<task-id>").skip(1) {
-                        self.end(id.split('<').next().unwrap_or_default().trim());
+                        let id = id.split('<').next().unwrap_or_default().trim();
+                        self.end(id);
+                        self.refused.retain(|agent| agent != id);
+                        if refused {
+                            self.refused.push(id.to_owned());
+                        }
                     }
                 }
             }
@@ -1173,6 +1190,7 @@ impl BackgroundTracker {
 
     fn start(&mut self, work: BackgroundWork) {
         if !self.ended.contains(&work.id) && self.started.iter().all(|w| w.id != work.id) {
+            self.refused.retain(|agent| *agent != work.id);
             self.started.push(work);
         }
     }
@@ -1191,6 +1209,41 @@ impl BackgroundTracker {
     pub(crate) fn running(&self) -> &[BackgroundWork] {
         &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]
     }
+
+    /// What the next client is told about the work that ended with this one. Claude Code tells
+    /// the model to wait with a refused agent until the reset, which the next login doesn't need.
+    fn note(&self) -> Option<String> {
+        let refused = self.refused[self.refused.len().saturating_sub(MAX_BACKGROUND)..]
+            .iter()
+            .filter(|id| is_safe_work_token(id))
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>();
+        let refused = (!refused.is_empty()).then(|| {
+            format!(
+                "The previous login refused these background agents: {}. This login accepts requests, so continue each with SendMessage, where available, instead of waiting for a reset.",
+                refused.join(", ")
+            )
+        });
+        let notes: Vec<_> = background_note(self.running())
+            .into_iter()
+            .chain(refused)
+            .collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+}
+
+/// Whether the notice of a failed agent says that its login was refused. It ends with the kind
+/// that Claude Code also gives a failed request of the conversation itself.
+fn login_refused(summary: &str) -> bool {
+    summary
+        .rsplit_once("(error type ")
+        .is_some_and(|(_, rest)| {
+            let kind = rest.split([',', ')']).next().unwrap_or_default();
+            matches!(
+                kind,
+                "rate_limit" | "authentication_failed" | "oauth_org_not_allowed"
+            )
+        })
 }
 
 fn has_ended(status: Option<&str>) -> bool {
@@ -1937,7 +1990,7 @@ fn scan_and_stage_transcript(
                     .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
             }
             let (history, pending_question) = history.finish();
-            let background = background_note(background.running());
+            let background = background.note();
             Ok(ScannedTranscript {
                 history,
                 pending_question,
@@ -2224,6 +2277,56 @@ mod tests {
         assert!(!note.contains("c3d4"), "{note}");
         assert_eq!(background_note(&[]), None);
         assert!(interrupted_background("").is_empty());
+    }
+
+    #[test]
+    fn agents_that_the_login_refused_are_named_until_the_conversation_is_answered() {
+        // Regression: an agent that met the limit counts as failed, so the next client heard
+        // only Claude Code's own advice, to wait with it until the limit resets.
+        let notice = |status: &str, summary: &str| {
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": format!(
+                "<task-notification>\n<task-id>a1b2</task-id>\n<status>{status}</status>\n\
+                 <summary>{summary}</summary>\n</task-notification>"
+            )}})
+        };
+        let ended = "Agent \"Sort\" failed: Agent terminated early due to an API error: ";
+        let at_limit = notice(
+            "failed",
+            &format!(
+                "{ended}You've hit your weekly limit (error type rate_limit, HTTP 429, model sent to the API: m)"
+            ),
+        );
+        let refusal = serde_json::json!({"type": "assistant", "isApiErrorMessage": true,
+            "error": "rate_limit", "message": {"role": "assistant", "model": "<synthetic>",
+            "content": [{"type": "text", "text": "You've hit your weekly limit"}]}});
+        let answer = serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+            "model": "m", "content": [{"type": "text", "text": "I start it again later."}]}});
+        let told = |rows: &[&Value]| {
+            let mut work = BackgroundTracker::default();
+            for row in rows {
+                work.observe(row);
+            }
+            work.note()
+        };
+
+        // The client writes the notice twice, when it queues it and when it delivers it.
+        let note = told(&[&at_limit, &at_limit, &refusal]).unwrap();
+        assert_eq!(note.matches("`a1b2`").count(), 1, "{note}");
+        assert!(note.contains("SendMessage"), "{note}");
+
+        // The model that answered has decided about it. A later move doesn't start it again.
+        assert_eq!(told(&[&at_limit, &answer, &refusal]), None);
+        // It ended well in the end, or it failed for a reason that another login shares.
+        let finished = notice("completed", "Agent \"Sort\" finished");
+        assert_eq!(told(&[&at_limit, &finished, &refusal]), None);
+        let too_long = format!("{ended}Prompt is too long (error type invalid_request, HTTP 400)");
+        assert_eq!(told(&[&notice("failed", &too_long), &refusal]), None);
+        // Someone woke it up, so it is work that was running.
+        let resumed =
+            serde_json::json!({"type": "user", "toolUseResult": {"resumedAgentId": "a1b2"}});
+        let note = told(&[&at_limit, &resumed, &refusal]).unwrap();
+        assert!(note.contains("Background agents: `a1b2`."), "{note}");
+        assert!(!note.contains("refused"), "{note}");
     }
 
     #[test]
