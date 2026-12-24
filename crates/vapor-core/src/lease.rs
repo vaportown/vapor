@@ -948,6 +948,19 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_login_hands_over_what_it_says_about_sharing() {
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(make_account("claude:b", ProviderKind::Claude));
+        let mut copy = make_account("claude:b", ProviderKind::Claude);
+        copy.set_sharing(vapor_proto::Sharing::With("/first"));
+        copy.hide_sharing(true);
+        let login = ledger.copy_account_sharing(&copy).unwrap();
+        assert!(login.sharing() == copy.sharing() && login.hides_sharing());
+        copy.id = AccountId("claude:gone".into());
+        assert!(ledger.copy_account_sharing(&copy).is_none());
+    }
+
+    #[test]
     fn provider_readiness_with_and_without_a_temporary_hold() {
         use AccountReadiness::{Ready, SignedOut};
 

@@ -387,6 +387,43 @@ mod tests {
         }
     }
 
+    /// [limit.switch] Vapor leaves a login billed per token to the person while its client has
+    /// another one that is signed in, also a full one.
+    #[test]
+    fn a_login_billed_per_token_is_only_by_name_beside_another_of_its_client() {
+        use vapor_proto::{QuotaWindow, UsageSnapshot};
+        let login = |id, client, week: Option<u16>| {
+            let mut login = make_account(id, client);
+            login.usage = week.map(|used| UsageSnapshot {
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints(used),
+                    resets_at_secs: None,
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            });
+            login
+        };
+        let paid = login("paid", ProviderKind::Claude, None);
+        let full = login("full", ProviderKind::Claude, Some(10_000));
+        let mut signed_out = full.clone();
+        signed_out.readiness = AccountReadiness::SignedOut;
+        let codex = login("codex", ProviderKind::Codex, Some(0));
+        let unread = login("unread", ProviderKind::Codex, None);
+        for (login, other, by_name) in [
+            (&paid, &full, true),
+            (&paid, &paid, false),
+            (&paid, &codex, false),
+            (&paid, &signed_out, false),
+            (&full, &paid, false),
+            (&unread, &codex, false),
+        ] {
+            let logins = [login.clone(), other.clone()];
+            let what = format!("{} beside {}", login.label, other.label);
+            assert_eq!(only_by_name(login, &logins), by_name, "{what}");
+        }
+    }
+
     #[test]
     fn a_login_that_shows_no_limits_is_billed_per_token() {
         use vapor_proto::{QuotaWindow, UsageSnapshot};
