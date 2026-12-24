@@ -19,7 +19,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 ### Fixed since 0.8.2
 
-- A session could move by itself to a login billed per token before your others were full. It goes there only if you have no other.
+- A session could move by itself to a login billed per token before your others were full. None goes there while you have another one. To start one there, choose **New session** on its page under Usage.
 - Vapor took the message that Claude Code suggests for a draft, so messages and updates waited.
 - A Claude Code session stayed on a login whose plan had ended or, in Rex, whose sign-in had. It moves on.
 - `/resume` onto a conversation that had once stopped at a limit made a Claude Code session leave its login.
