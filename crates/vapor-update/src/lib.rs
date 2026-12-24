@@ -194,6 +194,27 @@ impl Context {
         })
     }
 
+    /// Reload the person's choices without repeating startup or undoing a rollback.
+    pub fn refresh_settings(&mut self) -> std::io::Result<bool> {
+        let choices = Settings::preferences(&self.config_dir, self.method)?;
+        let changed = choices != (self.settings.mode, self.settings.channel);
+        (self.settings.mode, self.settings.channel) = choices;
+        Ok(changed)
+    }
+
+    fn confirm_auto(&self) -> Result<(), UpdateError> {
+        if !self.settings.background_checks()
+            || self.settings.mode != settings::Mode::Auto
+            || Settings::preferences(&self.config_dir, self.method).ok()
+                != Some((settings::Mode::Auto, self.settings.channel))
+        {
+            return Err(UpdateError::Io(
+                "Check the update settings in config.toml".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The installed release: the one `current` names, or the running program's.
     pub fn installed(&self) -> Version {
         self.layout
@@ -351,6 +372,9 @@ impl Updater<'_> {
                 "Vapor changed during the update check".into(),
             ));
         }
+        if background {
+            self.ctx.confirm_auto()?;
+        }
         let download = layout
             .data_dir
             .join(format!(".download-{}.tar.gz", std::process::id()));
@@ -359,6 +383,11 @@ impl Updater<'_> {
                 .download(&artifact.url, &download, artifact.size.min(ARCHIVE_LIMIT))?;
             manifest::verify_artifact(&download, artifact)?;
             let release = layout.stage(&version, &download)?;
+            if background && let Err(error) = self.ctx.confirm_auto() {
+                // Only this attempt's new folder, while holding the install lock.
+                let _ = std::fs::remove_dir_all(layout.release_dir(&release));
+                return Err(error);
+            }
             layout.activate(&release)?;
             Ok(())
         })();
@@ -567,7 +596,10 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
                     }
                 }
             }
-            Decision::RollBack if auto && !ctx.plain => match updater.rollback(&checked.blocked) {
+            Decision::RollBack if auto && !ctx.plain => match ctx
+                .confirm_auto()
+                .and_then(|()| updater.rollback(&checked.blocked))
+            {
                 Ok((from, to)) => {
                     state.installed = Some(to.to_string());
                     state.last_result = Some(format!("rolled back from withdrawn {from} to {to}"));
@@ -1093,6 +1125,95 @@ mod tests {
         let requests = fake.requests.lock().unwrap().len();
         assert_eq!(background_check(&ctx, &fake, &keys).line, None);
         assert_eq!(fake.requests.lock().unwrap().len(), requests);
+    }
+
+    // [update.signed] The person can change channels or pause installs after
+    // the service fetched a signed release and before it activates that release.
+    #[test]
+    fn an_automatic_install_stops_when_the_person_changes_the_update_settings() {
+        let root = temp("policy-change");
+        let (pair, public) = key(8);
+        let mut fake = Fake::default();
+        release(&root, &mut fake, &pair, "0.8.0");
+        let ctx = context(&root, "0.7.0");
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &[public.as_str()],
+        };
+        let manifest = updater.manifest(MANIFEST_URL).unwrap();
+        std::fs::create_dir_all(&ctx.config_dir).unwrap();
+        for setting in ["mode = 'off'", "mode = 'notify'", "channel = 'beta'"] {
+            std::fs::write(
+                ctx.config_dir.join("config.toml"),
+                format!("[update]\n{setting}\n"),
+            )
+            .unwrap();
+            assert!(
+                updater.install_release(&manifest, &[], true).is_err(),
+                "{setting}"
+            );
+            assert_eq!(ctx.installed(), v("0.7.0"));
+        }
+    }
+
+    #[test]
+    fn a_signed_beta_waits_for_consent_through_the_end_of_the_download() {
+        let root = temp("channel");
+        let mut ctx = context(&root, "0.7.0");
+        let (pair, public) = key(8);
+        let mut fake = Fake::default();
+        release(&root, &mut fake, &pair, "0.8.0");
+        let (os, arch) = check::platform();
+        fake.bodies.insert(
+            format!("https://vapor.town/api/update/check?product=vapor&version=0.7.0&channel=beta&os={os}&arch={arch}&install=script"),
+            format!(r#"{{"latest":{{"version":"0.8.0","manifestUrl":"{MANIFEST_URL}"}}}}"#).into_bytes(),
+        );
+        let keys = [public.as_str()];
+        std::fs::create_dir_all(&ctx.config_dir).unwrap();
+        let path = ctx.config_dir.join("config.toml");
+        let beta = "[update]\nchannel = 'beta'\n";
+        std::fs::write(&path, beta).unwrap();
+        assert!(ctx.refresh_settings().unwrap());
+        let pause = path.clone();
+        fake.after_download = Some(Box::new(move || {
+            std::fs::write(&pause, "[update]\nmode = 'off'\n").unwrap();
+        }));
+        assert!(background_check(&ctx, &fake, &keys).switched.is_none());
+        assert!(ctx.layout.kept().is_empty());
+        assert!(ctx.refresh_settings().unwrap());
+        assert_eq!(ctx.settings.mode, settings::Mode::Off);
+        fake.after_download = None;
+        std::fs::write(path, beta).unwrap();
+        assert!(ctx.refresh_settings().unwrap());
+        assert!(background_check(&ctx, &fake, &keys).switched.is_some());
+        assert_eq!(ctx.installed(), v("0.8.0"));
+    }
+
+    #[test]
+    fn a_running_service_follows_the_update_table_and_keeps_its_environment() {
+        let root = temp("settings");
+        let mut ctx = context(&root, "0.7.0");
+        ctx.settings.background_disabled = true;
+        let before = ctx.settings.clone();
+        std::fs::create_dir_all(&ctx.config_dir).unwrap();
+        let path = ctx.config_dir.join("config.toml");
+        std::fs::write(&path, "[update]\nmode = 'off'").unwrap();
+        assert!(ctx.refresh_settings().unwrap());
+        assert_eq!(ctx.settings.mode, settings::Mode::Off);
+        assert!(!ctx.refresh_settings().unwrap());
+        for broken in ["[update", "[update]\nmode = 1", "[update]\nchannel = 'bad'"] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(ctx.refresh_settings().is_err());
+            assert_eq!(ctx.settings.mode, settings::Mode::Off);
+        }
+        std::fs::write(&path, "[update]\nmode = 'auto'\nchannel = 'beta'").unwrap();
+        assert!(ctx.refresh_settings().unwrap());
+        assert_eq!(ctx.settings.channel, Channel::Beta);
+        assert!(!ctx.settings.background_checks());
+        std::fs::remove_file(path).unwrap();
+        assert!(ctx.refresh_settings().unwrap());
+        assert_eq!(ctx.settings, before);
     }
 
     #[test]

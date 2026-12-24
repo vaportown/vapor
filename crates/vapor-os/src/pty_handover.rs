@@ -52,9 +52,8 @@ pub fn close_on_exec(fd: i32) -> io::Result<()> {
     }
 }
 
-/// A pipe holding `bytes`, closed for writing, whose read end stays open across `exec`.
-/// Returns the read end. More than the pipe's buffer takes is an error: nobody reads it before
-/// the `exec`. macOS and Linux take 64 KiB.
+/// A private message, closed for writing, whose read end stays open across `exec`.
+/// Returns the read end. Nobody reads it before the `exec`.
 pub fn payload_pipe(bytes: &[u8]) -> io::Result<i32> {
     #[cfg(unix)]
     {
@@ -134,13 +133,13 @@ mod imp {
     }
 
     pub(super) fn read_payload(fd: RawFd, limit: usize) -> io::Result<Vec<u8>> {
-        if !is_fifo(fd) {
+        if !message_descriptor(fd) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the handed descriptor is not a pipe",
             ));
         }
-        // SAFETY: the descriptor names a pipe this process inherited and owns from here.
+        // SAFETY: this process inherited the message descriptor and owns it from here.
         let file = unsafe { File::from_raw_fd(fd) };
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
@@ -153,7 +152,7 @@ mod imp {
         Ok(bytes)
     }
 
-    fn is_fifo(fd: RawFd) -> bool {
+    fn message_descriptor(fd: RawFd) -> bool {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: fstat fills the provided buffer when it succeeds.
         if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -161,7 +160,28 @@ mod imp {
         }
         // SAFETY: fstat succeeded, so the buffer is initialized.
         let mode = unsafe { stat.assume_init() }.st_mode;
-        mode & libc::S_IFMT == libc::S_IFIFO
+        match mode & libc::S_IFMT {
+            libc::S_IFIFO => true,
+            libc::S_IFSOCK => {
+                // SAFETY: fstat identified a socket. Borrow it only for inspection.
+                let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+                let socket = socket2::SockRef::from(&borrowed);
+                socket
+                    .r#type()
+                    .is_ok_and(|kind| kind == socket2::Type::STREAM)
+                    && socket.local_addr().is_ok_and(|addr| addr.is_unnamed())
+                    && match socket.peer_addr() {
+                        Ok(addr) => addr.is_unnamed(),
+                        // Darwin forgets the peer address when the writer closes.
+                        Err(e) => {
+                            cfg!(target_vendor = "apple") && e.raw_os_error() == Some(libc::EINVAL)
+                        }
+                    }
+                    // The sender shuts down writing before passing the stream.
+                    && socket.set_nonblocking(true).is_ok()
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn adopt(master_fd: RawFd, child_pid: u32) -> io::Result<Adopted> {
@@ -359,6 +379,20 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn a_small_pipe_can_give_way_to_a_private_stream() {
+        use std::os::fd::IntoRawFd;
+        let bytes = vec![b'x'; crate::command_output::MAX_REQUEST];
+        let read = crate::command_output::filled_socket(&bytes).unwrap();
+        assert_eq!(
+            read_payload(read.into_raw_fd(), bytes.len()).unwrap(),
+            bytes
+        );
+        let (read, _unfinished) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(read_payload(read.into_raw_fd(), 32).is_err());
+    }
+
+    #[test]
     fn a_message_crosses_the_pipe_once() {
         if !cfg!(unix) {
             assert!(payload_pipe(b"x").is_err());
@@ -372,6 +406,7 @@ mod tests {
         let long = vec![b'x'; 64 * 1024];
         let fd = payload_pipe(&long).unwrap();
         assert_eq!(read_payload(fd, long.len()).unwrap(), long);
+        assert!(payload_pipe(&[0; 64 * 1024 + 1]).is_err());
         assert!(payload_pipe(&[0; 1024 * 1024]).is_err());
     }
 

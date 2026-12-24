@@ -175,6 +175,7 @@ pub(crate) mod tests {
         pub bodies: BTreeMap<String, Vec<u8>>,
         pub requests: Mutex<Vec<String>>,
         pub offline_prefix: Option<String>,
+        pub after_download: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl Fetch for Fake {
@@ -198,7 +199,11 @@ pub(crate) mod tests {
 
         fn download(&self, url: &str, dest: &Path, limit: u64) -> Result<(), UpdateError> {
             let body = self.get(url, limit)?;
-            std::fs::write(dest, body).map_err(|e| UpdateError::Io(e.to_string()))
+            std::fs::write(dest, body).map_err(|e| UpdateError::Io(e.to_string()))?;
+            if let Some(action) = &self.after_download {
+                action();
+            }
+            Ok(())
         }
     }
 

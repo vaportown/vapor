@@ -317,11 +317,9 @@ impl Running {
                     self.command_said(&text);
                 }
             }
-            (Some("system"), _) => {
-                // The model that stands in for another one can be replaced in turn.
-                if self.runs(row.replaced.0.clone()) {
-                    self.aside.model = row.replaced.0;
-                }
+            // The model that stands in for another one can be replaced in turn.
+            (Some("system"), _) if self.runs(row.replaced.0.clone()) => {
+                self.aside.model = row.replaced.0;
             }
             _ => {}
         }

@@ -1508,6 +1508,7 @@ fn uses_tool(row: &Value) -> bool {
 
 struct PublicHistoryTracker {
     turns: HandoffHistory,
+    copied: bool,
     partial: AssistantMessage,
     forms: ClaudeForms,
     id: Option<String>,
@@ -1518,6 +1519,7 @@ impl PublicHistoryTracker {
     fn new(max_turns: usize) -> Self {
         Self {
             turns: HandoffHistory::new(max_turns),
+            copied: false,
             partial: AssistantMessage::default(),
             forms: ClaudeForms::default(),
             id: None,
@@ -1531,6 +1533,16 @@ impl PublicHistoryTracker {
             return;
         }
         let turn = parse_claude_turn(val);
+        // [limit.other-client] Claude copies earlier exchanges into a branch.
+        // Flush its parent's last answer before starting the branch's own history.
+        if turn.is_some() {
+            let copied = val["forkedFrom"]["sessionId"].is_string();
+            if self.copied && !copied {
+                self.end_message();
+                self.turns.begin_branch();
+            }
+            self.copied = copied;
+        }
         let speaks = val["type"] == "assistant";
         if speaks && !same_answer(self.id.as_deref(), val) {
             self.end_message();
@@ -3923,6 +3935,43 @@ mod tests {
             "Wired the parser.\nTests pending."
         );
         assert_eq!(turns[1].text, "Finish testing.");
+    }
+
+    // [limit.other-client] Copied rows give context, but an interrupted branch can
+    // have a request of its own before it has a final answer of its own.
+    #[test]
+    fn a_handoff_recaps_only_answers_from_the_working_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("branch.jsonl");
+        let mut codex = claude_account("codex:next", None);
+        codex.provider = ProviderKind::Codex;
+        let prefix = concat!(
+            r#"{"type":"user","forkedFrom":{"sessionId":"base"},"message":{"content":"Check the first build."}}"#,
+            "\n",
+            r#"{"type":"assistant","forkedFrom":{"sessionId":"base"},"message":{"id":"a","content":"First build passed.","stop_reason":"end_turn"}}"#,
+            "\n",
+        );
+        let branch = concat!(
+            r#"{"type":"user","message":{"content":"Check the next build."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"b","content":"Testing.","stop_reason":"tool_use"}}"#,
+            "\n",
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":"Limit."}}"#,
+            "\n",
+        );
+        fs::write(&path, format!("{prefix}{branch}")).unwrap();
+        let cut = handoff_after(&path, &codex);
+        assert_eq!(cut.active_prompt.as_deref(), Some("Check the next build."));
+        assert_eq!(cut.last_final_answer_index, None);
+        let copy = fs::read_to_string(cut.staged_transcript_path.unwrap()).unwrap();
+        assert!(copy.contains("First build passed.") && copy.contains("Testing."));
+        let answer = r#"{"type":"assistant","message":{"id":"c","content":"Next build passed.","stop_reason":"end_turn"}}"#;
+        fs::write(&path, format!("{prefix}{branch}{answer}\n")).unwrap();
+        let done = handoff_after(&path, &codex);
+        assert_eq!(
+            done.recent_turns[done.last_final_answer_index.unwrap()].text,
+            "Next build passed."
+        );
     }
 
     /// The handoff after a limit in this conversation.

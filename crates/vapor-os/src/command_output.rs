@@ -55,14 +55,39 @@ pub fn capture_with_input(
     }
 }
 
-/// A pipe that holds `bytes` and is closed for writing. Answers with its read end. An error
-/// when they don't fit, because a wait for a reader could last forever.
+/// Largest private request sent before the reader starts.
+pub const MAX_REQUEST: usize = 64 * 1024;
+
+/// Keep the pipe used by earlier releases when the message fits. Under per-user
+/// pipe limits even a new Linux pipe can be smaller than the message.
 #[cfg(unix)]
 pub(crate) fn filled_pipe(bytes: &[u8]) -> io::Result<std::os::fd::OwnedFd> {
     use std::io::Write;
+    if bytes.len() > MAX_REQUEST {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let (read, mut write) = io::pipe()?;
     rustix::fs::fcntl_setfl(&write, rustix::fs::OFlags::NONBLOCK)?;
+    match write.write_all(bytes) {
+        Ok(()) => Ok(read.into()),
+        // Discard both ends, including any prefix written before WouldBlock.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => filled_socket(bytes),
+        Err(e) => Err(e),
+    }
+}
+
+/// No helper process or file. Closing the only writer gives the reader EOF.
+#[cfg(unix)]
+pub(crate) fn filled_socket(bytes: &[u8]) -> io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let (read, mut write) = UnixStream::pair()?;
+    socket2::SockRef::from(&write).set_send_buffer_size(2 * MAX_REQUEST)?;
+    socket2::SockRef::from(&read).set_recv_buffer_size(2 * MAX_REQUEST)?;
+    write.set_nonblocking(true)?;
     write.write_all(bytes)?;
+    // A concurrent fork can hold a copy of the writer until it execs.
+    write.shutdown(std::net::Shutdown::Write)?;
     Ok(read.into())
 }
 
@@ -165,6 +190,9 @@ mod tests {
         assert!(result.status.success());
         assert_eq!(result.stdout, request);
         assert!(child.get_args().next().is_none());
+        let full = vec![b'x'; MAX_REQUEST];
+        let result = capture_with_input(&mut child, &full, full.len(), expired).unwrap();
+        assert_eq!(result.stdout, full);
         let error = capture_with_input(&mut child, request, 1, expired).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }

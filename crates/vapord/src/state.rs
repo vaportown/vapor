@@ -2816,7 +2816,7 @@ impl DaemonState {
         account_id: &AccountId,
     ) -> io::Result<Option<AccountRecord>> {
         use vapor_providers::claude_auth;
-        let (revision, profile) = {
+        let (revision, profile, released) = {
             let ledger = self.inner.ledger.read().await;
             let Some(row) = ledger.get_account(account_id) else {
                 return Ok(None);
@@ -2830,7 +2830,8 @@ impl DaemonState {
                 .then(|| claude_auth::enrolled_profile(row, &self.effective_home_dir()))
                 .flatten()
                 .map(Path::to_path_buf);
-            (ledger.account_revision(account_id), profile)
+            let released = profile.is_some() && vapor_core::ranking::operator_hold(&row.readiness);
+            (ledger.account_revision(account_id), profile, released)
         };
         let native = match profile {
             Some(path) => {
@@ -2853,6 +2854,12 @@ impl DaemonState {
             self.persist().await?;
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+            // [limit.switch] A hold can span a change of payer. Ask for a
+            // reading after the release and keep the login out of automatic
+            // switches until its own meter answers. The command need not wait.
+            if released && stored.readiness == AccountReadiness::Ready && stored.usage.is_none() {
+                let _ = self.probe_local_usage_shared(Duration::ZERO).await;
+            }
         }
         Ok(updated)
     }

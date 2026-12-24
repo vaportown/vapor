@@ -48,7 +48,7 @@ const OTHER_ANSWER: &str = "The daemon answered something else. Run `vapor daemo
 /// Rex has one screen, in a group of its own, and `vapor` goes there from any terminal. The screen
 /// runs in this terminal with `here`, and when Rex or the daemon can't be reached.
 pub(crate) async fn run(here: bool) -> Result<(), String> {
-    let daemon = Daemon::local()?;
+    let mut daemon = Daemon::local()?;
     // After an update the screen starts itself again, and nobody typed `vapor`.
     let typed = !daemon.restarted;
     let place = crate::rex::typed::screen(here || !typed)?;
@@ -75,6 +75,11 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         }
     }
     let release = crate::update_cli::hold_release();
+    if release.is_some() && daemon.start.is_some() {
+        daemon.layout = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
+            .ok()
+            .map(|ctx| ctx.layout);
+    }
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
         restart: std::env::var(RESTARTED).ok(),
@@ -148,6 +153,7 @@ impl Daemon {
             at,
             token: Arc::new(|| crate::client::local_actor_token(Some(INSIDE))),
             start: managed.then(|| Arc::new(crate::daemon::start_for_setup) as Start),
+            layout: None,
             restarted: std::env::var_os(RESTARTED).is_some(),
             reply_within: REPLY_WITHIN,
             line_limit: LINE_LIMIT,
@@ -358,6 +364,8 @@ struct Daemon {
     /// The daemon replaces the person's token at every start.
     token: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     start: Option<Start>,
+    /// Only for an installed screen following the local service.
+    layout: Option<vapor_update::layout::Layout>,
     restarted: bool,
     reply_within: Duration,
     line_limit: u64,
@@ -380,6 +388,7 @@ impl Daemon {
             at: self.at.clone(),
             token: self.token.clone(),
             start: self.start.clone(),
+            layout: self.layout.clone(),
             restarted: self.restarted,
             reply_within: self.reply_within,
             line_limit: self.line_limit,
@@ -582,6 +591,21 @@ impl Daemon {
             status => {
                 return Ended::Lost(format!("The daemon answered with error {status}."));
             }
+        }
+        // The service can restart into a release with the same feed format.
+        // Wait for that service before moving the screen and its draft.
+        if let Some(installed) = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.current_version())
+            && Some(&installed) != Version::parse(env!("CARGO_PKG_VERSION")).as_ref()
+            && tokio::time::timeout(SOON, self.version())
+                .await
+                .ok()
+                .flatten()
+                == Some(installed)
+        {
+            return Ended::OtherFormat;
         }
         self.stream(into, read, looks, body, feed).await
     }

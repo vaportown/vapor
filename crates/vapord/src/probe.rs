@@ -2076,6 +2076,33 @@ fi
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"one"}"#;
         let replacement =
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"two"}"#;
+        // [limit.switch] A released login needs its own fresh reading before an
+        // automatic switch can use it. No screen or second command asks for one.
+        {
+            let spare = DaemonState::new(Default::default(), None, None);
+            let mut login = native.clone();
+            login.usage = custom.usage.clone();
+            spare.upsert_account(login).await.unwrap();
+            spare
+                .hold_account(&native.id, "maintenance".into())
+                .await
+                .unwrap();
+            fs::write(profile.join("status"), original).unwrap();
+            fs::write(profile.join("next"), original).unwrap();
+            let mut events = spare.subscribe();
+            let released = spare.unhold_account(&native.id).await.unwrap().unwrap();
+            assert_eq!(released.readiness, AccountReadiness::Ready);
+            assert!(released.usage.is_none());
+            assert!(spare.has_read_logins(), "no fresh reading requested");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while spare.account(&native.id).await.unwrap().usage.is_none() {
+                    events.recv().await.unwrap();
+                }
+            })
+            .await
+            .expect("the login never got a new reading");
+            fs::remove_file(profile.join("next")).unwrap();
+        }
         // Auth status alone cannot lift a hold. The same profile must also
         // complete a fresh request without switching payer underneath it.
         let mut suspended = native.clone();

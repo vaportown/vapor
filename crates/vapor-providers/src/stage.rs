@@ -565,6 +565,14 @@ impl HandoffHistory {
         !self.open().is_empty()
     }
 
+    /// A branch can continue an unfinished request. Completed exchanges belong
+    /// to its parent and remain available in the staged transcript.
+    pub fn begin_branch(&mut self) {
+        if let Some(end) = self.ended() {
+            self.turns.drain(..=end);
+        }
+    }
+
     fn join(&self, requests: &[usize]) -> Option<String> {
         let texts: Vec<_> = (requests.iter())
             .map(|i| self.turns[*i].0.text.as_str())
