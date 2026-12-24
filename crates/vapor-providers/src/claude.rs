@@ -1051,6 +1051,8 @@ pub(crate) struct BackgroundTracker {
     asked: std::collections::HashMap<String, BackgroundWorkKind>,
     started: Vec<BackgroundWork>,
     ended: std::collections::HashSet<String>,
+    /// Agents that their login refused, until the conversation gets an answer again.
+    refused: Vec<String>,
 }
 
 impl BackgroundTracker {
@@ -1062,6 +1064,14 @@ impl BackgroundTracker {
                 }
             }
             return;
+        }
+        // The model that gave this answer has seen the notices before it, and decided.
+        if record["type"] == "assistant"
+            && main_record(record)
+            && record["isApiErrorMessage"] != true
+            && record["message"]["model"] != "<synthetic>"
+        {
+            self.refused.clear();
         }
         let (note, result) = (&record["attachment"], &record["toolUseResult"]);
         // Some work ends without a notice of its own: the agent stopped it, or the client
@@ -1163,8 +1173,15 @@ impl BackgroundTracker {
                     // A client that opens a conversation again names all the shells that ended
                     // with the earlier one in a single notice.
                     let ids = note.split("<status>").next().unwrap_or_default();
+                    let refused = field("status") == Some("failed")
+                        && field("summary").is_some_and(login_refused);
                     for id in ids.split("<task-id>").skip(1) {
-                        self.end(id.split('<').next().unwrap_or_default().trim());
+                        let id = id.split('<').next().unwrap_or_default().trim();
+                        self.end(id);
+                        self.refused.retain(|agent| agent != id);
+                        if refused {
+                            self.refused.push(id.to_owned());
+                        }
                     }
                 }
             }
@@ -1173,6 +1190,7 @@ impl BackgroundTracker {
 
     fn start(&mut self, work: BackgroundWork) {
         if !self.ended.contains(&work.id) && self.started.iter().all(|w| w.id != work.id) {
+            self.refused.retain(|agent| *agent != work.id);
             self.started.push(work);
         }
     }
@@ -1191,6 +1209,69 @@ impl BackgroundTracker {
     pub(crate) fn running(&self) -> &[BackgroundWork] {
         &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]
     }
+
+    /// The newest agents that the login refused, oldest first.
+    fn refused(&self) -> &[String] {
+        &self.refused[self.refused.len().saturating_sub(MAX_BACKGROUND)..]
+    }
+
+    /// What a client of another provider is told about the work that ended with this one. It has
+    /// neither the work nor the tools to resume it. The words of a task stay in the transcript,
+    /// because a typed line counts as the person's.
+    fn note_elsewhere(&self, transcript: Option<&str>) -> Option<String> {
+        let ids = (self.running().iter().map(|work| &work.id))
+            .chain(self.refused())
+            .filter(|id| is_safe_work_token(id))
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>();
+        let read = transcript
+            .map(vapor_core::typed_input::quote_path)
+            .map(|path| format!("Find each task by its ID in {path}. "))
+            .unwrap_or_default();
+        (!ids.is_empty()).then(|| {
+            format!(
+                "Claude Code's background work ended unfinished, and this client can't resume it: {}. {read}Check what it finished, and do the rest here.",
+                ids.join(", ")
+            )
+        })
+    }
+
+    /// What the next Claude Code is told about the work that ended with this one. Claude Code
+    /// tells the model to wait with a refused agent until the reset, which the next login doesn't
+    /// need.
+    fn note(&self) -> Option<String> {
+        let refused = self
+            .refused()
+            .iter()
+            .filter(|id| is_safe_work_token(id))
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>();
+        let refused = (!refused.is_empty()).then(|| {
+            format!(
+                "The previous login refused these background agents: {}. This login accepts requests, so continue each with SendMessage, where available, instead of waiting for a reset.",
+                refused.join(", ")
+            )
+        });
+        let notes: Vec<_> = background_note(self.running())
+            .into_iter()
+            .chain(refused)
+            .collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+}
+
+/// Whether the notice of a failed agent says that its login was refused. It ends with the kind
+/// that Claude Code also gives a failed request of the conversation itself.
+fn login_refused(summary: &str) -> bool {
+    summary
+        .rsplit_once("(error type ")
+        .is_some_and(|(_, rest)| {
+            let kind = rest.split([',', ')']).next().unwrap_or_default();
+            matches!(
+                kind,
+                "rate_limit" | "authentication_failed" | "oauth_org_not_allowed"
+            )
+        })
 }
 
 fn has_ended(status: Option<&str>) -> bool {
@@ -1865,7 +1946,7 @@ impl ProviderAdapter for ClaudeAdapter {
 struct ScannedTranscript {
     history: HandoffHistory,
     pending_question: bool,
-    background: Option<String>,
+    background: BackgroundTracker,
 }
 
 /// Streams a Claude JSONL transcript once: strips base64 media payloads before JSON
@@ -1937,7 +2018,6 @@ fn scan_and_stage_transcript(
                     .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
             }
             let (history, pending_question) = history.finish();
-            let background = background_note(background.running());
             Ok(ScannedTranscript {
                 history,
                 pending_question,
@@ -2010,8 +2090,13 @@ impl ClaudeAdapter {
                 if scanned.pending_question {
                     source.action = HandoffAction::Recap;
                 }
-                background = scanned.background;
                 staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
+                background = match target_account.provider {
+                    ProviderKind::Claude => scanned.background.note(),
+                    ProviderKind::Codex | ProviderKind::Antigravity => {
+                        (scanned.background).note_elsewhere(staged_transcript_path.as_deref())
+                    }
+                };
             } else {
                 background = Some(source.unread(&mut history));
             }
@@ -2224,6 +2309,121 @@ mod tests {
         assert!(!note.contains("c3d4"), "{note}");
         assert_eq!(background_note(&[]), None);
         assert!(interrupted_background("").is_empty());
+    }
+
+    #[test]
+    fn agents_that_the_login_refused_are_named_until_the_conversation_is_answered() {
+        // Regression: an agent that met the limit counts as failed, so the next client heard
+        // only Claude Code's own advice, to wait with it until the limit resets.
+        let notice = |status: &str, summary: &str| {
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": format!(
+                "<task-notification>\n<task-id>a1b2</task-id>\n<status>{status}</status>\n\
+                 <summary>{summary}</summary>\n</task-notification>"
+            )}})
+        };
+        let ended = "Agent \"Sort\" failed: Agent terminated early due to an API error: ";
+        let at_limit = notice(
+            "failed",
+            &format!(
+                "{ended}You've hit your weekly limit (error type rate_limit, HTTP 429, model sent to the API: m)"
+            ),
+        );
+        let refusal = serde_json::json!({"type": "assistant", "isApiErrorMessage": true,
+            "error": "rate_limit", "message": {"role": "assistant", "model": "<synthetic>",
+            "content": [{"type": "text", "text": "You've hit your weekly limit"}]}});
+        let answer = serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+            "model": "m", "content": [{"type": "text", "text": "I start it again later."}]}});
+        let told = |rows: &[&Value]| {
+            let mut work = BackgroundTracker::default();
+            for row in rows {
+                work.observe(row);
+            }
+            work.note()
+        };
+
+        // The client writes the notice twice, when it queues it and when it delivers it.
+        let note = told(&[&at_limit, &at_limit, &refusal]).unwrap();
+        assert_eq!(note.matches("`a1b2`").count(), 1, "{note}");
+        assert!(note.contains("SendMessage"), "{note}");
+
+        // The model that answered has decided about it. A later move doesn't start it again.
+        assert_eq!(told(&[&at_limit, &answer, &refusal]), None);
+        // It ended well in the end, or it failed for a reason that another login shares.
+        let finished = notice("completed", "Agent \"Sort\" finished");
+        assert_eq!(told(&[&at_limit, &finished, &refusal]), None);
+        let too_long = format!("{ended}Prompt is too long (error type invalid_request, HTTP 400)");
+        assert_eq!(told(&[&notice("failed", &too_long), &refusal]), None);
+        // Someone woke it up, so it is work that was running.
+        let resumed =
+            serde_json::json!({"type": "user", "toolUseResult": {"resumedAgentId": "a1b2"}});
+        let note = told(&[&at_limit, &resumed, &refusal]).unwrap();
+        assert!(note.contains("Background agents: `a1b2`."), "{note}");
+        assert!(!note.contains("refused"), "{note}");
+    }
+
+    #[test]
+    fn another_client_reads_where_the_unfinished_background_work_is_described() {
+        // Regression: Codex and Antigravity were told to resume Claude Code's agents with
+        // SendMessage. They have neither those agents nor that tool.
+        let dir = test_dir();
+        let (profile, handoffs) = (dir.join("src-claude"), dir.join("handoffs"));
+        let cwd = "/Users/dev/src/vapor";
+        let project = profile.join("projects").join(slug_for_cwd(cwd));
+        fs::create_dir_all(&project).unwrap();
+        let rows = [
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "Plan the week"}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Agent", "input": {"description": "Sort the menu", "prompt": "Sort it by day"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "sleep 60", "run_in_background": true}}]}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "launched"}]},
+                "toolUseResult": {"status": "async_launched", "agentId": "a1b2", "description": "Sort the menu", "prompt": "Sort it by day"}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "running"}]},
+                "toolUseResult": {"backgroundTaskId": "bash_9"}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content":
+                "<task-notification>\n<task-id>a1b2</task-id>\n<status>failed</status>\n<summary>Agent \"Sort the menu\" failed: You've hit your weekly limit (error type rate_limit, HTTP 429)</summary>\n</task-notification>"}}),
+        ]
+        .map(|row| row.to_string() + "\n")
+        .concat();
+        fs::write(
+            project.join("550e8400-e29b-41d4-a716-446655440099.jsonl"),
+            rows,
+        )
+        .unwrap();
+        let source = claude_account("claude:src", Some(&profile));
+        let handoff = |provider, id: &str| {
+            let target = AccountRecord {
+                provider,
+                ..claude_account(id, None)
+            };
+            let session = SessionId("sess-away".to_string());
+            ClaudeAdapter::new()
+                .build_handoff(&session, cwd, &source, &target, "limit", &handoffs)
+                .unwrap()
+        };
+
+        for (provider, id) in [
+            (ProviderKind::Codex, "codex:b"),
+            (ProviderKind::Antigravity, "antigravity:b"),
+        ] {
+            let bundle = handoff(provider, id);
+            let note = bundle.background_note.unwrap();
+            assert!(!note.contains("SendMessage"), "{note}");
+            assert!(
+                note.contains("`a1b2`") && note.contains("`bash_9`"),
+                "{note}"
+            );
+            // The file that the note names has the whole task. The typed line has none of it.
+            let staged = bundle.staged_transcript_path.unwrap();
+            assert!(note.contains(&staged), "{note}");
+            let task = fs::read_to_string(&staged).unwrap();
+            assert!(
+                (task.lines()).any(|row| row.contains("a1b2") && row.contains("Sort it by day"))
+            );
+            let typed = bundle.continuation_prompt;
+            assert!(!typed.contains("menu") && !note.contains("menu"), "{typed}");
+        }
+        let note = handoff(ProviderKind::Claude, "claude:b").background_note;
+        assert!(note.is_some_and(|note| note.contains("continue each with SendMessage")));
     }
 
     #[test]
