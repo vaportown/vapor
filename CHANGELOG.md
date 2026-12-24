@@ -2,6 +2,13 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.4 (prerelease)
+
+24 December 2026. Vapor 0.7.85 stays the latest release.
+
+- OpenRouter can send the charge in a separate message after the answer ends. Vapor accepts that receipt for OpenCode sessions and optional paid summaries. A missing receipt leaves the charge pending.
+- If a sandbox blocks a side chat reply before it leaves your session, Vapor says the reply was not sent and tells you when you can retry. If the service times out, it may have queued the reply.
+
 ## 0.8.3 (prerelease)
 
 24 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.3 only when you ask for this version. After the update, an open screen and most resting sessions of 0.8.0, 0.8.1, and 0.8.2 change to it by themselves. One where Claude Code suggests your next message can stay in its version.

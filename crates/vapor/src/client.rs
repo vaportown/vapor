@@ -1619,12 +1619,9 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or("Connect to vapord to reach its /v2 routes.")?;
-        let response =
-            http_request_async_with_auth(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
-                .await
-                .map_err(|err| {
-                    format!("Could not reach vapord: {err}. Start it with `vapor daemon start`.")
-                })?;
+        let response = dispatch_http(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
+            .await
+            .map_err(RequestFailure::service_message)?;
         Ok((response.status, response.body))
     }
 
@@ -2790,6 +2787,18 @@ impl RequestFailure {
         matches!(self, Self::Connect(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
     }
 
+    fn service_message(self) -> String {
+        // A denied connect sent no bytes. After a timeout the host may have
+        // queued the message already, so don't suggest sending it again.
+        match self {
+            denied if denied.is_denied() => "A sandbox or local rule blocked the connection to Vapor. The request was not sent. Ask for permission to connect to the local service for this command. Retry only if allowed.".into(),
+            Self::Connect(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                format!("Vapor refused the connection ({e}). Start the service with `vapor daemon start`.")
+            }
+            other => other.message(),
+        }
+    }
+
     fn message(self) -> String {
         match self {
             denied if denied.is_denied() => {
@@ -3164,6 +3173,19 @@ mod tests {
     use vapor_proto::{
         AccountId, AccountReadiness, HostId, ModelTier, ProviderKind, SessionId, SwapEpoch,
     };
+
+    #[test]
+    fn a_blocked_connection_can_retry_with_permission_but_a_lost_reply_cannot() {
+        let blocked = RequestFailure::Connect(std::io::ErrorKind::PermissionDenied.into());
+        let advice = blocked.service_message();
+        assert!(advice.contains("not sent"));
+        assert!(advice.contains("permission"));
+        assert!(!advice.contains("daemon start"));
+        let lost = RequestFailure::Other("HTTP request timed out".into());
+        assert_eq!(lost.service_message(), "HTTP request timed out");
+        let stopped = RequestFailure::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(stopped.service_message().contains("daemon start"));
+    }
 
     #[cfg(unix)]
     #[test]
