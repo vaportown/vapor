@@ -1163,6 +1163,7 @@ class Client:
         self.until = time.time() + secs if secs is not None else None
 
     def start(self, prompt):
+        plans = read(f"{X}/plan.json", {})  # Before the note, because a journey that sees the note may write the next plan at once.
         note("prompt", prompt=prompt, conversation=self.id)
         self.first = self.first or prompt
         self.said.append(("user", prompt))
@@ -1174,7 +1175,6 @@ class Client:
         if full:  # A refusal needs its way from the server, too.
             self.steps = [["work", 0.4], ["refused", *max(full)]]
             return self.next()
-        plans = read(f"{X}/plan.json", {})
         self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
         self.next()
 

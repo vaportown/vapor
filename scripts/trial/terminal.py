@@ -385,7 +385,7 @@ class Recording:
     def __init__(self, path):
         self.path, self.at, self.held = path, 0, b""
         self.screen = Screen()
-        # When a whole frame last changed the text, in nanoseconds of the clock that all parts share. The signs of sessions that work move
+        # When the text or the size last changed, in nanoseconds of the clock that all parts share. The signs of sessions that work move
         # all the time, and they don't count.
         self.changed = 0
         self.over = None  # how the program ended
@@ -415,6 +415,7 @@ class Recording:
         screen = self.screen
         if kind == b"r":
             screen.size(*struct.unpack("HHHH", data))
+            self.changed = ns  # Everything is drawn again in a moment. A tap before that would go to a half-drawn screen.
         elif kind == b"i":
             # What the terminal answered to the questions about its colors.
             for code, *rgb in re.findall(rb"\x1b\](1[01]);rgb:(\w+)/(\w+)/(\w+)", data):
