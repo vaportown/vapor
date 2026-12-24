@@ -9,7 +9,7 @@ use crate::client::VaporClient;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vapor_core::ranking::timed_hold;
+use vapor_core::ranking::{only_by_name, timed_hold};
 use vapor_os::private_file;
 use vapor_proto::home::Client;
 use vapor_proto::{
@@ -310,9 +310,10 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
     rows
 }
 
-/// The separate login whose folder the person's shell names, as in
-/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`. No session goes there by itself, and the
-/// person just said so. Among the others Vapor picks, whatever the shell names.
+/// The login whose folder the person's shell names, as in
+/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`, if no session goes there by itself: a separate
+/// one, or one that can be billed per token. Among the others Vapor picks, whatever the shell
+/// names.
 pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Option<AccountId> {
     let (client, folder) = match client {
         Client::Claude => (ProviderKind::Claude, claude_auth::inherited_profile()?),
@@ -325,11 +326,12 @@ pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Optio
     };
     let home = vapor_os::paths::local_client_home()?;
     let logins = rows(vapor.snapshot().await.ok()?, client, &home);
-    let is_named = |login: &AccountRecord| {
-        let own = sharing::folder(login, &home).filter(|_| login.is_separate());
+    let is_named = |login: &&AccountRecord| {
+        let own = sharing::folder(login, &home);
+        let own = own.filter(|_| login.is_separate() || only_by_name(login, &logins));
         own.is_some_and(|own| claude_auth::same_folder(&own, &folder))
     };
-    logins.into_iter().find(is_named).map(|login| login.id)
+    logins.iter().find(is_named).map(|login| login.id.clone())
 }
 
 /// The address a saved login belongs to, as far as Vapor knows without asking the client.

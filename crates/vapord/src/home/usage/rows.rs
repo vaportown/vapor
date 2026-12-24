@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use vapor_core::codes::codes;
 use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, for_new_work, leaves_reserve, lifts_at,
-    operator_hold, rank_key, reserve_holders,
+    only_by_name, operator_hold, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
 use vapor_proto::home::{
@@ -153,7 +153,7 @@ impl Facts {
                     .get(crate::claude_login::FACET)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
                 uses: self.uses.get(&row.id).cloned(),
-                by_name: false,
+                by_name: row.readiness == AccountReadiness::Ready && only_by_name(row, &self.rows),
                 changed: self.changed.get(&row.id).cloned(),
                 week: curves::week(&meter, now),
                 day: curves::day(&meter, now),

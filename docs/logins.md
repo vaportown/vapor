@@ -39,6 +39,8 @@ CLAUDE_CONFIG_DIR=~/.claude-work vapor claude
 
 The session runs in the terminal where you type the command. For Codex, set `CODEX_HOME`. `vapor harness ls` shows the folder of each login and marks a separate one.
 
+Both ways also start a session on a login that shows no limits. Each token can cost money there, so Vapor starts none by itself while another login of its client is signed in. Unlike a session on a separate login, this one can move to another login at a limit.
+
 ## What the logins share
 
 | Client | Shared | Stays with each login |

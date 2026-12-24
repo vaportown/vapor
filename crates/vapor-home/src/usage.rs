@@ -496,6 +496,11 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         age => format!("{age} ago"),
     };
     let mut facts: Vec<(&str, String)> = Vec::new();
+    if login.by_name {
+        let says = "each token can cost money, because this login shows no limits. No session \
+                    starts or moves here by itself.";
+        facts.push(("Cost", says.into()));
+    }
     let others = login.windows.iter().skip(limit(login).is_some().into());
     for window in others.filter(|window| !(has_curve && window.name == FIVE_HOURS)) {
         let resets = window.resets.map(|at| format!(", resets {}", when(at)));
@@ -646,13 +651,17 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         LoginState::OnHold { .. } => Act::Do(LoginAct::Resume),
         LoginState::Parked => Act::Do(LoginAct::MakeActive),
         LoginState::Empty if login.to_claim > 0 => Act::Show(Step::Claim),
+        _ if login.by_name => Act::Start,
         _ if unsure || login.trouble.is_some() => Act::Do(LoginAct::ReadAgain),
         LoginState::Ready if separate => Act::Start,
         _ => Act::Show(Step::Hold),
     };
     let rest = [
         // Vapor starts none here by itself.
-        (separate && login.state == LoginState::Ready, Act::Start),
+        (
+            login.by_name || separate && login.state == LoginState::Ready,
+            Act::Start,
+        ),
         (!held && !signed_out, Act::Show(Step::Hold)),
         (true, Act::Do(LoginAct::ReadAgain)),
         (login.to_claim > 0 && !signed_out, Act::Show(Step::Claim)),
