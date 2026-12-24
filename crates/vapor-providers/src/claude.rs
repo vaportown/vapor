@@ -3972,6 +3972,19 @@ mod tests {
             done.recent_turns[done.last_final_answer_index.unwrap()].text,
             "Next build passed."
         );
+        let request = r#"{"type":"user","forkedFrom":{"sessionId":"base"},"message":{"content":"Continue the build."}}"#;
+        let stop = r#"{"type":"user","forkedFrom":{"sessionId":"base"},"message":{"content":"[Request interrupted by user]"}}"#;
+        let resume = serde_json::json!({"type":"user","message":{"content":crate::interrupted::CONTINUE_PROMPT}});
+        let limit =
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":"Limit."}}"#;
+        fs::write(
+            &path,
+            format!("{prefix}{request}\n{stop}\n{resume}\n{limit}\n"),
+        )
+        .unwrap();
+        let cut = handoff_after(&path, &codex);
+        assert_eq!(cut.active_prompt.as_deref(), Some("Continue the build."));
+        assert_eq!(cut.last_final_answer_index, None);
     }
 
     /// The handoff after a limit in this conversation.

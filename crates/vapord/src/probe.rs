@@ -152,19 +152,32 @@ impl Trouble {
 /// Who each Claude login's last reading is for. Without this, the limits of one account pass
 /// to the next one that signs in there. `pool.json` has it beside the readings.
 #[derive(Default)]
-pub(crate) struct Payers(Mutex<BTreeMap<AccountId, String>>);
+pub(crate) struct Payers {
+    last: Mutex<BTreeMap<AccountId, String>>,
+    released: Mutex<BTreeSet<AccountId>>,
+}
 
 impl Payers {
     const KEY: &str = "usage_payers";
+    const RELEASED: &str = "usage_needs_request";
 
     fn known(&self) -> vapor_store::locks::MutexGuard<'_, BTreeMap<AccountId, String>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn released(&self) -> vapor_store::locks::MutexGuard<'_, BTreeSet<AccountId>> {
+        self.released.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn require_fresh(&self, id: &AccountId) {
+        self.released().insert(id.clone());
     }
 
     /// Whether another account than before is known to have signed in.
     pub(crate) fn note(&self, id: &AccountId, payer: Option<String>) -> bool {
         let last = self.known().remove(id);
         let Some(payer) = payer else { return false };
+        self.released().remove(id);
         let switched = last.is_some_and(|last| last != payer);
         self.known().insert(id.clone(), payer);
         switched
@@ -176,6 +189,11 @@ impl Payers {
         {
             *self.known() = saved;
         }
+        if let Some(saved) = pool.metadata.get(Self::RELEASED)
+            && let Ok(saved) = serde_json::from_str(saved)
+        {
+            *self.released() = saved;
+        }
     }
 
     pub(crate) fn save(&self, pool: &mut PoolSnapshot) {
@@ -184,6 +202,15 @@ impl Payers {
         if !known.is_empty() {
             let known = serde_json::json!(*known).to_string();
             pool.metadata.insert(Self::KEY.into(), known);
+        }
+        let mut released = self.released();
+        released.retain(|id| pool.accounts.iter().any(|row| row.id == *id));
+        pool.metadata.remove(Self::RELEASED);
+        if !released.is_empty() {
+            pool.metadata.insert(
+                Self::RELEASED.into(),
+                serde_json::json!(*released).to_string(),
+            );
         }
     }
 }
@@ -312,6 +339,7 @@ pub(crate) async fn probe_observations(
         let trouble = Arc::clone(&trouble);
         let id = account.id.clone();
         let last_payer = payers.and_then(|payers| payers.known().get(&id).cloned());
+        let released = payers.is_some_and(|payers| payers.released().contains(&id));
         let failed = move |why: &str| {
             let mut trouble = trouble.lock().unwrap_or_else(|e| e.into_inner());
             trouble.insert(id.clone(), why.to_owned());
@@ -382,13 +410,19 @@ pub(crate) async fn probe_observations(
                     same_payer = signed_in.is_some() && signed_in == last_payer;
                     // The legacy file names no payer. For a client we can ask, use it only
                     // while the account that supplied the previous meter is still signed in.
-                    if !same_payer && (scope.is_some() || default_claude || last_payer.is_some()) {
+                    if released
+                        || (!same_payer
+                            && (scope.is_some() || default_claude || last_payer.is_some()))
+                    {
                         fallback = None;
                     }
                     if !discard && profile.is_none_or(Path::is_dir) {
                         let reading = match &before {
                             Some(status) if signed_in.is_some() => {
-                                read_claude(&bin, &folder, &account, status, now_secs, until).await
+                                read_claude(
+                                    &bin, &folder, &account, status, now_secs, until, released,
+                                )
+                                .await
                             }
                             // Someone else could sign in while the client answers.
                             _ => Err(NOT_SAID.to_owned()),
@@ -600,10 +634,11 @@ async fn read_claude(
     status: &Value,
     now_secs: u64,
     until: Instant,
+    released: bool,
 ) -> Result<ClaudeUsageReport, String> {
     // A cached meter may predate the hold. Require a successful request
     // from this profile, with the same payer before and after it.
-    if vapor_providers::interrupted::account_held(account) {
+    if released || vapor_providers::interrupted::account_held(account) {
         let answer = probe_claude_usage_native(bin, account.config_dir.as_deref(), now_secs);
         return timeout_at(until, answer)
             .await
@@ -3897,6 +3932,7 @@ exit 3
         let logins = [
             ("recent", NOW - 60, None, NOW - 200, [us(), us()]),
             ("held", NOW - 60, None, NOW - 7 * 3_600, [us(), us()]),
+            ("released", NOW - 60, None, 0, [us(), us()]),
             ("late", NOW - 400, None, NOW - 400, [us(), us()]),
             ("slow", NOW - 400, Some(NOW + 2), NOW - 400, [us(), us()]),
             ("behind", NOW - 60, None, NOW - 30, [us(), us()]),
@@ -3933,9 +3969,24 @@ exit 3
                 if *name == "held" {
                     row.readiness = vapor_core::ranking::hold_readiness("later".into(), None);
                 }
+                if *name == "released" {
+                    row.usage = None;
+                }
                 row
             })
             .collect();
+        let payers = Payers::default();
+        payers.require_fresh(&AccountId("released".into()));
+        // The service can restart between releasing the login and reading it.
+        let mut pool = PoolSnapshot {
+            generated_at_secs: NOW,
+            accounts: accounts.clone(),
+            leases: vec![],
+            metadata: Default::default(),
+        };
+        payers.save(&mut pool);
+        let payers = Payers::default();
+        payers.restore(&pool);
         let pass = probe_observations(
             &accounts,
             dir.path(),
@@ -3945,6 +3996,7 @@ exit 3
             "missing-codex",
             ProbeScope {
                 collect_identity: true,
+                payers: Some(&payers),
                 ..Default::default()
             },
         )
@@ -3975,6 +4027,7 @@ exit 3
             [
                 ("recent", false, Some(60), None),
                 ("held", false, Some(60), None),
+                ("released", true, None, offline),
                 ("late", true, None, offline),
                 ("slow", true, Some(0), None),
                 ("behind", true, None, offline),

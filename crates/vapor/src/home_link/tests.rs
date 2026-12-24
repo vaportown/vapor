@@ -499,6 +499,33 @@ fn an_installed_screen_follows_a_new_service_even_when_the_feed_format_matches()
 }
 
 #[test]
+fn a_quiet_feed_retries_a_failed_service_check_even_before_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = vapor_update::layout::Layout {
+        data_dir: dir.path().into(),
+        bin_dir: dir.path().join("bin"),
+    };
+    vapor_os::update::symlink(&layout.versions_dir().join("9.9.9"), &layout.current_link())
+        .unwrap();
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.layout = Some(layout);
+    daemon.restarted = true;
+    daemon.listen(into);
+    let (mut screen, ..) = accept(&listener);
+    answer(&mut screen, 200, "");
+    let (mut busy, ..) = accept(&listener);
+    answer(&mut busy, 503, "");
+    drop(busy);
+    let (mut service, request, _) = accept(&listener);
+    assert!(request.starts_with("GET /v1/health "));
+    answer(&mut service, 200, r#"{"status":"ok","version":"9.9.9"}"#);
+    drop(service);
+    assert_eq!(next(&from), FromDaemon::Restart);
+}
+
+#[test]
 fn the_installed_release_takes_the_screen_over_once_after_an_update_and_after_the_way_back() {
     let versions = ["0.8.0", "0.8.1", "0.8.2"].map(|version| Version::parse(version).unwrap());
     let [old, new, _] = &versions;

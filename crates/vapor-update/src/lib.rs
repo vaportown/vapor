@@ -203,6 +203,11 @@ impl Context {
     }
 
     fn confirm_auto(&self) -> Result<(), UpdateError> {
+        if self.installed() != self.running {
+            return Err(UpdateError::Io(
+                "Vapor changed during the update check".into(),
+            ));
+        }
         if !self.settings.background_checks()
             || self.settings.mode != settings::Mode::Auto
             || Settings::preferences(&self.config_dir, self.method).ok()
@@ -255,6 +260,13 @@ pub struct Updater<'a> {
     pub ctx: &'a Context,
     pub fetch: &'a dyn Fetch,
     pub keys: &'a [&'a str],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rollback {
+    Manual,
+    Withdrawn,
+    Automatic,
 }
 
 impl Updater<'_> {
@@ -367,11 +379,6 @@ impl Updater<'_> {
         let _lock = Lock::take(&layout.data_dir)?;
         self.newer_than_installed(&version)?;
         // A rollback can finish while a daemon with cached auto mode waits for the lock.
-        if background && self.ctx.installed() != self.ctx.running {
-            return Err(UpdateError::Io(
-                "Vapor changed during the update check".into(),
-            ));
-        }
         if background {
             self.ctx.confirm_auto()?;
         }
@@ -410,7 +417,7 @@ impl Updater<'_> {
 
     /// A withdrawal leaves automatic updates on so the next fix can install.
     pub fn rollback(&self, blocked: &[Version]) -> Result<(Version, Version), UpdateError> {
-        self.switch_back(blocked, false)
+        self.switch_back(blocked, Rollback::Withdrawn)
             .map(|(from, to, _)| (from, to))
     }
 
@@ -419,13 +426,13 @@ impl Updater<'_> {
         &self,
         blocked: &[Version],
     ) -> Result<(Version, Version, bool), UpdateError> {
-        self.switch_back(blocked, true)
+        self.switch_back(blocked, Rollback::Manual)
     }
 
     fn switch_back(
         &self,
         blocked: &[Version],
-        manual: bool,
+        cause: Rollback,
     ) -> Result<(Version, Version, bool), UpdateError> {
         if self.ctx.plain {
             return Err(UpdateError::PlainLayout(self.ctx.layout.bin_dir.clone()));
@@ -433,6 +440,7 @@ impl Updater<'_> {
         let layout = &self.ctx.layout;
         let _lock = Lock::take(&layout.data_dir)?;
         let from = self.ctx.installed();
+        let manual = cause == Rollback::Manual;
         if !manual && !blocked.contains(&from) {
             return Err(UpdateError::Io(format!(
                 "Vapor {from} has not been withdrawn"
@@ -444,6 +452,9 @@ impl Updater<'_> {
                 "no release older than {from} that is not blocked is kept to roll back to"
             ))
         })?;
+        if cause == Rollback::Automatic {
+            self.ctx.confirm_auto()?;
+        }
         let pause = if manual {
             self.ctx.pause_updates(&from, &to.version).ok()
         } else {
@@ -596,11 +607,10 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
                     }
                 }
             }
-            Decision::RollBack if auto && !ctx.plain => match ctx
-                .confirm_auto()
-                .and_then(|()| updater.rollback(&checked.blocked))
+            Decision::RollBack if auto && !ctx.plain => match updater
+                .switch_back(&checked.blocked, Rollback::Automatic)
             {
-                Ok((from, to)) => {
+                Ok((from, to, _)) => {
                     state.installed = Some(to.to_string());
                     state.last_result = Some(format!("rolled back from withdrawn {from} to {to}"));
                     let line = format!("Vapor {from} was withdrawn; rolled back to {to}");
@@ -904,6 +914,14 @@ mod tests {
         updater.install(&manifest, &[]).unwrap();
         rollback::resume(&new.layout, &new.config_dir, &new.state_dir, &new.running);
         assert!(!std::fs::read_to_string(&config).unwrap().contains("notify"));
+        // The service can wait behind a manual install or a change of channel.
+        let blocked = [v("0.8.0")];
+        assert!(updater.switch_back(&blocked, Rollback::Automatic).is_err());
+        let before = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "[update]\nmode = 'off'\n").unwrap();
+        assert!(waiting.switch_back(&blocked, Rollback::Automatic).is_err());
+        assert_eq!(new.installed(), v("0.8.0"));
+        std::fs::write(&config, before).unwrap();
         // A withdrawal skips blocked releases and leaves the next fix eligible.
         assert_eq!(updater.rollback(&[v("0.8.0")]).unwrap().1, v("0.7.9"));
         let text = std::fs::read_to_string(config).unwrap();

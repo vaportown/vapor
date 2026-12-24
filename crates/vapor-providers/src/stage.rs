@@ -568,7 +568,9 @@ impl HandoffHistory {
     /// A branch can continue an unfinished request. Completed exchanges belong
     /// to its parent and remain available in the staged transcript.
     pub fn begin_branch(&mut self) {
-        if let Some(end) = self.ended() {
+        // The first row here can be Vapor's continuation. It reopens the
+        // interrupted request by removing the stop marker in push().
+        if let Some(end) = self.newest(&[Kind::Answer, Kind::Done]) {
             self.turns.drain(..=end);
         }
     }

@@ -405,6 +405,8 @@ enum Ended {
     Closed,
     /// The daemon has no feed that this program can read.
     OtherFormat,
+    /// The installed release and the service agree on a replacement.
+    Installed,
     NotRunning,
     /// The next try may work.
     Lost(String),
@@ -510,11 +512,13 @@ impl Daemon {
             }
             let (words, stuck) = match ended {
                 Ended::Closed => return,
-                Ended::OtherFormat if read_before || !self.restarted => {
+                Ended::OtherFormat if !read_before && self.restarted => {
+                    (OTHER_VERSION.into(), true)
+                }
+                Ended::OtherFormat | Ended::Installed => {
                     let _ = into.send(FromDaemon::Restart);
                     return;
                 }
-                Ended::OtherFormat => (OTHER_VERSION.into(), true),
                 Ended::NotRunning => {
                     // Once, so that a person who stops the daemon keeps it stopped.
                     let start = self.start.as_ref().filter(|_| !started);
@@ -599,13 +603,38 @@ impl Daemon {
             .as_ref()
             .and_then(|layout| layout.current_version())
             && Some(&installed) != Version::parse(env!("CARGO_PKG_VERSION")).as_ref()
-            && tokio::time::timeout(SOON, self.version())
-                .await
-                .ok()
-                .flatten()
-                == Some(installed)
         {
-            return Ended::OtherFormat;
+            let service = || async {
+                tokio::time::timeout(SOON, self.version())
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            match service().await {
+                Some(version) if version == installed => return Ended::Installed,
+                Some(_) => {}
+                None => {
+                    // Keep the screen usable while a busy service starts. The
+                    // feed can stay quiet forever after its first snapshot.
+                    let retry = async {
+                        let mut wait = FIRST_WAIT;
+                        loop {
+                            tokio::time::sleep(wait).await;
+                            if let Some(version) = service().await {
+                                if version == installed {
+                                    return Ended::Installed;
+                                }
+                                return std::future::pending().await;
+                            }
+                            wait = next_wait(wait);
+                        }
+                    };
+                    return tokio::select! {
+                        ended = retry => ended,
+                        ended = self.stream(into, read, looks, body, feed) => ended,
+                    };
+                }
+            }
         }
         self.stream(into, read, looks, body, feed).await
     }

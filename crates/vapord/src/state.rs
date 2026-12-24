@@ -2826,17 +2826,26 @@ impl DaemonState {
             if held && !vapor_core::ranking::timed_hold(&row.readiness) {
                 return Ok(Some(row.clone()));
             }
-            let profile = (!held && crate::trail::local_enrollment(row, self.host_id()))
-                .then(|| claude_auth::enrolled_profile(row, &self.effective_home_dir()))
-                .flatten()
-                .map(Path::to_path_buf);
+            let home = self.effective_home_dir();
+            let profile = if held || !crate::trail::local_enrollment(row, self.host_id()) {
+                None
+            } else if let Some(path) = claude_auth::enrolled_profile(row, &home) {
+                Some(Some(path.to_path_buf()))
+            } else {
+                claude_auth::enrolled_default(row, &home).then_some(None)
+            };
             let released = profile.is_some() && vapor_core::ranking::operator_hold(&row.readiness);
             (ledger.account_revision(account_id), profile, released)
         };
         let native = match profile {
             Some(path) => {
                 let bin = claude_auth::bin();
-                let status = crate::trail::claude_status(&bin, &path);
+                let status = async {
+                    match path {
+                        Some(path) => crate::trail::claude_status(&bin, &path).await,
+                        None => crate::trail::claude_default_status(&bin).await,
+                    }
+                };
                 // The person's command waits five seconds for the whole answer.
                 let status = tokio::time::timeout(Duration::from_secs(3), status).await;
                 Some(claude_auth::readiness(status.ok().flatten().as_ref()))
@@ -2848,7 +2857,17 @@ impl DaemonState {
             if ledger.account_revision(account_id) != revision {
                 return Ok(ledger.get_account(account_id).cloned());
             }
-            claude_auth::finish_unhold(&mut ledger, account_id, revision, native, Self::now_secs())
+            let updated = claude_auth::finish_unhold(
+                &mut ledger,
+                account_id,
+                revision,
+                native,
+                Self::now_secs(),
+            );
+            if released {
+                self.usage_payers().require_fresh(account_id);
+            }
+            updated
         };
         if let Some(ref stored) = updated {
             self.persist().await?;
