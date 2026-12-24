@@ -2,6 +2,37 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.3 (prerelease)
+
+24 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.3 only when you ask for this version. After the update, the open screen and the sessions of 0.8.0, 0.8.1, and 0.8.2 change to it by themselves. A session that rests with a suggested message in Claude Code's editor changes after your next message.
+
+### New
+
+- **The same instructions and tools on every login.** All logins of a client use the instructions, permission rules, skills, MCP servers, and memory of its first one, so a session works by the same rules wherever it goes on. Vapor asks before it changes a login that has its own, and keeps those files. You can keep a work login separate. No session moves there or away.
+- **One rule for the next login.** At a limit, a session goes on at the same model and effort. A login that offers less takes it only if no login of its client offers that model, and the pane says so. Sessions that reach their limit together spread over equal logins. A login that nobody has read yet is read before a session goes there.
+- **The free reset first.** When a login's week runs out, Vapor claims its free reset before the session moves. When no login of the client has room, it claims the reset of another one, too.
+- **Logins billed per token.** Vapor starts a session there only if you choose that login, or if you have no other. No session moves there by itself.
+- **Waiting.** A session that waits names the login that is back first and the time. It waits for its own login if that has room again within ten minutes.
+- **Long requests.** Vapor reads a request that is longer than its pane on a larger screen and decides about it as about any other. A change to a file that is longer than its pane waits for you.
+- **Requests in Antigravity.** Vapor answers the routine ones in Antigravity's own menu. In 0.8.2, each one waited for you.
+- **Added folders.** A folder that you added with `/add-dir` or `--add-dir` opens on the next login, too.
+
+### Fixed since 0.8.2
+
+- Claude Code suggests your next message in its empty editor, and Vapor took that for a draft. Messages, moves, and the change to a new version waited. The editor counts as empty.
+- In Rex, a session whose sign-in had ended stood still. It moves to another login, or goes on once you have signed in again.
+- If you opened a conversation with `/resume` that had once stopped at a limit, the session left its login at once. It stays.
+- A conversation that you picked in Claude Code's own list ran without `max` and Ultra. It gets them back.
+- If somebody had used `/fast` on a login, Claude Code could start the next session there in fast mode, which costs credits. Every session starts without it, and you turn it on in each one.
+- After a restart of Vapor's service, “Sign in again…” opened a second sign-in. It goes back to the one that waits.
+- While you spoke an answer, clicks on the keys in the last row didn't count. They count.
+- What you type right behind spoken words stays in the prompt.
+- News about a pull request reached a worker whose mission was paused or at its limit. It waits until the mission goes on.
+- A mission with a limit started work before Vapor had counted what it used. It starts nothing until then. If nobody can count for two minutes, **Needs you** asks.
+- The forecast made a client that takes over the work of others last too long. One forecast covers all of them.
+- After `vapor update --rollback`, an open screen stayed on the newer version. It follows.
+- If nobody gets an answer from Vapor's service for a minute, it starts again by itself.
+
 ## 0.8.2 (prerelease)
 
 23 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.2 only when you ask for this version. After the update, the open screen and the sessions of 0.8.0 and 0.8.1 change to it by themselves.
