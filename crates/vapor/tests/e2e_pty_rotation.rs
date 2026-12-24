@@ -14244,6 +14244,20 @@ printf '%s' "$line" > received
         );
     }
 
+    fn real_pty_claude_moves_a_turn_off_a_login_whose_plan_has_ended() {
+        use vapor_providers::interrupted::CLAUDE_PLAN_ENDED;
+        claude_login_refusal(
+            "Claude Code can't use your Claude subscription",
+            CLAUDE_PLAN_ENDED,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: CLAUDE_PLAN_ENDED.into(),
+            },
+            Some(ASKS_FOR_A_SIGN_IN),
+            false,
+        );
+    }
+
     fn real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving() {
         claude_login_refusal(
             "Request rejected. password=sample-value",
@@ -14269,6 +14283,8 @@ printf '%s' "$line" > received
         let ack = unknown.then(|| signal_fifo(&dir.join("reported.fifo")));
         let (kind, status) = if unknown {
             ("invalid_request", 400)
+        } else if expected == vapor_providers::interrupted::CLAUDE_PLAN_ENDED {
+            ("oauth_org_not_allowed", 403)
         } else {
             ("authentication_failed", 401)
         };
@@ -15599,6 +15615,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_moves_a_turn_although_it_asks_for_a_sign_in,
         real_pty_claude_goes_on_in_place_once_its_only_login_is_signed_in_again,
         real_pty_claude_moves_a_turn_off_a_held_account,
+        real_pty_claude_moves_a_turn_off_a_login_whose_plan_has_ended,
         real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
