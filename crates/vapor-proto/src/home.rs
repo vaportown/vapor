@@ -589,6 +589,12 @@ pub enum MomentKind {
     Asked,
     /// The agent wrote something.
     Said,
+    /// Progress the agent shared while working on the current request.
+    Update,
+    /// A reasoning summary the client shows. Never raw model reasoning.
+    ReasoningSummary,
+    /// A child agent's display name. `open` means the client reports it working.
+    Agent,
     /// A command, still pending or running when open.
     Ran,
     /// It read a file.

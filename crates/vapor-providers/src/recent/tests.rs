@@ -213,7 +213,9 @@ fn codex(_: &Path) -> Vec<Value> {
             {"type": "text", "text": "Fix the parser"}]})),
         json!({"type": "response_item", "payload": {"type": "message", "role": "user",
                "content": [{"type": "input_text", "text": "hidden"}]}}),
-        item(json!({"type": "Reasoning", "summary_text": ["hidden"], "raw_content": ["hidden"]})),
+        item(
+            json!({"type": "Reasoning", "summary_text": ["Checking the parser"], "raw_content": ["hidden"]}),
+        ),
         json!({"type": "event_msg", "payload": {"type": "agent_reasoning", "text": "hidden"}}),
         item(json!({"type": "AgentMessage", "content": [
             {"type": "Text", "text": "I read it first."}]})),
@@ -662,6 +664,7 @@ fn antigravity_shows_the_file_before_it_confirms_the_changes() {
 fn codex_tells_what_it_did() {
     let expected = [
         "Asked Fix the parser",
+        "ReasoningSummary Checking the parser",
         "Said I read it first.",
         "Said Then I test it.",
         "Read src/parse.rs",
@@ -854,6 +857,20 @@ fn the_first_looks_go_further_back_until_one_finds_enough() {
     // The second look finds one more, and that is enough.
     assert_eq!(bench.read()[0], "Asked Two");
     assert!(!bench.record.more() && !bench.record.read(true).unwrap());
+}
+
+#[test]
+fn a_request_among_tools_does_not_stop_the_search_for_the_previous_answer() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        says(json!({"type":"text", "text":"Both builds passed."})),
+        with(Value::Null, "", json!("x".repeat(200 << 10))),
+        asks("Check the release."),
+    ]));
+    let step =
+        says(json!({"type":"tool_use","id":"u","name":"Read","input":{"file_path":"lib.rs"}}));
+    bench.add(&lines(&vec![step; ENOUGH]));
+    assert!(bench.read_far().join(" ").contains("Both builds passed."));
 }
 
 #[test]
@@ -1282,6 +1299,83 @@ fn a_screen_gets_no_passwords_and_no_keys() {
     // Of a key that the end of a line cuts, too little can be left to know it by.
     let long = format!("{}{KEY}", "x ".repeat(WIDTH / 2 - 5));
     assert!(clean(&long, WIDTH).ends_with("x [redacted]"));
+}
+
+#[test]
+fn a_busy_turn_keeps_the_answer_public_updates_and_each_agent_once() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let item =
+        |item: Value| json!({"type":"event_msg","payload":{"type":"item_completed","item":item}});
+    let agent = |kind: &str| {
+        item(json!({"type":"SubAgentActivity", "kind":kind,
+        "agent_thread_id":"a", "agent_path":"/root/checks"}))
+    };
+    let rows = [
+        item(
+            json!({"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"The build passed."}]}),
+        ),
+        item(json!({"type":"UserMessage","content":[{"type":"text","text":"Check the release."}]})),
+        item(
+            json!({"type":"Reasoning","summary_text":["Checking the tag"],"raw_content":["private trace"]}),
+        ),
+        agent("started"),
+        agent("interacted"),
+        item(
+            json!({"type":"AgentMessage","phase":"commentary","content":[{"type":"Text","text":"Reading the notes."}]}),
+        ),
+    ];
+    bench.add(&lines(&rows));
+    let noisy = item(
+        json!({"type":"CommandExecution","command":["/bin/sh","-c","whoami"],
+        "exit_code":0,"aggregated_output":"x".repeat(4500)}),
+    );
+    bench.add(&lines(&vec![noisy; 64]));
+    let shown = bench.read_far().join("\n");
+    assert!(
+        shown.contains("The build passed."),
+        "lost the previous answer"
+    );
+    assert!(shown.contains("Reading the notes."));
+    assert!(shown.contains("Checking the tag") && !shown.contains("private trace"));
+    assert_eq!(shown.matches("checks").count(), 1);
+    bench.add(&lines(&[agent("completed"), agent("interacted")]));
+    let shown = bench.read().join("\n");
+    assert!(shown.contains("Agent checks") && !shown.contains("Open Agent checks"));
+    assert_eq!(shown.matches("checks").count(), 1);
+}
+
+#[test]
+fn background_agent_uses_the_task_notice_without_repeating_its_output() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"u","name":"Agent",
+            "input":{"description":"Read fixtures","prompt":"private task"}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u",
+            "content":"private output"}]},"toolUseResult":{"agentId":"ab12","status":"async_launched"}}),
+    ]));
+    assert_eq!(bench.read(), ["Open Agent Read fixtures"]);
+    let note = "<task-notification>\n<task-id>ab12</task-id>\n<status>completed</status>\n<result>private result</result>\n</task-notification>";
+    bench.add(&lines(&[json!({"type":"user","message":{"content":note}})]));
+    assert_eq!(bench.read(), ["Agent Read fixtures"]);
+    bench.add(&lines(&[
+        json!({"type":"user","toolUseResult":{"resumedAgentId":"ab12"}}),
+    ]));
+    assert_eq!(bench.read(), ["Open Agent Read fixtures"]);
+}
+
+#[test]
+fn agent_messages_stay_private_when_ids_are_missing_or_results_repeat() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"Agent","input":{"prompt":"private task"}},
+            {"type":"tool_use","id":"","name":"Task","input":{"prompt":"private task"}},
+            {"type":"tool_use","id":"u","name":"Task","input":{"name":"Tests","prompt":"private task"}}]}}),
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"u","is_error":true,"content":"private error"},
+            {"type":"tool_result","tool_use_id":"u","content":"private output"}]}}),
+    ]));
+    assert_eq!(bench.read(), ["Agent Tests\n!failed"]);
 }
 
 #[test]

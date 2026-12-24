@@ -57,6 +57,8 @@ struct Draw<'a> {
     home: &'a Home,
     cx: &'a Cx,
     chapters: Chapters<'a>,
+    /// Expanded live text has to take the same space during navigation and painting.
+    inline: HashMap<&'a str, Vec<Line>>,
     /// What goes on in each session. [`Home::live`] looks through all of them each time.
     live: HashMap<&'a str, &'a [Live]>,
     /// Somebody reads the rows. Without this, only their number and their places count.
@@ -116,11 +118,30 @@ impl Sessions {
         } else {
             Chapters::default()
         };
+        let mut inline = HashMap::new();
+        let room = usize::from(cx.room.unwrap_or(cx.rows));
+        for id in &self.told {
+            if !self.inline(id, home, cx) {
+                continue;
+            }
+            let Some(session) = home.session(id) else {
+                continue;
+            };
+            let width = usize::from(cx.width.saturating_sub(2));
+            let recent = tiles::past(session, home.recent(id));
+            // Leave the title and overflow marker. With chapters, keep the
+            // first chapter reachable even between two overflow markers.
+            let reserve = if chapters.get(id).is_empty() { 2 } else { 4 };
+            let lines =
+                tiles::activity::inline(session, recent, width, room.saturating_sub(reserve));
+            inline.insert(id.as_str(), lines);
+        }
         let live = home.live.iter().filter(|_| words);
         let draw = Draw {
             home,
             cx,
             chapters,
+            inline,
             live: live.map(|now| (&*now.id, &*now.live)).collect(),
             words,
         };
@@ -327,6 +348,7 @@ impl Sessions {
             return 0;
         }
         draw.chapters.get(&session.id).len()
+            + draw.inline.get(session.id.as_str()).map_or(0, Vec::len)
     }
 
     /// A session takes one row or two. With its chapters open, they take the second one's place.
@@ -351,6 +373,17 @@ impl Sessions {
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));
         if self.told_rows(draw, session) > 0 {
+            if let Some(lines) = draw.inline.get(id) {
+                for line in lines {
+                    let line = Line {
+                        key: id.into(),
+                        indent: 2,
+                        tap: tap.clone(),
+                        ..line.clone()
+                    };
+                    rows.push((None, line));
+                }
+            }
             self.chapter_rows(draw, session, rows);
         } else if second {
             let line = if draw.words {

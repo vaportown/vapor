@@ -341,6 +341,37 @@ fn chapters_take_the_place_of_the_second_row_and_move_no_other_part() {
 
 // [sessions.chapters]
 #[test]
+fn arrow_shows_live_words_in_a_narrow_pane_before_the_first_chapter() {
+    let mut home = busy();
+    home.chapters.clear();
+    let recent = home.recent.iter_mut().find(|r| r.session == "s0").unwrap();
+    let mut latest = recent.moments.last().unwrap().clone();
+    latest.kind = vapor_proto::home::MomentKind::Update;
+    latest.text = "Checking timing".into();
+    recent.moments.push(latest);
+    let mut part = Sessions::default();
+    let narrow = Cx {
+        width: 40,
+        beside: None,
+        ..with(8)
+    };
+    assert_eq!(part.key(Key::plain(Code::Right), &home, &narrow), Did::Done);
+    let rows = part.lines(&home, &narrow);
+    let list = text(&rows);
+    assert!(
+        list.contains("Checking timing") && list.contains("Answer"),
+        "{list}"
+    );
+    assert!(rows.len() <= 8);
+    assert_eq!(
+        part.key(Key::plain(Code::Enter), &home, &narrow),
+        opens("s0")
+    );
+    part.key(Key::plain(Code::Left), &home, &narrow);
+    assert!(!text(&part.lines(&home, &narrow)).contains("Checking timing"));
+}
+
+#[test]
 fn opened_chapters_come_into_view_with_their_session() {
     let home = busy();
     let mut part = Sessions::default();
@@ -358,8 +389,16 @@ fn opened_chapters_come_into_view_with_their_session() {
     let shut = ["more ↑", "s2", "s3", "s4", "s5", "more ↓"];
     assert_eq!(keys(&part, 6), shut);
     press(&mut part, &home, 6, Code::Right);
-    let told = ["more ↑", "s4", "s5", "s5/2", "s5/1", "more ↓"];
-    assert_eq!(keys(&part, 6), told);
+    let visible = keys(&part, 6);
+    assert!(
+        visible.contains(&"s5".into()) && visible.contains(&"s5/2".into()),
+        "{visible:?}"
+    );
+    press(&mut part, &home, 6, Code::Down);
+    press(&mut part, &home, 6, Code::Down);
+    assert!(keys(&part, 6).contains(&"s5/1".into()));
+    press(&mut part, &home, 6, Code::Up);
+    press(&mut part, &home, 6, Code::Up);
     assert_eq!(keys(&part, 2), ["s5", "s5/2"]);
 }
 

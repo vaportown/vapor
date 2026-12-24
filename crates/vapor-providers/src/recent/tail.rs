@@ -99,7 +99,17 @@ impl Tail {
         file.seek(SeekFrom::Start(self.at))?;
         let input = (&mut file).take(remaining.min(LIMIT));
         self.lines(input, |line| row(line, shelf, take))?;
-        if whole || shelf.entries.len() >= ENOUGH {
+        // A long series of commands can fill the first look without finding
+        // the main agent's last reply. Keep the same bounded lookback.
+        let enough = || {
+            use super::MomentKind::{Asked, Said};
+            let mut requests = 0;
+            shelf.entries.iter().rev().any(|entry| {
+                requests += usize::from(entry.moment.kind == Asked);
+                entry.moment.kind == Said || requests >= ENOUGH
+            })
+        };
+        if whole || (shelf.entries.len() >= ENOUGH && enough()) {
             self.steps = Iter::default();
         }
         self.mark = self.before(&mut file)?;

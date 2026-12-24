@@ -234,6 +234,10 @@ impl Sessions {
         all.any(|chapter| chapter.session == id)
     }
 
+    fn inline(&self, id: &str, home: &Home, cx: &Cx) -> bool {
+        cx.beside.is_none() && !cx.tiles && home.session(id).is_some()
+    }
+
     /// The best match first, and then the newest.
     fn sort(&self, sessions: &mut [&Session]) {
         sessions.sort_by_key(|session| {
@@ -660,7 +664,7 @@ impl Sessions {
             }
             (Code::Enter, Item::Count) if !self.open => self.start(home, cx),
             (Code::Right, Item::Session(id)) => {
-                if !self.has_chapters(&id, home) {
+                if !self.has_chapters(&id, home) && !self.inline(&id, home, cx) {
                     return Did::And(Then::Say("This session has no chapters so far.".into()));
                 }
                 self.told.insert(id);
@@ -803,7 +807,9 @@ impl Part for Sessions {
             }
             ("sort", _) => self.reorder(home, cx),
             ("head", head) => self.press_head(head, home, cx),
-            ("chapters", id) if self.has_chapters(id, home) => self.turn_chapters(id, home),
+            ("chapters", id) if self.has_chapters(id, home) || self.inline(id, home, cx) => {
+                self.turn_chapters(id, home)
+            }
             ("open" | "chapters", id) => {
                 self.at = Item::Session(id.into());
                 did = open(home, id);
@@ -914,6 +920,10 @@ impl Part for Sessions {
     fn looks_at(&self, key: &str, home: &Home) -> Vec<String> {
         let session = self.session_of(key, home);
         session.map(|s| s.id.clone()).into_iter().collect()
+    }
+
+    fn expanded(&self, key: &str) -> bool {
+        self.told.contains(key)
     }
 
     fn tiles(&self, home: &Home, cx: &Cx) -> Tiles {

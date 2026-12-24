@@ -1366,6 +1366,65 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
 }
 
+// [screen.fast] [sessions.chapters]
+#[test]
+fn narrow_preview_requests_words_before_the_first_chapter() {
+    let asks = |screen: &mut Screen, ms| {
+        screen.frame();
+        screen.settle(ms);
+        screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(_, HomeRequest::Look { sessions, rows }) => Some((sessions, rows)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for cols in [40, 60, 80] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.chapters.clear();
+        let mut recent = home
+            .recent
+            .iter()
+            .find(|r| r.session == "s0")
+            .unwrap()
+            .clone();
+        home.recent.clear();
+        let version = home.version + 1;
+        let mut screen = opened(home, true, cols, 40);
+        let id = recent.session.clone();
+        let (words, rows) = asks(&mut screen, 1_000);
+        assert!(words.is_empty() && rows.contains(&id));
+        press(&mut screen, Code::Down, 1_050);
+        assert_eq!(screen.focus, Which::Sessions);
+        press(&mut screen, Code::Right, 1_100);
+        let (words, rows) = asks(&mut screen, 2_000);
+        assert_eq!(words, ["s0"]);
+        assert!(!rows.contains(&id));
+        let mut answer = recent.moments.pop().unwrap();
+        answer.kind = vapor_proto::home::MomentKind::Said;
+        answer.text = "Tests passed".into();
+        recent.moments = vec![answer];
+        let change = HomeChange {
+            version,
+            recent: vec![recent],
+            ..HomeChange::default()
+        };
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(change))),
+            2_100,
+        );
+        let shown = text(&mut screen);
+        assert!(shown.contains("Tests passed"), "{cols}\n{shown}");
+        press(&mut screen, Code::Left, 2_200);
+        let (words, rows) = asks(&mut screen, 3_000);
+        assert!(words.is_empty() && rows.contains(&id));
+        assert!(!text(&mut screen).contains("Tests passed"));
+    }
+}
+
 // [screen.guard] [sessions.open]
 #[test]
 fn enter_never_opens_what_took_the_place_of_a_session_that_ended() {

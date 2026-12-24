@@ -94,7 +94,45 @@ fn item(shelf: &mut Shelf, item: &Value) {
     let content = |user| extract_text_content(&item["content"], user).unwrap_or_default();
     match text("type") {
         "UserMessage" if available(item) => shelf.words(MomentKind::Asked, &content(true)),
+        "AgentMessage" if text("phase") == "commentary" => {
+            shelf.words(MomentKind::Update, &content(false));
+        }
         "AgentMessage" => shelf.words(MomentKind::Said, &content(false)),
+        "Reasoning" => {
+            // Only the public summary on a completed item. The provider may
+            // omit it entirely. Never fall back to raw or encrypted content.
+            if let Some(parts) = item["summary_text"].as_array() {
+                let words = parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(8)
+                    .collect::<Vec<_>>();
+                shelf.words(MomentKind::ReasoningSummary, &words.join("\n"));
+            }
+        }
+        "SubAgentActivity" => {
+            let id = text("agent_thread_id");
+            let name = text("agent_path").rsplit('/').next().unwrap_or_default();
+            let open = match text("kind") {
+                "started" => true,
+                "interacted" => {
+                    // A follow-up can reach an agent that has finished.
+                    if shelf
+                        .entries
+                        .iter()
+                        .any(|e| e.call == id && e.moment.kind == MomentKind::Agent)
+                    {
+                        return;
+                    }
+                    true
+                }
+                "completed" => false,
+                _ => return,
+            };
+            if !id.is_empty() && !name.is_empty() && name != "root" {
+                shelf.agent(id, name, open);
+            }
+        }
         "Plan" => shelf.words(MomentKind::Said, text("text")),
         "CommandExecution" => command(shelf, item),
         "FileChange" => files(shelf, item),

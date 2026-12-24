@@ -25,6 +25,8 @@ use vapor_proto::home::{
     Secs, Session, SessionState,
 };
 
+pub(crate) mod activity;
+
 /// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
 const HEAD: usize = 4;
 /// A ground of its own needs a row of words and a blank one on each side. A lower tile has only
@@ -216,17 +218,42 @@ fn about(
         );
     }
     rows.extend(facts(session, home, under(cx)));
-    let words = subtitle(session, home, cx, 3, Tone::Text).into_iter();
-    let words: Vec<_> = words.map(row).collect();
+    let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
+    let subtitle: Vec<_> = subtitle.map(row).collect();
     // What it waits for goes on now. Its summary is about what it did.
     let (asks, did) = match session.state {
-        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => (words, Vec::new()),
-        _ => (Vec::new(), words),
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => (subtitle, Vec::new()),
+        _ => (Vec::new(), subtitle),
     };
     let now = now(session, home, cx, asks, !chapters.is_empty());
+    let moments = past(session, recent);
+    // A final reply can arrive before its turn summary. Show both beside
+    // the current chapter even if the client sent no progress updates.
+    let finished = at == 0
+        && !chapters.is_empty()
+        && moments.last().is_some_and(|m| m.kind == MomentKind::Said);
+    let compact = finished || activity::summarize(moments);
+    let space = if compact { Cx { rows: 8, ..*cx } } else { *cx };
     let about = match chapters {
         [] => did,
-        _ => contents(session, chapters, at, cx, mark),
+        _ => {
+            let mut chapter = contents(session, chapters, at, &space, mark);
+            if compact
+                && at == 0
+                && session.state != SessionState::NeedsYou
+                && !session.summary.is_empty()
+                && (chapters[0].summary.is_empty()
+                    || !session.summary.ends_with(&chapters[0].summary))
+            {
+                chapter.push(Line::heading("", "Latest summary"));
+                chapter.extend(
+                    start(&session.summary, under(cx), 2)
+                        .into_iter()
+                        .map(|s| words(Tone::Text, s)),
+                );
+            }
+            chapter
+        }
     };
     let mut add = |part: Vec<Line>| {
         if !part.is_empty() {
@@ -238,7 +265,11 @@ fn about(
     add(now);
     let left = add(about);
     let more = recent.is_some_and(|recent| recent.more);
-    add(record(past(session, recent), cx.width, left, more));
+    if compact {
+        add(activity::preview(moments, under(cx), left));
+    } else {
+        add(record(moments, cx.width, left, more));
+    }
     rows.truncate(all);
     while rows.last() == Some(&Line::blank()) {
         rows.pop();
@@ -300,7 +331,7 @@ pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Li
         }
         if rest > 0 {
             part.push(match moments[at].kind {
-                MomentKind::Said => words(Tone::Dim, missing(rest)),
+                MomentKind::Said | MomentKind::Update => words(Tone::Dim, missing(rest)),
                 _ => step("", Tone::Dim, missing(rest)),
             });
         }
@@ -353,7 +384,13 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
 pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = recent.map_or(&[][..], |recent| &recent.moments[..]);
     match moments.split_last() {
-        Some((last, before)) if session.state == SessionState::NeedsYou && last.open => before,
+        Some((last, before))
+            if session.state == SessionState::NeedsYou
+                && last.open
+                && last.kind != MomentKind::Agent =>
+        {
+            before
+        }
         _ => moments,
     }
 }
@@ -361,7 +398,10 @@ pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Mo
 /// What the agent said last, in at most `most` rows, and the moments for the record below it.
 /// Words that stand here in full aren't in the record a second time.
 pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, Cow<'_, [Moment]>) {
-    let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Said) else {
+    let Some(at) = moments
+        .iter()
+        .rposition(|m| matches!(m.kind, MomentKind::Said | MomentKind::Update))
+    else {
         return (Vec::new(), moments.into());
     };
     // All of it counts here, also what comes after a long link.
@@ -600,7 +640,10 @@ fn unmark(line: &str, out: &mut String) {
 const fn verb(moment: &Moment) -> &'static str {
     match moment.kind {
         MomentKind::Asked => "You",
-        MomentKind::Said => "",
+        MomentKind::Said | MomentKind::Update => "",
+        MomentKind::ReasoningSummary => "Thinking",
+        MomentKind::Agent if moment.open => "Working",
+        MomentKind::Agent => "Agent",
         MomentKind::Ran if moment.open => "Running",
         MomentKind::Ran => "Ran",
         MomentKind::Read => "Read",
@@ -698,7 +741,7 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
     if lines.next().is_some() {
         text.push('…');
     }
-    if moment.kind == MomentKind::Said {
+    if matches!(moment.kind, MomentKind::Said | MomentKind::Update) {
         return words(ink, plain(&text));
     }
     // Among many tiles, red is for the ones that need someone.
@@ -715,7 +758,12 @@ fn said(moment: &Moment, width: usize, most: usize) -> Vec<String> {
 /// What a session said last, in at most `most` rows, and a row for each thing it did since. The
 /// last of them also has the newest line that came back.
 fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone) -> Vec<Line> {
-    let last = moments.iter().rposition(|m| m.kind == MomentKind::Said);
+    if activity::summarize(moments) {
+        return activity::tile(moments, width, height, ink);
+    }
+    let last = moments
+        .iter()
+        .rposition(|m| matches!(m.kind, MomentKind::Said | MomentKind::Update));
     let text = last.map(|at| said(&moments[at], width, most.min(height)));
     let text = text.unwrap_or_default().into_iter();
     let mut rows: Vec<_> = text.map(|row| words(ink, row)).collect();
@@ -746,7 +794,7 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
             0,
         );
     }
-    if moment.kind == MomentKind::Said {
+    if matches!(moment.kind, MomentKind::Said | MomentKind::Update) {
         let rows = wrap(&plain(&moment.text), width, 0).into_iter();
         return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
     }
@@ -805,7 +853,10 @@ fn missing(rows: usize) -> String {
 
 /// Somebody wrote it. Everything else is a step.
 fn is_words(moment: &Moment) -> bool {
-    matches!(moment.kind, MomentKind::Asked | MomentKind::Said)
+    matches!(
+        moment.kind,
+        MomentKind::Asked | MomentKind::Said | MomentKind::Update | MomentKind::ReasoningSummary
+    )
 }
 
 // ---- Above the record, in the preview ----

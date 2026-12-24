@@ -45,7 +45,7 @@ use vapor_proto::home::{
 const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--state busy|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key]
@@ -295,6 +295,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // The list of the sessions in all of its forms, in panes that people have.
     let list = [
         ("list", "busy", "", "", ""),
+        ("list-team", "team", "Fix the flaky", "", ""),
         ("list-answered", "answered", "", "", ""),
         ("list-one", "one", "", "", ""),
         ("list-many", "many", "", "", ""),
@@ -515,6 +516,7 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
+            "team" => (team(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
             "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" => (people(), ""),
@@ -723,6 +725,49 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// Two agents at work and one finished while a command repeats.
+fn team() -> Home {
+    use vapor_proto::home::{Moment, MomentKind::*};
+    let mut home = sample::busy();
+    home.sessions
+        .iter_mut()
+        .find(|s| s.id == "s0")
+        .unwrap()
+        .summary = "The retry failed in three of 50 runs.".into();
+    let recent = home.recent.iter_mut().find(|r| r.session == "s0").unwrap();
+    let mut add = |kind, text: &str, open| {
+        recent.moments.push(Moment {
+            kind,
+            text: text.into(),
+            open,
+            at: sample::NOW,
+            lines: vec![],
+            added: None,
+            removed: None,
+        });
+    };
+    add(
+        Said,
+        "The retry starts while the first upload has the lock. I reproduced it three times in 50 runs.",
+        false,
+    );
+    add(Asked, "Try both workers.", false);
+    add(Agent, "retry", false);
+    add(Agent, "review", true);
+    add(Agent, "tests", true);
+    add(ReasoningSummary, "Checking the order of the writes", false);
+    add(
+        Update,
+        "One worker passed. I’m running the pair together.",
+        false,
+    );
+    for _ in 0..8 {
+        add(Read, "src/upload.rs", false);
+        add(Ran, "cargo test upload", false);
+    }
     home
 }
 

@@ -492,6 +492,129 @@ fn a_closed_session_says_when_it_ended() {
 }
 
 #[test]
+fn a_finished_reply_and_its_newer_turn_summary_stand_apart_from_the_chapter() {
+    let home = busy();
+    let mut session = session(SessionState::Done);
+    session.summary = "The lock held for 50 runs.".into();
+    let mut recent = upload();
+    recent.moments = vec![moment(MomentKind::Said, "Both workers passed.")];
+    let chapters: Vec<_> = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == "s0")
+        .collect();
+    let rows = preview(&session, Some(&recent), &chapters, &home, &cx(70, 25));
+    let shown = text(&rows).join("\n");
+    for want in [
+        "Fix the race",
+        "The lock held for 50 runs.",
+        "Both workers passed.",
+    ] {
+        assert_eq!(shown.matches(want).count(), 1, "{shown}");
+    }
+}
+
+#[test]
+fn a_run_of_tools_leaves_the_latest_words_in_view() {
+    let home = busy();
+    let session = session(SessionState::Working);
+    let mut recent = upload();
+    recent.moments = vec![moment(MomentKind::Said, "The retry holds the lock.")];
+    for _ in 0..30 {
+        recent
+            .moments
+            .push(moment(MomentKind::Ran, "cargo test upload"));
+    }
+    let mut chapters: Vec<_> = home.chapters.iter().filter(|c| c.session == "s0").collect();
+    chapters.reverse();
+    for width in [40, 80, 120] {
+        let cx = cx(width, 23);
+        let rows = preview(&session, Some(&recent), &chapters, &home, &cx);
+        let words = text(&rows).join("\n");
+        assert!(words.contains("The retry holds the lock."), "{words}");
+        assert!(words.contains("Fix the race"), "{words}");
+        assert!(words.contains("30 commands"), "{words}");
+        assert!(words.matches("cargo test upload").count() <= 1);
+        assert!(rows.len() <= 23);
+    }
+}
+
+#[test]
+fn a_preview_keeps_the_turn_and_chapter_together_and_groups_the_team() {
+    let home = busy();
+    let mut session = session(SessionState::Working);
+    session.summary = "Tests pass with one worker.".into();
+    let mut recent = upload();
+    let mut assigned = moment(MomentKind::Agent, "checks");
+    assigned.open = true;
+    let mut failed = moment(MomentKind::Ran, "cargo check");
+    failed.lines.push(MomentLine {
+        kind: LineKind::Failed,
+        text: "compile error".into(),
+    });
+    recent.moments = vec![
+        moment(MomentKind::Said, "The retry holds the lock."),
+        moment(MomentKind::Asked, "Check both workers."),
+        moment(MomentKind::Update, "Running both."),
+        moment(MomentKind::ReasoningSummary, "Checking timing"),
+        moment(MomentKind::Agent, "review"),
+        assigned,
+        failed,
+        moment(MomentKind::Ran, "cargo test"),
+    ];
+    let chapters: Vec<_> = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == "s0")
+        .collect();
+    for width in [30, 40, 80, 120] {
+        let rows = preview(&session, Some(&recent), &chapters, &home, &cx(width, 36));
+        let lines = text(&rows);
+        let words = lines.join("\n");
+        for want in [
+            "Tests pass with one worker.",
+            "Fix the race",
+            "The retry holds the lock.",
+            "Running both.",
+            "Checking timing",
+            "Agents · 2",
+            "● checks",
+            "review",
+            "cargo check",
+            "cargo test",
+        ] {
+            assert!(words.contains(want), "{want} at {width}\n{words}");
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .any(|s| s.contains("checks") && s.contains("review")),
+            width >= 80
+        );
+        assert!(rows.len() <= 36);
+    }
+    // A single free row must show the agents, not a heading on its own.
+    let compact = text(&activity::inline(&session, &recent.moments, 80, 5));
+    assert_eq!(compact.len(), 5);
+    assert!(compact[4].contains("● checks") && compact[4].contains("○ review"));
+    recent
+        .moments
+        .push(moment(MomentKind::Said, "Both worked."));
+    let updated = text(&preview(
+        &session,
+        Some(&recent),
+        &chapters,
+        &home,
+        &cx(80, 24),
+    ))
+    .join("\n");
+    assert!(updated.contains("Both worked.") && !updated.contains("Running both."));
+    assert!(!updated.contains("Checking timing"));
+}
+
+#[test]
 fn the_preview_has_the_chapters_and_the_whole_record() {
     let home = busy();
     let session = session(SessionState::Working);

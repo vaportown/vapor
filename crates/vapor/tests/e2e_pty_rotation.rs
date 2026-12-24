@@ -51,7 +51,10 @@ fn main() {
 fn always_in_the_morning() {
     use std::os::unix::process::CommandExt;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-    let zone = format!("XXX{}", (now / 3_600 % 24).cast_signed() - 5);
+    let zone = format!(
+        "XXX{}",
+        (now / 3_600 % 24).cast_signed() - unix_e2e::LOCAL_HOUR.cast_signed()
+    );
     if std::env::var("TZ").as_ref() != Ok(&zone) {
         let mut again = std::process::Command::new(std::env::current_exe().unwrap());
         again.args(std::env::args_os().skip(1)).env("TZ", zone);
@@ -420,6 +423,7 @@ mod unix_e2e {
     use vapor_vt::samples;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    pub(super) const LOCAL_HOUR: u64 = 5;
 
     /// A test's own folder, removed when the test ends, whether it passes or panics.
     struct TestDir(PathBuf);
@@ -16097,10 +16101,11 @@ exit(-e 'known' ? 0 : 57);
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        // The recorded time has six letters, so the hour may only have one digit.
+        // The refusal names UTC, but the footer repeats the time without a zone. Keep
+        // both readings outside the ten-minute wait. The recording fits one hour digit.
         let soon = (1..=4)
             .map(|hours| (now / 3_600 + hours) % 24)
-            .find(|hour| (1..=9).contains(&(hour % 12)))
+            .find(|&hour| hour != LOCAL_HOUR && (1..=9).contains(&(hour % 12)))
             .map(|hour| format!("{}:34{}", hour % 12, if hour < 12 { "am" } else { "pm" }))
             .unwrap();
         let panes = panes_after_rows_moved(

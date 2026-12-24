@@ -17,7 +17,9 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
         return;
     }
     if let Some(turn) = parse_claude_turn(row) {
-        if turn.role == "assistant" {
+        if turn.role == "assistant" && row["message"]["stop_reason"] == "tool_use" {
+            shelf.words(MomentKind::Update, &turn.text);
+        } else if turn.role == "assistant" {
             shelf.words(MomentKind::Said, &turn.text);
         } else if by_person(row) {
             asked(shelf, &turn.text);
@@ -105,7 +107,18 @@ fn call(shelf: &mut Shelf, block: &Value) {
     let file = input["file_path"].as_str();
     let file = file.or(input["notebook_path"].as_str());
     let file = file.map(|file| shelf.file(file));
-    match (block["name"].as_str().unwrap_or_default(), file) {
+    let name = block["name"].as_str().unwrap_or_default();
+    if matches!(name, "Agent" | "Task") {
+        if id.trim().is_empty() {
+            return;
+        }
+        let label = input["name"]
+            .as_str()
+            .or_else(|| input["description"].as_str());
+        shelf.agent(id, label.unwrap_or("Agent"), true);
+        return;
+    }
+    match (name, file) {
         ("Bash" | "PowerShell", _) => {
             if id.is_empty() {
                 return;
@@ -129,6 +142,21 @@ fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
     let Some(moment) = shelf.result(id, true) else {
         return;
     };
+    if moment.kind == MomentKind::Agent {
+        // The result can include the delegate's entire transcript.
+        if block["is_error"] == true {
+            came_back(moment, "failed", LineKind::Failed);
+        } else if full["status"] == "async_launched"
+            && let Some(task) = full["agentId"].as_str().filter(|s| !s.is_empty())
+        {
+            let label = moment.text.clone();
+            shelf
+                .entries
+                .retain(|e| e.call != id || e.moment.kind != MomentKind::Agent);
+            shelf.agent(task, &label, true);
+        }
+        return;
+    }
     let text = extract_text_content(&block["content"]).unwrap_or_default();
     let error = block["is_error"] == true;
     // Claude Code can correct a rejection later in the same message.
