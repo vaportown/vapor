@@ -121,7 +121,7 @@ def free_reset(home):
     home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")
 
 
-@journey("usage.actions", limit=150, new=True)
+@journey("usage.actions", limit=150)
 def one_sign_in(home):
     """A sign-in waits for the person while Vapor's service starts again. The same button goes on with it and opens no second one."""
     home.login("claude")
