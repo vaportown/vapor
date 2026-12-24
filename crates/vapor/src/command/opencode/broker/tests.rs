@@ -51,6 +51,7 @@ enum Outcome {
     Expired,
     HiddenBalance,
     BalanceUnavailable,
+    SummaryReceipt,
 }
 
 struct Fixture {
@@ -185,6 +186,13 @@ impl Fixture {
                                             json!("content_filter");
                                     }
                                     let mut wire = format!("data: {first}\n\n");
+                                    if matches!(mode, Outcome::SummaryReceipt) {
+                                        // The answer stops before OpenRouter repeats the stop
+                                        // on a content-free choice with the final usage.
+                                        let mut stop = receipt.clone();
+                                        stop.as_object_mut().unwrap().remove("usage");
+                                        wire.push_str(&format!("data: {stop}\n\n"));
+                                    }
                                     if !matches!(mode, Outcome::Interrupted) {
                                         wire.push_str(&format!(
                                             "data: {receipt}\n\ndata: [DONE]\n\n"
@@ -441,6 +449,7 @@ async fn a_summary_charges_its_receipt_even_for_bad_json_and_holds_a_lost_reply(
     };
     for mode in [
         Outcome::Complete,
+        Outcome::SummaryReceipt,
         Outcome::WrongModel,
         Outcome::Interrupted,
         Outcome::Declined,
@@ -487,8 +496,10 @@ async fn a_summary_charges_its_receipt_even_for_bad_json_and_holds_a_lost_reply(
             assert_eq!(charge, 4_900);
             assert_eq!(ledger.spent.microfuel(), charge);
             assert!(ledger.pending.is_none());
-            if matches!(mode, Outcome::Complete) {
-                assert_eq!(attempt.digest.unwrap().chapter_title, "Upload retry");
+            if matches!(mode, Outcome::Complete | Outcome::SummaryReceipt) {
+                let digest = attempt.digest.unwrap();
+                assert_eq!(digest.chapter_title, "Upload retry");
+                assert_eq!(digest.turn_summary, "The retry passed.");
             } else {
                 assert!(attempt.digest.is_none());
             }

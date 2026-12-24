@@ -21,6 +21,7 @@ Interrupt only for what blocks your work: a sign-in, a decision, or an approval.
 - `vapor msg send <session-id> "<text>" --expect-reply` asks another session on this host. `vapor sessions` lists them.
 - The default `--mode btw` uses the client's side question when it has one. `--mode main` waits until the current turn ends. Keep `--mode urgent` for a blocker. Every mode waits while the person types or decides on an approval. A queued message isn't a delivered one.
 - Only the receiving session can run `vapor msg reply <correlation-id> "<answer>"`. Vapor identifies you by your session key. If you use `--from`, name your own session.
+- A side chat answer stays in that chat until you send the reply. If a sandbox blocks the connection before sending, request permission for that command to reach the local Vapor service. Retry only with permission. A timeout can mean Vapor queued the reply and you lost the receipt.
 
 ## Start another session
 
