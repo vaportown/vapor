@@ -6,7 +6,7 @@
 //! upstream credential stays in this process.
 
 use super::{
-    Profile,
+    Profile, SessionPolicy,
     api::{self, Router},
     local::Device,
     login,
@@ -40,7 +40,7 @@ use tokio::{
 use vapor_os::{peer, secrets::openrouter::Login};
 use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
-    request::{INVALID, Prompt, Review},
+    request::{Automation, INVALID, Prompt, Review},
     routing::{Catalog, Offer},
     usage::{Balance, LOCAL, Stream, Usage},
 };
@@ -218,6 +218,7 @@ async fn relay(
     tx: &mpsc::Sender<Bytes>,
     model: &str,
     review: Review,
+    automation: Automation,
     debit: Option<&Debit>,
     turn: &mut Turn,
 ) -> Result<(), &'static str> {
@@ -247,11 +248,13 @@ async fn relay(
             if stopped.is_some() {
                 continue;
             }
-            if let Err(reason) = review.check_delta(&value) {
+            if let Err(reason) = review.check_delta_with(&value, automation.continue_turns) {
                 stopped = Some(reason);
                 continue;
             }
-            turn.goes_on |= value["choices"][0]["finish_reason"] == "tool_calls";
+            let finish = &value["choices"][0]["finish_reason"];
+            turn.goes_on |=
+                finish == "tool_calls" || (automation.continue_turns && finish == "length");
             value["model"] = Value::from(model);
             tx.send(Bytes::from(format!("data: {value}\n\n")))
                 .await
@@ -284,6 +287,7 @@ fn stream(
     source: Incoming,
     model: String,
     review: Review,
+    automation: Automation,
     debit: Option<Debit>,
     mut turn: Turn,
 ) -> Answer {
@@ -291,7 +295,7 @@ fn stream(
     tokio::spawn(async move {
         let failed = tokio::select! {
             () = tx.closed() => true,
-            result = relay(source, &tx, &model, review, debit.as_ref(), &mut turn) => {
+            result = relay(source, &tx, &model, review, automation, debit.as_ref(), &mut turn) => {
                 if let Err(reason) = result {
                     let error = json!({"error":{"message":reason,"code":400}});
                     let event = format!("data: {error}\n\ndata: [DONE]\n\n");
@@ -382,6 +386,7 @@ impl Client {
 struct Session {
     target: Target,
     client: Client,
+    policy: SessionPolicy,
     last_paid: Mutex<Option<[u8; 32]>>,
     /// Whether the model is at work.
     works: watch::Sender<bool>,
@@ -488,6 +493,7 @@ impl Session {
             upstream.into_body(),
             model.to_owned(),
             review,
+            self.policy.automation,
             debit,
             turn,
         ))
@@ -525,6 +531,10 @@ impl Running {
         self.session.target.model()
     }
 
+    pub(super) fn policy(&self) -> SessionPolicy {
+        self.session.policy
+    }
+
     /// Follows whether the model is at work.
     pub(super) fn works(&self) -> watch::Receiver<bool> {
         self.session.works.subscribe()
@@ -536,20 +546,26 @@ impl Running {
     }
 }
 
-pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
+pub(super) async fn start(
+    profile: Profile,
+    target: Target,
+    policy: SessionPolicy,
+) -> Result<Running, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
     let address = listener.local_addr().map_err(|_| START)?;
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
-    let child = tokio::process::Command::from(profile.launch(&target, address, &token))
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let child =
+        tokio::process::Command::from(profile.launch(&target, address, &token, policy.automation))
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
     let client = Client::new(child.id().ok_or(START)?, &token, address)?;
     let session = Arc::new(Session {
         target,
         client,
+        policy,
         last_paid: Mutex::new(None),
         works: watch::Sender::new(false),
         asked: watch::Sender::default(),

@@ -297,8 +297,18 @@ impl Fixture {
 }
 
 async fn request(session: &Session, listener: &TcpListener, token: &str, extra: &str) -> String {
+    request_prompt(session, listener, token, extra, "private synthetic prompt").await
+}
+
+async fn request_prompt(
+    session: &Session,
+    listener: &TcpListener,
+    token: &str,
+    extra: &str,
+    prompt: &str,
+) -> String {
     let addr = listener.local_addr().unwrap();
-    let query=json!({"model":session.target.model(),"stream":true,"messages":[{"role":"user","content":"private synthetic prompt"}]}).to_string();
+    let query = json!({"model":session.target.model(),"stream":true,"messages":[{"role":"user","content":prompt}]}).to_string();
     let ((), reply) = tokio::join!(
         async {
             let (socket, peer) = timeout(Duration::from_secs(10), listener.accept())
@@ -327,12 +337,17 @@ async fn request(session: &Session, listener: &TcpListener, token: &str, extra: 
 }
 
 async fn session(target: Target) -> (Session, TcpListener) {
+    session_with(target, SessionPolicy::default()).await
+}
+
+async fn session_with(target: Target, policy: SessionPolicy) -> (Session, TcpListener) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let client = Client::new(std::process::id(), SESSION, listener.local_addr().unwrap()).unwrap();
     (
         Session {
             target,
             client,
+            policy,
             last_paid: Mutex::new(None),
             works: watch::Sender::new(false),
             asked: watch::Sender::default(),
@@ -400,15 +415,35 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
 
 #[tokio::test]
 async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
-    for (mode, expected_works, expect_limit_error) in [
-        (Outcome::TrailingUsage, false, false),
-        (Outcome::TrailingTruncated, false, true),
-        (Outcome::TrailingToolCall, true, false),
+    let manual = SessionPolicy {
+        automation: Automation::MANUAL,
+        approval_mode: crate::approvals::ApprovalMode::Off,
+    };
+    for (mode, policy, expected_works, expect_limit_error) in [
+        (
+            Outcome::TrailingUsage,
+            SessionPolicy::default(),
+            false,
+            false,
+        ),
+        (Outcome::TrailingTruncated, manual, false, true),
+        (
+            Outcome::TrailingTruncated,
+            SessionPolicy::default(),
+            true,
+            false,
+        ),
+        (
+            Outcome::TrailingToolCall,
+            SessionPolicy::default(),
+            true,
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let wallet = ledger(root.path());
         let fixture = Fixture::serve(wallet.clone(), mode).await;
-        let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet.clone())), policy).await;
         let reply = request(&s, &l, SESSION, "").await;
         assert!(
             reply.contains("fixture-result") && reply.contains(MODEL) && reply.contains("[DONE]"),
@@ -427,6 +462,45 @@ async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
         assert_eq!(ledger.spent.precise(), "$0.003000000");
         assert!(ledger.pending.is_none());
     }
+}
+
+#[tokio::test]
+async fn auto_continuation_forwards_length_and_honors_weekly_allowance() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    // Hold per request is $0.0151552; a $0.02 limit allows two $0.003 requests
+    // (leaving $0.014 after the second) so a third continuation hits EXHAUSTED.
+    wallet
+        .update(|l| {
+            l.limit = Usd::budget("0.02");
+            Ok(())
+        })
+        .unwrap();
+    let fixture = Fixture::serve(wallet.clone(), Outcome::TrailingTruncated).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+
+    let first = request_prompt(&s, &l, SESSION, "", "initial prompt").await;
+    assert!(
+        first.contains("fixture-result")
+            && first.contains("\"length\"")
+            && !first.contains("\"error\""),
+        "{first}"
+    );
+    assert!(*s.works.borrow());
+
+    let second = request_prompt(&s, &l, SESSION, "", "continue after length").await;
+    assert!(
+        second.contains("fixture-result")
+            && second.contains("\"length\"")
+            && !second.contains("\"error\""),
+        "{second}"
+    );
+    assert_eq!(wallet.read().unwrap().spent.precise(), "$0.006000000");
+
+    let third = request_prompt(&s, &l, SESSION, "", "third continuation exceeds allowance").await;
+    assert!(third.contains(EXHAUSTED), "{third}");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert!(wallet.read().unwrap().pending.is_none());
 }
 
 #[tokio::test]
@@ -610,17 +684,22 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
 
 #[tokio::test]
 async fn only_an_answer_that_calls_a_tool_leaves_the_model_at_work() {
-    for (mode, works) in [
-        (Outcome::ToolCall, true),
-        (Outcome::Complete, false),
-        (Outcome::Truncated, false),
-        (Outcome::Interrupted, false),
-        (Outcome::Declined, false),
+    let manual = SessionPolicy {
+        automation: Automation::MANUAL,
+        approval_mode: crate::approvals::ApprovalMode::Off,
+    };
+    for (mode, policy, works) in [
+        (Outcome::ToolCall, manual, true),
+        (Outcome::Complete, manual, false),
+        (Outcome::Truncated, manual, false),
+        (Outcome::Truncated, SessionPolicy::default(), true),
+        (Outcome::Interrupted, manual, false),
+        (Outcome::Declined, manual, false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let wallet = ledger(root.path());
         let fixture = Fixture::serve(wallet.clone(), mode).await;
-        let (s, l) = session(Target::Cloud(fixture.cloud(wallet))).await;
+        let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet)), policy).await;
         let mut seen = s.works.subscribe();
         request(&s, &l, SESSION, "").await;
         assert!(seen.has_changed().unwrap());
@@ -633,7 +712,11 @@ async fn truncated_answer_accounts_for_the_receipt_without_requesting_more_token
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
     let fixture = Fixture::serve(wallet.clone(), Outcome::Truncated).await;
-    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let manual = SessionPolicy {
+        automation: Automation::MANUAL,
+        approval_mode: crate::approvals::ApprovalMode::Off,
+    };
+    let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet.clone())), manual).await;
     let reply = request(&s, &l, SESSION, "").await;
     assert!(reply.contains("output limit"), "{reply}");
     assert!(!reply.contains("length"));
@@ -860,19 +943,23 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
             prompt: Some("--help me".into()),
         }),
     };
-    let command = profile.launch(&target, fixture.host, SESSION);
+    let command = profile.launch(&target, fixture.host, SESSION, Automation::default());
     let prompted = [
         "--standalone",
+        "--auto",
         "--session=ses_12345678901234567890123456",
         "--prompt=--help me",
     ];
     assert_eq!(command.get_args().collect::<Vec<_>>(), prompted);
     profile.conversation.as_mut().unwrap().prompt = None;
-    let resumed = profile.launch(&target, fixture.host, SESSION);
-    assert_eq!(resumed.get_args().collect::<Vec<_>>(), &prompted[..2]);
+    let resumed = profile.launch(&target, fixture.host, SESSION, Automation::default());
+    assert_eq!(resumed.get_args().collect::<Vec<_>>(), &prompted[..3]);
     profile.conversation = None;
-    let command = profile.launch(&target, fixture.host, SESSION);
-    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--standalone"]);
+    let command = profile.launch(&target, fixture.host, SESSION, Automation::default());
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["--standalone", "--auto"]
+    );
     let env = command
         .get_envs()
         .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
@@ -891,16 +978,18 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     for name in ["title", "summary", "general", "explore"] {
         assert_eq!(cfg["agents"][name]["disabled"], true);
     }
-    assert_eq!(cfg["compaction"]["auto"], false);
+    assert_eq!(cfg["compaction"]["auto"], true);
     assert_eq!(cfg["compaction"]["background"], false);
-    assert_eq!(cfg["agents"]["build"]["steps"], 8);
+    assert_eq!(cfg["agents"]["build"]["steps"], 24);
     assert_eq!(cfg["provider"]["openrouter"]["options"]["apiKey"], SESSION);
-    for name in [
-        "experimental.tool.auto",
-        "experimental.permission.save",
-        "plugin.use",
-        "mcp.use",
-    ] {
+    assert!(
+        cfg["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["action"] == "experimental.tool.auto" && p["effect"] == "allow")
+    );
+    for name in ["experimental.permission.save", "plugin.use", "mcp.use"] {
         assert!(
             cfg["policies"]
                 .as_array()
@@ -912,6 +1001,39 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     assert_eq!(cfg["permissions"][0]["effect"], "deny");
     assert!(
         cfg["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["action"] == "question" && p["effect"] == "ask")
+    );
+    assert!(
+        cfg["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["action"] == "edit" && p["effect"] == "allow")
+    );
+
+    // Manual mode omits --auto, disables auto-compaction, and requires approval per tool.
+    let manual = profile.launch(&target, fixture.host, SESSION, Automation::MANUAL);
+    assert_eq!(manual.get_args().collect::<Vec<_>>(), ["--standalone"]);
+    let manual_env = manual
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let manual_cfg: Value = serde_json::from_str(manual_env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(manual_cfg["compaction"]["auto"], false);
+    assert_eq!(manual_cfg["compaction"]["background"], false);
+    assert_eq!(manual_cfg["agents"]["build"]["steps"], 8);
+    assert!(
+        manual_cfg["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["action"] == "experimental.tool.auto" && p["effect"] == "deny")
+    );
+    assert!(
+        manual_cfg["permissions"]
             .as_array()
             .unwrap()
             .iter()
@@ -968,6 +1090,7 @@ async fn standalone_openrouter() {
             Login::new(ID, GRANT.as_bytes()).unwrap(),
             Some(MODEL.into()),
             None,
+            SessionPolicy::default(),
         )
         .await
         .unwrap()
@@ -984,6 +1107,7 @@ async fn standalone_openrouter() {
             Login::new(ID, GRANT.as_bytes()).unwrap(),
             None,
             None,
+            SessionPolicy::default(),
         )
         .await
         .unwrap()
@@ -1002,7 +1126,9 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
-        let running = super::super::connected(&root, &account, login, None, open).await?;
+        let running =
+            super::super::connected(&root, &account, login, None, SessionPolicy::default(), open)
+                .await?;
         super::super::finish(running).await
     })
     .await
