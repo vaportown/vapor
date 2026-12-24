@@ -1421,6 +1421,12 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
             api_error(5_000, "unknown", Value::Null, json!(403)),
             CLAUDE_ACCOUNT_HELD,
         )),
+        claude_refuses(api_error(
+            5_000,
+            "oauth_org_not_allowed",
+            Value::Null,
+            json!(403),
+        )),
         (
             ProviderKind::Codex,
             codex(8_000, json!({"type":"user_message","message":prompt})),
@@ -1983,6 +1989,35 @@ fn a_claude_hold_is_neither_a_sign_in_nor_a_quota_reset() {
             api_error(5_000, "unknown", Value::Null, json!(403)),
             "Forbidden",
         )],
+    ] {
+        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+    }
+}
+
+/// The kind and the words are those that Claude Code 2.1.357 writes when the service answers
+/// that the login's organization may not use it.
+#[test]
+fn a_claude_plan_that_ended_leaves_the_turn_to_another_login() {
+    let row = worded(
+        api_error(5_000, "oauth_org_not_allowed", Value::Null, json!(403)),
+        "Claude Code can't use your Claude subscription, usually because your plan has ended or \
+         a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just \
+         paid, try again shortly)",
+    );
+    let text = lines(&[prompt(20_000), row.clone()]);
+    let failure = claude_session_failure(&text, SESSION).unwrap();
+    well_formed(&failure);
+    assert_eq!(failure.kind, FailureKind::AccountHeld);
+    assert!(failure.kind.can_move());
+    assert_eq!(failure.summary, CLAUDE_PLAN_ENDED);
+    assert!(provider_hold(
+        vapor_proto::ProviderKind::Claude,
+        &failure.summary
+    ));
+    // Only the row of a failed request says so, and an answer after it ends it.
+    for rows in [
+        vec![with(row.clone(), "isApiErrorMessage", json!(false))],
+        vec![row, prompt(1_000)],
     ] {
         assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
     }

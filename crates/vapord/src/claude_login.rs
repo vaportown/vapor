@@ -519,11 +519,11 @@ impl DaemonState {
         let Some(account) = self.account(id).await else {
             return Ok(refused(id, "No harness has this id."));
         };
-        if vapor_providers::interrupted::account_held(&account) {
-            return Ok(refused(
-                id,
-                vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD,
-            ));
+        if vapor_providers::interrupted::account_held(&account)
+            && let vapor_proto::AccountReadiness::Limited { reason, .. } =
+                vapor_core::lease::provider_readiness(&account).as_ref()
+        {
+            return Ok(refused(id, reason));
         }
         if account.provider != ProviderKind::Claude {
             return Ok(refused(

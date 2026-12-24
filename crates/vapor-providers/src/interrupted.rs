@@ -97,6 +97,8 @@ pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
 
 /// Claude Code's notice, without the optional private reference number.
 pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
+/// The subscription of the login can't be used. After a payment the login works again.
+pub const CLAUDE_PLAN_ENDED: &str = "Your Claude plan has ended or a payment is past due. Pay or renew: https://claude.ai/settings/billing";
 
 const CODEX_CONVERSATION_REFUSED: &str = "Codex can't read an encrypted part of this conversation";
 
@@ -162,7 +164,9 @@ fn agy_appeal_link(link: &str) -> bool {
 
 pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
     match provider {
-        vapor_proto::ProviderKind::Claude => reason == CLAUDE_ACCOUNT_HELD,
+        vapor_proto::ProviderKind::Claude => {
+            matches!(reason, CLAUDE_ACCOUNT_HELD | CLAUDE_PLAN_ENDED)
+        }
         vapor_proto::ProviderKind::Codex => {
             let notice = reason
                 .rsplit_once(' ')
@@ -427,13 +431,15 @@ fn claude_error_text(row: &Value) -> Option<&str> {
     }
 }
 
-fn claude_account_held(row: &Value) -> bool {
+/// Why this login can't go on, although it is signed in.
+fn claude_hold(row: &Value) -> Option<&'static str> {
     if !claude_failed(row) {
-        return false;
+        return None;
     }
-    let Some(text) = claude_error_text(row).map(str::trim) else {
-        return false;
-    };
+    if row["error"] == "oauth_org_not_allowed" {
+        return Some(CLAUDE_PLAN_ENDED);
+    }
+    let text = claude_error_text(row)?.trim();
     let notice = text
         .split_once(" (Reference: ")
         .map_or(text, |(notice, _)| notice);
@@ -441,6 +447,7 @@ fn claude_account_held(row: &Value) -> bool {
         notice,
         CLAUDE_ACCOUNT_HELD | "Your account is on hold and can't use Claude Code."
     )
+    .then_some(CLAUDE_ACCOUNT_HELD)
 }
 
 fn claude_sign_in_expired(row: &Value) -> bool {
@@ -452,12 +459,12 @@ fn claude_sign_in_expired(row: &Value) -> bool {
 /// Whether this row says that the login itself can't go on. It shows no progress, so the
 /// work before it must still be told from a request that nobody began.
 pub(crate) fn claude_refused(row: &Value) -> bool {
-    claude_usage_limit(row) || claude_sign_in_expired(row) || claude_account_held(row)
+    claude_usage_limit(row) || claude_sign_in_expired(row) || claude_hold(row).is_some()
 }
 
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
-    if kind == FailureKind::AccountHeld {
-        return CLAUDE_ACCOUNT_HELD.to_owned();
+    if let Some(reason) = claude_hold(row).filter(|_| kind == FailureKind::AccountHeld) {
+        return reason.to_owned();
     }
     if kind == FailureKind::SignInExpired {
         return CLAUDE_SIGN_IN_EXPIRED.to_owned();
@@ -530,7 +537,7 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
         }
         match row["type"].as_str() {
             Some("assistant") if claude_failed(&row) || claude_usage_limit(&row) => {
-                let held = claude_account_held(&row);
+                let held = claude_hold(&row).is_some();
                 let kind = if !held && claude_transient(&row) {
                     FailureKind::Transient
                 } else if session.is_some_and(|id| row["sessionId"] != id) {

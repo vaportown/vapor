@@ -242,9 +242,14 @@ fn answered_before(db: &VaporStore, item: &Item, now: Secs) -> Result<bool, Stri
 /// give the person no renewal or reset action.
 pub(crate) fn provider_held(state: &DaemonState, login: &AccountRecord, reason: &str) {
     settle(state, &format!("{SIGN_IN}{}", login.id.0));
+    let what = if reason == vapor_providers::interrupted::CLAUDE_PLAN_ENDED {
+        "plan ended or unpaid"
+    } else {
+        "account on hold"
+    };
     let mut notice = item(
         Some(&login.id),
-        format!("{} account on hold", client(login.provider).name()),
+        format!("{} {what}", client(login.provider).name()),
         reason.to_owned(),
         None,
     );
@@ -354,8 +359,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_claude_appeal_leaves_the_queue_when_the_login_works_again() {
+        use vapor_providers::interrupted::{CLAUDE_ACCOUNT_HELD, CLAUDE_PLAN_ENDED};
+        leaves_when_it_works_again(CLAUDE_ACCOUNT_HELD, "account on hold").await;
+        leaves_when_it_works_again(CLAUDE_PLAN_ENDED, "plan ended or unpaid").await;
+    }
+
+    async fn leaves_when_it_works_again(reason: &str, title: &str) {
         let state = DaemonState::new(Default::default(), None, None);
-        let reason = vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
         let row = AccountRecord {
             provider: vapor_proto::ProviderKind::Claude,
             readiness: AccountReadiness::Limited {
@@ -371,6 +381,7 @@ mod tests {
         let open = texts(&state);
         assert_eq!(open.len(), 1);
         assert!(open[0].contains(reason));
+        assert!(open[0].contains(title), "{}", open[0]);
         state
             .ledger()
             .write()
