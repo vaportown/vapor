@@ -1994,32 +1994,41 @@ fn a_claude_hold_is_neither_a_sign_in_nor_a_quota_reset() {
     }
 }
 
-/// The kind and the words are those that Claude Code 2.1.357 writes when the service answers
-/// that the login's organization may not use it.
+/// The kind and the words are those of Claude Code 2.1.357, for a person's own plan and for a
+/// seat in an organization.
 #[test]
-fn a_claude_plan_that_ended_leaves_the_turn_to_another_login() {
-    let row = worded(
-        api_error(5_000, "oauth_org_not_allowed", Value::Null, json!(403)),
+fn a_claude_login_without_access_leaves_the_turn_to_another_login() {
+    for words in [
         "Claude Code can't use your Claude subscription, usually because your plan has ended or \
          a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just \
          paid, try again shortly)",
-    );
-    let text = lines(&[prompt(20_000), row.clone()]);
-    let failure = claude_session_failure(&text, SESSION).unwrap();
-    well_formed(&failure);
-    assert_eq!(failure.kind, FailureKind::AccountHeld);
-    assert!(failure.kind.can_move());
-    assert_eq!(failure.summary, CLAUDE_PLAN_ENDED);
-    assert!(provider_hold(
-        vapor_proto::ProviderKind::Claude,
-        &failure.summary
-    ));
-    // Only the row of a failed request says so, and an answer after it ends it.
-    for rows in [
-        vec![with(row.clone(), "isApiErrorMessage", json!(false))],
-        vec![row, prompt(1_000)],
+        "Claude Code can't use your Claude subscription, usually because your organization's \
+         payment is past due, its plan has ended, or you don't have a seat that includes Claude \
+         Code · Ask an owner of your organization to check the plan at \
+         https://claude.ai/admin-settings/billing and your seat at \
+         https://claude.ai/admin-settings/members",
     ] {
-        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+        let row = worded(
+            api_error(5_000, "oauth_org_not_allowed", Value::Null, json!(403)),
+            words,
+        );
+        let text = lines(&[prompt(20_000), row.clone()]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert!(failure.kind.can_move());
+        assert_eq!(failure.summary, CLAUDE_NO_ACCESS);
+        assert!(provider_hold(
+            vapor_proto::ProviderKind::Claude,
+            &failure.summary
+        ));
+        // Only the row of a failed request says so, and an answer after it ends it.
+        for rows in [
+            vec![with(row.clone(), "isApiErrorMessage", json!(false))],
+            vec![row, prompt(1_000)],
+        ] {
+            assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+        }
     }
 }
 

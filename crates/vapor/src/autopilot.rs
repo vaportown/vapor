@@ -68,6 +68,9 @@ pub struct Pace {
     /// A request must stand this long before it is reported as needing a person, so a
     /// prompt that is answered or redrawn within a moment never raises a badge.
     pub needs_you_hold: Duration,
+    /// The same when the client asks for a sign-in. Vapor first looks for another login that
+    /// can go on with the turn, and says so itself when there is none.
+    pub sign_in_hold: Duration,
     /// The session must have sat at an empty prompt this long before its conversation is
     /// read for a failed turn.
     pub idle_settle: Duration,
@@ -122,6 +125,7 @@ impl Default for Pace {
             deadline: Duration::from_secs(8),
             answer_grace: Duration::from_secs(3),
             needs_you_hold: Duration::from_millis(600),
+            sign_in_hold: Duration::from_secs(10),
             idle_settle: Duration::from_millis(1500),
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
@@ -170,6 +174,7 @@ impl Pace {
             deadline: self.deadline / factor,
             answer_grace: self.answer_grace / factor,
             needs_you_hold: self.needs_you_hold / factor,
+            sign_in_hold: self.sign_in_hold / factor,
             idle_settle: self.idle_settle / factor,
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
@@ -1331,6 +1336,7 @@ impl ScreenQuestion {
 pub struct StatusTracker {
     session_id: SessionId,
     needs_you_hold: Duration,
+    sign_in_hold: Duration,
     /// What the client last reported, or what the screen last showed.
     base: Option<Status>,
     /// Something only the wrapper knows that outranks `base`: no account left to switch
@@ -1359,6 +1365,7 @@ impl StatusTracker {
         Self {
             session_id,
             needs_you_hold: pace.needs_you_hold,
+            sign_in_hold: pace.sign_in_hold,
             base: None,
             hold: None,
             notice: None,
@@ -1545,7 +1552,13 @@ impl StatusTracker {
                 self.desired_since = now;
                 return None;
             }
-            if now.duration_since(self.desired_since) < self.needs_you_hold {
+            let signed_out = matches!(desired.attention, Some((AttentionKind::Auth, _)));
+            let hold = if signed_out && self.hold.is_none() {
+                self.sign_in_hold
+            } else {
+                self.needs_you_hold
+            };
+            if now.duration_since(self.desired_since) < hold {
                 return None;
             }
         }
@@ -3807,6 +3820,37 @@ mod tests {
         let (activity, attention) = status_event(tracker.poll(later, 7, false)).unwrap();
         assert_eq!(activity, SessionActivity::NeedsYou);
         assert_eq!(attention.unwrap().kind, AttentionKind::Permission);
+    }
+
+    #[test]
+    fn a_lost_sign_in_is_told_when_no_other_login_goes_on_with_the_turn() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let told = |tracker: &mut StatusTracker, ms| {
+            status_event(tracker.poll(at(ms), ms / 1000, false)).map(|(activity, _)| activity)
+        };
+        let lost = || {
+            let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+            tracker.set_base(Status::working());
+            assert_eq!(told(&mut tracker, 0), Some(SessionActivity::Working));
+            tracker.set_base(Status::needs_you(AttentionKind::Auth, "Please run /login"));
+            assert_eq!(told(&mut tracker, 1_000), None);
+            assert_eq!(told(&mut tracker, 6_000), None);
+            tracker
+        };
+        // The client of another login says what it does.
+        let mut moved = lost();
+        moved.set_base(Status::idle());
+        assert_eq!(told(&mut moved, 7_000), Some(SessionActivity::Idle));
+        // Vapor has looked, and no login has room.
+        let mut stays = lost();
+        stays.set_hold(Some(Status::needs_you(AttentionKind::Auth, "Sign in")));
+        assert_eq!(told(&mut stays, 7_000), None);
+        assert_eq!(told(&mut stays, 7_600), Some(SessionActivity::NeedsYou));
+        // Vapor has nothing to say about it.
+        let mut quiet = lost();
+        assert_eq!(told(&mut quiet, 10_999), None);
+        assert_eq!(told(&mut quiet, 11_000), Some(SessionActivity::NeedsYou));
     }
 
     #[test]

@@ -14980,17 +14980,27 @@ printf '%s' "$line" > received
         );
     }
 
-    fn real_pty_claude_moves_a_turn_off_a_login_whose_plan_has_ended() {
-        use vapor_providers::interrupted::CLAUDE_PLAN_ENDED;
+    fn real_pty_claude_moves_a_turn_off_a_login_without_access() {
+        claude_login_without_access(false);
+    }
+
+    /// A sign-in brings no access back, so nobody is asked for one. The turn goes on once the
+    /// provider serves the login again.
+    fn real_pty_claude_goes_on_in_place_once_its_only_login_has_access_again() {
+        claude_login_without_access(true);
+    }
+
+    fn claude_login_without_access(alone: bool) {
+        use vapor_providers::interrupted::CLAUDE_NO_ACCESS;
         claude_login_refusal(
             "Claude Code can't use your Claude subscription",
-            CLAUDE_PLAN_ENDED,
+            CLAUDE_NO_ACCESS,
             AccountReadiness::Limited {
                 resets_at_secs: None,
-                reason: CLAUDE_PLAN_ENDED.into(),
+                reason: CLAUDE_NO_ACCESS.into(),
             },
             Some(ASKS_FOR_A_SIGN_IN),
-            false,
+            alone,
         );
     }
 
@@ -15016,10 +15026,11 @@ printf '%s' "$line" > received
         let quoted = words.replace('\'', "'\"'\"'");
         let dir = unique_temp_dir("lost-sign-in");
         let unknown = matches!(readiness, AccountReadiness::Ready);
+        let signed_out = matches!(readiness, AccountReadiness::SignedOut);
         let ack = unknown.then(|| signal_fifo(&dir.join("reported.fifo")));
         let (kind, status) = if unknown {
             ("invalid_request", 400)
-        } else if expected == vapor_providers::interrupted::CLAUDE_PLAN_ENDED {
+        } else if expected == vapor_providers::interrupted::CLAUDE_NO_ACCESS {
             ("oauth_org_not_allowed", 403)
         } else {
             ("authentication_failed", 401)
@@ -15104,6 +15115,10 @@ fi
         config.pace = fast_pace();
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
+        if !alone {
+            // However slow this machine is, the move comes first.
+            config.pace.sign_in_hold = Duration::from_secs(60);
+        }
         let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let pool = ChangingPool::new(store, dir.join("lost"), a);
@@ -15187,6 +15202,18 @@ fi
             outcome.active_account_id.0,
             screen.as_string()
         );
+        let asks = |event: &PoolEvent| {
+            matches!(
+                event,
+                PoolEvent::SessionStatus {
+                    attention: Some(_),
+                    ..
+                }
+            )
+        };
+        // Only the person can sign in again, and nothing else is theirs to do in the session.
+        let theirs = alone && signed_out;
+        assert!(theirs || !events.iter().any(asks), "{events:?}");
     }
 
     /// While the next client starts, Claude Code adds a row to its own file that begins no turn:
@@ -17107,7 +17134,8 @@ exit 8
         real_pty_claude_moves_a_turn_although_it_asks_for_a_sign_in,
         real_pty_claude_goes_on_in_place_once_its_only_login_is_signed_in_again,
         real_pty_claude_moves_a_turn_off_a_held_account,
-        real_pty_claude_moves_a_turn_off_a_login_whose_plan_has_ended,
+        real_pty_claude_moves_a_turn_off_a_login_without_access,
+        real_pty_claude_goes_on_in_place_once_its_only_login_has_access_again,
         real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,

@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     fn blocked_logins_do_not_count_as_session_limits() {
         use vapor_providers::interrupted::{
-            ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_ACCOUNT_HELD, CLAUDE_PLAN_ENDED,
+            ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_ACCOUNT_HELD, CLAUDE_NO_ACCESS,
             CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED,
         };
         let (_dir, state) = file_state("blocked-login-history");
@@ -1159,7 +1159,7 @@ mod tests {
             (ProviderKind::Codex, CODEX_SIGN_IN_EXPIRED),
             (ProviderKind::Antigravity, ANTIGRAVITY_SIGN_IN_EXPIRED),
             (ProviderKind::Claude, CLAUDE_ACCOUNT_HELD),
-            (ProviderKind::Claude, CLAUDE_PLAN_ENDED),
+            (ProviderKind::Claude, CLAUDE_NO_ACCESS),
         ]
         .into_iter()
         .enumerate()

@@ -67,10 +67,15 @@ impl LivePty {
             return false;
         }
         self.answered.set(None);
+        self.end_question();
+        true
+    }
+
+    /// The client no longer waits for the person, although it hasn't said so.
+    pub(super) fn end_question(&mut self) {
         if let Some(reports) = &mut self.reported {
             reports.end_question();
         }
         self.report_epoch = self.report_epoch.wrapping_add(1);
-        true
     }
 }
