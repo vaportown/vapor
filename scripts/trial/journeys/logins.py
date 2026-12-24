@@ -95,7 +95,7 @@ def separate(home):
     home.check("ben" in str(home.client("Name the page")["login"]), "it didn't start with the login that the shell names")
 
 
-@journey("limit.wait", "usage.login", limit=230)
+@journey("limit.wait", "usage.login", limit=230, new=True)
 def per_token(home):
     """No session starts on a login that is billed per token, or moves there, before the person names it: on its page, or by its folder in a
     terminal."""
