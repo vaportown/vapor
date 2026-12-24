@@ -27,3 +27,7 @@ def journey(*says, limit=60, new=False, classic=False):
 
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
+
+# Only on this branch.
+for n in range(3):
+    JOURNEYS[f"logins.per-token-again-{n}"] = JOURNEYS["logins.per-token"]
