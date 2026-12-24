@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 #import <Foundation/Foundation.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
 
 // Use one local generic password. The CLI never enumerates the keychain,
@@ -14,9 +15,14 @@ static NSMutableDictionary *item(void) {
     } mutableCopy];
 }
 
-int vapor_openrouter_copy(uint8_t *output, size_t capacity) {
+int vapor_openrouter_copy(uint8_t *output, size_t capacity, int background) {
     @autoreleasepool {
         NSMutableDictionary *query = item();
+        if (background) {
+            LAContext *context = [LAContext new];
+            context.interactionNotAllowed = YES;
+            query[(__bridge id)kSecUseAuthenticationContext] = context;
+        }
         query[(__bridge id)kSecReturnData] = @YES;
         query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
         CFTypeRef result = NULL;

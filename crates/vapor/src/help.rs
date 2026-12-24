@@ -86,9 +86,12 @@ USAGE:
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]])
       To allow backup writers, use --source all --model sonnet --effort low.
-      LIST is a comma-separated subset of codex,agy,opencode in that order.
-      These helpers can read new turns when Sonnet is unavailable. OpenCode
-      uses local Ollama. Subscription fuel limits are estimates.
+      Choose backups in order from codex,agy,opencode,deepseek-flash-zdr.
+      They can read new turns when Sonnet is unavailable. The opencode backup
+      uses local Ollama. On macOS, deepseek-flash-zdr sends excerpts to Cohere
+      through OpenRouter and spends OpenCode credits. To keep the backups from
+      Settings and add it, use --fallbacks codex,helium,deepseek-flash-zdr.
+      Subscription fuel limits are estimates.
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor trail [ARGS...]                   Run Vapor Trail on this machine

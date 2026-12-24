@@ -315,11 +315,18 @@ pub(super) struct Account {
 
 impl Account {
     pub(super) fn load(&self) -> Result<Option<Login>, String> {
+        self.load_with(Login::load)
+    }
+
+    pub(super) fn load_with(
+        &self,
+        lookup: fn() -> std::io::Result<Option<Login>>,
+    ) -> Result<Option<Login>, String> {
         let state = self.wallet.snapshot()?;
         let Some(id) = &state.connection else {
             return Ok(None);
         };
-        let login = Login::load()
+        let login = lookup()
             .map_err(|_| STORE)?
             .filter(|l| l.id() == id)
             .ok_or_else(|| manual_review(&state).unwrap_or(CONNECT))?;

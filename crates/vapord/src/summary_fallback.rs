@@ -33,6 +33,19 @@ pub(super) enum Charge {
 }
 
 impl Job<'_> {
+    /// Only the source login may write for a separate session. Fail closed
+    /// for a removed login, too. Recheck after any model discovery.
+    async fn can_share(&self) -> bool {
+        let Some(id) = self.login() else {
+            return false;
+        };
+        self.state
+            .accounts()
+            .await
+            .iter()
+            .any(|a| a.id == id && !a.is_separate())
+    }
+
     pub(super) fn fallbacks(&self) -> &[Fallback] {
         &self.approval.job.policy.fallbacks
     }
@@ -79,6 +92,7 @@ impl Job<'_> {
                 return Err("withdrawn");
             }
             let family = match destination {
+                Fallback::FlashZdr | Fallback::Opencode if !self.can_share().await => continue,
                 Fallback::FlashZdr => {
                     if let Some(route) =
                         vapor::SummaryRoute::prepare(self.grant.max_microfuel).await
@@ -200,6 +214,7 @@ impl Job<'_> {
                 })
             }
             Helper::Flash(route) => {
+                let send = route.write(input)?;
                 verify.await?;
                 let (attempt, paid) = reads
                     .call_digest(
@@ -207,7 +222,7 @@ impl Job<'_> {
                         prev,
                         preview,
                         self.reserve_helper(Fallback::FlashZdr, Fallback::FLASH, lineage),
-                        || route.write(input),
+                        || send,
                     )
                     .await?;
                 Ok(Receipt {
@@ -261,12 +276,13 @@ impl Job<'_> {
         lineage: (u64, u64),
     ) -> Result<Reserved, &'static str> {
         let approval = self.approval.clone();
-        if !self.fallbacks().contains(&destination)
-            || !automatic::current(self.state, &approval).await
-        {
+        if !self.fallbacks().contains(&destination) || !self.can_share().await {
             return Err("withdrawn");
         }
         let history = history_op(&self.history, Ok).await?;
+        if !automatic::current(self.state, &approval).await || !self.can_share().await {
+            return Err("withdrawn");
+        }
         let model = model.to_owned();
         let db = self.db.clone();
         let grant = self.grant.clone();
@@ -911,8 +927,27 @@ mod tests {
                 request: "Why?",
                 response: "An answer.",
             };
-            let chosen = job.choose(SessionId(HOST.into()), &input, None).await;
-            chosen.err().expect("nobody can write")
+            if readers.contains(&Fallback::FlashZdr) {
+                assert_eq!(job.can_share().await, !logins[0].is_separate());
+                state
+                    .set_sharing(&logins[0].id, vapor_proto::Sharing::Separate)
+                    .await
+                    .unwrap();
+                assert!(!job.can_share().await);
+                for (helper, name) in [
+                    (Fallback::FlashZdr, Fallback::FLASH),
+                    (Fallback::Opencode, "ollama:test"),
+                ] {
+                    assert!(matches!(
+                        job.reserve_helper(helper, name, (1, 0)).await,
+                        Err("withdrawn")
+                    ));
+                }
+            }
+            job.choose(SessionId(HOST.into()), &input, None)
+                .await
+                .err()
+                .expect("nobody can write")
         }
 
         let signed_out = account(AccountReadiness::SignedOut);
@@ -930,6 +965,11 @@ mod tests {
         let work = separate(signed_out.clone());
         let codex_work = separate(codex(AccountReadiness::Ready));
         let more = &Fallback::SESSION_WRITERS;
+        assert_eq!(
+            reason(&[Fallback::Opencode, Fallback::FlashZdr], &[&work]).await,
+            "login"
+        );
+        let _ = reason(&[Fallback::Opencode, Fallback::FlashZdr], &[&signed_out]).await;
         let found = [
             ("Claude", reason(&[], &[&signed_out]).await),
             ("Claude, paused", reason(&[], &[&paused]).await),

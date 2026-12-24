@@ -437,6 +437,44 @@ mod tests {
     }
 
     #[test]
+    fn a_router_receipt_releases_the_hold_without_allowing_a_duplicate_call() {
+        let host = "fixture";
+        for microfuel in [0, 4900] {
+            let (db, approval, grant) = pending_turn(host);
+            let reserve = || {
+                db.reserve_summary(
+                    (&approval, &grant),
+                    (1, 0),
+                    (Fallback::FLASH, "low"),
+                    db.summary_capacity(host, 12).unwrap(),
+                    15,
+                    |_, _| Ok(Some(())),
+                )
+                .unwrap()
+            };
+            assert!(matches!(reserve(), digest::Reserved::Granted));
+            assert_eq!(
+                db.auto_summary_status(host, 15).unwrap().reserved_microfuel,
+                2_000_000
+            );
+            let measured = digest::Measured {
+                microfuel,
+                basis: Fallback::FLASH,
+            };
+            assert!(
+                db.charge_summary(host, &grant, (1, 0), measured, 16)
+                    .unwrap()
+            );
+            let status = db.auto_summary_status(host, 16).unwrap();
+            assert_eq!(
+                (status.reserved_microfuel, status.used_microfuel),
+                (0, microfuel)
+            );
+            assert!(matches!(reserve(), digest::Reserved::Refused("duplicate")));
+        }
+    }
+
+    #[test]
     fn an_ollama_or_subscription_grant_cannot_pay_a_router() {
         let choice = Choice::default();
         assert!(Fallback::valid(&Fallback::WITH_FLASH, "all", &choice));

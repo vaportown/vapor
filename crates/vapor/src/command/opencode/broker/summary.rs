@@ -16,7 +16,38 @@ const RELEASE: &str = "deepseek/deepseek-v4-flash-20260423";
 const PROVIDER: &str = "cohere/fp8";
 const INPUT: u64 = 65_536;
 const OUTPUT: u64 = 1_536;
-const UNAVAILABLE: &str = "capacity";
+
+// Do not pin the summary worker or delay runtime shutdown on a locked
+// password store. The one reader keeps its permit even after cancellation.
+static LOOKUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn lookup<T: Send + 'static>(
+    permit: &'static tokio::sync::Semaphore,
+    read: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let guard = permit.try_acquire().ok()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("summary-login".into())
+        .spawn(move || {
+            let value = read();
+            drop(guard);
+            let _ = tx.send(value);
+        })
+        .ok()?;
+    rx.await.ok()?
+}
+
+fn unbilled() -> (Attempt, u64) {
+    (
+        Attempt {
+            usage: None,
+            digest: None,
+            turn_only: None,
+        },
+        0,
+    )
+}
 
 fn quote(data: &Value, max_microfuel: u64) -> Option<Offer> {
     let mut matching = data["data"]
@@ -72,16 +103,19 @@ pub struct SummaryRoute {
 
 impl SummaryRoute {
     pub async fn prepare(max_microfuel: u64) -> Option<Self> {
-        let account = Account {
-            wallet: assist::inspect_wallet(&profile_path().ok()?).ok()?,
-            router: Router::OpenRouter,
-        };
-        account.wallet.snapshot().ok()?.limit?;
-        let login = account.load().ok()??;
-        timeout(
-            Duration::from_secs(15),
-            Self::check(account.wallet, account.router, login, max_microfuel),
-        )
+        timeout(Duration::from_secs(15), async {
+            let (account, login) = lookup(&LOOKUP, || {
+                let account = Account {
+                    wallet: assist::inspect_wallet(&profile_path().ok()?).ok()?,
+                    router: Router::OpenRouter,
+                };
+                account.wallet.snapshot().ok()?.limit?;
+                let login = account.load_with(Login::load_unattended).ok()??;
+                Some((account, login))
+            })
+            .await?;
+            Self::check(account.wallet, account.router, login, max_microfuel).await
+        })
         .await
         .ok()?
     }
@@ -154,8 +188,12 @@ impl SummaryRoute {
         ))
     }
 
-    /// Call only after reserving the same excerpt against the summary budget.
-    pub async fn write(self, input: &Input<'_>) -> Result<(Attempt, u64), &'static str> {
+    /// Validate the complete excerpt before reservation. Poll the returned
+    /// future only after the daemon grants the same turn and budget.
+    pub fn write(
+        self,
+        input: &Input<'_>,
+    ) -> Result<impl Future<Output = Result<(Attempt, u64), &'static str>>, &'static str> {
         let prompt = chapter::prompt(input).map_err(|_| "unqualified")?;
         // Allow a token per byte of the complete prompt plus the chat template.
         if prompt.len() as u64 + 2048 > INPUT {
@@ -171,7 +209,13 @@ impl SummaryRoute {
             "messages":[{"role":"user","content":prompt}]
         }))
         .map_err(|_| "unqualified")?;
-        let (router, login, debit) = self.reserve().map_err(|_| UNAVAILABLE)?;
+        Ok(self.send(input, bytes))
+    }
+
+    async fn send(self, input: &Input<'_>, bytes: Vec<u8>) -> Result<(Attempt, u64), &'static str> {
+        let Ok((router, login, debit)) = self.reserve() else {
+            return Ok(unbilled());
+        };
         let result = router
             .chat(&login, bytes.into())
             .await
@@ -186,7 +230,7 @@ impl SummaryRoute {
                     .wallet
                     .update(|l| l.reject(debit.number))
                     .map_err(|_| "usage")?;
-                return Err(UNAVAILABLE);
+                return Ok(unbilled());
             }
             return Err("usage");
         }
@@ -249,7 +293,7 @@ async fn receive(
     }
     let cost = stream.receipt().ok_or("usage")?.microfuel();
     debit.settle(&stream).map_err(|_| "usage")?;
-    let (digest, turn_only) = if stopped {
+    let (digest, turn_only) = if stopped && usage.is_some() {
         chapter::parse_answer(&answer, input)
     } else {
         (None, None)
@@ -262,6 +306,24 @@ async fn receive(
         },
         cost,
     ))
+}
+
+#[tokio::test]
+async fn cancelling_a_password_read_does_not_start_another_reader() {
+    static PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (finish, wait) = std::sync::mpsc::channel();
+    let task = tokio::spawn(lookup(&PERMIT, move || {
+        started.send(()).ok()?;
+        wait.recv().ok()
+    }));
+    running.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(lookup(&PERMIT, || Some(1)).await, None);
+    finish.send(()).unwrap();
+    drop(PERMIT.acquire().await.unwrap());
+    assert_eq!(lookup(&PERMIT, || Some(2)).await, Some(2));
 }
 
 #[cfg(test)]

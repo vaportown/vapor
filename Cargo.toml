@@ -29,6 +29,7 @@ homepage = "https://vapor.town"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
+vapor = { version = "0.8.3", path = "crates/vapor" }
 vapor-proto = { version = "0.8.3", path = "crates/vapor-proto" }
 vapor-events = { version = "0.8.3", path = "crates/vapor-events" }
 vapor-notify = { version = "0.8.3", path = "crates/vapor-notify" }

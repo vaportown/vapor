@@ -148,6 +148,12 @@ impl Fixture {
                                 .unwrap();
                                 assert_eq!(body["model"], held.model);
                                 if body["model"] == "deepseek/deepseek-v4-flash" {
+                                    if matches!(mode, Outcome::Declined) {
+                                        return Ok(response(
+                                            StatusCode::PAYMENT_REQUIRED,
+                                            json!({}),
+                                        ));
+                                    }
                                     assert_eq!(body["provider"]["only"], json!(["cohere/fp8"]));
                                     assert_eq!(body["provider"]["data_collection"], "deny");
                                     assert_eq!(body["provider"]["zdr"], true);
@@ -166,10 +172,15 @@ impl Fixture {
                                     };
                                     let first = json!({"id":"gen-fixture-0","model":held.model,
                                         "choices":[{"delta":{"content":content},"finish_reason":null}]});
-                                    let receipt = json!({"id":"gen-fixture-0","model":held.model,
+                                    let mut receipt = json!({"id":"gen-fixture-0","model":held.model,
                                         "choices":[{"delta":{},"finish_reason":"stop"}],
                                         "usage":{"prompt_tokens":500,"completion_tokens":100,
                                             "cost":"0.000049","is_byok":false}});
+                                    if matches!(mode, Outcome::Truncated) {
+                                        receipt["usage"]["completion_tokens"] = json!(0);
+                                        receipt["choices"][0]["finish_reason"] =
+                                            json!("content_filter");
+                                    }
                                     let mut wire = format!("data: {first}\n\n");
                                     if !matches!(mode, Outcome::Interrupted) {
                                         wire.push_str(&format!(
@@ -374,7 +385,13 @@ async fn a_summary_charges_its_receipt_even_for_bad_json_and_holds_a_lost_reply(
         current_chapter: "",
         previous_chapter: "",
     };
-    for mode in [Outcome::Complete, Outcome::WrongModel, Outcome::Interrupted] {
+    for mode in [
+        Outcome::Complete,
+        Outcome::WrongModel,
+        Outcome::Interrupted,
+        Outcome::Declined,
+        Outcome::Truncated,
+    ] {
         let root = tempfile::tempdir().unwrap();
         let wallet = ledger(root.path());
         let fixture = Fixture::serve(wallet.clone(), mode).await;
@@ -388,9 +405,23 @@ async fn a_summary_charges_its_receipt_even_for_bad_json_and_holds_a_lost_reply(
         drop(route);
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
         assert!(wallet.read().unwrap().pending.is_none());
-        let result = prepare(2_000_000).await.unwrap().write(&input).await;
+        let expanded = "\u{1}".repeat(15_000);
+        let invalid = vapor_providers::digest::Input {
+            request: &expanded,
+            ..input
+        };
+        assert!(prepare(2_000_000).await.unwrap().write(&invalid).is_err());
+        let send = prepare(2_000_000).await.unwrap().write(&input).unwrap();
+        assert!(wallet.read().unwrap().pending.is_none());
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        let result = send.await;
         let ledger = wallet.read().unwrap();
-        if matches!(mode, Outcome::Interrupted) {
+        if matches!(mode, Outcome::Declined) {
+            let (attempt, charge) = result.expect("known rejection releases both holds");
+            assert_eq!(charge, 0);
+            assert!(attempt.digest.is_none() && attempt.usage.is_none());
+            assert!(ledger.pending.is_none());
+        } else if matches!(mode, Outcome::Interrupted) {
             assert!(result.is_err());
             assert_eq!(
                 ledger.pending.unwrap().generation.as_deref(),

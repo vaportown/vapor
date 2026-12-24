@@ -9,7 +9,7 @@ repository.workspace = true
 description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
 [dependencies]
-vapor = { path = "../vapor" }
+vapor.workspace = true
 sha2.workspace = true
 tokio-rustls.workspace = true
 vapor-store.workspace = true

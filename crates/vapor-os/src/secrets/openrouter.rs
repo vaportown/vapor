@@ -69,7 +69,13 @@ impl Login {
 
     pub fn load() -> io::Result<Option<Self>> {
         outside_tests()?;
-        platform::load()?.map(Self::decode).transpose()
+        platform::load(false)?.map(Self::decode).transpose()
+    }
+
+    /// A background reader may never open a password dialog.
+    pub fn load_unattended() -> io::Result<Option<Self>> {
+        outside_tests()?;
+        platform::load(true)?.map(Self::decode).transpose()
     }
 
     pub fn forget() -> io::Result<()> {
@@ -87,15 +93,15 @@ mod platform {
     }
 
     unsafe extern "C" {
-        fn vapor_openrouter_copy(output: *mut u8, capacity: usize) -> i32;
+        fn vapor_openrouter_copy(output: *mut u8, capacity: usize, background: i32) -> i32;
         fn vapor_openrouter_write(bytes: *const u8, length: usize) -> i32;
         fn vapor_openrouter_forget() -> i32;
     }
 
-    pub fn load() -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    pub fn load(background: bool) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         let mut bytes = Zeroizing::new(vec![0; MAX]);
         // SAFETY: the synchronous copy bounds its write by this live buffer.
-        match unsafe { vapor_openrouter_copy(bytes.as_mut_ptr(), bytes.len()) } {
+        match unsafe { vapor_openrouter_copy(bytes.as_mut_ptr(), bytes.len(), background.into()) } {
             0 => Ok(None),
             n if n > 0 && n as usize <= MAX => {
                 bytes.truncate(n as usize);
@@ -147,7 +153,11 @@ mod platform {
         cmd.args(["application", "town.vapor.cli", "provider", "openrouter"]);
         cmd
     }
-    pub fn load() -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    pub fn load(background: bool) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        // secret-tool lookup can ask the person to unlock the collection.
+        if background {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let mut child = command("lookup").stdout(Stdio::piped()).spawn()?;
         let mut bytes = Zeroizing::new(Vec::with_capacity(MAX + 1));
         let read = child
@@ -190,7 +200,7 @@ mod platform {
     pub fn installed() -> bool {
         false
     }
-    pub fn load() -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    pub fn load(_: bool) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         Err(invalid())
     }
     pub fn save(_: &[u8]) -> io::Result<()> {
@@ -217,6 +227,7 @@ mod tests {
         assert!(Login::new("short", value).is_err());
         assert!(Login::decode(Zeroizing::new(vec![0; MAX + 1])).is_err());
         assert!(!Login::store_installed());
+        assert!(Login::load_unattended().is_err());
         assert!(original.save().is_err() && Login::load().is_err() && Login::forget().is_err());
     }
 }

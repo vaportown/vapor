@@ -16,7 +16,7 @@ fn main() {
             .file("src/secrets/openrouter.m")
             .flag("-fobjc-arc")
             .compile("vapor_openrouter");
-        for framework in ["Foundation", "Security"] {
+        for framework in ["Foundation", "Security", "LocalAuthentication"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         println!("cargo:rustc-link-lib=objc");
