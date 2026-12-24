@@ -937,7 +937,11 @@ pub fn claim_codex_reset_sync(
             })
         }
         "reset" | "alreadyRedeemed" => {
-            let verified = read_usage_on(&mut client, observed_at_secs, deadline, false)?;
+            let mut verified = read_usage_on(&mut client, observed_at_secs, deadline, false)?;
+            // After the lock wait and the consume. A session that was refused meanwhile goes on
+            // only when this reading is newer than its refusal.
+            let read_at = observed_at_secs + started.elapsed().as_secs();
+            verified.usage.observed_at_secs = read_at;
             if !verified.verified_chatgpt
                 || reading.account_id != verified.account_id
                 || reading.email != verified.email
@@ -956,12 +960,7 @@ pub fn claim_codex_reset_sync(
                 );
                 journal.mark_restored_until(
                     &idempotency_key,
-                    // Measured from the re-read, after the lock wait and the consume.
-                    restored_until(
-                        &reading.usage,
-                        &verified.usage,
-                        observed_at_secs + started.elapsed().as_secs(),
-                    ),
+                    restored_until(&reading.usage, &verified.usage, read_at),
                 );
                 journal.save_atomic(journal_path)?;
                 Ok(CodexClaimOutcome {

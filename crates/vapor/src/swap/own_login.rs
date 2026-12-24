@@ -217,7 +217,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && !full
             && match wait.waiting_for {
                 WaitFor::Usage => {
-                    // The reading that confirms a claim has the time at which that began.
+                    // Codex can confirm the session's own claim in the second of its refusal.
                     let confirmed = wait.own_claim(now) == Some(ClaimResetStatus::Restored);
                     reading.is_some_and(|at| {
                         at <= now && (at > wait.refused || confirmed && at == wait.refused)
