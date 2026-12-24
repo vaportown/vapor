@@ -64,6 +64,7 @@ struct Session {
     start: Instant,
     now: u64,
     typing: bool,
+    pointing: bool,
     router: InputRouter,
     judged: Vec<(String, String)>,
 }
@@ -88,6 +89,7 @@ impl Session {
             start: Instant::now(),
             now: 0,
             typing: false,
+            pointing: false,
             judged: Vec::new(),
         };
         session.draws(b"\x1b[?1049h");
@@ -126,7 +128,7 @@ impl Session {
             answering: self.approver.answering(at),
             keys: self.router.input_generation(),
             input: self.router.selection().generation,
-            typing: self.typing,
+            typing: self.typing || self.pointing,
             person: &self.router.input,
         };
         if self.pty.look(&mut self.host, &view, occasion).unwrap() {
@@ -424,6 +426,72 @@ fn a_pointer_that_crosses_the_pane_takes_no_answer_away() {
         session.waits(3_000);
         assert_eq!(session.size(), SMALL, "one look is enough");
         assert_eq!(session.offered(), offered);
+    }
+}
+
+// [queue.unsure]
+/// The mouse crossed the pane in the second before a long request appeared. Nobody typed, so the
+/// request takes the way of every other one: to the rules, to a judge, or to the person.
+#[test]
+fn a_mouse_that_had_just_moved_sends_no_long_request_to_the_person() {
+    for recorded in &RECORDED {
+        let [still, moved] = [false, true].map(|moved| {
+            let mut session = Session::new(recorded, ApprovalMode::Auto);
+            session.pointing = moved;
+            session.waits(300);
+            session.pointing = false;
+            session.waits(20);
+            session.redraws(recorded.large, LARGE);
+            session.redraws(recorded.small, SMALL);
+            session.waits(1_000);
+            let asks = session.approver.waiting_message().is_some();
+            (
+                session.judged.len(),
+                session.approver.answering(session.at()),
+                asks,
+            )
+        });
+        assert_eq!(
+            moved, still,
+            "{:?}: a judge, a key, the person",
+            recorded.provider
+        );
+    }
+}
+
+/// A look starts once the mouse and the client rest. Until then the request waits, but not for
+/// good.
+#[test]
+fn a_long_request_waits_two_seconds_for_its_look_to_start() {
+    for (recorded, mouse) in RECORDED.iter().flat_map(|r| [(r, false), (r, true)]) {
+        let mut session = Session::new(recorded, ApprovalMode::Auto);
+        session.pointing = mouse;
+        let mut heard = None;
+        for _ in 0..150 {
+            if !mouse {
+                // Something in each pass, and the menu stays as it is.
+                session.now += 20;
+                session.draws(b"\x1b7\x1b8");
+                session.now -= 20;
+            }
+            session.waits(20);
+            if session.approver.waiting_message().is_some() {
+                heard.get_or_insert(session.now);
+            }
+        }
+        let which = (recorded.provider, if mouse { "mouse" } else { "client" });
+        assert!(
+            matches!(heard, Some(2_000..=2_100)),
+            "{which:?}: they hear of it after {heard:?} ms"
+        );
+        assert_eq!(session.size(), SMALL, "{which:?}");
+        // Afterwards they get the whole text.
+        session.pointing = false;
+        session.waits(20);
+        session.redraws(recorded.large, LARGE);
+        session.redraws(recorded.small, SMALL);
+        let (_, text) = session.offered().expect("the person can answer it");
+        assert!(has_all(&text, recorded.ends), "{which:?}: {text}");
     }
 }
 
