@@ -37,26 +37,37 @@ fn confirmed() -> CodexClaimOutcome {
 }
 
 #[tokio::test]
-async fn a_late_reset_cannot_restore_a_removed_or_reenrolled_harness() {
-    for reenroll in [false, true] {
-        let (state, account, revision) = fixture(None).await;
+async fn a_late_reset_cannot_restore_a_removed_harness_or_reach_the_next_one() {
+    let (_, account, _) = fixture(None).await;
+    let signed_in = |email: &str| {
+        let mut row = account.clone();
+        let login = serde_json::json!({ "email": email });
+        row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), login);
+        row
+    };
+    let account = signed_in("ana@example.com");
+    let folder = AccountRecord {
+        config_dir: Some("/fixture/other".into()),
+        ..account.clone()
+    };
+    for next in [None, Some(folder), Some(signed_in("ben@example.com"))] {
+        let (state, _, _) = fixture(None).await;
         let mut events = state.subscribe();
         let id = account.id.clone();
         {
             let mut ledger = state.ledger().write().await;
             ledger.remove_account(&id, false).unwrap();
-            if reenroll {
-                // Even identical bytes describe another enrollment.
-                ledger.upsert_account(account.clone());
+            if let Some(next) = &next {
+                ledger.upsert_account(next.clone());
             }
         }
         let expected = state.ledger().read().await.account_revision(&id);
         let response = state
-            .finish_codex_reset(account.clone(), revision, Ok(confirmed()))
+            .finish_codex_reset(account.clone(), Ok(confirmed()))
             .await
             .unwrap();
         let ledger = state.ledger().read().await;
-        assert_eq!(ledger.get_account(&id), reenroll.then_some(&account));
+        assert_eq!(ledger.get_account(&id), next.as_ref());
         assert_eq!(ledger.account_revision(&id), expected);
         ledger.verify_invariants().unwrap();
         assert_eq!(response.status, ClaimResetStatus::Unavailable);
@@ -175,8 +186,7 @@ async fn an_edit_during_persistence_cannot_publish_the_previous_reset() {
     let (state, mut account, revision) = fixture(Some(path.clone())).await;
     let mut events = state.subscribe();
     let guard = state.inner.persist_lock.lock().await;
-    let mut commit =
-        std::pin::pin!(state.finish_codex_reset(account.clone(), revision, Ok(confirmed())));
+    let mut commit = std::pin::pin!(state.finish_codex_reset(account.clone(), Ok(confirmed())));
     assert!(futures_util::poll!(&mut commit).is_pending());
     {
         let mut ledger = state.ledger().try_write().unwrap();
@@ -194,25 +204,127 @@ async fn an_edit_during_persistence_cannot_publish_the_previous_reset() {
     assert_eq!(response.status, ClaimResetStatus::Unavailable);
 }
 
+/// What can happen to a login while Codex answers a claim for it.
+type Meanwhile = fn(&mut PoolLedger, &AccountId, u64);
+
+const MEANWHILE: [(&str, Meanwhile); 7] = [
+    ("nothing", |_, _, _| {}),
+    ("a session notes its limit", |pool, id, now| {
+        pool.note_account_limit(id, now + 3_600, now).unwrap();
+    }),
+    ("the old week is read again", |pool, id, now| {
+        let full = week(10_000, now, now + 86_400);
+        pool.update_account_usage(id, full).unwrap();
+        assert!(pool.sync_meter_readiness(id, now));
+    }),
+    ("a session starts on it", |pool, _, now| {
+        pool.acquire(&codex_lease(), now, &Default::default())
+            .unwrap();
+    }),
+    ("an older limit runs out", |pool, id, now| {
+        pool.note_account_limit(id, now - 1, now - 60).unwrap();
+        assert_eq!(pool.expire_limits(now).len(), 1);
+    }),
+    ("it gets another name", |pool, id, _| {
+        let mut row = pool.get_account(id).unwrap().clone();
+        row.label = "Work".into();
+        pool.upsert_account(row);
+    }),
+    ("its sign-in is checked", |pool, id, _| {
+        pool.observe_account_readiness(id, AccountReadiness::Ready)
+            .unwrap();
+    }),
+];
+
+fn week(used: u16, observed_at_secs: u64, resets: u64) -> UsageSnapshot {
+    UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    }
+}
+
+// [limit.wait] Codex confirmed the reset, so it is spent. Whatever changed on the login since the
+// claim began, it has its new week, the offer is gone, and the session can stay.
 #[tokio::test]
-async fn a_repeated_operator_hold_wins_over_a_late_reset() {
+async fn a_confirmed_reset_counts_whatever_happened_to_the_login_meanwhile() {
+    use vapor_proto::{QuotaMarkKind, QuotaResetCause};
+    let now = DaemonState::now_secs();
+    let mut old = week(8_000, now - 60, now + 86_400);
+    old.earned_reset_available = true;
+    let new = week(0, now, now + 604_800);
+    for (what, happens) in MEANWHILE {
+        let (state, account, _) = fixture(None).await;
+        let id = &account.id;
+        let (ends, by_vapor) = (vec![None], true);
+        let offer = crate::home::usage::Banked { ends, by_vapor };
+        state.usage_notes().bank(id, offer);
+        let row = {
+            let mut pool = state.ledger().write().await;
+            let row = pool.update_account_usage(id, old.clone()).unwrap();
+            happens(&mut pool, id, now);
+            row
+        };
+        let mut outcome = confirmed();
+        outcome.updated_usage = Some(new.clone());
+        let answer = state.finish_codex_reset(row, Ok(outcome)).await.unwrap();
+        assert_eq!(answer.status, ClaimResetStatus::Restored, "{what}");
+        let after = state.account(id).await.unwrap();
+        assert_eq!(after.readiness, AccountReadiness::Ready, "{what}");
+        assert_eq!(after.usage.as_ref(), Some(&new), "{what}");
+        assert!(state.usage_notes().offer(id, now).is_none(), "{what}");
+        let marks = state.quota_history(Some(id), 0).unwrap().marks;
+        let resets = marks.iter().filter(|m| m.kind == QuotaMarkKind::Reset);
+        let causes: Vec<_> = resets.map(|m| m.cause).collect();
+        assert_eq!(causes, [Some(QuotaResetCause::Claimed)], "{what}");
+    }
+}
+
+// The reset is in the pool already when somebody gives the login another name.
+#[tokio::test]
+async fn a_new_name_while_the_pool_is_saved_takes_no_reset_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let (state, mut account, _) = fixture(Some(path)).await;
+    let guard = state.inner.persist_lock.lock().await;
+    let mut commit = std::pin::pin!(state.finish_codex_reset(account.clone(), Ok(confirmed())));
+    assert!(futures_util::poll!(&mut commit).is_pending());
+    account.label = "Work".into();
+    account.usage = confirmed().updated_usage;
+    state
+        .ledger()
+        .try_write()
+        .unwrap()
+        .upsert_account(account.clone());
+    drop(guard);
+    let answer = commit.await.unwrap();
+    assert_eq!(answer.status, ClaimResetStatus::Restored);
+    assert_eq!(state.account(&account.id).await, Some(account));
+}
+
+#[tokio::test]
+async fn a_late_reset_leaves_a_repeated_hold_in_effect() {
     let (state, account, _) = fixture(None).await;
     let hold = AccountReadiness::Held {
         reason: "Maintenance".into(),
     };
-    let (held, revision) = {
+    let mut held = {
         let mut ledger = state.ledger().write().await;
         let held = ledger
             .set_account_readiness(&account.id, hold.clone())
             .unwrap();
-        let revision = ledger.account_revision(&account.id).unwrap();
         ledger.set_account_readiness(&account.id, hold).unwrap();
-        (held, revision)
+        held
     };
     state
-        .finish_codex_reset(held.clone(), revision, Ok(confirmed()))
+        .finish_codex_reset(held.clone(), Ok(confirmed()))
         .await
         .unwrap();
+    held.usage = confirmed().updated_usage;
     assert_eq!(state.account(&account.id).await, Some(held));
 }
 
@@ -236,10 +348,9 @@ async fn a_confirmed_reset_clears_only_the_quota() {
         let row = ledger
             .observe_account_readiness(id, expected.clone())
             .unwrap();
-        let revision = ledger.account_revision(id).unwrap();
         drop(ledger);
         let response = state
-            .finish_codex_reset(row, revision, Ok(confirmed()))
+            .finish_codex_reset(row, Ok(confirmed()))
             .await
             .unwrap();
         assert_eq!(response.status, ClaimResetStatus::Restored);
@@ -271,7 +382,7 @@ async fn a_current_reset_survives_a_usage_sample_and_preserves_a_timed_hold() {
         };
         let mut events = state.subscribe();
         let response = state
-            .finish_codex_reset(captured, revision, Ok(confirmed()))
+            .finish_codex_reset(captured, Ok(confirmed()))
             .await
             .unwrap();
         assert_eq!(response.status, ClaimResetStatus::Restored);
@@ -448,17 +559,7 @@ async fn an_enrollment_issues_a_single_offer_without_an_extra_usage_observation(
 // was confirmed.
 #[tokio::test]
 async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
-    use vapor_proto::{BasisPoints, QuotaWindow};
     let now = DaemonState::now_secs();
-    let week = |used: u16, observed_at_secs: u64, resets: u64| UsageSnapshot {
-        observed_at_secs,
-        weekly: Some(QuotaWindow {
-            used: BasisPoints(used),
-            resets_at_secs: Some(resets),
-            window_secs: 604_800,
-        }),
-        ..Default::default()
-    };
     let (state, account, _) = fixture(None).await;
     let id = &account.id;
     let full = week(10_000, now - 60, now + 86_400);
@@ -469,17 +570,10 @@ async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
         .update_account_usage(id, full)
         .unwrap();
     state.note_login_limit(id).await;
-    let (row, revision) = {
-        let ledger = state.ledger().read().await;
-        let row = ledger.get_account(id).cloned().unwrap();
-        (row, ledger.account_revision(id).unwrap())
-    };
+    let row = state.account(id).await.unwrap();
     let mut outcome = confirmed();
     outcome.updated_usage = Some(week(0, now, now + 604_800));
-    let response = state
-        .finish_codex_reset(row, revision, Ok(outcome))
-        .await
-        .unwrap();
+    let response = state.finish_codex_reset(row, Ok(outcome)).await.unwrap();
     assert_eq!(response.status, ClaimResetStatus::Restored);
     state.note_login_limit(id).await;
     let after = state.account(id).await.unwrap();
@@ -526,11 +620,10 @@ async fn a_session_can_report_a_new_limit_immediately_after_a_codex_reset() {
     }
     report().await.unwrap();
     let limited = state.account(id).await.unwrap();
-    let revision = state.ledger().read().await.account_revision(id).unwrap();
     let mut outcome = confirmed();
     outcome.updated_usage = Some(week(BasisPoints::ZERO));
     let result = state
-        .finish_codex_reset(limited, revision, Ok(outcome))
+        .finish_codex_reset(limited, Ok(outcome))
         .await
         .unwrap();
     assert_eq!(result.status, ClaimResetStatus::Restored);
@@ -643,23 +736,19 @@ async fn a_confirmed_claim_and_a_reported_limit_enter_the_quota_history() {
         ..Default::default()
     };
     let (state, account, _) = fixture(None).await;
-    let (account, revision) = {
-        let mut ledger = state.ledger().write().await;
-        let account = ledger
-            .update_account_usage(&account.id, week(10_000, now - 60))
-            .unwrap();
-        (
-            account.clone(),
-            ledger.account_revision(&account.id).unwrap(),
-        )
-    };
+    let account = state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(&account.id, week(10_000, now - 60))
+        .unwrap();
     state
         .record_limit_reached(&account.id, account.provider)
         .await;
     let mut outcome = confirmed();
     outcome.updated_usage = Some(week(0, now - 30));
     let response = state
-        .finish_codex_reset(account.clone(), revision, Ok(outcome))
+        .finish_codex_reset(account.clone(), Ok(outcome))
         .await
         .unwrap();
     assert_eq!(response.status, ClaimResetStatus::Restored);

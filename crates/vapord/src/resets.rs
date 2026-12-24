@@ -187,7 +187,6 @@ fn week(usage: Option<&UsageSnapshot>, now: u64) -> QuotaWindow {
 
 /// Keep the comparison tied to the enrollment and organization that pressed the button.
 struct Attempt {
-    revision: u64,
     login: Login,
     before: Option<UsageSnapshot>,
     pressed_at: u64,
@@ -649,7 +648,7 @@ impl DaemonState {
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
         let claiming = self.claiming(id);
-        let (revision, enrolled) = {
+        let enrolled = {
             let ledger = self.ledger().read().await;
             let current = ledger.get_account(id).ok_or(Stop::NoAnswer)?;
             if current.provider != row.provider
@@ -658,10 +657,7 @@ impl DaemonState {
             {
                 return Err(Stop::NoAnswer);
             }
-            (
-                ledger.account_revision(id).ok_or(Stop::NoAnswer)?,
-                current.clone(),
-            )
+            current.clone()
         };
         let row = &enrolled;
         if vapor_providers::interrupted::account_held(row) {
@@ -748,7 +744,6 @@ impl DaemonState {
         crate::home::touch(self);
         let (state, bin) = (self.clone(), bin.to_owned());
         let attempt = Attempt {
-            revision,
             login,
             before,
             pressed_at,
@@ -779,7 +774,7 @@ impl DaemonState {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(wait)).await;
-            if !self.claim_current(row, attempt.revision).await {
+            if !self.claim_current(row).await {
                 return;
             }
             let Some((login, report)) = self.read_login(row, bin).await else {
@@ -805,8 +800,11 @@ impl DaemonState {
                 break;
             }
         }
-        if !self.claim_current(row, attempt.revision).await {
+        if !self.claim_current(row).await {
             return;
+        }
+        if reading.is_none() {
+            reading = self.read_since(&row.id, attempt, scope).await;
         }
         let missing = reading.is_none();
         let mut usage = if let Some(reading) = reading {
@@ -839,7 +837,7 @@ impl DaemonState {
             .usage_notes()
             .offer(&row.id, Self::now_secs())
             .is_some();
-        match self.finish_reset(row, attempt.revision, Some(usage)).await {
+        match self.finish_reset(row, Some(usage)).await {
             Ok(true) if missing => {
                 let title = "The reset was claimed. Vapor couldn't read the new numbers yet.";
                 let content = Content {
@@ -854,6 +852,19 @@ impl DaemonState {
             Ok(false) => {}
             Err(error) => eprintln!("vapord: could not save a claimed reset: {error}"),
         }
+    }
+
+    /// The numbers that the pool has read since the press, if they show the new week.
+    async fn read_since(
+        &self,
+        id: &AccountId,
+        attempt: &Attempt,
+        scope: ResetScope,
+    ) -> Option<UsageSnapshot> {
+        let (before, after) = (attempt.before.as_ref()?, self.account(id).await?.usage?);
+        let change = reset_evidence(before, &after, Self::now_secs(), scope);
+        let new = after.observed_at_secs >= attempt.pressed_at;
+        (new && change == Some(MeterChange::Reset)).then_some(after)
     }
 
     /// Does something on claude.ai as the account of this login.
