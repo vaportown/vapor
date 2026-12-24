@@ -231,7 +231,8 @@ print(json.dumps(answer))'
         if waits and self.version() != self.old:
             raise Miss(f"right after the installer the daemon is {self.version()}")
         screen = self.open()
-        if waits and UPDATED not in self.typed.text():
+        # When the old service answers slowly, the screen opens in this tab and covers the line. Only the recording still has it then.
+        if waits and UPDATED.encode() not in open(self.typed.tape.path, "rb").read():
             raise Miss(f"`vapor` started the new service and said: {self.typed.text()[:300]}")
         self.runs(self.new)
         return screen
