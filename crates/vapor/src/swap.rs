@@ -7493,7 +7493,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         drop(destination);
                         looks_again += 1;
-                        std::thread::sleep(Duration::from_millis(5 * looks_again));
+                        let delay = Duration::from_millis(5 * looks_again);
+                        if original_current {
+                            std::thread::sleep(delay);
+                        } else {
+                            // A workflow can report again while we draw its last update.
+                            // Drain the burst between looks without holding the input lock.
+                            active.pump(host_out, false, delay, |_| false)?;
+                        }
                         queue.push_front(RotationEffect::CheckOriginalBeforeStop);
                         continue;
                     }
@@ -15473,6 +15480,68 @@ mod tests {
         }
     }
 
+    // [limit.switch] The reader can publish a frame as the terminal takes the pool's answer.
+    #[test]
+    fn an_answer_racing_a_workflow_report_is_judged_after_the_report() {
+        use vapor_vt::samples::{CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_MENU, CLAUDE_WORKING};
+        let report = "\x1b]7501;state=working:id=workflow:app=claude-code:progress=1\x07";
+        for limit in [CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_HISTORY] {
+            let another_turn = format!("{CLAUDE_WORKING}{limit}");
+            for (output, expected) in [
+                (report, Some(42)),
+                (CLAUDE_WORKING, None),
+                (another_turn.as_str(), None),
+                ("\x1b]7501;state=blocked:kind=question\x07", None),
+            ] {
+                let (mut active, reader, ..) = idle_handoff_client();
+                active.draw(limit.as_bytes());
+                let original = ScreenView::read(&active).classification;
+                assert!(is_stop_screen(original));
+                let router = InputRouter::new(Arc::clone(&active.writer));
+                let mut host = Vec::new();
+                let mut answer = Some(42);
+                let result = active
+                    .wait_at_limit(&mut host, false, &router, 0, original, || {
+                        let value = answer.take().expect("the pool answered only once");
+                        reader
+                            .send(PtyEvent::Output(output.as_bytes().to_vec()))
+                            .unwrap();
+                        Ok(value)
+                    })
+                    .unwrap();
+                assert_eq!(result, expected, "{original:?} {output:?}");
+                assert_eq!(host, output.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_or_exit_during_a_split_report_cancels_an_answer_in_hand() {
+        for exit in [false, true] {
+            let (mut active, reader, ..) = idle_handoff_client();
+            active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+            let original = ScreenView::read(&active).classification;
+            let router = InputRouter::new(Arc::clone(&active.writer));
+            let mut host = FailingHost(|_| {
+                if !exit {
+                    router.forward(b"x");
+                }
+                false
+            });
+            let result = active
+                .wait_at_limit(&mut host, false, &router, 0, original, || {
+                    reader
+                        .send(PtyEvent::Output(b"\x1b]7501;state=".to_vec()))
+                        .unwrap();
+                    reader.send(PtyEvent::Eof).unwrap();
+                    Ok(42)
+                })
+                .unwrap();
+            assert_eq!(result, None);
+            assert_eq!(active.eof_seen, exit);
+        }
+    }
+
     #[test]
     fn an_answer_waits_for_the_rest_of_a_frame() {
         let (mut active, reader, ..) = idle_handoff_client();
@@ -15659,6 +15728,7 @@ mod tests {
             "native question",
             "native cycle",
             "title during the look",
+            "workflow burst during the look",
             "half a frame",
             "helper ended",
         ] {
@@ -15694,6 +15764,7 @@ mod tests {
                     | "native working"
                     | "native cycle"
                     | "title during the look"
+                    | "workflow burst during the look"
                     | "half a frame"
                     | "helper ended"
             );
@@ -15713,14 +15784,26 @@ mod tests {
             let later = original.clone();
             current.on_poll = match progress {
                 "title during the look" => Some(&b"\x1b]0;still here\x07"[..]),
+                "workflow burst during the look" => {
+                    Some(&b"\x1b]7501;state=working:id=workflow\x07"[..])
+                }
                 "half a frame" => Some(&b"\x1b[?2026l"[..]),
                 _ => None,
             }
             .map(|rest| -> Arc<dyn Fn() + Send + Sync> {
                 let later = Mutex::new(later);
                 Arc::new(move || {
-                    let rest = PtyEvent::Output(rest.to_vec());
-                    later.lock().unwrap().send(rest).unwrap();
+                    // One more than eight passes of 128 reads. The terminal needs to keep
+                    // reading between looks to reach the end of the reports.
+                    let count = if progress == "workflow burst during the look" {
+                        8 * 128 + 1
+                    } else {
+                        1
+                    };
+                    let reader = later.lock().unwrap();
+                    for _ in 0..count {
+                        reader.send(PtyEvent::Output(rest.to_vec())).unwrap();
+                    }
                 })
             });
             active.child = Box::new(current.clone());
@@ -15808,7 +15891,10 @@ mod tests {
             )
             .unwrap();
             let initial = reader.request().blocking_recv().unwrap().0;
-            active.settings = Some(reader.clone());
+            // No settings worker to drain output on the session's behalf in this case.
+            if progress != "workflow burst during the look" {
+                active.settings = Some(reader.clone());
+            }
             config.use_settings(reader, initial);
             let store = LocalPoolStore::in_memory();
             let lease = |account: &AccountRecord, exclude_accounts| {

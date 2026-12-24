@@ -39,7 +39,6 @@ impl LivePty {
         if !router.input_current(input) || self.eof_seen {
             return Ok(None);
         }
-        let progress = self.progress_seq;
         let original = ScreenView::read(self).classification;
         let (send, receive) = mpsc::channel();
         let waiting = Arc::new(());
@@ -55,6 +54,21 @@ impl LivePty {
         {
             return Ok(None);
         }
+        self.wait_at_limit(host, answer_query, router, input, original, || {
+            receive.try_recv()
+        })
+    }
+
+    pub(super) fn wait_at_limit<R>(
+        &mut self,
+        host: &mut impl Write,
+        answer_query: bool,
+        router: &InputRouter,
+        input: u64,
+        original: ScreenClassification,
+        mut receive: impl FnMut() -> Result<R, mpsc::TryRecvError>,
+    ) -> Result<Option<R>, String> {
+        let progress = self.progress_seq;
         // A refusal stands beside background work that goes on reporting.
         let current = |pty: &LivePty| {
             router.input_current(input)
@@ -67,19 +81,20 @@ impl LivePty {
             answer_query,
             Duration::from_secs(90),
             |pty| {
+                // The reader can publish another frame while we take the answer.
+                // Keep it through the redraw and let the frame decide whether it applies.
+                if reply.is_none() {
+                    match receive() {
+                        Ok(result) => reply = Some(result),
+                        Err(mpsc::TryRecvError::Empty) => return !current(pty),
+                        Err(mpsc::TryRecvError::Disconnected) => return true,
+                    }
+                }
                 if !current(pty) {
+                    reply = None;
                     return true;
                 }
-                // The answer is judged by a whole frame below.
-                if !pty.output_current() || !pty.screen.frame_complete() {
-                    return false;
-                }
-                match receive.try_recv() {
-                    Ok(result) => reply = Some(result),
-                    Err(mpsc::TryRecvError::Empty) => return false,
-                    Err(mpsc::TryRecvError::Disconnected) => {}
-                }
-                true
+                pty.screen.frame_complete() && pty.output_current()
             },
             |pty| {
                 current(pty)
@@ -87,11 +102,7 @@ impl LivePty {
                         || !at_work(classify(to_vt_provider(pty.provider), &pty.screen)))
             },
         )?;
-        if ready != prompt::PromptWait::Ready
-            || !current(self)
-            || !self.output_current()
-            || ScreenView::read(self).classification != original
-        {
+        if ready != prompt::PromptWait::Ready || ScreenView::read(self).classification != original {
             return Ok(None);
         }
         Ok(reply)
