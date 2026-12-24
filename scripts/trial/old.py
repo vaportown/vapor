@@ -25,6 +25,10 @@ RELEASES = {
               "aarch64-apple-darwin": "09544bbd20c5e558c62a019c9385bd796dc85243df193b63e8469d3a4cff42e8",
               "x86_64-unknown-linux-gnu": "fe510679f5c3f0dc342e50bba8c49c8b271af2301fec404117ff9f21c028a76a",
               "aarch64-unknown-linux-musl": "acdf1c8d7b350648d87ce8c9f8c3417d4cf060cdc876d4fb6c5d03b6c4ee541a"},
+    "0.8.2": {"SHA256SUMS": "995ecd27bf7347df3160ea0023f561ca9f64355ff985887522105c68ad00aa82",
+              "aarch64-apple-darwin": "72b18c00789d7e9e5d0c92c7b5276468039d09c5b7c1ab38535e1f5ffa739e6c",
+              "x86_64-unknown-linux-gnu": "ecb210c5e6dbec0cd03d5be0d0e75a6bbdb4a6a323b4f99b9583f7f6cd251715",
+              "aarch64-unknown-linux-musl": "780b36f8fff1da12028b0ed1f73bb6c20f08592985484deaa3150e6c2e139ea1"},
 }
 # The one that most people have when the programs under test come out.
 LAST = list(RELEASES)[-1]
