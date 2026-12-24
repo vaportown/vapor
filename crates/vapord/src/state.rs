@@ -1186,6 +1186,25 @@ impl DaemonState {
         self.broadcast(event, origin, session, id)
     }
 
+    /// Bind a summary reservation to the task's current login. The store
+    /// transaction already holds its writer lock, so neither read may wait.
+    /// The caller retains both guards until the reservation commits.
+    pub(crate) fn hold_summary_sharing(
+        &self,
+        task: &str,
+    ) -> Option<(
+        vapor_store::locks::RwLockReadGuard<'_, TaskStore>,
+        tokio::sync::OwnedRwLockReadGuard<PoolLedger>,
+    )> {
+        let tasks = self.inner.tasks.try_read().ok()?;
+        let id = tasks.get(task)?.account_id?;
+        let ledger = self.inner.ledger.clone().try_read_owned().ok()?;
+        if ledger.get_account(&id)?.is_separate() {
+            return None;
+        }
+        Some((tasks, ledger))
+    }
+
     /// Holds the session table's write lock, as a persist of it does. For tests.
     #[cfg(test)]
     pub(crate) fn hold_tasks(&self) -> vapor_store::locks::RwLockWriteGuard<'_, TaskStore> {

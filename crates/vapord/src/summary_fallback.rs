@@ -35,15 +35,10 @@ pub(super) enum Charge {
 impl Job<'_> {
     /// Only the source login may write for a separate session. Fail closed
     /// for a removed login, too. Recheck after any model discovery.
-    async fn can_share(&self) -> bool {
-        let Some(id) = self.login() else {
-            return false;
-        };
+    fn can_share(&self) -> bool {
         self.state
-            .accounts()
-            .await
-            .iter()
-            .any(|a| a.id == id && !a.is_separate())
+            .hold_summary_sharing(&self.approval.job.record)
+            .is_some()
     }
 
     pub(super) fn fallbacks(&self) -> &[Fallback] {
@@ -92,7 +87,7 @@ impl Job<'_> {
                 return Err("withdrawn");
             }
             let family = match destination {
-                Fallback::FlashZdr | Fallback::Opencode if !self.can_share().await => continue,
+                Fallback::FlashZdr | Fallback::Opencode if !self.can_share() => continue,
                 Fallback::FlashZdr => {
                     if let Some(route) =
                         vapor::SummaryRoute::prepare(self.grant.max_microfuel).await
@@ -276,14 +271,15 @@ impl Job<'_> {
         lineage: (u64, u64),
     ) -> Result<Reserved, &'static str> {
         let approval = self.approval.clone();
-        if !self.fallbacks().contains(&destination) || !self.can_share().await {
+        if !self.fallbacks().contains(&destination) || !self.can_share() {
             return Err("withdrawn");
         }
         let history = history_op(&self.history, Ok).await?;
-        if !automatic::current(self.state, &approval).await || !self.can_share().await {
+        if !automatic::current(self.state, &approval).await {
             return Err("withdrawn");
         }
         let model = model.to_owned();
+        let state = self.state.clone();
         let db = self.db.clone();
         let grant = self.grant.clone();
         crate::blocking::run(move || {
@@ -295,7 +291,14 @@ impl Job<'_> {
                 (&model, "low"),
                 quote,
                 now,
-                |host, session| history.hold_summary_source(host, session),
+                |host, session| {
+                    let Some(history) = history.hold_summary_source(host, session)? else {
+                        return Ok(None);
+                    };
+                    Ok(state
+                        .hold_summary_sharing(&approval.job.record)
+                        .map(|sharing| (history, sharing)))
+                },
             )
         })
         .await
@@ -928,12 +931,39 @@ mod tests {
                 response: "An answer.",
             };
             if readers.contains(&Fallback::FlashZdr) {
-                assert_eq!(job.can_share().await, !logins[0].is_separate());
+                assert_eq!(job.can_share(), !logins[0].is_separate());
+                let permit = || state.hold_summary_sharing(&job.approval.job.record);
+                if !logins[0].is_separate() {
+                    let guard = permit().unwrap();
+                    assert!(state.ledger().try_write().is_err());
+                    drop(guard);
+                    let writer = state.ledger().try_write().unwrap();
+                    assert!(permit().is_none());
+                    drop(writer);
+                    let tasks = state.hold_tasks();
+                    assert!(permit().is_none());
+                    drop(tasks);
+                }
+                assert!(state.hold_summary_sharing("gone").is_none());
                 state
                     .set_sharing(&logins[0].id, vapor_proto::Sharing::Separate)
                     .await
                     .unwrap();
-                assert!(!job.can_share().await);
+                // Discovery finished before the change. The transaction has
+                // to ask again after it obtains the store lock.
+                assert!(permit().is_none());
+                let result = db
+                    .reserve_summary(
+                        (&job.approval, &job.grant),
+                        (1, 0),
+                        (Fallback::FLASH, "low"),
+                        db.summary_capacity(HOST, 13).unwrap(),
+                        13,
+                        |_, _| Ok(permit()),
+                    )
+                    .unwrap();
+                assert!(matches!(result, Reserved::Refused("withdrawn")));
+                assert!(!db.attempted_summary(HOST, &job.grant, 1, 0).unwrap());
                 for (helper, name) in [
                     (Fallback::FlashZdr, Fallback::FLASH),
                     (Fallback::Opencode, "ollama:test"),
