@@ -4244,6 +4244,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 keys: router.input_generation(),
                 input: router.selection().generation,
                 typing: router
+                    .typing()
+                    .since_last()
+                    .is_some_and(|ago| ago < look::APART),
+                pointing: router
                     .selection()
                     .since_last()
                     .is_some_and(|ago| ago < look::APART),

@@ -39,6 +39,8 @@ pub(super) struct Looks {
     /// The person's keys when that was read.
     keys: u64,
     last: Option<(Instant, Duration)>,
+    /// Since when the menu in the pane has needed a look, until one starts.
+    needed: Option<Instant>,
 }
 
 enum Look {
@@ -119,8 +121,10 @@ pub(super) struct Occasion<'a> {
     pub(super) keys: u64,
     /// Counts the keys and what the pointer did.
     pub(super) input: u64,
-    /// Whether they used the keys or the pointer a moment ago.
+    /// Whether they used the keys a moment ago.
     pub(super) typing: bool,
+    /// The same for the keys and the pointer.
+    pub(super) pointing: bool,
     pub(super) person: &'a InputProgress,
 }
 
@@ -158,12 +162,17 @@ impl LivePty {
                 }
                 self.looks.keys = now.keys;
                 let wait = self.looks.wait(at);
-                self.looks.awaited = !now.typing
+                let needed = !now.typing
                     && wait <= APART
                     && self.screen.alternate()
                     && self.redraw_restore.is_none()
                     && self.looks.wants(view, now.answering);
-                if !self.looks.awaited || !settled || !wait.is_zero() {
+                // The look starts once the pointer and the client rest. The approver waits for
+                // that only so long, because the person has to hear of the request.
+                let since = self.looks.needed.unwrap_or(at);
+                self.looks.needed = needed.then_some(since);
+                self.looks.awaited = needed && at.saturating_duration_since(since) < APART * 2;
+                if !needed || now.pointing || !settled || !wait.is_zero() {
                     return Ok(false);
                 }
                 // The person clicks on the picture of their pane, not on what the client draws.
@@ -172,6 +181,7 @@ impl LivePty {
                 }
                 let again = self.looks.last.map_or(APART, |(_, apart)| apart * 2);
                 self.looks.last = Some((at, again));
+                self.looks.needed = None;
                 self.looks.of.clone_from(&view.approval);
                 self.looks.on = Some(Look::Large {
                     until: at + LIMIT,
