@@ -15487,11 +15487,12 @@ mod tests {
         let report = "\x1b]7501;state=working:id=workflow:app=claude-code:progress=1\x07";
         for limit in [CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_HISTORY] {
             let another_turn = format!("{CLAUDE_WORKING}{limit}");
-            for (output, expected) in [
-                (report, Some(42)),
-                (CLAUDE_WORKING, None),
-                (another_turn.as_str(), None),
-                ("\x1b]7501;state=blocked:kind=question\x07", None),
+            for (output, next, expected) in [
+                (report, None, Some(42)),
+                (CLAUDE_WORKING, None, None),
+                (another_turn.as_str(), None, None),
+                (CLAUDE_WORKING, Some(limit), None),
+                ("\x1b]7501;state=blocked:kind=question\x07", None, None),
             ] {
                 let (mut active, reader, ..) = idle_handoff_client();
                 active.draw(limit.as_bytes());
@@ -15503,13 +15504,16 @@ mod tests {
                 let result = active
                     .wait_at_limit(&mut host, false, &router, 0, original, || {
                         let value = answer.take().expect("the pool answered only once");
-                        reader
-                            .send(PtyEvent::Output(output.as_bytes().to_vec()))
-                            .unwrap();
+                        for chunk in [Some(output), next].into_iter().flatten() {
+                            reader
+                                .send(PtyEvent::Output(chunk.as_bytes().to_vec()))
+                                .unwrap();
+                        }
                         Ok(value)
                     })
                     .unwrap();
-                assert_eq!(result, expected, "{original:?} {output:?}");
+                assert_eq!(result, expected, "{original:?} {output:?} {next:?}");
+                // A new turn ends the wait. The next read belongs to the session loop.
                 assert_eq!(host, output.as_bytes());
             }
         }

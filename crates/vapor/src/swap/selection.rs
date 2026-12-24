@@ -68,12 +68,18 @@ impl LivePty {
         original: ScreenClassification,
         mut receive: impl FnMut() -> Result<R, mpsc::TryRecvError>,
     ) -> Result<Option<R>, String> {
+        let reads = self.absorbed_reads;
         let progress = self.progress_seq;
         // A refusal stands beside background work that goes on reporting.
         let current = |pty: &LivePty| {
             router.input_current(input)
                 && !pty.eof_seen
                 && (pty.progress_seq == progress || pty.limit_stands(original))
+                // A turn can start without a status report. Check complete frames both
+                // inside a read and at its end, before another read restores the limit.
+                && (pty.absorbed_reads == reads
+                    || !pty.screen.frame_complete()
+                    || !at_work(classify(to_vt_provider(pty.provider), &pty.screen)))
         };
         let mut reply = None;
         let ready = self.pump_while(
@@ -96,11 +102,7 @@ impl LivePty {
                 }
                 pty.screen.frame_complete() && pty.output_current()
             },
-            |pty| {
-                current(pty)
-                    && (!pty.screen.frame_complete()
-                        || !at_work(classify(to_vt_provider(pty.provider), &pty.screen)))
-            },
+            current,
         )?;
         if ready != prompt::PromptWait::Ready || ScreenView::read(self).classification != original {
             return Ok(None);
