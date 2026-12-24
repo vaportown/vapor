@@ -547,14 +547,19 @@ async fn a_session_of_an_earlier_version_finds_the_folder_unless_the_login_keeps
     };
     look(&bed.state).await;
     assert_eq!(names(&bed).await, [(true, false), (false, true)]);
-    // The first login keeps its conversations as long, so one file is enough for both.
-    fs::write(bed.home.path().join(".claude/settings.json"), settings).unwrap();
+    // The first login keeps its conversations as long, so one file is enough for both. A start of
+    // this version puts the other one where it is found again, and an earlier version wouldn't.
+    let first = bed.home.path().join(".claude");
+    fs::write(first.join("settings.json"), settings).unwrap();
+    look(&bed.state).await;
+    assert_eq!(names(&bed).await, [(true, false), (false, true)]);
+    let long = bed.home.path().join(".config/vapor/profiles/claude/long");
+    sharing::refresh(ProviderKind::Claude, &long, &first).unwrap();
     look(&bed.state).await;
     assert_eq!(names(&bed).await, [(true, false), (true, false)]);
     // What 0.8.2 wrote for every login that shares.
     let id = AccountId("claude:new".into());
     let mut saved = bed.state.account(&id).await.unwrap();
-    let first = bed.home.path().join(".claude");
     let earlier = serde_json::json!({"mode": "shared", "uses": first});
     saved.facets.insert(vapor_proto::SHARING.into(), earlier);
     bed.state.remove_account(&id, true).await.unwrap();

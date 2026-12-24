@@ -1861,6 +1861,43 @@ fn the_update_leaves_a_file_that_the_person_linked_to_both_logins() {
     assert_eq!(aside.into_keys().collect::<Vec<_>>(), links);
 }
 
+/// Vapor 0.8.2 wrote nothing down, either. It leaves out the first login's settings where they
+/// would delete the other one's conversations earlier.
+#[test]
+fn the_update_from_0_8_2_deletes_no_conversation_earlier() {
+    let short = r#"{"cleanupPeriodDays":7}"#;
+    let first = [("settings.json", short), ("CLAUDE.md", "First.")];
+    let two = Two::claude(&first, &[("projects/a/b.jsonl", "{}")]);
+    fs::create_dir(two.second.join(BEFORE)).unwrap();
+    link(&two.first.join("CLAUDE.md"), &two.second.join("CLAUDE.md")).unwrap();
+    two.refresh();
+    assert!(!is_there(&two.second.join("settings.json")));
+    let keeps = keeps_settings(two.client, &two.second, &two.first);
+    assert_eq!(keeps, Some(true));
+}
+
+#[test]
+fn a_login_has_its_longer_time_again_when_the_first_ones_gets_shorter() {
+    let long = r#"{"cleanupPeriodDays":365}"#;
+    for is_noted in [true, false] {
+        let two = Two::claude(&[("settings.json", "{}")], &[("settings.json", long)]);
+        two.share().unwrap();
+        if !is_noted {
+            // As Vapor 0.8.2 leaves it.
+            fs::remove_file(two.second.join(MARK)).unwrap();
+        }
+        let keeps = || keeps_settings(two.client, &two.second, &two.first);
+        write(&two.first, &[("settings.json", long)]);
+        assert_eq!(keeps(), Some(true), "until a start puts them aside");
+        two.refresh();
+        assert_eq!(keeps(), Some(false));
+        write(&two.first, &[("settings.json", "{}")]);
+        assert_eq!(keeps(), Some(true));
+        two.refresh();
+        assert_eq!(read(&two.second, "settings.json"), long);
+    }
+}
+
 /// A tool that tidies up takes `before-sharing` away while it is empty.
 #[test]
 fn a_login_shares_until_the_way_back_after_somebody_tidied_up() {
@@ -2059,31 +2096,5 @@ fn look_b_a_number_that_was_raised_and_lowered_after_the_small_release() {
     assert!(!hides(&two));
     write(&two.first, &[("settings.json", "{}")]);
     two.refresh();
-    assert_eq!(read(&two.second, "settings.json"), LONG);
-}
-
-/// The login gets a longer number of its own between two looks of the daemon.
-#[test]
-fn look_b_a_number_that_came_since_the_last_look() {
-    let mine = [("projects/a/b.jsonl", "{}")];
-    let two = Two::claude(&[("settings.json", "{}")], &mine);
-    two.share().unwrap();
-    let hid = hides(&two);
-    assert!(!hid);
-    replace(&two.second, "settings.json", LONG);
-    starts_after_a_look(&two, hid);
-    two.refresh();
-    assert_eq!(read(&two.second, "settings.json"), LONG);
-}
-
-/// The first login's number gets shorter while a session of 0.8.1 runs.
-#[test]
-fn look_b_a_number_that_was_lowered_while_an_old_session_runs() {
-    let mine = [("settings.json", LONG), ("projects/a/b.jsonl", "{}")];
-    let two = Two::claude(&[("settings.json", LONG)], &mine);
-    two.share().unwrap();
-    write(&two.first, &[("settings.json", "{}")]);
-    assert!(hides(&two));
-    starts_with_081(&two);
     assert_eq!(read(&two.second, "settings.json"), LONG);
 }
