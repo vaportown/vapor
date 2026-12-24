@@ -482,12 +482,30 @@ fn whoever_types_has_the_prompt_back_at_once() {
     assert_eq!(t.text(), "at a tent");
 
     // A letter right behind the draft belongs to its last word.
-    let (mut t, voice) = listening("");
-    t.draft(&voice, "add too test");
-    t.press("s");
-    t.words(&voice, "Add two test");
-    t.hear(&voice, OVER);
-    assert_eq!(t.text(), "Add two tests");
+    for (draft, typed, words, text) in [
+        ("add too test", "s", "Add two test", "Add two tests"),
+        ("add too test", "s", "Add two test.", "Add two tests"),
+        (
+            "add too test",
+            "s space now",
+            "Add two test.",
+            "Add two tests now",
+        ),
+        ("Add two test.", "x", "Add two tests.", "Add two tests.x"),
+        (
+            "add too test",
+            ", space now",
+            "Add two tests",
+            "Add two tests, now",
+        ),
+    ] {
+        let (mut t, voice) = listening("");
+        t.draft(&voice, draft);
+        t.press(typed);
+        t.words(&voice, words);
+        t.hear(&voice, OVER);
+        assert_eq!(t.text(), text, "{draft} {typed}");
+    }
 }
 
 // [prompt.voice]
