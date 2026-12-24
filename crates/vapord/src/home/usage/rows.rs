@@ -82,7 +82,7 @@ impl Facts {
             let kept = self.reserve && !leaves_reserve(row, &holders, now);
             let state = state(row, kept, now);
             // Its provider may have stopped serving a login that is signed in and has room.
-            let served = !account_held(row);
+            let served = true;
             let usable = match state {
                 _ if !served => false,
                 LoginState::SignedOut | LoginState::OnHold { .. } => false,
@@ -245,6 +245,7 @@ impl Facts {
             return Some("This login is set up twice, and Vapor uses the other one".into());
         }
         if account_held(row)
+            && state == &LoginState::Parked
             && let AccountReadiness::Limited { reason, .. } = provider_readiness(row).as_ref()
         {
             return Some(reason.clone());
