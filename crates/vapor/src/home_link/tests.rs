@@ -14,6 +14,7 @@ fn link(at: SocketAddr) -> Daemon {
         at: DaemonEndpoint::parse(&format!("http://{at}")).unwrap(),
         token: Arc::new(|| Ok("person-token".into())),
         start: None,
+        layout: None,
         restarted: false,
         reply_within: PATIENCE,
         line_limit: 4096,
@@ -465,6 +466,62 @@ fn a_daemon_without_a_feed_for_it_restarts_the_screen_but_not_forever() {
     offline(&from);
     let (mut socket, ..) = accept(&listener);
     answer(&mut socket, 426, "");
+    assert_eq!(next(&from), FromDaemon::Restart);
+}
+
+#[test]
+fn an_installed_screen_follows_a_new_service_even_when_the_feed_format_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = vapor_update::layout::Layout {
+        data_dir: dir.path().into(),
+        bin_dir: dir.path().join("bin"),
+    };
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.layout = Some(layout.clone());
+    daemon.restarted = true;
+    daemon.listen(into);
+    let (mut first, ..) = accept(&listener);
+    answer(&mut first, 200, &all());
+    assert!(is_all(next(&from)));
+    vapor_os::update::symlink(&layout.versions_dir().join("9.9.9"), &layout.current_link())
+        .unwrap();
+    drop(first);
+    offline(&from);
+    let (mut second, ..) = accept(&listener);
+    answer(&mut second, 200, &all());
+    let (mut service, request, _) = accept(&listener);
+    assert!(request.starts_with("GET /v1/health "));
+    answer(&mut service, 200, r#"{"status":"ok","version":"9.9.9"}"#);
+    drop(service);
+    assert_eq!(next(&from), FromDaemon::Restart);
+}
+
+#[test]
+fn a_quiet_feed_retries_a_failed_service_check_even_before_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = vapor_update::layout::Layout {
+        data_dir: dir.path().into(),
+        bin_dir: dir.path().join("bin"),
+    };
+    vapor_os::update::symlink(&layout.versions_dir().join("9.9.9"), &layout.current_link())
+        .unwrap();
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.layout = Some(layout);
+    daemon.restarted = true;
+    daemon.listen(into);
+    let (mut screen, ..) = accept(&listener);
+    answer(&mut screen, 200, "");
+    let (mut busy, ..) = accept(&listener);
+    answer(&mut busy, 503, "");
+    drop(busy);
+    let (mut service, request, _) = accept(&listener);
+    assert!(request.starts_with("GET /v1/health "));
+    answer(&mut service, 200, r#"{"status":"ok","version":"9.9.9"}"#);
+    drop(service);
     assert_eq!(next(&from), FromDaemon::Restart);
 }
 

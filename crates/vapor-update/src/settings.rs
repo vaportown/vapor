@@ -11,6 +11,8 @@
 //! ```
 
 use crate::install::InstallMethod;
+use std::io;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -69,6 +71,43 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// An unreadable or incomplete edit must not enable automatic installs.
+    /// Keep environment overrides and the service's install method fixed.
+    pub(crate) fn preferences(dir: &Path, method: InstallMethod) -> io::Result<(Mode, Channel)> {
+        let text = match vapor_os::private_file::open_regular(&dir.join("config.toml")) {
+            Ok(file) => io::read_to_string(file)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        Self::parse(&text, method)
+    }
+
+    fn parse(text: &str, method: InstallMethod) -> io::Result<(Mode, Channel)> {
+        let doc = toml_edit::Document::parse(text).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut mode = if method.is_package_manager() {
+            Mode::Notify
+        } else {
+            Mode::Auto
+        };
+        let mut channel = Channel::Stable;
+        if let Some(item) = doc.get("update") {
+            let table = item.as_table_like().ok_or(io::ErrorKind::InvalidData)?;
+            if let Some(value) = table.get("mode") {
+                mode = value
+                    .as_str()
+                    .and_then(Mode::parse)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+            }
+            if let Some(value) = table.get("channel") {
+                channel = value
+                    .as_str()
+                    .and_then(Channel::parse)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+            }
+        }
+        Ok((mode, channel))
+    }
+
     /// Reads the settings from `var` (the environment) and the text of `config.toml`.
     pub fn resolve(
         var: impl Fn(&str) -> Option<String>,
@@ -81,21 +120,11 @@ impl Settings {
                 !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
             })
         };
-        let table = config.map(update_table).unwrap_or_default();
-        let default_mode = if method.is_package_manager() {
-            Mode::Notify
-        } else {
-            Mode::Auto
-        };
+        let (mode, channel) =
+            Self::parse(config.unwrap_or_default(), method).unwrap_or((Mode::Off, Channel::Stable));
         Self {
-            mode: table
-                .get("mode")
-                .and_then(|m| Mode::parse(m))
-                .unwrap_or(default_mode),
-            channel: table
-                .get("channel")
-                .and_then(|c| Channel::parse(c))
-                .unwrap_or(Channel::Stable),
+            mode,
+            channel,
             updates_disabled: set("VAPOR_DISABLE_UPDATES"),
             background_disabled: set("VAPOR_DISABLE_AUTOUPDATE") || var("CI").is_some(),
             base_url: var("VAPOR_UPDATE_URL")
@@ -109,34 +138,6 @@ impl Settings {
     pub fn background_checks(&self) -> bool {
         !self.updates_disabled && !self.background_disabled && self.mode != Mode::Off
     }
-}
-
-/// The string keys of the `[update]` table. Only `key = "value"` lines are read; the
-/// rest of the file is left to its other readers.
-fn update_table(text: &str) -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let line = line.split_once('#').map_or(line, |(l, _)| l).trim();
-        if line.starts_with('[') {
-            inside = line == "[update]";
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            let value = value.trim();
-            if let Some(value) = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            {
-                out.insert(key.trim().to_string(), value.to_string());
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

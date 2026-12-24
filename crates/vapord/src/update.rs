@@ -216,7 +216,7 @@ pub fn spawn(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     crate::spawn_background(async move {
-        let ctx = vapor_update::Context::discover(VERSION).ok();
+        let mut ctx = vapor_update::Context::discover(VERSION).ok();
         let installed = remember_start(ctx.as_ref());
         let mut next_check = Instant::now() + Duration::from_secs(120) + jitter(480);
         let mut wait = Wait::default();
@@ -226,8 +226,14 @@ pub fn spawn(
                 _ = ticker.tick() => {}
                 _ = shutdown.changed() => return,
             }
-            if let Some(ctx) = ctx.as_ref().filter(|c| c.settings.background_checks())
-                && Instant::now() >= next_check
+            // [update.signed] A service can outlive many changes to config.toml.
+            // Check on a change of channel or mode, including a return from off.
+            if let Some(ctx) = ctx.as_mut()
+                && !ctx.settings.updates_disabled
+                && !ctx.settings.background_disabled
+                && let Ok(changed) = ctx.refresh_settings()
+                && ctx.settings.background_checks()
+                && (changed || Instant::now() >= next_check)
             {
                 next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);
                 let ctx = ctx.clone();

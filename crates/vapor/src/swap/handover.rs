@@ -40,8 +40,7 @@ const WITH_MESSAGE: &str = "-";
 /// The message format this build writes and reads.
 pub(crate) const PROTOCOL: u32 = 1;
 
-/// The longest message a new program reads: what a pipe takes on macOS and Linux.
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_MESSAGE: usize = vapor_os::command_output::MAX_REQUEST;
 
 /// How long a release may take to answer. The session draws nothing meanwhile.
 const ANSWER: Duration = Duration::from_secs(5);

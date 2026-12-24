@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use toml_edit::Document;
 use vapor_os::private_file;
 
-use crate::settings::{Mode, Settings};
-use crate::{Context, InstallMethod, Layout, Lock, Version, write_atomic};
+use crate::settings::Mode;
+use crate::{Context, Layout, Lock, Version, write_atomic};
 
 const NOTIFY: &str = "\"notify\"";
 const LINE: &str = "mode = \"notify\"\n";
@@ -66,7 +66,23 @@ fn mode_span(doc: &Document<&str>) -> Option<Range<usize>> {
 // Check the result with the same line reader as 0.7.85. It doesn't
 // understand every spelling of a table or key that TOML allows.
 fn mode(text: &str) -> Mode {
-    Settings::resolve(|_| None, Some(text), InstallMethod::Script).mode
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.split_once('#').map_or(line, |(l, _)| l).trim();
+        if line.starts_with('[') {
+            inside = line == "[update]";
+        } else if inside
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "mode"
+        {
+            return match value.trim() {
+                r#""notify""# | "'notify'" => Mode::Notify,
+                r#""off""# | "'off'" => Mode::Off,
+                _ => Mode::Auto,
+            };
+        }
+    }
+    Mode::Auto
 }
 
 impl Pause {

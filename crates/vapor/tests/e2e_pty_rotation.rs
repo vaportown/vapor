@@ -10490,6 +10490,10 @@ perl -0777 -MIO::Select -e '
         check_cross_provider(true, CodexStartup::Ready, Begins::Again);
     }
 
+    fn real_pty_a_claude_branch_goes_to_codex_with_its_own_request() {
+        check_cross_provider(true, CodexStartup::Ready, Begins::Branch);
+    }
+
     fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
         check_cross_provider(pin_initial_provider, startup, Begins::ByHand);
     }
@@ -10502,6 +10506,8 @@ perl -0777 -MIO::Select -e '
         Named,
         /// With a conversation from before a restart, whose turn was cut off.
         Again,
+        /// The live client branched after reopening a conversation.
+        Branch,
     }
 
     fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, begins: Begins) {
@@ -10695,7 +10701,22 @@ perl -0777 -MIO::Select -e '
         };
         let argv = dir.join("codex-argv");
         let script_a = dir.join("mock_claude_a.sh");
-        write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
+        const BRANCH: &str = "815deade-aaaa-4bbb-8ccc-0123456789ab";
+        let receipt = if begins == Begins::Branch {
+            format!(
+                r#"mkdir -p '{cfg}/sessions'
+printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$" > '{cfg}/sessions/'$$.json
+"#,
+                cfg = cfg_a.display(),
+                cwd = dir.display(),
+            )
+        } else {
+            String::new()
+        };
+        write_executable_script(
+            &script_a,
+            &format!("#!/bin/sh\n{receipt}cat '{limit}'\nsleep 30\n"),
+        );
         let script_b = dir.join("mock_codex_b.sh");
         write_executable_script(
             &script_b,
@@ -10731,19 +10752,42 @@ perl -0777 -MIO::Select -e '
                 vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
             ));
         }
-        if begins == Begins::Again {
+        if matches!(begins, Begins::Again | Begins::Branch) {
             let project = cfg_a.join("projects").join(slug_for_cwd(&config.cwd));
             fs::create_dir_all(&project).unwrap();
-            let asked = serde_json::json!({
+            let mut asked = serde_json::json!({
                 "type": "user", "sessionId": OPENED, "cwd": config.cwd,
                 "timestamp": "2026-12-22T12:00:00.000Z",
                 "message": {"role": "user", "content": REQUEST},
             });
-            fs::write(
-                project.join(format!("{OPENED}.jsonl")),
-                format!("{asked}\n"),
-            )
-            .unwrap();
+            if begins == Begins::Branch {
+                let mut parent = asked.clone();
+                parent["message"]["content"] = "Review the first build.".into();
+                let mut answer = serde_json::json!({
+                    "type":"assistant", "sessionId": OPENED, "cwd": config.cwd,
+                    "message":{"role":"assistant","id":"a","content":"First build passed.","stop_reason":"end_turn"}
+                });
+                // Write the parent last. Neither its modification time nor the
+                // launch ID identifies the conversation the client is using.
+                let old = format!("{parent}\n{answer}\n");
+                for row in [&mut parent, &mut answer] {
+                    row["forkedFrom"] = serde_json::json!({"sessionId": OPENED});
+                    row["sessionId"] = BRANCH.into();
+                }
+                asked["sessionId"] = BRANCH.into();
+                fs::write(
+                    project.join(format!("{BRANCH}.jsonl")),
+                    format!("{parent}\n{answer}\n{asked}\n"),
+                )
+                .unwrap();
+                fs::write(project.join(format!("{OPENED}.jsonl")), old).unwrap();
+            } else {
+                fs::write(
+                    project.join(format!("{OPENED}.jsonl")),
+                    format!("{asked}\n"),
+                )
+                .unwrap();
+            }
             config.initial_prompt = Some(CONTINUE_PROMPT.into());
             config.resume = Some(vapor::swap::ResumeConversation {
                 id: OPENED.into(),
@@ -10807,6 +10851,15 @@ perl -0777 -MIO::Select -e '
         );
         assert!(!args.contains(OPENED), "{args:?}");
         let receipt = &outcome.handoff_receipts[0];
+        if begins == Begins::Branch {
+            let bundle = committed_bundle(&dir.join("handoffs"), receipt);
+            assert_eq!(bundle.active_prompt.as_deref(), Some(REQUEST));
+            assert_eq!(bundle.last_final_answer_index, None);
+            assert!(
+                std::path::Path::new(&bundle.staged_transcript_path.unwrap())
+                    .ends_with(format!("{BRANCH}.jsonl"))
+            );
+        }
         if begins == Begins::Again {
             let bundle = committed_bundle(&dir.join("handoffs"), receipt);
             let told = serde_json::to_string(&bundle).unwrap();
@@ -17176,6 +17229,7 @@ exit 8
         real_pty_a_separate_login_opens_where_the_shell_names_its_folder,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
         real_pty_a_claude_session_that_opens_again_goes_to_codex,
+        real_pty_a_claude_branch_goes_to_codex_with_its_own_request,
         real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
