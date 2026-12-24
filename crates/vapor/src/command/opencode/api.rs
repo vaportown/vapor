@@ -181,6 +181,11 @@ impl Router {
         Catalog::parse(&data).ok_or(INVALID)
     }
 
+    pub(super) async fn zdr(self, login: &Login) -> Result<Value, &'static str> {
+        self.data("/api/v1/endpoints/zdr", login, 16 * 1024 * 1024)
+            .await
+    }
+
     pub(super) async fn generation(self, login: &Login, id: &str) -> Result<Value, &'static str> {
         if !valid_generation(id) {
             return Err(INVALID);

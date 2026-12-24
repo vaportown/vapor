@@ -16,10 +16,15 @@ pub enum Fallback {
     Opencode,
     /// The settings screen names Antigravity. Keep the earlier agy grant on Hydrogen.
     Helium,
+    /// Paid model through the OpenCode wallet, distinct from local inference.
+    #[serde(rename = "deepseek-flash-zdr")]
+    FlashZdr,
 }
 
 impl Fallback {
-    pub const SUPPORTED: [Self; 3] = [Self::Codex, Self::Agy, Self::Opencode];
+    pub const SUPPORTED: [Self; 4] = [Self::Codex, Self::Agy, Self::Opencode, Self::FlashZdr];
+    pub const FLASH: &'static str = "openrouter:deepseek/deepseek-v4-flash:cohere/fp8:zdr";
+    pub const WITH_FLASH: [Self; 3] = [Self::Codex, Self::Helium, Self::FlashZdr];
     pub const SESSION_WRITERS: [Self; 2] = [Self::Codex, Self::Helium];
 
     pub fn subscription(&self) -> bool {
@@ -31,6 +36,7 @@ impl Fallback {
             || (source == "all"
                 && choice == &Choice::default()
                 && (destinations == Self::SESSION_WRITERS
+                    || destinations == Self::WITH_FLASH
                     || (!destinations.contains(&Self::Helium)
                         && destinations.windows(2).all(|pair| pair[0] < pair[1]))))
     }
@@ -55,6 +61,7 @@ impl Fallback {
             Self::Codex => release("gpt-", "-terra"),
             Self::Agy => release("gemini-", "-hydrogen-low"),
             Self::Helium => model == "gemini-helium-low",
+            Self::FlashZdr => model == Self::FLASH,
             Self::Opencode => model.strip_prefix("ollama:").is_some_and(|id| {
                 !id.is_empty()
                     && id
@@ -73,7 +80,7 @@ impl Policy {
             .chain(self.fallbacks.iter().filter_map(|f| match f {
                 Fallback::Codex => Some(ProviderKind::Codex),
                 Fallback::Agy | Fallback::Helium => Some(ProviderKind::Antigravity),
-                Fallback::Opencode => None,
+                Fallback::Opencode | Fallback::FlashZdr => None,
             }))
             .collect()
     }
@@ -403,6 +410,48 @@ mod tests {
             session: grant.session_id.clone(),
         };
         (db, approval, grant)
+    }
+
+    #[test]
+    fn the_paid_backup_starts_at_opt_in_and_does_not_change_the_subscription_list() {
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        let set = |revision, list: &[Fallback], now| {
+            db.configure_summary_destinations(host, settings(revision), Some(list), now)
+        };
+        let before = set(0, &Fallback::SESSION_WRITERS, 10).unwrap();
+        assert!(!before.permits_model(Fallback::FLASH));
+        session_event(&db, host, "session.updated", "working", 11);
+        assert!(db.next_summary(host, 12).unwrap().is_some());
+        assert!(set(0, &Fallback::WITH_FLASH, 15).is_err());
+        set(1, &Fallback::WITH_FLASH, 16).unwrap();
+        let active = db.auto_summary_status(host, 17).unwrap();
+        assert_eq!(active.since, 16);
+        assert!(db.next_summary(host, 17).unwrap().is_none());
+        assert_eq!(active.vendors(), before.vendors());
+        assert_eq!(active.daily_microfuel, before.daily_microfuel);
+        assert_eq!(active.per_turn_microfuel, before.per_turn_microfuel);
+        assert!(active.permits_model(Fallback::FLASH));
+        let revoked = set(2, &Fallback::SESSION_WRITERS, 18).unwrap();
+        assert!(!revoked.permits_model(Fallback::FLASH));
+    }
+
+    #[test]
+    fn an_ollama_or_subscription_grant_cannot_pay_a_router() {
+        let choice = Choice::default();
+        assert!(Fallback::valid(&Fallback::WITH_FLASH, "all", &choice));
+        assert!(!Fallback::valid(&Fallback::WITH_FLASH, "claude", &choice));
+        for destination in [
+            Fallback::Codex,
+            Fallback::Helium,
+            Fallback::Opencode,
+            Fallback::Agy,
+        ] {
+            assert!(!destination.permits(Fallback::FLASH));
+        }
+        assert!(Fallback::FlashZdr.permits(Fallback::FLASH));
+        assert!(!Fallback::FlashZdr.permits("openrouter:deepseek/deepseek-v4-flash"));
+        assert!(!Fallback::FlashZdr.permits("ollama:qwen"));
     }
 
     #[test]

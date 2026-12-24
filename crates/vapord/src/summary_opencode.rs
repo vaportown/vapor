@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The local model path from Vapor's OpenCode integration. Never start an
-//! agent, inspect its project, send tools, or use OpenRouter for a summary.
+//! agent, inspect its project, or send tools. Paid inference has its own grant.
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, header};

@@ -28,6 +28,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod harness_login;
 mod opencode;
+pub use opencode::SummaryRoute;
 mod settings;
 mod to_daemon;
 mod usage;

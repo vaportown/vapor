@@ -53,8 +53,11 @@ fn summary_fallbacks(value: &str) -> Option<Vec<&str>> {
     if value == "none" {
         return Some(Vec::new());
     }
-    let mut order = ["codex", "agy", "opencode"].into_iter();
-    let providers: Vec<_> = value.split(',').take(4).collect();
+    if value == "codex,helium,deepseek-flash-zdr" {
+        return Some(value.split(',').collect());
+    }
+    let mut order = ["codex", "agy", "opencode", "deepseek-flash-zdr"].into_iter();
+    let providers: Vec<_> = value.split(',').take(5).collect();
     providers
         .iter()
         .all(|name| order.any(|allowed| allowed == *name))
@@ -151,7 +154,7 @@ pub(crate) async fn automatic(
         ["models"] => ("/v1/history/auto-summaries/models", None),
         _ => {
             let settings = summary_change(options).ok_or(if options.contains(&"--fallbacks") {
-                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. To allow backups, use --source all --model sonnet --effort low with a comma-separated subset of codex,agy,opencode in that order."
+                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. To allow backups, use --source all --model sonnet --effort low with a comma-separated subset of codex,agy,opencode,deepseek-flash-zdr in that order. opencode uses Ollama here. deepseek-flash-zdr sends session text to Cohere through OpenRouter and spends OpenCode credits."
             } else {
                 "Check the summary model, sources, and fuel limits."
             })?;
@@ -336,6 +339,9 @@ mod tests {
             "codex,opencode",
             "agy,opencode",
             "codex,agy,opencode",
+            "deepseek-flash-zdr",
+            "codex,helium,deepseek-flash-zdr",
+            "codex,agy,opencode,deepseek-flash-zdr",
         ] {
             let selected = choose(value).unwrap();
             assert_eq!(

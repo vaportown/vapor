@@ -110,7 +110,7 @@ fn rates(pricing: &Value, scheduled: bool) -> Option<(Usd, Usd)> {
     Some((input, output))
 }
 
-fn ceilings(pricing: &Value) -> Option<(Usd, Usd)> {
+pub fn ceilings(pricing: &Value) -> Option<(Usd, Usd)> {
     let (mut input, mut output) = rates(pricing, false)?;
     if let Some(entries) = pricing.get("overrides") {
         let windows = entries.as_array()?;

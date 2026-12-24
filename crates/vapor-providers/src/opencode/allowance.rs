@@ -15,6 +15,10 @@ const SCALE: u64 = 1_000_000_000;
 pub struct Usd(u64);
 
 impl Usd {
+    /// One fuel costs one cent. Never round a fractional charge down.
+    pub fn microfuel(self) -> u64 {
+        self.0.div_ceil(10)
+    }
     pub const ZERO: Self = Self(0);
     pub const MAX: Self = Self(u64::MAX);
 

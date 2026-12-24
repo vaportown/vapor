@@ -11,6 +11,7 @@ type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
 enum Helper {
     Subscription(Box<Seat>),
     Local(opencode::LocalModel),
+    Flash(Box<vapor::SummaryRoute>),
 }
 
 // Dispatch consumes the pair. Callers cannot substitute the full input
@@ -22,7 +23,13 @@ pub(super) struct Selection<'i> {
 
 pub(super) struct Receipt {
     pub(super) attempt: Attempt,
-    pub(super) reference: Option<pricing::Reference>,
+    pub(super) charge: Charge,
+}
+
+pub(super) enum Charge {
+    Subscription(pricing::Reference),
+    Local,
+    Router(u64),
 }
 
 impl Job<'_> {
@@ -72,6 +79,18 @@ impl Job<'_> {
                 return Err("withdrawn");
             }
             let family = match destination {
+                Fallback::FlashZdr => {
+                    if let Some(route) =
+                        vapor::SummaryRoute::prepare(self.grant.max_microfuel).await
+                    {
+                        return Ok(Selection {
+                            helper: Helper::Flash(Box::new(route)),
+                            input,
+                        });
+                    }
+                    blocked = deferral(blocked, "capacity");
+                    continue;
+                }
                 Fallback::Opencode => {
                     if let Some((model, input)) = opencode::probe(input, abbreviated).await {
                         return Ok(Selection {
@@ -177,7 +196,23 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    reference: Some(reference),
+                    charge: Charge::Subscription(reference),
+                })
+            }
+            Helper::Flash(route) => {
+                verify.await?;
+                let (attempt, paid) = reads
+                    .call_digest(
+                        record,
+                        prev,
+                        preview,
+                        self.reserve_helper(Fallback::FlashZdr, Fallback::FLASH, lineage),
+                        || route.write(input),
+                    )
+                    .await?;
+                Ok(Receipt {
+                    attempt,
+                    charge: Charge::Router(paid),
                 })
             }
             Helper::Local(model) => {
@@ -194,13 +229,13 @@ impl Job<'_> {
                         record,
                         prev,
                         preview,
-                        self.reserve_local(&name, lineage),
+                        self.reserve_helper(Fallback::Opencode, &name, lineage),
                         || prepared.run(),
                     )
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    reference: None,
+                    charge: Charge::Local,
                 })
             }
         }
@@ -219,13 +254,14 @@ impl Job<'_> {
         .ok_or("withdrawn")
     }
 
-    async fn reserve_local(
+    async fn reserve_helper(
         &self,
+        destination: Fallback,
         model: &str,
         lineage: (u64, u64),
     ) -> Result<Reserved, &'static str> {
         let approval = self.approval.clone();
-        if !self.fallbacks().contains(&Fallback::Opencode)
+        if !self.fallbacks().contains(&destination)
             || !automatic::current(self.state, &approval).await
         {
             return Err("withdrawn");

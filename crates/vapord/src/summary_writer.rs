@@ -1038,17 +1038,20 @@ impl Job<'_> {
         };
         let fallback::Receipt {
             mut attempt,
-            reference,
+            charge,
         } = self
             .dispatch(selection, &record, (generation, prev), (&prompt, &preview))
             .await?;
         let usage = attempt.usage.take().ok_or("usage")?;
-        let (amount, basis) = match reference {
-            Some(reference) => reference.price(&self.path, &usage).await.ok_or("usage")?,
-            None if usage.input_tokens > 0 && usage.output_tokens > 0 => {
+        let (amount, basis) = match charge {
+            fallback::Charge::Subscription(reference) => {
+                reference.price(&self.path, &usage).await.ok_or("usage")?
+            }
+            fallback::Charge::Router(amount) => (amount, Fallback::FLASH.to_owned()),
+            fallback::Charge::Local if usage.input_tokens > 0 && usage.output_tokens > 0 => {
                 (0, "ollama-local".to_owned())
             }
-            None => return Err("usage"),
+            fallback::Charge::Local => return Err("usage"),
         };
         let db = self.db.clone();
         let grant = self.grant.clone();

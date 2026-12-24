@@ -144,7 +144,8 @@ impl Change {
                     effort: effort.unwrap_or(default.effort),
                 };
                 let destinations = fallbacks.as_deref().unwrap_or_default();
-                if !destinations.iter().all(|f| Fallback::SUPPORTED.contains(f))
+                if (destinations != Fallback::WITH_FLASH
+                    && !destinations.iter().all(|f| Fallback::SUPPORTED.contains(f)))
                     || !Fallback::valid(destinations, &source, &choice)
                 {
                     return Err(StatusCode::BAD_REQUEST);
@@ -930,13 +931,16 @@ fn explicit_fallback_updates_require_the_current_host_default_preference_and_ord
             .ok()
     };
     let valid = json!({"action":"on","source":"all","model":"sonnet","effort":"low",
-        "host_id":"host","revision":0,"daily_fuel":20,"turn_fuel":2,"fallbacks":["codex","agy","opencode"]});
+        "host_id":"host","revision":0,"daily_fuel":20,"turn_fuel":2,"fallbacks":["codex","agy","opencode","deepseek-flash-zdr"]});
     let edit = request(valid.clone()).unwrap();
     assert!(
         !edit.check_catalog,
         "the preference can be saved before sign-in"
     );
     assert_eq!(edit.fallbacks.unwrap(), Fallback::SUPPORTED);
+    let mut with_flash = valid.clone();
+    with_flash["fallbacks"] = json!(["codex", "helium", "deepseek-flash-zdr"]);
+    assert!(request(with_flash).is_some());
     for key in ["model", "effort", "host_id", "revision"] {
         let mut bad = valid.clone();
         bad.as_object_mut().unwrap().remove(key);

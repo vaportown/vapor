@@ -5,6 +5,7 @@
 
 mod command;
 mod compat;
+pub use command::SummaryRoute;
 pub use command::run_from_env;
 
 // A test never asks the person's password store. See the dev-dependencies.

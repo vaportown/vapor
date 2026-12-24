@@ -105,6 +105,8 @@ Vapor Browser is an optional tool that gives agents signed-in, isolated browser 
 
 ## OpenCode
 
+Only the person can allow paid session summaries with `vapor history auto-summaries on`. The `deepseek-flash-zdr` backup sends excerpts to DeepSeek V4 Flash on Cohere through OpenRouter. It requires zero data retention and uses the OpenCode weekly limit and the summary budget. The `opencode` backup uses Ollama on this computer.
+
 `vapor opencode status --json` checks setup offline. OpenCode runs outside the subscription pool. Use `vapor opencode setup local` to request a separate terminal for Ollama. For paid OpenRouter requests, `vapor opencode setup` installs OpenCode and offers sign-in if needed. Leave model selection, sign-in, payment, and session starts to the person. Never ask for a password or key.
 
 ## Projects that use vapor-spec

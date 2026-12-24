@@ -95,6 +95,7 @@ impl Fixture {
                             format!("Bearer {GRANT}")
                         );
                         let result = match path.as_str() {
+                            "/api/v1/endpoints/zdr" => response(StatusCode::OK, summary::listing()),
                             "/api/v1/key"
                                 if matches!(mode, Outcome::Unavailable)
                                     && count.load(Ordering::SeqCst) > 0 =>
@@ -146,6 +147,40 @@ impl Fixture {
                                 )
                                 .unwrap();
                                 assert_eq!(body["model"], held.model);
+                                if body["model"] == "deepseek/deepseek-v4-flash" {
+                                    assert_eq!(body["provider"]["only"], json!(["cohere/fp8"]));
+                                    assert_eq!(body["provider"]["data_collection"], "deny");
+                                    assert_eq!(body["provider"]["zdr"], true);
+                                    assert_eq!(body["provider"]["allow_fallbacks"], false);
+                                    assert_eq!(body["provider"]["max_price"]["prompt"], "0.070");
+                                    assert_eq!(body["max_tokens"], 1536);
+                                    assert!(body.get("tools").is_none());
+                                    assert_eq!(held.maximum.microfuel(), 480_256);
+                                    let answer = json!({"turn_summary":"The retry passed.",
+                                        "chapter_title":"Upload retry","chapter_summary":"Both workers finished.",
+                                        "finalized_chapter":null,"starts_chapter":true,"outcome":"done","asks":[]});
+                                    let content = if matches!(mode, Outcome::WrongModel) {
+                                        "bad json".into()
+                                    } else {
+                                        answer.to_string()
+                                    };
+                                    let first = json!({"id":"gen-fixture-0","model":held.model,
+                                        "choices":[{"delta":{"content":content},"finish_reason":null}]});
+                                    let receipt = json!({"id":"gen-fixture-0","model":held.model,
+                                        "choices":[{"delta":{},"finish_reason":"stop"}],
+                                        "usage":{"prompt_tokens":500,"completion_tokens":100,
+                                            "cost":"0.000049","is_byok":false}});
+                                    let mut wire = format!("data: {first}\n\n");
+                                    if !matches!(mode, Outcome::Interrupted) {
+                                        wire.push_str(&format!(
+                                            "data: {receipt}\n\ndata: [DONE]\n\n"
+                                        ));
+                                    }
+                                    return Ok(Response::builder()
+                                        .header(header::CONTENT_TYPE, "text/event-stream")
+                                        .body(Full::new(Bytes::from(wire)).boxed_unsync())
+                                        .unwrap());
+                                }
                                 let (expected, price, answer, charge) =
                                     (MODEL, "0.100", "fixture-result", 0.003);
                                 assert_eq!(body["model"], expected);
@@ -326,6 +361,54 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     let file = std::fs::read_to_string(root.path().join("allowance.json")).unwrap();
     for value in [GRANT, SESSION, "private synthetic prompt", "fixture-result"] {
         assert!(!file.contains(value));
+    }
+}
+
+#[tokio::test]
+async fn a_summary_charges_its_receipt_even_for_bad_json_and_holds_a_lost_reply() {
+    use summary::SummaryRoute;
+    let input = vapor_providers::digest::Input {
+        turn: 1,
+        request: "Test both workers.",
+        response: "Both passed.",
+        current_chapter: "",
+        previous_chapter: "",
+    };
+    for mode in [Outcome::Complete, Outcome::WrongModel, Outcome::Interrupted] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let prepare = |max| {
+            let cloud = fixture.cloud(wallet.clone());
+            SummaryRoute::check(cloud.wallet, cloud.router, cloud.login, max)
+        };
+        assert!(prepare(1).await.is_none());
+        let route = prepare(2_000_000).await.unwrap();
+        assert!(wallet.busy().unwrap());
+        drop(route);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        assert!(wallet.read().unwrap().pending.is_none());
+        let result = prepare(2_000_000).await.unwrap().write(&input).await;
+        let ledger = wallet.read().unwrap();
+        if matches!(mode, Outcome::Interrupted) {
+            assert!(result.is_err());
+            assert_eq!(
+                ledger.pending.unwrap().generation.as_deref(),
+                Some("gen-fixture-0")
+            );
+            assert!(prepare(2_000_000).await.is_none());
+        } else {
+            let (attempt, charge) = result.unwrap();
+            assert_eq!(charge, 4_900);
+            assert_eq!(ledger.spent.microfuel(), charge);
+            assert!(ledger.pending.is_none());
+            if matches!(mode, Outcome::Complete) {
+                assert_eq!(attempt.digest.unwrap().chapter_title, "Upload retry");
+            } else {
+                assert!(attempt.digest.is_none());
+            }
+        }
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     }
 }
 
