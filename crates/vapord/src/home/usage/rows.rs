@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use vapor_core::codes::codes;
+use vapor_core::lease::provider_readiness;
 use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
@@ -23,6 +24,7 @@ use vapor_proto::{
     ProviderKind, QuotaWindow, UsageReading, UsageSnapshot,
 };
 use vapor_providers::codex_rpc::{AUTO_CLAIM_COOLDOWN_SECS, automatic_claim_after};
+use vapor_providers::interrupted::account_held;
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
 
@@ -79,7 +81,10 @@ impl Facts {
         for row in &self.rows {
             let kept = self.reserve && !leaves_reserve(row, &holders, now);
             let state = state(row, kept, now);
+            // Its provider may have stopped serving a login that is signed in and has room.
+            let served = !account_held(row);
             let usable = match state {
+                _ if !served => false,
                 LoginState::SignedOut | LoginState::OnHold { .. } => false,
                 // Work gets there only by a switch.
                 LoginState::Parked => self.switches,
@@ -144,6 +149,7 @@ impl Facts {
                 sign_in_expires: row
                     .facets
                     .get(crate::claude_login::FACET)
+                    .filter(|_| served)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
                 changed: self.changed.get(&row.id).cloned(),
                 week: curves::week(&meter, now),
@@ -237,6 +243,11 @@ impl Facts {
     fn trouble(&self, row: &AccountRecord, state: &LoginState) -> Option<String> {
         if duplicate_readiness(&row.readiness) {
             return Some("This login is set up twice, and Vapor uses the other one".into());
+        }
+        if account_held(row)
+            && let AccountReadiness::Limited { reason, .. } = provider_readiness(row).as_ref()
+        {
+            return Some(reason.clone());
         }
         let unsure = *state == LoginState::Unknown && row.readiness != AccountReadiness::Ready;
         let known = self.trouble.get(&row.id).cloned();
@@ -1289,5 +1300,29 @@ mod tests {
         assert_eq!(words(&unverified, &[]).as_deref(), who);
         let other = Some("This login is set up twice, and Vapor uses the other one");
         assert_eq!(words(&twice, &[slow]).as_deref(), other);
+    }
+
+    #[test]
+    fn a_login_that_its_provider_does_not_serve_says_why_and_offers_no_sign_in() {
+        use vapor_providers::interrupted::{CLAUDE_ACCOUNT_HELD, CLAUDE_NO_ACCESS};
+        let ready = row("a", ProviderKind::Claude, 1_000, DAY);
+        let alone = read(std::slice::from_ref(&ready), false).outlook;
+        let mut other = row("b", ProviderKind::Claude, 9_000, DAY);
+        let expires = serde_json::json!({"expires_at_secs": NOW + DAY});
+        (other.facets).insert(crate::claude_login::FACET.into(), expires);
+        for reason in [None, Some(CLAUDE_ACCOUNT_HELD), Some(CLAUDE_NO_ACCESS)] {
+            if let Some(reason) = reason {
+                other.readiness = AccountReadiness::Limited {
+                    resets_at_secs: None,
+                    reason: reason.into(),
+                };
+            }
+            let usage = read(&[ready.clone(), other.clone()], false);
+            let login = usage.logins.iter().find(|login| login.id == "b").unwrap();
+            assert_eq!(login.trouble.as_deref(), reason);
+            assert_eq!(login.sign_in_expires.is_some(), reason.is_none());
+            // Its room doesn't count either.
+            assert_eq!(usage.outlook == alone, reason.is_some());
+        }
     }
 }

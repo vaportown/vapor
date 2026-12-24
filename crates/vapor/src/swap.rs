@@ -5321,6 +5321,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if vapor_providers::interrupted::provider_hold(active.provider, reason) {
                             // The daemon already opened the one appeal item for this login.
                             tracker.set_hold(None);
+                            // The client asks for a sign-in, which doesn't help here.
+                            active.end_question();
                         } else if login_blocked {
                             tracker.set_hold(Some(Status::needs_you(AttentionKind::Auth, reason)));
                         } else if attempts.refusals < 3 {

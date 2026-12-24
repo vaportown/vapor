@@ -238,21 +238,22 @@ fn answered_before(db: &VaporStore, item: &Item, now: Secs) -> Result<bool, Stri
         && ends.is_none_or(|at| at > Timestamp::from_secs(now)))
 }
 
+/// What to do about a login that is signed in and has no access to Claude Code.
+const NO_ACCESS: &str = "The plan ended or isn't paid, the organization took the seat away, or it \
+                         doesn't allow Claude Code. Check the plan at \
+                         https://claude.ai/settings/billing, or ask an owner of the organization.";
+
 /// Only the provider can lift this restriction. Keep its appeal link and
 /// give the person no renewal or reset action.
 pub(crate) fn provider_held(state: &DaemonState, login: &AccountRecord, reason: &str) {
     settle(state, &format!("{SIGN_IN}{}", login.id.0));
-    let what = if reason == vapor_providers::interrupted::CLAUDE_PLAN_ENDED {
-        "plan ended or unpaid"
+    let name = client(login.provider).name();
+    let (title, body) = if reason == vapor_providers::interrupted::CLAUDE_NO_ACCESS {
+        (format!("This login can't use {name}"), NO_ACCESS)
     } else {
-        "account on hold"
+        (format!("{name} account on hold"), reason)
     };
-    let mut notice = item(
-        Some(&login.id),
-        format!("{} {what}", client(login.provider).name()),
-        reason.to_owned(),
-        None,
-    );
+    let mut notice = item(Some(&login.id), title, body.to_owned(), None);
     notice.need = vapor_notify::Need::Error;
     tell(state, &format!("{PROVIDER_HOLD}{}", login.id.0), notice);
 }
@@ -359,12 +360,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_claude_appeal_leaves_the_queue_when_the_login_works_again() {
-        use vapor_providers::interrupted::{CLAUDE_ACCOUNT_HELD, CLAUDE_PLAN_ENDED};
-        leaves_when_it_works_again(CLAUDE_ACCOUNT_HELD, "account on hold").await;
-        leaves_when_it_works_again(CLAUDE_PLAN_ENDED, "plan ended or unpaid").await;
+        use vapor_providers::interrupted::{CLAUDE_ACCOUNT_HELD, CLAUDE_NO_ACCESS};
+        let held = ["Claude Code account on hold", CLAUDE_ACCOUNT_HELD];
+        leaves_when_it_works_again(CLAUDE_ACCOUNT_HELD, &held).await;
+        // Its plan, its seat, or its organization: a sign-in helps with none of them.
+        let without = [
+            "This login can't use Claude Code",
+            "plan ended or isn't paid",
+            "took the seat away",
+            "doesn't allow Claude Code",
+            "https://claude.ai/settings/billing, or ask an owner of the organization",
+        ];
+        leaves_when_it_works_again(CLAUDE_NO_ACCESS, &without).await;
     }
 
-    async fn leaves_when_it_works_again(reason: &str, title: &str) {
+    async fn leaves_when_it_works_again(reason: &str, says: &[&str]) {
         let state = DaemonState::new(Default::default(), None, None);
         let row = AccountRecord {
             provider: vapor_proto::ProviderKind::Claude,
@@ -380,8 +390,10 @@ mod tests {
         look(&state, DaemonState::now_secs()).unwrap();
         let open = texts(&state);
         assert_eq!(open.len(), 1);
-        assert!(open[0].contains(reason));
-        assert!(open[0].contains(title), "{}", open[0]);
+        for words in says {
+            assert!(open[0].contains(words), "{words}: {}", open[0]);
+        }
+        assert!(!open[0].to_lowercase().contains("sign"), "{}", open[0]);
         state
             .ledger()
             .write()

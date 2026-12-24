@@ -97,8 +97,8 @@ pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
 
 /// Claude Code's notice, without the optional private reference number.
 pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
-/// The subscription of the login can't be used. After a payment the login works again.
-pub const CLAUDE_PLAN_ENDED: &str = "Your Claude plan has ended or a payment is past due. Pay or renew: https://claude.ai/settings/billing";
+/// Claude Code has one error for all of these. The login is signed in, so a sign-in doesn't help.
+pub const CLAUDE_NO_ACCESS: &str = "This login can't use Claude Code: the plan ended or isn't paid, the seat is gone, or the organization doesn't allow it";
 
 const CODEX_CONVERSATION_REFUSED: &str = "Codex can't read an encrypted part of this conversation";
 
@@ -165,7 +165,7 @@ fn agy_appeal_link(link: &str) -> bool {
 pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
     match provider {
         vapor_proto::ProviderKind::Claude => {
-            matches!(reason, CLAUDE_ACCOUNT_HELD | CLAUDE_PLAN_ENDED)
+            matches!(reason, CLAUDE_ACCOUNT_HELD | CLAUDE_NO_ACCESS)
         }
         vapor_proto::ProviderKind::Codex => {
             let notice = reason
@@ -437,7 +437,7 @@ fn claude_hold(row: &Value) -> Option<&'static str> {
         return None;
     }
     if row["error"] == "oauth_org_not_allowed" {
-        return Some(CLAUDE_PLAN_ENDED);
+        return Some(CLAUDE_NO_ACCESS);
     }
     let text = claude_error_text(row)?.trim();
     let notice = text
