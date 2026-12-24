@@ -194,7 +194,11 @@ def claude_full(home):
     bundle = handed(now[upload])
     home.check("Fix the upload" in bundle["active_prompt"], f"the file names another request: {bundle['active_prompt']}")
     cut = bundle.get("background_note") or ""
-    home.check("Background shells: `b" in cut and re.search("Background agents: `a[^.]+, `a", cut), f"the file doesn't name what ran in the background: {cut}")
+    ids = re.findall(r"`([ab]\w+)`", cut)
+    home.check([i[0] for i in ids] == ["a", "a", "b"], f"the file doesn't name what ran in the background: {cut}")
+    tasks = re.search(r"by its ID in `([^`]+)`", cut)
+    tasks = open(tasks[1]).read() if tasks else ""
+    home.check(all(i in tasks for i in ids), f"the conversation that it names doesn't have these tasks: {cut}")
     home.check("part_60.rs" in Path(bundle["staged_transcript_path"]).read_text(), "the file's conversation lacks the last step")
     me.tap("Fix the upload")
     home.front("Continued in Codex, " + now[upload]["login"], picture="in-codex")
