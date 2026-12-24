@@ -768,6 +768,13 @@ mod tests {
         rows[1].readiness = AccountReadiness::SignedOut;
         assert_eq!(next(&rows, true), None);
 
+        // Nothing goes by itself to one that is billed per token.
+        let codex = |id| row(id, ProviderKind::Codex, 0, HOUR);
+        let mut paid = codex("paid");
+        paid.usage.as_mut().unwrap().weekly = None;
+        assert_eq!(next(&[codex("empty"), paid.clone()], true), None);
+        assert_eq!(next(&[paid], true).as_deref(), Some("paid"));
+
         // Antigravity allows one sign-in at a time, and Vapor changes it if it may.
         let mut rows = [
             slot("active", 500, ExclusiveSlotState::Active),
