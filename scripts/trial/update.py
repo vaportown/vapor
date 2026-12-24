@@ -213,7 +213,12 @@ print(json.dumps(answer))'
         until(lambda: any(words in screen.text() for words in ("Keep these", "Add a login…")), "the screen has only the prompt", 40)
         if "Keep these" in screen.text():  # What Vapor does by itself, listed once, with the person's own values.
             screen.picture("list")
+            time.sleep(0.6)  # A new row takes no Enter for 400 ms.
             screen.key("enter")
+            if not comes(lambda: "Keep these" not in screen.text(), 3):
+                # On a machine that stands nearly still, those 400 ms last longer. A person presses again.
+                self.home.say("Enter didn't count at first, so it is pressed once more")
+                screen.key("enter")
             screen.misses("Keep these")
         if comes(lambda: "Add the key" in screen.text(), 2):
             time.sleep(0.6)  # A new row takes no tap for 400 ms.
