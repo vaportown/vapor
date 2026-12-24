@@ -130,6 +130,7 @@ fn empty_delta(delta: &Value) -> bool {
         Value::Null => true,
         Value::Object(map) => map.iter().all(|(key, value)| match key.as_str() {
             "role" => value.is_null() || matches!(value.as_str(), Some("" | "assistant")),
+            "function_call" => value.is_null(),
             _ => {
                 value.is_null()
                     || value.as_str() == Some("")
@@ -141,13 +142,16 @@ fn empty_delta(delta: &Value) -> bool {
 }
 
 fn trailing_accounting_choice(choice: &Value, prior: &str) -> bool {
-    choice["error"].is_null()
-        && empty_delta(&choice["delta"])
-        && match &choice["finish_reason"] {
-            Value::Null => true,
-            Value::String(reason) => reason == prior,
-            _ => false,
-        }
+    let Some(map) = choice.as_object() else {
+        return false;
+    };
+    map.iter().all(|(key, value)| match key.as_str() {
+        "index" => value.is_null() || value.as_u64() == Some(0),
+        "delta" => empty_delta(value),
+        "finish_reason" => value.is_null() || value.as_str() == Some(prior),
+        "native_finish_reason" => value.is_null() || value.is_string(),
+        _ => value.is_null(),
+    })
 }
 
 /// OpenRouter sends one JSON value per data line. No partial event reaches
@@ -485,6 +489,52 @@ mod tests {
         }
 
         for bad in [
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [null],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": ["extra"],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "smuggled"}
+                }],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                    "text": "smuggled"
+                }],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 1, "delta": {"content": "", "role": "assistant"}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"function_call": ""}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
             json!({
                 "id": "gen-7",
                 "model": "a/model",
