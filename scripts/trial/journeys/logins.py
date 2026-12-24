@@ -38,6 +38,7 @@ def reads(me, words):
 
 
 def keep_separate(me):
+    me.sees("ben 59%", within=100)  # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
     me.tap(" ben ", row=-1)
     me.tap("Keep separate…")
     reads(me, "No session moves here or away")
