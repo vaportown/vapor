@@ -327,6 +327,7 @@ impl Sessions {
             return 0;
         }
         draw.chapters.get(&session.id).len()
+            + usize::from(self.inline(&session.id, draw.home, draw.cx))
     }
 
     /// A session takes one row or two. With its chapters open, they take the second one's place.
@@ -351,6 +352,21 @@ impl Sessions {
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));
         if self.told_rows(draw, session) > 0 {
+            if self.inline(id, draw.home, draw.cx) {
+                let recent = tiles::past(session, draw.home.recent(id));
+                let width = usize::from(draw.cx.width.saturating_sub(2));
+                let limit = usize::from(draw.cx.room.unwrap_or(draw.cx.rows)).saturating_sub(2);
+                let inline = tiles::activity::inline(session, recent, width);
+                for line in inline.into_iter().take(limit) {
+                    let line = Line {
+                        key: id.into(),
+                        indent: 2,
+                        tap: tap.clone(),
+                        ..line
+                    };
+                    rows.push((None, line));
+                }
+            }
             self.chapter_rows(draw, session, rows);
         } else if second {
             let line = if draw.words {

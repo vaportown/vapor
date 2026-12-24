@@ -310,6 +310,20 @@ impl Shelf {
         self.add(call, MomentKind::Used, &text)
     }
 
+    fn agent(&mut self, id: &str, label: &str, open: bool) {
+        // Several events describe the same child. Only its last state matters.
+        if let Some(at) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.moment.kind == MomentKind::Agent && entry.call == id)
+        {
+            self.entries.remove(at);
+        }
+        let name = clean(label, 96);
+        let entry = self.add(id, MomentKind::Agent, &name);
+        entry.moment.open = open;
+    }
+
     /// A path as a person names it from the session's folder.
     fn file(&self, path: &str) -> String {
         let inside = |folder: &Path| {
@@ -322,17 +336,45 @@ impl Shelf {
 
     /// Keeps the newest moments that fit.
     fn trim(&mut self) {
+        // [sessions.chapters] Preserve the latest reply, progress, and public
+        // reasoning summary even when the rest of the turn is all tool calls.
+        // Fill the remaining space from the end, then restore transcript order.
+        if !self.changed {
+            return;
+        }
         let mut room = WORDS;
-        let fits = |entry: &&Entry| {
+        let mut places = MOMENTS;
+        let mut kept = vec![false; self.entries.len()];
+        let mut save = |(i, entry): (usize, &Entry)| {
+            if kept[i] || places == 0 {
+                return;
+            }
             let lines = entry.moment.lines.iter().map(|line| line.text.len());
             let words = entry.moment.text.len() + lines.sum::<usize>();
-            let fits = words <= room;
-            room = room.saturating_sub(words);
-            fits
+            if words <= room {
+                kept[i] = true;
+                room -= words;
+                places -= 1;
+            }
         };
-        let newest = self.entries.iter().rev().take(MOMENTS);
-        let kept = newest.take_while(fits).count();
-        self.entries.drain(..self.entries.len() - kept);
+        let newest = || self.entries.iter().enumerate().rev();
+        for kind in [
+            MomentKind::Said,
+            MomentKind::Update,
+            MomentKind::ReasoningSummary,
+            MomentKind::Asked,
+        ] {
+            if let Some(found) = newest().find(|(_, entry)| entry.moment.kind == kind) {
+                save(found);
+            }
+        }
+        newest()
+            .filter(|(_, entry)| entry.moment.kind == MomentKind::Agent)
+            .take(8)
+            .for_each(&mut save);
+        newest().take(MOMENTS).for_each(save);
+        let mut kept = kept.into_iter();
+        self.entries.retain(|_| kept.next().unwrap_or_default());
     }
 }
 

@@ -42,6 +42,10 @@ pub(super) struct Told {
 }
 
 impl Told {
+    pub(super) fn ended(&self, id: &str) -> bool {
+        self.work.has_ended(id)
+    }
+
     /// Claude Code names a run when it begins, and again from time to time while it goes on.
     pub(super) fn row(&mut self, row: &Value) {
         self.work.observe(row);
