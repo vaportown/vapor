@@ -125,6 +125,35 @@ pub const INVALID: &str =
 pub const LOCAL: &str = "Ollama did not complete the local request. Check the installed model.";
 const LINE_LIMIT: usize = 1024 * 1024;
 
+fn empty_delta(delta: &Value) -> bool {
+    match delta {
+        Value::Null => true,
+        Value::Object(map) => map.iter().all(|(key, value)| match key.as_str() {
+            "role" => value.is_null() || matches!(value.as_str(), Some("" | "assistant")),
+            "function_call" => value.is_null(),
+            _ => {
+                value.is_null()
+                    || value.as_str() == Some("")
+                    || value.as_array().is_some_and(Vec::is_empty)
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn trailing_accounting_choice(choice: &Value, prior: &str) -> bool {
+    let Some(map) = choice.as_object() else {
+        return false;
+    };
+    map.iter().all(|(key, value)| match key.as_str() {
+        "index" => value.is_null() || value.as_u64() == Some(0),
+        "delta" => empty_delta(value),
+        "finish_reason" => value.is_null() || value.as_str() == Some(prior),
+        "native_finish_reason" => value.is_null() || value.is_string(),
+        _ => value.is_null(),
+    })
+}
+
 /// OpenRouter sends one JSON value per data line. No partial event reaches
 /// the terminal. The broker records the generation before forwarding a delta
 /// and waits for both a final receipt and [DONE] before releasing its hold.
@@ -133,7 +162,7 @@ pub struct Stream {
     line: Vec<u8>,
     pub generation: Option<String>,
     cost: Option<Usd>,
-    finished: bool,
+    finish_reason: Option<String>,
     done: bool,
 }
 
@@ -171,7 +200,7 @@ impl Stream {
                 if body == b"[DONE]" {
                     // OpenRouter also needs a receipt. For Ollama, this is
                     // the last chance to reject a prematurely closed answer.
-                    if offer.is_none() && !self.finished {
+                    if offer.is_none() && self.finish_reason.is_none() {
                         return Err(LOCAL);
                     }
                     self.done = true;
@@ -201,21 +230,37 @@ impl Stream {
                     }
                     let choices = event["choices"].as_array().ok_or(INVALID)?;
                     self.generation.get_or_insert_with(|| id.to_owned());
-                    if choices.len() > 1 || (self.finished && !choices.is_empty()) {
+                    if choices.len() > 1 {
                         return Err(INVALID);
                     }
                     if let Some(choice) = choices.first() {
-                        let reason = &choice["finish_reason"];
-                        if offer.is_none()
-                            && !reason.is_null()
-                            && !matches!(reason.as_str(), Some("stop" | "tool_calls" | "length"))
-                        {
-                            return Err(LOCAL);
+                        if let Some(prior) = self.finish_reason.as_deref() {
+                            // OpenRouter's final usage chunk repeats a content-free choice
+                            // instead of sending an empty choices array.
+                            if offer.is_none()
+                                || !event["usage"].is_object()
+                                || !trailing_accounting_choice(choice, prior)
+                            {
+                                return Err(INVALID);
+                            }
+                        } else {
+                            let reason = &choice["finish_reason"];
+                            if offer.is_none()
+                                && !reason.is_null()
+                                && !matches!(
+                                    reason.as_str(),
+                                    Some("stop" | "tool_calls" | "length")
+                                )
+                            {
+                                return Err(LOCAL);
+                            }
+                            if finished(reason) {
+                                self.finish_reason = reason.as_str().map(str::to_owned);
+                            }
                         }
-                        self.finished = finished(reason);
                     }
                     if offer.is_some()
-                        && self.finished
+                        && self.finish_reason.is_some()
                         && let Some(value) = event["usage"].get("cost")
                     {
                         let usage = &event["usage"];
@@ -239,7 +284,11 @@ impl Stream {
     }
 
     pub fn receipt(&self) -> Option<Usd> {
-        if self.done && self.finished && self.generation.is_some() && self.line.is_empty() {
+        if self.done
+            && self.finish_reason.is_some()
+            && self.generation.is_some()
+            && self.line.is_empty()
+        {
             self.cost
         } else {
             None
@@ -388,6 +437,132 @@ mod tests {
             }
             assert!(stream.ended());
             assert_eq!(stream.receipt(), None);
+        }
+    }
+
+    #[test]
+    fn openrouter_trailing_usage_chunk_may_repeat_a_content_free_choice() {
+        let offer = offer();
+        let finish = json!({
+            "id": "gen-7",
+            "model": "a/model",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "Hi!", "role": "assistant"},
+                "finish_reason": "stop",
+                "native_finish_reason": "stop"
+            }]
+        });
+        for trailing_choice in [
+            json!({
+                "index": 0,
+                "delta": {"content": "", "role": "assistant"},
+                "finish_reason": "stop",
+                "native_finish_reason": "stop"
+            }),
+            json!({
+                "index": 0,
+                "delta": {"content": null, "role": "assistant", "reasoning": null, "reasoning_details": []},
+                "finish_reason": null,
+                "native_finish_reason": null
+            }),
+        ] {
+            let accounting = json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [trailing_choice],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 4,
+                    "total_tokens": 16,
+                    "cost": 0.003,
+                    "is_byok": false,
+                    "cost_details": {"upstream_inference_cost": null}
+                }
+            });
+            let wire = format!("data: {finish}\n\ndata: {accounting}\n\ndata: [DONE]\n\n");
+            let mut stream = Stream::default();
+            let events = stream.push(wire.as_bytes(), &offer).unwrap();
+            assert_eq!(events.len(), 2);
+            assert!(stream.ended());
+            assert_eq!(stream.receipt().unwrap().precise(), "$0.003000000");
+        }
+
+        for bad in [
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [null],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": ["extra"],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "smuggled"}
+                }],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                    "text": "smuggled"
+                }],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 1, "delta": {"content": "", "role": "assistant"}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"function_call": ""}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"content": "extra"}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "read"}}]}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"content": "", "role": "assistant"}, "finish_reason": "tool_calls"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"content": "", "role": "assistant"}, "finish_reason": "stop"}]
+            }),
+        ] {
+            let wire = format!("data: {finish}\n\ndata: {bad}\n\ndata: [DONE]\n\n");
+            let mut stream = Stream::default();
+            assert_eq!(stream.push(wire.as_bytes(), &offer), Err(INVALID), "{bad}");
+            assert!(stream.receipt().is_none());
         }
     }
 

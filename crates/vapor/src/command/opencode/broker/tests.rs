@@ -37,6 +37,9 @@ fn ledger(root: &std::path::Path) -> Wallet {
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
+    TrailingUsage,
+    TrailingTruncated,
+    TrailingToolCall,
     DirectBilling,
     Interrupted,
     Declined,
@@ -218,8 +221,12 @@ impl Fixture {
                                             "object":"chat.completion.chunk","created":1,
                                             "choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":null}]});
                                         let finish = match mode {
-                                            Outcome::Truncated => "length",
-                                            Outcome::ToolCall => "tool_calls",
+                                            Outcome::Truncated | Outcome::TrailingTruncated => {
+                                                "length"
+                                            }
+                                            Outcome::ToolCall | Outcome::TrailingToolCall => {
+                                                "tool_calls"
+                                            }
                                             _ => "stop",
                                         };
                                         let mut receipt = json!({"id":generation,"model":model,
@@ -231,7 +238,23 @@ impl Fixture {
                                                 "cost_details":{"upstream_inference_cost":0.03}});
                                         }
                                         let mut wire = format!("data: {event}\n\n");
-                                        if !matches!(mode, Outcome::Interrupted) {
+                                        if matches!(
+                                            mode,
+                                            Outcome::TrailingUsage
+                                                | Outcome::TrailingTruncated
+                                                | Outcome::TrailingToolCall
+                                        ) {
+                                            let terminal = json!({"id":generation,"model":model,
+                                                "object":"chat.completion.chunk","created":1,
+                                                "choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":finish,"native_finish_reason":finish}]});
+                                            let accounting = json!({"id":generation,"model":model,
+                                                "object":"chat.completion.chunk","created":1,
+                                                "choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":finish,"native_finish_reason":finish}],
+                                                "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":charge,"is_byok":false,"cost_details":{"upstream_inference_cost":null}}});
+                                            wire.push_str(&format!(
+                                                "data: {terminal}\n\ndata: {accounting}\n\ndata: [DONE]\n\n"
+                                            ));
+                                        } else if !matches!(mode, Outcome::Interrupted) {
                                             wire.push_str(&format!(
                                                 "data: {receipt}\n\ndata: [DONE]\n\n"
                                             ));
@@ -372,6 +395,37 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     let file = std::fs::read_to_string(root.path().join("allowance.json")).unwrap();
     for value in [GRANT, SESSION, "private synthetic prompt", "fixture-result"] {
         assert!(!file.contains(value));
+    }
+}
+
+#[tokio::test]
+async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
+    for (mode, expected_works, expect_limit_error) in [
+        (Outcome::TrailingUsage, false, false),
+        (Outcome::TrailingTruncated, false, true),
+        (Outcome::TrailingToolCall, true, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let reply = request(&s, &l, SESSION, "").await;
+        assert!(
+            reply.contains("fixture-result") && reply.contains(MODEL) && reply.contains("[DONE]"),
+            "{reply}"
+        );
+        if expect_limit_error {
+            assert!(
+                reply.contains("Reached the output limit") && !reply.contains("\"length\""),
+                "{reply}"
+            );
+        } else {
+            assert!(!reply.contains("\"error\""), "{reply}");
+        }
+        assert_eq!(*s.works.borrow(), expected_works);
+        let ledger = wallet.read().unwrap();
+        assert_eq!(ledger.spent.precise(), "$0.003000000");
+        assert!(ledger.pending.is_none());
     }
 }
 
