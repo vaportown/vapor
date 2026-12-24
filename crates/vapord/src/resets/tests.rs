@@ -227,15 +227,8 @@ impl Scene {
         self.pass().await;
     }
 
-    async fn attempt(&self, row: &AccountRecord, confirmed: bool) -> Attempt {
+    fn attempt(&self, row: &AccountRecord, confirmed: bool) -> Attempt {
         Attempt {
-            revision: self
-                .state
-                .ledger()
-                .read()
-                .await
-                .account_revision(&self.id)
-                .unwrap(),
             login: login(ORG.into()),
             before: row.usage.clone(),
             pressed_at: DaemonState::now_secs(),
@@ -989,7 +982,7 @@ async fn only_a_verified_current_week_can_clear_the_limit() {
     let mut stale = report.clone();
     stale.reset_meter_verified = true;
     stale.snapshot.observed_at_secs -= 60;
-    let attempt = scene.attempt(&row, false).await;
+    let attempt = scene.attempt(&row, false);
     for reply in [missing, expired, report, stale] {
         lock(&scene.state.resets().stand_in)
             .as_mut()
@@ -1084,7 +1077,7 @@ async fn a_claim_counts_when_the_meter_that_ran_out_falls_by_five_points() {
         let scene = rested_scene().await;
         let row = scene.state.account(&scene.id).await.unwrap();
         // With no receipt the reading alone must prove the reset.
-        let attempt = scene.attempt(&row, false).await;
+        let attempt = scene.attempt(&row, false);
         let mut after = reading(&lock(&scene.account));
         let week = after.snapshot.weekly.as_mut().unwrap();
         week.used = BasisPoints(used);
@@ -1125,7 +1118,7 @@ async fn only_a_receipt_lets_the_five_hours_prove_a_weekly_claim() {
     scene.state.upsert_account(row).await.unwrap();
     scene.state.note_login_limit(&scene.id).await;
     let row = scene.state.account(&scene.id).await.unwrap();
-    let attempt = scene.attempt(&row, false).await;
+    let attempt = scene.attempt(&row, false);
     let mut after = reading(&lock(&scene.account));
     after.snapshot.five_hour = row.usage.as_ref().unwrap().five_hour.clone();
     after.snapshot.five_hour.as_mut().unwrap().used = BasisPoints(9_500);
@@ -1198,7 +1191,7 @@ async fn a_confirmed_reset_with_unreadable_meters_wakes_waiters() {
 async fn a_confirmation_cannot_release_another_login_or_organization() {
     let scene = rested_scene().await;
     let row = scene.state.account(&scene.id).await.unwrap();
-    let mut attempt = scene.attempt(&row, true).await;
+    let mut attempt = scene.attempt(&row, true);
     scene.change(|account| {
         account.used = BasisPoints::ZERO;
         account.resets += DAY;
@@ -1216,8 +1209,11 @@ async fn a_confirmation_cannot_release_another_login_or_organization() {
         scene.state.account(&scene.id).await.unwrap().readiness,
         row.readiness
     );
+    // The same ID can belong to another folder by now.
     attempt.login = login(ORG.into());
-    scene.state.upsert_account(row.clone()).await.unwrap();
+    let mut moved = row.clone();
+    moved.config_dir = Some("/elsewhere".into());
+    scene.state.ledger().write().await.upsert_account(moved);
     scene.state.confirm(&row, &attempt, "").await;
     assert_eq!(
         scene.state.account(&scene.id).await.unwrap().readiness,
@@ -1307,7 +1303,7 @@ async fn five_hours_that_ended_by_themselves_prove_no_claim() {
         window_secs: 5 * HOUR,
     });
     scene.state.upsert_account(row.clone()).await.unwrap();
-    let attempt = scene.attempt(&row, false).await;
+    let attempt = scene.attempt(&row, false);
     // The press was lost. The week stays where it was, and five new hours have begun.
     with_five_hours(&scene, 0);
     scene.state.confirm(&row, &attempt, "").await;
@@ -1401,24 +1397,28 @@ async fn a_limit_reached_during_the_claim_ends_with_it() {
     assert_eq!(row.readiness, AccountReadiness::Ready);
 }
 
+// [limit.wait] The page confirmed the reset, and Claude Code says nothing about the week. What the
+// pool's own look has found since then stays.
 #[tokio::test(start_paused = true)]
-async fn a_later_limit_with_a_different_reading_keeps_its_pause() {
-    let scene = Scene::new(9_900).await;
+async fn a_receipt_leaves_the_numbers_that_the_pool_read_after_it() {
+    let scene = rested_scene().await;
     let row = scene.state.account(&scene.id).await.unwrap();
-    let attempt = scene.attempt(&row, true).await;
-    a_session_stops(&scene.state, &scene.id);
-    scene.change(|account| account.used = BasisPoints::FULL);
-    let newer = reading(&lock(&scene.account)).snapshot;
-    let limited = scene
-        .state
-        .ledger()
-        .write()
-        .await
-        .update_account_usage(&scene.id, newer)
-        .unwrap();
-    scene.change(|account| account.used = BasisPoints::ZERO);
+    let attempt = scene.attempt(&row, true);
+    let mut unreadable = reading(&lock(&scene.account));
+    unreadable.reset_meter_verified = false;
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || (ORG.into(), unreadable.clone()));
+    scene.change(|account| account.used = BasisPoints(100));
+    let new = reading(&lock(&scene.account)).snapshot;
+    {
+        let mut pool = scene.state.ledger().write().await;
+        pool.update_account_usage(&scene.id, new).unwrap();
+        pool.confirm_account_quota_reset(&scene.id).unwrap();
+    }
     scene.state.confirm(&row, &attempt, "").await;
-    assert_eq!(scene.state.account(&scene.id).await.unwrap(), limited);
+    assert_eq!(scene.used().await, 100);
     assert!(scene.items().is_empty());
 }
 
@@ -1456,7 +1456,7 @@ async fn a_claim_counts_whatever_happened_to_the_login_meanwhile() {
         for (what, happens) in meanwhile {
             let scene = Scene::new(9_900).await;
             let row = scene.state.account(&scene.id).await.unwrap();
-            let attempt = scene.attempt(&row, receipt).await;
+            let attempt = scene.attempt(&row, receipt);
             {
                 let mut pool = scene.state.ledger().write().await;
                 happens(&mut pool, &row, DaemonState::now_secs());
@@ -1476,7 +1476,7 @@ async fn a_claim_counts_whatever_happened_to_the_login_meanwhile() {
 async fn a_claim_that_did_nothing_is_said_after_a_limit_too() {
     let scene = Scene::new(9_900).await;
     let row = scene.state.account(&scene.id).await.unwrap();
-    let attempt = scene.attempt(&row, false).await;
+    let attempt = scene.attempt(&row, false);
     a_session_stops(&scene.state, &scene.id);
     scene.state.confirm(&row, &attempt, "").await;
     let items = scene.items();

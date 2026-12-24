@@ -3995,13 +3995,12 @@ impl DaemonState {
         .await
         .map_err(io::Error::other)?;
 
-        self.finish_codex_reset(account, revision, outcome).await
+        self.finish_codex_reset(account, outcome).await
     }
 
     async fn finish_codex_reset(
         &self,
         account: AccountRecord,
-        revision: u64,
         outcome: Result<vapor_providers::codex_rpc::CodexClaimOutcome, String>,
     ) -> io::Result<ClaimResetResponse> {
         match outcome {
@@ -4020,10 +4019,7 @@ impl DaemonState {
                         claim_url: None,
                         source: "native:codex".into(),
                     };
-                    if !self
-                        .finish_reset(&account, revision, claim.updated_usage)
-                        .await?
-                    {
+                    if !self.finish_reset(&account, claim.updated_usage).await? {
                         return Ok(changed());
                     }
                     self.usage_notes().spend(&account.id);
@@ -4051,50 +4047,35 @@ impl DaemonState {
         }
     }
 
-    /// A session can hit the limit while Claude processes the press.
-    /// A new session pause on that same login must not discard the answer.
-    fn reset_current(ledger: &PoolLedger, account: &AccountRecord, revision: u64) -> bool {
-        if ledger.account_revision(&account.id) == Some(revision) {
-            return true;
-        }
-        let Some(current) = ledger.get_account(&account.id) else {
-            return false;
-        };
-        let now = Self::now_secs();
-        account.provider == ProviderKind::Claude
-            && current.provider == account.provider
-            && current.config_dir == account.config_dir
-            && current.label == account.label
-            && current.host_id == account.host_id
-            && current.pinned_host == account.pinned_host
-            && current.supports_images == account.supports_images
-            && current.usage == account.usage
-            && vapor_proto::ExclusiveSlotMeta::from_record(current)
-                == vapor_proto::ExclusiveSlotMeta::from_record(account)
-            && vapor_core::lease::provider_readiness(current)
-                == vapor_core::lease::provider_readiness(account)
-            && vapor_core::lease::session_limit_noted_at(account, now).is_none()
-            && vapor_core::lease::session_limit_noted_at(current, now)
-                .flatten()
-                .is_some()
+    /// Whether the pool still has the login that a claim was for. Its name, its limits, its
+    /// numbers, and a hold can change while the provider answers. None of that takes a
+    /// confirmed reset back.
+    fn same_login(ledger: &PoolLedger, claimed: &AccountRecord) -> bool {
+        ledger.get_account(&claimed.id).is_some_and(|current| {
+            let emails = current.last_email().zip(claimed.last_email());
+            current.provider == claimed.provider
+                && current.config_dir == claimed.config_dir
+                && current.host_id == claimed.host_id
+                && current.pinned_host == claimed.pinned_host
+                && emails.is_none_or(|(current, claimed)| current == claimed)
+        })
     }
 
-    pub(crate) async fn claim_current(&self, account: &AccountRecord, revision: u64) -> bool {
+    pub(crate) async fn claim_current(&self, account: &AccountRecord) -> bool {
         let ledger = self.inner.ledger.read().await;
-        Self::reset_current(&ledger, account, revision)
+        Self::same_login(&ledger, account)
     }
 
     /// Records a reset that the provider has confirmed, with the reading that shows it. Returns
-    /// `false` when the login has changed since `revision`, so that another one never gets it.
+    /// `false` when another login has taken its place, which must not get the reset.
     pub(crate) async fn finish_reset(
         &self,
         account: &AccountRecord,
-        revision: u64,
         usage: Option<vapor_proto::UsageSnapshot>,
     ) -> io::Result<bool> {
         let (committed, recheck, claimed) = {
             let mut ledger = self.inner.ledger.write().await;
-            if !Self::reset_current(&ledger, account, revision) {
+            if !Self::same_login(&ledger, account) {
                 return Ok(false);
             }
             let mut updated = ledger
@@ -4145,7 +4126,7 @@ impl DaemonState {
             self.emit_event(event);
         })
         .await;
-        if self.inner.ledger.read().await.account_revision(&account.id) != Some(committed) {
+        if !self.claim_current(account).await {
             return Ok(false);
         }
         if recheck {
