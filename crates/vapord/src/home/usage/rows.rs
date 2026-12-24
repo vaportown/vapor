@@ -186,7 +186,8 @@ impl Facts {
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let mine = logins[0].client;
-            let logins = logins.iter().filter(|login| together.contains(&*login.id));
+            let logins = logins.iter();
+            let logins = logins.filter(|l| together.contains(&*l.id) && !l.by_name);
             ClientUse {
                 client: mine,
                 outlook: forecast.clients[&mine],
