@@ -483,6 +483,28 @@ impl Prompt {
         }
     }
 
+    /// F2 goes on with the sentence. Like Space, it takes only a whole name or one that an arrow
+    /// chose, so "@me" stays text. So do "folder" and the commands that open something, because
+    /// somebody speaks now.
+    fn end_name(&mut self, home: &Home) {
+        let stays = |name: &Word| match name {
+            Word::Command(command) => *command != Command::Mission,
+            name => *name == Word::Folders,
+        };
+        if self.lit(home).is_some_and(|name| !stays(&name)) {
+            self.press_in_names(Key::plain(Code::Char(' ')), home);
+        }
+        self.drop_command(Command::Voice, home);
+    }
+
+    /// Somebody did what a listed command does, with the key beside it or with a tap. The
+    /// letters were typed for that.
+    fn drop_command(&mut self, command: Command, home: &Home) {
+        if self.names(home).0.contains(&Word::Command(command)) {
+            self.drop_typed();
+        }
+    }
+
     /// Takes the word that is being typed out of the prompt.
     fn drop_typed(&mut self) {
         let Under::Names { .. } = self.under else {
@@ -943,8 +965,8 @@ impl Prompt {
         // Enter then, and only a start waits for the words.
         let back = self.voice.is_open() && self.voice.now().is_none();
         if (ready(home) || self.voice.is_open()) && !(enter && back) {
-            if key == Key::plain(Code::F2) && self.voice.hears() {
-                self.accept(home);
+            if key == Key::plain(Code::F2) && self.voice.hears() && self.voice.now().is_none() {
+                self.end_name(home);
             }
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
@@ -993,7 +1015,10 @@ impl Prompt {
             // Nothing stands to the right of an empty prompt but the tiles.
             Code::Right if plain && cx.tiles && self.free() => return Did::Pass,
             _ if ctrl('s') => return self.make_default(home),
-            _ if ctrl('g') => return Did::And(Then::Edit(self.field.text().into())),
+            _ if ctrl('g') => {
+                self.drop_command(Command::Editor, home);
+                return Did::And(Then::Edit(self.field.text().into()));
+            }
             _ => {
                 if let Some(did) = self.press_in_models(key, home) {
                     return did;
@@ -1468,6 +1493,11 @@ impl Part for Prompt {
         match &hit {
             Hit::Pick(word) => return self.choose(word, home),
             Hit::Login(login) => return self.start_on(login, home),
+            // The letters of "folder" were on their way to a list, and this opens one.
+            Hit::Models | Hit::Folders if self.lit(home) == Some(Word::Folders) => {
+                self.drop_typed();
+            }
+            Hit::Models => self.drop_command(Command::Model, home),
             _ => {}
         }
         self.accept(home);
@@ -3425,6 +3455,55 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(matches!(t.prompt.under, Under::Nothing));
         assert_eq!(t.text(), TEXT);
         assert!(t.sent.is_empty());
+    }
+
+    /// Someone types the first letters of `@folder`, and then taps the folder.
+    // [prompt.choice]
+    #[test]
+    fn a_tap_on_the_folder_leaves_no_letters_of_its_name() {
+        let mut t = Try::new();
+        t.cx.tall = true;
+        t.press("@fol");
+        t.tap("~/src/api");
+        assert!(matches!(t.prompt.under, Under::Folders(..)));
+        t.tap("~/src/site");
+        assert_eq!(folder(&t), SITE);
+        t.press("enter");
+        assert_eq!(t.starts()[0].1.trim(), TEXT.trim());
+    }
+
+    /// Letters that were typed for a list or for a command don't go out with the prompt once
+    /// that list is open. Anything else may be the start of a word, so it stays.
+    // [prompt.names]
+    #[test]
+    fn a_tap_that_opens_a_list_leaves_no_letters_of_a_name() {
+        for (typed, hit, left) in [
+            ("@fol", Hit::Folders, ""),
+            ("@fol", Hit::Models, ""),
+            ("@so", Hit::Models, ""),
+            ("/", Hit::Models, ""),
+            ("/mod", Hit::Models, ""),
+            ("/re", Hit::Models, "/re"),
+            ("@prom", Hit::Models, "@prom"),
+            ("@prom", Hit::Folders, "@prom"),
+        ] {
+            let mut t = in_folder(&PATHS);
+            t.press(typed);
+            let what = format!("{typed}, {hit:?}");
+            let did = t.prompt.tap(&Tap(hit.tap()), &t.home, &t.cx);
+            assert_eq!((did, t.text()), (Did::Done, left), "{what}");
+            let list = match t.prompt.under {
+                Under::Models(_) => Hit::Models,
+                Under::Folders(..) => Hit::Folders,
+                _ => Hit::Keys,
+            };
+            assert_eq!(list, hit, "{what}");
+        }
+        // The list names Ctrl+G beside `/editor`.
+        for (keys, text) in [("/ ctrl+g", ""), ("/re ctrl+g", "/re")] {
+            let did = Try::empty().press(keys);
+            assert_eq!(did, Did::And(Then::Edit(text.into())), "{keys}");
+        }
     }
 
     #[test]

@@ -442,8 +442,15 @@ fn correct(field: &mut Field, draft: Draft, words: &str) -> (Draft, bool) {
         return (draft, true);
     };
     let (before, old) = draft.text.split_at(draft.from);
-    // Letters that stand right behind the draft belong to its last word.
+    // Letters that stand right behind the draft belong to its last word, so the period that the
+    // last words bring doesn't come between them.
     let joined = old.chars().next_back().is_some_and(|c| !c.is_whitespace());
+    let goes_on = old.ends_with(char::is_alphanumeric) && after.starts_with(char::is_alphanumeric);
+    let words = if goes_on {
+        words.trim_end_matches(['.', ',', ';', ':', '!', '?', '…'])
+    } else {
+        words
+    };
     let new = match words {
         "" => String::new(),
         words => fitted(before, words, if joined { "" } else { after }),
