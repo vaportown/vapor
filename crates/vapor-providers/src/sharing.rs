@@ -338,8 +338,11 @@ pub(crate) fn before(folder: &Path, place: &Path) -> PathBuf {
 /// or has made a mistake in them.
 pub fn keeps_settings(client: ProviderKind, folder: &Path, from: &Path) -> Option<bool> {
     let login = Login::new(client, folder, from);
+    let place = Path::new("settings.json");
     let is_one = login.is_same() || client != ProviderKind::Claude;
-    let usable = is_one || login.usable(Path::new("settings.json")).ok()?;
+    // An older session would put them where nobody looks for them later.
+    let stands = login.mark.own.contains(place) && !login.leads_there(place);
+    let usable = is_one || (!stands && login.usable(place).ok()?);
     Some(!usable)
 }
 
@@ -410,17 +413,31 @@ impl<'a> Login<'a> {
         if !is_shared(self.folder) {
             return Mark {
                 from: self.from.to_owned(),
-                conversations: !names(&self.folder.join("projects")).is_empty(),
+                conversations: self.has_conversations(),
                 ..Mark::default()
             };
         }
-        Mark::read(self.folder).unwrap_or_else(|| Mark {
-            from: self.linked_to(),
-            unsure: true,
-            // Nobody can read what is there after the power failed.
-            changes: is_there(&self.folder.join(MARK)),
-            ..Mark::default()
+        Mark::read(self.folder).unwrap_or_else(|| {
+            // Vapor 0.8.2 leaves a login the settings that keep its conversations for longer.
+            let settings = Path::new("settings.json");
+            let has_some = is_there(&self.folder.join(settings));
+            let is_linked = self.is_ours(settings) || self.leads_there(settings);
+            let is_kept = is_there(&self.folder.join(BEFORE).join(settings));
+            let own = (has_some && !is_linked && !is_kept).then(|| settings.to_owned());
+            Mark {
+                from: self.linked_to(),
+                unsure: true,
+                // Nobody can read what is there after the power failed.
+                changes: is_there(&self.folder.join(MARK)),
+                own: own.into_iter().collect(),
+                conversations: !has_some && self.has_conversations(),
+                ..Mark::default()
+            }
         })
+    }
+
+    fn has_conversations(&self) -> bool {
+        !names(&self.folder.join("projects")).is_empty()
     }
 
     /// The folder to which Vapor's links lead, when nothing is written down. The person can have
