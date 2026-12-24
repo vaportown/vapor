@@ -492,20 +492,29 @@ fn whoever_types_has_the_prompt_back_at_once() {
 
 // [prompt.voice]
 #[test]
-fn a_typed_name_is_chosen_before_somebody_speaks() {
+fn f2_takes_the_names_that_space_takes() {
     for (typed, model, text) in [
         ("@sol", "Sol", "Fix it."),
-        ("see space @so", "Sol", "see Fix it."),
+        ("see space @sol", "Sol", "see Fix it."),
         ("@s down", "Sonnet", "Fix it."),
-        // These stay text, because the heading never showed them.
-        ("@fold", "Opus", "@fold Fix it."),
+        ("see space @prom down", "Opus", "see @src/prompt.rs Fix it."),
+        ("/mission", "Mission", "Fix it."),
+        ("/ down down", "Mission", "Fix it."),
+        // The list names F2 beside `/voice`.
+        ("/", "Opus", "Fix it."),
+        ("/voice", "Opus", "Fix it."),
+        // Nobody finished these, or they open another list.
+        ("see space @so", "Opus", "see @so Fix it."),
         ("see space @prom", "Opus", "see @prom Fix it."),
+        ("@fold", "Opus", "@fold Fix it."),
+        ("@folder", "Opus", "@folder Fix it."),
+        ("/mod", "Opus", "/mod Fix it."),
     ] {
         let (mut t, voice) = heard("");
         t.prompt.files = in_folder(&PATHS).prompt.files;
         t.press(typed);
-        assert!(t.head().contains(model), "{typed}: {}", t.head());
         t.press("f2");
+        assert_eq!(voice.now().state, State::Starting, "{typed}");
         voice.say(LISTENS);
         t.words(&voice, "Fix it.");
         t.press("enter");
