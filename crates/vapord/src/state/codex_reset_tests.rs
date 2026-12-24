@@ -194,6 +194,113 @@ async fn an_edit_during_persistence_cannot_publish_the_previous_reset() {
     assert_eq!(response.status, ClaimResetStatus::Unavailable);
 }
 
+/// What can happen to a login while Codex answers a claim for it.
+type Meanwhile = fn(&mut PoolLedger, &AccountId, u64);
+
+const MEANWHILE: [(&str, Meanwhile); 7] = [
+    ("nothing", |_, _, _| {}),
+    ("a session notes its limit", |pool, id, now| {
+        pool.note_account_limit(id, now + 3_600, now).unwrap();
+    }),
+    ("the old week is read again", |pool, id, now| {
+        let full = week(10_000, now, now + 86_400);
+        pool.update_account_usage(id, full).unwrap();
+        assert!(pool.sync_meter_readiness(id, now));
+    }),
+    ("a session starts on it", |pool, _, now| {
+        pool.acquire(&codex_lease(), now, &Default::default())
+            .unwrap();
+    }),
+    ("an older limit runs out", |pool, id, now| {
+        pool.note_account_limit(id, now - 1, now - 60).unwrap();
+        assert_eq!(pool.expire_limits(now).len(), 1);
+    }),
+    ("it gets another name", |pool, id, _| {
+        let mut row = pool.get_account(id).unwrap().clone();
+        row.label = "Work".into();
+        pool.upsert_account(row);
+    }),
+    ("its sign-in is checked", |pool, id, _| {
+        pool.observe_account_readiness(id, AccountReadiness::Ready)
+            .unwrap();
+    }),
+];
+
+fn week(used: u16, observed_at_secs: u64, resets: u64) -> UsageSnapshot {
+    UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    }
+}
+
+// [limit.wait] Codex confirmed the reset, so it is spent. Whatever changed on the login since the
+// claim began, it has its new week, the offer is gone, and the session can stay.
+#[tokio::test]
+async fn a_confirmed_reset_counts_whatever_happened_to_the_login_meanwhile() {
+    use vapor_proto::{QuotaMarkKind, QuotaResetCause};
+    let now = DaemonState::now_secs();
+    let mut old = week(8_000, now - 60, now + 86_400);
+    old.earned_reset_available = true;
+    let new = week(0, now, now + 604_800);
+    for (what, happens) in MEANWHILE {
+        let (state, account, _) = fixture(None).await;
+        let id = &account.id;
+        let (ends, by_vapor) = (vec![None], true);
+        let offer = crate::home::usage::Banked { ends, by_vapor };
+        state.usage_notes().bank(id, offer);
+        let (row, revision) = {
+            let mut pool = state.ledger().write().await;
+            let row = pool.update_account_usage(id, old.clone()).unwrap();
+            let revision = pool.account_revision(id).unwrap();
+            happens(&mut pool, id, now);
+            (row, revision)
+        };
+        let mut outcome = confirmed();
+        outcome.updated_usage = Some(new.clone());
+        let answer = state
+            .finish_codex_reset(row, revision, Ok(outcome))
+            .await
+            .unwrap();
+        assert_eq!(answer.status, ClaimResetStatus::Restored, "{what}");
+        let after = state.account(id).await.unwrap();
+        assert_eq!(after.readiness, AccountReadiness::Ready, "{what}");
+        assert_eq!(after.usage.as_ref(), Some(&new), "{what}");
+        assert!(state.usage_notes().offer(id, now).is_none(), "{what}");
+        let marks = state.quota_history(Some(id), 0).unwrap().marks;
+        let resets = marks.iter().filter(|m| m.kind == QuotaMarkKind::Reset);
+        let causes: Vec<_> = resets.map(|m| m.cause).collect();
+        assert_eq!(causes, [Some(QuotaResetCause::Claimed)], "{what}");
+    }
+}
+
+// The reset is in the pool already when somebody gives the login another name.
+#[tokio::test]
+async fn a_new_name_while_the_pool_is_saved_takes_no_reset_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let (state, mut account, revision) = fixture(Some(path)).await;
+    let guard = state.inner.persist_lock.lock().await;
+    let mut commit =
+        std::pin::pin!(state.finish_codex_reset(account.clone(), revision, Ok(confirmed())));
+    assert!(futures_util::poll!(&mut commit).is_pending());
+    account.label = "Work".into();
+    account.usage = confirmed().updated_usage;
+    state
+        .ledger()
+        .try_write()
+        .unwrap()
+        .upsert_account(account.clone());
+    drop(guard);
+    let answer = commit.await.unwrap();
+    assert_eq!(answer.status, ClaimResetStatus::Restored);
+    assert_eq!(state.account(&account.id).await, Some(account));
+}
+
 #[tokio::test]
 async fn a_repeated_operator_hold_wins_over_a_late_reset() {
     let (state, account, _) = fixture(None).await;
@@ -448,17 +555,7 @@ async fn an_enrollment_issues_a_single_offer_without_an_extra_usage_observation(
 // was confirmed.
 #[tokio::test]
 async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
-    use vapor_proto::{BasisPoints, QuotaWindow};
     let now = DaemonState::now_secs();
-    let week = |used: u16, observed_at_secs: u64, resets: u64| UsageSnapshot {
-        observed_at_secs,
-        weekly: Some(QuotaWindow {
-            used: BasisPoints(used),
-            resets_at_secs: Some(resets),
-            window_secs: 604_800,
-        }),
-        ..Default::default()
-    };
     let (state, account, _) = fixture(None).await;
     let id = &account.id;
     let full = week(10_000, now - 60, now + 86_400);

@@ -1422,6 +1422,55 @@ async fn a_later_limit_with_a_different_reading_keeps_its_pause() {
     assert!(scene.items().is_empty());
 }
 
+// [limit.wait] Claude has given the week back. Whatever changed on the login since the press, it
+// has its new week, and the session can stay.
+#[tokio::test(start_paused = true)]
+async fn a_claim_counts_whatever_happened_to_the_login_meanwhile() {
+    type Meanwhile = fn(&mut vapor_core::PoolLedger, &AccountRecord, u64);
+    let meanwhile: [(&str, Meanwhile); 4] = [
+        ("a limit, and the old week read again", |pool, row, now| {
+            let mut old = row.usage.clone().unwrap();
+            old.weekly.as_mut().unwrap().used = BasisPoints::FULL;
+            pool.update_account_usage(&row.id, old).unwrap();
+            pool.note_account_limit(&row.id, now + HOUR, now).unwrap();
+        }),
+        ("the old week read again, and full", |pool, row, now| {
+            let mut old = row.usage.clone().unwrap();
+            old.weekly.as_mut().unwrap().used = BasisPoints::FULL;
+            pool.update_account_usage(&row.id, old).unwrap();
+            assert!(pool.sync_meter_readiness(&row.id, now));
+        }),
+        ("another name", |pool, row, _| {
+            let label = "Work".into();
+            pool.upsert_account(AccountRecord {
+                label,
+                ..row.clone()
+            });
+        }),
+        ("a look at its sign-in", |pool, row, _| {
+            pool.observe_account_readiness(&row.id, AccountReadiness::Ready)
+                .unwrap();
+        }),
+    ];
+    for receipt in [true, false] {
+        for (what, happens) in meanwhile {
+            let scene = Scene::new(9_900).await;
+            let row = scene.state.account(&scene.id).await.unwrap();
+            let attempt = scene.attempt(&row, receipt).await;
+            {
+                let mut pool = scene.state.ledger().write().await;
+                happens(&mut pool, &row, DaemonState::now_secs());
+            }
+            scene.change(|account| account.used = BasisPoints::ZERO);
+            scene.state.confirm(&row, &attempt, "").await;
+            let after = scene.state.account(&scene.id).await.unwrap();
+            assert_eq!(after.readiness, AccountReadiness::Ready, "{what}");
+            assert_eq!(scene.used().await, 0, "{what}");
+            assert!(scene.items().is_empty(), "{what}");
+        }
+    }
+}
+
 // [usage.login] The person hears of a press that did nothing, whatever a session did meanwhile.
 #[tokio::test(start_paused = true)]
 async fn a_claim_that_did_nothing_is_said_after_a_limit_too() {
