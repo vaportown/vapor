@@ -27,3 +27,7 @@ def journey(*says, limit=60, new=False, classic=False):
 
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
+
+# Only on this branch.
+for n in range(60):
+    JOURNEYS[f"limits.codex-free-reset-again-{n}"] = JOURNEYS["limits.codex-free-reset"]
