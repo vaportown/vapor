@@ -2080,7 +2080,7 @@ impl ClaudeAdapter {
                 background = match target_account.provider {
                     ProviderKind::Claude => scanned.background.note(),
                     ProviderKind::Codex | ProviderKind::Antigravity => {
-                        (scanned.background).note_elsewhere(staged_transcript_path.as_deref())
+                        scanned.background.note()
                     }
                 };
             } else {
