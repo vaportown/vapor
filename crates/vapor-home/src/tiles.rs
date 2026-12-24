@@ -227,7 +227,12 @@ fn about(
     };
     let now = now(session, home, cx, asks, !chapters.is_empty());
     let moments = past(session, recent);
-    let compact = activity::summarize(moments);
+    // A final reply can arrive before its turn summary. Show both beside
+    // the current chapter even if the client sent no progress updates.
+    let finished = at == 0
+        && !chapters.is_empty()
+        && moments.last().is_some_and(|m| m.kind == MomentKind::Said);
+    let compact = finished || activity::summarize(moments);
     let space = if compact { Cx { rows: 8, ..*cx } } else { *cx };
     let about = match chapters {
         [] => did,
@@ -237,7 +242,8 @@ fn about(
                 && at == 0
                 && session.state != SessionState::NeedsYou
                 && !session.summary.is_empty()
-                && !session.summary.ends_with(&chapters[0].summary)
+                && (chapters[0].summary.is_empty()
+                    || !session.summary.ends_with(&chapters[0].summary))
             {
                 chapter.push(Line::heading("", "Latest summary"));
                 chapter.extend(

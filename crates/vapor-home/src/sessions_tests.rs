@@ -957,6 +957,14 @@ fn chapters_open_under_their_session() {
     assert_eq!(part.at, Item::Session("s0".into()));
     assert!(part.told.is_empty());
     let did = press(&mut part, &home, &[Code::Down, Code::Right]);
+    assert_eq!(did, Did::Done);
+    assert!(part.told.contains("s1"));
+    press(&mut part, &home, &[Code::Left]);
+    let wide = Cx {
+        beside: Some((60, 24)),
+        ..cx(75)
+    };
+    let did = part.key(Key::plain(Code::Right), &home, &wide);
     assert!(matches!(did, Did::And(Then::Say(_))));
 }
 
@@ -986,10 +994,17 @@ fn a_tap_on_the_sign_opens_the_chapters_and_a_second_one_closes_them() {
         part.tap(&tap, &home, &cx);
         assert!(part.told.is_empty());
         assert_eq!(part.at, Item::Session("s0".into()));
-        // Without chapters the whole row opens the session.
+        // A narrow pane can request live words before the first chapter.
         let tap = sign(&part, "s1");
-        assert_eq!(part.tap(&tap, &home, &cx), open(&home, "s1"));
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        assert!(part.told.contains("s1"));
+        part.tap(&tap, &home, &cx);
         assert!(part.told.is_empty());
+        let wide = Cx {
+            beside: Some((60, 24)),
+            ..cx
+        };
+        assert_eq!(part.tap(&tap, &home, &wide), open(&home, "s1"));
     }
 
     // The preview can lead to one in a folded group.

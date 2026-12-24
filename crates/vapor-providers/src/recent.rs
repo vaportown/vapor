@@ -114,6 +114,17 @@ impl Record {
     pub fn read(&mut self, deep: bool) -> io::Result<bool> {
         let read = self.tail.read(&mut self.shelf, self.take, deep);
         self.shelf.trim();
+        // A task can finish before its launch row, or wake up again without
+        // a new call. Only reconcile the bounded set that survived this read.
+        for entry in &mut self.shelf.entries {
+            if entry.moment.kind == MomentKind::Agent
+                && let Some(open) = self.shelf.told.running(&entry.call)
+                && entry.moment.open != open
+            {
+                entry.moment.open = open;
+                self.shelf.changed = true;
+            }
+        }
         read.map(|()| std::mem::take(&mut self.shelf.changed))
     }
 

@@ -42,8 +42,15 @@ pub(super) struct Told {
 }
 
 impl Told {
-    pub(super) fn ended(&self, id: &str) -> bool {
-        self.work.has_ended(id)
+    pub(super) fn running(&self, id: &str) -> Option<bool> {
+        if self.work.has_ended(id) {
+            return Some(false);
+        }
+        self.work
+            .running()
+            .iter()
+            .any(|work| work.id == id)
+            .then_some(true)
     }
 
     /// Claude Code names a run when it begins, and again from time to time while it goes on.

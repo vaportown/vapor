@@ -235,11 +235,7 @@ impl Sessions {
     }
 
     fn inline(&self, id: &str, home: &Home, cx: &Cx) -> bool {
-        cx.beside.is_none()
-            && !cx.tiles
-            && home
-                .recent(id)
-                .is_some_and(|recent| tiles::activity::summarize(&recent.moments))
+        cx.beside.is_none() && !cx.tiles && home.session(id).is_some()
     }
 
     /// The best match first, and then the newest.
@@ -924,6 +920,10 @@ impl Part for Sessions {
     fn looks_at(&self, key: &str, home: &Home) -> Vec<String> {
         let session = self.session_of(key, home);
         session.map(|s| s.id.clone()).into_iter().collect()
+    }
+
+    fn expanded(&self, key: &str) -> bool {
+        self.told.contains(key)
     }
 
     fn tiles(&self, home: &Home, cx: &Cx) -> Tiles {

@@ -13,15 +13,6 @@ const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STO
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     shelf.told.row(row);
-    for entry in &mut shelf.entries {
-        if entry.moment.kind == MomentKind::Agent
-            && entry.moment.open
-            && shelf.told.ended(&entry.call)
-        {
-            entry.moment.open = false;
-            shelf.changed = true;
-        }
-    }
     if !main_record(row) {
         return;
     }
@@ -117,7 +108,10 @@ fn call(shelf: &mut Shelf, block: &Value) {
     let file = file.or(input["notebook_path"].as_str());
     let file = file.map(|file| shelf.file(file));
     let name = block["name"].as_str().unwrap_or_default();
-    if matches!(name, "Agent" | "Task") && !id.is_empty() {
+    if matches!(name, "Agent" | "Task") {
+        if id.trim().is_empty() {
+            return;
+        }
         let label = input["name"]
             .as_str()
             .or_else(|| input["description"].as_str());
@@ -151,16 +145,15 @@ fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
     if moment.kind == MomentKind::Agent {
         // The result can include the delegate's entire transcript.
         if block["is_error"] == true {
-            unsuccessful(moment, false);
+            came_back(moment, "failed", LineKind::Failed);
         } else if full["status"] == "async_launched"
             && let Some(task) = full["agentId"].as_str().filter(|s| !s.is_empty())
         {
             let label = moment.text.clone();
-            let ended = shelf.told.ended(task);
             shelf
                 .entries
                 .retain(|e| e.call != id || e.moment.kind != MomentKind::Agent);
-            shelf.agent(task, &label, !ended);
+            shelf.agent(task, &label, true);
         }
         return;
     }

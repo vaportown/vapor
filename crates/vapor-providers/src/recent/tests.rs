@@ -1357,6 +1357,25 @@ fn background_agent_uses_the_task_notice_without_repeating_its_output() {
     let note = "<task-notification>\n<task-id>ab12</task-id>\n<status>completed</status>\n<result>private result</result>\n</task-notification>";
     bench.add(&lines(&[json!({"type":"user","message":{"content":note}})]));
     assert_eq!(bench.read(), ["Agent Read fixtures"]);
+    bench.add(&lines(&[
+        json!({"type":"user","toolUseResult":{"resumedAgentId":"ab12"}}),
+    ]));
+    assert_eq!(bench.read(), ["Open Agent Read fixtures"]);
+}
+
+#[test]
+fn agent_messages_stay_private_when_ids_are_missing_or_results_repeat() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"Agent","input":{"prompt":"private task"}},
+            {"type":"tool_use","id":"","name":"Task","input":{"prompt":"private task"}},
+            {"type":"tool_use","id":"u","name":"Task","input":{"name":"Tests","prompt":"private task"}}]}}),
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"u","is_error":true,"content":"private error"},
+            {"type":"tool_result","tool_use_id":"u","content":"private output"}]}}),
+    ]));
+    assert_eq!(bench.read(), ["Agent Tests\n!failed"]);
 }
 
 #[test]

@@ -109,15 +109,25 @@ impl<'a> Activity<'a> {
     }
 
     fn grid(&self, width: usize, room: usize) -> Vec<Line> {
-        if room < 2 || self.agents.is_empty() {
+        if room == 0 || self.agents.is_empty() {
             return Vec::new();
         }
+        let count = self.agents.len();
+        let label = format!("Agents · {count}");
+        let compact = room == 1;
+        let prefix = if compact { label.width() + 2 } else { 0 };
+        let width = width.saturating_sub(prefix);
         let columns = (width / 22).clamp(1, 3).min(self.agents.len());
         let cell = width / columns;
-        let count = self.agents.len();
-        let mut rows = vec![Line::heading("", format!("Agents · {count}"))];
-        for group in self.agents.chunks(columns).take(room - 1) {
+        let mut rows = Vec::new();
+        if !compact {
+            rows.push(Line::heading("", &label));
+        }
+        for group in self.agents.chunks(columns).take(room - rows.len()) {
             let mut pieces = Vec::new();
+            if compact {
+                pieces.push(Piece::new(Tone::Dim, format!("{label}  ")));
+            }
             for agent in group {
                 let (sign, tone) = if agent.open {
                     ("●", Tone::Working)
@@ -144,7 +154,12 @@ impl<'a> Activity<'a> {
 }
 
 /// The expanded session row in a pane without a side preview.
-pub(crate) fn inline(session: &Session, moments: &[Moment], width: usize) -> Vec<Line> {
+pub(crate) fn inline(
+    session: &Session,
+    moments: &[Moment],
+    width: usize,
+    room: usize,
+) -> Vec<Line> {
     let active = Activity::new(moments);
     let mut rows = Vec::new();
     for (label, source) in [
@@ -164,7 +179,16 @@ pub(crate) fn inline(session: &Session, moments: &[Moment], width: usize) -> Vec
             ]));
         }
     }
-    rows.extend(active.grid(width, 5));
+    if session.summary.is_empty() {
+        // Keep the list still when a first summary arrives. Until then the
+        // answer gets the first available line.
+        rows.push(row(vec![Piece::new(
+            Tone::Dim,
+            cut("No summary yet", width),
+        )]));
+    }
+    rows.truncate(room);
+    rows.extend(active.grid(width, room.saturating_sub(rows.len()).min(5)));
     rows
 }
 

@@ -703,6 +703,11 @@ pub trait Part {
         Vec::new()
     }
 
+    /// A visible session has an expanded preview in the list itself.
+    fn expanded(&self, _key: &str) -> bool {
+        false
+    }
+
     /// Something that the part has to ask for by itself, once, such as what only a wide pane
     /// shows. The loop calls this with every new frame.
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {

@@ -1469,8 +1469,6 @@ impl Screen {
         if let Some((which, key)) = &self.side.shown {
             sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
         }
-        sessions.sort_unstable();
-        sessions.dedup();
         let rows = self.frame.rows.iter();
         let rows = rows.filter(|row| row.which == Which::Sessions && row.region == Region::Main);
         // A low tile has only the row about what goes on, as in the list.
@@ -1478,7 +1476,20 @@ impl Screen {
         let mut rows: Vec<_> = rows.cloned().collect();
         rows.sort_unstable();
         rows.dedup();
-        rows.retain(|id| self.home.session(id).is_some() && !sessions.contains(id));
+        let inline = self.columns.side.is_none() && !self.has_tiles();
+        let part = &self.parts[Which::Sessions as usize];
+        rows.retain(|id| {
+            if self.home.session(id).is_none() {
+                return false;
+            }
+            if inline && part.expanded(id) {
+                sessions.push(id.clone());
+                return false;
+            }
+            !sessions.contains(id)
+        });
+        sessions.sort_unstable();
+        sessions.dedup();
         let wanted = InView { sessions, rows };
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,

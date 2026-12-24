@@ -492,6 +492,30 @@ fn a_closed_session_says_when_it_ended() {
 }
 
 #[test]
+fn a_finished_reply_and_its_newer_turn_summary_stand_apart_from_the_chapter() {
+    let home = busy();
+    let mut session = session(SessionState::Done);
+    session.summary = "The lock held for 50 runs.".into();
+    let mut recent = upload();
+    recent.moments = vec![moment(MomentKind::Said, "Both workers passed.")];
+    let chapters: Vec<_> = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == "s0")
+        .collect();
+    let rows = preview(&session, Some(&recent), &chapters, &home, &cx(70, 25));
+    let shown = text(&rows).join("\n");
+    for want in [
+        "Fix the race",
+        "The lock held for 50 runs.",
+        "Both workers passed.",
+    ] {
+        assert_eq!(shown.matches(want).count(), 1, "{shown}");
+    }
+}
+
+#[test]
 fn a_run_of_tools_leaves_the_latest_words_in_view() {
     let home = busy();
     let session = session(SessionState::Working);
@@ -571,6 +595,10 @@ fn a_preview_keeps_the_turn_and_chapter_together_and_groups_the_team() {
         );
         assert!(rows.len() <= 36);
     }
+    // A single free row must show the agents, not a heading on its own.
+    let compact = text(&activity::inline(&session, &recent.moments, 80, 5));
+    assert_eq!(compact.len(), 5);
+    assert!(compact[4].contains("● checks") && compact[4].contains("○ review"));
     recent
         .moments
         .push(moment(MomentKind::Said, "Both worked."));
