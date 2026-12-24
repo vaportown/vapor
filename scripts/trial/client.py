@@ -292,6 +292,8 @@ def codex_server():
                      "secondary": {"usedPercent": used("week"), "resetsAt": reset("week", 300000), "windowDurationMins": 10080},
                      "credits": {"hasCredits": False, "unlimited": False, "balance": "0"}, "planType": LOGIN.get("plan", "pro"),
                      "rateLimitReachedType": "rate_limit_reached" if full else None}
+            if LOGIN.get("per_token"):  # It has no limits to tell. Nobody has recorded this answer.
+                meter.update(primary=None, secondary=None)
             a["result"] = {"rateLimits": meter, "rateLimitsByLimitId": {"codex": meter}, "ordinaryUsageAllowed": not full,
                            "rateLimitReachedType": meter["rateLimitReachedType"]}
             if LOGIN.get("free"):

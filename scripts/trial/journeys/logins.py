@@ -4,7 +4,7 @@
 """Whose instructions and tools a session has on each of the person's logins."""
 import json
 
-from home import comes, until
+from home import Miss, comes, until
 from journeys import journey
 from journeys.by_hand import tab, types
 from journeys.limits import WORK, moved
@@ -93,3 +93,44 @@ def separate(home):
     tab(home, "Mine")
     types(home, f"CLAUDE_CONFIG_DIR={ben} vapor claude 'Name the page'")
     home.check("ben" in str(home.client("Name the page")["login"]), "it didn't start with the login that the shell names")
+
+
+@journey("limit.wait", "usage.login", limit=230, new=True)
+def per_token(home):
+    """No session starts on a login that is billed per token, or moves there, before the person names it: on its page, or by its folder in a
+    terminal."""
+    home.login("codex")
+    ben = home.login("codex", "ben@example.com", ".codex-ben", per_token=True)
+    home.begin()
+    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.plan(**{"Fix the upload": [["work", 2], ["limit", "week"]], "Name the page": [["work", 900]], "Weigh the parcels": [["work", 900]]})
+
+    def known():
+        rows = json.loads(home.ask("/v1/snapshot"))["accounts"]
+        return len(rows) == 2 and all("@" in row["label"] and (row.get("usage") or {}).get("observed_at_secs") for row in rows)
+    until(known, "Vapor doesn't read Codex's logins", 100)
+    me = home.screen()
+    home.start_session("Fix the upload", "astra")
+    first = home.client("Fix the upload")
+    home.check("ana" in str(first["login"]), f"it started with {first['login']}")
+    me.sees("Fix the upload", "limit", within=40)
+    home.check(not comes(lambda: any("ben" in str(c["login"]) for c in home.clients()), 8), "it left for a login that is billed per token")
+    me.picture("waits")
+    try:
+        home.start_session("Draw the map", "astra")
+        said = "nothing, and it starts"
+    except Miss as refused:
+        said = str(refused)
+    home.check("ben" in said and "New session" in said, f"to a start that names no login, Vapor says: {said}")
+
+    me.tap(" ben ", row=-1)
+    reads(me, "each token can cost money")
+    me.picture("page")
+    me.tap("New session")
+    me.type("Name the page")
+    me.picture("prompt")
+    me.key("enter")
+    home.check("ben" in str(home.client("Name the page")["login"]), "it didn't start with the login on whose page the person chose it")
+    tab(home, "Mine")
+    types(home, f"CODEX_HOME={ben} vapor codex 'Weigh the parcels'")
+    home.check("ben" in str(home.client("Weigh the parcels")["login"]), "it didn't start with the login that the shell names")
