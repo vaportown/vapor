@@ -323,6 +323,10 @@ impl Computer for ThisComputer {
     fn add_key(&self) -> Result<(), String> {
         crate::rex::settings::add_key()
     }
+
+    fn lacks_remote_control(&self) -> bool {
+        crate::rex::is_inside_rex() && crate::rex::settings::remote_control_off()
+    }
 }
 
 #[cfg(test)]
@@ -597,6 +601,26 @@ mod tests {
     #[test]
     fn outside_rex_no_key_can_go_to_the_screen() {
         alone(|home| async move { assert!(!computer(&home).lacks_key()) });
+    }
+
+    #[test]
+    fn outside_rex_remote_control_is_not_checked() {
+        alone(|home| async move {
+            fs::write(home.0.join("no-remote-control"), "").unwrap();
+            assert!(!computer(&home).lacks_remote_control());
+        });
+    }
+
+    #[test]
+    fn a_screen_in_rex_detects_when_remote_control_is_off() {
+        alone_in_rex(|home| async move {
+            let computer = computer(&home);
+            assert!(!computer.lacks_remote_control());
+            fs::write(home.0.join("no-remote-control"), "").unwrap();
+            assert!(computer.lacks_remote_control());
+            fs::remove_file(home.0.join("no-remote-control")).unwrap();
+            assert!(!computer.lacks_remote_control());
+        });
     }
 
     #[test]

@@ -13,7 +13,6 @@ use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
     Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which, wrap,
 };
-use serde_json::json;
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use vapor_proto::home::{Client, Home, HomeReply, Outlook, Rex};
@@ -78,6 +77,10 @@ pub trait Computer: Debug + Send + Sync {
     fn lacks_key(&self) -> bool;
     /// Adds that key to the person's settings for Rex.
     fn add_key(&self) -> Result<(), String>;
+    /// This screen runs in Rex, and Rex's app refuses requests because Remote Control is off.
+    fn lacks_remote_control(&self) -> bool {
+        false
+    }
 }
 
 /// What keeps Vapor from opening sessions in Rex, and what the person does about it.
@@ -113,6 +116,7 @@ enum Act {
     /// Opens the list again.
     Review,
     Key(bool),
+    RemoteControl(bool),
 }
 
 impl Act {
@@ -133,7 +137,21 @@ impl Act {
                 )),
             }),
             Self::Key(true) => computer.add_key().map(|()| None),
-            Self::Key(false) | Self::Turn(_) | Self::Keep | Self::Review => Ok(None),
+            Self::RemoteControl(true) => {
+                if computer.lacks_remote_control() {
+                    Err(
+                        "Remote Control is still off in Rex. Turn it on under Settings > General."
+                            .into(),
+                    )
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Key(false)
+            | Self::RemoteControl(false)
+            | Self::Turn(_)
+            | Self::Keep
+            | Self::Review => Ok(None),
         }
     }
 
@@ -147,6 +165,7 @@ impl Act {
             Self::SignIn(_) | Self::Install(_) => "Opening…".into(),
             Self::Service => "Installing the service…".into(),
             Self::Key(_) => "Adding the key…".into(),
+            Self::RemoteControl(_) => "Checking…".into(),
             Self::Turn(_) | Self::Keep | Self::Review => words.into(),
         }
     }
@@ -164,6 +183,8 @@ impl Act {
             Self::Review => ("open", "open"),
             Self::Key(true) => ("add the key", "add"),
             Self::Key(false) => ("leave Rex as it is", "no"),
+            Self::RemoteControl(true) => ("check again", "check"),
+            Self::RemoteControl(false) => ("skip for now", "skip"),
         };
         let later = Token::new(Tone::Dim, "Change them here, or later in Settings.")
             .or(20, "Change them later in Settings.")
@@ -213,6 +234,10 @@ struct Local {
     lacks_key: bool,
     /// This screen just added the key. An existing binding needs no announcement.
     added_key: bool,
+    /// Rex's app refuses requests because Remote Control is off.
+    lacks_remote_control: bool,
+    /// This screen just saw Remote Control turn on.
+    enabled_remote_control: bool,
 }
 
 impl Local {
@@ -234,9 +259,14 @@ impl Local {
     }
 
     fn end(&mut self, came: Result<Option<String>, String>) {
-        self.added_key = self.running.take() == Some(Act::Key(true)) && came.is_ok();
+        let ran = self.running.take();
+        self.added_key = ran == Some(Act::Key(true)) && came.is_ok();
         if self.added_key {
             self.lacks_key = false;
+        }
+        self.enabled_remote_control = ran == Some(Act::RemoteControl(true)) && came.is_ok();
+        if self.enabled_remote_control {
+            self.lacks_remote_control = false;
         }
         self.said = match came {
             Ok(words) => words.map(|words| (Tone::Text, words)),
@@ -309,6 +339,9 @@ enum Next<'a> {
     Key,
     /// The key is there.
     Added,
+    RemoteControl,
+    /// Remote Control is on.
+    RemoteControlEnabled,
     Nothing,
 }
 
@@ -332,6 +365,8 @@ pub struct FirstRun {
     kept: bool,
     /// The person doesn't want the key in Rex.
     no_key: bool,
+    /// The person dismissed the Remote Control reminder.
+    no_remote_control: bool,
     /// Leaving setup dismisses the reminder even if another look reports the same daemon.
     saw_manual: bool,
 }
@@ -361,6 +396,13 @@ impl FirstRun {
         part
     }
 
+    /// The same in a Rex with Remote Control turned off.
+    pub fn without_remote_control(here: Here) -> Self {
+        let part = Self::showing(here);
+        lock(&part.local).lacks_remote_control = true;
+        part
+    }
+
     /// Does this, and looks at the computer again. Both take a while, so they get a thread.
     fn start(&self, act: Option<Act>) {
         let mut now = lock(&self.local);
@@ -371,6 +413,8 @@ impl FirstRun {
         };
         now.looks += 1;
         let number = now.looks;
+        let check_remote = !self.no_remote_control;
+        let checked_remote = matches!(act, Some(Act::RemoteControl(true)));
         if act.is_some() {
             (now.running, now.said) = (act.clone(), None);
         }
@@ -393,7 +437,17 @@ impl FirstRun {
             });
             if ready {
                 let lacks_key = computer.lacks_key();
-                if note(&local, number, |now| now.lacks_key = lacks_key) {
+                let lacks_remote_control =
+                    (check_remote && !checked_remote).then(|| computer.lacks_remote_control());
+                if note(&local, number, |now| {
+                    now.lacks_key = lacks_key;
+                    if let Some(lacks) = lacks_remote_control {
+                        if now.lacks_remote_control && !lacks {
+                            now.said = None;
+                        }
+                        now.lacks_remote_control = lacks;
+                    }
+                }) {
                     wake();
                 }
             }
@@ -417,6 +471,12 @@ impl FirstRun {
             Act::Key(false) => {
                 self.no_key = true;
                 lock(&self.local).said = None;
+            }
+            Act::RemoteControl(false) => {
+                self.no_remote_control = true;
+                let mut local = lock(&self.local);
+                local.added_key = false;
+                local.said = None;
             }
             act => self.start(Some(act)),
         }
@@ -443,7 +503,11 @@ impl FirstRun {
             _ if !facts.set_up => Next::Nothing,
             _ if facts.asks && !self.kept => Next::List,
             _ if local.lacks_key && !self.no_key => Next::Key,
-            _ if local.added_key => Next::Added,
+            _ if local.added_key && (!local.lacks_remote_control || self.no_remote_control) => {
+                Next::Added
+            }
+            _ if local.lacks_remote_control && !self.no_remote_control => Next::RemoteControl,
+            _ if local.enabled_remote_control => Next::RemoteControlEnabled,
             _ => Next::Nothing,
         }
     }
@@ -490,7 +554,29 @@ impl FirstRun {
                 page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
             }
             Next::Added if cx.focused => page.words(Tone::Text, "Cmd+J opens Vapor."),
-            Next::Added | Next::Nothing => {}
+            Next::RemoteControl => {
+                if local.added_key && cx.focused {
+                    page.words(Tone::Dim, "Cmd+J opens Vapor.");
+                    page.gap();
+                }
+                page.words(
+                    Tone::Text,
+                    "Turn on Remote Control in Rex so Vapor can switch to sessions you open.",
+                );
+                page.words(
+                    Tone::Dim,
+                    "In Rex, open Settings > General and turn on Remote Control.",
+                );
+                page.gap();
+                page.buttons(&[
+                    (Act::RemoteControl(true), "Check again"),
+                    (Act::RemoteControl(false), "Not now"),
+                ]);
+            }
+            Next::RemoteControlEnabled if cx.focused => {
+                page.words(Tone::Text, "Vapor can switch groups in Rex.");
+            }
+            Next::Added | Next::RemoteControlEnabled | Next::Nothing => {}
         }
         // The list has the page to itself. The first login said it before.
         let manual = |here: &Here| here.startup == Startup::Manual;
@@ -795,9 +881,15 @@ impl Part for FirstRun {
             From::Above => 0,
             From::Below => usize::MAX,
         };
-        // Whoever comes back may have signed in or installed something meanwhile.
-        let here = lock(&self.local).here.clone();
-        if here.is_some_and(|here| !here.is_ready()) {
+        // Whoever comes back may have signed in, installed something, or enabled Remote Control.
+        let (not_ready, needs_remote_control) = {
+            let local = lock(&self.local);
+            (
+                local.here.as_ref().is_some_and(|here| !here.is_ready()),
+                local.lacks_remote_control && !self.no_remote_control,
+            )
+        };
+        if not_ready || needs_remote_control {
             self.start(None);
         }
     }
@@ -811,6 +903,7 @@ impl Part for FirstRun {
         self.closed |= self.open();
         let mut local = lock(&self.local);
         local.added_key = false;
+        local.enabled_remote_control = false;
         local.said = None;
         if local
             .here
@@ -851,11 +944,23 @@ impl Part for FirstRun {
 
     fn save(&self) -> serde_json::Value {
         // Nobody is asked twice.
-        self.no_key.then(|| json!({"no_key": true})).into()
+        let mut saved = serde_json::Map::new();
+        if self.no_key {
+            saved.insert("no_key".into(), true.into());
+        }
+        if self.no_remote_control {
+            saved.insert("no_remote_control".into(), true.into());
+        }
+        if saved.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(saved)
+        }
     }
 
     fn restore(&mut self, saved: serde_json::Value) {
         self.no_key = saved["no_key"] == true;
+        self.no_remote_control = saved["no_remote_control"] == true;
     }
 }
 

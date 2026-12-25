@@ -94,6 +94,9 @@ case "$*" in
     bind='^rex.bind("cmd+j", "vapor")'
     ! grep -q "$bind" "$HOME/.config/rex/init.lua" 2> /dev/null || key='{"keys":["cmd+j"],"action":"vapor"}'
     echo "{\"bindings\":[$key]}" ;;
+*" do -e "*)
+    if [ -f "$HOME/no-remote-control" ]; then echo '{"remote_control":false}'
+    else echo '{"remote_control":true}'; fi ;;
 *) exit 9 ;;
 esac
 "#;
