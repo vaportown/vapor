@@ -268,6 +268,184 @@ async fn a_mission_worker_keeps_its_missions_folder_across_reopen() {
 }
 
 #[tokio::test]
+async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folder() {
+    use vapor_proto::missions::Author;
+    use vapor_store::missions::NewMission;
+
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("app");
+    let wt_git = repo.join(".git/worktrees/app-w1");
+    let worktree = dir.path().join("worktrees/app-w1");
+    fs::create_dir_all(&wt_git).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .unwrap();
+    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        wt_git.join("gitdir"),
+        format!("{}\n", worktree.join(".git").display()),
+    )
+    .unwrap();
+
+    // A fake worktree whose `.git` points at the repo without a matching back-pointer must not
+    // inherit the mission's repository trust.
+    let spoofed = dir.path().join("spoofed");
+    fs::create_dir_all(&spoofed).unwrap();
+    fs::write(
+        spoofed.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .unwrap();
+
+    let mission_folder = repo.to_string_lossy().into_owned();
+    let db = state.vapor_store().unwrap();
+    let (mission, _) = db
+        .create_mission(
+            &NewMission {
+                key: "legacy-wt".into(),
+                title: "Keep data fresh".into(),
+                brief: "Refresh benchmarks.".into(),
+                folder: mission_folder.clone(),
+                by: Author::Person,
+            },
+            1,
+        )
+        .unwrap();
+
+    // Legacy worker created before `vapor.mission.folder` existed.
+    let legacy = NewSession {
+        title: Some("w1: Refresh data".into()),
+        folder: worktree.to_string_lossy().into_owned(),
+        mission_folder: None,
+        mission: Some((mission.id.clone(), Role::Worker)),
+        ..session("legacy-w1", "Refresh benchmarks.")
+    };
+    assert_eq!(begin(&state, legacy).await.unwrap(), "legacy-w1");
+    state
+        .change_session("legacy-w1", |task| {
+            task.state = TaskState::Exited;
+            task.facets.insert(ENDED.into(), json!(Ended::Exited));
+        })
+        .await;
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&state.get_task("legacy-w1").unwrap()),
+        None
+    );
+
+    assert_eq!(
+        reopen(&state, "legacy-w1", "legacy-w1-2", Some("Continue.".into()))
+            .await
+            .unwrap(),
+        "legacy-w1"
+    );
+    let reopened = state.get_task("legacy-w1").unwrap();
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&reopened),
+        Some(mission_folder.as_str())
+    );
+
+    // Spoofed one-way `.git` directory must stay without `mission_folder`.
+    let bad = NewSession {
+        title: Some("w2: Spoofed".into()),
+        folder: spoofed.to_string_lossy().into_owned(),
+        mission_folder: None,
+        mission: Some((mission.id.clone(), Role::Worker)),
+        ..session("legacy-w2", "Refresh benchmarks.")
+    };
+    assert_eq!(begin(&state, bad).await.unwrap(), "legacy-w2");
+    state
+        .change_session("legacy-w2", |task| {
+            task.state = TaskState::Exited;
+            task.facets.insert(ENDED.into(), json!(Ended::Exited));
+        })
+        .await;
+    assert_eq!(
+        reopen(&state, "legacy-w2", "legacy-w2-2", Some("Continue.".into()))
+            .await
+            .unwrap(),
+        "legacy-w2"
+    );
+    let reopened_bad = state.get_task("legacy-w2").unwrap();
+    assert_eq!(vapor_proto::missions::mission_folder(&reopened_bad), None);
+
+    // A plain worker running directly in the mission's folder stays without `mission_folder`.
+    let plain = NewSession {
+        title: Some("w3: In place".into()),
+        folder: mission_folder.clone(),
+        mission_folder: None,
+        mission: Some((mission.id.clone(), Role::Worker)),
+        ..session("legacy-w3", "Refresh benchmarks.")
+    };
+    assert_eq!(begin(&state, plain).await.unwrap(), "legacy-w3");
+    state
+        .change_session("legacy-w3", |task| {
+            task.state = TaskState::Exited;
+            task.facets.insert(ENDED.into(), json!(Ended::Exited));
+        })
+        .await;
+    assert_eq!(
+        reopen(&state, "legacy-w3", "legacy-w3-2", Some("Continue.".into()))
+            .await
+            .unwrap(),
+        "legacy-w3"
+    );
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&state.get_task("legacy-w3").unwrap()),
+        None
+    );
+
+    // A linked worktree belonging to an unrelated repository must not receive the mission's folder.
+    let other_repo = dir.path().join("other");
+    let other_wt_git = other_repo.join(".git/worktrees/other-w4");
+    let other_wt = dir.path().join("worktrees/other-w4");
+    fs::create_dir_all(&other_wt_git).unwrap();
+    fs::create_dir_all(&other_wt).unwrap();
+    fs::write(
+        other_wt.join(".git"),
+        format!("gitdir: {}\n", other_wt_git.display()),
+    )
+    .unwrap();
+    fs::write(other_wt_git.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        other_wt_git.join("gitdir"),
+        format!("{}\n", other_wt.join(".git").display()),
+    )
+    .unwrap();
+    let unrelated = NewSession {
+        title: Some("w4: Other repo".into()),
+        folder: other_wt.to_string_lossy().into_owned(),
+        mission_folder: None,
+        mission: Some((mission.id.clone(), Role::Worker)),
+        ..session("legacy-w4", "Refresh benchmarks.")
+    };
+    assert_eq!(begin(&state, unrelated).await.unwrap(), "legacy-w4");
+    state
+        .change_session("legacy-w4", |task| {
+            task.state = TaskState::Exited;
+            task.facets.insert(ENDED.into(), json!(Ended::Exited));
+        })
+        .await;
+    assert_eq!(
+        reopen(&state, "legacy-w4", "legacy-w4-2", Some("Continue.".into()))
+            .await
+            .unwrap(),
+        "legacy-w4"
+    );
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&state.get_task("legacy-w4").unwrap()),
+        None
+    );
+}
+
+#[tokio::test]
 async fn the_screen_hears_the_new_session() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;

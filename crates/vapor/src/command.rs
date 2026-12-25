@@ -2136,6 +2136,13 @@ async fn run_provider(
         config.auto_followup = mission.is_none();
         config.worker = mission == Some(Role::Worker);
         config.mission_folder = opening.mission_folder;
+        if config.worker
+            && config.mission_folder.is_none()
+            && let Some(tid) = attach_task_id.as_deref()
+            && let Ok(task) = client.get_task(tid).await
+        {
+            config.mission_folder = vapor_proto::missions::mission_folder(&task).map(str::to_owned);
+        }
         config.allow_cross_provider = opening.allow_cross_provider;
         config.resume = opening.resume;
     } else if let Some(tid) = task_id {

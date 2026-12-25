@@ -175,7 +175,7 @@ async fn examine(
             "rex",
             "Rex doesn't let Vapor switch groups, so a session that you open stays in the \
              background.",
-            "In Rex, turn on Remote Control under Settings > General > Client Info.",
+            "In Rex, turn on Remote Control under Settings > General.",
         ));
     }
     checks.extend(logins);
@@ -783,7 +783,7 @@ esac
                  ✓ Rex is running.\n\
                  ⚠ Rex doesn't let Vapor switch groups, so a session that you open stays in the \
                  background.\n  \
-                 In Rex, turn on Remote Control under Settings > General > Client Info.\n\
+                 In Rex, turn on Remote Control under Settings > General.\n\
                  ✓ 1 login is set up.\n\
                  ✗ claude:b is signed out.\n  Run `vapor harness login claude:b`.\n"
             )
