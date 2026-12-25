@@ -198,7 +198,10 @@ impl Hands for Stand {
             task.host_id = Some(self.state.host_id().clone());
             task.cwd = new.folder;
             task.state = TaskState::Launching;
-            task.facets.insert(FACET.into(), facet(&mission, role));
+            task.facets.insert(
+                FACET.into(),
+                vapor_proto::missions::facet_in(&mission, role, new.mission_folder.as_deref()),
+            );
             let mut started = Started::new(new.family, new.effort);
             started.ultra = started.ultra.or(new.ultra.then_some(true));
             task.facets.insert(Started::FACET.into(), json!(started));
@@ -311,6 +314,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         effort: None,
         ultra: false,
         folder: "/".into(),
+        mission_folder: None,
         login: None,
         mission: Some((mission.into(), Role::Chat)),
     }
@@ -3239,6 +3243,28 @@ fn a_worker_whose_merged_worktree_is_gone_gets_one_again_for_its_next_work() {
         "Rex was asked for a pane in {:?}, which is gone",
         folder()
     );
+}
+
+#[test]
+fn a_worker_in_a_worktree_records_the_missions_folder_and_a_shared_folder_omits_it() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&worker).unwrap();
+    assert_ne!(Path::new(&task.cwd), app.as_path());
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&task),
+        Some(app.to_string_lossy().as_ref())
+    );
+
+    let shared = Bed::new();
+    let plain = shared.home.path().join("work");
+    let plain_id = shared.works("Notes");
+    let plain_worker = shared.worker(&plain_id).session.unwrap();
+    let plain_task = shared.stand.state.get_task(&plain_worker).unwrap();
+    assert_eq!(Path::new(&plain_task.cwd), plain.as_path());
+    assert_eq!(vapor_proto::missions::mission_folder(&plain_task), None);
 }
 
 #[test]

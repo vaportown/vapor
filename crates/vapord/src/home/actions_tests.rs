@@ -38,6 +38,7 @@ fn session(key: &str, prompt: &str) -> NewSession {
         effort: Some(Effort::High),
         ultra: false,
         folder: "/".into(),
+        mission_folder: None,
         login: None,
         mission: None,
     }
@@ -233,6 +234,37 @@ async fn a_mission_opens_its_sessions_in_a_group_of_their_own() {
     assert_eq!(task.title, "Keep the build green");
     let asked = rex.lock().unwrap().clone();
     assert_eq!(opens(&asked)[0]["group"], "made-Missions");
+}
+
+#[tokio::test]
+async fn a_mission_worker_keeps_its_missions_folder_across_reopen() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("app-m1-w1");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let new = NewSession {
+        title: Some("w1: Refresh data".into()),
+        folder: worktree.to_string_lossy().into_owned(),
+        mission_folder: Some("/src/app".into()),
+        mission: Some(("m-1".into(), Role::Worker)),
+        ..session("m-1-w1", "Refresh benchmarks.")
+    };
+    assert_eq!(begin(&state, new).await.unwrap(), "m-1-w1");
+    let task = state.get_task("m-1-w1").unwrap();
+    assert_eq!(mission_of(&task), Some(("m-1", Role::Worker)));
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&task),
+        Some("/src/app")
+    );
+    let mut reopened = task.clone();
+    open_again(&mut reopened, "m-1-w1-2", Some("Continue.".into()));
+    assert_eq!(
+        vapor_proto::missions::mission_folder(&reopened),
+        Some("/src/app")
+    );
 }
 
 #[tokio::test]

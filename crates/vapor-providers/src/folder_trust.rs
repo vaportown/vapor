@@ -64,6 +64,16 @@ fn main_repository(top: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Normalizes trailing slashes and redundant `.` segments while preserving `/` and leaving
+/// `..` untouched so symlinks are never resolved lexically.
+fn normalize_folder(path: &str) -> String {
+    Path::new(path)
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Those of `roots` that the person trusts on one of these logins, as the client itself keeps
 /// it. `None` if they said no on any of them, to one of `roots` or to the session's `own`
 /// folder, or if nobody can tell. A login is given as its folder. Without one the client keeps
@@ -83,10 +93,10 @@ pub fn trusted(
             ProviderKind::Antigravity => Said::new(),
         };
         let mut places = own.iter().chain(roots);
-        if places.any(|place| said.get(place) == Some(&false)) {
+        if places.any(|place| said.get(&normalize_folder(place)) == Some(&false)) {
             return None;
         }
-        let trusts = |root: &&String| said.get(*root) == Some(&true);
+        let trusts = |root: &&String| said.get(&normalize_folder(root)) == Some(&true);
         trusted.extend(roots.iter().filter(trusts).cloned());
     }
     Some(trusted)
@@ -114,7 +124,7 @@ fn claude_said(login: Option<&Path>, home: Option<&Path>) -> Said {
     projects
         .into_iter()
         .filter(|(_, project)| project["hasTrustDialogAccepted"].as_bool() == Some(true))
-        .map(|(root, _)| (root, true))
+        .map(|(root, _)| (normalize_folder(&root), true))
         .collect()
 }
 
@@ -164,11 +174,21 @@ fn codex_settings(file: &Path) -> Option<Said> {
     let settings = Document::parse(text).ok()?;
     let projects = settings.get("projects").and_then(Item::as_table_like);
     let projects = projects.into_iter().flat_map(|projects| projects.iter());
-    let levels = projects.filter_map(|(folder, project)| {
-        let level = project.as_table_like()?.get("trust_level")?;
-        Some((folder.to_owned(), level.as_str() == Some("trusted")))
-    });
-    Some(levels.collect())
+    let mut said = Said::new();
+    for (folder, project) in projects {
+        let Some(level) = project
+            .as_table_like()
+            .and_then(|table| table.get("trust_level"))
+        else {
+            continue;
+        };
+        let key = normalize_folder(folder);
+        let trusted = level.as_str() == Some("trusted");
+        said.entry(key)
+            .and_modify(|prev| *prev &= trusted)
+            .or_insert(trusted);
+    }
+    Some(said)
 }
 
 /// The path a small file of Git's names in its first row.
@@ -358,8 +378,22 @@ mod tests {
         let yes = level(&app, "trusted");
         for no in [
             level(&app, "untrusted"),
+            // Trailing slash or `/.` in Codex settings still matches, and `untrusted` wins
+            // over `trusted` when both spellings appear in the same file.
+            level(&format!("{app}/"), "untrusted"),
+            format!(
+                "{}\n{}",
+                level(&app, "trusted"),
+                level(&format!("{app}/"), "untrusted")
+            ),
+            format!(
+                "{}\n{}",
+                level(&format!("{app}/."), "untrusted"),
+                level(&app, "trusted")
+            ),
             // To the session's own folder.
             level(&sub, "untrusted"),
+            level(&format!("{sub}/"), "untrusted"),
             // The other ways to write it.
             format!("projects.'{app}'.trust_level = 'untrusted'"),
             format!("[projects]\n\"{app}\" = {{ trust_level = \"untrusted\" }}"),
@@ -405,6 +439,24 @@ mod tests {
         assert_eq!(ask(), Some(Vec::new()));
         fs::create_dir_all(at.join(own)).unwrap();
         assert_eq!(ask(), None);
+
+        // Trailing slashes on query paths still match normalized `untrusted` keys.
+        let _ = fs::remove_dir_all(at.join("own"));
+        write(own, &level(&app, "untrusted"));
+        write(usual, "");
+        let slashed_app = format!("{app}/");
+        let slashed_sub = format!("{sub}/");
+        let logins = [Some(at.join("own")), None];
+        assert_eq!(
+            trusted(
+                ProviderKind::Codex,
+                &logins,
+                Some(at.as_path()),
+                from_ref(&slashed_sub),
+                from_ref(&slashed_app),
+            ),
+            None
+        );
     }
 
     /// Claude Code asks once on each login, and all worktrees of a repository have one answer.

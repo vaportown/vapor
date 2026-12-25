@@ -6077,7 +6077,7 @@ perl -0777 -MIO::Select -e '
     fn real_pty_answers_the_launch_folder_question_for_its_own_folder() {
         let dir = unique_temp_dir("launch-question");
         let cwd = dir.to_string_lossy().into_owned();
-        answers_the_launch_question(&dir, &cwd, &claude_folder_question(&cwd));
+        answers_the_launch_question(&dir, &cwd, None, &claude_folder_question(&cwd));
     }
 
     /// The person trusts the repository on another login. That login's own record says so.
@@ -6086,10 +6086,25 @@ perl -0777 -MIO::Select -e '
         let (root, _, tree) = repository(&dir);
         trusts(&dir.join("cfg-b"), &root);
         let question = claude_repository_question(&root, Some(&tree));
-        answers_the_launch_question(&dir, &tree.to_string_lossy(), &question);
+        answers_the_launch_question(&dir, &tree.to_string_lossy(), None, &question);
     }
 
-    fn answers_the_launch_question(dir: &Path, cwd: &str, question: &str) {
+    /// A mission worker started in a worktree Vapor made answers Claude Code's repository
+    /// question without prior trust on another login.
+    // [approvals.judge]
+    fn real_pty_answers_claudes_launch_question_for_a_mission_worktree() {
+        let dir = unique_temp_dir("launch-claude-mission-worktree");
+        let (root, _, tree) = repository(&dir);
+        let question = claude_repository_question(&root, Some(&tree));
+        answers_the_launch_question(&dir, &tree.to_string_lossy(), Some(&root), &question);
+    }
+
+    fn answers_the_launch_question(
+        dir: &Path,
+        cwd: &str,
+        mission_folder: Option<&Path>,
+        question: &str,
+    ) {
         let script = dir.join("mock_claude.sh");
         let after = format!(
             "cat '{}'\nprintf \"\\033[2J\\033[HKEYS=%s,%s\\r\\n\" \"$k1\" \"$k2\"\nexit 0",
@@ -6109,6 +6124,11 @@ perl -0777 -MIO::Select -e '
                 .unwrap();
         }
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        if let Some(folder) = mission_folder {
+            config.worker = true;
+            config.mission = true;
+            config.mission_folder = Some(folder.to_string_lossy().into_owned());
+        }
         config.session_id = SessionId("e2e-launch-1".to_string());
         config.cols = 200;
         config.pace = fast_pace();
@@ -6251,6 +6271,51 @@ perl -0777 -MIO::Select -e '
         login.provider = ProviderKind::Codex;
         store.upsert_account(login).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, folder.to_string_lossy());
+        config.cols = 200;
+        config.primer = false;
+        config.pace = fast_pace();
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(screen.contains("KEY=[0d]"), "{screen}");
+        assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
+    }
+
+    /// A mission worker started in a worktree Vapor made answers Codex's repository question
+    /// without prior trust on another login.
+    // [approvals.judge]
+    fn real_pty_answers_codexs_launch_question_for_a_mission_worktree() {
+        let dir = unique_temp_dir("launch-codex-mission-worktree");
+        let (root, _, tree) = repository(&dir);
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let script = dir.join("mock_codex.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                 key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HKEY=[%s]\\r\\n\" \"$key\"\nexit 0\n",
+                frame_file(&dir, "question", &codex_repository_question(&root, &tree))
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut login = make_claude_account("codex:a", "Account A", &cfg);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, tree.to_string_lossy());
+        config.worker = true;
+        config.mission = true;
+        config.mission_folder = Some(root.to_string_lossy().into_owned());
         config.cols = 200;
         config.primer = false;
         config.pace = fast_pace();
@@ -17223,7 +17288,9 @@ exit 8
         real_pty_a_release_that_refuses_the_message_leaves_the_session_where_it_is,
         real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_answers_claudes_launch_question_for_a_mission_worktree,
         real_pty_answers_codexs_launch_question_for_its_own_folder,
+        real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_separate_login_opens_where_the_shell_names_its_folder,
