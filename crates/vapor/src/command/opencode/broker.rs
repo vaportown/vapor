@@ -489,7 +489,7 @@ impl Session {
         if request.method() != Method::POST || path != endpoint {
             return Err(REFUSED);
         }
-        let bytes = api::bounded(request.into_body(), 2 * 1024 * 1024)
+        let bytes = api::bounded(request.into_body(), 16 * 1024 * 1024)
             .await
             .map_err(|_| INVALID)?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
