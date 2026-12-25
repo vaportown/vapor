@@ -237,24 +237,16 @@ async fn bring(
         Err(Miss::Unsent | Miss::Lost) => return Err(silent()),
     };
     let shown = done["shown"] == true;
-    if shown {
-        link.now().told = false;
-    }
     if shown || !show {
         return Ok(None);
     }
     let place = format!("{who} is in the group \"{}\".", layout.name(&pane.group));
     let why = done["why"].as_str().unwrap_or_default();
     if why.contains("code=refused") {
-        let told = std::mem::replace(&mut link.now().told, true);
-        let say = if told {
-            place
-        } else {
-            format!(
-                "{place} To let Vapor switch groups, turn on Remote Control in Rex under \
-                 Settings > General > Client Info."
-            )
-        };
+        let say = format!(
+            "{place} To let Vapor switch groups, turn on Remote Control in Rex under \
+             Settings > General."
+        );
         return Ok(Some(No::new(Refusal::RemoteControl, say)));
     }
     if !why.is_empty() {
@@ -596,8 +588,6 @@ struct Now {
     screen: Option<String>,
     /// What the file for Rex's key says. Absent before the first report.
     noted: Option<String>,
-    /// The person knows that Rex's app doesn't take requests.
-    told: bool,
     /// Ends the thread's wait for the next try. Dropping it ends the thread.
     hurry: Option<SyncSender<()>>,
 }

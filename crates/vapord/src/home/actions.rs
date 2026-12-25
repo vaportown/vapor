@@ -993,6 +993,7 @@ async fn reopen_inner(
         {
             known["id"] = copy.into();
         }
+        backfill_mission_folder(&state, &mut next).await;
         open_again(&mut next, &key, prompt);
         lost::remember(&task, &mut next);
         let task = state.save_opening(task, next).await.map_err(|_| {
@@ -1014,6 +1015,56 @@ async fn reopen_inner(
         ))
     };
     opened.await.unwrap_or_else(failed)
+}
+
+/// Restores `vapor.mission.folder` when reopening a worker created before it was recorded,
+/// provided `task.cwd` is a linked worktree of the mission's folder.
+async fn backfill_mission_folder(state: &DaemonState, task: &mut TaskRecord) {
+    let Some((mission_id, Role::Worker)) = mission_of(task) else {
+        return;
+    };
+    if missions::mission_folder(task).is_some() {
+        return;
+    }
+    let mission_id = mission_id.to_owned();
+    let cwd = task.cwd.clone();
+    let state_bg = state.clone();
+    let id_bg = mission_id.clone();
+    let folder = crate::blocking::run(move || {
+        let db = state_bg.vapor_store().ok()?;
+        let mission = db.mission_record(&id_bg).ok()??;
+        is_linked_worktree_of(&cwd, &mission.folder).then_some(mission.folder)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(folder) = folder {
+        task.facets.insert(
+            missions::FACET.into(),
+            missions::facet_in(&mission_id, Role::Worker, Some(&folder)),
+        );
+    }
+}
+
+fn is_linked_worktree_of(cwd: &str, mission_folder: &str) -> bool {
+    let (cwd, mission) = (Path::new(cwd), Path::new(mission_folder));
+    if !cwd.is_absolute() || !mission.is_absolute() {
+        return false;
+    }
+    let (Ok(real_cwd), Ok(real_mission)) = (cwd.canonicalize(), mission.canonicalize()) else {
+        return false;
+    };
+    if real_cwd == real_mission {
+        return false;
+    }
+    // `repository_roots` verifies the bidirectional `.git` <-> `commondir`/`gitdir` link and
+    // puts the main repository root after the worktree top. Canonicalize `cwd` first so a
+    // symlink or `..` segment escaping the worktree cannot borrow the mission's trust.
+    let roots = vapor_providers::folder_trust::repository_roots(&real_cwd);
+    roots.len() >= 2
+        && roots[1..]
+            .iter()
+            .any(|root| root.canonicalize().is_ok_and(|real| real == real_mission))
 }
 
 /// The logins that are signed in on this machine.

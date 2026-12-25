@@ -1117,6 +1117,35 @@ fn a_long_list_has_the_screen_under_the_prompt() {
 }
 
 #[test]
+fn remote_control_refusal_stays_readable_at_narrow_and_wide_widths() {
+    let message = "The session is in the group \"Missions\". To let Vapor switch groups, turn on \
+                   Remote Control in Rex under Settings > General.";
+    for width in [40, 60, 80] {
+        let mut stage = Stage::new();
+        stage.screen.resize(width, 24);
+        stage.parts[SESSIONS].answer(Did::Done);
+        stage.ctrl('f', 500);
+        stage.parts[SESSIONS].answer(Did::And(Then::Say(message.into())));
+        stage.press(Code::Enter, 1_000);
+        let rendered = stage
+            .text()
+            .into_iter()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            rendered.contains("Settings > General."),
+            "width {width} truncated notice: {rendered}"
+        );
+        assert!(
+            rendered.contains("Remote Control"),
+            "width {width} hid Remote Control: {rendered}"
+        );
+    }
+}
+
+#[test]
 fn an_open_list_never_hides_the_highlight() {
     let mut stage = Stage::new();
     stage.screen.resize(80, 12);

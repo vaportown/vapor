@@ -304,7 +304,7 @@ async fn a_jump_that_fails_says_what_to_do() {
             json!({"done": {"shown": false, "why": refused}}),
             Refusal::RemoteControl,
             "The session is in the group \"Home\". To let Vapor switch groups, turn on Remote \
-             Control in Rex under Settings > General > Client Info.",
+             Control in Rex under Settings > General.",
         ),
         (
             json!({"done": {"shown": false}}),
@@ -329,9 +329,8 @@ async fn a_jump_that_fails_says_what_to_do() {
         let jump = async || focus(&state, "b-3", Some("b-1")).await.unwrap_err();
         assert_eq!(jump().await, No::new(why, words));
         if why == Refusal::RemoteControl {
-            // Once is enough for the setting.
-            let place = "The session is in the group \"Home\".";
-            assert_eq!(jump().await, No::new(why, place));
+            // Every refused open still explains how to turn on Remote Control.
+            assert_eq!(jump().await, No::new(why, words));
         }
         // Rex needn't be asked about a pane that it no longer lists.
         let no = focus(&state, "b-9", Some("b-1")).await.unwrap_err();

@@ -2084,6 +2084,23 @@ async fn own_record(client: &VaporClient, id: &str) -> Result<TaskRecord, String
     client.get_task(id).await
 }
 
+/// Reads `vapor.mission.folder` for a worker handover when the older wrapper did not serialize it,
+/// bounded so a slow or restarting daemon never stalls the terminal.
+async fn handover_mission_folder(
+    client: &VaporClient,
+    task_id: &str,
+    limit: Duration,
+) -> Option<String> {
+    let task = tokio::time::timeout(limit, client.get_task(task_id))
+        .await
+        .ok()?
+        .ok()?;
+    let (_, Role::Worker) = vapor_proto::missions::mission_of(&task)? else {
+        return None;
+    };
+    vapor_proto::missions::mission_folder(&task).map(str::to_owned)
+}
+
 async fn run_provider(
     client: VaporClient,
     provider: ProviderKind,
@@ -2136,6 +2153,13 @@ async fn run_provider(
         config.auto_followup = mission.is_none();
         config.worker = mission == Some(Role::Worker);
         config.mission_folder = opening.mission_folder;
+        if config.worker
+            && config.mission_folder.is_none()
+            && let Some(tid) = attach_task_id.as_deref()
+        {
+            config.mission_folder =
+                handover_mission_folder(&client, tid, Duration::from_millis(500)).await;
+        }
         config.allow_cross_provider = opening.allow_cross_provider;
         config.resume = opening.resume;
     } else if let Some(tid) = task_id {
@@ -3123,6 +3147,74 @@ mod tests {
         let mut chat = RunnerConfig::new(ProviderKind::Codex, "/src/app");
         follow_record(&mut chat, &task);
         assert_eq!(chat.mission_folder, None);
+    }
+
+    #[tokio::test]
+    async fn handover_mission_folder_reads_worker_folder_and_bounds_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let worker_body = serde_json::json!({
+                "id": "w1", "title": "w1", "prompt": "p", "cwd": "/trees/w1", "provider": "codex",
+                "project": "w1", "rex_session": "m", "headline": "", "state": "launching",
+                "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": {
+                    vapor_proto::missions::FACET:
+                        vapor_proto::missions::facet_in("m-1", Role::Worker, Some("/src/app"))
+                },
+            })
+            .to_string();
+            let chat_body = serde_json::json!({
+                "id": "c1", "title": "c1", "prompt": "p", "cwd": "/src/app", "provider": "codex",
+                "project": "c1", "rex_session": "m", "headline": "", "state": "launching",
+                "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": {
+                    vapor_proto::missions::FACET:
+                        vapor_proto::missions::facet_in("m-1", Role::Chat, Some("/src/app"))
+                },
+            })
+            .to_string();
+            for body in [Some(worker_body), Some(chat_body), None] {
+                let Ok(Ok((mut stream, _))) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                if let Some(body) = body {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                } else {
+                    // Hold open without replying to exercise the timeout bound.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        });
+
+        let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
+        assert_eq!(
+            handover_mission_folder(&client, "w1", Duration::from_secs(1))
+                .await
+                .as_deref(),
+            Some("/src/app")
+        );
+        assert_eq!(
+            handover_mission_folder(&client, "c1", Duration::from_secs(1)).await,
+            None
+        );
+        assert_eq!(
+            handover_mission_folder(&client, "slow", Duration::from_millis(50)).await,
+            None
+        );
+        server.abort();
     }
 
     #[test]
