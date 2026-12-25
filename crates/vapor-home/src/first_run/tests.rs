@@ -4,7 +4,8 @@
 use super::*;
 use crate::sample;
 use Found::{Asking, NotInstalled, SignedIn, SignedOut};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use vapor_proto::home::{HomeRequest, Refusal};
@@ -174,14 +175,19 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
         taps.dedup();
         taps
     };
-    for (home, things) in [
+    for (home, part_fn, things) in [
         // The button adds Claude Code, and so does the first row.
-        (sample::first_run(), 3),
+        (
+            sample::first_run(),
+            FirstRun::without_key as fn(Here) -> FirstRun,
+            3,
+        ),
         // Two qualities, five switches, and the button.
-        (sample::defaults(), 8),
-        (sample::quiet(), 2),
+        (sample::defaults(), FirstRun::without_key, 8),
+        (sample::quiet(), FirstRun::without_key, 2),
+        (sample::quiet(), FirstRun::without_remote_control, 2),
     ] {
-        let mut part = FirstRun::without_key(here(SignedIn, SignedOut, NotInstalled));
+        let mut part = part_fn(here(SignedIn, SignedOut, NotInstalled));
         part.changed(&home, &narrow);
         let lines = part.lines(&home, &narrow);
         let mut to_press: Vec<_> = lines.iter().map(taps).collect();
@@ -232,6 +238,11 @@ struct Fake {
     answers: Mutex<Receiver<Result<(), String>>>,
     pauses: Mutex<Sender<Sender<()>>>,
     lacks_key: AtomicBool,
+    remote_control: Mutex<Option<bool>>,
+    /// When set, `remote_control()` blocks on `call("remote control")` before reading the state.
+    gate_remote: AtomicBool,
+    /// Counts finished `look()` calls so tests can wait for a cancelled thread to exit.
+    looks_done: AtomicUsize,
 }
 
 impl Fake {
@@ -248,6 +259,7 @@ impl Computer for Fake {
         loop {
             let here = self.here.lock().unwrap().clone();
             if !report(here) {
+                self.looks_done.fetch_add(1, SeqCst);
                 return;
             }
             let (end, ended) = channel();
@@ -280,6 +292,13 @@ impl Computer for Fake {
         self.lacks_key.store(false, SeqCst);
         Ok(())
     }
+
+    fn remote_control(&self) -> Option<bool> {
+        if self.gate_remote.load(SeqCst) {
+            let _ = self.call("remote control".into());
+        }
+        *self.remote_control.lock().unwrap()
+    }
 }
 
 struct Stage {
@@ -300,6 +319,10 @@ impl Stage {
     }
 
     fn in_rex(home: Home, here: Here, lacks_key: bool) -> Self {
+        Self::in_rex_with(home, here, lacks_key, None)
+    }
+
+    fn in_rex_with(home: Home, here: Here, lacks_key: bool, remote_control: Option<bool>) -> Self {
         let ((call, calls), (answers, answer), (wake, woken)) = (channel(), channel(), channel());
         let (rest, pauses) = channel();
         let computer = Arc::new(Fake {
@@ -308,6 +331,9 @@ impl Stage {
             answers: Mutex::new(answer),
             pauses: Mutex::new(rest),
             lacks_key: lacks_key.into(),
+            remote_control: Mutex::new(remote_control),
+            gate_remote: false.into(),
+            looks_done: 0.into(),
         });
         let part = FirstRun::new(computer.clone(), move || {
             let _ = wake.send(());
@@ -553,6 +579,135 @@ fn second_look_the_words_about_lines_to_remove_by_hand_stay_on_the_screen() {
     }
     stage.part.leave();
     assert!(rows(&stage.part, &stage.home).is_empty());
+}
+
+#[test]
+fn a_rex_without_remote_control_asks_once_and_rechecks_until_enabled() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    // When both key and Remote Control are missing, key comes first and Remote Control follows.
+    let mut stage = Stage::in_rex_with(sample::quiet(), ready.clone(), true, Some(false));
+    assert!(stage.row(0).contains("Cmd+J"));
+    assert_eq!(stage.does(Ok(())), "add the key");
+    assert_eq!(stage.row(0), "Cmd+J opens Vapor.");
+    assert!(stage.row(1).contains("Turn on Remote Control in Rex"));
+    assert!(stage.row(2).contains("Settings > General"));
+    assert_eq!(stage.last(), "> Check again    Not now");
+
+    // Fits at 40, 60, and 80 columns without cutting the instructions or buttons.
+    for width in [40, 60, 80] {
+        let rendered = rows_in(&stage.part, &stage.home, &Cx { width, ..WIDE }).join(" ");
+        assert!(
+            rendered.contains("Settings > General"),
+            "width {width}: {rendered}"
+        );
+        assert!(
+            rendered.contains("Check again"),
+            "width {width}: {rendered}"
+        );
+        assert!(rendered.contains("Not now"), "width {width}: {rendered}");
+    }
+
+    // Pressing Check again while Remote Control is still off tells the person what to do.
+    stage.enter();
+    stage.wait();
+    assert!(stage.last().contains("Remote Control is still off in Rex."));
+    assert!(stage.last().contains("Settings > General."));
+
+    // A silent or timed-out Rex check (None) never falsely confirms Remote Control is on.
+    *stage.computer.remote_control.lock().unwrap() = None;
+    stage.enter();
+    stage.wait();
+    assert_eq!(stage.last(), "Rex didn't answer. Try again.");
+    assert!(
+        rows(&stage.part, &stage.home)
+            .iter()
+            .any(|row| row.contains("Check again"))
+    );
+
+    // Once Remote Control is enabled in Rex, Check again confirms and clears on leave.
+    *stage.computer.remote_control.lock().unwrap() = Some(true);
+    stage.enter();
+    stage.wait();
+    assert_eq!(
+        rows(&stage.part, &stage.home),
+        ["> Vapor can switch to sessions you open in Rex."]
+    );
+    assert_eq!(stage.part.save(), serde_json::Value::Null);
+    stage.part.leave();
+    assert!(rows(&stage.part, &stage.home).is_empty());
+
+    // Pressing Not now while Check again is in flight cancels the stale result so no error
+    // resurfaces after dismissal.
+    let mut in_flight = Stage::in_rex_with(sample::quiet(), ready.clone(), false, Some(false));
+    let before_looks = in_flight.computer.looks_done.load(SeqCst);
+    in_flight.computer.gate_remote.store(true, SeqCst);
+    in_flight.enter();
+    assert_eq!(
+        in_flight.calls.recv_timeout(PATIENCE).unwrap(),
+        "remote control"
+    );
+    assert_eq!(in_flight.last(), "> Checking…    Not now");
+    for code in [Code::Right, Code::Enter] {
+        assert_eq!(
+            in_flight.part.key(Key::plain(code), &in_flight.home, &WIDE),
+            Did::Done
+        );
+    }
+    assert!(rows(&in_flight.part, &in_flight.home).is_empty());
+    in_flight.answers.send(Ok(())).unwrap();
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while in_flight.computer.looks_done.load(SeqCst) == before_looks {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled look never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rows(&in_flight.part, &in_flight.home).is_empty());
+
+    // Dismissing Key with No resets the highlight to Check again instead of pre-selecting Not now.
+    let home = sample::quiet();
+    let mut both = FirstRun::without_key(ready.clone());
+    lock(&both.local).lacks_remote_control = true;
+    for code in [Code::Right, Code::Enter] {
+        assert_eq!(both.key(Key::plain(code), &home, &WIDE), Did::Done);
+    }
+    assert_eq!(
+        rows(&both, &home).last().unwrap(),
+        "> Check again    Not now"
+    );
+    assert!(
+        foot(&both, &home, 80).contains("check again"),
+        "{}",
+        foot(&both, &home, 80)
+    );
+    // Moving right and pressing Enter then dismisses Remote Control and saves both flags.
+    for code in [Code::Right, Code::Enter] {
+        assert_eq!(both.key(Key::plain(code), &home, &WIDE), Did::Done);
+    }
+    assert!(rows(&both, &home).is_empty());
+    assert_eq!(
+        both.save(),
+        json!({"no_key": true, "no_remote_control": true})
+    );
+
+    // Pressing Not now alone saves only no_remote_control and restores across restarts.
+    let mut part = FirstRun::without_remote_control(ready.clone());
+    assert_eq!(part.save(), serde_json::Value::Null);
+    for code in [Code::Right, Code::Enter] {
+        assert_eq!(part.key(Key::plain(code), &home, &WIDE), Did::Done);
+    }
+    assert!(rows(&part, &home).is_empty());
+    let saved = part.save();
+    assert_eq!(saved, json!({"no_remote_control": true}));
+
+    let mut next = FirstRun::without_remote_control(ready);
+    assert_eq!(rows(&next, &home).len(), 3);
+    next.restore(saved);
+    assert!(rows(&next, &home).is_empty());
 }
 
 /// The last row of the list, with the highlight.
