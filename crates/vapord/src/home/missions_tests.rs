@@ -38,9 +38,18 @@ async fn new_mission(state: &DaemonState, key: &str) -> String {
 
 /// Adds a session, and returns its ID and the token that its agent has.
 async fn session(state: &DaemonState, name: &str, of: Option<(&str, Role)>) -> (String, String) {
+    session_at(state, name, of, 0).await
+}
+
+async fn session_at(
+    state: &DaemonState,
+    name: &str,
+    of: Option<(&str, Role)>,
+    pid: u32,
+) -> (String, String) {
     let mut task = state
         .adopt_session(AdoptSessionRequest {
-            pid: 0,
+            pid,
             host_id: Some(state.host_id().clone()),
             session_id: SessionId(name.into()),
             account_id: AccountId("claude:work".into()),
@@ -69,11 +78,23 @@ async fn ask(state: &DaemonState, token: &str, request: &Request) -> Said {
 }
 
 async fn send(state: &DaemonState, token: &str, request: &Request) -> Response {
-    let request = axum::http::Request::post(wire::ROUTE)
+    send_from(state, token, request, None).await
+}
+
+async fn send_from(
+    state: &DaemonState,
+    token: &str,
+    request: &Request,
+    peer: Option<crate::http::Peer>,
+) -> Response {
+    let mut request = axum::http::Request::post(wire::ROUTE)
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"))
         .body(Body::from(serde_json::to_string(request).unwrap()))
         .unwrap();
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(ConnectInfo(peer));
+    }
     let app = crate::http::router(state.clone());
     app.oneshot(request).await.unwrap()
 }
@@ -85,6 +106,229 @@ fn refused(said: &Said) -> bool {
 fn log(state: &DaemonState, id: &str) -> Vec<Entry> {
     let db = state.vapor_store().unwrap();
     db.mission_log(id, 50).unwrap()
+}
+
+fn create_request(state: &DaemonState, key: Option<&str>) -> Request {
+    Request::Create {
+        brief: "Check the examples\nReport each failure.".into(),
+        folder: folder(state),
+        key: key.map(str::to_owned),
+    }
+}
+
+// [missions.start-once] Check the same process binding as a socket connection.
+#[tokio::test]
+async fn a_mission_start_requires_the_callers_own_identity() {
+    use crate::http::Peer;
+    let (_home, state) = state();
+    let pid = std::process::id();
+    let (_, token) = session_at(&state, "cli", None, pid).await;
+    let request = create_request(&state, None);
+    for peer in [Peer::Process(1), Peer::Unknown] {
+        let response = send_from(&state, &token, &request, Some(peer)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let inside = Some(Peer::Process(pid));
+    let response = send_from(&state, "person", &request, inside).await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(refused(&serde_json::from_slice(&body).unwrap()));
+    assert!(read(&state, &[], &[]).is_empty());
+    let response = send_from(&state, &token, &request, inside).await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(matches!(
+        serde_json::from_slice(&body).unwrap(),
+        Said::Mission { .. }
+    ));
+}
+
+// [missions.start-once] Losing the first response must not start more work, including
+// after the person has paused the mission or changed the brief.
+#[tokio::test]
+async fn an_agent_can_start_a_mission_and_retry_without_becoming_its_owner() {
+    let (_home, state) = state();
+    let (task, agent) = session(&state, "build", None).await;
+    let request = create_request(&state, None);
+    let (lost, retry) = tokio::join!(
+        send(&state, &agent, &request),
+        ask(&state, &agent, &request)
+    );
+    assert_eq!(lost.status(), StatusCode::OK);
+    let Said::Mission { mission } = retry else {
+        panic!("{retry:?}")
+    };
+    let m = mission.mission;
+    assert_eq!(m.status, Status::Active);
+    assert!(m.check_at.is_some());
+    assert_eq!(m.folder, folder(&state));
+    assert_eq!(m.title, "Check the examples");
+    assert_eq!(m.brief, "Check the examples\nReport each failure.");
+    let mut from_file = request.clone();
+    if let Request::Create { brief, .. } = &mut from_file {
+        brief.push_str("\r\n");
+    }
+    assert!(matches!(
+        ask(&state, &agent, &from_file).await,
+        Said::Mission { mission } if mission.mission.id == m.id
+    ));
+    assert_eq!(m.limit, None);
+    let first = log(&state, &m.id);
+    assert_eq!(first[0].author, Author::Agent(task));
+    assert!(chat_prompt(&m, &first).contains("An agent wrote this brief"));
+    assert_eq!(first[0].kind, EntryKind::Brief);
+    assert_eq!(
+        first.iter().filter(|e| e.kind == EntryKind::Brief).count(),
+        1
+    );
+    assert_eq!(read(&state, &[], &[]).len(), 1);
+    let pause = Request::Set {
+        mission: Some(m.id.clone()),
+        act: MissionAct::Pause,
+    };
+    assert!(refused(&ask(&state, &agent, &pause).await));
+    assert!(!refused(&ask(&state, "person", &pause).await));
+    let edit = Request::Edit {
+        mission: Some(m.id.clone()),
+        edit: Edit {
+            brief: Some("Only the first example.".into()),
+            ..Edit::default()
+        },
+    };
+    assert!(refused(&ask(&state, &agent, &edit).await));
+    assert!(!refused(&ask(&state, "person", &edit).await));
+    let before = log(&state, &m.id);
+    let Said::Mission { mission } = ask(&state, &agent, &request).await else {
+        panic!()
+    };
+    assert_eq!(mission.mission.id, m.id);
+    assert_eq!(mission.mission.status, Status::Paused);
+    assert_eq!(mission.mission.brief, "Only the first example.");
+    assert_eq!(log(&state, &m.id), before);
+    let another = create_request(&state, Some("second"));
+    let Said::Mission { mission } = ask(&state, &agent, &another).await else {
+        panic!()
+    };
+    assert_ne!(mission.mission.id, m.id);
+    assert!(
+        matches!(ask(&state, &agent, &another).await, Said::Mission { mission: again } if again.mission.id == mission.mission.id)
+    );
+    let (_, other) = session(&state, "different", None).await;
+    assert!(matches!(
+        ask(&state, &other, &request).await,
+        Said::Mission { .. }
+    ));
+    assert!(matches!(
+        ask(&state, "person", &request).await,
+        Said::Mission { .. }
+    ));
+    assert_eq!(read(&state, &[], &[]).len(), 4);
+}
+
+// [missions.start-once] Only a running ordinary session has this additional operation.
+#[tokio::test]
+async fn no_recursive_starts_or_stale_session_identity() {
+    let (_home, state) = state();
+    let request = create_request(&state, None);
+    for (name, role) in [("chat", Role::Chat), ("worker", Role::Worker)] {
+        let (_, token) = session(&state, name, Some(("m-parent", role))).await;
+        assert!(refused(&ask(&state, &token, &request).await));
+    }
+    let (_, missing) = state.tokens().issue("gone", "report").unwrap().unwrap();
+    assert!(refused(&ask(&state, &missing, &request).await));
+    let (id, agent) = session(&state, "ordinary", None).await;
+    let (wrapper, _) = state.tokens().issue("ordinary", "report").unwrap().unwrap();
+    assert!(refused(&ask(&state, &wrapper, &request).await));
+    for status in [TaskState::Exited, TaskState::Failed] {
+        let mut task = state.get_task(&id).unwrap();
+        task.state = status;
+        state.hold_tasks().upsert(task);
+        assert!(refused(&ask(&state, &agent, &request).await));
+    }
+    let mut task = state.get_task(&id).unwrap();
+    task.state = TaskState::Working;
+    task.facets.insert(FACET.into(), json!({}));
+    state.hold_tasks().upsert(task);
+    assert!(refused(&ask(&state, &agent, &request).await));
+    assert!(read(&state, &[], &[]).is_empty());
+}
+
+#[tokio::test]
+async fn starting_requires_one_live_session_even_during_a_login_switch() {
+    let (_home, state) = state();
+    let (id, token) = session(&state, "editor", None).await;
+    let mut other = state.get_task(&id).unwrap();
+    other.id = "earlier".into();
+    other.updated_at_secs = 0;
+    other
+        .facets
+        .insert(FACET.into(), facet("parent", Role::Worker));
+    state.hold_tasks().upsert(other.clone());
+    let request = create_request(&state, None);
+    assert!(refused(&ask(&state, &token, &request).await));
+    other.state = TaskState::Exited;
+    other.updated_at_secs = u64::MAX;
+    state.hold_tasks().upsert(other);
+    assert!(matches!(
+        ask(&state, &token, &request).await,
+        Said::Mission { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_session_running_under_a_worker_cannot_start_another_mission() {
+    let (_home, state) = state();
+    let pid = std::process::id();
+    let parent = vapor_os::peer::parent_pid(pid).unwrap();
+    session_at(&state, "outer", Some(("parent", Role::Worker)), parent).await;
+    let (_, token) = session_at(&state, "inner", None, pid).await;
+    let inside = Some(crate::http::Peer::Process(pid));
+    let response = send_from(&state, &token, &create_request(&state, None), inside).await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(refused(&serde_json::from_slice(&body).unwrap()));
+    assert!(read(&state, &[], &[]).is_empty());
+}
+
+#[tokio::test]
+async fn a_retry_can_read_its_mission_after_the_original_folder_moves() {
+    let (_home, state) = state();
+    let (_, token) = session(&state, "editor", None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let request = Request::Create {
+        brief: "Check the examples".into(),
+        folder: dir.path().to_str().unwrap().into(),
+        key: None,
+    };
+    let Said::Mission { mission } = ask(&state, &token, &request).await else {
+        panic!()
+    };
+    drop(dir);
+    let Said::Mission { mission: retry } = ask(&state, &token, &request).await else {
+        panic!()
+    };
+    assert_eq!(mission.mission.id, retry.mission.id);
+}
+
+#[tokio::test]
+async fn malformed_create_requests_leave_no_mission() {
+    let (_home, state) = state();
+    let (_, token) = session(&state, "ordinary", None).await;
+    for request in [
+        Request::Create {
+            brief: " ".into(),
+            folder: folder(&state),
+            key: None,
+        },
+        Request::Create {
+            brief: "Review".into(),
+            folder: "relative".into(),
+            key: None,
+        },
+        create_request(&state, Some("")),
+        create_request(&state, Some("bad/key")),
+        create_request(&state, Some(&"k".repeat(129))),
+    ] {
+        assert!(refused(&ask(&state, &token, &request).await));
+    }
+    assert!(read(&state, &[], &[]).is_empty());
 }
 
 #[tokio::test]
@@ -685,6 +929,7 @@ async fn a_chat_is_told_what_state_its_mission_is_in() {
     let entries: Vec<_> = log(&state, &id).into_iter().chain([said]).collect();
     let new = prompt(&entries[..1]);
     assert!(new.contains(CHAT_NEW) && new.ends_with("Ship it on Friday."));
+    assert!(!new.contains("An agent wrote this brief"));
     assert!(!new.contains("The newest entries"));
     let going = prompt(&entries);
     assert!(going.contains(CHAT_GOING));

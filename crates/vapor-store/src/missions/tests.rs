@@ -106,6 +106,29 @@ fn the_same_key_starts_one_mission() {
     assert_eq!(texts(&db, &first.id), ["Ship the new version."]);
 }
 
+// [missions.start-once]
+#[test]
+fn a_retry_finds_the_current_mission_without_the_original_folder() {
+    let db = store();
+    assert_eq!(db.mission_started_by("first").unwrap(), None);
+    let first = start(&db, "first");
+    let moved = Edit {
+        folder: Some("/src/moved".into()),
+        brief: Some("Write the release notes.".into()),
+        ..Edit::default()
+    };
+    let current = db
+        .edit_mission(&first.id, &moved, Author::Person, None, NOW + 1)
+        .unwrap();
+    assert_eq!(
+        db.mission_started_by("first").unwrap(),
+        Some(current.clone())
+    );
+    assert_eq!(db.mission_started_by("start/first").unwrap(), None);
+    assert_eq!(start(&db, "first"), current);
+    assert_eq!(db.mission_records().unwrap().len(), 1);
+}
+
 #[test]
 fn a_log_key_cannot_claim_a_mission_start_or_a_worker_result() {
     let db = store();
@@ -114,6 +137,7 @@ fn a_log_key_cannot_claim_a_mission_start_or_a_worker_result() {
     entry.session = Some("w1".into());
     entry.key = Some("start/next".into());
     db.add_to_mission(&id, &entry, NOW).unwrap();
+    assert_eq!(db.mission_started_by("next").unwrap(), None);
     let next = start(&db, "next");
     assert_ne!(next.id, id);
     assert_eq!(start(&db, "next").id, next.id);

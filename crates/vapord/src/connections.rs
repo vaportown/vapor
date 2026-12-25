@@ -179,9 +179,25 @@ pub(crate) fn outside_sessions(
     peer: Option<Peer>,
     why: &str,
 ) -> Result<(), Refused> {
+    outside_other_sessions(state, peer, None, why)
+}
+
+/// A nested wrapper must not hide that its caller also belongs to another session.
+pub(crate) fn outside_other_sessions(
+    state: &DaemonState,
+    peer: Option<Peer>,
+    except: Option<&str>,
+    why: &str,
+) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
-    let wrappers: Vec<u32> = state.wrappers().running().values().map(|w| w.0).collect();
+    let wrappers: Vec<u32> = state
+        .wrappers()
+        .running()
+        .iter()
+        .filter(|(name, _)| Some(name.as_str()) != except)
+        .map(|(_, w)| w.0)
+        .collect();
     if wrappers.is_empty() {
         return Ok(());
     }

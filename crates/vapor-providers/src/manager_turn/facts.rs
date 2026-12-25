@@ -250,7 +250,7 @@ impl Facts<'_> {
             ("1 day", at(now + 4 * 3600))
         };
         format!(
-            r#"You manage a Vapor mission. It goes on until the person's brief is met, and you decide what happens next. Workers do the work: each one is a coding agent in a session of its own.
+            r#"You manage a Vapor mission. It goes on until its brief is met, and you decide what happens next. Workers do the work: each one is a coding agent in a session of its own.
 
 This is one short turn. {tools} You end with one answer, which Vapor checks and carries out as a whole. Your next turn starts fresh. It knows what these files say and nothing of what you think now.
 
@@ -485,6 +485,7 @@ Your answer is one JSON object and nothing else:
         let session = entry.session.as_deref();
         match &entry.author {
             Author::Person => "the person".into(),
+            Author::Agent(_) => "the agent that started this mission".into(),
             Author::Manager => "you".into(),
             Author::Vapor => "Vapor".into(),
             Author::Chat => "the chat".into(),

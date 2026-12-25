@@ -1,6 +1,19 @@
 # Follow a mission
 
-Run `vapor` in a Rex pane to open the Vapor screen. At the prompt, press Tab and choose **Mission**. Check the folder, write the brief, and press Enter. For example, ask the manager to keep a tutorial’s first example runnable and report any change that needs a decision.
+You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`. In 0.8.4, start from the Vapor screen.
+
+```sh
+vapor mission list
+vapor mission create "Check the tutorial examples and report failures." --json
+```
+
+Use the returned `id` with `vapor mission show` to check progress. If the reply is lost, repeat the command from the same session. Vapor returns the same mission for the same brief, folder, and key. To start a separate copy, add `--key second`. Use `--folder PATH` to choose another folder or `-` to read a brief from standard input.
+
+The log records which session started the mission. You and its own chat can change it. The session that started it cannot change its settings, and mission workers and chats cannot start another mission.
+
+Ask your agent to “Start a mission in this project to check the tutorial examples and report failures. Give me the mission ID.”
+
+To start one on screen, run `vapor` in a Rex pane. At the prompt, press Tab and choose **Mission**. Check the folder, write the brief, and press Enter.
 
 ```sh
 vapor mission list
