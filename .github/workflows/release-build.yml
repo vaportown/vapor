@@ -73,12 +73,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # F2 needs it. Vapor carries it inside, and the archive's test compares the bytes.
-      - name: Build the program that listens
+      # F2 and setup guides need these. Vapor carries them inside, and the archive test compares the bytes.
+      - name: Build macOS helpers
         if: endsWith(matrix.target, '-apple-darwin')
         run: |
           sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
           echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
+          sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
+          echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
 
       # Installed versions require a separate vapor-plugin-host file during upgrades.
       - name: Build the release programs

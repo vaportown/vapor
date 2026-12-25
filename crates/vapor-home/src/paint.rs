@@ -198,6 +198,60 @@ impl Canvas {
                     put(0, &Safe::new(Mark::SIGN), look);
                 }
             }
+            (What::Switch { on, tone }, art) => {
+                if let Some(colors) = art {
+                    let active = match paper.look(*tone).ink {
+                        Some(Paint::Rgb(color)) => color,
+                        _ => colors.accent(),
+                    };
+                    let track = if *on { active } else { colors.shade(0.24) };
+                    let rim = if *on {
+                        active.toward(Rgb([0, 0, 0]), 0.18)
+                    } else {
+                        colors.shade(0.42)
+                    };
+                    show(
+                        spot.x,
+                        Picture::Switch {
+                            on: *on,
+                            track,
+                            knob: Rgb([252, 252, 252]),
+                            rim,
+                        },
+                    );
+                } else {
+                    let (glyph, look) = if *on {
+                        ("[─●]", paper.look(*tone))
+                    } else {
+                        ("[○─]", paper.look(Tone::Dim))
+                    };
+                    put(0, &Safe::new(glyph), look);
+                }
+            }
+            (What::Keycap(label), art) => {
+                if let Some(colors) = art.filter(|_| spot.width > 0) {
+                    show(
+                        spot.x,
+                        Picture::Keycap {
+                            cells: spot.width,
+                            fill: colors.shade(0.14),
+                            edge: colors.shade(0.38),
+                            lip: colors.shade(0.26),
+                        },
+                    );
+                    put(
+                        0,
+                        &Safe::new(&format!(" {} ", label.as_str())),
+                        paper.plain(),
+                    );
+                } else {
+                    put(
+                        0,
+                        &Safe::new(&format!("[{}]", label.as_str())),
+                        paper.look(Tone::Text),
+                    );
+                }
+            }
         }
     }
 }
@@ -961,5 +1015,57 @@ mod tests {
         assert!(bytes.contains("\x1b[1;5H") && bytes.ends_with("\x1b[2;3H\x1b[?2026l"));
         wall.play(&bytes);
         assert_eq!(wall.places().len(), 5);
+    }
+
+    #[test]
+    fn switches_and_keycaps_draw_kitty_pictures_and_fall_back_to_plain_text() {
+        use crate::layout::{Margins, Stack};
+        use crate::view::{Line, Piece, Which};
+
+        let row = Line::new(
+            "cue",
+            vec![
+                Piece::keycap("⌘,"),
+                Piece::new(Tone::Dim, "  Remote Control  "),
+                Piece::switch(true, Tone::Good),
+                Piece::new(Tone::Dim, " "),
+                Piece::switch(false, Tone::Dim),
+            ],
+        );
+        let mut stack = Stack::default();
+        stack.parts.push((Which::Setup, vec![row]));
+        let frame = stack.place(50, 5, &mut crate::layout::Scroll::default());
+
+        // Plain terminal fallback renders exact-width Unicode text with zero Kitty pictures.
+        let plain = Canvas::new(&frame, 5, &Theme::default());
+        assert!(plain.pictures.is_empty());
+        let plain_text = plain.grid.text();
+        assert!(plain_text.contains("[⌘,]"), "{plain_text}");
+        assert!(plain_text.contains("[─●]"), "{plain_text}");
+        assert!(plain_text.contains("[○─]"), "{plain_text}");
+
+        // Kitty graphics mode emits Keycap + two Switch pictures while keeping keycap text sharp.
+        let rich = Canvas::new(&frame, 5, &with_pictures());
+        assert_eq!(rich.pictures.len(), 3, "{:?}", rich.pictures);
+        assert!(matches!(
+            rich.pictures[0].picture,
+            Picture::Keycap { cells: 4, .. }
+        ));
+        assert!(matches!(
+            rich.pictures[1].picture,
+            Picture::Switch { on: true, .. }
+        ));
+        assert!(matches!(
+            rich.pictures[2].picture,
+            Picture::Switch { on: false, .. }
+        ));
+        assert!(rich.grid.text().contains(" ⌘, "), "{}", rich.grid.text());
+        assert!(
+            !rich.grid.text().contains("[─●]"),
+            "switch picture replaces Unicode fallback"
+        );
+        // Same total column alignment in both modes.
+        let margins = Margins::of(50);
+        assert_eq!(rich.pictures[0].x, margins.left);
     }
 }

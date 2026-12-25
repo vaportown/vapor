@@ -60,3 +60,4 @@ pub mod settings;
 pub mod usage;
 
 pub mod first_run;
+pub mod guide;

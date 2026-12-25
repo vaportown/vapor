@@ -186,6 +186,15 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
         (sample::defaults(), FirstRun::without_key, 8),
         (sample::quiet(), FirstRun::without_key, 2),
         (sample::quiet(), FirstRun::without_remote_control, 2),
+        (
+            sample::quiet(),
+            |here| {
+                let part = FirstRun::without_remote_control(here);
+                lock(&part.local).can_guide = true;
+                part
+            },
+            3,
+        ),
     ] {
         let mut part = part_fn(here(SignedIn, SignedOut, NotInstalled));
         part.changed(&home, &narrow);
@@ -243,6 +252,12 @@ struct Fake {
     gate_remote: AtomicBool,
     /// Counts finished `look()` calls so tests can wait for a cancelled thread to exit.
     looks_done: AtomicUsize,
+    /// Whether this fake computer supports showing the floating guide.
+    can_guide: AtomicBool,
+    /// Error to return from `open_guide`, if any.
+    guide_error: Mutex<Option<String>>,
+    /// Counts `remote_control()` calls for focus-return and debounce assertions.
+    remote_checks: AtomicUsize,
 }
 
 impl Fake {
@@ -294,10 +309,27 @@ impl Computer for Fake {
     }
 
     fn remote_control(&self) -> Option<bool> {
+        self.remote_checks.fetch_add(1, SeqCst);
         if self.gate_remote.load(SeqCst) {
             let _ = self.call("remote control".into());
         }
         *self.remote_control.lock().unwrap()
+    }
+
+    fn can_guide(&self) -> bool {
+        self.can_guide.load(SeqCst)
+    }
+
+    fn open_guide(&self, topic: GuideTopic) -> Result<Option<guide::Handle>, String> {
+        let _ = self
+            .calls
+            .lock()
+            .unwrap()
+            .send(format!("guide {}", topic.id()));
+        if let Some(err) = self.guide_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(None)
     }
 }
 
@@ -334,6 +366,9 @@ impl Stage {
             remote_control: Mutex::new(remote_control),
             gate_remote: false.into(),
             looks_done: 0.into(),
+            can_guide: false.into(),
+            guide_error: Mutex::new(None),
+            remote_checks: 0.into(),
         });
         let part = FirstRun::new(computer.clone(), move || {
             let _ = wake.send(());
@@ -350,6 +385,11 @@ impl Stage {
         };
         stage.wait();
         stage
+    }
+
+    /// Waits for a single background wake notification.
+    fn wake(&self) {
+        self.woken.recv_timeout(PATIENCE).expect("nobody woke");
     }
 
     /// Waits until a look has reported. The last one is followed by a question to Rex.
@@ -554,7 +594,8 @@ fn rex_gets_a_key_after_a_yes_and_a_no_is_kept() {
     }
     assert!(rows(&part, &home).is_empty());
     let mut next = FirstRun::without_key(ready);
-    assert_eq!(rows(&next, &home).len(), 3);
+    assert_eq!(rows(&next, &home).len(), 4);
+    assert!(rows(&next, &home)[2].contains("[⌘J]"));
     next.restore(part.save());
     assert!(rows(&next, &home).is_empty());
 }
@@ -593,16 +634,24 @@ fn a_rex_without_remote_control_asks_once_and_rechecks_until_enabled() {
     assert_eq!(stage.does(Ok(())), "add the key");
     assert_eq!(stage.row(0), "Cmd+J opens Vapor.");
     assert!(stage.row(1).contains("Turn on Remote Control in Rex"));
-    assert!(stage.row(2).contains("Settings > General"));
+    assert!(stage.row(2).contains("separate Rex groups"));
+    assert!(stage.row(3).contains("[⌘,]"));
+    assert!(stage.row(3).contains("Settings > General"));
+    assert!(stage.row(3).contains("[─●]"));
     assert_eq!(stage.last(), "> Check again    Not now");
 
-    // Fits at 40, 60, and 80 columns without cutting the instructions or buttons.
-    for width in [40, 60, 80] {
+    // Fits at 27, 40, 60, and 80 columns without cutting the instructions or buttons.
+    for width in [27, 40, 60, 80] {
         let rendered = rows_in(&stage.part, &stage.home, &Cx { width, ..WIDE }).join(" ");
         assert!(
             rendered.contains("Settings > General"),
             "width {width}: {rendered}"
         );
+        assert!(
+            rendered.contains("Remote Control"),
+            "width {width}: {rendered}"
+        );
+        assert!(rendered.contains("[─●]"), "width {width}: {rendered}");
         assert!(
             rendered.contains("Check again"),
             "width {width}: {rendered}"
@@ -705,9 +754,133 @@ fn a_rex_without_remote_control_asks_once_and_rechecks_until_enabled() {
     assert_eq!(saved, json!({"no_remote_control": true}));
 
     let mut next = FirstRun::without_remote_control(ready);
-    assert_eq!(rows(&next, &home).len(), 3);
+    assert_eq!(rows(&next, &home).len(), 4);
     next.restore(saved);
     assert!(rows(&next, &home).is_empty());
+}
+
+#[test]
+fn returning_focus_silently_rechecks_remote_control_with_debounce() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let mut stage = Stage::in_rex_with(sample::quiet(), ready, false, Some(false));
+    let before = stage.computer.remote_checks.load(SeqCst);
+
+    // Leaving focus does not check.
+    stage
+        .part
+        .focus(false, &stage.home, &Cx { now: 10, ..WIDE });
+    assert_eq!(stage.computer.remote_checks.load(SeqCst), before);
+
+    // Returning focus while Remote Control is still off checks silently without flashing an error.
+    stage.part.focus(true, &stage.home, &Cx { now: 10, ..WIDE });
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while stage.computer.remote_checks.load(SeqCst) == before {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !rows(&stage.part, &stage.home)
+            .iter()
+            .any(|row| row.contains("still off")),
+        "focus return should stay quiet while still off"
+    );
+
+    // A second focus event within the cooldown window is debounced.
+    let after_first = stage.computer.remote_checks.load(SeqCst);
+    stage.part.focus(true, &stage.home, &Cx { now: 11, ..WIDE });
+    assert_eq!(stage.computer.remote_checks.load(SeqCst), after_first);
+
+    // Once Remote Control turns on, returning focus after the cooldown clears the step automatically.
+    *stage.computer.remote_control.lock().unwrap() = Some(true);
+    stage.part.focus(true, &stage.home, &Cx { now: 12, ..WIDE });
+    stage.wake();
+    assert_eq!(
+        rows(&stage.part, &stage.home),
+        ["> Vapor can switch to sessions you open in Rex."]
+    );
+}
+
+#[test]
+fn show_guide_button_appears_when_supported_and_launches_the_floating_guide() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let ((call, calls), (answers, answer), (wake, woken)) = (channel(), channel(), channel());
+    let (rest, pauses) = channel();
+    let computer = Arc::new(Fake {
+        here: Mutex::new(ready),
+        calls: Mutex::new(call),
+        answers: Mutex::new(answer),
+        pauses: Mutex::new(rest),
+        lacks_key: false.into(),
+        remote_control: Mutex::new(Some(false)),
+        gate_remote: false.into(),
+        looks_done: 0.into(),
+        can_guide: true.into(),
+        guide_error: Mutex::new(None),
+        remote_checks: 0.into(),
+    });
+    let part = FirstRun::new(computer.clone(), move || {
+        let _ = wake.send(());
+    });
+    let mut stage = Stage {
+        part,
+        home: sample::quiet(),
+        computer,
+        calls,
+        answers,
+        woken,
+        pauses,
+        pause: None,
+    };
+    stage.wait();
+
+    assert_eq!(stage.last(), "> Show guide    Check again    Not now");
+    assert!(foot(&stage.part, &stage.home, 80).contains("show floating guide"));
+
+    // Narrow 27-col phones stack all three buttons with space under each.
+    let narrow = Cx { width: 27, ..WIDE };
+    let narrow_rows = rows_in(&stage.part, &stage.home, &narrow);
+    assert!(narrow_rows.iter().any(|r| r.contains("Show guide")));
+    assert!(narrow_rows.iter().any(|r| r.contains("Check again")));
+    assert!(narrow_rows.iter().any(|r| r.contains("Not now")));
+
+    // Pressing Enter on Show guide launches the rex-remote-control guide.
+    stage.enter();
+    assert_eq!(
+        stage.calls.recv_timeout(PATIENCE).unwrap(),
+        "guide rex-remote-control"
+    );
+    stage.wake();
+    assert!(stage.last().contains("Floating guide opened beside Rex."));
+
+    // Pressing Check again while the guide is open does not invalidate the guide generation.
+    let guide_gen_before = lock(&stage.part.local).guide_gen;
+    assert_eq!(
+        stage.part.key(Key::plain(Code::Right), &stage.home, &WIDE),
+        Did::Done
+    );
+    stage.enter();
+    stage.wait();
+    assert_eq!(lock(&stage.part.local).guide_gen, guide_gen_before);
+    assert_eq!(
+        stage.part.key(Key::plain(Code::Left), &stage.home, &WIDE),
+        Did::Done
+    );
+
+    // If launching the guide fails, the error is shown and Check again / Not now still work.
+    *stage.computer.guide_error.lock().unwrap() = Some("Guide unavailable.".into());
+    stage.enter();
+    assert_eq!(
+        stage.calls.recv_timeout(PATIENCE).unwrap(),
+        "guide rex-remote-control"
+    );
+    stage.wake();
+    assert_eq!(stage.last(), "Guide unavailable.");
 }
 
 /// The last row of the list, with the highlight.

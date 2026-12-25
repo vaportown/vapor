@@ -9,6 +9,7 @@
 //! through [`Computer`], and never on the thread that draws.
 
 use crate::fit::Token;
+use crate::guide::{self, Topic as GuideTopic};
 use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
@@ -16,7 +17,8 @@ use crate::view::{
 };
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use vapor_proto::home::{Client, Home, HomeReply, Outlook, Rex};
+use std::time::Duration;
+use vapor_proto::home::{Client, Home, HomeReply, Outlook, Rex, Secs};
 use vapor_proto::settings::Setting;
 
 /// What this computer has.
@@ -82,6 +84,14 @@ pub trait Computer: Debug + Send + Sync {
     fn remote_control(&self) -> Option<bool> {
         None
     }
+    /// Whether this computer can show a non-blocking floating macOS setup guide.
+    fn can_guide(&self) -> bool {
+        false
+    }
+    /// Opens a non-blocking floating setup guide for `topic`.
+    fn open_guide(&self, _topic: GuideTopic) -> Result<Option<guide::Handle>, String> {
+        Ok(None)
+    }
 }
 
 /// What keeps Vapor from opening sessions in Rex, and what the person does about it.
@@ -117,6 +127,7 @@ enum Act {
     /// Opens the list again.
     Review,
     Key(bool),
+    ShowGuide,
     RemoteControl(bool),
 }
 
@@ -138,6 +149,7 @@ impl Act {
                 )),
             }),
             Self::Key(true) => computer.add_key().map(|()| None),
+            Self::ShowGuide => Ok(None),
             Self::RemoteControl(true) => match computer.remote_control() {
                 Some(true) => Ok(None),
                 Some(false) => Err(
@@ -164,6 +176,7 @@ impl Act {
             Self::SignIn(_) | Self::Install(_) => "Opening…".into(),
             Self::Service => "Installing the service…".into(),
             Self::Key(_) => "Adding the key…".into(),
+            Self::ShowGuide => "Opening guide…".into(),
             Self::RemoteControl(_) => "Checking…".into(),
             Self::Turn(_) | Self::Keep | Self::Review => words.into(),
         }
@@ -182,6 +195,7 @@ impl Act {
             Self::Review => ("open", "open"),
             Self::Key(true) => ("add the key", "add"),
             Self::Key(false) => ("leave Rex as it is", "no"),
+            Self::ShowGuide => ("show floating guide", "guide"),
             Self::RemoteControl(true) => ("check again", "check"),
             Self::RemoteControl(false) => ("skip for now", "skip"),
         };
@@ -239,9 +253,29 @@ struct Local {
     no_remote_control: bool,
     /// This screen just saw Remote Control turn on.
     enabled_remote_control: bool,
+    /// This computer can show a non-blocking macOS floating setup guide.
+    can_guide: bool,
+    /// Generation counter for the floating guide lifecycle, independent of `looks`.
+    guide_gen: u64,
+    /// Active floating guide panel, closed automatically when the step ends or Vapor exits.
+    guide: Option<guide::Handle>,
 }
 
 impl Local {
+    fn close_guide(&mut self) {
+        self.guide_gen += 1;
+        if let Some(mut handle) = self.guide.take() {
+            handle.close();
+        }
+    }
+
+    fn finish_guide(&mut self, summary: &str) {
+        self.guide_gen += 1;
+        if let Some(mut handle) = self.guide.take() {
+            handle.finish(summary);
+        }
+    }
+
     /// Takes in what a look found. A client that hasn't answered so far is what it was before.
     fn learn(&mut self, mut here: Here) {
         if let Some(old) = &self.here {
@@ -268,6 +302,7 @@ impl Local {
         self.enabled_remote_control = ran == Some(Act::RemoteControl(true)) && came.is_ok();
         if self.enabled_remote_control {
             self.lacks_remote_control = false;
+            self.finish_guide("Remote Control is on");
         }
         self.said = match came {
             Ok(words) => words.map(|words| (Tone::Text, words)),
@@ -370,15 +405,32 @@ pub struct FirstRun {
     no_remote_control: bool,
     /// Leaving setup dismisses the reminder even if another look reports the same daemon.
     saw_manual: bool,
+    /// Last `cx.now` when terminal focus-return triggered a silent re-check.
+    last_focus_check: Option<Secs>,
 }
+
+impl Drop for FirstRun {
+    fn drop(&mut self) {
+        let mut local = lock(&self.local);
+        local.looks += 1;
+        local.close_guide();
+    }
+}
+
+/// Minimum seconds between focus-return background checks.
+const FOCUS_RECHECK_COOLDOWN: Secs = 2;
+/// How often the floating guide watcher checks whether Remote Control turned on.
+const GUIDE_POLL_EVERY: Duration = Duration::from_millis(1500);
+/// Upper bound on floating guide polling iterations (~5 minutes).
+const GUIDE_POLL_MAX: usize = 200;
 
 impl FirstRun {
     /// Starts to look at the computer. `wake` has to draw the screen again.
     pub fn new(computer: Arc<dyn Computer>, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let part = Self {
-            setup: Some(Setup(computer, Arc::new(wake))),
-            ..Self::default()
-        };
+        let can_guide = computer.can_guide();
+        let mut part = Self::default();
+        part.setup = Some(Setup(computer, Arc::new(wake)));
+        lock(&part.local).can_guide = can_guide;
         part.start(None);
         part
     }
@@ -447,12 +499,148 @@ impl FirstRun {
                     if let Some(on) = remote {
                         if now.lacks_remote_control && on {
                             now.said = None;
+                            now.enabled_remote_control = true;
+                            now.finish_guide("Remote Control is on");
                         }
                         now.lacks_remote_control = !on;
                     }
                 }) {
                     wake();
                 }
+            }
+        });
+    }
+
+    /// Launches the floating macOS guide beside Rex and polls gently until Remote Control turns on,
+    /// the card is dismissed, or the user leaves the step.
+    fn start_guide(&self) {
+        let Some(Setup(computer, wake)) = self.setup.clone() else {
+            return;
+        };
+        let guide_gen = {
+            let mut now = lock(&self.local);
+            if now.running.is_some() {
+                return;
+            }
+            now.close_guide();
+            now.running = Some(Act::ShowGuide);
+            now.said = None;
+            now.guide_gen
+        };
+        let local = Arc::downgrade(&self.local);
+        std::thread::spawn(move || {
+            let opened = computer.open_guide(GuideTopic::RexRemoteControl);
+            let keep_polling = match opened {
+                Ok(mut handle) => {
+                    let has_handle = handle.is_some();
+                    let still_current = local.upgrade().is_some_and(|local| {
+                        let mut now = lock(&local);
+                        if now.guide_gen != guide_gen {
+                            return false;
+                        }
+                        if now.running == Some(Act::ShowGuide) {
+                            now.running = None;
+                        }
+                        now.guide = handle.take();
+                        now.said = Some((
+                            Tone::Dim,
+                            "Floating guide opened beside Rex. This clears automatically once \
+                             Remote Control is on."
+                                .into(),
+                        ));
+                        true
+                    });
+                    if let Some(mut stale) = handle {
+                        stale.close();
+                    }
+                    if still_current {
+                        wake();
+                    }
+                    still_current && has_handle
+                }
+                Err(why) => {
+                    let still_current = local.upgrade().is_some_and(|local| {
+                        let mut now = lock(&local);
+                        if now.guide_gen != guide_gen {
+                            return false;
+                        }
+                        if now.running == Some(Act::ShowGuide) {
+                            now.running = None;
+                        }
+                        now.said = Some((Tone::Low, why));
+                        true
+                    });
+                    if still_current {
+                        wake();
+                    }
+                    false
+                }
+            };
+            if !keep_polling {
+                return;
+            }
+            for _ in 0..GUIDE_POLL_MAX {
+                std::thread::sleep(GUIDE_POLL_EVERY);
+                let still_active = local.upgrade().is_some_and(|local| {
+                    let mut now = lock(&local);
+                    now.guide_gen == guide_gen
+                        && now.lacks_remote_control
+                        && !now.no_remote_control
+                        && now.guide.as_mut().is_some_and(guide::Handle::is_open)
+                });
+                if !still_active {
+                    return;
+                }
+                if computer.remote_control() == Some(true) {
+                    let updated = local.upgrade().is_some_and(|local| {
+                        let mut now = lock(&local);
+                        if now.guide_gen != guide_gen
+                            || now.no_remote_control
+                            || !now.lacks_remote_control
+                        {
+                            return false;
+                        }
+                        now.lacks_remote_control = false;
+                        now.enabled_remote_control = true;
+                        now.said = None;
+                        now.finish_guide("Remote Control is on");
+                        true
+                    });
+                    if updated {
+                        wake();
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Silently checks Remote Control when the user returns focus to Vapor. Never flashes an error
+    /// if the setting is still off.
+    fn check_remote_silently(&self) {
+        let Some(Setup(computer, wake)) = self.setup.clone() else {
+            return;
+        };
+        let number = {
+            let now = lock(&self.local);
+            if now.running.is_some() || now.no_remote_control || !now.lacks_remote_control {
+                return;
+            }
+            now.looks
+        };
+        let local = Arc::downgrade(&self.local);
+        std::thread::spawn(move || {
+            if computer.remote_control() == Some(true)
+                && note(&local, number, |now| {
+                    if !now.no_remote_control && now.lacks_remote_control {
+                        now.lacks_remote_control = false;
+                        now.enabled_remote_control = true;
+                        now.said = None;
+                        now.finish_guide("Remote Control is on");
+                    }
+                })
+            {
+                wake();
             }
         });
     }
@@ -477,6 +665,7 @@ impl FirstRun {
                 self.on = None;
                 lock(&self.local).said = None;
             }
+            Act::ShowGuide => self.start_guide(),
             Act::RemoteControl(false) => {
                 self.no_remote_control = true;
                 self.at = 0;
@@ -486,7 +675,11 @@ impl FirstRun {
                 local.no_remote_control = true;
                 local.added_key = false;
                 local.enabled_remote_control = false;
-                if local.running == Some(Act::RemoteControl(true)) {
+                local.close_guide();
+                if matches!(
+                    local.running,
+                    Some(Act::RemoteControl(true) | Act::ShowGuide)
+                ) {
                     local.running = None;
                 }
                 local.said = None;
@@ -560,9 +753,11 @@ impl FirstRun {
                 );
                 page.words(
                     Tone::Dim,
-                    "Vapor adds this key to your Rex settings. Option+Cmd+[ takes you back, and \
-                     Rex has that key already.",
+                    "Vapor adds this key to your Rex settings so you can jump back from any \
+                     session. Option+Cmd+[ takes you back, and Rex has that key already.",
                 );
+                page.gap();
+                page.key_cue();
                 page.gap();
                 page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
             }
@@ -578,13 +773,24 @@ impl FirstRun {
                 );
                 page.words(
                     Tone::Dim,
-                    "In Rex, open Settings > General and turn on Remote Control.",
+                    "Vapor opens sessions and missions in separate Rex groups. Without Remote \
+                     Control, opening one cannot switch your Rex window to it.",
                 );
                 page.gap();
-                page.buttons(&[
-                    (Act::RemoteControl(true), "Check again"),
-                    (Act::RemoteControl(false), "Not now"),
-                ]);
+                page.remote_control_cue();
+                page.gap();
+                if local.can_guide {
+                    page.buttons(&[
+                        (Act::ShowGuide, "Show guide"),
+                        (Act::RemoteControl(true), "Check again"),
+                        (Act::RemoteControl(false), "Not now"),
+                    ]);
+                } else {
+                    page.buttons(&[
+                        (Act::RemoteControl(true), "Check again"),
+                        (Act::RemoteControl(false), "Not now"),
+                    ]);
+                }
             }
             Next::RemoteControlEnabled if cx.focused => {
                 page.words(Tone::Text, "Vapor can switch to sessions you open in Rex.");
@@ -667,6 +873,49 @@ impl Page<'_> {
         for row in wrap(words, self.cx.width.into(), 0) {
             let line = Line::new("words", vec![Piece::new(tone, row)]);
             self.lines.push(line);
+        }
+    }
+
+    /// Inline visual keycap cue for the Rex `Cmd+J` and `Option+Cmd+[` shortcuts.
+    fn key_cue(&mut self) {
+        self.lines.push(Line::new(
+            "cue",
+            vec![
+                Piece::keycap("⌘J"),
+                Piece::new(Tone::Dim, " Vapor   "),
+                Piece::keycap("⌥⌘["),
+                Piece::new(Tone::Dim, " Back"),
+            ],
+        ));
+    }
+
+    /// Inline visual cue for Rex `Settings > General > Remote Control` with a Kitty switch graphic.
+    fn remote_control_cue(&mut self) {
+        if self.cx.width >= 48 {
+            self.lines.push(Line::new(
+                "cue",
+                vec![
+                    Piece::keycap("⌘,"),
+                    Piece::new(Tone::Dim, "  Settings > General > "),
+                    Piece::new(Tone::Text, "Remote Control  "),
+                    Piece::switch(true, Tone::Good),
+                ],
+            ));
+        } else {
+            self.lines.push(Line::new(
+                "cue",
+                vec![
+                    Piece::keycap("⌘,"),
+                    Piece::new(Tone::Dim, "  Settings > General"),
+                ],
+            ));
+            self.lines.push(Line::new(
+                "cue",
+                vec![
+                    Piece::new(Tone::Text, "Remote Control  "),
+                    Piece::switch(true, Tone::Good),
+                ],
+            ));
         }
     }
 
@@ -918,6 +1167,40 @@ impl Part for FirstRun {
             .is_some_and(|here| here.startup == Startup::Manual)
         {
             self.saw_manual = true;
+        }
+    }
+
+    fn focus(&mut self, here: bool, home: &Home, cx: &Cx) {
+        if !here || self.setup.is_none() {
+            return;
+        }
+        if self.last_focus_check.is_some_and(|last| {
+            cx.now >= last && cx.now < last.saturating_add(FOCUS_RECHECK_COOLDOWN)
+        }) {
+            return;
+        }
+        let facts = Facts {
+            asks: self.facts.asks,
+            ..Facts::of(home)
+        };
+        let action = {
+            let local = lock(&self.local);
+            match self.next(&local, facts) {
+                Next::RemoteControl => Some(true),
+                Next::Rex(_) | Next::Login(_) | Next::Service => Some(false),
+                _ => None,
+            }
+        };
+        match action {
+            Some(true) => {
+                self.last_focus_check = Some(cx.now);
+                self.check_remote_silently();
+            }
+            Some(false) => {
+                self.last_focus_check = Some(cx.now);
+                self.start(None);
+            }
+            None => {}
         }
     }
 

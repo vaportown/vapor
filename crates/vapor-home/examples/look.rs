@@ -47,7 +47,7 @@ const SPEAK: &str = "down down right right right f2";
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
-     [--state started|uncounted|voice|voice-paused|voice-asks|used-up|instead]
+     [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -522,7 +522,7 @@ impl Shot {
             "team" => (team(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
             "evening" => (sample::evening(), ""),
-            "prompt" | "voice" | "voice-paused" | "voice-asks" => (people(), ""),
+            "prompt" | "voice" | "voice-paused" | "voice-asks" | "voice-denied" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "crowd" => (sample::many(400), ""),
@@ -702,6 +702,7 @@ fn voice(state: &str) -> Option<Voice> {
         "voice-asks" => Some(opened(&[
             r#"{"is":"missing","language":"German","megabytes":600}"#,
         ])),
+        "voice-denied" => Some(opened(&[r#"{"is":"failed","why":"denied"}"#])),
         _ => None,
     }
 }

@@ -131,7 +131,11 @@ fn drawn(lines: Vec<Line>) -> String {
                 ..
             } => format!("[{}]", text.trim()),
             Piece::Text { text, .. } => text.clone(),
-            Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => String::new(),
+            Piece::Bar { .. }
+            | Piece::Curve(_)
+            | Piece::Mark(_)
+            | Piece::Switch { .. }
+            | Piece::Keycap(_) => String::new(),
         });
         words.collect()
     };
@@ -3177,7 +3181,11 @@ fn lit(frame: &Frame) -> Option<String> {
 fn says(what: &What) -> String {
     match what {
         What::Words(text, _) => text.as_str().trim().to_owned(),
-        What::Bar { .. } | What::Curve(_) | What::Mark(_) => String::new(),
+        What::Bar { .. }
+        | What::Curve(_)
+        | What::Mark(_)
+        | What::Switch { .. }
+        | What::Keycap(_) => String::new(),
     }
 }
 
@@ -3356,7 +3364,11 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let mut spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
         let sign = |what: &What| match what {
             What::Words(text, _) => text.as_str().split_whitespace().any(|w| w == "Voice"),
-            What::Bar { .. } | What::Curve(_) | What::Mark(_) => false,
+            What::Bar { .. }
+            | What::Curve(_)
+            | What::Mark(_)
+            | What::Switch { .. }
+            | What::Keycap(_) => false,
         };
         if open(voice.now().state) && !spots.any(|spot| sign(&spot.what)) {
             let rows = screen.frame().rows.iter().map(|row| format!("{row:?}"));

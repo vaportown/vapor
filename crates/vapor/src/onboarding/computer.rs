@@ -329,6 +329,17 @@ impl Computer for ThisComputer {
             .then(crate::rex::settings::check_remote_control)
             .flatten()
     }
+
+    fn can_guide(&self) -> bool {
+        vapor_home::guide::available()
+    }
+
+    fn open_guide(
+        &self,
+        topic: vapor_home::guide::Topic,
+    ) -> Result<Option<vapor_home::guide::Handle>, String> {
+        vapor_home::guide::show(topic).map(Some)
+    }
 }
 
 #[cfg(test)]

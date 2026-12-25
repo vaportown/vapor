@@ -263,7 +263,12 @@ fn words(row: &Row) -> String {
             {
                 Some(text.as_str())
             }
-            What::Words(..) | What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
+            What::Words(..)
+            | What::Bar { .. }
+            | What::Curve(_)
+            | What::Mark(_)
+            | What::Switch { .. }
+            | What::Keycap(_) => None,
         })
         .collect()
 }
