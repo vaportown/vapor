@@ -28,9 +28,10 @@ pub(crate) fn remote_control(rex: &Path) -> Option<bool> {
     answer["remote_control"].as_bool()
 }
 
-/// Whether Rex's app on this computer explicitly refused a request because Remote Control is off.
-pub(crate) fn remote_control_off() -> bool {
-    find_rex_binary().is_some_and(|rex| remote_control(&rex) == Some(false))
+/// Whether Rex's app on this computer lets Vapor switch groups. `None` when Rex isn't installed
+/// or no app answered.
+pub(crate) fn check_remote_control() -> Option<bool> {
+    find_rex_binary().and_then(|rex| remote_control(&rex))
 }
 
 /// `vapor rex key`: the lines go to standard output, so that a person can append them to the

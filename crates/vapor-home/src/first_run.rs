@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What is left to set up, one thing at a time: Rex, a first login, the service, what Vapor does
-//! by itself, and a key in Rex. It confirms the key until the highlight leaves.
+//! by itself, a key in Rex, and Remote Control in Rex. Confirmations stay until the highlight
+//! leaves.
 //!
 //! Most of it has to work before the daemon ever ran. So this part asks the computer itself,
 //! through [`Computer`], and never on the thread that draws.
@@ -77,9 +78,9 @@ pub trait Computer: Debug + Send + Sync {
     fn lacks_key(&self) -> bool;
     /// Adds that key to the person's settings for Rex.
     fn add_key(&self) -> Result<(), String>;
-    /// This screen runs in Rex, and Rex's app refuses requests because Remote Control is off.
-    fn lacks_remote_control(&self) -> bool {
-        false
+    /// Whether Rex's app lets Vapor switch groups. `None` outside Rex or when Rex didn't answer.
+    fn remote_control(&self) -> Option<bool> {
+        None
     }
 }
 
@@ -137,16 +138,14 @@ impl Act {
                 )),
             }),
             Self::Key(true) => computer.add_key().map(|()| None),
-            Self::RemoteControl(true) => {
-                if computer.lacks_remote_control() {
-                    Err(
-                        "Remote Control is still off in Rex. Turn it on under Settings > General."
-                            .into(),
-                    )
-                } else {
-                    Ok(None)
-                }
-            }
+            Self::RemoteControl(true) => match computer.remote_control() {
+                Some(true) => Ok(None),
+                Some(false) => Err(
+                    "Remote Control is still off in Rex. Turn it on under Settings > General."
+                        .into(),
+                ),
+                None => Err("Rex didn't answer. Try again.".into()),
+            },
             Self::Key(false)
             | Self::RemoteControl(false)
             | Self::Turn(_)
@@ -236,6 +235,8 @@ struct Local {
     added_key: bool,
     /// Rex's app refuses requests because Remote Control is off.
     lacks_remote_control: bool,
+    /// The person dismissed the Remote Control reminder, mirrored here for background checks.
+    no_remote_control: bool,
     /// This screen just saw Remote Control turn on.
     enabled_remote_control: bool,
 }
@@ -413,7 +414,6 @@ impl FirstRun {
         };
         now.looks += 1;
         let number = now.looks;
-        let check_remote = !self.no_remote_control;
         let checked_remote = matches!(act, Some(Act::RemoteControl(true)));
         if act.is_some() {
             (now.running, now.said) = (act.clone(), None);
@@ -437,15 +437,18 @@ impl FirstRun {
             });
             if ready {
                 let lacks_key = computer.lacks_key();
-                let lacks_remote_control =
-                    (check_remote && !checked_remote).then(|| computer.lacks_remote_control());
+                let skip_remote = checked_remote
+                    || local
+                        .upgrade()
+                        .is_none_or(|local| lock(&local).no_remote_control);
+                let remote = (!skip_remote).then(|| computer.remote_control()).flatten();
                 if note(&local, number, |now| {
                     now.lacks_key = lacks_key;
-                    if let Some(lacks) = lacks_remote_control {
-                        if now.lacks_remote_control && !lacks {
+                    if let Some(on) = remote {
+                        if now.lacks_remote_control && on {
                             now.said = None;
                         }
-                        now.lacks_remote_control = lacks;
+                        now.lacks_remote_control = !on;
                     }
                 }) {
                     wake();
@@ -470,12 +473,22 @@ impl FirstRun {
             }
             Act::Key(false) => {
                 self.no_key = true;
+                self.at = 0;
+                self.on = None;
                 lock(&self.local).said = None;
             }
             Act::RemoteControl(false) => {
                 self.no_remote_control = true;
+                self.at = 0;
+                self.on = None;
                 let mut local = lock(&self.local);
+                local.looks += 1;
+                local.no_remote_control = true;
                 local.added_key = false;
+                local.enabled_remote_control = false;
+                if local.running == Some(Act::RemoteControl(true)) {
+                    local.running = None;
+                }
                 local.said = None;
             }
             act => self.start(Some(act)),
@@ -574,7 +587,7 @@ impl FirstRun {
                 ]);
             }
             Next::RemoteControlEnabled if cx.focused => {
-                page.words(Tone::Text, "Vapor can switch groups in Rex.");
+                page.words(Tone::Text, "Vapor can switch to sessions you open in Rex.");
             }
             Next::Added | Next::RemoteControlEnabled | Next::Nothing => {}
         }
@@ -881,15 +894,9 @@ impl Part for FirstRun {
             From::Above => 0,
             From::Below => usize::MAX,
         };
-        // Whoever comes back may have signed in, installed something, or enabled Remote Control.
-        let (not_ready, needs_remote_control) = {
-            let local = lock(&self.local);
-            (
-                local.here.as_ref().is_some_and(|here| !here.is_ready()),
-                local.lacks_remote_control && !self.no_remote_control,
-            )
-        };
-        if not_ready || needs_remote_control {
+        // Whoever comes back may have signed in or installed something meanwhile.
+        let here = lock(&self.local).here.clone();
+        if here.is_some_and(|here| !here.is_ready()) {
             self.start(None);
         }
     }
@@ -961,6 +968,7 @@ impl Part for FirstRun {
     fn restore(&mut self, saved: serde_json::Value) {
         self.no_key = saved["no_key"] == true;
         self.no_remote_control = saved["no_remote_control"] == true;
+        lock(&self.local).no_remote_control = self.no_remote_control;
     }
 }
 

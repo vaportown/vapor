@@ -324,8 +324,10 @@ impl Computer for ThisComputer {
         crate::rex::settings::add_key()
     }
 
-    fn lacks_remote_control(&self) -> bool {
-        crate::rex::is_inside_rex() && crate::rex::settings::remote_control_off()
+    fn remote_control(&self) -> Option<bool> {
+        crate::rex::is_inside_rex()
+            .then(crate::rex::settings::check_remote_control)
+            .flatten()
     }
 }
 
@@ -607,19 +609,20 @@ mod tests {
     fn outside_rex_remote_control_is_not_checked() {
         alone(|home| async move {
             fs::write(home.0.join("no-remote-control"), "").unwrap();
-            assert!(!computer(&home).lacks_remote_control());
+            assert_eq!(computer(&home).remote_control(), None);
         });
     }
 
     #[test]
-    fn a_screen_in_rex_detects_when_remote_control_is_off() {
+    fn a_screen_in_rex_detects_remote_control_states() {
         alone_in_rex(|home| async move {
             let computer = computer(&home);
-            assert!(!computer.lacks_remote_control());
+            assert_eq!(computer.remote_control(), Some(true));
             fs::write(home.0.join("no-remote-control"), "").unwrap();
-            assert!(computer.lacks_remote_control());
+            assert_eq!(computer.remote_control(), Some(false));
             fs::remove_file(home.0.join("no-remote-control")).unwrap();
-            assert!(!computer.lacks_remote_control());
+            fs::write(home.0.join("silent-remote-control"), "").unwrap();
+            assert_eq!(computer.remote_control(), None);
         });
     }
 

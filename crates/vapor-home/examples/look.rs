@@ -48,7 +48,7 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--state busy|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|used-up|instead]
-     [--state first-run|sign-in|no-rex|defaults|key]
+     [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
@@ -499,7 +499,10 @@ impl Shot {
         };
         Here {
             rex,
-            startup: if matches!(self.state.as_str(), "defaults" | "update" | "key") {
+            startup: if matches!(
+                self.state.as_str(),
+                "defaults" | "update" | "key" | "remote-control"
+            ) {
                 Startup::Automatic
             } else {
                 Startup::Install
@@ -538,7 +541,7 @@ impl Shot {
             "used-up" => (full(None), ""),
             "instead" => (full(Some(Family::Astra)), ""),
             "careful" => (sample::careful(), ""),
-            "quiet" | "key" => (sample::quiet(), ""),
+            "quiet" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "defaults" => (sample::defaults(), ""),
             "update" => {
