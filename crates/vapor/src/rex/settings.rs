@@ -28,6 +28,11 @@ pub(crate) fn remote_control(rex: &Path) -> Option<bool> {
     answer["remote_control"].as_bool()
 }
 
+/// Whether Rex's app on this computer explicitly refused a request because Remote Control is off.
+pub(crate) fn remote_control_off() -> bool {
+    find_rex_binary().is_some_and(|rex| remote_control(&rex) == Some(false))
+}
+
 /// `vapor rex key`: the lines go to standard output, so that a person can append them to the
 /// file.
 pub(crate) fn print_key() -> Result<(), String> {

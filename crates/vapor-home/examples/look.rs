@@ -562,6 +562,7 @@ impl Shot {
             home.rex = here.rex;
             let setup = match self.state.as_str() {
                 "key" => FirstRun::without_key(here),
+                "remote-control" => FirstRun::without_remote_control(here),
                 _ => FirstRun::showing(here),
             };
             parts[Which::Setup as usize] = Box::new(setup);
