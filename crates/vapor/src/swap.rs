@@ -9446,10 +9446,35 @@ impl SessionFolders {
     /// The same for a session that the person started in the folder of `first`.
     fn since(self, first: &Self) -> Self {
         if self.same_folder(first) {
-            return self;
+            let mut out = self;
+            for folder in &first.folders {
+                if !out.folders.contains(folder) {
+                    out.folders.push(folder.clone());
+                }
+            }
+            for root in &first.roots {
+                if !out.roots.contains(root) {
+                    out.roots.push(root.clone());
+                }
+            }
+            out.other_roots.retain(|root| {
+                !out.roots
+                    .iter()
+                    .any(|known| Path::new(known) == Path::new(root))
+            });
+            return out;
         }
         let around = self.roots.into_iter().chain(self.other_roots);
-        let (roots, other_roots) = around.partition(|root| first.has_root(root));
+        let (mut roots, other_roots): (Vec<_>, Vec<_>) =
+            around.partition(|root| first.has_root(root));
+        // Carry every spelling (such as a symlink path) that `first` knew for each matched
+        // root, without pulling in unrelated roots from `first`.
+        let matched = roots.clone();
+        for known in &first.roots {
+            if matched.iter().any(|root| same_directory(known, root)) && !roots.contains(known) {
+                roots.push(known.clone());
+            }
+        }
         Self {
             folders: self.folders,
             roots,
@@ -9457,6 +9482,14 @@ impl SessionFolders {
             moved: true,
         }
     }
+}
+
+fn same_directory(a: &str, b: &str) -> bool {
+    Path::new(a) == Path::new(b)
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(left, right)| left == right)
 }
 
 /// What a launch question may name when a session that the person started in `first` (or in a
@@ -9473,29 +9506,11 @@ fn session_folders_for(
     home: Option<&Path>,
 ) -> SessionFolders {
     let mut origin = session_folders_in(first, home);
-    let mission = mission_folder.map(|folder| session_folders_in(folder, home));
-    if let Some(mission) = &mission {
-        origin.allow_roots_from(mission);
+    if let Some(folder) = mission_folder {
+        let mission = session_folders_in(folder, home);
+        origin.allow_roots_from(&mission);
     }
-    let current = session_folders_in(cwd, home);
-    if current.same_folder(&origin) {
-        let mut current = current;
-        if let Some(mission) = &mission {
-            current.allow_roots_from(mission);
-        }
-        return current;
-    }
-    let mut moved = current.since(&origin);
-    if let Some(mission) = &mission
-        && moved.roots.iter().any(|root| mission.has_root(root))
-    {
-        for root in &mission.roots {
-            if !moved.roots.contains(root) {
-                moved.roots.push(root.clone());
-            }
-        }
-    }
-    moved
+    session_folders_in(cwd, home).since(&origin)
 }
 
 /// The session's folder, and the repositories it belongs to. In a subfolder and in a
@@ -9512,18 +9527,21 @@ fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
     let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.into()));
     // The home folder, anything above it, and the filesystem root.
     let too_wide = |root: &Path| {
+        let real = std::fs::canonicalize(root).ok();
         root.parent().is_none()
+            || real.as_deref().is_some_and(|real| real.parent().is_none())
             || home.as_deref().is_some_and(|home| {
-                home.starts_with(root)
-                    || std::fs::canonicalize(root).is_ok_and(|real| home.starts_with(real))
+                home.starts_with(root) || real.as_deref().is_some_and(|real| home.starts_with(real))
             })
     };
     let given = PathBuf::from(cwd);
+    let normalized: PathBuf = given.components().collect();
     let resolved = std::fs::canonicalize(&given).ok();
     let mut own = SessionFolders {
         folders: vec![cwd.to_string()],
         ..SessionFolders::default()
     };
+    add(&mut own.folders, &normalized);
     if let Some(resolved) = &resolved {
         add(&mut own.folders, resolved);
     }
@@ -9531,12 +9549,28 @@ fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
     if !too_wide(&given) {
         own.roots.clone_from(&own.folders);
     }
+    // Only keep repository roots that actually contain the resolved directory, so a symlink
+    // inside a repository pointing out to an unrelated directory cannot borrow the
+    // repository's trust.
+    let real_roots: Option<Vec<PathBuf>> = resolved.as_deref().map(|real| {
+        vapor_providers::folder_trust::repository_roots(real)
+            .into_iter()
+            .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
+            .collect()
+    });
     for base in std::iter::once(&given).chain(&resolved) {
         for root in vapor_providers::folder_trust::repository_roots(base) {
             if too_wide(&root) {
                 continue;
             }
-            for root in std::iter::once(root.clone()).chain(std::fs::canonicalize(&root)) {
+            let canonical = std::fs::canonicalize(&root).ok();
+            if let Some(real_roots) = &real_roots {
+                let target = canonical.as_ref().unwrap_or(&root);
+                if !real_roots.iter().any(|known| known == target) {
+                    continue;
+                }
+            }
+            for root in std::iter::once(root).chain(canonical) {
                 if !own.folders.iter().any(|folder| Path::new(folder) == root) {
                     add(&mut own.other_roots, &root);
                 }
@@ -13665,43 +13699,141 @@ mod tests {
             ),
         ];
         for (client, places, mission_folder, root, said, expected) in cases {
-            let found =
-                answers_for_with_mission(false, *client, *places, *mission_folder, *root, said);
-            if found.0 != *expected {
-                wrong.push((
-                    *client,
-                    *places,
-                    *mission_folder,
-                    *root,
-                    said.clone(),
-                    found,
-                ));
+            for moves in [false, true] {
+                let found =
+                    answers_for_with_mission(moves, *client, *places, *mission_folder, *root, said);
+                if found.0 != *expected {
+                    wrong.push((
+                        *client,
+                        *places,
+                        *mission_folder,
+                        *root,
+                        said.clone(),
+                        found,
+                    ));
+                }
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-
-        // A symlinked mission folder still authorizes the canonical repo root and catches
-        // an `untrusted` entry saved under the symlink spelling.
-        let link = top.join("repo-link");
-        vapor_os::update::symlink(&repo, &link).unwrap();
-        let allowed =
-            answers_for_with_mission(false, Codex, [&tree, &tree], Some(&link), Some(&repo), &[]);
-        assert!(
-            allowed.0,
-            "symlinked mission folder should answer: {allowed:?}"
-        );
-        let declined = answers_for_with_mission(
-            false,
+        // On rotation from Claude to Codex, a Codex `untrusted` beats a Claude `trusted`.
+        let rotated_declined = answers_for_with_mission(
+            true,
             Codex,
             [&tree, &tree],
-            Some(&link),
             Some(&repo),
-            &[(Codex, link.as_path(), no)],
+            Some(&repo),
+            &[(Claude, repo.as_path(), yes), (Codex, repo.as_path(), no)],
         );
         assert!(
-            !declined.0,
-            "untrusted under symlink spelling must wait: {declined:?}"
+            !rotated_declined.0,
+            "Codex untrusted must beat Claude trusted on rotation: {rotated_declined:?}"
         );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // A symlinked mission folder (with or without trailing slash) authorizes the canonical
+        // repo root, and catches an `untrusted` entry saved under the symlink spelling on both
+        // launch and rotation.
+        let link = top.join("repo-link");
+        let link_slashed = PathBuf::from(format!("{}/", text(&link)));
+        vapor_os::update::symlink(&repo, &link).unwrap();
+        let tree_link = top.join("tree-link");
+        vapor_os::update::symlink(&tree, &tree_link).unwrap();
+        for moves in [false, true] {
+            for mission_path in [&link, &link_slashed] {
+                let allowed = answers_for_with_mission(
+                    moves,
+                    Codex,
+                    [&tree, &tree],
+                    Some(mission_path),
+                    Some(&repo),
+                    &[],
+                );
+                assert!(
+                    allowed.0,
+                    "symlinked mission folder ({mission_path:?}, moves={moves}) should answer: \
+                     {allowed:?}"
+                );
+                let declined = answers_for_with_mission(
+                    moves,
+                    Codex,
+                    [&tree, &tree],
+                    Some(mission_path),
+                    Some(&repo),
+                    &[(Claude, repo.as_path(), yes), (Codex, link.as_path(), no)],
+                );
+                assert!(
+                    !declined.0,
+                    "untrusted under symlink spelling ({mission_path:?}, moves={moves}) must \
+                     wait: {declined:?}"
+                );
+            }
+            // Moved or canonicalized sessions preserve `origin`'s symlink spellings for Codex
+            // `untrusted` checks.
+            for (places, mission, root, declined_key, label) in [
+                (
+                    [link.as_path(), tree.as_path()],
+                    None,
+                    Some(repo.as_path()),
+                    link.as_path(),
+                    "moved symlinked repo to worktree",
+                ),
+                (
+                    [link.as_path(), below.as_path()],
+                    None,
+                    Some(repo.as_path()),
+                    link.as_path(),
+                    "moved symlinked repo to subfolder",
+                ),
+                (
+                    [link.as_path(), repo.as_path()],
+                    None,
+                    Some(repo.as_path()),
+                    link.as_path(),
+                    "canonicalized same folder on rotation",
+                ),
+                (
+                    [tree_link.as_path(), tree_below.as_path()],
+                    Some(repo.as_path()),
+                    Some(repo.as_path()),
+                    tree_link.as_path(),
+                    "moved symlinked mission worktree to subfolder",
+                ),
+            ] {
+                let declined = answers_for_with_mission(
+                    moves,
+                    Codex,
+                    places,
+                    mission,
+                    root,
+                    &[(Codex, declined_key, no)],
+                );
+                assert!(
+                    !declined.0,
+                    "{label} (moves={moves}) must honor Codex untrusted: {declined:?}"
+                );
+            }
+        }
+
+        // A symlink inside a repository pointing out to an unrelated non-git directory (or
+        // HOME) cannot borrow the repository's trust.
+        let escape = repo.join("escape");
+        vapor_os::update::symlink(&other, &escape).unwrap();
+        for client in [Codex, Claude, Antigravity] {
+            for moves in [false, true] {
+                let escaped = answers_for_with_mission(
+                    moves,
+                    client,
+                    [&tree, &escape],
+                    Some(&repo),
+                    None,
+                    &[],
+                );
+                assert!(
+                    !escaped.0,
+                    "symlink escape out of mission repo ({client:?}, moves={moves}) must wait: \
+                     {escaped:?}"
+                );
+            }
+        }
 
         // A home directory kept in git is never promoted into `roots` even for a mission.
         let home_repo = top.join("fake-home");
@@ -13729,6 +13861,21 @@ mod tests {
                 .iter()
                 .any(|root| Path::new(root) == home_repo),
             "home repo must never be auto-trusted: {home_folders:?}"
+        );
+        // A symlink inside a repo pointing to a non-git HOME also leaves `other_roots` empty.
+        let non_git_home = top.join("plain-home");
+        fs::create_dir_all(&non_git_home).unwrap();
+        let escape_home = repo.join("escape-home");
+        vapor_os::update::symlink(&non_git_home, &escape_home).unwrap();
+        let escaped_home = session_folders_for(
+            &text(&tree),
+            &text(&escape_home),
+            Some(&text(&repo)),
+            Some(&non_git_home),
+        );
+        assert!(
+            escaped_home.roots.is_empty() && escaped_home.other_roots.is_empty(),
+            "symlink escape to HOME must have no authorized roots: {escaped_home:?}"
         );
 
         let _ = fs::remove_dir_all(&top);

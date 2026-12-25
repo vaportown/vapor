@@ -2192,16 +2192,9 @@ async fn run_provider(
         && let Some(task) = tasks
             .iter()
             .find(|task| task.session_id.as_ref() == Some(&item.session))
+        && vapor_proto::dispatch::Started::is_kept_up(task)
     {
-        if matches!(
-            vapor_proto::missions::mission_of(task),
-            Some((_, Role::Worker))
-        ) {
-            config.mission_folder = vapor_proto::missions::mission_folder(task).map(str::to_owned);
-        }
-        if vapor_proto::dispatch::Started::is_kept_up(task) {
-            config.take_choice(home, task, kept.as_mut().map(|kept| &mut kept.options));
-        }
+        config.take_choice(home, task, kept.as_mut().map(|kept| &mut kept.options));
     }
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
