@@ -30,9 +30,16 @@ fn first(home: Home) -> Saved {
 /// A key, up to the bytes for the terminal, with 500 sessions, a full field, and 50,000 files.
 /// The loop also compares what is saved before a key and after it. `[speed]` in a commit's
 /// message runs it in a release build.
+///
+/// Provisional CI budget recalibration (2026-12-25): raised from 8 ms to 12 ms after commit
+/// `67ae4913b` added `saved_parts` comparison to the timed loop. Six hosted
+/// `x86_64-unknown-linux-musl` runs on unchanged `vapor-home` measured `home_prompt_moves_ms`
+/// at 6.756, 6.889, 7.946, 8.121, 8.132, and 8.534 ms across GitHub runner CPU SKUs (3/6 failed
+/// at 8 ms; runs 51484535305, 51487653222, 51584901680, 51596733588, and 51694727464 x2).
 #[test]
 #[ignore = "measures time"]
-fn a_key_takes_under_eight_milliseconds() {
+fn a_key_takes_under_twelve_milliseconds() {
+    const LIMIT_MS: u64 = 12;
     const ROW: &str = "Move the retry behind the upload lock, and add a case for it. ";
     let home = crate::sample::many(500);
     let paths: Vec<_> = (0..50_000)
@@ -91,7 +98,10 @@ fn a_key_takes_under_eight_milliseconds() {
         let took = times[times.len() / 2];
         let in_ms = took.as_secs_f64() * 1_000.0;
         println!("PERF_METRIC home_prompt_{what}_ms={in_ms:.3}");
-        assert!(took < Duration::from_millis(8), "{what} took {took:?}");
+        assert!(
+            took < Duration::from_millis(LIMIT_MS),
+            "{what} took {took:?}"
+        );
     }
 }
 
