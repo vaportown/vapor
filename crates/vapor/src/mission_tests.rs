@@ -21,6 +21,105 @@ fn request(args: &[&str]) -> Request {
 }
 
 #[test]
+fn missions_create_retries_keep_the_folder_brief_and_optional_key() {
+    let cwd = std::env::current_dir().unwrap();
+    let create = |folder: &std::path::Path, key: Option<&str>| Request::Create {
+        brief: "Watch the tests.".into(),
+        folder: folder.to_str().unwrap().into(),
+        key: key.map(Into::into),
+    };
+    let args = ["create", "Watch the tests."];
+    let first = request(&args);
+    assert_eq!(first, create(&cwd, None));
+    assert_eq!(request(&args), first);
+    // The daemon decides whether the folder exists.
+    let relative = "example project";
+    let folder = cwd.join(relative);
+    let key = "Docs.2_a-b";
+    assert_eq!(
+        plan(
+            &["create", "-", "--folder", relative, "--key", key, "--json"],
+            "Watch the tests."
+        ),
+        Ok(Plan::Send {
+            request: create(&folder, Some(key)),
+            json: true,
+        })
+    );
+    let path = folder.to_str().unwrap();
+    assert_eq!(
+        request(&["create", "--folder", path, "Watch the tests.", "--key", key]),
+        create(&folder, Some(key))
+    );
+    assert!(plan(&["create", "x", "--key", &"a".repeat(128)], "").is_ok());
+    let stdin = plan(&["create", "-"], "One line.\nAnother.\n");
+    assert!(matches!(stdin, Ok(Plan::Send {
+        request: Request::Create { brief, key: None, .. }, json: false
+    }) if brief == "One line.\nAnother.\n"));
+    let args = ["create".into(), "-".into()];
+    assert_eq!(
+        parse(&args, NOW, || Err("Read interrupted.".into())),
+        Err("Read interrupted.".into())
+    );
+}
+
+#[test]
+fn create_rejects_legacy_syntax_and_bad_options_before_reading_stdin() {
+    for args in [
+        &["create"][..],
+        &["create", " "],
+        &["create", "old-id", "Write notes."],
+        &["create", "old-id", "-"],
+        &["create", "--json-stdin"],
+        &["create", "-", "--brief-stdin"],
+        &["create", "x", "--daily-fuel", "10"],
+        &["create", "-", "--key"],
+        &["create", "-", "--key", "a", "--key", "b"],
+        &["create", "-", "--key", "--json"],
+        &["create", "-", "--key", "--json-stdin"],
+        &["create", "-", "--folder"],
+        &["create", "-", "--folder", "--key", "x"],
+        &["create", "-", "--folder", "--json"],
+        &["create", "-", "--folder", ""],
+        &["create", "-", "--folder", ".", "--folder", "."],
+        &["create", "-", "--json", "--json"],
+    ] {
+        let args = args.iter().map(|s| (*s).into()).collect::<Vec<_>>();
+        assert!(
+            parse(&args, NOW, || panic!("unexpected read")).is_err(),
+            "{args:?}"
+        );
+    }
+    for key in ["", "bad key", "a/b", "café", &"x".repeat(129)] {
+        assert!(plan(&["create", "x", "--key", key], "").is_err(), "{key}");
+    }
+    for stdin in [" \n", r#"{"title":"Legacy"}"#] {
+        assert!(plan(&["create", "-"], stdin).is_err());
+    }
+    assert!(plan(&["create", r#"{"title":"Legacy"}"#], "").is_err());
+}
+
+#[test]
+fn create_points_to_the_command_and_reports_an_older_daemon() {
+    assert!(HELP.contains("vapor mission create"));
+    for old in ["setup", "start"] {
+        assert!(
+            plan(&[old], "")
+                .unwrap_err()
+                .contains("vapor mission create")
+        );
+    }
+    let list = Request::List { all: false };
+    let empty = Reply::Missions { missions: vec![] };
+    assert!(words(&list, &empty, NOW, 0).contains("vapor mission create"));
+    let create = request(&["create", "Write notes."]);
+    let message = answer(&create, 422, b"unknown variant").unwrap_err();
+    assert!(message.contains("vapor mission list"));
+    assert!(message.contains("vapor mission create"));
+    assert!(!answer(&list, 422, b"").unwrap_err().contains("restart"));
+}
+
+#[test]
 fn each_command_asks_for_one_thing() {
     assert_eq!(request(&[]), Request::List { all: false });
     assert_eq!(request(&["list", "--all"]), Request::List { all: true });
@@ -169,7 +268,6 @@ fn each_command_from_before_names_what_replaces_it() {
     for old in [
         "setup",
         "chat",
-        "create",
         "passes",
         "migrate",
         "wake",
@@ -332,6 +430,15 @@ Log
     };
     let row = "m-0a1b2c3d  Ship 0.8  1 worker, check in 20m";
     assert_eq!(list(shown.clone()), row);
+    let create = request(&["create", "Ship the new version."]);
+    let reply = Reply::Mission {
+        mission: Box::new(shown.clone()),
+    };
+    assert_eq!(words(&create, &reply, NOW, 0), row);
+    assert_eq!(
+        json_reply(&reply).unwrap(),
+        serde_json::to_string_pretty(&shown).unwrap()
+    );
     // No login has room, or the mission is at its limit.
     let until = Some(NOW + 30 * 3_600);
     let waits = Shown {

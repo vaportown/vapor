@@ -16,7 +16,7 @@ use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown,
+    Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown, check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
@@ -24,8 +24,9 @@ const HELP: &str = "\
 Keep a piece of work going until it is done.
 
 A mission has a brief, a log, a chat, and workers. Vapor starts the workers and checks on the
-mission until its brief is met. To start one, run vapor and choose Mission beside the prompt.
+mission until its brief is met.
 
+  vapor mission create \"BRIEF\" [--folder PATH] [--key KEY] [--json]
   vapor mission list [--all] [--json]          --all adds archived missions
   vapor mission show [MISSION] [--log N] [--json]
 
@@ -39,6 +40,12 @@ mission until its brief is met. To start one, run vapor and choose Mission besid
                      [--workers N] [--models opus,sol | --models all]
                      [--limit 500 | --limit off]
   vapor mission pause|resume|archive|reopen [MISSION]
+
+You or an agent in a regular Vapor session can start a mission. A mission's own chat and
+workers cannot start another one. Work can continue after the session ends.
+The mission starts in the current folder unless you set --folder. Repeating the same brief
+and folder in the same session returns the same mission. Change --key to start another one.
+Use 1 to 128 ASCII letters, digits, dots, hyphens, or underscores for the key.
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
@@ -127,6 +134,32 @@ fn parse(
     };
     let mut json = false;
     let request = match verb {
+        "create" => {
+            let args = Args::read(rest, &["--json"], &["--folder", "--key"])?;
+            // Reject the former two-argument form so the ID cannot become part of the brief.
+            if args.words.len() != 1 {
+                return Err(
+                    "Pass one brief to vapor mission create \"BRIEF\". Use - for standard input."
+                        .into(),
+                );
+            }
+            let key = args.get("--key");
+            if let Some(key) = key {
+                if key.starts_with("--") {
+                    return Err("Write a value after --key.".into());
+                }
+                check_start_key(key)?;
+            }
+            let folder = start_folder(args.get("--folder"))?;
+            let brief = text(&args.words, "the mission brief")?;
+            check_brief(&brief)?;
+            json = args.has("--json");
+            Request::Create {
+                brief,
+                folder,
+                key: key.map(Into::into),
+            }
+        }
         "list" => {
             let args = Args::read(rest, &["--all", "--json"], &[])?;
             if !args.words.is_empty() {
@@ -204,6 +237,20 @@ fn parse(
     Ok(Plan::Send { request, json })
 }
 
+fn start_folder(folder: Option<&str>) -> Result<String, String> {
+    let path = match folder {
+        Some(path) if path.trim().is_empty() || path.starts_with("--") => {
+            return Err("Write a path after --folder.".into());
+        }
+        Some(path) => std::path::absolute(path),
+        None => std::env::current_dir(),
+    };
+    path.map_err(|e| format!("Could not resolve the mission folder. {e}."))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Choose a mission folder with a UTF-8 path.".into())
+}
+
 fn worker(
     args: &[String],
     text: impl Fn(&[&str], &str) -> Result<String, String>,
@@ -234,15 +281,20 @@ fn worker(
     }
 }
 
+fn check_brief(text: &str) -> Result<(), String> {
+    // Older versions took a brief as JSON. As text, it would replace the brief with braces.
+    if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).is_ok() {
+        return Err("Write the brief as text, not as JSON.".into());
+    }
+    Ok(())
+}
+
 fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, String> {
     if args.options.is_empty() {
         return Err("Say what to change. See vapor mission --help.".into());
     }
-    // Older versions took a brief as JSON. As text, it would replace the brief with braces.
-    if let Some(text) = &brief
-        && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).is_ok()
-    {
-        return Err("Write the brief as text, not as JSON.".into());
+    if let Some(text) = &brief {
+        check_brief(text)?;
     }
     let next = args.get("--next").map(|text| {
         parse_rfc3339_to_unix_secs(text)
@@ -312,9 +364,7 @@ fn effort(name: &str) -> Result<Effort, String> {
 /// What to run in place of a command from before 0.8. These lines go one release later.
 fn instead(old: &str) -> Option<&'static str> {
     Some(match old {
-        "create" | "setup" | "start" => {
-            "To start a mission, run vapor and choose Mission beside the prompt."
-        }
+        "setup" | "start" => "Run vapor mission create \"BRIEF\".",
         "chat" | "prompt" => "Every mission has a chat. Run vapor, and open the mission.",
         "end" => "Run vapor mission archive.",
         "passes" => "Run vapor mission show.",
@@ -365,12 +415,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     };
     let reply = send(&request).await?;
     let text = if json {
-        match &reply {
-            Reply::Missions { missions } => serde_json::to_string_pretty(missions),
-            Reply::Mission { mission } => serde_json::to_string_pretty(mission),
-            reply => serde_json::to_string_pretty(reply),
-        }
-        .map_err(|e| e.to_string())?
+        json_reply(&reply)?
     } else {
         let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
         words(&request, &reply, now, offset)
@@ -379,15 +424,31 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn json_reply(reply: &Reply) -> Result<String, String> {
+    match reply {
+        Reply::Missions { missions } => serde_json::to_string_pretty(missions),
+        Reply::Mission { mission } => serde_json::to_string_pretty(mission),
+        reply => serde_json::to_string_pretty(reply),
+    }
+    .map_err(|e| e.to_string())
+}
+
 async fn send(request: &Request) -> Result<Reply, String> {
     let client = VaporClient::from_env()?;
     let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
     let wait = Duration::from_secs(20);
     let (status, reply) = crate::shared::send(&client, "POST", ROUTE, Some(&body), wait).await?;
+    answer(request, status, &reply)
+}
+
+fn answer(request: &Request, status: u16, reply: &[u8]) -> Result<Reply, String> {
+    if matches!(status, 404 | 422) && matches!(request, Request::Create { .. }) {
+        return Err("The daemon did not accept mission creation. Check vapor mission list before retrying. The CLI and daemon must both support vapor mission create.".into());
+    }
     if status == 404 {
         return Err("The running daemon is from another version. Run vapor daemon restart.".into());
     }
-    let reply = crate::shared::answer(status, &reply)?;
+    let reply = crate::shared::answer(status, reply)?;
     match serde_json::from_str(&reply) {
         Ok(Reply::Refused { say }) => Err(say),
         Ok(reply) => Ok(reply),
@@ -400,8 +461,7 @@ async fn send(request: &Request) -> Result<Reply, String> {
 fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
     match (request, reply) {
         (_, Reply::Missions { missions }) if missions.is_empty() => {
-            "There are no missions. To start one, run vapor and choose Mission beside the prompt."
-                .into()
+            "There are no missions. Run vapor mission create \"BRIEF\" to start one.".into()
         }
         (_, Reply::Missions { missions }) => {
             let widest = missions.iter().map(|m| m.mission.title.chars().count());
@@ -412,6 +472,11 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
                 format!("{:<10}  {title:<widest$}  {state}", m.mission.id)
             };
             missions.iter().map(row).collect::<Vec<_>>().join("\n")
+        }
+        (Request::Create { .. }, Reply::Mission { mission }) => {
+            let title = vapor_home::view::cut(&mission.mission.title, 48);
+            let state = state(mission, now, offset);
+            format!("{}  {title}  {state}", mission.mission.id)
         }
         (Request::Show { .. }, Reply::Mission { mission }) => show(mission, now, offset),
         (_, Reply::Mission { mission }) => {

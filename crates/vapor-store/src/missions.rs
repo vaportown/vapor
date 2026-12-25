@@ -323,6 +323,20 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
     find(conn, id)?.ok_or_else(|| format!("There is no mission {id}."))
 }
 
+fn start_key(key: &str) -> String {
+    format!("start/{key}")
+}
+
+fn started_by(conn: &SqliteConn, request_id: &str) -> Result<Option<MissionRecord>, String> {
+    conn.query_cached(
+        "SELECT mission_id FROM mission_log WHERE request_id=?1 AND kind='brief'",
+        &[request_id.into()],
+    )?
+    .first()
+    .map(|row| get(conn, row.text(0)))
+    .transpose()
+}
+
 /// Questions and messages must still work when the schedule or read position is unreadable.
 fn stored_status(conn: &SqliteConn, id: &str) -> Result<Option<String>, String> {
     let rows = conn.query_cached("SELECT status FROM missions WHERE id=?1", &[id.into()])?;
@@ -749,6 +763,11 @@ impl VaporStore {
         guard.conn.with_tx(work)
     }
 
+    /// Looks up a start by its original key, even if the folder has since moved.
+    pub fn mission_started_by(&self, key: &str) -> Result<Option<MissionRecord>, String> {
+        self.read_missions(|conn| started_by(conn, &start_key(key)))
+    }
+
     /// Starts a mission, or returns the one that this key started before. The flag says
     /// whether it is new.
     pub fn create_mission(
@@ -759,16 +778,10 @@ impl VaporStore {
         check_title(&new.title)?;
         check_brief(&new.brief)?;
         check_folder(&new.folder)?;
-        let key = format!("start/{}", new.key);
+        let key = start_key(&new.key);
         self.write_missions(|conn| {
-            if let Some(row) = conn
-                .query_cached(
-                    "SELECT mission_id FROM mission_log WHERE request_id=?1 AND kind='brief'",
-                    &[key.as_str().into()],
-                )?
-                .first()
-            {
-                return Ok((get(conn, row.text(0))?, false));
+            if let Some(mission) = started_by(conn, &key)? {
+                return Ok((mission, false));
             }
             let id = conn
                 .query_cached(

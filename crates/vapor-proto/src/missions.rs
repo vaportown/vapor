@@ -121,11 +121,13 @@ pub fn short_name<'a>(mission: &str, session: &'a str) -> Option<&'a str> {
 }
 
 /// Who wrote a log entry. Stored and sent as `person`, `manager`, `vapor`, `chat`, `worker`,
-/// or `mission:ID`. `Entry::session` says which session a chat or worker was.
+/// `agent:ID`, or `mission:ID`. `Entry::session` says which session a chat or worker was.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum Author {
     Person,
+    /// The ordinary session that started a mission.
+    Agent(String),
     Manager,
     /// Vapor's own program, without a model.
     Vapor,
@@ -139,6 +141,7 @@ impl From<Author> for String {
     fn from(author: Author) -> Self {
         match author {
             Author::Person => "person".into(),
+            Author::Agent(id) => format!("agent:{id}"),
             Author::Manager => "manager".into(),
             Author::Vapor => "vapor".into(),
             Author::Chat => "chat".into(),
@@ -158,8 +161,9 @@ impl TryFrom<String> for Author {
             "vapor" => Self::Vapor,
             "chat" => Self::Chat,
             "worker" => Self::Worker,
-            other => match other.strip_prefix("mission:") {
-                Some(id) if !id.is_empty() => Self::Mission(id.into()),
+            other => match other.split_once(':') {
+                Some(("agent", id)) if !id.is_empty() => Self::Agent(id.into()),
+                Some(("mission", id)) if !id.is_empty() => Self::Mission(id.into()),
                 _ => return Err(format!("unknown author {other:?}")),
             },
         })
@@ -362,11 +366,30 @@ pub struct Edit {
 /// Where `vapor mission` sends a [`Request`].
 pub const ROUTE: &str = "/v1/mission";
 
+/// Distinguish intentional repeats of the same brief in the same folder.
+pub fn check_start_key(key: &str) -> Result<(), String> {
+    if (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        Ok(())
+    } else {
+        Err("Use 1 to 128 letters (A–Z or a–z), digits, dots, underscores, or hyphens for the mission key.".into())
+    }
+}
+
 /// What a `vapor mission` command asks for. `mission` is an ID, or a title that only one
 /// mission has. Absent, it is the mission of the session that asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Request {
+    Create {
+        brief: String,
+        folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     List {
         /// Archived missions too.
         all: bool,
