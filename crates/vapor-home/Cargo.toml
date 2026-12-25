@@ -1,0 +1,29 @@
+[package]
+name = "vapor-home"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+vapor-proto.workspace = true
+vapor-core.workspace = true
+vapor-os = { workspace = true, features = ["terminal"] }
+base64.workspace = true
+# Pictures travel to the terminal as PNG.
+png = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+# Splits $VISUAL and $EDITOR the way a shell does.
+shell-words = "1"
+# The private folder for the file that the editor opens.
+tempfile = "3"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+portable-pty.workspace = true
+proptest.workspace = true
+# Reads what a real terminal would show.
+vapor-vt.workspace = true

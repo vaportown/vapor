@@ -16,6 +16,12 @@ use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
+mod branches;
+mod inbox;
+pub use branches::{Place, copied_for_login, goes_on, which_one};
+pub(crate) use inbox::{Inbox, arrived};
+pub use inbox::{WAITED, Waiting};
+
 const MAX_RECENT_TURNS: usize = 20;
 
 /// Provider adapter for Anthropic's Claude Code CLI.
@@ -28,20 +34,48 @@ impl ClaudeAdapter {
     }
 }
 
-/// Converts a working directory path into Claude Code's `projects/<cwd-slug>` directory name.
-///
-/// Matches Claude Code's path sanitization: ASCII alphanumerics and `-` are preserved,
-/// and all other characters (such as `/`, `_`, `.`, and spaces) become `-`.
+/// The name of a folder's own place in Claude Code's `projects/`: its path, with `-` for
+/// everything except ASCII letters, digits, and `-` itself.
 pub fn slug_for_cwd(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
+    const LONGEST: usize = 200;
+    let mut name = String::with_capacity(cwd.len());
+    for c in cwd.chars() {
+        match c {
+            c if joins(c) => {
+                name.pop();
+                name.push('-');
             }
-        })
-        .collect()
+            c if c.is_ascii_alphanumeric() => name.push(c),
+            // An emoji counts as two characters there.
+            c => name.extend(std::iter::repeat_n('-', c.len_utf16())),
+        }
+    }
+    // Such a name can stand for the path, and then it stays as it is.
+    if name.len() > LONGEST && cwd.contains('/') {
+        // The end of a long name is a number made from the whole path, with 36 digits.
+        let number = cwd.encode_utf16().fold(0_i32, |number, unit| {
+            number.wrapping_mul(31).wrapping_add(unit.into())
+        });
+        let mut rest = number.unsigned_abs();
+        let mut end = Vec::new();
+        while rest > 0 {
+            end.extend(char::from_digit(rest % 36, 36));
+            rest /= 36;
+        }
+        name.truncate(LONGEST);
+        name.push('-');
+        name.extend(end.iter().rev());
+    }
+    name
+}
+
+/// Whether Claude Code joins this character with the one before. A Mac can write an accent, or
+/// each part of a Korean syllable, as a character of its own.
+pub(crate) fn joins(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}'
+        | '\u{3099}'..='\u{309a}'
+        | '\u{1161}'..='\u{1175}'
+        | '\u{11a8}'..='\u{11c2}')
 }
 
 /// Finds the most recently modified regular `.jsonl` transcript inside
@@ -125,6 +159,25 @@ pub fn picks_model(args: &[String]) -> bool {
         .any(|a| a == "--model" || a.starts_with("--model="))
 }
 
+/// Whether a Claude command line opens a conversation that has already begun.
+pub fn opens_conversation(args: &[String]) -> bool {
+    options(args).iter().any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        matches!(
+            name,
+            "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
+        )
+    })
+}
+
+/// Whether a Claude command line answers without a screen, as a script wants it.
+pub fn prints(args: &[String]) -> bool {
+    let options = options(args).iter();
+    options
+        .map(String::as_str)
+        .any(|arg| matches!(arg, "-p" | "--print"))
+}
+
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
 /// `--resume=<id>` before `--`), with the index of the argument that holds the id. `None`
 /// for `--fork-session`, which continues under a new id, and for a resume without an id.
@@ -133,6 +186,16 @@ pub fn resumed_conversation(args: &[String]) -> Option<(usize, String)> {
         return None;
     }
     resume_source(args)
+}
+
+/// Whether a Claude command line opens the client's own list of conversations. What follows
+/// `--resume` or `-r` then is no ID, but words to look for.
+pub fn opens_its_list(args: &[String]) -> bool {
+    let options = options(args);
+    let named = |arg: &String| matches!(arg.split('=').next(), Some("--resume" | "-r"));
+    options.iter().any(named)
+        && resume_source(args).is_none()
+        && !options.iter().any(|arg| arg == "--fork-session")
 }
 
 /// The conversation a Claude command line forks (`--resume <id> --fork-session`), with the
@@ -195,6 +258,30 @@ pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
     true
 }
 
+/// Takes out what names a conversation in a Claude command line: `--resume`, `-r`,
+/// `--session-id`, each with its ID, and `--fork-session`. The options that make a worktree go
+/// too, because the conversation goes on in the one that it has.
+pub fn without_conversation(args: &mut Vec<String>) {
+    while let Some((at, _)) = resume_source(args).or_else(|| pinned_id(args)) {
+        let one_word = ["--resume=", "--session-id="]
+            .iter()
+            .any(|name| args[at].starts_with(name));
+        args.drain(if one_word { at } else { at - 1 }..=at);
+    }
+    let names = |a: &String| matches!(a.split('=').next(), Some("--worktree" | "-w" | "--tmux"));
+    while let Some(at) = options(args).iter().position(names) {
+        let next = args
+            .get(at + 1)
+            .filter(|_| matches!(&*args[at], "--worktree" | "-w"));
+        let named = next.is_some_and(|name| !name.starts_with('-'));
+        args.drain(at..=at + usize::from(named));
+    }
+    let end = options(args).len();
+    if let Some(at) = args[..end].iter().position(|a| a == "--fork-session") {
+        args.remove(at);
+    }
+}
+
 /// The conversation a `--resume <id>` names, whether or not it is forked.
 fn resume_source(args: &[String]) -> Option<(usize, String)> {
     let options = options(args);
@@ -221,11 +308,76 @@ pub fn resume_instead(args: &mut [String], id: &str) -> bool {
     true
 }
 
+/// Puts the ID of the folder's last conversation in the place of `--continue`. Claude Code
+/// would take the last one that a single login has. A command without a screen stays as it is,
+/// because it can go on with a conversation that a program began.
+pub fn name_the_last(args: &mut Vec<String>, profiles: &[PathBuf], cwd: &str) {
+    let options = options(args);
+    let has = |names: [&str; 2]| options.iter().position(|arg| names.contains(&arg.as_str()));
+    if let Some(at) = has(["-c", "--continue"])
+        && has(["-p", "--print"]).is_none()
+        && let Some(id) = last_conversation(profiles, cwd)
+    {
+        args.splice(at..=at, ["--resume".into(), id]);
+    }
+}
+
+/// The conversation in `cwd` that was written last. Like Claude Code, this passes over the
+/// ones that a program began and the ones without a message.
+fn last_conversation(profiles: &[PathBuf], cwd: &str) -> Option<String> {
+    let mut all = Vec::new();
+    for profile in profiles {
+        for id in conversation_ids(profile, cwd) {
+            let path = conversation_path(profile, cwd, &id);
+            let written = fs::symlink_metadata(&path).and_then(|meta| meta.modified());
+            all.extend(written.ok().map(|written| (written, profile, path, id)));
+        }
+    }
+    all.sort_by_key(|(written, ..)| std::cmp::Reverse(*written));
+    let last = all
+        .into_iter()
+        .find(|(_, profile, path, _)| a_person_began(profile, path));
+    last.map(|(.., id)| id)
+}
+
+fn a_person_began(profile: &Path, conversation: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        r#type: Option<String>,
+        is_sidechain: Option<bool>,
+        entrypoint: Option<String>,
+    }
+    let Ok(file) = open_profile_transcript(profile, conversation) else {
+        return false;
+    };
+    let rows = BufReader::new(file).lines().map_while(Result::ok);
+    rows.filter_map(|row| serde_json::from_str::<Row>(&row).ok())
+        .find(|row| row.r#type.as_deref() == Some("user") && row.is_sidechain != Some(true))
+        .is_some_and(|row| !row.entrypoint.is_some_and(|by| by.starts_with("sdk-")))
+}
+
+/// The folder of a Claude login: the saved one, or the one that the person's shell names.
+/// Nothing means the folder that Claude Code finds by itself.
+pub fn login_folder(account: &AccountRecord) -> Option<PathBuf> {
+    match account.config_dir.as_deref().filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => crate::claude_auth::inherited_profile(),
+    }
+}
+
 /// The email address of the account a Claude profile is signed in to, as the client keeps
-/// it: `oauthAccount.emailAddress` in `<profile>/.claude.json` for a profile named by
-/// `CLAUDE_CONFIG_DIR`, or in `~/.claude.json` for the default one (`config_dir` `None`).
-/// `None` when the file, the field or a usable address is missing.
+/// it in the profile's settings, or in `~/.claude.json` without a profile.
 pub fn signed_in_email(config_dir: Option<&Path>, home: Option<&Path>) -> Option<String> {
+    match config_dir {
+        Some(dir) => email_in(&crate::claude_auth::settings_file(dir)),
+        None => email_in(&home?.join(".claude.json")),
+    }
+}
+
+/// `oauthAccount.emailAddress` in a settings file of Claude Code. `None` when the file, the
+/// field or a usable address is missing.
+pub(crate) fn email_in(path: &Path) -> Option<String> {
     use std::io::Read;
     #[derive(serde::Deserialize)]
     struct Profile {
@@ -239,15 +391,11 @@ pub fn signed_in_email(config_dir: Option<&Path>, home: Option<&Path>) -> Option
     }
     /// `.claude.json` keeps every project's history too; more than this is not one.
     const MOST: u64 = 64 * 1024 * 1024;
-    let path = match config_dir {
-        Some(dir) => dir.join(".claude.json"),
-        None => home?.join(".claude.json"),
-    };
-    let meta = fs::metadata(&path).ok()?;
+    let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MOST {
         return None;
     }
-    let file = fs::File::open(&path).ok()?;
+    let file = fs::File::open(path).ok()?;
     let profile: Profile =
         serde_json::from_reader(std::io::BufReader::new(file.take(MOST))).ok()?;
     let email = profile.account?.email?;
@@ -339,6 +487,30 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
         .join(format!("{id}.jsonl"))
 }
 
+/// The project in which `profile` keeps conversation `id`, or the one for `cwd` when it has
+/// none. `/cd` and a worktree move the conversation to another one, and a login that had it
+/// before keeps its older copy. A project has the name that its folder's path becomes in a
+/// profile, so that name can stand for the path.
+pub fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    let found = find_conversation_anywhere(&[profile.to_owned()], id);
+    let name = found
+        .as_ref()
+        .and_then(|found| found.path.parent()?.file_name()?.to_str());
+    name.map_or_else(|| slug_for_cwd(cwd), str::to_owned)
+}
+
+/// The folder to which conversation `id` of `profile` belongs, if both are there. Claude Code
+/// finds the conversation only from that one. `cwd` is where its session worked last.
+pub fn folder_of(profile: &Path, id: &str, cwd: &str) -> Option<String> {
+    let found = find_conversation_anywhere(&[profile.to_owned()], id)?;
+    let folder = if found.path == conversation_path(profile, cwd, id) {
+        cwd.to_owned()
+    } else {
+        found.recorded_cwd().ok()??
+    };
+    Path::new(&folder).is_dir().then_some(folder)
+}
+
 /// A copy of a Claude conversation kept in one profile, found by
 /// [`find_conversation_anywhere`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,7 +532,9 @@ impl FoundConversation {
     /// Read the working directory and keep that same descriptor available for adoption.
     pub fn open_with_cwd(&self) -> std::io::Result<(fs::File, Option<String>)> {
         let file = open_profile_transcript(&self.profile, &self.path)?;
-        let cwd = cwd_from_transcript(file.try_clone()?)?;
+        let project = self.path.parent().and_then(Path::file_name);
+        let project = project.and_then(|name| name.to_str()).unwrap_or_default();
+        let cwd = cwd_from_transcript(&file, project)?;
         Ok((file, cwd))
     }
 }
@@ -406,18 +580,39 @@ pub fn find_conversation_anywhere(profiles: &[PathBuf], id: &str) -> Option<Foun
     best
 }
 
-/// The folder a Claude transcript says its session last ran in: the `cwd` of the last
-/// record that has one. Reads only the end of the file (a transcript can run to hundreds
-/// of megabytes) and only each record's `cwd` field. `None` when no record near the end
-/// names an absolute folder.
-fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    /// The tail read first, then a longer one when a long record fills the first.
-    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
+/// The folder that Claude Code files a session under: the last one named by a record, or a
+/// folder above it, that belongs to `project`. A client can work further down. When no record
+/// near the end names such a folder, the last absolute one.
+fn cwd_from_transcript(file: &fs::File, project: &str) -> std::io::Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Record {
         cwd: Option<String>,
     }
+    let folder = |line: &[u8]| {
+        let cwd = serde_json::from_slice::<Record>(line).ok()?.cwd?;
+        Path::new(&cwd).is_absolute().then_some(cwd)
+    };
+    let filed = last_in_transcript(file.try_clone()?, |line| {
+        let cwd = folder(line)?;
+        let above = Path::new(&cwd).ancestors().filter_map(Path::to_str);
+        let mut above = above.filter(|above| slug_for_cwd(above) == project);
+        above.next().map(str::to_owned)
+    })?;
+    match filed {
+        Some(cwd) => Ok(Some(cwd)),
+        None => last_in_transcript(file.try_clone()?, folder),
+    }
+}
+
+/// What `read` finds in the last record that it finds something in. Reads only the end of the
+/// file, since a transcript can run to hundreds of megabytes.
+fn last_in_transcript<T>(
+    mut file: fs::File,
+    read: impl Fn(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// The tail read first, then a longer one when a long record fills the first.
+    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
     let len = file.metadata()?.len();
     for tail in TAILS {
         let start = len.saturating_sub(tail);
@@ -433,12 +628,7 @@ fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
         } else {
             &bytes[..]
         };
-        let found = whole.split(|&b| b == b'\n').rev().find_map(|line| {
-            serde_json::from_slice::<Record>(line)
-                .ok()?
-                .cwd
-                .filter(|cwd| Path::new(cwd).is_absolute())
-        });
+        let found = whole.split(|&b| b == b'\n').rev().find_map(&read);
         if found.is_some() || start == 0 {
             return Ok(found);
         }
@@ -619,7 +809,7 @@ pub fn remove_unused_copy(
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
 /// under `target`, so `claude --resume <id>` finds it on whichever account the session
 /// leases. Never loses a transcript: a copy already under `target` that is at least as new
-/// stays as it is, and an older one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
+/// stays as it is, and another one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
 /// before the newer one replaces it.
 pub fn place_conversation(
     source: &Path,
@@ -640,43 +830,62 @@ pub fn place_conversation(
             .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
     };
     let (have, want) = (modified(&to), modified(&from));
-    let untouched = |path: PathBuf| Placement {
-        path,
+    if have.is_none() && want.is_none() {
+        return Err(format!(
+            "conversation {id} was not found at {}",
+            from.display()
+        ));
+    }
+    // A client that only opened the copy can have written to it after the last message came to
+    // the original. When one can't be read, the time decides. Logins can share their
+    // conversations through a link, and then both paths lead to the one file.
+    let last = branches::last_message;
+    let newer = |had| last(source, &from).is_some_and(|newest| had < newest);
+    let lacks = last(target, &to).is_some_and(newer);
+    if have >= want && !lacks {
+        return Ok(Placement {
+            path: to,
+            wrote: None,
+            moved_aside: None,
+            source: from,
+        });
+    }
+    replace_file(&from, &to, id, now_secs)
+}
+
+/// Copies the file `from` of conversation `id` to `to`. What was there stays beside it.
+pub(crate) fn replace_file(
+    from: &Path,
+    to: &Path,
+    id: &str,
+    now_secs: u64,
+) -> Result<Placement, String> {
+    let mut placement = Placement {
+        path: to.to_owned(),
         wrote: None,
         moved_aside: None,
-        source: from.clone(),
+        source: from.to_owned(),
     };
-    if from == to || want.is_none() {
-        return have
-            .map(|_| untouched(to))
-            .ok_or_else(|| format!("conversation {id} was not found under {}", source.display()));
+    if to.symlink_metadata().is_ok_and(|had| had.is_file()) {
+        let mut kept = to.as_os_str().to_owned();
+        kept.push(format!(".before-resume-{now_secs}"));
+        let kept = PathBuf::from(kept);
+        fs::rename(to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
+        placement.moved_aside = Some(kept);
     }
-    let mut moved_aside = None;
-    if let (Some(have), Some(want)) = (have, want) {
-        if have >= want {
-            return Ok(untouched(to));
-        }
-        let kept = to.with_file_name(format!("{id}.jsonl.before-resume-{now_secs}"));
-        fs::rename(&to, &kept).map_err(|e| format!("could not keep {}: {e}", to.display()))?;
-        moved_aside = Some(kept);
-    }
-    if let Err(err) = stage_file_atomic(&from, &to) {
+    if let Err(err) = stage_file_atomic(from, to) {
         // The older copy goes back where it was.
-        if let Some(kept) = &moved_aside {
-            let _ = put_back(kept, &to);
+        if let Some(kept) = &placement.moved_aside {
+            let _ = put_back(kept, to);
         }
         return Err(format!("could not copy conversation {id}: {err}"));
     }
-    Ok(Placement {
-        wrote: FileStamp::of(&to),
-        path: to,
-        moved_aside,
-        source: from,
-    })
+    placement.wrote = FileStamp::of(to);
+    Ok(placement)
 }
 
 /// Kind of background work a Claude client started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BackgroundWorkKind {
     Shell,
     Agent,
@@ -686,12 +895,22 @@ pub enum BackgroundWorkKind {
 
 /// Background work a Claude client started: a shell (`Bash` with `run_in_background`),
 /// an agent (`Agent`/`Task`), a `Workflow`, or a `Monitor`, by the id the client gave it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackgroundWork {
     pub kind: BackgroundWorkKind,
     pub id: String,
     pub name: Option<String>,
     pub run_id: Option<String>,
+}
+
+impl BackgroundWork {
+    /// Another agent, or a script that starts agents. Its result belongs to what was asked.
+    pub(crate) fn is_agent(&self) -> bool {
+        matches!(
+            self.kind,
+            BackgroundWorkKind::Agent | BackgroundWorkKind::Workflow
+        )
+    }
 }
 
 /// The most background work a handoff names.
@@ -823,20 +1042,65 @@ fn is_handoff_telemetry_type(ty: &str) -> bool {
     )
 }
 
+/// The row in which `completed_turn` keeps what the client holds at the end of the other rows:
+/// the work that is running, and the messages that wait.
+pub(crate) const HELD_ROW: &str = "vapor-held";
+
 #[derive(Default)]
-struct BackgroundTracker {
+pub(crate) struct BackgroundTracker {
     asked: std::collections::HashMap<String, BackgroundWorkKind>,
     started: Vec<BackgroundWork>,
     ended: std::collections::HashSet<String>,
+    /// Agents that their login refused, until the conversation gets an answer again.
+    refused: Vec<String>,
 }
 
 impl BackgroundTracker {
-    fn observe(&mut self, record: &Value) {
-        let content = &record["message"]["content"];
-        let mut texts: Vec<&str> = content.as_str().into_iter().collect();
-        if let Some(top_content) = record["content"].as_str() {
-            texts.push(top_content);
+    pub(crate) fn observe(&mut self, record: &Value) {
+        if record["type"] == HELD_ROW {
+            for job in record["jobs"].as_array().into_iter().flatten() {
+                if let Ok(work) = serde::Deserialize::deserialize(job) {
+                    self.start(work);
+                }
+            }
+            return;
         }
+        // The model that gave this answer has seen the notices before it, and decided.
+        if record["type"] == "assistant"
+            && main_record(record)
+            && record["isApiErrorMessage"] != true
+            && record["message"]["model"] != "<synthetic>"
+        {
+            self.refused.clear();
+        }
+        let (note, result) = (&record["attachment"], &record["toolUseResult"]);
+        // Some work ends without a notice of its own: the agent stopped it, or the client
+        // lists it as done after it compacted the conversation.
+        if let Some(id) = result["task_id"].as_str()
+            && !result["task_type"].is_null()
+        {
+            self.end(id);
+        }
+        // A message wakes an agent up that had ended.
+        if let Some(id) = result["resumedAgentId"].as_str() {
+            self.ended.remove(id);
+            self.start(BackgroundWork {
+                kind: BackgroundWorkKind::Agent,
+                id: id.to_owned(),
+                name: None,
+                run_id: None,
+            });
+        }
+        if let Some(id) = note["taskId"].as_str()
+            && has_ended(note["status"].as_str())
+        {
+            self.end(id);
+        }
+        let content = &record["message"]["content"];
+        let mut texts: Vec<&str> = [content, &record["content"], &note["prompt"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .collect();
         for block in content.as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("tool_use") => {
@@ -856,11 +1120,9 @@ impl BackgroundTracker {
                     }
                 }
                 Some("tool_result") => {
-                    let result = &record["toolUseResult"];
                     let Some(kind) = block["tool_use_id"]
                         .as_str()
-                        .and_then(|call| self.asked.get(call))
-                        .copied()
+                        .and_then(|call| self.asked.remove(call))
                     else {
                         continue;
                     };
@@ -883,7 +1145,7 @@ impl BackgroundTracker {
                         } else {
                             (None, None)
                         };
-                        self.started.push(BackgroundWork {
+                        self.start(BackgroundWork {
                             kind,
                             id: work_id.to_owned(),
                             name,
@@ -905,32 +1167,118 @@ impl BackgroundTracker {
                         .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
                         .map(|(value, _)| value.trim())
                 };
-                let Some(id) = field("task-id") else {
-                    continue;
-                };
-                let status_done = field("status").is_some_and(|status| {
-                    matches!(
-                        status,
-                        "completed" | "failed" | "killed" | "stopped" | "expired"
-                    )
-                });
                 let monitor_expired =
                     field("event").is_some_and(|event| event.contains("Monitor expired"));
-                if status_done || monitor_expired {
-                    self.ended.insert(id.to_owned());
+                if has_ended(field("status")) || monitor_expired {
+                    // A client that opens a conversation again names all the shells that ended
+                    // with the earlier one in a single notice.
+                    let ids = note.split("<status>").next().unwrap_or_default();
+                    let refused = field("status") == Some("failed")
+                        && field("summary").is_some_and(login_refused);
+                    for id in ids.split("<task-id>").skip(1) {
+                        let id = id.split('<').next().unwrap_or_default().trim();
+                        self.end(id);
+                        self.refused.retain(|agent| agent != id);
+                        if refused {
+                            self.refused.push(id.to_owned());
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn finish(mut self) -> Vec<BackgroundWork> {
-        let mut seen = std::collections::HashSet::new();
-        self.started
-            .retain(|work| !self.ended.contains(&work.id) && seen.insert(work.id.clone()));
-        let skip = self.started.len().saturating_sub(MAX_BACKGROUND);
-        self.started.drain(..skip);
-        self.started
+    fn start(&mut self, work: BackgroundWork) {
+        if !self.ended.contains(&work.id) && self.started.iter().all(|w| w.id != work.id) {
+            self.refused.retain(|agent| *agent != work.id);
+            self.started.push(work);
+        }
     }
+
+    // The notice of a quick end can come before the row that says the work started.
+    fn end(&mut self, id: &str) {
+        self.started.retain(|work| work.id != id);
+        self.ended.insert(id.to_owned());
+    }
+
+    pub(crate) fn has_ended(&self, id: &str) -> bool {
+        self.ended.contains(id)
+    }
+
+    /// The newest work that has not ended, oldest first.
+    pub(crate) fn running(&self) -> &[BackgroundWork] {
+        &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]
+    }
+
+    /// The newest agents that the login refused, oldest first.
+    fn refused(&self) -> &[String] {
+        &self.refused[self.refused.len().saturating_sub(MAX_BACKGROUND)..]
+    }
+
+    /// What a client of another provider is told about the work that ended with this one. It has
+    /// neither the work nor the tools to resume it. The words of a task stay in the transcript,
+    /// because a typed line counts as the person's.
+    fn note_elsewhere(&self, transcript: Option<&str>) -> Option<String> {
+        let ids = (self.running().iter().map(|work| &work.id))
+            .chain(self.refused())
+            .filter(|id| is_safe_work_token(id))
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>();
+        let read = transcript
+            .map(vapor_core::typed_input::quote_path)
+            .map(|path| format!("Find each task by its ID in {path}. "))
+            .unwrap_or_default();
+        (!ids.is_empty()).then(|| {
+            format!(
+                "Claude Code's background work ended unfinished, and this client can't resume it: {}. {read}Check what it finished, and do the rest here.",
+                ids.join(", ")
+            )
+        })
+    }
+
+    /// What the next Claude Code is told about the work that ended with this one. Claude Code
+    /// tells the model to wait with a refused agent until the reset, which the next login doesn't
+    /// need.
+    fn note(&self) -> Option<String> {
+        let refused = self
+            .refused()
+            .iter()
+            .filter(|id| is_safe_work_token(id))
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>();
+        let refused = (!refused.is_empty()).then(|| {
+            format!(
+                "The previous login refused these background agents: {}. This login accepts requests, so continue each with SendMessage, where available, instead of waiting for a reset.",
+                refused.join(", ")
+            )
+        });
+        let notes: Vec<_> = background_note(self.running())
+            .into_iter()
+            .chain(refused)
+            .collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+}
+
+/// Whether the notice of a failed agent says that its login was refused. It ends with the kind
+/// that Claude Code also gives a failed request of the conversation itself.
+fn login_refused(summary: &str) -> bool {
+    summary
+        .rsplit_once("(error type ")
+        .is_some_and(|(_, rest)| {
+            let kind = rest.split([',', ')']).next().unwrap_or_default();
+            matches!(
+                kind,
+                "rate_limit" | "authentication_failed" | "oauth_org_not_allowed"
+            )
+        })
+}
+
+fn has_ended(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("completed" | "failed" | "killed" | "stopped" | "expired")
+    )
 }
 
 /// Background shells, agents, workflows, and monitors a Claude transcript started that had
@@ -945,7 +1293,7 @@ pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
             tracker.observe(&record);
         }
     }
-    tracker.finish()
+    tracker.running().to_vec()
 }
 
 fn is_safe_work_token(token: &str) -> bool {
@@ -1003,7 +1351,7 @@ pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
     }
     if !workflows.is_empty() {
         note.push_str(&format!(
-            " Background workflows: {}. Check each workflow's script and subagent transcripts under workflows/ and subagents/workflows/ before restarting it.",
+            " Background workflows: {}. Relaunch each with its script and `resumeFromRunId`. Finished agents come from the saved results.",
             workflows.join(", ")
         ));
     }
@@ -1121,11 +1469,8 @@ pub(crate) struct AssistantMessage {
 impl AssistantMessage {
     pub fn append(&mut self, row: &Value) {
         let message = &row["message"];
-        self.blocked |= row["isApiErrorMessage"] == true
-            || message["model"] == "<synthetic>"
-            || message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+        self.blocked |=
+            row["isApiErrorMessage"] == true || message["model"] == "<synthetic>" || uses_tool(row);
         self.complete = !self.blocked && final_message(row);
         if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
             if !self.text.is_empty() {
@@ -1149,52 +1494,111 @@ impl AssistantMessage {
                 },
                 value.complete,
             );
+        } else if value.complete {
+            turns.close();
         }
     }
 }
 
+fn uses_tool(row: &Value) -> bool {
+    row["message"]["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+}
+
 struct PublicHistoryTracker {
     turns: HandoffHistory,
+    copied: bool,
     partial: AssistantMessage,
     forms: ClaudeForms,
     id: Option<String>,
+    inbox: Inbox,
 }
 
 impl PublicHistoryTracker {
     fn new(max_turns: usize) -> Self {
         Self {
             turns: HandoffHistory::new(max_turns),
+            copied: false,
             partial: AssistantMessage::default(),
             forms: ClaudeForms::default(),
             id: None,
+            inbox: Inbox::default(),
         }
     }
 
     fn observe(&mut self, val: &Value) {
-        if !main_record(val) {
+        let arrived = arrived(val).is_some();
+        if !arrived && !main_record(val) {
             return;
         }
-        if !same_answer(self.id.as_deref(), val) {
-            self.partial.flush(&mut self.turns);
-            self.id = val["message"]["id"]
-                .as_str()
-                .filter(|_| val["type"] == "assistant")
-                .map(str::to_owned);
+        let turn = parse_claude_turn(val);
+        // [limit.other-client] Claude copies earlier exchanges into a branch.
+        // Flush its parent's last answer before starting the branch's own history.
+        if turn.is_some() {
+            let copied = val["forkedFrom"]["sessionId"].is_string();
+            if self.copied && !copied {
+                self.end_message();
+                self.turns.begin_branch();
+            }
+            self.copied = copied;
+        }
+        let speaks = val["type"] == "assistant";
+        if speaks && !same_answer(self.id.as_deref(), val) {
+            self.end_message();
+            self.id = val["message"]["id"].as_str().map(str::to_owned);
+        } else if !speaks && (arrived || turn.is_some() || val["type"] == "user") {
+            // Any other row can stand between two parts of one answer.
+            self.end_message();
+        }
+        let idle = !self.turns.has_open_request();
+        for given in self.inbox.observe(val) {
+            // Where nothing was left to do, what the agent was given is its task.
+            if idle {
+                self.asked(given);
+            }
+        }
+        if arrived {
+            return;
         }
         self.turns.add_replies(self.forms.observe(val));
-        if val["type"] == "assistant" {
+        if speaks {
             self.partial.append(val);
-        } else if let Some(turn) = parse_claude_turn(val) {
+            if uses_tool(val) {
+                self.turns.ran_tool();
+            }
+        } else if let Some(turn) = turn {
             self.turns.push(turn, final_message(val));
         }
     }
 
-    fn finish(mut self) -> (HandoffHistory, bool) {
+    fn asked(&mut self, text: String) {
+        let role = "user".into();
+        self.turns.push(PublicTurn { role, text }, false);
+    }
+
+    fn end_message(&mut self) {
         self.partial.flush(&mut self.turns);
+        self.id = None;
+    }
+
+    fn finish(mut self) -> (HandoffHistory, bool) {
+        self.end_message();
+        // The next client gets what the person typed as messages of their own.
+        let unanswered = std::mem::take(&mut self.inbox).unanswered();
+        for message in unanswered.into_iter().filter(|message| !message.typed) {
+            self.asked(message.text);
+        }
         let pending = self.forms.pending();
         self.turns.add_replies(self.forms.replies.take());
         (self.turns, pending)
     }
+}
+
+/// Text attached to a tool result is tool context. Treating it as a request can hide an
+/// unresolved question or reset the retry cap.
+fn has_result(content: &Value) -> bool {
+    (content.as_array()).is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
 }
 
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
@@ -1212,7 +1616,6 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
 
 /// A legacy exchange may only say that the dialog closed. A structured
 /// question requires each answer before the next automatic review.
-// spec[impl session.rotation.at-limit]
 #[derive(Default)]
 struct ClaudeForms {
     calls: std::collections::HashMap<(Option<String>, String), Option<crate::questions::Form>>,
@@ -1355,15 +1758,13 @@ pub(crate) fn question_pending(jsonl: &str) -> bool {
     question_context(jsonl).0
 }
 
+/// What the person or Vapor asked in this row.
 pub(crate) fn request_text(row: &Value) -> Option<String> {
-    if row["type"] != "user" {
-        return None;
-    }
     let turn = parse_claude_turn(row)?;
     (turn.role == "user").then_some(turn.text)
 }
 
-fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
+pub(crate) fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
     // A worker's reply or Claude's own refusal is not the final answer.
     if !main_record(val)
@@ -1373,23 +1774,25 @@ fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     {
         return None;
     }
+    let queued = &val["attachment"];
     let role = msg
         .get("role")
         .or_else(|| val.get("type"))
         .and_then(Value::as_str)?;
-
-    if role != "user" && role != "assistant" {
-        return None;
-    }
-
-    let content = msg.get("content")?;
-    // Text attached to a tool result is tool context. Treating it as
-    // a request can hide an unresolved question or reset the retry cap.
-    if role == "user"
-        && content
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
-    {
+    let (role, content) = match role {
+        "user" | "assistant" => (role, msg.get("content")?),
+        // What the person typed while the agent worked has no other row.
+        "attachment"
+            if queued["type"] == "queued_command"
+                && queued["commandMode"] == "prompt"
+                && queued["isMeta"] != true
+                && matches!(queued["origin"]["kind"].as_str(), None | Some("human")) =>
+        {
+            ("user", &queued["prompt"])
+        }
+        _ => return None,
+    };
+    if role == "user" && has_result(content) {
         return None;
     }
     let text = extract_text_content(content)?;
@@ -1442,58 +1845,11 @@ pub(crate) fn extract_text_content(content: &Value) -> Option<String> {
 /// settings. Leaving the setting off for it put a replacement session on 2026-12-07 in
 /// front of the workflow question after a rotation, with nobody there to answer.
 fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &str) {
-    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-    let options = &argv[..end];
-    let settings = options
-        .iter()
-        .rposition(|a| a == "--settings" || a.starts_with("--settings="));
-    let profile = account
-        .config_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+    let login = login_folder(account)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
-    let mut sources = Vec::new();
-    if let Some(dir) = profile {
-        sources.push(dir.join("settings.json"));
-    }
-    for dir in Path::new(cwd).ancestors() {
-        sources.push(dir.join(".claude/settings.json"));
-        sources.push(dir.join(".claude/settings.local.json"));
-        if dir.join(".git").exists() {
-            break;
-        }
-    }
-    if sources.into_iter().any(owns_workflow_setting) {
-        return;
-    }
-    if let Some(index) = settings {
-        let (value, prefix) = if options[index] == "--settings" {
-            (index + 1, "")
-        } else {
-            (index, "--settings=")
-        };
-        let Some(raw) = options.get(value).and_then(|s| s.strip_prefix(prefix)) else {
-            return;
-        };
-        let Ok(mut config) =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-        else {
-            return;
-        };
-        if config.contains_key("skipWorkflowUsageWarning") {
-            return;
-        }
-        config.insert("skipWorkflowUsageWarning".into(), true.into());
-        argv[value] = format!("{prefix}{}", serde_json::Value::Object(config));
-    } else {
-        argv.splice(
-            end..end,
-            [
-                "--settings".into(),
-                crate::mission_routing::WORKFLOW_CONSENT.into(),
-            ],
-        );
+    let mut files = crate::claude_settings::files(login, Path::new(cwd)).into_iter();
+    if !files.any(owns_workflow_setting) {
+        crate::claude_settings::put(argv, "skipWorkflowUsageWarning", true.into());
     }
 }
 
@@ -1547,9 +1903,17 @@ impl ProviderAdapter for ClaudeAdapter {
         argv.extend(extra_args.iter().cloned());
         add_workflow_setting(&mut argv, account, cwd);
 
+        // Whoever starts the client removes the variable first, because the shell's own can
+        // name the folder of another login.
         let mut env = Vec::new();
-        if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
-            env.push(("CLAUDE_CONFIG_DIR".to_string(), config_dir.to_string()));
+        if let Some(folder) = login_folder(account)
+            && let Some(name) =
+                crate::claude_auth::folder_to_name(crate::claude_auth::bin(), &folder)
+        {
+            env.push((
+                "CLAUDE_CONFIG_DIR".to_string(),
+                name.to_string_lossy().into_owned(),
+            ));
         }
 
         Ok(SpawnSpec {
@@ -1594,7 +1958,7 @@ impl ProviderAdapter for ClaudeAdapter {
 struct ScannedTranscript {
     history: HandoffHistory,
     pending_question: bool,
-    background: Option<String>,
+    background: BackgroundTracker,
 }
 
 /// Streams a Claude JSONL transcript once: strips base64 media payloads before JSON
@@ -1623,18 +1987,20 @@ fn scan_and_stage_transcript(
     let run =
         |mut staged: Option<&mut BufWriter<&mut fs::File>>| -> Result<ScannedTranscript, String> {
             let mut reader = BufReader::new(file);
-            let mut line = String::new();
+            let mut line = Vec::new();
             let mut history = PublicHistoryTracker::new(max_turns);
             let mut background = BackgroundTracker::default();
             loop {
                 line.clear();
                 let read = reader
-                    .read_line(&mut line)
+                    .read_until(b'\n', &mut line)
                     .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
                 if read == 0 {
                     break;
                 }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
+                // One damaged letter must not cost the conversation around it.
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim_end_matches(['\r', '\n']);
                 if trimmed.trim().is_empty() {
                     continue;
                 }
@@ -1664,7 +2030,6 @@ fn scan_and_stage_transcript(
                     .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
             }
             let (history, pending_question) = history.finish();
-            let background = background_note(&background.finish());
             Ok(ScannedTranscript {
                 history,
                 pending_question,
@@ -1712,31 +2077,45 @@ impl ClaudeAdapter {
         let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
         let mut background = None;
 
-        if let Some(src_transcript) = source.path {
-            let wm = capture_watermark(src_transcript)
-                .map_err(|err| format!("failed to capture Claude transcript watermark: {err}"))?;
-            watermark = Some(wm);
-
-            let staged_dst = src_transcript.file_name().map(|file_name| {
+        if let Some(path) = source.path {
+            let copy = path.file_name().map(|file_name| {
                 handoff_dir
                     .join("staged-transcripts")
                     .join(&handoff_id)
                     .join(file_name)
             });
-            let scanned =
-                scan_and_stage_transcript(src_transcript, staged_dst.as_deref(), MAX_RECENT_TURNS)?;
-            history = scanned.history;
-            if scanned.pending_question {
-                source.action = HandoffAction::Recap;
-            }
-            background = scanned.background;
-            if let Some(dst) = staged_dst {
-                staged_transcript_path = Some(dst.to_string_lossy().into_owned());
+            let scan =
+                |copy: Option<&Path>| scan_and_stage_transcript(path, copy, MAX_RECENT_TURNS).ok();
+            let found = capture_watermark(path).ok().and_then(|mark| {
+                let copied = copy
+                    .as_deref()
+                    .and_then(|copy| Some((scan(Some(copy))?, copy)));
+                match copied {
+                    Some((scanned, copy)) => Some((mark, scanned, Some(copy))),
+                    // A disk without room for the copy can still hold the last turns.
+                    None => Some((mark, scan(None)?, None)),
+                }
+            });
+            if let Some((mark, scanned, copy)) = found {
+                watermark = Some(mark);
+                history = scanned.history;
+                if scanned.pending_question {
+                    source.action = HandoffAction::Recap;
+                }
+                staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
+                background = match target_account.provider {
+                    ProviderKind::Claude => scanned.background.note(),
+                    ProviderKind::Codex | ProviderKind::Antigravity => {
+                        (scanned.background).note_elsewhere(staged_transcript_path.as_deref())
+                    }
+                };
+            } else {
+                background = Some(source.unread(&mut history));
             }
         }
 
         let mut active_prompt = history.last_request();
-        let inherited = history.inherit(&mut source, &mut active_prompt);
+        let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
         // Prefer the current client's bounded job list when it has one.
         let background = background.or(inherited);
         let (recent_turns, last_final_answer_index) = history.finish();
@@ -1806,7 +2185,61 @@ mod tests {
     }
 
     fn recorded_cwd(path: &Path) -> std::io::Result<Option<String>> {
-        cwd_from_transcript(fs::File::open(path)?)
+        cwd_from_transcript(&fs::File::open(path)?, "")
+    }
+
+    /// Seen in Claude Code 2.1.357, one kind after the other, each with the newest file.
+    #[test]
+    fn continue_names_the_conversation_that_claude_code_would_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = ["one", "two"].map(|name| dir.path().join(name));
+        let row = |kind: &str, by: &str, side: bool| serde_json::json!({"type": kind, "entrypoint": by, "isSidechain": side});
+        // From the oldest to the newest.
+        let conversations = [
+            (0, vec![row("user", "cli", false)]),
+            // A person began it, and a program went on.
+            (
+                1,
+                vec![row("user", "cli", false), row("user", "sdk-cli", false)],
+            ),
+            (
+                0,
+                vec![row("user", "sdk-cli", false), row("user", "cli", false)],
+            ),
+            (1, vec![row("user", "sdk-ts", false)]),
+            (0, vec![row("user", "cli", true)]),
+            (1, vec![row("system", "cli", false)]),
+        ];
+        let id = |at: usize| format!("0198f0aa-1111-7222-8333-44445555666{at}");
+        for (at, (login, rows)) in conversations.iter().enumerate() {
+            let path = conversation_path(&logins[*login], "/work/app", &id(at));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(&path, rows).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(at as u64);
+            file.set_modified(written).unwrap();
+        }
+        let named = |line: &str, cwd: &str| {
+            let mut args: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            name_the_last(&mut args, &logins, cwd);
+            args.join(" ")
+        };
+        let resumes = format!("--verbose --resume {} hello", id(1));
+        for option in ["-c", "--continue"] {
+            assert_eq!(
+                named(&format!("--verbose {option} hello"), "/work/app"),
+                resumes
+            );
+        }
+        // Nothing is there to go on with, or a program can mean its own conversation.
+        for (line, cwd) in [
+            ("--continue", "/work/other"),
+            ("-p --continue", "/work/app"),
+            ("-- --continue", "/work/app"),
+        ] {
+            assert_eq!(named(line, cwd), line);
+        }
     }
 
     #[test]
@@ -1891,6 +2324,121 @@ mod tests {
     }
 
     #[test]
+    fn agents_that_the_login_refused_are_named_until_the_conversation_is_answered() {
+        // Regression: an agent that met the limit counts as failed, so the next client heard
+        // only Claude Code's own advice, to wait with it until the limit resets.
+        let notice = |status: &str, summary: &str| {
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": format!(
+                "<task-notification>\n<task-id>a1b2</task-id>\n<status>{status}</status>\n\
+                 <summary>{summary}</summary>\n</task-notification>"
+            )}})
+        };
+        let ended = "Agent \"Sort\" failed: Agent terminated early due to an API error: ";
+        let at_limit = notice(
+            "failed",
+            &format!(
+                "{ended}You've hit your weekly limit (error type rate_limit, HTTP 429, model sent to the API: m)"
+            ),
+        );
+        let refusal = serde_json::json!({"type": "assistant", "isApiErrorMessage": true,
+            "error": "rate_limit", "message": {"role": "assistant", "model": "<synthetic>",
+            "content": [{"type": "text", "text": "You've hit your weekly limit"}]}});
+        let answer = serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+            "model": "m", "content": [{"type": "text", "text": "I start it again later."}]}});
+        let told = |rows: &[&Value]| {
+            let mut work = BackgroundTracker::default();
+            for row in rows {
+                work.observe(row);
+            }
+            work.note()
+        };
+
+        // The client writes the notice twice, when it queues it and when it delivers it.
+        let note = told(&[&at_limit, &at_limit, &refusal]).unwrap();
+        assert_eq!(note.matches("`a1b2`").count(), 1, "{note}");
+        assert!(note.contains("SendMessage"), "{note}");
+
+        // The model that answered has decided about it. A later move doesn't start it again.
+        assert_eq!(told(&[&at_limit, &answer, &refusal]), None);
+        // It ended well in the end, or it failed for a reason that another login shares.
+        let finished = notice("completed", "Agent \"Sort\" finished");
+        assert_eq!(told(&[&at_limit, &finished, &refusal]), None);
+        let too_long = format!("{ended}Prompt is too long (error type invalid_request, HTTP 400)");
+        assert_eq!(told(&[&notice("failed", &too_long), &refusal]), None);
+        // Someone woke it up, so it is work that was running.
+        let resumed =
+            serde_json::json!({"type": "user", "toolUseResult": {"resumedAgentId": "a1b2"}});
+        let note = told(&[&at_limit, &resumed, &refusal]).unwrap();
+        assert!(note.contains("Background agents: `a1b2`."), "{note}");
+        assert!(!note.contains("refused"), "{note}");
+    }
+
+    #[test]
+    fn another_client_reads_where_the_unfinished_background_work_is_described() {
+        // Regression: Codex and Antigravity were told to resume Claude Code's agents with
+        // SendMessage. They have neither those agents nor that tool.
+        let dir = test_dir();
+        let (profile, handoffs) = (dir.join("src-claude"), dir.join("handoffs"));
+        let cwd = "/Users/dev/src/vapor";
+        let project = profile.join("projects").join(slug_for_cwd(cwd));
+        fs::create_dir_all(&project).unwrap();
+        let rows = [
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "Plan the week"}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "model": "m", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Agent", "input": {"description": "Sort the menu", "prompt": "Sort it by day"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "sleep 60", "run_in_background": true}}]}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "launched"}]},
+                "toolUseResult": {"status": "async_launched", "agentId": "a1b2", "description": "Sort the menu", "prompt": "Sort it by day"}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "running"}]},
+                "toolUseResult": {"backgroundTaskId": "bash_9"}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content":
+                "<task-notification>\n<task-id>a1b2</task-id>\n<status>failed</status>\n<summary>Agent \"Sort the menu\" failed: You've hit your weekly limit (error type rate_limit, HTTP 429)</summary>\n</task-notification>"}}),
+        ]
+        .map(|row| row.to_string() + "\n")
+        .concat();
+        fs::write(
+            project.join("550e8400-e29b-41d4-a716-446655440099.jsonl"),
+            rows,
+        )
+        .unwrap();
+        let source = claude_account("claude:src", Some(&profile));
+        let handoff = |provider, id: &str| {
+            let target = AccountRecord {
+                provider,
+                ..claude_account(id, None)
+            };
+            let session = SessionId("sess-away".to_string());
+            ClaudeAdapter::new()
+                .build_handoff(&session, cwd, &source, &target, "limit", &handoffs)
+                .unwrap()
+        };
+
+        for (provider, id) in [
+            (ProviderKind::Codex, "codex:b"),
+            (ProviderKind::Antigravity, "antigravity:b"),
+        ] {
+            let bundle = handoff(provider, id);
+            let note = bundle.background_note.unwrap();
+            assert!(!note.contains("SendMessage"), "{note}");
+            assert!(
+                note.contains("`a1b2`") && note.contains("`bash_9`"),
+                "{note}"
+            );
+            // The file that the note names has the whole task. The typed line has none of it.
+            let staged = bundle.staged_transcript_path.unwrap();
+            assert!(note.contains(&staged), "{note}");
+            let task = fs::read_to_string(&staged).unwrap();
+            assert!(
+                (task.lines()).any(|row| row.contains("a1b2") && row.contains("Sort it by day"))
+            );
+            let typed = bundle.continuation_prompt;
+            assert!(!typed.contains("menu") && !note.contains("menu"), "{typed}");
+        }
+        let note = handoff(ProviderKind::Claude, "claude:b").background_note;
+        assert!(note.is_some_and(|note| note.contains("continue each with SendMessage")));
+    }
+
+    #[test]
     fn workflows_and_monitors_are_tracked_and_completions_settled() {
         // Regression: Claude Code 2.1.355 runs background Workflows and Monitors whose
         // launches were invisible to interrupted_background, and completed tasks can sit
@@ -1927,7 +2475,9 @@ mod tests {
             ]
         );
         let note = background_note(&work).unwrap();
-        assert!(note.contains("`review-pass` (`wf_run_001`)"), "{note}");
+        let relaunch =
+            "`review-pass` (`wf_run_001`). Relaunch each with its script and `resumeFromRunId`.";
+        assert!(note.contains(relaunch), "{note}");
         assert!(note.contains("`mon_2`"), "{note}");
         assert!(!note.contains("wf_task_2"), "{note}");
         assert!(!note.contains("mon_1"), "{note}");
@@ -2231,6 +2781,115 @@ mod tests {
         assert_eq!(pin_fork(&mut plain, fork), None);
         assert!(!continue_fork(&mut plain, fork));
         assert_eq!(plain, args(&["--resume", id]));
+    }
+
+    #[test]
+    fn a_command_line_loses_the_conversation_it_names_and_nothing_else() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let fork = "0f8e6c1a-9999-4222-8333-444455556666";
+        let one_word = [format!("--resume={id}"), format!("--session-id={id}")];
+        for named in [
+            &["--resume", id][..],
+            &["-r", id],
+            &["--session-id", id],
+            &["--resume", id, "--fork-session", "--session-id", fork],
+            &["--fork-session", "-r", id],
+            &[&one_word[0], "--fork-session"],
+            &[&one_word[1]],
+            &["--worktree", "--resume", id],
+            &["-w", "export", "--tmux", "--resume", id],
+            &["--resume", id, "--worktree=export", "--tmux=classic"],
+        ] {
+            let rest = ["--model", "opus", "--", "--resume", id];
+            let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
+            without_conversation(&mut line);
+            assert_eq!(line, args(&rest), "{named:?}");
+        }
+    }
+
+    /// Claude Code 2.1.357 opens a conversation only in the folder to which `/cd` or a worktree
+    /// moved it. From the first folder it finds none.
+    #[test]
+    fn a_conversation_opens_in_the_folder_to_which_it_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("login");
+        let [first, moved, gone] = ["first", "moved", "gone"].map(|name| {
+            let folder = root.path().join(name);
+            folder.to_str().unwrap().to_owned()
+        });
+        fs::create_dir_all(Path::new(&first)).unwrap();
+        fs::create_dir_all(Path::new(&moved).join("src")).unwrap();
+        let below = format!("{moved}/src");
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let row = |cwd: &str| serde_json::json!({"type": "user", "cwd": cwd}).to_string() + "\n";
+        for (filed, rows, at, opens) in [
+            (&first, row(&first), &first, Some(&first)),
+            (&moved, row(&first) + &row(&moved), &first, Some(&moved)),
+            (&moved, row(&first) + &row(&below), &below, Some(&moved)),
+            // Nothing was said there yet, but the client works there.
+            (&moved, row(&first), &moved, Some(&moved)),
+            (&gone, row(&gone), &gone, None),
+        ] {
+            let path = conversation_path(&profile, filed, id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rows).unwrap();
+            let case = format!("{filed}, last in {at}");
+            assert_eq!(folder_of(&profile, id, at).as_ref(), opens, "{case}");
+            assert_eq!(project_of(&profile, id, at), slug_for_cwd(filed), "{case}");
+            fs::remove_file(path).unwrap();
+        }
+        // The login had the conversation before it moved.
+        for (cwd, hour) in [(&first, 1), (&moved, 2)] {
+            let path = conversation_path(&profile, cwd, id);
+            fs::write(&path, row(cwd)).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(hour * 3_600);
+            file.set_modified(written).unwrap();
+        }
+        assert_eq!(folder_of(&profile, id, &first).as_ref(), Some(&moved));
+        assert_eq!(project_of(&profile, id, &first), slug_for_cwd(&moved));
+        for cwd in [&first, &moved] {
+            fs::remove_file(conversation_path(&profile, cwd, id)).unwrap();
+        }
+        assert_eq!(folder_of(&profile, id, &first), None);
+        assert_eq!(project_of(&profile, id, &first), slug_for_cwd(&first));
+    }
+
+    #[test]
+    fn a_client_opens_a_conversation_only_when_it_is_told_to() {
+        for line in [
+            &["--continue"][..],
+            &["-c"],
+            &["--model", "opus", "--resume"],
+            &["-r", "the export"],
+            &["--resume=0f8e6c1a-1111-4222-8333-444455556666"],
+            &["--from-pr", "7"],
+        ] {
+            assert!(opens_conversation(&args(line)), "{line:?}");
+        }
+        for line in [&["--session-id", "x"][..], &["--", "--resume"], &["fix it"]] {
+            assert!(!opens_conversation(&args(line)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_resume_without_an_id_opens_the_clients_own_list() {
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let named = format!("--resume={id}");
+        for (line, list) in [
+            (&["--resume"][..], true),
+            (&["--model", "opus", "-r"], true),
+            (&["-r", "export"], true),
+            (&["--resume=export"], true),
+            (&["--resume", id], false),
+            (&[named.as_str()], false),
+            (&["--resume", "--fork-session"], false),
+            (&["--continue"], false),
+            (&["--", "--resume"], false),
+        ] {
+            let args: Vec<String> = line.iter().map(|&arg| arg.to_owned()).collect();
+            assert_eq!(opens_its_list(&args), list, "{line:?}");
+        }
     }
 
     #[test]
@@ -2674,6 +3333,45 @@ mod tests {
         assert_eq!(fs::read_to_string(&placed).unwrap(), "newest\n");
         let kept = placed.with_file_name(format!("{id}.jsonl.before-resume-77"));
         assert_eq!(fs::read_to_string(kept).unwrap(), "newer\n");
+        // A client that opened the copy wrote to it, and then a message came to the original.
+        let said =
+            |at: &str| format!("{{\"type\":\"user\",\"uuid\":\"{at}\",\"timestamp\":\"{at}\"}}\n");
+        let (first, last) = (
+            said("2026-12-23T08:00:00.000Z"),
+            said("2026-12-23T09:00:00.000Z"),
+        );
+        let all = format!("{first}{last}");
+        write_at(&conversation_path(&src, cwd, id), &all, 4_000);
+        let refusal = said("2026-12-23T10:00:00.000Z").replace("user", "assistant");
+        let refusal = refusal.replace('}', r#","isApiErrorMessage":true}"#);
+        for (now, own) in [(78, "{\"type\":\"mode\"}\n"), (79, &refusal)] {
+            write_at(&placed, &format!("{first}{own}"), 5_000);
+            place_conversation(&src, &dst, cwd, id, now).unwrap();
+            assert_eq!(fs::read_to_string(&placed).unwrap(), all, "{own}");
+        }
+    }
+
+    /// Some people let several logins share their conversations: `projects` is a link there.
+    #[test]
+    fn a_shared_folder_of_conversations_needs_no_copy() {
+        let root = test_dir();
+        let (one, two, older) = (root.join("a"), root.join("b"), root.join("c"));
+        let (cwd, id) = ("/w/p", "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab");
+        let said = concat!(
+            r#"{"type":"user","uuid":"1","timestamp":"2026-12-23T08:00:00.000Z"}"#,
+            "\n"
+        );
+        write_at(&conversation_path(&one, cwd, id), said, 1_000);
+        write_at(&conversation_path(&older, cwd, id), said, 500);
+        fs::create_dir_all(&two).unwrap();
+        if vapor_os::update::symlink(&one.join("projects"), &two.join("projects")).is_err() {
+            return;
+        }
+        for (source, target) in [(&one, &two), (&two, &one), (&older, &two)] {
+            let placed = place_conversation(source, target, cwd, id, 9).unwrap();
+            assert!(placed.wrote.is_none() && placed.moved_aside.is_none());
+            assert_eq!(fs::read_to_string(&placed.path).unwrap(), said);
+        }
     }
 
     #[test]
@@ -2938,13 +3636,24 @@ mod tests {
         assert!(!dst.exists());
     }
 
+    /// Claude Code 2.1.357 names its folders this way.
     #[test]
-    fn slug_for_cwd_sanitizes_path_separators_and_symbols() {
-        assert_eq!(slug_for_cwd("/Users/dev/src/vapor"), "-Users-dev-src-vapor");
-        assert_eq!(
-            slug_for_cwd("/Users/dev/my_repo.v2/sub dir"),
-            "-Users-dev-my-repo-v2-sub-dir"
-        );
+    fn a_project_has_the_name_that_claude_code_gives_it() {
+        for (path, name) in [
+            ("/Users/dev/src/vapor", "-Users-dev-src-vapor"),
+            ("/work/my_repo.v2/a dir", "-work-my-repo-v2-a-dir"),
+            ("/work/U\u{308}bung", "-work--bung"),
+            ("/work/\u{1112}\u{1161}\u{11ab}", "-work--"),
+            ("/work/\u{65e5}\u{672c}", "-work---"),
+            ("/work/a \u{1f98a}x", "-work-a---x"),
+        ] {
+            assert_eq!(slug_for_cwd(path), name, "{path}");
+        }
+        let long = |letter: &str, count: usize| "/work/".to_owned() + &letter.repeat(count);
+        let name = |letter: &str| "-work-".to_owned() + &letter.repeat(194);
+        assert_eq!(slug_for_cwd(&long("a", 194)), name("a"));
+        assert_eq!(slug_for_cwd(&long("a", 195)), name("a") + "-9suycy");
+        assert_eq!(slug_for_cwd(&long("b", 300)), name("b") + "-gc8lu9");
     }
 
     #[test]
@@ -3062,7 +3771,6 @@ mod tests {
         assert!(err.contains("ClaudeAdapter"));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_and_completion_agree_on_the_last_claude_answer() {
         use crate::completed_turn::claude_completed_turn;
@@ -3098,7 +3806,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_groups_only_public_claude_fragments_even_when_the_last_one_is_empty() {
         use crate::completed_turn::claude_completed_turn;
@@ -3183,7 +3890,6 @@ mod tests {
         assert_eq!(turns[2].text, "Verifying.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_the_final_answer_ahead_of_a_refused_request() {
         let rows = concat!(
@@ -3204,12 +3910,13 @@ mod tests {
             r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":"You've hit your Fable limit"}}"#,
             "\n"
         );
-        let turns = extract_public_turns(rows, 2);
+        // The refusal came before the agent could take up the news of its job.
+        let turns = extract_public_turns(rows, 3);
         assert_eq!(turns[0].text, "The build passed.");
         assert_eq!(turns[1].text, "Check the package.");
+        assert!(turns[2].role == "user" && turns[2].text.contains("Completed"));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_all_parts_of_the_final_answer_after_a_long_turn() {
         let mut rows = concat!(
@@ -3228,6 +3935,281 @@ mod tests {
             "Wired the parser.\nTests pending."
         );
         assert_eq!(turns[1].text, "Finish testing.");
+    }
+
+    // [limit.other-client] Copied rows give context, but an interrupted branch can
+    // have a request of its own before it has a final answer of its own.
+    #[test]
+    fn a_handoff_recaps_only_answers_from_the_working_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("branch.jsonl");
+        let mut codex = claude_account("codex:next", None);
+        codex.provider = ProviderKind::Codex;
+        let prefix = concat!(
+            r#"{"type":"user","forkedFrom":{"sessionId":"base"},"message":{"content":"Check the first build."}}"#,
+            "\n",
+            r#"{"type":"assistant","forkedFrom":{"sessionId":"base"},"message":{"id":"a","content":"First build passed.","stop_reason":"end_turn"}}"#,
+            "\n",
+        );
+        let branch = concat!(
+            r#"{"type":"user","message":{"content":"Check the next build."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"b","content":"Testing.","stop_reason":"tool_use"}}"#,
+            "\n",
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":"Limit."}}"#,
+            "\n",
+        );
+        fs::write(&path, format!("{prefix}{branch}")).unwrap();
+        let cut = handoff_after(&path, &codex);
+        assert_eq!(cut.active_prompt.as_deref(), Some("Check the next build."));
+        assert_eq!(cut.last_final_answer_index, None);
+        let copy = fs::read_to_string(cut.staged_transcript_path.unwrap()).unwrap();
+        assert!(copy.contains("First build passed.") && copy.contains("Testing."));
+        let answer = r#"{"type":"assistant","message":{"id":"c","content":"Next build passed.","stop_reason":"end_turn"}}"#;
+        fs::write(&path, format!("{prefix}{branch}{answer}\n")).unwrap();
+        let done = handoff_after(&path, &codex);
+        assert_eq!(
+            done.recent_turns[done.last_final_answer_index.unwrap()].text,
+            "Next build passed."
+        );
+        let request = r#"{"type":"user","forkedFrom":{"sessionId":"base"},"message":{"content":"Continue the build."}}"#;
+        let stop = r#"{"type":"user","forkedFrom":{"sessionId":"base"},"message":{"content":"[Request interrupted by user]"}}"#;
+        let resume = serde_json::json!({"type":"user","message":{"content":crate::interrupted::CONTINUE_PROMPT}});
+        let limit =
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":"Limit."}}"#;
+        fs::write(
+            &path,
+            format!("{prefix}{request}\n{stop}\n{resume}\n{limit}\n"),
+        )
+        .unwrap();
+        let cut = handoff_after(&path, &codex);
+        assert_eq!(cut.active_prompt.as_deref(), Some("Continue the build."));
+        assert_eq!(cut.last_final_answer_index, None);
+    }
+
+    /// The handoff after a limit in this conversation.
+    fn handoff_after(path: &Path, target: &AccountRecord) -> HandoffBundle {
+        second_handoff(path, target, None)
+    }
+
+    fn second_handoff(
+        path: &Path,
+        target: &AccountRecord,
+        previous: Option<&HandoffBundle>,
+    ) -> HandoffBundle {
+        ClaudeAdapter::build_session_handoff(
+            &SessionId("session".into()),
+            "/work",
+            &claude_account("claude:src", None),
+            target,
+            "The screen.",
+            path.parent().unwrap(),
+            HandoffSource {
+                path: Some(path),
+                action: HandoffAction::Resume,
+                previous,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_handoff_that_nobody_could_fill_leaves_the_next_step_to_the_person() {
+        let dir = test_dir();
+        let gone = dir.join("gone.jsonl");
+        let first = dir.join("first.jsonl");
+        let request = "Move the export to the new interface.";
+        let row =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": request}});
+        fs::write(&first, format!("{row}\n")).unwrap();
+        let target = claude_account("claude:dst", None);
+        let earlier = handoff_after(&first, &target);
+        // What an earlier handoff named is still known, also when nobody can read on.
+        for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
+            let bundle = second_handoff(&gone, &target, previous);
+            assert_eq!(bundle.active_prompt.as_deref(), known);
+            let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+            assert!(turns.eq(known), "{:?}", bundle.recent_turns);
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+            assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+            assert!(crate::stage::left_unread(&bundle));
+        }
+    }
+
+    #[test]
+    fn a_damaged_letter_or_a_full_disk_costs_no_request() {
+        let dir = test_dir();
+        let path = dir.join("conversation.jsonl");
+        let mut rows =
+            br#"{"type":"user","message":{"role":"user","content":"Fix the caf"#.to_vec();
+        rows.push(0xe9);
+        rows.extend_from_slice(b" menu.\"}}\n");
+        fs::write(&path, rows).unwrap();
+        let target = claude_account("claude:dst", None);
+        let bundle = handoff_after(&path, &target);
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some("Fix the caf\u{fffd} menu.")
+        );
+        let copy = bundle.staged_transcript_path.unwrap();
+        assert!(fs::read_to_string(copy).unwrap().contains("Fix the caf"));
+        // Nothing can be written where the copy goes.
+        fs::remove_dir_all(dir.join("staged-transcripts")).unwrap();
+        fs::write(dir.join("staged-transcripts"), "").unwrap();
+        let bundle = handoff_after(&path, &target);
+        assert!(bundle.active_prompt.is_some() && bundle.staged_transcript_path.is_none());
+        assert!(!bundle.continuation_prompt.contains(crate::stage::UNREAD));
+    }
+
+    /// What the next client is told to go on with when a limit ends these rows.
+    fn goes_on_with(rows: &[Value]) -> String {
+        let dir = test_dir();
+        let path = dir.join("conversation.jsonl");
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&path, rows).unwrap();
+        let bundle = handoff_after(&path, &claude_account("claude:dst", None));
+        let typed = &bundle.continuation_prompt;
+        assert!(
+            typed.contains("Resume only the interrupted request"),
+            "{typed}"
+        );
+        bundle.active_prompt.unwrap()
+    }
+
+    #[test]
+    fn a_limit_goes_on_with_the_work_that_it_cut_off_whoever_began_it() {
+        use serde_json::json;
+        let row = |kind: &str, text: &str| json!({"type": "user", "origin": {"kind": kind}, "message": {"role": "user", "content": text}});
+        let person = |text: &str| row("human", text);
+        let notice = |id: &str| {
+            format!("<task-notification>\n<task-id>{id}</task-id>\n</task-notification>")
+        };
+        let job = |id: &str| row("task-notification", &notice(id));
+        let step = |stop: &str, content: Value| json!({"type": "assistant", "message": {"id": content.to_string(), "role": "assistant", "stop_reason": stop, "content": [content]}});
+        let answer = step("end_turn", json!({"type": "text", "text": "All done."}));
+        let silent = step("end_turn", json!({"type": "thinking", "thinking": "Hm."}));
+        let tool = step(
+            "tool_use",
+            json!({"type": "tool_use", "id": "t", "name": "Bash"}),
+        );
+        let refused = json!({"type": "assistant", "isApiErrorMessage": true, "error": "rate_limit", "message": {"model": "<synthetic>", "role": "assistant", "content": "You've hit your limit"}});
+        let queued = |operation: &str, text: &str| json!({"type": "queue-operation", "operation": operation, "content": text});
+        let joined = |kind: &str, mode: &str, text: &str| json!({"type": "attachment", "attachment": {"type": "queued_command", "commandMode": mode, "origin": {"kind": kind}, "prompt": text}});
+        let agent = "Another Claude session sent a message:\nRename the crate.";
+        let mut from_agent = row("peer", agent);
+        from_agent["isMeta"] = json!(true);
+        from_agent["origin"]["body"] = json!("Rename the crate.");
+        let scheduled = json!({"type": "user", "isMeta": true, "scheduledTaskId": "7", "message": {"role": "user", "content": "Check the deploy."}});
+        let summary = json!({"type": "user", "isCompactSummary": true, "message": {"role": "user", "content": "This session is being continued."}});
+        let compacted = json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"});
+        let follow_up = "Vapor follow-up: Run the tests.";
+        let test = person("Add a test.");
+        let both = |second: &str| format!("Add a test.\n\n{second}");
+        for (what, rows, named) in [
+            ("a finished job", vec![job("a"), tool.clone()], notice("a")),
+            ("a job that nobody took up", vec![job("a")], notice("a")),
+            (
+                "two finished jobs",
+                vec![job("a"), job("b"), tool.clone()],
+                format!("{}\n\n{}", notice("a"), notice("b")),
+            ),
+            (
+                "another agent",
+                vec![
+                    queued(
+                        "enqueue",
+                        "<agent-message>Rename the crate.</agent-message>",
+                    ),
+                    queued("dequeue", ""),
+                    from_agent.clone(),
+                ],
+                agent.into(),
+            ),
+            (
+                "a schedule",
+                vec![scheduled, tool.clone()],
+                "Check the deploy.".into(),
+            ),
+            (
+                "a follow-up",
+                vec![person(follow_up), tool.clone()],
+                follow_up.into(),
+            ),
+            (
+                "a request, with a job that ended meanwhile",
+                vec![
+                    test.clone(),
+                    tool.clone(),
+                    queued("enqueue", &notice("a")),
+                    joined("task-notification", "task-notification", &notice("a")),
+                    joined("peer", "prompt", agent),
+                    tool.clone(),
+                ],
+                "Add a test.".into(),
+            ),
+            (
+                "a request that more was added to",
+                vec![
+                    test.clone(),
+                    tool.clone(),
+                    joined("human", "prompt", "And a note."),
+                    tool.clone(),
+                ],
+                both("And a note."),
+            ),
+            (
+                "a request before the conversation was compacted",
+                vec![test.clone(), tool.clone(), compacted, summary, tool.clone()],
+                "Add a test.".into(),
+            ),
+            (
+                "a request after one that ended without words",
+                vec![
+                    person("Delete the branch."),
+                    tool.clone(),
+                    silent,
+                    test.clone(),
+                ],
+                "Add a test.".into(),
+            ),
+            (
+                "a job, after the person stopped the request before it",
+                vec![
+                    test.clone(),
+                    tool.clone(),
+                    person("[Request interrupted by user]"),
+                    job("a"),
+                    tool.clone(),
+                ],
+                notice("a"),
+            ),
+            (
+                "words that still wait, which follow as a message of their own",
+                vec![test.clone(), queued("enqueue", "And a note."), tool.clone()],
+                "Add a test.".into(),
+            ),
+            (
+                "words that were taken back",
+                vec![
+                    test.clone(),
+                    queued("enqueue", "And a note."),
+                    queued("remove", "And a note."),
+                    tool.clone(),
+                ],
+                "Add a test.".into(),
+            ),
+        ] {
+            let rows = [
+                vec![person("Fix the parser."), answer.clone()],
+                rows,
+                vec![refused.clone()],
+            ]
+            .concat();
+            assert_eq!(goes_on_with(&rows), named, "{what}");
+        }
+        // The result of a job can come in after the refusal. The next client has to know it.
+        let rows = [test, tool, refused, queued("enqueue", &notice("a"))];
+        assert_eq!(goes_on_with(&rows), both(&notice("a")));
     }
 
     #[test]

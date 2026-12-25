@@ -156,7 +156,6 @@ impl Form {
         self.conflict || self.questions.values().any(|q| q.answers.is_none())
     }
 
-    // spec[impl session.rotation.at-limit]
     fn answer(&mut self, data: &Value, format: Format) -> Option<PublicTurn> {
         let answers = data["answers"].as_object()?;
         let mut public = Vec::new();

@@ -15,8 +15,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -30,16 +30,19 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use vapor_core::approval::{
     ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, Verdict,
-    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt, oversight_for_model,
-    redact_secrets,
+    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt_with_branch,
+    oversight_for_model, redact_secrets,
 };
 use vapor_events::Trust;
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, ApproveHookRequest,
     ApproveHookResponse, ModelTier, PoolEvent, SessionId, WithdrawalEvent,
 };
-use vapor_providers::approval_hook::HOOK_REVIEW_TIMEOUT;
+use vapor_providers::approval_hook::{HOOK_CLIENT_TIMEOUT, HOOK_REVIEW_TIMEOUT};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
+use vapor_store::locks::Mutex;
+
+use crate::home::needs::Place;
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -51,6 +54,8 @@ type TrailWriter = Arc<dyn Fn(ApprovalRecord) -> BoxFuture<'static, ()> + Send +
 
 pub(crate) struct ApprovalHistory {
     inner: Mutex<History>,
+    /// When this daemon started.
+    since: u64,
     trail: TrailWriter,
     /// Changes waiting for the trail, stored one at a time in the order they came.
     queue: Mutex<Option<mpsc::UnboundedSender<ApprovalRecord>>>,
@@ -84,6 +89,7 @@ impl ApprovalHistory {
     ) -> Self {
         Self {
             inner: Mutex::default(),
+            since: crate::state::DaemonState::now_secs(),
             trail: Arc::new(write),
             queue: Mutex::default(),
         }
@@ -237,13 +243,39 @@ impl ApprovalHistory {
                 if r.state == ApprovalState::Reviewing || r.rationale.is_none() {
                     r.rationale = Some("The session ended before an answer was confirmed.".into());
                 }
-                // spec[impl timeline.approval.shown]
                 r.state = ApprovalState::Withdrawn;
                 r.withdrawn_on = Some(WithdrawalEvent::SessionEnded);
                 r.decided_at_secs = Some(now_secs);
                 row.clone()
             })
             .collect()
+    }
+
+    /// Whether the person has answered `request` since a hook asked for a review at `asked_at`.
+    pub(crate) fn answered(
+        &self,
+        session_id: &str,
+        request: &str,
+        asked_at: u64,
+        home: &std::path::Path,
+    ) -> bool {
+        // The hook may have waited for this daemon to start. The wrapper repeats an answer
+        // that came meanwhile.
+        let wait = HOOK_CLIENT_TIMEOUT.as_secs();
+        let from = if asked_at < self.since + wait {
+            asked_at.saturating_sub(wait)
+        } else {
+            asked_at
+        };
+        self.inner.lock().is_ok_and(|history| {
+            let mut rows = history.sessions.get(session_id).into_iter().flatten();
+            rows.any(|ObservedApproval { receipt, .. }| {
+                let folder = &receipt.cwd;
+                receipt.state == ApprovalState::Answered
+                    && receipt.decided_at_secs >= Some(from)
+                    && Place { folder, home }.shows(&receipt.summary, request)
+            })
+        })
     }
 
     /// The requests of the session a wrapper ran as `session_id`, oldest first.
@@ -351,6 +383,17 @@ static HOOK_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Guarded local-only route for native harness approval hooks.
 pub(crate) fn hook_routes() -> Router<crate::state::DaemonState> {
+    // Both local listeners can start. Sweep abandoned standbys once, even
+    // when no client ever asks for a review.
+    #[cfg(unix)]
+    if !vapor_os::secrets::TEST_BUILD && tokio::runtime::Handle::try_current().is_ok() {
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| {
+            drop(crate::blocking::run(
+                vapor_providers::judge::sweep_standby_folders,
+            ));
+        });
+    }
     Router::new().route("/v1/sessions/{id}/approve-hook", post(evaluate_hook))
 }
 
@@ -363,7 +406,7 @@ fn parse_action_kind(raw: &str) -> ApprovalActionKind {
     }
 }
 
-fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -470,7 +513,7 @@ fn format_effective_request(
     }
 }
 
-fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
+pub(crate) fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
     let dot_git = folder
         .ancestors()
         .map(|dir| dir.join(".git"))
@@ -494,18 +537,39 @@ fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_owned())
 }
 
+// A hook may run in another checkout, even inside the session workspace.
+fn hook_branches(task_cwd: &str, effective_cwd: &str) -> (Option<String>, Option<String>) {
+    let effective = checked_out_branch(std::path::Path::new(effective_cwd));
+    let task = if task_cwd == effective_cwd {
+        effective.clone()
+    } else {
+        checked_out_branch(std::path::Path::new(task_cwd))
+    };
+    (task, effective)
+}
+
 fn ask_response(
     rationale: impl Into<String>,
     judge: Option<vapor_proto::ApprovalJudge>,
 ) -> HookDecision {
-    HookDecision::Ask(ApproveHookResponse {
+    HookDecision::Ask(ask(rationale, judge))
+}
+
+fn unreviewed(why: &str) -> HookDecision {
+    HookDecision::Unreviewed(ask(why, None))
+}
+
+fn ask(
+    rationale: impl Into<String>,
+    judge: Option<vapor_proto::ApprovalJudge>,
+) -> ApproveHookResponse {
+    ApproveHookResponse {
         decision: "ask".into(),
         rationale: rationale.into(),
         judge,
-    })
+    }
 }
 
-// spec[impl approval-request.policy.scoped]
 // A verdict belongs to the session, launch and policy that requested it. Check
 // the revision even when the person has already switched approval back on.
 fn hook_is_current(
@@ -547,97 +611,50 @@ fn hook_is_current(
         }) == Some(true)
 }
 
-// spec[impl health.review.outcomes]
-struct HookMeasurement {
-    permit: vapor_store::local_health::Permit,
-    harness: Option<AccountId>,
-    model: Option<String>,
-    judge: Option<Duration>,
-    startup: Option<vapor_proto::session_approval::ReviewerStartup>,
-}
-
-impl HookMeasurement {
-    fn record(
-        self,
-        writes: &crate::blocking::HealthWrites,
-        approval: &ApprovalRecord,
-        elapsed: Duration,
-    ) {
-        use vapor_store::local_health::{
-            ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, Scope,
-        };
-
-        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        let sample = Sample::Approval {
-            mode: ReviewMode::Auto,
-            outcome: ReviewOutcome::Approved,
-            reached_person: false,
-            cause: None,
-            review_ms: Some(ms(elapsed)),
-            person_ms: None,
-            timing: Some(ReviewTiming {
-                details: ReviewDetails {
-                    source: ReviewSource::NativeHook,
-                    startup: self.startup,
-                },
-                judge_ms: self.judge.map(ms),
-                ..ReviewTiming::default()
-            }),
-        };
-        let id = approval.approval_id.clone();
-        let session = approval.session_id.0.clone();
-        // Only typed measurements and scope keys go to the worker. The
-        // interactive wrapper owns the outcome when the hook returns ask.
-        writes.submit(move || {
-            self.permit.record(
-                Scope {
-                    session: Some(&session),
-                    harness: self.harness.as_ref().map(|id| id.0.as_str()),
-                    model: self.model.as_deref(),
-                    ..Scope::default()
-                },
-                sample,
-                Some(&id),
-            );
-        });
-    }
-}
-
 enum HookDecision {
+    /// The review leaves the request to the person, and its words say why.
     Ask(ApproveHookResponse),
-    Approve(Box<ApprovalRecord>, Option<HookMeasurement>),
+    /// No review ran, so the person hears no reason.
+    Unreviewed(ApproveHookResponse),
+    Approve(Box<ApprovalRecord>),
 }
-
-type HookReply = Result<HookDecision, (StatusCode, String)>;
 
 // The request owns the only strong reference. Dropping the HTTP future
 // cancels the review even if the blocking task has already started.
 struct HookReview {
     caller: std::sync::Weak<()>,
     deadline: tokio::time::Instant,
+    /// Claude Code lets a hook run on after the person's yes.
+    answered: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-// spec[impl approval-request.judge.unavailable]
 impl HookReview {
     fn active(&self) -> bool {
-        self.caller.strong_count() != 0 && tokio::time::Instant::now() < self.deadline
+        self.caller.strong_count() != 0
+            && tokio::time::Instant::now() < self.deadline
+            && !(self.answered)()
     }
 
-    async fn run<F: Future<Output = HookReply>>(work: impl FnOnce(Self) -> F) -> HookReply {
+    async fn run<F: Future<Output = HookDecision>>(
+        answered: Arc<dyn Fn() -> bool + Send + Sync>,
+        work: impl FnOnce(Self) -> F,
+    ) -> HookDecision {
         let caller = Arc::new(());
         let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;
         let review = Self {
             caller: Arc::downgrade(&caller),
             deadline,
+            answered: Arc::clone(&answered),
         };
         // A ready future can win the timeout poll at the deadline. Check
         // the clock again before the handler publishes an approval.
         match tokio::time::timeout_at(deadline, work(review)).await {
+            _ if answered() => unreviewed("The person has answered this request."),
             Ok(reply) if tokio::time::Instant::now() < deadline => reply,
-            _ => Ok(ask_response(
+            _ => ask_response(
                 "The review timed out. Choose an answer in the terminal.",
                 None,
-            )),
+            ),
         }
     }
 }
@@ -656,7 +673,8 @@ impl HookReview {
 /// 5. The daemon's persistent warm mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`).
 ///
 /// Always fails closed to `"ask"` if the session is unknown, store/policy reads fail,
-/// Vapor Approve is off or in review mode, the safety floor blocks, or no judge can decide.
+/// Vapor Approve is off or in review mode, the safety floor blocks, the person has answered,
+/// or no judge can decide.
 /// Only final `"allow"` decisions emit `ApprovalState::Approved`; `"ask"` defers to the
 /// client's interactive prompt where the wrapper's PTY observer owns the `Escalated` ->
 /// `Answered`/`Withdrawn` lifecycle.
@@ -666,15 +684,51 @@ pub(crate) async fn evaluate_hook(
     Path(session_id): Path<String>,
     Json(req): Json<ApproveHookRequest>,
 ) -> Result<Json<ApproveHookResponse>, (StatusCode, String)> {
-    let arrival = Instant::now();
-    let decision =
-        HookReview::run(|review| review_hook(&state, writer, session_id, req, review)).await?;
+    let Some((task_id, wrapper_session)) = state.resolve_live_session(&session_id) else {
+        return Ok(Json(ask(
+            "Session is not active on this daemon; deferring to interactive prompt.",
+            None,
+        )));
+    };
+    match &writer {
+        crate::tokens::Writer::Person => {}
+        crate::tokens::Writer::Session { session } | crate::tokens::Writer::Wrapper { session }
+            if session == &wrapper_session => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "token is not authorized for this session".to_owned(),
+            ));
+        }
+    }
+    let summary = req.summary.trim().to_owned();
+    let answered = {
+        let (state, session) = (state.clone(), wrapper_session.clone());
+        // The wrapper reports what its client shows, without secrets.
+        let (shown, now) = (
+            redact_secrets(&summary),
+            crate::state::DaemonState::now_secs(),
+        );
+        // Only Claude Code shows its menu during the review.
+        let early = req.provider == vapor_proto::ProviderKind::Claude;
+        Arc::new(move || early && state.person_answered(&session, &shown, now))
+    };
+    let decision = HookReview::run(answered, |review| {
+        review_hook(&state, &task_id, wrapper_session, &summary, req, review)
+    })
+    .await;
+    // The client asks the person now. Their screen says why.
+    let why = match &decision {
+        HookDecision::Ask(reply) => Some(reply.rationale.as_str()),
+        HookDecision::Unreviewed(_) | HookDecision::Approve(_) => None,
+    };
+    let held = &state.notifications().menus.held;
+    if held.leave(&task_id, &summary, why) {
+        crate::home::touch(&state);
+    }
     Ok(Json(match decision {
-        HookDecision::Ask(reply) => reply,
-        HookDecision::Approve(record, measurement) => {
-            if let Some(measurement) = measurement {
-                measurement.record(state.health_writes(), &record, arrival.elapsed());
-            }
+        HookDecision::Ask(reply) | HookDecision::Unreviewed(reply) => reply,
+        HookDecision::Approve(record) => {
             let reply = ApproveHookResponse {
                 decision: "allow".into(),
                 rationale: record.rationale.clone().unwrap_or_default(),
@@ -688,73 +742,26 @@ pub(crate) async fn evaluate_hook(
 
 async fn review_hook(
     state: &crate::state::DaemonState,
-    writer: crate::tokens::Writer,
-    session_id: String,
+    task_id: &str,
+    wrapper_session: String,
+    summary: &str,
     req: ApproveHookRequest,
     review: HookReview,
-) -> HookReply {
-    let summary = req.summary.trim().to_owned();
+) -> HookDecision {
     if summary.is_empty() {
-        return Ok(ask_response(
-            "Empty tool request; deferring to interactive prompt.",
-            None,
-        ));
+        return unreviewed("Empty tool request; deferring to interactive prompt.");
     }
-    if summary.chars().count() > MAX_REQUEST_CHARS {
-        return Ok(ask_response(
-            "The request is longer than a judge reads.",
-            None,
-        ));
-    }
-    if has_hidden_text(&summary)
-        || req.reason.as_deref().is_some_and(has_hidden_text)
-        || req
-            .cwd
-            .as_deref()
-            .is_some_and(|c| has_hidden_text(c) || c.chars().any(char::is_control))
-    {
-        return Ok(ask_response(
-            "The request contains hidden or bidirectional control characters.",
-            None,
-        ));
-    }
-
-    let Some((task_id, wrapper_session)) = state.resolve_live_session(&session_id) else {
-        return Ok(ask_response(
-            "Session is not active on this daemon; deferring to interactive prompt.",
-            None,
-        ));
-    };
-    match &writer {
-        crate::tokens::Writer::Person => {}
-        crate::tokens::Writer::Session { session } | crate::tokens::Writer::Wrapper { session }
-            if session == &wrapper_session => {}
-        _ => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "token is not authorized for this session".to_owned(),
-            ));
-        }
-    }
-
-    let Some(task) = state.get_task(&task_id) else {
-        return Ok(ask_response(
-            "Task record is unavailable; deferring to interactive prompt.",
-            None,
-        ));
+    let Some(task) = state.get_task(task_id) else {
+        return unreviewed("Task record is unavailable; deferring to interactive prompt.");
     };
     let task_cwd = task.cwd.trim();
     if task_cwd.is_empty() {
-        return Ok(ask_response(
+        return unreviewed(
             "Session working directory is unknown; deferring to interactive prompt.",
-            None,
-        ));
+        );
     }
     if task.facets.get("vapor.native_auto_review") == Some(&serde_json::Value::Bool(false)) {
-        return Ok(ask_response(
-            "Automatic permission review is turned off for this task.",
-            None,
-        ));
+        return unreviewed("Automatic permission review is turned off for this task.");
     }
     let subject = vapor_proto::session_approval::Subject {
         host_id: state.host_id().0.clone(),
@@ -765,62 +772,49 @@ async fn review_hook(
     let home_dir = state.effective_home_dir();
     let (settings, problems) = ApprovalSettings::load_from(Some(&home_dir));
     if !problems.is_empty() || settings.mode != ApprovalMode::Auto {
-        return Ok(ask_response(
-            "Auto-approval is not active in local approval settings.",
-            None,
-        ));
+        return unreviewed("Auto-approval is not active in local approval settings.");
     }
 
     // Fail closed on store errors, disabled per-session approval, or private-mailbox runs.
     let Ok(db) = state.vapor_store() else {
-        return Ok(ask_response(
+        return unreviewed(
             "Approval policy store is unavailable; deferring to interactive prompt.",
-            None,
-        ));
+        );
     };
     let policy = match state
         .approval_controls()
-        .hook_policy(&db, &subject, task.pid)
+        .begin_hook(&db, &subject, task.pid, req.provider)
+        .await
     {
         Ok(policy) => policy,
         Err(StatusCode::FORBIDDEN) => {
-            return Ok(ask_response(
-                "Vapor Approve is turned off for this session.",
-                None,
-            ));
+            return unreviewed("Vapor Approve is turned off for this session.");
         }
         Err(StatusCode::CONFLICT) => {
-            return Ok(ask_response(
-                "Session launch policy does not permit automatic approvals.",
-                None,
-            ));
+            return unreviewed("Session launch policy does not permit automatic approvals.");
         }
         Err(_) => {
-            return Ok(ask_response(
+            return unreviewed(
                 "Could not verify session approval policy; deferring to interactive prompt.",
-                None,
-            ));
+            );
         }
     };
-    let revision = policy.revision;
-    let host_id = state.host_id().0.clone();
-    for candidate_run in [wrapper_session.as_str(), task.id.as_str()] {
-        match db.mission_run(&host_id, candidate_run) {
-            Ok(Some(run)) if run.waits_for_mailbox() => {
-                return Ok(ask_response(
-                    "This pass received a private answer. You decide in the terminal.",
-                    None,
-                ));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                return Ok(ask_response(
-                    "Could not verify Mission mailbox confinement; deferring to interactive prompt.",
-                    None,
-                ));
-            }
-        }
+    if summary.chars().count() > MAX_REQUEST_CHARS {
+        return ask_response("The request is longer than a judge reads.", None);
     }
+    if has_hidden_text(summary)
+        || req.reason.as_deref().is_some_and(has_hidden_text)
+        || req
+            .cwd
+            .as_deref()
+            .is_some_and(|c| has_hidden_text(c) || c.chars().any(char::is_control))
+    {
+        return ask_response(
+            "The request contains hidden or bidirectional control characters.",
+            None,
+        );
+    }
+    let revision = policy.revision;
 
     let session_account = task.account_id.clone().unwrap_or_else(|| {
         AccountId(format!(
@@ -839,90 +833,71 @@ async fn review_hook(
 
     let kind = parse_action_kind(&req.kind);
     let effective_request =
-        format_effective_request(kind, &summary, &effective_cwd, within_task_workspace);
+        format_effective_request(kind, summary, &effective_cwd, within_task_workspace);
     if effective_request.chars().count() > MAX_REQUEST_CHARS {
-        return Ok(ask_response(
-            "The request is longer than a judge reads.",
-            None,
-        ));
+        return ask_response("The request is longer than a judge reads.", None);
     }
     let requested_at = crate::state::DaemonState::now_secs();
     let seq = requested_at
         .saturating_mul(1_000_000)
         .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
     let approval_id = format!("{wrapper_session}/{seq}");
-    let effective_branch = checked_out_branch(std::path::Path::new(&effective_cwd));
+    let (task_branch, effective_branch) = hook_branches(task_cwd, &effective_cwd);
+    let disk = vapor_providers::links::Disk::default();
     let effective_facts = FloorFacts {
         cwd: &effective_cwd,
         home: home_str,
         branch: effective_branch.as_deref(),
-    };
-    let task_branch = if effective_cwd == task_cwd {
-        effective_branch.clone()
-    } else {
-        checked_out_branch(std::path::Path::new(task_cwd))
+        links: Some(&disk),
     };
     let task_facts = FloorFacts {
         cwd: task_cwd,
-        home: home_str,
         branch: task_branch.as_deref(),
+        ..effective_facts
     };
 
     // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
     //    with external `Cwd` folded into `effective_request`) and `effective_cwd` itself.
     if let Some(reason) = hard_floor_with(kind, &effective_request, &task_facts) {
-        return Ok(ask_response(reason, None));
+        return ask_response(reason, None);
     }
     if effective_cwd != task_cwd
-        && let Some(reason) = hard_floor_with(kind, &summary, &effective_facts)
+        && let Some(reason) = hard_floor_with(kind, summary, &effective_facts)
     {
-        return Ok(ask_response(reason, None));
+        return ask_response(reason, None);
     }
 
-    let permit = state.begin_observation().await;
-    let clock = permit
-        .as_ref()
-        .map(|_| vapor_providers::judge::ReviewClock::default());
-    let approve = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String, elapsed| {
+    let approve = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String| {
         if !hook_is_current(state, &task, &subject, &policy, &settings) {
             return ask_response(
                 "The session or its approval settings changed. Decide in the terminal.",
                 judge,
             );
         }
-        HookDecision::Approve(
-            Box::new(ApprovalRecord {
-                approval_id: approval_id.clone(),
-                session_id: SessionId(wrapper_session.clone()),
-                provider: req.provider,
-                account_id: session_account.clone(),
-                kind,
-                summary: redact_secrets(&effective_request),
-                client_reason: req.reason.as_deref().map(redact_secrets),
-                cwd: task_cwd.to_owned(),
-                state: ApprovalState::Approved,
-                judge,
-                rationale: Some(rationale),
-                withdrawn_on: None,
-                requested_at_secs: requested_at,
-                decided_at_secs: Some(crate::state::DaemonState::now_secs()),
-            }),
-            permit.map(|permit| HookMeasurement {
-                permit,
-                harness: task.account_id.clone(),
-                model: task.model.clone(),
-                judge: elapsed,
-                startup: clock.as_ref().and_then(|c| c.snapshot()),
-            }),
-        )
+        HookDecision::Approve(Box::new(ApprovalRecord {
+            approval_id: approval_id.clone(),
+            session_id: SessionId(wrapper_session.clone()),
+            provider: req.provider,
+            account_id: session_account.clone(),
+            kind,
+            summary: redact_secrets(&effective_request),
+            client_reason: req.reason.as_deref().map(redact_secrets),
+            cwd: task_cwd.to_owned(),
+            state: ApprovalState::Approved,
+            judge,
+            rationale: Some(rationale),
+            withdrawn_on: None,
+            requested_at_secs: requested_at,
+            decided_at_secs: Some(crate::state::DaemonState::now_secs()),
+        }))
     };
 
     // 2. Deterministic fast-allow only within the authorized session workspace.
     if settings.fast_allow
         && within_task_workspace
-        && let Some(reason) = fast_allow_for_oversight(kind, &summary, &effective_facts, oversight)
+        && let Some(reason) = fast_allow_for_oversight(kind, summary, &effective_facts, oversight)
     {
-        return Ok(approve(None, reason.into(), None));
+        return approve(None, reason.into());
     }
 
     // 3. Mid-tier remote judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`) via warm standby.
@@ -940,15 +915,21 @@ async fn review_hook(
         (None, Some(input)) => Some(input.to_owned()),
         (None, None) => None,
     };
-    let prompt = judge_prompt(&ApprovalContext {
-        client: req.provider.as_str(),
-        kind,
-        request: &effective_request,
-        client_reason: req.reason.as_deref(),
-        cwd: task_cwd,
-        task: task_desc.as_deref(),
-        screen_tail: "",
-    });
+    let prompt = match judge_prompt_with_branch(
+        &ApprovalContext {
+            client: req.provider.as_str(),
+            kind,
+            request: &effective_request,
+            client_reason: req.reason.as_deref(),
+            cwd: task_cwd,
+            task: task_desc.as_deref(),
+            screen_tail: "",
+        },
+        effective_facts.branch,
+    ) {
+        Ok(prompt) => prompt,
+        Err(reason) => return ask_response(reason, None),
+    };
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
     let ticket = {
@@ -956,6 +937,13 @@ async fn review_hook(
             .hook_judge_standby()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Handle::current();
+        standby.set_expiry_timer(move |at, expire| {
+            runtime.spawn(async move {
+                tokio::time::sleep_until(at.into()).await;
+                let _ = crate::blocking::run(expire).await;
+            });
+        });
         let accounts_for_prewarm = accounts.clone();
         standby.ensure_activated(
             config.clone(),
@@ -963,38 +951,29 @@ async fn review_hook(
             || true,
             move || Some(accounts_for_prewarm),
         );
-        standby
-            .ticket()
-            .with_deadline(review.deadline.into_std())
-            .with_clock(clock.clone())
+        standby.ticket().with_deadline(review.deadline.into_std())
     };
     let session_for_judge = session_account.clone();
     let reviewed = subject.clone();
     let review_outcome = crate::blocking::run(move || {
-        let started = Instant::now();
-        let result = ticket.review_while(
+        ticket.review_while(
             &config,
             &accounts,
             Some(&session_for_judge),
             &prompt,
             || review.active() && db.session_approval(&reviewed).ok() == Some((revision, true)),
-        );
-        (result, started.elapsed())
+        )
     })
     .await;
 
     match review_outcome {
-        Ok((Ok((Verdict::Approve { rationale }, judge)), elapsed)) => {
-            Ok(approve(Some(judge), rationale, Some(elapsed)))
-        }
-        Ok((Ok((Verdict::Escalate { rationale }, judge)), _)) => {
-            Ok(ask_response(rationale, Some(judge)))
-        }
-        Ok((Err(err), _)) => Ok(ask_response(
+        Ok(Ok((Verdict::Approve { rationale }, judge))) => approve(Some(judge), rationale),
+        Ok(Ok((Verdict::Escalate { rationale }, judge))) => ask_response(rationale, Some(judge)),
+        Ok(Err(err)) => ask_response(
             format!("No judge could decide: {}", err.into_message()),
             None,
-        )),
-        Err(_) => Ok(ask_response("Approval judge task failed.", None)),
+        ),
+        Err(_) => ask_response("Approval judge task failed.", None),
     }
 }
 
@@ -1023,6 +1002,32 @@ mod tests {
     }
 
     #[test]
+    fn an_implicit_push_uses_the_checkout_where_the_hook_runs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("nested");
+        for (dir, branch) in [(workspace.path(), "main"), (nested.as_path(), "topic")] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        }
+        let context = ApprovalContext {
+            client: "antigravity",
+            kind: ApprovalActionKind::Command,
+            request: "git push",
+            client_reason: None,
+            cwd: workspace.path().to_str().unwrap(),
+            task: None,
+            screen_tail: "",
+        };
+        let (task, effective) = hook_branches(context.cwd, nested.to_str().unwrap());
+        assert_eq!(task.as_deref(), Some("main"));
+        let prompt = judge_prompt_with_branch(&context, effective.as_deref()).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
+        assert_eq!(data["checked_out_branch"], "topic");
+        assert_eq!(data["cwd"], context.cwd);
+    }
+
+    #[test]
     fn the_newest_copy_of_each_request_is_kept_in_order() {
         let history = ApprovalHistory::default();
         history.record(&record("s", 1, ApprovalState::Reviewing));
@@ -1035,7 +1040,6 @@ mod tests {
         assert!(history.for_session("other").is_empty());
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn a_legacy_start_or_exit_cannot_override_the_wrappers_lifetime() {
         let history = ApprovalHistory::default();
@@ -1083,7 +1087,6 @@ mod tests {
         }
     }
 
-    // spec[verify health.review.outcomes]
     #[test]
     fn closing_the_session_explains_the_withdrawal_and_preserves_the_handoff() {
         let history = ApprovalHistory::default();
@@ -1112,7 +1115,6 @@ mod tests {
         assert_eq!(history.for_session("s")[0], confirmed);
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn a_late_wrapper_can_explain_an_inferred_withdrawal_once() {
         let history = ApprovalHistory::default();
@@ -1171,6 +1173,36 @@ mod tests {
         // A live wrapper's later final report of the same request replaces the withdrawn copy.
         assert!(history.record(&record("s", 1, ApprovalState::Approved)));
         assert_eq!(history.for_session("s")[0].state, ApprovalState::Approved);
+    }
+
+    #[test]
+    fn an_answer_counts_for_the_hook_that_waited_for_it() {
+        let history = ApprovalHistory {
+            since: 1_000,
+            ..ApprovalHistory::default()
+        };
+        let home = std::path::Path::new("/home");
+        let answered = |request: &str, at| history.answered("s", request, at, home);
+        let report = |n, state, at| {
+            history.record(&ApprovalRecord {
+                decided_at_secs: Some(at),
+                ..record("s", n, state)
+            })
+        };
+        assert!(report(1, ApprovalState::Withdrawn, 1_005));
+        assert!(!answered("cargo test", 1_005), "the menu only went away");
+
+        // The person answered while the hook waited for this daemon.
+        assert!(report(2, ApprovalState::Answered, 990));
+        assert!(answered("cargo test", 1_010));
+        assert!(!answered("cargo test --workspace", 1_010));
+        assert!(!history.answered("t", "cargo test", 1_010, home));
+
+        // Later the client asks for the same thing again.
+        assert!(!answered("cargo test", 1_060));
+        assert!(report(3, ApprovalState::Answered, 2_000));
+        assert!(answered("cargo test", 2_000));
+        assert!(!answered("cargo test", 2_001));
     }
 
     // Regression: every approval was handed to a Trail without the command, which refused
@@ -1300,29 +1332,29 @@ mod tests {
         assert_eq!(history.for_session(&format!("x{SESSIONS}")).len(), 1);
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[tokio::test(start_paused = true)]
     async fn a_silent_hook_returns_the_decision_before_the_client_stops_waiting() {
         let start = tokio::time::Instant::now();
         let reply = tokio::time::timeout(
             vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT,
-            HookReview::run(|_| std::future::pending()),
+            HookReview::run(Arc::new(|| false), |_| std::future::pending()),
         )
         .await
-        .expect("client stopped waiting")
-        .unwrap();
+        .expect("client stopped waiting");
         assert!(matches!(reply, HookDecision::Ask(r) if r.decision == "ask"));
         assert_eq!(start.elapsed(), Duration::from_secs(55));
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[tokio::test(start_paused = true)]
     async fn abandoning_a_hook_stops_its_reviewer() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let call = tokio::spawn(HookReview::run(move |review| async move {
-            assert!(tx.send(review).is_ok());
-            std::future::pending().await
-        }));
+        let call = tokio::spawn(HookReview::run(
+            Arc::new(|| false),
+            move |review| async move {
+                assert!(tx.send(review).is_ok());
+                std::future::pending().await
+            },
+        ));
         let reviewer = rx.await.unwrap();
         assert!(reviewer.active());
         call.abort();
@@ -1330,102 +1362,87 @@ mod tests {
         assert!(!reviewer.active());
     }
 
-    // spec[verify approval-request.judge.unavailable]
     #[tokio::test(start_paused = true)]
     async fn a_reply_at_the_hook_deadline_cannot_approve() {
-        let reply = HookReview::run(|review| async move {
+        let reply = HookReview::run(Arc::new(|| false), |review| async move {
             tokio::time::advance(Duration::from_secs(55)).await;
             assert!(!review.active());
-            Ok(HookDecision::Approve(
-                Box::new(record("late", 1, ApprovalState::Approved)),
-                None,
-            ))
+            HookDecision::Approve(Box::new(record("late", 1, ApprovalState::Approved)))
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(reply, HookDecision::Ask(r) if r.decision == "ask"));
     }
 
-    // spec[verify health.development.local]
-    // spec[verify health.sample.evidence]
-    #[test]
-    fn a_native_review_cannot_cross_a_change_in_health_consent() {
-        use vapor_store::local_health::{Development, Scope};
-
-        let dir = tempfile::tempdir().unwrap();
-        let local = Development::in_state(dir.path());
-        let measure = || HookMeasurement {
-            permit: local.permit().unwrap(),
-            harness: None,
-            model: None,
-            judge: Some(Duration::from_millis(17)),
-            startup: Some(vapor_proto::session_approval::ReviewerStartup::Standby),
-        };
-        local.configure(true).unwrap();
-        let old = measure();
-        local.configure(false).unwrap();
-        assert!(local.permit().is_none());
-        local.configure(true).unwrap();
-        let current = measure();
-        let approved = |id| record("hook", id, ApprovalState::Approved);
-        let writes = crate::blocking::HealthWrites::default();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap()
-            .block_on(async {
-                old.record(&writes, &approved(1), Duration::from_secs(30));
-                current.record(&writes, &approved(2), Duration::from_millis(21));
-                assert!(writes.drain().await);
-            });
-
-        let a = local.report(Scope::default()).unwrap().current.approvals;
-        assert_eq!(a.approved, 1);
-        assert_eq!(a.judge_ms.p95, Some(17));
-        assert_eq!(a.review_ms.p95, Some(21));
-        assert_eq!(a.reviewer_starts.standby, 1);
-        assert_eq!(
-            serde_json::to_value(a).unwrap()["sources"]["native_hook"],
-            1
-        );
+    #[tokio::test(start_paused = true)]
+    async fn the_persons_answer_stops_the_reviewer() {
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&answered);
+        let asks = Arc::new(move || seen.load(Ordering::Relaxed));
+        let reply = HookReview::run(asks, |review| async move {
+            assert!(review.active());
+            answered.store(true, Ordering::Relaxed);
+            assert!(!review.active());
+            HookDecision::Approve(Box::new(record("s", 1, ApprovalState::Approved)))
+        });
+        assert!(matches!(reply.await, HookDecision::Unreviewed(_)));
     }
 
-    // spec[verify health.review.outcomes]
-    #[test]
-    fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
-        use vapor_store::local_health::{Development, Scope};
-
-        let dir = tempfile::tempdir().unwrap();
-        let local = Development::in_state(dir.path());
-        local.configure(true).unwrap();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(exercise_hooks(&dir, local.clone()));
-
-        let report = |scope| local.report(scope).unwrap().current.approvals;
-        let all = report(Scope::default());
-        assert_eq!((all.auto, all.approved, all.reached_person), (1, 1, 0));
-        assert_eq!(all.auto_review_ms.count, 1);
-        assert_eq!(all.judge_ms.count, 0);
-        assert_eq!(all.request_to_write_ms.count, 0);
-        assert_eq!(all.acceptance_ms.count, 0);
-        let session = |name| {
-            report(Scope {
-                session: Some(name),
-                ..Scope::default()
-            })
+    // Claude Code ends a hook after the person's no. After their yes it lets the hook run on.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_the_person_answered_gets_no_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::state::DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.path().to_path_buf());
+        let session = state.adopt_session(vapor_proto::AdoptSessionRequest {
+            native_session_id: None,
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId("s".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            rex_session: None,
+            rex_block: None,
+        });
+        session.await.unwrap();
+        let hook = async |kind: &str, summary: &str| {
+            let request = ApproveHookRequest {
+                provider: ProviderKind::Claude,
+                tool_name: kind.into(),
+                kind: kind.into(),
+                summary: summary.into(),
+                cwd: Some("/w".into()),
+                reason: None,
+                user_input: None,
+            };
+            let person = Extension(crate::tokens::Writer::Person);
+            let reply = evaluate_hook(
+                State(state.clone()),
+                person,
+                Path("s".into()),
+                Json(request),
+            );
+            reply.await.unwrap().0.decision
         };
-        assert_eq!(session("wrapper-hook-1").approved, 1);
-        assert_eq!(session("other").approved, 0);
+        for (n, kind, asked, shown) in [
+            (1, "command", "cargo test", "cargo test"),
+            (2, "edit", "/w/src/main.rs", "Edit file: src/main.rs"),
+        ] {
+            assert_eq!(hook(kind, asked).await, "allow", "{asked}");
+            let answer = ApprovalRecord {
+                summary: shown.into(),
+                decided_at_secs: Some(crate::state::DaemonState::now_secs()),
+                ..record("s", n, ApprovalState::Answered)
+            };
+            state.emit_event(PoolEvent::ApprovalUpdated(answer));
+            assert_eq!(hook(kind, asked).await, "ask", "{asked}");
+        }
+        assert_eq!(hook("command", "cargo test --workspace").await, "allow");
     }
 
-    async fn exercise_hooks(
-        dir: &tempfile::TempDir,
-        local: vapor_store::local_health::Development,
-    ) {
+    #[tokio::test]
+    async fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
+        let dir = tempfile::tempdir().unwrap();
         use axum::body::Body;
         use axum::http::Request;
         use http_body_util::BodyExt as _;
@@ -1438,7 +1455,6 @@ mod tests {
             None,
         )
         .with_home_dir(dir.path().to_path_buf());
-        state.local_health(Some(local));
         let task = state
             .adopt_session(AdoptSessionRequest {
                 native_session_id: None,
@@ -1680,7 +1696,6 @@ mod tests {
         let (rev, enabled) = db.session_approval(&subject).unwrap();
         assert!(enabled);
 
-        // spec[verify approval-request.policy.scoped]
         // A positive verdict can arrive after a person changes the session policy.
         let settings = ApprovalSettings::load_from(Some(dir.path())).0;
         let original = state
@@ -1761,6 +1776,5 @@ mod tests {
         let history = state.session_approvals(&task.id).unwrap();
         assert_eq!(history.len(), 1, "{history:?}");
         assert_eq!(history[0].state, ApprovalState::Approved);
-        assert!(state.health_writes().drain().await);
     }
 }

@@ -160,7 +160,6 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_main_badge_keeps_the_entire_draft_in_the_echo_check(
         word in "[a-z]{1,12}", chunk in 1usize..=96, width in 48usize..=100,
     ) {
@@ -280,10 +279,8 @@ proptest! {
         let fq = read_folder_question_lines(ProviderKind::ClaudeCode, &folder_lines, 120);
         prop_assert!(fq.is_some(), "missed drifted Claude folder question: {folder_lines:#?}");
         let fq = fq.unwrap();
-        prop_assert_eq!(
-            fq.folders.as_slice(),
-            &["/tmp/vapor-fixture/project".to_string()]
-        );
+        prop_assert_eq!(fq.folder.as_deref(), Some("/tmp/vapor-fixture/project"));
+        prop_assert!(fq.repository.is_none());
         prop_assert_eq!(fq.next_step(), FolderStep::MoveDown);
         prop_assert_eq!(
             classify_claude_code_lines(&folder_lines),
@@ -858,6 +855,26 @@ fn homoglyphs_prose_clauses_and_broadened_grants_are_strictly_rejected() {
         req.unclear.is_some(),
         "case-shifted CODEX_NEVER must mark request unclear"
     );
+}
+
+/// Claude Code goes on past a limit when the account pays for more. The session never stops,
+/// so these notices are all that shows it.
+#[test]
+fn a_session_that_spends_usage_credits_is_not_an_ordinary_prompt() {
+    for notice in [
+        "  You're now using usage credits · Your 5-hour limit resets 10pm",
+        "  ⚠ Usage limit reached · brief included wrap-up, then usage credits",
+    ] {
+        let rows: Vec<String> = [RULE, "❯ ", RULE, notice]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_ne!(
+            classify_claude_code_lines(&rows),
+            ClaudeCodeState::EmptyInputBox,
+            "{notice}"
+        );
+    }
 }
 
 #[test]

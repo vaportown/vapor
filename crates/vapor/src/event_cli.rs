@@ -141,7 +141,6 @@ fn parse(args: &[String]) -> Result<EventCommand, String> {
 }
 
 /// What to tell a person whose daemon does not serve the event log.
-// spec[impl naming.compat.features]
 fn meta_refusal(status: u16, meta: Option<&Meta>) -> Option<String> {
     const RESTART: &str = "Install this version of Vapor and run `vapor daemon restart`.";
     match (status, meta) {
@@ -153,7 +152,8 @@ fn meta_refusal(status: u16, meta: Option<&Meta>) -> Option<String> {
             "The running daemon does not list the events feature. {RESTART}"
         )),
         (403, _) => Some(
-            "The daemon refused the request. The event log is readable only on its own host, not through Cloud Relay.".into(),
+            "The daemon refused the request. It answers only at its own address on this computer."
+                .into(),
         ),
         (status, _) => Some(format!("The daemon answered {status} for /v2/meta.")),
     }
@@ -407,7 +407,6 @@ mod tests {
 
     // A command learns what the daemon serves from /v2/meta: an older daemon
     // answers 404, and one without the feature lacks `events`.
-    // spec[verify naming.compat.features]
     #[test]
     fn an_older_daemon_is_explained_from_the_feature_list() {
         let older = meta_refusal(404, None).unwrap();
@@ -421,7 +420,7 @@ mod tests {
                 .unwrap()
                 .contains("events feature")
         );
-        assert!(meta_refusal(403, None).unwrap().contains("Cloud Relay"));
+        assert!(meta_refusal(403, None).unwrap().contains("its own address"));
     }
 
     // A reader whose daemon made its database again starts over: its position in

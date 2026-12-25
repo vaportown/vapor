@@ -4,15 +4,20 @@
 //! Save the client's model and permission choices without saving an argv.
 
 use crate::swap::RunnerConfig;
+use crate::swap::running::Kept;
+use vapor_proto::AccountId;
 use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
+use vapor_providers::model_cache;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::trail::{model_id, uuid};
 
-pub(super) fn capture(
+/// The options that a session can be opened with again, and whether these are all of them.
+pub(super) fn known(
     config: &RunnerConfig,
     kind: ProviderKind,
-    route: Option<&vapor_providers::mission_routing::ModelRoute>,
-) -> Option<Options> {
+    login: &AccountId,
+    used: Option<&Kept>,
+) -> (Options, bool) {
     let mut opts = Options {
         model: None,
         effort: None,
@@ -26,57 +31,134 @@ pub(super) fn capture(
         followup: config.auto_followup,
         primer: config.primer,
     };
-    if let Some(r) = route {
-        opts.model = Some(r.model.clone());
-        opts.effort = Some(r.effort.clone());
-        arguments(kind, &opts)?;
-        return Some(opts);
-    }
-    if kind != config.provider {
-        return Some(opts);
-    }
-    opts.model.clone_from(&config.model);
-    let mut args = config.extra_args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .map_or((arg, None), |(key, v)| (key, Some(v)));
-        let mut value = || value.or_else(|| args.next());
-        match (kind, key) {
-            (_, "--model") | (Codex, "-m") => opts.model = Some(value()?.into()),
-            (Claude | Antigravity, "--effort") => opts.effort = Some(value()?.into()),
-            (Codex, "-c" | "--config") => {
-                let (setting, val) = value()?.split_once('=')?;
-                if setting != "model_reasoning_effort" {
-                    return None;
-                }
-                opts.effort = Some(val.trim_matches('"').to_owned());
-            }
-            (Codex, "-s" | "--sandbox") => opts.sandbox = Some(value()?.into()),
-            (Codex, "-a" | "--ask-for-approval") => opts.approval = Some(value()?.into()),
-            (Claude, "--permission-mode") | (Antigravity, "--mode") => {
-                opts.mode = Some(value()?.into())
-            }
-            (Claude, "--resume" | "--session-id" | "-r")
-            | (Antigravity, "--conversation" | "--resume" | "-r")
-            | (Codex, "resume") => {
-                if !uuid(value()?) {
-                    return None;
-                }
-            }
-            (Antigravity, "--prompt-interactive" | "-i") => {
-                value()?;
-            }
-            (_, word) if !word.starts_with('-') => {}
-            // Unknown flags can change the workspace or permission policy.
-            _ => return None,
+    let mut all = true;
+    if kind == config.provider {
+        opts.model.clone_from(&config.model);
+        // The picked model is no argument of the session's, so name it first: the person's
+        // own arguments come after it and win.
+        let picked = config
+            .started
+            .as_ref()
+            .and_then(|(home, started)| {
+                let offer = model_cache::offer(home, login, started.family)?;
+                Some(offer.args(started))
+            })
+            .unwrap_or_default();
+        let mut args = picked
+            .iter()
+            .chain(&config.extra_args)
+            .map(String::as_str)
+            .take_while(|arg| *arg != "--");
+        while let Some(arg) = args.next() {
+            all &= take(&mut opts, kind, arg, &mut args).is_some();
         }
     }
-    arguments(kind, &opts)?;
-    Some(opts)
+    note(&mut opts, used);
+    all &= leave_out_unknown(kind, &mut opts).is_empty();
+    (opts, all)
+}
+
+/// Takes out every word that no start of this client may name, and answers with the names of
+/// those options. One of them is no reason to forget the others.
+pub(super) fn leave_out_unknown(kind: ProviderKind, opts: &mut Options) -> Vec<&'static str> {
+    type Field = fn(&mut Options) -> &mut Option<String>;
+    let fields: [(&str, Field); 5] = [
+        ("model", |opts| &mut opts.model),
+        ("effort", |opts| &mut opts.effort),
+        ("sandbox", |opts| &mut opts.sandbox),
+        ("approval", |opts| &mut opts.approval),
+        ("mode", |opts| &mut opts.mode),
+    ];
+    let unknown = fields.into_iter().filter(|(_, field)| {
+        let mut one = Options::default();
+        field(&mut one).clone_from(field(opts));
+        let unknown = arguments(kind, &one).is_none();
+        if unknown {
+            *field(opts) = None;
+        }
+        unknown
+    });
+    unknown.map(|(name, _)| name).collect()
+}
+
+/// The strictest start of this client: it only reads, and the person answers its questions.
+pub(super) fn only_read(kind: ProviderKind, opts: &mut Options) {
+    if kind == Codex {
+        opts.sandbox = Some("read-only".into());
+        opts.approval = Some("on-request".into());
+    } else {
+        opts.mode = Some("plan".into());
+    }
+    opts.permissions = if opts.permissions.starts_with("no-copy:") {
+        "no-copy:off".into()
+    } else {
+        "off".into()
+    };
+    opts.native_review = false;
+}
+
+/// Takes one option with its value. An unknown one can change the workspace or the permission
+/// policy, so it answers nothing for it.
+fn take<'a>(
+    opts: &mut Options,
+    kind: ProviderKind,
+    arg: &'a str,
+    args: &mut impl Iterator<Item = &'a str>,
+) -> Option<()> {
+    let (key, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(key, value)| (key, Some(value)));
+    let mut value = || value.or_else(|| args.next());
+    match (kind, key) {
+        (_, "--model") | (Codex, "-m") => opts.model = Some(value()?.into()),
+        (Claude | Antigravity, "--effort") => opts.effort = Some(value()?.into()),
+        (Codex, "-c" | "--config") => {
+            let (setting, val) = value()?.split_once('=')?;
+            if setting != "model_reasoning_effort" {
+                return None;
+            }
+            opts.effort = Some(val.trim_matches('"').to_owned());
+        }
+        (Codex, "-s" | "--sandbox") => opts.sandbox = Some(value()?.into()),
+        (Codex, "-a" | "--ask-for-approval") => opts.approval = Some(value()?.into()),
+        (Claude, "--permission-mode") | (Antigravity, "--mode") => {
+            opts.mode = Some(value()?.into())
+        }
+        (Claude, "--resume" | "--session-id" | "-r")
+        | (Antigravity, "--conversation" | "--resume" | "-r")
+        | (Codex, "resume") => {
+            if !uuid(value()?) {
+                return None;
+            }
+        }
+        (Antigravity, "--prompt-interactive" | "-i") => {
+            value()?;
+        }
+        (_, word) if !word.starts_with('-') => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+/// What the launch really used outranks what the session's own options say.
+fn note(opts: &mut Options, used: Option<&Kept>) {
+    let Some(used) = used else {
+        return;
+    };
+    if let Some(model) = used.model() {
+        opts.model = Some(model.to_owned());
+    }
+    // Ultracode is no level. The client's own record brings it back.
+    // After `/effort auto` a restore names no level either.
+    if used.effort() == Some("auto") {
+        opts.effort = None;
+    }
+    if let Some(effort) = used
+        .effort()
+        .filter(|e| vapor_providers::mission_routing::supported_effort(e))
+    {
+        opts.effort = Some(effort.to_owned());
+    }
 }
 
 pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
@@ -118,7 +200,9 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
     }
     if let Some(mode) = &opts.mode {
         let name = match (kind, mode.as_str()) {
-            (Claude, "default" | "plan" | "manual" | "acceptEdits" | "auto") => "--permission-mode",
+            (Claude, "default" | "plan" | "manual" | "acceptEdits" | "auto" | "dontAsk") => {
+                "--permission-mode"
+            }
             (Antigravity, "plan" | "accept-edits" | "auto") => "--mode",
             _ => return None,
         };
@@ -135,7 +219,34 @@ mod tests {
         let mut config = RunnerConfig::new(kind, "/work");
         config.initial_prompt = Some("private turn".into());
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
-        capture(&config, kind, None)
+        let (options, all) = known(&config, kind, &AccountId("a".into()), None);
+        all.then_some(options)
+    }
+
+    #[test]
+    fn a_picked_model_is_restored() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".cache/vapor");
+        std::fs::create_dir_all(&cache).unwrap();
+        let lists = serde_json::json!({"a": {
+            "folder": "", "program": "", "asked": 1, "read": 1,
+            "offers": [{"login": "a", "family": "opus", "release": "claude-opus-9",
+                        "efforts": ["high"]}],
+        }});
+        std::fs::write(cache.join("models.json"), lists.to_string()).unwrap();
+        let mut config = RunnerConfig::new(Claude, "/work");
+        config.started = Some((
+            home.path().to_owned(),
+            vapor_proto::dispatch::Started::new(
+                vapor_proto::home::Family::Opus,
+                Some(vapor_proto::home::Effort::High),
+            ),
+        ));
+        let (options, _) = known(&config, Claude, &AccountId("a".into()), None);
+        assert_eq!(
+            arguments(Claude, &options).unwrap(),
+            ["--model", "claude-opus-9", "--effort", "high"]
+        );
     }
 
     #[test]
@@ -233,6 +344,30 @@ mod tests {
             &["--ask-for-approval"],
         ] {
             assert!(saved(Codex, args).is_none(), "{args:?}");
+        }
+        // Without Rex the session still opens again with what is known.
+        let mut config = RunnerConfig::new(Claude, "/work");
+        for (args, kept) in [
+            (
+                "--verbose --permission-mode plan --settings mine.json --model opus",
+                "--model opus --permission-mode plan",
+            ),
+            (
+                "--permission-mode dontAsk --effort enormous",
+                "--permission-mode dontAsk",
+            ),
+            (
+                "--dangerously-skip-permissions --effort max",
+                "--effort max",
+            ),
+        ] {
+            config.extra_args = args.split(' ').map(str::to_owned).collect();
+            let options = super::super::for_registration(&config);
+            assert_eq!(
+                arguments(Claude, &options).unwrap().join(" "),
+                kept,
+                "{args}"
+            );
         }
         let mut options = saved(Claude, &[]).unwrap();
         options.model = Some("--settings".into());

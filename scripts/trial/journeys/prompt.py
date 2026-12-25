@@ -1,0 +1,191 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""The prompt and what it starts: the list of models, names, earlier prompts, a login without room, two Enters, and a restart of the screen."""
+import sys
+
+from home import choice, comes, until
+from journeys import journey
+
+
+@journey("prompt.models", "prompt.choice", "prompt.start", limit=150)
+def models(home):
+    """Each client is picked in the list, with another model and a low effort. Then Up brings the prompts back."""
+    for client in ("claude", "codex", "agy"):
+        home.login(client)
+    home.begin()
+    me = home.screen()
+    for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
+        prompt = f"Write a {client} note"
+        me.type(prompt)
+        me.sees(prompt, "Claude · Opus", "· max")  # The choice of the last one was for that one alone.
+        me.key("tab")
+        me.sees("MODELS", "Claude", "Codex", "Mission", "EFFORT")
+        me.picture(f"models-{client}")
+        me.tap(name)
+        me.sees(f"· {name}")
+        me.tap("low")
+        me.key("enter")
+        me.sees(f"Started {name}")
+        new = home.client(prompt)
+        got = choice(new["args"])
+        home.check(new["client"] == client and model in str(got[0]) and got[1] == "low", f"{name} low started {new['client']} with {got}")
+    me.sees("3 done")
+    me.picture("three-started")
+    for client in ("agy", "codex", "claude"):
+        me.key("up")
+        me.sees(f"❯ Write a {client} note")
+    me.key("down", "down", "down")
+    me.sees("Describe the work")
+
+
+@journey("prompt.names", limit=100)
+def names(home):
+    home.login("claude")
+    home.login("codex")
+    home.begin()
+    me = home.screen()
+    me.type("Ask ben@home.example @s")
+    me.sees("@ PICK", "@sol", "@sonnet")
+    me.picture("names")
+    me.type("ol")
+    me.key("enter")
+    me.sees("Started Sol")
+    new = home.client("Ask ben")
+    home.check(new["first"] == "Ask ben@home.example", f"the client got “{new['first']}”")
+    home.check("sol" in str(choice(new["args"])[0]), f"it runs {choice(new['args'])}")
+    notes = home.root / "work" / "notes"
+    notes.mkdir(exist_ok=True)
+    (notes / "upload-plan.md").write_text("Try it twice.\n")
+    me.type("Follow @uplo")
+    me.sees("@notes/upload-plan.md")
+    me.picture("files")
+    me.key("tab", "enter")  # The file stays in the prompt, and the second key starts it.
+    me.sees("Started Opus")
+    new = home.client("Follow")
+    home.check(new["first"] == "Follow @notes/upload-plan.md", f"the client got “{new['first']}”")
+
+
+@journey("prompt.names", limit=100)
+def commands(home):
+    """A command does what its key does, and any other word after a slash goes to the client."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.type("/")
+    me.sees("/ COMMANDS", "/model", "/clear")
+    me.picture("commands")
+    me.type("effort low")
+    me.key("enter")
+    me.sees("· low", "Describe the work")
+    me.type("/review the last change")
+    me.key("enter")
+    me.sees("Started Opus low")
+    new = home.client("/review")
+    home.check(new["first"] == "/review the last change", f"the client got “{new['first']}”")
+    home.check(choice(new["args"])[1] == "low", f"it runs {choice(new['args'])}")
+
+
+@journey("prompt.models", limit=100)
+def used_up(home):
+    home.login("claude", five=100, five_resets=1.5)
+    home.begin()
+    me = home.screen()
+    me.sees("5h limit")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("No login has room for", "Fix the upload")
+    me.picture("used-up")
+    home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
+
+
+@journey("prompt.voice", limit=60)
+def speak(home):
+    """Nobody can speak to this machine. The screen says why, and the prompt goes on as before."""
+    if sys.platform == "darwin":
+        return  # There the program would ask for the microphone.
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.sees("Describe the work")
+    home.check("oice" not in me.text(), "a machine that can't listen offers the key to speak")
+    me.type("/voice")
+    me.key("enter")
+    me.sees("Voice needs a Mac")
+    me.picture("no-voice")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("Started Opus")
+    new = home.client("Fix the upload")
+    home.check(new["first"] == "Fix the upload", f"the client got “{new['first']}”")
+
+
+@journey("prompt.default", limit=120)
+def stands_in(home):
+    """The default has no room. The prompt names an equal model on another client and says why, and Enter starts that one."""
+    home.login("claude", five=100, five_resets=1.5)
+    home.login("codex")
+    home.begin()
+    me = home.screen()
+    me.sees("Codex · Astra", "Claude is full until")
+    me.picture("stands-in")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("Started Astra")
+    new = home.client("Fix the upload")
+    got = choice(new["args"])
+    home.check(new["client"] == "codex" and "astra" in str(got[0]), f"Astra started {new['client']} with {got}")
+
+
+@journey("prompt.default", limit=100)
+def stays(home):
+    """With "Switch logins" off, nothing stands in for a default without room. It says so, and Enter starts nothing."""
+    home.login("claude", five=100, five_resets=1.5)
+    home.login("codex")
+    home.begin()
+    home.vapor("settings", "switch-logins", "off")
+    me = home.screen()
+    me.sees("Claude · Opus", "5h limit")
+    me.picture("stays")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("No login has room for", "Fix the upload")
+    home.check(not home.calls("prompt"), "a client got the prompt although nobody chose it")
+
+
+@journey("prompt.start", "screen.restart", limit=120)
+def two_enters(home):
+    """The second Enter comes before the first one is answered. Then the screen ends with a prompt that wasn't sent."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.type("Fix the upload")
+    me.key("enter")
+    home.app.key("enter")
+    home.app.key("enter")
+    home.client("Fix the upload")
+    until(lambda: home.calls("step") and home.calls("step")[-1]["step"] == "say", "the session isn't done")
+    home.check(len(home.calls("prompt")) == 1, f"three Enters sent {len(home.calls('prompt'))} prompts")
+    me.type("Then write the notes")
+    me.key("tab")
+    me.tap("Sonnet")
+    me.sees("Claude · Sonnet")  # The list has the name before the tap has arrived, too.
+    me.end()
+    again = home.screen("again")
+    again.sees("Then write the notes", "Claude · Sonnet")
+    again.picture("after-restart")
+
+
+@journey("prompt.start", limit=60)
+def preview(home):
+    """The preview beside the prompt goes to what was just started, as Enter would."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.size(156, 60)
+    for prompt in ("Fix the upload", "Write the notes"):
+        me.type(prompt)
+        me.key("enter")
+        me.sees("Started")
+        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”")
+        me.picture("started")

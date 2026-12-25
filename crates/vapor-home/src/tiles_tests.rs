@@ -1,0 +1,1279 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::layout::{Frame, Region};
+use crate::paint::Canvas;
+use crate::sample::{NOW, busy, rough};
+use crate::saved::Saved;
+use crate::screen::{Effect, Screen, parts};
+use crate::theme::Theme;
+use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use vapor_proto::home::{Changing, HomeEvent, HomeRequest, Live, MomentLine, Now, PullState};
+
+fn cx(width: u16, rows: u16) -> Cx {
+    Cx {
+        width,
+        rows,
+        focused: false,
+        now: NOW,
+        utc_offset: 0,
+        pictures: false,
+        room: None,
+        tall: false,
+        tiles: true,
+        beside: None,
+    }
+}
+
+/// The upload test, as the daemon sends it.
+fn upload() -> Recent {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        event: HomeEvent,
+    }
+    let text = include_str!("../../vapor-proto/fixtures/home-recent-v1.json");
+    let fixture: Fixture = serde_json::from_str(text).unwrap();
+    let HomeEvent::Change(change) = fixture.event else {
+        panic!("the fixture holds a change");
+    };
+    change.recent.into_iter().next().unwrap()
+}
+
+fn moment(kind: MomentKind, text: &str) -> Moment {
+    Moment {
+        at: NOW,
+        kind,
+        open: false,
+        text: text.into(),
+        lines: Vec::new(),
+        added: None,
+        removed: None,
+    }
+}
+
+fn session(state: SessionState) -> Session {
+    let home = busy();
+    Session {
+        state,
+        ..home.session("s0").unwrap().clone()
+    }
+}
+
+/// The words of each row, without the spaces at its end.
+fn text(rows: &[Line]) -> Vec<String> {
+    let row = |line: &Line| line.text().trim_end().to_owned();
+    rows.iter().map(row).collect()
+}
+
+fn upload_tile(rows: u16) -> Vec<Line> {
+    let session = session(SessionState::Working);
+    tile(&session, Some(&upload()), &busy(), &cx(49, rows))
+}
+
+// [sessions.options]
+#[test]
+fn the_preview_explains_missing_settings_before_reopening() {
+    let mut closed = session(SessionState::Closed);
+    for width in [40, 60, 80] {
+        for missing in [true, false] {
+            closed.uses_current_settings = missing;
+            let rows = preview(&closed, None, &[], &busy(), &cx(width, 12));
+            let words = text(&rows)
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                words.contains(
+                    "Runs with your settings. Vapor 0.7.85 didn't keep this session's own."
+                ),
+                missing,
+                "{words}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
+    let rows = upload_tile(15);
+    assert_eq!(
+        text(&rows),
+        [
+            "● Fix the flaky upload test  2m",
+            "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
+            "Found the race: the retry starts before the…",
+            "",
+            "",
+            "The retry starts before the lock is released,",
+            "so two jobs write the same part.",
+            "",
+            "Edited  src/upload/queue.rs  +2  -2",
+            "Ran     cargo test upload -- --count 50",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ]
+    );
+    let open = Some(Tap("open s0".into()));
+    assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
+}
+
+/// Second look at start-fixes. A tile keeps both lines about its work when the session runs what
+/// the person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
+    let ran = Session {
+        launch: Some(vapor_proto::dispatch::Launched {
+            client: vapor_proto::home::Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(vapor_proto::home::Effort::High),
+            changed: false,
+        }),
+        ..session(SessionState::Working)
+    };
+    let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
+    assert_eq!(text(&rows), text(&upload_tile(15)));
+}
+
+#[test]
+fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
+    let has = |rows, words: &str| {
+        text(&upload_tile(rows))
+            .iter()
+            .any(|row| row.contains(words))
+    };
+    let all = [
+        "Fix the",
+        "Found the race",
+        "The retry starts",
+        "Ran ",
+        "Edited",
+    ];
+    for (rows, shown) in [
+        (11, 5),
+        (10, 4),
+        (9, 3),
+        (7, 3),
+        (6, 2),
+        (3, 2),
+        (2, 1),
+        (1, 1),
+    ] {
+        for (i, words) in all.iter().enumerate() {
+            assert_eq!(has(rows, words), i < shown, "{words} with {rows} rows");
+        }
+    }
+    let last = |rows| text(&upload_tile(rows)).pop().unwrap();
+    assert_eq!(last(3), "Found the race: the retry starts before the…");
+    // What goes on right now stays longest.
+    assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
+    assert_eq!(
+        text(&upload_tile(7))[5],
+        "The retry starts before the lock is released,…"
+    );
+}
+
+#[test]
+fn the_ground_shows_who_needs_the_person_and_who_works() {
+    let until = None;
+    for (state, ground) in [
+        (SessionState::NeedsYou, Ground::Alarm),
+        (SessionState::Working, Ground::Soft),
+        (SessionState::Done, Ground::None),
+        (SessionState::WaitingForUsage { until }, Ground::None),
+        (SessionState::Closed, Ground::None),
+    ] {
+        let session = session(state);
+        let rows = tile(&session, Some(&upload()), &busy(), &cx(49, 12));
+        assert!(rows[..4].iter().all(|row| row.ground == Ground::None));
+        assert!(
+            rows[4..].iter().all(|row| row.ground == ground),
+            "{state:?}"
+        );
+        let grounds = |rows: &[Line]| rows.iter().filter(|r| r.ground == ground).count();
+        if ground != Ground::None {
+            assert_eq!((rows.len(), grounds(&rows)), (12, 8), "{state:?}");
+        }
+        // A session that needs someone is red without a word of it, too. Any other ground would
+        // be an empty field.
+        let empty = tile(&session, None, &busy(), &cx(49, 12));
+        let red = usize::from(ground == Ground::Alarm) * 8;
+        let colored = empty.iter().filter(|row| row.ground != Ground::None);
+        assert_eq!(colored.count(), red, "{state:?}");
+        // With many sessions there is no room for words, and the title gets the ground. Tiles
+        // of two rows stand directly under each other, so theirs would run together.
+        let low = |rows| tile(&session, None, &busy(), &cx(49, rows));
+        assert_eq!(grounds(&low(3)), 3, "{state:?}");
+        assert!(low(2).iter().all(|row| row.ground == Ground::None));
+    }
+}
+
+#[test]
+fn the_last_step_shows_the_newest_line_that_came_back() {
+    let mut recent = upload();
+    let line = |text: &str| MomentLine {
+        kind: LineKind::Plain,
+        text: text.into(),
+    };
+    recent.moments.last_mut().unwrap().lines = vec![line("Run 30 of 50"), line("Run 31 of 50")];
+    let session = session(SessionState::Working);
+    let rows = tile(&session, Some(&recent), &busy(), &cx(49, 15));
+    assert_eq!(text(&rows)[10], "        Run 31 of 50");
+    assert!(!text(&rows).iter().any(|row| row.contains("Run 30")));
+}
+
+#[test]
+fn an_attempt_that_failed_keeps_the_reason_in_the_tile_and_preview() {
+    for (tool, reason) in [
+        ("Edit src/parse.rs", "target content not found in file"),
+        ("Command make test", "command timed out"),
+    ] {
+        let mut attempt = moment(MomentKind::Used, tool);
+        attempt.lines.push(MomentLine {
+            kind: LineKind::Failed,
+            text: reason.into(),
+        });
+        let moments = [attempt];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            let visible = cut(reason, usize::from(width) - 4 - VERB);
+            for (rows, expected) in [(text(&tile), reason), (text(&preview), visible.as_str())] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                let first = shown.next().unwrap();
+                assert!(first.contains(tool) && first.ends_with("failed"));
+                assert_eq!(shown.next().unwrap().trim(), expected);
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
+    for (kind, target, verb) in [
+        (MomentKind::Ran, "make deploy", "Ran"),
+        (MomentKind::Edited, "src/parse.rs", "Edited"),
+    ] {
+        let mut step = moment(kind, target);
+        step.lines.push(MomentLine {
+            kind: LineKind::Plain,
+            text: "Stopped while it ran".into(),
+        });
+        let moments = [step];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            for rows in [text(&tile), text(&preview)] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                assert_eq!(shown.next().unwrap(), &format!("{verb:8}{target}"));
+                assert_eq!(shown.next().unwrap().trim(), "Stopped while it ran");
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_command_that_waits_for_the_persons_leave_has_not_run() {
+    let command = |state| {
+        let session = session(state);
+        let mut recent = upload();
+        recent.moments.last_mut().unwrap().open = true;
+        let tile = tile(&session, Some(&recent), &busy(), &cx(49, 15));
+        let preview = preview(&session, Some(&recent), &[], &busy(), &cx(81, 90));
+        let running = |rows: &[Line]| {
+            let rows = text(rows);
+            rows.iter().any(|row| row.starts_with("Running cargo"))
+        };
+        assert!(
+            text(&preview)
+                .iter()
+                .any(|row| row.starts_with("Ran     cargo"))
+        );
+        (running(&tile), running(&preview))
+    };
+    assert_eq!(command(SessionState::Working), (true, true));
+    assert_eq!(command(SessionState::NeedsYou), (false, false));
+}
+
+#[test]
+fn a_step_that_happened_stays_while_the_next_one_waits() {
+    let home = busy();
+    let mut recent = upload();
+    recent.moments = vec![
+        moment(MomentKind::Said, "I look at the parser first."),
+        moment(MomentKind::Read, "src/parse.rs"),
+    ];
+    for width in [40, 60, 80] {
+        let cx = cx(width, 40);
+        let check = |recent: &Recent, state, editing| {
+            let session = session(state);
+            for rows in [
+                tile(&session, Some(recent), &home, &cx),
+                preview(&session, Some(recent), &[], &home, &cx),
+            ] {
+                let shown = text(&rows).join("\n");
+                assert!(shown.contains("Read    src/parse.rs"), "{shown}");
+                assert_eq!(shown.contains("src/test.rs"), editing, "{shown}");
+                if editing {
+                    assert!(shown.contains("Editing src/test.rs"), "{shown}");
+                }
+            }
+        };
+        check(&recent, SessionState::NeedsYou, false);
+        let mut edit = moment(MomentKind::Edited, "src/test.rs");
+        edit.open = true;
+        recent.moments.push(edit);
+        check(&recent, SessionState::Working, true);
+        check(&recent, SessionState::NeedsYou, false);
+        recent.moments.pop();
+    }
+}
+
+#[test]
+fn a_tile_says_what_a_session_waits_for() {
+    let home = busy();
+    let words = |id: &str, state| {
+        let session = Session {
+            state,
+            ..home.session(id).unwrap().clone()
+        };
+        doing(&session, &home, &cx(49, 3))
+    };
+    let mut needs = home.needs.iter();
+    let request = needs.find(|need| need.session.as_deref() == Some("s1"));
+    assert_eq!(words("s1", SessionState::NeedsYou), request.unwrap().text);
+    let until = Some(NOW + 2 * 86_400 + 40 * 60);
+    let waits = SessionState::WaitingForUsage { until };
+    assert_eq!(words("s0", waits), "No usage left. It returns Sat 4pm.");
+    let waits = SessionState::WaitingForUsage { until: Some(NOW) };
+    assert_eq!(words("s0", waits), "No usage left.");
+    let summary = home.session("s5").unwrap().summary.clone();
+    assert_eq!(words("s5", SessionState::Done), summary);
+}
+
+// [screen.foot]
+/// Only a high risk is red.
+#[test]
+fn a_waiting_session_has_the_sign_and_the_name_of_its_request() {
+    let session = session(SessionState::NeedsYou);
+    let mut home = busy();
+    let said = |home: &Home| {
+        let words = in_full(&session, home, &cx(120, 3));
+        let words = fit::line(words, Vec::new(), 120).text();
+        words.split(" · ").next().unwrap().to_owned()
+    };
+    let asks = Need {
+        session: Some(session.id.clone()),
+        ..home.needs[0].clone()
+    };
+    for (kind, care, tone, mark, words) in [
+        (
+            NeedKind::Permission,
+            true,
+            Tone::NeedsYou,
+            "!",
+            "high-risk permission",
+        ),
+        (
+            NeedKind::Permission,
+            false,
+            Tone::Caution,
+            "!",
+            "permission",
+        ),
+        (NeedKind::Question, false, Tone::Text, "?", "question"),
+        (NeedKind::SignIn, false, Tone::Text, "◇", "sign-in"),
+    ] {
+        let need = Need {
+            kind,
+            care,
+            ..asks.clone()
+        };
+        // The person put the request off, so everything else of the session comes first.
+        let of = |kind| Need {
+            kind,
+            ..asks.clone()
+        };
+        home.needs = vec![of(NeedKind::Review), of(NeedKind::Usage), need.clone()];
+        assert_eq!(sign(&session, &home), Piece::new(tone, mark), "{kind:?}");
+        assert_eq!(sign(&session, &home), queue::sign(&need));
+        assert_eq!(said(&home), words);
+    }
+    home.needs.clear();
+    assert_eq!(sign(&session, &home), Piece::new(Tone::Caution, "!"));
+    assert_eq!(said(&home), "needs you");
+}
+
+#[test]
+fn a_command_under_a_title_keeps_its_lines() {
+    let mut home = busy();
+    let session = session(SessionState::NeedsYou);
+    let mut need = home.needs[0].clone();
+    need.session = Some(session.id.clone());
+    need.kind = NeedKind::Permission;
+    need.text = "set -eu\nscripts/backup.sh --to /Volumes/Backup --verify".into();
+    home.needs = vec![need];
+    let under = |home: &Home, rows| {
+        let rows = text(&tile(&session, None, home, &cx(40, rows)));
+        rows[1..].to_vec()
+    };
+    let start = ["set -eu", "scripts/backup.sh --to /Volumes/Backu…"];
+    assert_eq!(under(&home, 3), start);
+    let shown = text(&preview(&session, None, &[], &home, &cx(40, 30)));
+    let command = [
+        "set -eu",
+        "scripts/backup.sh --to /Volumes/Backup",
+        "    --verify",
+    ];
+    assert!(shown.windows(3).any(|rows| rows == command), "{shown:?}");
+    // A question is a text like any other.
+    home.needs[0].kind = NeedKind::Question;
+    home.needs[0].text = "Which of the two backups may go, the one from March or April?".into();
+    let question = [
+        "Which of the two backups may go, the",
+        "one from March or April?",
+    ];
+    assert_eq!(under(&home, 3), question);
+}
+
+#[test]
+fn a_long_title_goes_on_where_a_summary_is_missing() {
+    let home = rough();
+    let new = home.session("s0").unwrap();
+    let rows = |height| text(&tile(new, None, &home, &cx(49, height)));
+    let title = [
+        "● Find out why the nightly export of the  2m",
+        "customer list stops after the first…",
+        "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
+    ];
+    assert_eq!(rows(3), title);
+    assert_eq!(rows(12)[..3], title);
+    // One that fits has its row, as ever.
+    let short = Session {
+        summary: String::new(),
+        ..session(SessionState::Working)
+    };
+    let rows = text(&tile(&short, None, &home, &cx(49, 3)));
+    assert_eq!(rows, ["● Fix the flaky upload test  2m", title[2], ""]);
+}
+
+#[test]
+fn the_title_of_a_closed_session_is_dim_in_a_list_only() {
+    let title = |state, rows| {
+        let tile = tile(&session(state), None, &busy(), &cx(49, rows));
+        let Piece::Text { tone, .. } = tile[0].left[2] else {
+            panic!("the title is a text");
+        };
+        tone
+    };
+    assert_eq!(title(SessionState::Closed, 1), Tone::Dim);
+    assert_eq!(title(SessionState::Closed, 3), Tone::Title);
+    assert_eq!(title(SessionState::Done, 1), Tone::Title);
+}
+
+#[test]
+fn a_closed_session_says_when_it_ended() {
+    let ended = |ago| {
+        let closed = Session {
+            updated: NOW - ago,
+            ..session(SessionState::Closed)
+        };
+        text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
+    };
+    assert_eq!(ended(11 * 60), "↺ Fix the flaky upload test  3:09pm");
+    assert_eq!(ended(2 * 86_400), "↺ Fix the flaky upload test  Tue");
+}
+
+#[test]
+fn a_finished_reply_and_its_newer_turn_summary_stand_apart_from_the_chapter() {
+    let home = busy();
+    let mut session = session(SessionState::Done);
+    session.summary = "The lock held for 50 runs.".into();
+    let mut recent = upload();
+    recent.moments = vec![moment(MomentKind::Said, "Both workers passed.")];
+    let chapters: Vec<_> = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == "s0")
+        .collect();
+    let rows = preview(&session, Some(&recent), &chapters, &home, &cx(70, 25));
+    let shown = text(&rows).join("\n");
+    for want in [
+        "Fix the race",
+        "The lock held for 50 runs.",
+        "Both workers passed.",
+    ] {
+        assert_eq!(shown.matches(want).count(), 1, "{shown}");
+    }
+}
+
+#[test]
+fn a_run_of_tools_leaves_the_latest_words_in_view() {
+    let home = busy();
+    let session = session(SessionState::Working);
+    let mut recent = upload();
+    recent.moments = vec![moment(MomentKind::Said, "The retry holds the lock.")];
+    for _ in 0..30 {
+        recent
+            .moments
+            .push(moment(MomentKind::Ran, "cargo test upload"));
+    }
+    let mut chapters: Vec<_> = home.chapters.iter().filter(|c| c.session == "s0").collect();
+    chapters.reverse();
+    for width in [40, 80, 120] {
+        let cx = cx(width, 23);
+        let rows = preview(&session, Some(&recent), &chapters, &home, &cx);
+        let words = text(&rows).join("\n");
+        assert!(words.contains("The retry holds the lock."), "{words}");
+        assert!(words.contains("Fix the race"), "{words}");
+        assert!(words.contains("30 commands"), "{words}");
+        assert!(words.matches("cargo test upload").count() <= 1);
+        assert!(rows.len() <= 23);
+    }
+}
+
+#[test]
+fn a_preview_keeps_the_turn_and_chapter_together_and_groups_the_team() {
+    let home = busy();
+    let mut session = session(SessionState::Working);
+    session.summary = "Tests pass with one worker.".into();
+    let mut recent = upload();
+    let mut assigned = moment(MomentKind::Agent, "checks");
+    assigned.open = true;
+    let mut failed = moment(MomentKind::Ran, "cargo check");
+    failed.lines.push(MomentLine {
+        kind: LineKind::Failed,
+        text: "compile error".into(),
+    });
+    recent.moments = vec![
+        moment(MomentKind::Said, "The retry holds the lock."),
+        moment(MomentKind::Asked, "Check both workers."),
+        moment(MomentKind::Update, "Running both."),
+        moment(MomentKind::ReasoningSummary, "Checking timing"),
+        moment(MomentKind::Agent, "review"),
+        assigned,
+        failed,
+        moment(MomentKind::Ran, "cargo test"),
+    ];
+    let chapters: Vec<_> = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == "s0")
+        .collect();
+    for width in [30, 40, 80, 120] {
+        let rows = preview(&session, Some(&recent), &chapters, &home, &cx(width, 36));
+        let lines = text(&rows);
+        let words = lines.join("\n");
+        for want in [
+            "Tests pass with one worker.",
+            "Fix the race",
+            "The retry holds the lock.",
+            "Running both.",
+            "Checking timing",
+            "Agents · 2",
+            "● checks",
+            "review",
+            "cargo check",
+            "cargo test",
+        ] {
+            assert!(words.contains(want), "{want} at {width}\n{words}");
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .any(|s| s.contains("checks") && s.contains("review")),
+            width >= 80
+        );
+        assert!(rows.len() <= 36);
+    }
+    // A single free row must show the agents, not a heading on its own.
+    let compact = text(&activity::inline(&session, &recent.moments, 80, 5));
+    assert_eq!(compact.len(), 5);
+    assert!(compact[4].contains("● checks") && compact[4].contains("○ review"));
+    recent
+        .moments
+        .push(moment(MomentKind::Said, "Both worked."));
+    let updated = text(&preview(
+        &session,
+        Some(&recent),
+        &chapters,
+        &home,
+        &cx(80, 24),
+    ))
+    .join("\n");
+    assert!(updated.contains("Both worked.") && !updated.contains("Running both."));
+    assert!(!updated.contains("Checking timing"));
+}
+
+#[test]
+fn the_preview_has_the_chapters_and_the_whole_record() {
+    let home = busy();
+    let session = session(SessionState::Working);
+    let all: Vec<_> = home.chapters.iter().filter(|c| c.session == "s0").collect();
+    let chapters: Vec<_> = all.into_iter().rev().collect();
+    let shown = |cx: &Cx| preview(&session, Some(&upload()), &chapters, &home, cx);
+    let rows = shown(&cx(81, 90));
+    assert_eq!(
+        text(&rows)[..18],
+        [
+            "● Fix the flaky upload test  2m",
+            "Opus high   Claude B 43% left   /src/vapor   fix-upload-lock",
+            "",
+            "Now  3 in the background",
+            "flaky-upload 4/8",
+            "Editing upload_test.rs",
+            "",
+            "Chapters · 4",
+            "4  Fix the race  40m",
+            "The retry starts before the lock is released.",
+            "3  Reproduce it  1h",
+            "Fails 3 times in 50 with two uploads.",
+            "2  Read the queue code  1h",
+            "One worker owns the lock, two can retry.",
+            "1  Set up the branch  1h",
+            "Tests pass on a fresh checkout.",
+            "",
+            "",
+        ]
+    );
+    assert!(rows[..17].iter().all(|row| row.ground == Ground::None));
+    assert!(rows[17..].iter().all(|row| row.ground == Ground::Soft));
+    let record = text(&rows[18..]).join("\n");
+    assert!(record.starts_with("You     The upload test fails now and then."));
+    let edit = "\
+Edited  src/upload/queue.rs  +2  -2
+          let job = self.next(worker)?;
+        - self.retry(&job);
+        - drop(lock);
+        + drop(lock);
+        + self.retry(&job);
+          Ok(())
+Ran     cargo test upload -- --count 50";
+    assert!(record.ends_with(&format!("{edit}\n")), "{record}");
+}
+
+#[test]
+fn what_goes_on_has_rows_of_its_own_that_move_nothing_below() {
+    let mut home = busy();
+    let mut now = |state, live: &[Live]| {
+        home.live = vec![Now {
+            id: "s0".into(),
+            live: live.to_vec(),
+        }];
+        let chapters: Vec<_> = home.chapters[..4].iter().rev().collect();
+        let rows = preview(&session(state), None, &chapters, &home, &cx(60, 60));
+        let rows = text(&rows);
+        let at = rows.iter().position(|row| row.starts_with("Now"));
+        let below = rows.iter().position(|row| row == "Chapters · 4").unwrap();
+        let shown = at.map_or_else(Vec::new, |at| rows[at..below].to_vec());
+        (shown, below)
+    };
+    let doing = |words: &str| Live::Doing(words.into());
+    let steps = Live::Steps {
+        name: "review".into(),
+        done: 1,
+        of: 3,
+    };
+    let (none, at) = now(SessionState::Working, &[]);
+    assert_eq!(none, ["Now", "Working", "", ""]);
+    let one = [doing("Editing upload_test.rs"), Live::Beside(1)];
+    let one = now(SessionState::Working, &one);
+    assert_eq!(
+        one.0,
+        ["Now  1 in the background", "Editing upload_test.rs", "", ""]
+    );
+    let two = now(SessionState::Working, &[steps, doing("Reading")]);
+    assert_eq!(two.0, ["Now", "review 1/3", "Reading", ""]);
+    assert_eq!((one.1, two.1), (at, at));
+    // A change of the session itself stands alone, and one at rest has only its pull request.
+    let change = [
+        doing("Reading"),
+        Live::Changing(Changing::Compacting),
+        Live::Beside(2),
+    ];
+    let change = now(SessionState::Working, &change).0;
+    assert_eq!(change, ["Now", "Compacting its conversation", "", ""]);
+    let pull = Live::Pull {
+        number: 402,
+        state: PullState::Merged,
+        passed: 7,
+        checks: 7,
+    };
+    let merged = now(SessionState::Done, &[pull, doing("Reading")]).0;
+    assert_eq!(merged, ["Now", "PR #402 merged", ""]);
+    assert_eq!(now(SessionState::Done, &[]).0, [""; 0]);
+}
+
+// A mission shows its workers like this, one below the other.
+#[test]
+fn a_session_without_chapters_needs_no_heading_above_what_goes_on() {
+    let session = session(SessionState::Working);
+    let rows = text(&preview(&session, None, &[], &busy(), &cx(60, 20)));
+    assert_eq!(
+        rows,
+        [
+            "● Fix the flaky upload test  2m",
+            "Opus high   Claude B 43% left   /src/vapor",
+            "fix-upload-lock",
+            "",
+            "flaky-upload 4/8  3 in the background",
+            "Editing upload_test.rs",
+            "",
+            "Found the race: the retry starts before the lock is",
+            "released.",
+        ]
+    );
+}
+
+#[test]
+fn a_session_that_waits_says_for_what_beside_its_chapters() {
+    let home = busy();
+    let session = session(SessionState::WaitingForUsage { until: None });
+    let chapters: Vec<_> = home.chapters[..4].iter().rev().collect();
+    let rows = text(&preview(&session, None, &chapters, &home, &cx(60, 40)));
+    let at = rows.iter().position(|row| row == "Now").unwrap();
+    assert_eq!(rows[at + 1], "No usage left.");
+    assert_eq!(rows[at + 3], "Chapters · 4");
+}
+
+#[test]
+fn a_long_list_of_chapters_leaves_room_for_the_record() {
+    let session = session(SessionState::Working);
+    let chapter = |number| Chapter {
+        session: "s0".into(),
+        number,
+        title: format!("Chapter {number}"),
+        summary: "It went well.".into(),
+        at: NOW - 86_400,
+    };
+    let all: Vec<_> = (1..=30).rev().map(chapter).collect();
+    let all: Vec<_> = all.iter().collect();
+    let shown = |tiles| {
+        let cx = Cx {
+            tiles,
+            ..cx(81, 37)
+        };
+        preview(&session, Some(&upload()), &all, &busy(), &cx)
+    };
+    let lines = shown(false);
+    let rows = text(&lines);
+    let at = rows.iter().position(|row| row == "Chapters · 30  → all");
+    let chapters = &rows[at.unwrap() + 1..][..13];
+    assert_eq!(chapters[0], "30  Chapter 30  1d");
+    assert_eq!(chapters[10..], ["25  Chapter 25  1d", "It went well.", ""]);
+    assert!(rows.contains(&"Ran     cargo test upload -- --count 50".into()));
+    // The list beside it has all of them. Tiles have no place for them.
+    let tap = |lines: &[Line]| {
+        let pieces = lines.iter().flat_map(|line| &line.right);
+        let mut taps = pieces.filter_map(|piece| match piece {
+            Piece::Text { tap, .. } => tap.clone(),
+            _ => None,
+        });
+        taps.next()
+    };
+    assert_eq!(tap(&lines), Some(Tap("chapters s0".into())));
+    assert_eq!(tap(&shown(true)), None);
+}
+
+#[test]
+fn older_moments_come_in_above_and_move_nothing() {
+    let all = upload().moments;
+    let newest = &all[all.len() - 2..];
+    let rows = |moments: &[Moment], more| text(&record(moments, 60, 12, more));
+    let (first, then) = (rows(newest, true), rows(&all, false));
+    assert_eq!((first.len(), then.len()), (12, 12));
+    assert_eq!(first[..3], ["", "", ""]);
+    assert_eq!(first[3..], then[3..]);
+    // When nothing older follows, there is no gap above them.
+    assert_eq!(rows(newest, false)[1..], then[3..]);
+    // The preview knows it from the daemon.
+    let recent = |more| Recent {
+        moments: newest.to_vec(),
+        more,
+        ..upload()
+    };
+    let session = session(SessionState::Working);
+    let rows = |more| preview(&session, Some(&recent(more)), &[], &busy(), &cx(60, 40)).len();
+    assert_eq!((rows(true), rows(false) < 40), (40, true));
+}
+
+#[test]
+fn a_record_that_is_too_long_starts_with_whole_steps_and_a_row_for_each_one_before() {
+    let rows = |rows| text(&record(&upload().moments, 60, rows, false));
+    let newest = [
+        "Edited  src/upload/queue.rs  +2  -2",
+        "          let job = self.next(worker)?;",
+        "        - self.retry(&job);",
+        "        - drop(lock);",
+        "        + drop(lock);",
+        "        + self.retry(&job);",
+        "          Ok(())",
+        "Ran     cargo test upload -- --count 50",
+        "",
+    ];
+    let some = rows(16);
+    let before = [
+        "",
+        "Used    Grep fn retry",
+        "Ran     cargo test upload -- --count 50  failed",
+        "",
+        "The retry starts before the lock is released, so two",
+        "jobs write the same part.",
+        "",
+    ];
+    assert_eq!(some, [&before[..], &newest].concat());
+    // The words don't fit any more, so they are the ones with a row.
+    let fewer = rows(12);
+    let said = "The retry starts before the lock is released, so two jo…";
+    assert_eq!(fewer, [&["", said, ""][..], &newest].concat());
+    // A row that nothing fits into stands above, so the newest step stays at the end.
+    let blank = rows(11);
+    assert_eq!(blank, [&["", ""][..], &newest].concat());
+}
+
+#[test]
+fn a_last_answer_that_is_too_long_shows_its_beginning() {
+    let lines: Vec<_> = (1..=40).map(|n| format!("Result {n}")).collect();
+    let said = moment(MomentKind::Said, &lines.join("\n"));
+    let asked = moment(MomentKind::Asked, "What came out?");
+    let rows = text(&record(&[asked, said], 60, 12, false));
+    assert_eq!((rows.len(), &*rows[1]), (12, "Result 1"));
+    assert_eq!(rows[10], "31 more lines");
+    assert_eq!(record(&[], 60, 12, false), []);
+    assert_eq!(record(&upload().moments, 60, 2, false), []);
+}
+
+#[test]
+fn a_pasted_text_takes_a_few_rows() {
+    let lines: Vec<_> = (1..=25).map(|n| format!("step {n}")).collect();
+    let ran = moment(MomentKind::Ran, &lines.join("\n"));
+    let rows = text(&record(std::slice::from_ref(&ran), 60, 90, false));
+    assert_eq!(rows[1], "Ran     step 1");
+    assert_eq!(rows[6..], ["        step 6", "        19 more lines", ""]);
+    assert_eq!(one_row(&ran, Tone::Text).text(), "Ran     step 1…");
+}
+
+#[test]
+fn a_step_that_failed_says_so_in_one_word() {
+    let mut ran = moment(
+        MomentKind::Ran,
+        "cargo test -p upload --test queue -- --nocapture",
+    );
+    let line = |text: &str| MomentLine {
+        kind: LineKind::Failed,
+        text: text.into(),
+    };
+    ran.lines = ["Exit code 101", "3 of 50 runs failed"].map(line).into();
+    // The word has room of its own, so the command goes on in a second row.
+    let (rows, _) = told(&ran, 60);
+    assert_eq!(
+        text(&rows),
+        [
+            "Ran     cargo test -p upload --test queue --  failed",
+            "            --nocapture",
+            "        Exit code 101",
+            "        3 of 50 runs failed",
+        ]
+    );
+    let red = |row: &Line| {
+        let mut pieces = row.left.iter().chain(&row.right);
+        pieces.any(|p| matches!(p, Piece::Text { tone, .. } if *tone == Tone::Removed))
+    };
+    let reds: Vec<_> = rows.iter().map(red).collect();
+    assert_eq!(reds, [true, false, false, false]);
+    // In a tile the word is as quiet as the others there.
+    let row = one_row(&ran, Tone::Quiet);
+    assert!(row.text().ends_with("  failed") && !red(&row));
+    for line in &mut ran.lines {
+        line.kind = LineKind::Plain;
+    }
+    let one = "Ran     cargo test -p upload --test queue -- --nocapture";
+    assert_eq!(text(&told(&ran, 60).0)[0], one);
+}
+
+#[test]
+fn a_long_edit_says_how_many_of_its_lines_are_missing() {
+    let line = |n| MomentLine {
+        kind: LineKind::Added,
+        text: format!("line {n}"),
+    };
+    let last = |added, rows| {
+        let edit = Moment {
+            lines: (1..=24).map(line).collect(),
+            added: Some(added),
+            removed: Some(0),
+            ..moment(MomentKind::Edited, "notes.md")
+        };
+        let rows = text(&record(&[edit], 64, rows, false));
+        rows[rows.len() - 2].clone()
+    };
+    assert_eq!(last(24, 90), "        + line 24");
+    assert_eq!(last(25, 90), "        1 more line");
+    assert_eq!(last(200, 90), "        176 more lines");
+    // The same count when the preview has no room for the ones that came.
+    assert_eq!(last(200, 12), "        192 more lines");
+}
+
+#[test]
+fn the_signs_of_markdown_go_and_everything_else_stays() {
+    for (text, shown) in [
+        ("**Result:** it works.", "Result: it works."),
+        ("Look at **`queue.rs`**.", "Look at queue.rs."),
+        ("(**both** of them)", "(both of them)"),
+        ("## What changed", "What changed"),
+        ("#41 is open", "#41 is open"),
+        (
+            "Matches src/**/*.rs and **/*.md",
+            "Matches src/**/*.rs and **/*.md",
+        ),
+        ("`a**b` is 2**3 or 2 ** 3", "a**b is 2**3 or 2 ** 3"),
+        ("- one\n- two\n", "- one\n- two"),
+        (
+            "Run:\n```sh\n# twice\nls `pwd`\n```\nDone.",
+            "Run:\n# twice\nls `pwd`\nDone.",
+        ),
+        (
+            "See [**the plan**](docs/plan.md) and [#41](https://example.com/41).",
+            "See the plan and #41.",
+        ),
+        (
+            "handlers[0](event) and [a](b c)",
+            "handlers[0](event) and [a](b c)",
+        ),
+        ("| a | b |\n|---|:-:|\n| 1 | 2 |", "a   b\n1   2"),
+        ("| a | |\n|x| x + 1", "a\n|x| x + 1"),
+        ("```\n| a | b |\n```", "| a | b |"),
+        ("One\n\n---\n\nTwo -- three", "One\n\nTwo -- three"),
+    ] {
+        assert_eq!(plain(text), shown, "{text}");
+    }
+}
+
+#[test]
+fn times_are_short() {
+    let clock = |at| time(at, NOW, 0);
+    assert_eq!(clock(NOW), "3:20pm");
+    assert_eq!(clock(NOW - 15 * 3600), "12:20am");
+    assert_eq!(clock(NOW - 3 * 3600), "12:20pm");
+    assert_eq!(clock(NOW - 16 * 3600), "Wed");
+    // Midnight is where the person is.
+    assert_eq!(time(NOW - 16 * 3600, NOW, 2 * 3600), "1:20am");
+    // A week ago was a Thursday, too.
+    assert_eq!(clock(NOW - 6 * 86_400), "Fri");
+    assert_eq!(clock(NOW - 7 * 86_400), "17 Dec");
+}
+
+fn any_moment() -> impl Strategy<Value = Moment> {
+    let kind = prop::sample::select(vec![
+        MomentKind::Asked,
+        MomentKind::Said,
+        MomentKind::Ran,
+        MomentKind::Read,
+        MomentKind::Edited,
+        MomentKind::Used,
+    ]);
+    let line = prop::sample::select(vec![
+        LineKind::Plain,
+        LineKind::Added,
+        LineKind::Removed,
+        LineKind::Failed,
+    ]);
+    let words = r"[a-z*`# \t\n鍵é👩‍🚀/-]{0,120}";
+    let line = (line, r"[a-z \t鍵👩‍🚀]{0,60}").prop_map(|(kind, text)| MomentLine { kind, text });
+    let lines = prop::collection::vec(line, 0..5);
+    let count = prop::option::of(0_u32..2000);
+    (kind, words, lines, count.clone(), count).prop_map(|(kind, text, lines, added, removed)| {
+        Moment {
+            lines,
+            added,
+            removed,
+            ..moment(kind, &text)
+        }
+    })
+}
+
+#[test]
+fn a_text_never_ends_early_without_a_sign() {
+    // Arabic with its vowels, and a letter that macOS writes as three characters.
+    for word in [
+        "long ",
+        "\u{627}\u{62e}\u{652}\u{62a}\u{650}\u{628}\u{64e} ",
+        "e\u{302}\u{309}m ",
+    ] {
+        let rows = start(&word.repeat(60), 20, 3);
+        assert_eq!((rows.len(), rows[2].ends_with('…')), (3, true), "{rows:?}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn any_record_fits(
+        moments in prop::collection::vec(any_moment(), 0..12),
+        width in 0_u16..100,
+        rows in 0_u16..60,
+        works in any::<bool>(),
+    ) {
+        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false };
+        let state = if works { SessionState::Working } else { SessionState::NeedsYou };
+        let (session, home, cx) = (session(state), busy(), cx(width, rows));
+        let tile = tile(&session, Some(&recent), &home, &cx);
+        prop_assert!(tile.len() <= usize::from(rows));
+        let shown = preview(&session, Some(&recent), &[], &home, &cx);
+        prop_assert!(shown.len() <= usize::from(rows));
+        // The newest step is there as soon as two rows of it fit on their ground, whatever the
+        // title and the facts above it take. The ground needs three more: one before it, and
+        // its first and its last one.
+        let above = preview(&session, None, &[], &home, &cx).len();
+        // In fewer cells, a letter that takes two of them has no room beside the verb.
+        let fits = width >= 14 && usize::from(rows) >= above + 5;
+        let happened = past(&session, Some(&recent));
+        if let Some(last) = happened.last().filter(|_| fits) {
+            let newest = &text(&told(last, usize::from(width).saturating_sub(4)).0)[0];
+            prop_assert!(text(&shown).contains(newest), "{newest:?} {:?}", text(&shown));
+        }
+    }
+}
+
+#[test]
+fn the_words_above_a_request_never_hide_a_step() {
+    let moments = upload().moments;
+    let said = |moment: &Moment| moment.kind == MomentKind::Said;
+    let at = moments.iter().rposition(said).unwrap();
+    assert!(at + 1 < moments.len());
+
+    let (rows, rest) = last_words(&moments[..=at], 60, 6);
+    assert_eq!(text(&rows).join(" "), moments[at].text);
+    assert_eq!(rest[..], moments[..at]);
+    // What happened after the words is in the record without them.
+    let (_, rest) = last_words(&moments, 60, 6);
+    assert_eq!(
+        (&rest[..at], &rest[at..]),
+        (&moments[..at], &moments[at + 1..])
+    );
+    // Words that are cut above it stand there in full.
+    let (rows, rest) = last_words(&moments, 20, 2);
+    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
+    assert_eq!(rest[..], moments);
+
+    let silent: Vec<_> = moments.iter().filter(|m| !said(m)).cloned().collect();
+    let (rows, rest) = last_words(&silent, 60, 6);
+    assert_eq!((rows, &rest[..]), (Vec::new(), &silent[..]));
+}
+
+#[test]
+fn facts_break_between_each_other() {
+    let facts = ["Opus high", "~/src/api", "1 worker"].map(String::from);
+    let rows = |width| text(&in_rows(facts.clone(), width));
+    assert_eq!(rows(60), ["Opus high   ~/src/api   1 worker"]);
+    assert_eq!(rows(22), ["Opus high   ~/src/api", "1 worker"]);
+}
+
+#[test]
+fn the_facts_name_the_login_and_what_it_has_left() {
+    let mut home = busy();
+    let session = session(SessionState::Working);
+    let rows = |home: &Home, width| text(&facts(&session, home, width));
+    let wide = ["Opus high   Claude B 43% left   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&home, 79), wide);
+    let narrow = [
+        "Opus high   Claude B 43% left   /src/vapor",
+        "fix-upload-lock",
+    ];
+    assert_eq!(rows(&home, 45), narrow);
+    // The five hours end before the week does.
+    let mut soon = home.clone();
+    for login in &mut soon.usage.logins {
+        login.windows[1].left = 12;
+    }
+    let five = ["Opus high   Claude B 12% left   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&soon, 79), five);
+    // This model has a week of its own, and nothing of it is left.
+    let fable = Session {
+        family: Some(Family::Fable),
+        ..session.clone()
+    };
+    let own = [
+        "Fable high   Claude B 43% left   Fable week 0% left   /src/vapor",
+        "fix-upload-lock",
+    ];
+    assert_eq!(text(&facts(&fable, &home, 79)), own);
+    // Nothing has read its usage yet.
+    for login in &mut home.usage.logins {
+        login.windows.clear();
+    }
+    let unread = ["Opus high   Claude B   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&home, 79), unread);
+    home.usage.logins.clear();
+    let removed = ["Opus high   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&home, 79), removed);
+}
+
+#[test]
+fn a_folder_of_the_person_starts_with_a_tilde() {
+    let home = vapor_os::paths::local_client_home().unwrap();
+    assert_eq!(folder(home.join("src").to_str().unwrap()), "~/src");
+    assert_eq!(folder("/src/api"), "/src/api");
+}
+
+#[test]
+fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
+    let title = "Find out why the nightly export of the customer list stops after the first \
+                 thousand rows, and add a test that covers more than one page";
+    let new = Session {
+        title: title.into(),
+        summary: String::new(),
+        login: None,
+        branch: None,
+        ..session(SessionState::Working)
+    };
+    let rows = text(&preview(&new, None, &[], &busy(), &cx(60, 40)));
+    assert_eq!(
+        rows,
+        [
+            "● Find out why the nightly export of the customer  2m",
+            "list stops after the first thousand rows, and add",
+            "a test that covers more than one page",
+            "Opus high   /src/vapor",
+            "",
+            "flaky-upload 4/8  3 in the background",
+            "Editing upload_test.rs",
+        ]
+    );
+    let silent = Recent {
+        session: "s0".into(),
+        seq: 1,
+        moments: Vec::new(),
+        more: false,
+    };
+    let same = preview(&new, Some(&silent), &[], &busy(), &cx(60, 40));
+    assert_eq!(text(&same), rows);
+}
+
+#[test]
+fn what_is_cut_leaves_the_edge_of_its_ground_free() {
+    let mut recent = upload();
+    let long = "cargo test -p upload --test retry ".repeat(4);
+    let mut ran = moment(MomentKind::Ran, &long);
+    let line = MomentLine {
+        kind: LineKind::Plain,
+        text: long,
+    };
+    ran.lines = vec![line.clone(), line];
+    recent.moments = vec![ran];
+    let home = busy();
+    let session = session(SessionState::Working);
+    let ends = |rows: Vec<Line>| {
+        let rows = rows.into_iter().filter(|row| row.ground == Ground::Soft);
+        let cut = rows.filter(|row| row.text().ends_with('…'));
+        let ends = cut.map(|row| usize::from(row.indent) + row.text().width());
+        ends.collect::<Vec<_>>()
+    };
+    let tile = tile(&session, Some(&recent), &home, &cx(49, 12));
+    assert_eq!(ends(tile), [48, 48]);
+    let preview = preview(&session, Some(&recent), &[], &home, &cx(60, 40));
+    assert_eq!(ends(preview), [58, 58]);
+}
+
+#[test]
+fn wide_letters_stay_inside() {
+    let long = "アップロードのテストが失敗する原因を見つけました。再試行がロックの解放より先に始まります 🚀";
+    let session = Session {
+        title: long.into(),
+        summary: long.into(),
+        ..session(SessionState::NeedsYou)
+    };
+    let mut recent = upload();
+    recent.moments.push(moment(MomentKind::Said, long));
+    let mut home = busy();
+    home.needs.clear();
+    let widest = |rows: Vec<Line>| {
+        let rows = rows.into_iter().filter(|row| row.right.is_empty());
+        let wide = rows.map(|row| usize::from(row.indent) + row.text().width());
+        wide.max().unwrap()
+    };
+    let tile = tile(&session, Some(&recent), &home, &cx(49, 15));
+    assert!(text(&tile)[1].starts_with("アップロード"));
+    assert_eq!(widest(tile), 48);
+    let preview = preview(&session, Some(&recent), &[], &home, &cx(60, 40));
+    let grounded = preview.iter().filter(|row| row.ground == Ground::Soft);
+    assert_eq!(widest(grounded.cloned().collect()), 58);
+    assert_eq!(widest(preview), 60);
+}
+
+#[test]
+fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
+    let home = rough();
+    for session in &home.sessions {
+        let recent = home.recent(&session.id);
+        for rows in [1, 2, 3, 7, 15] {
+            let tile = tile(session, recent, &home, &cx(49, rows));
+            assert!(tile.len() <= usize::from(rows), "{}", session.title);
+            let signs = ['●', '!', '?', '◇', '%', '○', '↺'];
+            assert!(tile[0].text().starts_with(signs));
+        }
+        let rows = preview(session, recent, &[], &home, &cx(81, 80));
+        let blank = |row: &Line| row.text().trim().is_empty() && row.ground == Ground::None;
+        // One that works keeps a row for the second thing that goes on.
+        let blanks = 2 + usize::from(session.state == SessionState::Working);
+        assert!(!rows.windows(blanks).any(|rows| rows.iter().all(blank)));
+        assert!(!rows.last().is_some_and(blank), "{:?}", text(&rows));
+    }
+    let long = home.needs.iter().map(|need| need.text.lines().count());
+    assert_eq!(long.collect::<Vec<_>>(), [25, 1, 1, 1]);
+    let answer = home.session("s5").unwrap();
+    let rows = text(&preview(answer, home.recent("s5"), &[], &home, &cx(81, 80)));
+    assert!(rows.contains(&"- #412, #415, and #420".into()), "{rows:?}");
+}
+
+// [screen.widths] [screen.fast]
+#[test]
+fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
+    let home = busy();
+    let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.clock(NOW, 0);
+    let columns = |frame: &Frame| {
+        let rows = frame.rows.iter().filter(|r| r.region == Region::Tiles);
+        rows.map(|r| r.margins.from).collect::<BTreeSet<_>>().len()
+    };
+    for (cols, rows, across) in [(218, 60, 0), (219, 60, 2), (360, 93, 4)] {
+        screen.resize(cols, rows);
+        assert_eq!(columns(screen.frame()), across, "{cols}");
+    }
+    let frame = screen.frame();
+    let tiles = frame.rows.iter().filter(|r| r.region == Region::Tiles);
+    let mut heights = BTreeMap::new();
+    for row in tiles.filter(|r| home.session(&r.key).is_some()) {
+        *heights.entry(row.key.clone()).or_insert(0) += 1;
+    }
+    let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();
+    screen.settle(1_000);
+    let mut effects = screen.effects().into_iter();
+    let read = effects.find_map(|effect| match effect {
+        Effect::Ask(_, HomeRequest::Look { sessions, .. }) => Some(sessions),
+        _ => None,
+    });
+    let read = read.expect("the screen asks for what it shows");
+    // The closed ones have a row each, which says nothing of what they did.
+    let high = heights.into_iter().filter(|(_, rows)| *rows > 3);
+    assert_eq!(read, high.map(|(id, _)| id).collect::<Vec<_>>());
+    // Every session in Rex has a record, and the newest of it is there.
+    let newest = read
+        .iter()
+        .filter_map(|id| past(home.session(id)?, home.recent(id)).last());
+    let newest: Vec<_> = newest.map(|moment| plain(&moment.text)).collect();
+    assert_eq!(newest.len(), 12);
+    for text in newest {
+        let start: String = text.chars().take(20).collect();
+        assert!(shown.contains(&start), "{start}");
+    }
+}

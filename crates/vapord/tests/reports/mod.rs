@@ -3,12 +3,12 @@
 
 //! The wrapper's report route over the daemon's own HTTP: a report sent with the
 //! local token is answered with the session's wrapper and session tokens; a session
-//! ending reported with the wrapper token fires a trigger, where the same ending
-//! through the v1 emit route does not; a repeated report is applied once, also after
+//! ending reported with the wrapper token is trusted, where the same ending through
+//! the v1 emit route is marked legacy; a repeated report is applied once, also after
 //! a restart; each token is refused where it may not write; and a report drives the
 //! same broadcast as the v1 route.
 //!
-//! These run inside the `daemon_api` test binary, as the trigger tests do.
+//! These run inside the `daemon_api` test binary.
 
 use std::net::SocketAddr;
 
@@ -70,6 +70,9 @@ fn event_type(event: &PoolEvent) -> &'static str {
         PoolEvent::SessionEnded { .. } => "session.ended",
         PoolEvent::SessionTitle { .. } => "session.titled",
         PoolEvent::NativeSessionCopied(_) => "session.native.copied",
+        PoolEvent::SwitchMissed(miss) if miss.why.failed() => "session.switch.failed",
+        PoolEvent::SwitchMissed(_) => "session.switch.cancelled",
+        PoolEvent::ScreenRedrawn(_) => "session.screen.redrawn",
         _ => "session.updated",
     }
 }
@@ -132,7 +135,7 @@ async fn adopt(state: &DaemonState, session: &str) {
         .adopt_session(AdoptSessionRequest {
             native_session_id: None,
             pid: std::process::id(),
-            host_id: None,
+            host_id: Some(state.host_id().clone()),
             session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
@@ -144,39 +147,15 @@ async fn adopt(state: &DaemonState, session: &str) {
         .unwrap();
 }
 
-async fn create_on_end(addr: SocketAddr) {
-    let definition = json!({
-        "name": "on-end",
-        "on": [{"event": "session.ended", "match": {"data": {"exit_code": [{"anything-but": 0}]}}}],
-        "do": [{"emit": "session-failed"}]
-    });
-    let body = json!({"request_id": "c1", "command": "create", "definition": definition});
-    let (status, answer) = post(addr, TOKEN, "/v2/triggers/commands", &body.to_string()).await;
-    assert_eq!(status, 200, "{answer}");
-}
-
-async fn firings(addr: SocketAddr) -> usize {
-    get(addr, "/v2/triggers/on-end/firings").await["firings"]
-        .as_array()
-        .unwrap()
-        .len()
-}
-
-// The worked example of docs/triggers.md: a session that ends with a failure fires a
-// trigger when the wrapper reports it, a repeat of the report changes nothing, and
-// the same ending through the v1 emit route, as a forger or a released wrapper sends
-// it, is recorded `legacy` and fires nothing more.
-// spec[verify event.trust.legacy]
-// spec[verify event.envelope.identity]
-// spec[verify trigger.match.no-legacy]
+// A session's end is recorded once however often the wrapper repeats its report. The
+// same ending through the v1 emit route, as a forger or a released wrapper sends it, is
+// recorded `legacy`.
 #[tokio::test]
-async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
+async fn a_reported_session_ending_is_recorded_once_and_the_v1_copy_is_marked() {
     let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("reports"));
-    create_on_end(addr).await;
-    state.run_triggers().await.unwrap();
     adopt(&state, "s1").await;
 
     let (status, first) = report(addr, TOKEN, "r1", &started("s1")).await;
@@ -203,34 +182,28 @@ async fn a_reported_session_ending_fires_once_and_the_v1_copy_does_not() {
         (200, first)
     );
 
-    assert_eq!(state.run_triggers().await.unwrap(), 1);
     let ends = events_of(addr, "session.ended").await;
     assert_eq!(ends.len(), 1);
     assert_eq!(ends[0].trust.as_str(), "internal");
     assert_eq!(ends[0].id, "report/s1/r2");
     assert_eq!(events_of(addr, "session.started").await.len(), 1);
-    assert_eq!(events_of(addr, "user.session-failed").await.len(), 1);
 
-    // The same ending again through v1, as after a fallback: recorded legacy, and the
-    // trigger stays at one firing.
+    // The same ending again through v1, as after a fallback.
     emit_v1(addr, &ended("s1")).await;
-    state.run_triggers().await.unwrap();
     let ends = events_of(addr, "session.ended").await;
     assert_eq!(ends.len(), 2);
     assert_eq!(ends[1].trust.as_str(), "legacy");
-    assert_eq!(firings(addr).await, 1);
 }
 
 // Each token writes only what it may: a wrapper token reports its own session only;
-// a session token reports nothing and, like a wrapper token, writes no trigger; a
-// token the daemon did not issue is refused; and the route refuses bad reports with
-// the limit named, and pages, as every /v2 route does. Nothing refused is recorded.
-// spec[verify trigger.write.token]
-// spec[verify trigger.owner.from-token]
+// a session token reports nothing; a token the daemon did not issue is refused; and
+// the route refuses bad reports with the limit named, and pages, as every /v2 route
+// does. Nothing refused is recorded.
 #[tokio::test]
 async fn each_token_is_refused_where_it_may_not_write() {
     let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
+    adopt(&state, "s1").await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
     let session = pair["session_token"].as_str().unwrap().to_owned();
@@ -257,20 +230,6 @@ async fn each_token_is_refused_where_it_may_not_write() {
     )
     .await;
     assert_eq!(status, 401);
-    let create = json!({"request_id": "c1", "command": "create", "definition":
-        {"name": "x", "on": [{"event": "session.ended"}], "do": [{"notify": "x"}]}})
-    .to_string();
-    for token in [&wrapper, &session] {
-        let (status, body) = post(addr, token, "/v2/triggers/commands", &create).await;
-        assert_eq!(status, 403, "{body}");
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap()
-                .contains("cannot write, fire, or test triggers")
-        );
-    }
-
     let event = serde_json::to_value(ended("s1")).unwrap();
     let long = "r".repeat(65);
     for (body, expect) in [
@@ -348,13 +307,20 @@ fn shape(mut value: Value, session: &str) -> String {
         ] {
             map.remove(key);
         }
+        // The second in which the state began, which the two events may not share. A record whose
+        // state began in the second of its last update has none.
+        if let Some(facets) = map.get_mut("facets").and_then(Value::as_object_mut) {
+            facets.remove("vapor.state_since_secs");
+            if facets.is_empty() {
+                map.remove("facets");
+            }
+        }
     }
     value.to_string().replace(session, "S")
 }
 
 // A report and a v1 emit of the same lifecycle facts change the session table the
 // same way and send v1 subscribers the same broadcasts.
-// spec[verify event.compat.released-readers]
 #[tokio::test]
 async fn a_report_drives_the_same_broadcast_as_the_v1_route() {
     let state = crate::refusing_state();
@@ -428,6 +394,45 @@ async fn a_reported_native_session_copy_is_recorded_and_broadcast() {
     assert_eq!(report(addr, TOKEN, "c2", &odd).await.0, 400);
 }
 
+// A move that did not happen is recorded under the session record with its reason, and
+// the type says whether it failed or was called off.
+#[tokio::test]
+async fn a_reported_missed_switch_is_recorded_with_its_reason() {
+    use vapor_proto::SwitchMissedWhy;
+    let state = crate::refusing_state();
+    let addr = serve(state.clone(), TOKEN).await;
+    adopt(&state, "s1").await;
+    let record = state.list_tasks()[0].id.clone();
+    for (id, why, name, kind) in [
+        ("m1", SwitchMissedWhy::NoRoom, "no_room", "failed"),
+        ("m2", SwitchMissedWhy::Person, "person", "cancelled"),
+    ] {
+        let missed = PoolEvent::SwitchMissed(vapor_proto::SwitchMissed {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            to_account: None,
+            why,
+            at_secs: 1_765_000_100,
+        });
+        let (status, body) = report(addr, TOKEN, id, &missed).await;
+        assert_eq!(status, 200, "{body}");
+        let logged = events_of(addr, &format!("session.switch.{kind}")).await;
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].subject.to_string(), format!("session/{record}"));
+        assert_eq!(
+            logged[0].data,
+            json!({
+                "provider": "claude",
+                "harness": "claude:work",
+                "to_harness": null,
+                "why": name,
+                "wrapper_session": "s1",
+            })
+        );
+    }
+}
+
 // The daemon restarts in the middle of a session. The wrapper's token is gone with
 // it, so the daemon refuses it; the wrapper presents the new local token with the
 // report it had not heard back about, and the daemon, which recorded it before the
@@ -440,6 +445,7 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let (addr, first_server) = serve_owned(first.clone(), TOKEN).await;
+    adopt(&first, "s1").await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 200);
@@ -451,6 +457,7 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
+    second.recall_wrappers().unwrap();
     let mut rx = second.subscribe();
     let (addr, second_server) = serve_owned(second, "local-after-restart").await;
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 401);
@@ -464,74 +471,4 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
     );
     second_server.abort();
     let _ = second_server.await;
-}
-
-// spec[verify field.agent.own-session-only]
-#[tokio::test]
-async fn panel_context_only_reports_the_callers_local_session() {
-    use std::time::Duration;
-    let root = temp_dir("panel-context");
-    let cwd = root.join("src/atlas");
-    std::fs::create_dir_all(cwd.join(".git")).unwrap();
-    let state = crate::refusing_state().with_home_dir(root.to_path_buf());
-    let (addr, server) = serve_owned(state.clone(), TOKEN).await;
-    let task = state
-        .adopt_session(AdoptSessionRequest {
-            native_session_id: None,
-            pid: std::process::id(),
-            host_id: None,
-            session_id: SessionId("s1".into()),
-            account_id: AccountId("claude:work".into()),
-            provider: ProviderKind::Claude,
-            cwd: cwd.to_string_lossy().into_owned(),
-            rex_session: None,
-            rex_block: None,
-        })
-        .await
-        .unwrap();
-    let route = "/v1/panel/context";
-    let request = |token: &str, id: &str| {
-        format!(
-            "POST {route} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nVapor-Acting-Session: {id}"
-        )
-    };
-    tokio::time::timeout(Duration::from_secs(12), async {
-        let (status, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
-        assert_eq!(status, 200);
-        let token = pair["session_token"].as_str().unwrap();
-        let wrapper = pair["wrapper_token"].as_str().unwrap();
-        crate::report_title(&state, "s1", "Compare train routes");
-        crate::wait_for_title(&state, &task.id, "Compare train routes").await;
-        let head = request(token, "s1");
-        let (status, value) = raw(addr, &head, "{}").await;
-        assert_eq!(status, 200);
-        assert_eq!(value["panel"]["id"], task.id);
-        assert_eq!(value["panel"]["kind"], "session");
-        assert_eq!(value["session_id"], "s1");
-        assert_eq!(value["title"], "Compare train routes");
-        assert_eq!(value["project"], "atlas");
-        assert_eq!(value.as_object().unwrap().len(), 4);
-        assert!(!value.to_string().contains(&*cwd.to_string_lossy()));
-        assert!(!value.to_string().contains("claude:work"));
-        assert_eq!(post(addr, token, route, "{}").await.0, 403);
-        assert_eq!(raw(addr, &request(token, "s2"), "{}").await.0, 403);
-        assert_eq!(raw(addr, &request(wrapper, "s1"), "{}").await.0, 403);
-        assert_eq!(raw(addr, &request(TOKEN, "s1"), "{}").await.0, 403);
-        assert_eq!(raw(addr, &head, r#"{"id":"other"}"#).await.0, 403);
-        let missing = format!("POST {route} HTTP/1.1\r\nHost: {addr}\r\nVapor-Acting-Session: s1");
-        assert!(matches!(raw(addr, &missing, "{}").await.0, 401 | 403));
-
-        adopt(&state, "s2").await;
-        let (_, second) = report(addr, TOKEN, "r2", &started("s2")).await;
-        let head = request(second["session_token"].as_str().unwrap(), "s2");
-        let (status, other) = raw(addr, &head, "{}").await;
-        assert_eq!(status, 200);
-        assert!(other.get("project").is_none(), "a folder is not a project");
-        assert!(other.get("title").is_none());
-        assert_ne!(other["panel"]["id"], task.id);
-    })
-    .await
-    .unwrap();
-    server.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }

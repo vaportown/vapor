@@ -5,12 +5,15 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import subprocess
 import sys
+import tempfile
 
 VERSION = "0.68.0"
-REPLY_HARNESS = "terminal_replies::short_replies_cannot_hide_submit_or_cancel"
+REPORT_HARNESS = "terminal_input::short_reports_cannot_hide_submit_or_cancel"
 # Keep these expectations independent of source discovery. Moving a harness to
 # another file cannot turn off verification. Renaming one requires review.
 EXPECTED = {
@@ -20,15 +23,27 @@ EXPECTED = {
     "screen::kani_proofs::proof_arbitrary_byte_feed_invariants": (
         "byte input advances epoch",
     ),
+    "screen::kani_proofs::proof_escaped_byte_invariants": (
+        "escape moves the rows down",
+    ),
+    "screen::kani_proofs::proof_character_of_several_bytes_invariants": (
+        "the last byte makes a character",
+    ),
+    "screen::kani_proofs::proof_character_of_any_width_invariants": (
+        "a wide character begins in the next row", "a mark joins the character before it",
+    ),
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
+    ),
+    "screen::kani_proofs::proof_ink_of_a_letter_invariants": (
+        "a letter joins the part over a blank",
     ),
     "screen::kani_proofs::proof_scrollback_cap_under_repeated_line_feeds": (
         "scrollback cap reached",
     ),
-    REPLY_HARNESS: (
-        "complete six-byte terminal reply", "return after a reply",
-        "line feed after a reply", "cancel after a reply",
+    REPORT_HARNESS: (
+        "complete six-byte terminal report", "return after a report",
+        "line feed after a report", "cancel after a report",
     ),
 }
 
@@ -36,6 +51,7 @@ EXPECTED = {
 SCREEN_ASSERTIONS = {
     "screen.rows() == rows", "screen.cols() == cols", "screen.grid().len() == rows",
     "row.len() == cols", "screen.scrollback_len() <= max_scrollback", "r < rows", "c < cols",
+    "row[0] != WIDE_END", "state.marks.iter().all(|(col, _)| *col < cols)",
 }
 
 
@@ -65,20 +81,20 @@ def check_totals(name, body):
         raise ValueError(f"{name} expected one summary with {expected}")
 
 
-def check(report, status):
+def check(report, status, selected=tuple(EXPECTED)):
     if status != 0:
         raise ValueError(f"cargo kani exited {status}")
     report = re.sub(r"\x1b\[[0-9;]*m", "", report)
     if re.findall(r"^Kani Rust Verifier (.+)$", report, re.M) != [f"{VERSION} (cargo plugin)"]:
         raise ValueError(f"expected Kani {VERSION}")
-    count = len(EXPECTED)
+    count = len(selected)
     summary = f"Complete - {count} successfully verified harnesses, 0 failures, {count} total."
     if not report.rstrip().endswith(summary) or report.count("Complete - ") != 1:
         raise ValueError("missing or conflicting Kani summary")
 
     blocks = re.split(r"^Checking harness (.+?)\.\.\.$", report, flags=re.M)
     names = blocks[1::2]
-    if Counter(names) != Counter(EXPECTED.keys()):
+    if Counter(names) != Counter(selected):
         raise ValueError(f"expected each protected harness exactly once, got {names}")
     for name, body in zip(names, blocks[2::2]):
         if re.findall(r"^VERIFICATION:- (.+)$", body, re.M) != ["SUCCESSFUL"]:
@@ -93,7 +109,7 @@ def check(report, status):
             required = {("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                         for expr in SCREEN_ASSERTIONS}
             required.add((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
-        elif name == REPLY_HARNESS:
+        elif name == REPORT_HARNESS:
             required = {(name, f"assertion failed: {expr}") for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
                 r"index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3)",
@@ -118,21 +134,29 @@ def check(report, status):
             raise ValueError(f"{name}: incomplete or unreachable witnesses: {covers}")
 
 
+def verify(name):
+    # Kani writes intermediate files alongside the crate. Give each proof its own build.
+    with tempfile.TemporaryDirectory(prefix="vapor-kani-") as target:
+        return subprocess.run(
+            ["cargo", "kani", "-p", "vapor-vt", "--output-format", "regular", "--harness", name, "--exact"],
+            env={**os.environ, "CARGO_TARGET_DIR": target},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1100,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="store_true", help="print the required Kani version")
     if parser.parse_args().version:
         print(VERSION)
         return
-    result = subprocess.run(
-        ["cargo", "kani", "-p", "vapor-vt", "--output-format", "regular"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1100,
-    )
-    print(result.stdout, end="")
-    try:
-        check(result.stdout, result.returncode)
-    except ValueError as error:
-        sys.exit(str(error))
+    with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, len(EXPECTED))) as pool:
+        for name, result in zip(EXPECTED, pool.map(verify, EXPECTED)):
+            print(result.stdout, end="")
+            try:
+                check(result.stdout, result.returncode, [name])
+            except ValueError as error:
+                sys.exit(f"{name} failed. {error}")
     print(f"Verified {len(EXPECTED)} harnesses and {sum(map(len, EXPECTED.values()))} witnesses.")
 
 

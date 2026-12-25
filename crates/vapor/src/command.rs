@@ -1,49 +1,41 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient, spawn_session_task};
-use crate::cloud::{
-    cloud_status, link_cloud_from_stdin, login_cloud, logout_cloud, unlink_cloud_from_stdin,
-};
+use crate::client::{VaporClient, only_the_person, spawn_session_task};
 use crate::daemon::{
     DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, restart_daemon, start_daemon,
     status_daemon, stop_daemon, uninstall_daemon,
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
-use crate::plugin_scaffold::{self, Scaffold};
 use crate::rex::{RexEnv, rex_status_summary};
-use crate::surface_session::FeedStatus;
-use crate::swap::{PtySessionRunner, RunnerConfig};
-use crate::terminal_reads::RexLink;
+use crate::swap::{PtySessionRunner, RunnerConfig, handover::Opening};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
+use std::time::{Duration, Instant};
+use vapor_proto::home::{Client, Role};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
+    ClaimResetStatus, DispatchRequest, HostId, ProviderKind, TaskRecord,
 };
-use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_chooser};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn personal_workspace() -> bool {
-    crate::client::require_person_context("Workspace").is_ok()
-        && env::var_os("VAPOR_HOST_ID").is_none()
-        && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
-        && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none()
-}
-
-use crate::mission_panel;
-mod agent;
-mod conversation;
+mod harness_login;
 mod opencode;
-mod session_marks;
-mod work_list;
+pub use opencode::SummaryRoute;
+mod settings;
+mod to_daemon;
+mod usage;
+use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
+use to_daemon::{Registration, ToDaemon};
+pub(crate) use usage::asks_for_help;
+use vapor_providers::session_options::Saved;
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -56,79 +48,45 @@ impl Drop for FileLock {
     }
 }
 
-pub(crate) async fn active_offer(
-    subject: &vapor_proto::session_approval::Subject,
-) -> Option<vapor_proto::session_input::Availability> {
-    use vapor_tui::app::reply::{InputRequest, InputResponse};
-    match conversation::input(&InputRequest::Read(subject.clone())).await? {
-        InputResponse::Offer(offer) => Some(offer),
-        InputResponse::Receipt(_) => None,
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Agent(ProviderKind),
     OpenCode(opencode::Action),
     Trail(Vec<String>),
-    Panel(Vec<String>),
-    Notes(Vec<String>),
-    Links(Vec<String>),
     History(Vec<String>),
-    Field(Vec<String>),
-    Sync(Vec<String>),
-    SessionsView(Vec<String>),
     SessionApproval(Vec<String>),
     SessionInput(Vec<String>),
-    FuelView(Vec<String>),
-    Workflow(Vec<String>),
     Event(Vec<String>),
-    Trigger(Vec<String>),
-    Backup(Vec<String>),
-    Files(Vec<String>),
-    Directory,
     Notification(Vec<String>),
     Presence(Vec<String>),
     Attention(Vec<String>),
-    Connection(Vec<String>),
     Ask(Vec<String>),
-    Report(Vec<String>),
     Land(Vec<String>),
     Msg(Vec<String>),
     Prs(Vec<String>),
     ApproveHook(Vec<String>),
-    ForumShow {
-        id: String,
-        location_only: bool,
-    },
-    ForumStart(String),
-    ForumPost,
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
+    Settings(Vec<String>),
     Mission(Vec<String>),
-    Routing(Vec<String>),
     Search {
         query: String,
         project: Option<String>,
     },
-    IndexMedia {
-        path: PathBuf,
-        project: Option<String>,
-    },
     Help,
     Version,
-    Tui {
-        override_graphics: Option<bool>,
-        first_run: bool,
+    /// The one screen. `here` keeps it in this terminal, also in Rex.
+    Home {
+        here: bool,
     },
     NativeResumeWrapper {
         task_id: String,
     },
-    ModelWrapper {
-        provider: ProviderKind,
-        task_id: String,
-    },
     RunProvider {
+        provider: ProviderKind,
+        extra_args: Vec<String>,
+    },
+    /// What a client says about itself, such as its help or its version.
+    AskClient {
         provider: ProviderKind,
         extra_args: Vec<String>,
     },
@@ -136,7 +94,7 @@ enum Command {
     PoolAdd {
         id: Option<String>,
         provider: ProviderKind,
-        label: String,
+        label: Option<String>,
         config_dir: Option<String>,
         host: Option<String>,
         email: Option<String>,
@@ -172,6 +130,7 @@ enum Command {
     PoolClaimReset {
         account_id: String,
     },
+    HarnessLogin(harness_login::Who),
     PoolRenew {
         account_id: String,
     },
@@ -183,37 +142,13 @@ enum Command {
     DaemonStop,
     DaemonUninstall,
     DaemonStatus,
-    Login {
-        url: Option<String>,
-    },
-    Logout,
-    CloudStatus,
-    CloudLink,
-    CloudUnlink,
-    PluginLs,
-    PluginTest {
-        name: String,
-    },
-    PluginReload,
-    PluginBundle(Vec<String>),
-    PluginRegistry(String, Option<serde_json::Value>),
-    /// Write an editable copy of a built-in into the plugins folder.
-    PluginEject {
-        builtin: String,
-        force: bool,
-        dir: Option<PathBuf>,
-    },
-    /// Scaffold a new plugin in the plugins folder.
-    PluginNew {
-        name: String,
-        scaffold: Scaffold,
-        force: bool,
-        dir: Option<PathBuf>,
-    },
     RexStatus,
-    RexArrange,
+    RexOpen,
+    RexKey,
     RexRecovery(Option<bool>),
     RexRestore(String),
+    /// In a tab that the daemon opened for what the person typed in another terminal.
+    RexTyped(PathBuf),
     RoutedDispatch {
         request: vapor_proto::dispatch::RoutedDispatchRequest,
         person_prompt: bool,
@@ -228,16 +163,11 @@ enum Command {
         prompt: String,
     },
     Tasks,
-    /// Resume lost sessions: `ids`, every one with `all`, or with neither, list them.
+    /// Reopen named sessions. Without IDs, list lost Claude sessions or reopen them all.
     SessionResume {
         ids: Vec<String>,
         all: bool,
     },
-    DescribeFact,
-    LocalFacts,
-    Health(crate::health::Request),
-    HostHealth,
-    HostHealthRecord(crate::host_health::Recording),
     Doctor {
         json: bool,
     },
@@ -249,90 +179,82 @@ enum Command {
     Update(Vec<String>),
 }
 
+/// Running sessions and old prompts, also in other projects, still call these names. The sentence
+/// is what an agent acts on, so it says what to do instead. They go after one release.
+const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
+const FIELD_GONE: &str = "Field left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
+const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
+
 fn parse_args<I>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = String>,
 {
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
-        return Ok(Command::Tui {
-            override_graphics: None,
-            first_run: true,
-        });
+        return Ok(Command::Home { here: false });
     };
 
-    match crate::compat::aliases::command(first.as_str()) {
+    let command = crate::compat::aliases::command(first.as_str());
+    let mut iter = usage::or_help(command, iter.collect()).into_iter();
+    match command {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "-V" | "--version" | "version" => Ok(Command::Version),
+        // The other commands know the word themselves.
+        "-V"
+        | "--version"
+        | "version"
+        | "--here"
+        | "home"
+        | "search"
+        | "approve-hook"
+        | "native-resume-wrapper"
+            if iter.as_slice() == ["--help"] =>
+        {
+            Ok(Command::Help)
+        }
+        "-V" | "--version" | "version" => alone(iter, Command::Version, "version"),
         "tui" => parse_tui_args(iter),
-        "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
-        "agent" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
-            (Some(name @ ("claude" | "codex" | "agy")), Some("--stdio"), None) => {
-                Ok(Command::Agent(parse_provider(name)?))
-            }
-            _ => Err("usage: vapor agent <claude|codex|agy> --stdio".into()),
+        "--here" | "home" => match iter.next() {
+            None => Ok(Command::Home { here: true }),
+            Some(_) => Err("Usage: vapor --here".into()),
         },
-        "panel" => Ok(Command::Panel(iter.collect())),
-        "notes" => Ok(Command::Notes(iter.collect())),
-        "links" => Ok(Command::Links(iter.collect())),
+        "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
-        "workflow" => Ok(Command::Workflow(iter.collect())),
-        "field" => Ok(Command::Field(iter.collect())),
-        "sync" => Ok(Command::Sync(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
-        "backup" => Ok(Command::Backup(iter.collect())),
-        "files" => Ok(Command::Files(iter.collect())),
-        "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
         "presence" => Ok(Command::Presence(iter.collect())),
         "attention" => Ok(Command::Attention(iter.collect())),
-        "connection" | "connections" => Ok(Command::Connection(iter.collect())),
-        "ask" => Ok(Command::Ask(iter.collect())),
-        "report" => Ok(Command::Report(iter.collect())),
+        "ask" => {
+            let args: Vec<String> = iter.collect();
+            if args
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a == "--forum")
+            {
+                return Err(FORUM_GONE.into());
+            }
+            Ok(Command::Ask(args))
+        }
+        "report" => Err(vapor_notify::REPORT_GONE.into()),
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
-        "forum" => {
-            let usage = "usage: vapor forum post --json-stdin, vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
-            let action = iter.next().ok_or(usage)?;
-            let reference = iter.next().ok_or(usage)?;
-            if action == "post" && reference == "--json-stdin" && iter.next().is_none() {
-                return Ok(Command::ForumPost);
-            }
-            let id = reference
-                .strip_prefix("post/")
-                .filter(|id| vapor_proto::valid_forum_post_id(id))
-                .ok_or(usage)?;
-            if action == "start"
-                && iter.next().as_deref() == Some("--json-stdin")
-                && iter.next().is_none()
-            {
-                return Ok(Command::ForumStart(id.to_owned()));
-            }
-            if action != "show" {
-                return Err(usage.into());
-            }
-            let location_only = match iter.next().as_deref() {
-                None | Some("--json") => false,
-                Some("--location-json") => true,
-                _ => return Err(usage.into()),
-            };
-            if iter.next().is_some() {
-                return Err(usage.into());
-            }
-            Ok(Command::ForumShow {
-                id: id.to_owned(),
-                location_only,
-            })
-        }
+        "forum" => Err(FORUM_GONE.into()),
+        "field" => Err(FIELD_GONE.into()),
+        "files" => Err(FILES_GONE.into()),
+        "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
+        gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
+        | "sync" | "backup" | "agent" | "facts" | "describe" | "cloud" | "plugin"
+        | "fuel" | "host" | "connection" | "index-media") => Err(format!(
+            "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
+        )),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor guide`")),
         },
-        "routing" => Ok(Command::Routing(iter.collect())),
+        "settings" => Ok(Command::Settings(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "native-resume-wrapper" => match (iter.next(), iter.next()) {
             (Some(task_id), None) if !task_id.is_empty() => {
@@ -341,53 +263,37 @@ where
             _ => Err("A native resume wrapper requires its task ID.".into()),
         },
         "model-wrapper" => {
-            let args: Vec<_> = iter.collect();
-            let [provider, flag, task_id] = args.as_slice() else {
-                return Err("A selected-model wrapper requires a provider and a task.".into());
-            };
-            if flag != "--task" || task_id.is_empty() {
-                return Err("Missing selected-model task.".into());
-            }
-            Ok(Command::ModelWrapper {
-                provider: parse_provider(provider)?,
-                task_id: task_id.clone(),
-            })
+            Err("An older version of Vapor used this pane. You can close it.".into())
         }
-        "claude" => Ok(Command::RunProvider {
-            provider: ProviderKind::Claude,
-            extra_args: iter.collect(),
-        }),
-        "codex" => Ok(Command::RunProvider {
-            provider: ProviderKind::Codex,
-            extra_args: iter.collect(),
-        }),
-        "agy" | "antigravity" => Ok(Command::RunProvider {
-            provider: ProviderKind::Antigravity,
-            extra_args: iter.collect(),
-        }),
+        "claude" => Ok(client(ProviderKind::Claude, iter.collect())),
+        "codex" => Ok(client(ProviderKind::Codex, iter.collect())),
+        "agy" | "antigravity" => Ok(client(ProviderKind::Antigravity, iter.collect())),
         "harness" | "harnesses" => parse_pool_args(iter),
         "daemon" => parse_daemon_args(iter),
-        "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
         "dispatch" => parse_dispatch_args(iter),
-        "fuel" if iter.next().as_deref() == Some("view") => Ok(Command::FuelView(iter.collect())),
         "sessions" | "session" => match iter.next().as_deref() {
             None => Ok(Command::Tasks),
-            Some("view") => Ok(Command::SessionsView(iter.collect())),
             Some("approve") => Ok(Command::SessionApproval(iter.collect())),
-            Some("input") => Ok(Command::SessionInput(iter.collect())),
+            Some("input") => {
+                let args: Vec<String> = iter.collect();
+                if let Some(word @ ("view" | "paired")) = args.first().map(String::as_str) {
+                    return Err(format!(
+                        "unexpected argument `{word}` for `vapor sessions input`"
+                    ));
+                }
+                Ok(Command::SessionInput(args))
+            }
             Some("-h" | "--help") => Ok(Command::Help),
             Some("resume") => parse_session_resume_args(iter),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor sessions`")),
         },
-        "search" | "index-media" => {
-            let media = first == "index-media";
-            let usage = if media {
-                "usage: vapor index-media <file> [--project <name>]"
-            } else {
-                "usage: vapor search <query> [--project <name>]"
-            };
-            let query = iter.next().filter(|q| !q.trim().is_empty()).ok_or(usage)?;
+        "search" => {
+            let usage = "usage: vapor search <query> [--project <name>]";
+            let query = iter
+                .next()
+                .filter(|q| !q.trim().is_empty() && !q.starts_with("--"))
+                .ok_or(usage)?;
             let project = match iter.next().as_deref() {
                 None => None,
                 Some("--project") => Some(iter.next().ok_or("missing project name")?),
@@ -396,46 +302,10 @@ where
             if iter.next().is_some() {
                 return Err(usage.into());
             }
-            if media {
-                Ok(Command::IndexMedia {
-                    path: query.into(),
-                    project,
-                })
-            } else {
-                Ok(Command::Search { query, project })
-            }
+            Ok(Command::Search { query, project })
         }
-        "describe" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
-            (Some("fact"), None | Some("--json"), None) => Ok(Command::DescribeFact),
-            _ => Err("usage: vapor describe fact [--json]".into()),
-        },
-        "facts" => match (iter.next().as_deref(), iter.next()) {
-            (None | Some("--json"), None) => Ok(Command::LocalFacts),
-            _ => Err("usage: vapor facts [--json]".into()),
-        },
-        "health" => crate::health::Request::parse(iter).map(Command::Health),
-        "host" => match (iter.next().as_deref(), iter.next().as_deref()) {
-            (Some("health"), None | Some("--json")) if iter.next().is_none() => {
-                Ok(Command::HostHealth)
-            }
-            (Some("health"), Some("record")) => {
-                crate::host_health::Recording::parse(iter).map(Command::HostHealthRecord)
-            }
-            _ => Err(crate::host_health::USAGE.into()),
-        },
         "doctor" => parse_doctor_args(iter),
         "update" | "self-update" => Ok(Command::Update(iter.collect())),
-        "login" => parse_login_args(iter),
-        "logout" => {
-            if let Some(flag) = iter.next() {
-                if matches!(flag.as_str(), "-h" | "--help") {
-                    return Ok(Command::Help);
-                }
-                return Err(format!("unexpected argument `{flag}` for `vapor logout`"));
-            }
-            Ok(Command::Logout)
-        }
-        "cloud" => parse_cloud_args(iter),
         "telemetry" => Ok(Command::Telemetry(iter.collect())),
         "completions" => crate::completions::parse_args(iter).map(Command::Completions),
         other => Err(format!(
@@ -444,37 +314,53 @@ where
     }
 }
 
-// spec[impl app.native.local+3]
-fn tui_apps_path(daemon: &str, personal: bool, data: Option<PathBuf>) -> Option<PathBuf> {
-    if !personal || daemon.trim_end_matches('/') != DEFAULT_DAEMON_URL {
-        return None;
-    }
-    data.map(|root| root.join("apps"))
-}
-
-fn parse_tui_args<I>(iter: I) -> Result<Command, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut override_graphics: Option<bool> = None;
-    let mut iter = iter.peekable();
-    while let Some(flag) = iter.next() {
-        match flag.as_str() {
-            "--directory" if override_graphics.is_none() && iter.peek().is_none() => {
-                return Ok(Command::Directory);
-            }
-            "--no-graphics" => override_graphics = Some(false),
-            "--graphics" => override_graphics = Some(true),
-            "-h" | "--help" => return Ok(Command::Help),
-            other => {
-                return Err(format!("unknown flag `{other}` for `vapor tui`"));
-            }
+fn client(provider: ProviderKind, extra_args: Vec<String>) -> Command {
+    if crate::rex::typed::asks_the_client(&extra_args) {
+        Command::AskClient {
+            provider,
+            extra_args,
+        }
+    } else {
+        Command::RunProvider {
+            provider,
+            extra_args,
         }
     }
-    Ok(Command::Tui {
-        override_graphics,
-        first_run: false,
-    })
+}
+
+/// A command that takes no more words.
+fn alone(
+    mut words: impl Iterator<Item = String>,
+    parsed: Command,
+    command: &str,
+) -> Result<Command, String> {
+    match words.next() {
+        None => Ok(parsed),
+        Some(word) => Err(format!(
+            "unexpected argument `{word}` for `vapor {command}`"
+        )),
+    }
+}
+
+/// The harness ID after `vapor harness` and one of its parts.
+fn harness_id(words: &mut impl Iterator<Item = String>, part: &str) -> Result<String, String> {
+    match words.next().filter(|word| !word.is_empty()) {
+        None => Err(format!("missing `<harness-id>` for `vapor harness {part}`")),
+        Some(flag) if flag.starts_with('-') => {
+            Err(format!("unknown flag `{flag}` for `vapor harness {part}`"))
+        }
+        Some(id) => Ok(id),
+    }
+}
+
+/// The name of the old screen opens the new one, and its flags change nothing.
+fn parse_tui_args(mut flags: impl Iterator<Item = String>) -> Result<Command, String> {
+    let old = ["--graphics", "--no-graphics", "--directory"];
+    match flags.find(|flag| !old.contains(&flag.as_str())).as_deref() {
+        None => Ok(Command::Home { here: false }),
+        Some("-h" | "--help") => Ok(Command::Help),
+        Some(flag) => Err(format!("unknown flag `{flag}` for `vapor tui`")),
+    }
 }
 
 fn parse_doctor_args<I>(iter: I) -> Result<Command, String>
@@ -486,7 +372,6 @@ where
         return match (iter.next().as_deref(), iter.next()) {
             (None, None) => Ok(Command::CodexDoctor { json: false }),
             (Some("--json"), None) => Ok(Command::CodexDoctor { json: true }),
-            (Some("-h" | "--help"), None) => Ok(Command::Help),
             _ => Err("usage: vapor doctor codex [--json]".into()),
         };
     }
@@ -503,81 +388,21 @@ where
     Ok(Command::Doctor { json })
 }
 
-fn parse_login_args<I>(mut iter: I) -> Result<Command, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut url: Option<String> = None;
-    while let Some(flag) = iter.next() {
-        match flag.as_str() {
-            "--url" => {
-                url = Some(next_flag_value(&mut iter, "--url")?);
-            }
-            "-h" | "--help" => return Ok(Command::Help),
-            other => {
-                return Err(format!("unknown flag `{other}` for `vapor login`"));
-            }
-        }
-    }
-    Ok(Command::Login { url })
-}
-
-fn parse_cloud_args<I>(mut iter: I) -> Result<Command, String>
-where
-    I: Iterator<Item = String>,
-{
-    let Some(sub) = iter.next() else {
-        return Err("missing `cloud` subcommand (expected: status)".to_string());
-    };
-    match sub.as_str() {
-        "link" => {
-            if iter.next().as_deref() != Some("--json-stdin") || iter.next().is_some() {
-                return Err(
-                    "use `vapor cloud link --json-stdin` with a credential JSON document on stdin"
-                        .to_string(),
-                );
-            }
-            Ok(Command::CloudLink)
-        }
-        "unlink" => {
-            if iter.next().as_deref() != Some("--json-stdin") || iter.next().is_some() {
-                return Err("use `vapor cloud unlink --json-stdin` with a credential JSON document on stdin".to_string());
-            }
-            Ok(Command::CloudUnlink)
-        }
-        "status" => {
-            if let Some(flag) = iter.next() {
-                if matches!(flag.as_str(), "-h" | "--help") {
-                    return Ok(Command::Help);
-                }
-                return Err(format!(
-                    "unexpected argument `{flag}` for `vapor cloud status`"
-                ));
-            }
-            Ok(Command::CloudStatus)
-        }
-        "-h" | "--help" => Ok(Command::Help),
-        other => Err(format!(
-            "unknown `cloud` subcommand `{other}` (expected: status)"
-        )),
-    }
-}
-
 fn parse_pool_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, hold, unhold, rm, claim-reset, renew)"
+            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, hold, unhold, rm, claim-reset, renew, login)"
                 .to_string(),
         );
     };
 
     match sub.as_str() {
-        "ls" | "list" => Ok(Command::PoolLs),
-        "import" => Ok(Command::PoolImport),
-        "status" => Ok(Command::PoolStatus),
+        "ls" | "list" => alone(iter, Command::PoolLs, "harness ls"),
+        "import" => alone(iter, Command::PoolImport, "harness import"),
+        "status" => alone(iter, Command::PoolStatus, "harness status"),
         "health" => {
             let mut json = false;
             let mut provider: Option<ProviderKind> = None;
@@ -588,7 +413,6 @@ where
                         let raw = next_flag_value(&mut iter, "--provider")?;
                         provider = Some(parse_provider(&raw)?);
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness health`"));
                     }
@@ -618,7 +442,6 @@ where
                                 )
                             })?;
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness resets`"));
                     }
@@ -631,26 +454,12 @@ where
             })
         }
         "switch" | "activate" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness {sub}`"
-                ));
-            }
-            Ok(Command::PoolSwitch { account_id })
+            let account_id = harness_id(&mut iter, &sub)?;
+            let switch = Command::PoolSwitch { account_id };
+            alone(iter, switch, &format!("harness {sub}"))
         }
         "hold" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<harness-id>` for `vapor harness hold`".to_string());
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
+            let account_id = harness_id(&mut iter, "hold")?;
             let mut reason: Option<String> = None;
             let mut until: Option<u64> = None;
             while let Some(flag) = iter.next() {
@@ -662,7 +471,6 @@ where
                         let when = next_flag_value(&mut iter, "--until")?;
                         until = Some(parse_until(&when)?);
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness hold`"));
                     }
@@ -675,18 +483,8 @@ where
             })
         }
         "unhold" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<harness-id>` for `vapor harness unhold`".into());
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness unhold`"
-                ));
-            }
-            Ok(Command::PoolUnhold { account_id })
+            let account_id = harness_id(&mut iter, "unhold")?;
+            alone(iter, Command::PoolUnhold { account_id }, "harness unhold")
         }
         "rm" | "remove" => {
             let mut account_id: Option<String> = None;
@@ -694,7 +492,6 @@ where
             for arg in iter {
                 match arg.as_str() {
                     "--force" | "-f" => force = true,
-                    "-h" | "--help" => return Ok(Command::Help),
                     other if other.starts_with('-') => {
                         return Err(format!("unknown flag `{other}` for `vapor harness rm`"));
                     }
@@ -713,23 +510,15 @@ where
                 .ok_or_else(|| "missing `<harness-id>` for `vapor harness rm`".to_string())?;
             Ok(Command::PoolRm { account_id, force })
         }
+        "login" => harness_login::parse(iter).map(Command::HarnessLogin),
         "claim-reset" | "renew" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness {sub}`"
-                ));
-            }
-            Ok(if sub == "renew" {
+            let account_id = harness_id(&mut iter, &sub)?;
+            let command = if sub == "renew" {
                 Command::PoolRenew { account_id }
             } else {
                 Command::PoolClaimReset { account_id }
-            })
+            };
+            alone(iter, command, &format!("harness {sub}"))
         }
         "add" => {
             let mut id: Option<String> = None;
@@ -764,7 +553,6 @@ where
                     "--browser-profile" => {
                         browser_profile = Some(next_flag_value(&mut iter, "--browser-profile")?);
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness add`"));
                     }
@@ -774,13 +562,10 @@ where
             let provider = provider.ok_or_else(|| {
                 "missing required flag `--provider <claude|codex|agy>`".to_string()
             })?;
-            let label = label.or_else(|| email.clone()).ok_or_else(|| {
+            let address = email.as_deref().or(label.as_deref()).ok_or_else(|| {
                 "missing required flag `--label <label>` (or pass `--email <email>`)".to_string()
             })?;
-            if id.is_none()
-                && vapor_providers::import::slugify_email(email.as_deref().unwrap_or(&label))
-                    .is_none()
-            {
+            if id.is_none() && vapor_providers::import::slugify_email(address).is_none() {
                 let msg = if email.is_some() {
                     "cannot derive a harness id from `--email`: pass a valid email or specify `--id <id>`"
                 } else {
@@ -801,15 +586,16 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew, login)"
         )),
     }
 }
 
-fn parse_daemon_args<I>(mut iter: I) -> Result<Command, String>
+fn parse_daemon_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
+    let mut iter = iter.peekable();
     let Some(sub) = iter.next() else {
         return Err(
             "missing `daemon` subcommand (expected: install, start, stop, uninstall, status)"
@@ -823,7 +609,6 @@ where
                 listen: DEFAULT_LISTEN_ADDR.to_string(),
                 state: None,
                 force: false,
-                relay_content: None,
             };
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -840,15 +625,6 @@ where
                     "--force" => {
                         opts.force = true;
                     }
-                    "--relay-content" | "--no-relay-content" => {
-                        if opts.relay_content.is_some() {
-                            return Err(
-                                "choose `--relay-content` or `--no-relay-content` once".to_string()
-                            );
-                        }
-                        opts.relay_content = Some(flag == "--relay-content");
-                    }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor daemon install`"));
                     }
@@ -856,16 +632,14 @@ where
             }
             Ok(Command::DaemonInstall(opts))
         }
-        "start" => Ok(Command::DaemonStart),
-        "restart" => match iter.next().as_deref() {
-            None => Ok(Command::DaemonRestart { force: false }),
-            Some("--force") => Ok(Command::DaemonRestart { force: true }),
-            Some("-h" | "--help") => Ok(Command::Help),
-            Some(other) => Err(format!("unknown flag `{other}` for `vapor daemon restart`")),
-        },
-        "stop" => Ok(Command::DaemonStop),
-        "uninstall" => Ok(Command::DaemonUninstall),
-        "status" => Ok(Command::DaemonStatus),
+        "start" => alone(iter, Command::DaemonStart, "daemon start"),
+        "restart" => {
+            let force = iter.next_if(|word| word == "--force").is_some();
+            alone(iter, Command::DaemonRestart { force }, "daemon restart")
+        }
+        "stop" => alone(iter, Command::DaemonStop, "daemon stop"),
+        "uninstall" => alone(iter, Command::DaemonUninstall, "daemon uninstall"),
+        "status" => alone(iter, Command::DaemonStatus, "daemon status"),
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
             "unknown `daemon` subcommand `{other}` (expected: install, start, restart, stop, uninstall, status)"
@@ -873,8 +647,7 @@ where
     }
 }
 
-/// `vapor sessions resume [<session-id>... | <conversation-id>... | --all]`; with neither,
-/// list what can be resumed.
+/// Only the list and `--all` are limited to lost Claude sessions.
 fn parse_session_resume_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -898,159 +671,6 @@ where
     Ok(Command::SessionResume { ids, all })
 }
 
-/// The flags `plugin eject` and `plugin new` share, plus `--capability` / `--events`.
-struct ScaffoldFlags {
-    events: Option<Vec<String>>,
-    capability: Option<String>,
-    force: bool,
-    positional: Vec<String>,
-    dir: Option<PathBuf>,
-}
-
-fn parse_scaffold_flags<I>(iter: I, command: &str) -> Result<ScaffoldFlags, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut flags = ScaffoldFlags {
-        positional: Vec::new(),
-        force: false,
-        dir: None,
-        capability: None,
-        events: None,
-    };
-    let mut iter = iter.peekable();
-    while let Some(arg) = iter.next() {
-        let mut value = |flag: &str| {
-            iter.next()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("`{flag}` needs a value for `vapor plugin {command}`"))
-        };
-        match arg.as_str() {
-            "--force" => flags.force = true,
-            "--dir" => flags.dir = Some(PathBuf::from(value("--dir")?)),
-            "--capability" if command == "new" => flags.capability = Some(value("--capability")?),
-            "--events" if command == "new" => {
-                flags.events = Some(
-                    value("--events")?
-                        .split(',')
-                        .map(|event| event.trim().to_string())
-                        .filter(|event| !event.is_empty())
-                        .collect(),
-                );
-            }
-            other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag `{other}` for `vapor plugin {command}`"
-                ));
-            }
-            _ => flags.positional.push(arg),
-        }
-    }
-    Ok(flags)
-}
-
-fn parse_plugin_args<I>(mut iter: I) -> Result<Command, String>
-where
-    I: Iterator<Item = String>,
-{
-    const EXPECTED: &str = "expected: ls, test, reload, new, eject, inspect, install, registry";
-    let Some(sub) = iter.next() else {
-        return Err(format!("missing `plugin` subcommand ({EXPECTED})"));
-    };
-    match sub.as_str() {
-        "registry" => {
-            let args = iter.collect::<Vec<_>>();
-            match args.as_slice(){
-                [action] if action=="list"=>Ok(Command::PluginRegistry("list".into(),None)),
-                [action,id,version,sha] if action=="preview"=>Ok(Command::PluginRegistry(action.clone(),Some(serde_json::json!({"id":id,"version":version,"sha256":sha})))),
-                [action,id,version,sha,token,flag] if action=="install" && flag=="--approve" =>Ok(Command::PluginRegistry(action.clone(),Some(serde_json::json!({"id":id,"version":version,"sha256":sha,"approve_permissions":true,"approval_token":token})))),
-                _=>Err("usage: vapor plugin registry list | preview <id> <version> <sha256> | install <id> <version> <sha256> <approval-token> --approve".into()),
-            }
-        }
-        "ls" | "list" => Ok(Command::PluginLs),
-        "install" | "inspect" => {
-            let args = std::iter::once(sub).chain(iter).collect::<Vec<_>>();
-            if args.len() < 3 || args.len() > 4 {
-                return Err("usage: vapor plugin <inspect|install> <file.vpkg> <publisher-public-key> [--approve]".into());
-            }
-            Ok(Command::PluginBundle(args))
-        }
-        "reload" => match iter.next() {
-            None => Ok(Command::PluginReload),
-            Some(extra) => Err(format!(
-                "unexpected argument `{extra}` for `vapor plugin reload`"
-            )),
-        },
-        "eject" => {
-            let flags = parse_scaffold_flags(iter, "eject")?;
-            let [builtin] = flags.positional.as_slice() else {
-                return Err(format!(
-                    "usage: vapor plugin eject <built-in> [--force] [--dir <plugins-dir>] (built-ins: {})",
-                    plugin_scaffold::EJECTABLE.join(", ")
-                ));
-            };
-            // Fail on a name that cannot be ejected before touching anything.
-            plugin_scaffold::eject_files(builtin)?;
-            Ok(Command::PluginEject {
-                builtin: builtin
-                    .strip_prefix("builtin:")
-                    .unwrap_or(builtin)
-                    .to_string(),
-                force: flags.force,
-                dir: flags.dir,
-            })
-        }
-        "new" => {
-            let flags = parse_scaffold_flags(iter, "new")?;
-            let [name] = flags.positional.as_slice() else {
-                return Err(
-                    "usage: vapor plugin new <name> [--capability name_task | --events a,b] [--force] [--dir <plugins-dir>]"
-                        .to_string(),
-                );
-            };
-            plugin_scaffold::validate_plugin_name(name)?;
-            let scaffold = match (flags.capability, flags.events) {
-                (Some(_), Some(_)) => {
-                    return Err("pass `--capability` or `--events`, not both".to_string());
-                }
-                (Some(capability), None) => {
-                    plugin_scaffold::validate_capability(&capability)?;
-                    Scaffold::Capability(capability)
-                }
-                (None, Some(events)) => {
-                    plugin_scaffold::validate_events(&events)?;
-                    Scaffold::Events(events)
-                }
-                (None, None) => Scaffold::Events(vec!["task_lifecycle".to_string()]),
-            };
-            Ok(Command::PluginNew {
-                name: name.clone(),
-                scaffold,
-                force: flags.force,
-                dir: flags.dir,
-            })
-        }
-        "test" => {
-            let Some(name) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<name>` for `vapor plugin test`".to_string());
-            };
-            if matches!(name.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor plugin test`"
-                ));
-            }
-            Ok(Command::PluginTest { name })
-        }
-        "-h" | "--help" => Ok(Command::Help),
-        other => Err(format!(
-            "unknown `plugin` subcommand `{other}` ({EXPECTED})"
-        )),
-    }
-}
-
 fn parse_rex_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -1059,17 +679,18 @@ where
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["status"] => Ok(Command::RexStatus),
-        ["arrange", "--stdin"] => Ok(Command::RexArrange),
+        ["open"] => Ok(Command::RexOpen),
+        ["key"] => Ok(Command::RexKey),
         ["recovery", "on"] => Ok(Command::RexRecovery(Some(false))),
         ["recovery", "on", "--continue"] => Ok(Command::RexRecovery(Some(true))),
         ["recovery", "off"] => Ok(Command::RexRecovery(None)),
         ["restore", id] if vapor_providers::trail::uuid(id) => {
             Ok(Command::RexRestore((*id).into()))
         }
-        ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
+        ["typed", file] => Ok(Command::RexTyped(file.into())),
+        ["--help"] => Ok(Command::Help),
         _ => Err(
-            "Usage: vapor rex status | arrange --stdin | recovery on [--continue] | recovery off"
-                .into(),
+            "Usage: vapor rex key | open | status | recovery on [--continue] | recovery off".into(),
         ),
     }
 }
@@ -1256,7 +877,7 @@ fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
         if flag == "--session" {
             let val = iter
                 .next()
-                .filter(|v| !v.is_empty())
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
                 .ok_or_else(|| MISSING.to_string())?;
             task_id = Some(val);
         } else if let Some(val) = flag.strip_prefix("--session=") {
@@ -1285,6 +906,16 @@ struct Autopilot {
     primer: bool,
     /// `--approvals <auto|review|off>`, when given.
     approvals: Option<crate::approvals::ApprovalMode>,
+}
+
+impl Autopilot {
+    const OFF: Self = Self {
+        approve_folder: false,
+        continue_turns: false,
+        followup_turns: false,
+        primer: false,
+        approvals: Some(crate::approvals::ApprovalMode::Off),
+    };
 }
 
 /// Strips `--no-auto-approve` / `--no-auto-continue` from provider args (anything after a
@@ -1346,6 +977,8 @@ fn extract_autopilot_flags(
             "--no-auto-continue" if !passthrough => autopilot.continue_turns = false,
             "--no-auto-followup" if !passthrough => autopilot.followup_turns = false,
             "--no-primer" if !passthrough => autopilot.primer = false,
+            // It said where the session runs, and the session runs there.
+            "--here" if !passthrough => {}
             _ => kept.push(arg),
         }
     }
@@ -1400,24 +1033,41 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
 #[tokio::main]
 pub async fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    // A daemon may probe a co-installed wrapper before creating a task.
-    if args == ["model-wrapper", "--probe"] {
-        return ExitCode::SUCCESS;
-    }
-    // A running session asks a newer release whether it reads its handover.
-    if let [check, protocol] = args.as_slice()
+    // A running session asks a newer release whether it can take the session over.
+    if let [check, asked @ ..] = args.as_slice()
         && check == crate::swap::handover::CHECK_COMMAND
     {
-        return if crate::swap::handover::accepts(protocol) {
+        use crate::swap::handover::{accepts, lists_logins};
+        return if accepts(asked, std::io::stdin()) && lists_logins() {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
         };
     }
-    // A handed-over session draws only what its client draws.
-    let handed = env::var_os(crate::swap::handover::HANDOVER_ENV).is_some();
+    let handed = match crate::swap::handover::inherited() {
+        // The client runs already, so it goes on whatever this release can't read. Its
+        // session draws only what the client draws.
+        Some(Ok(handed)) => {
+            let telemetry = crate::telemetry::begin(&args);
+            let (provider, extra_args) = match parse_args(args) {
+                Ok(Command::RunProvider {
+                    provider,
+                    mut extra_args,
+                }) => {
+                    // The opening in the pipe owns the task. Never pass its flag to the client.
+                    let _ = extract_task_flag(&mut extra_args);
+                    (provider, extra_args)
+                }
+                _ => (handed.client.provider, Vec::new()),
+            };
+            let launch = SessionLaunch::Handed(Box::new(handed));
+            let result = run_session_command(provider, None, extra_args, launch).await;
+            return finish(telemetry, result);
+        }
+        unread => unread.and_then(Result::err),
+    };
     if let Some(hint) = crate::compat::aliases::hint(&args)
-        && !handed
+        && handed.is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
     {
         eprintln!("{hint}");
@@ -1427,71 +1077,130 @@ pub async fn run_from_env() -> ExitCode {
     if env::var_os(opencode::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Help | Command::Version
-                | Command::OpenCode(opencode::Action::Help | opencode::Action::Benchmarks { .. }))) => run_command(cmd).await,
+                | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
         };
-        return match result {
-            Ok(0) => ExitCode::SUCCESS,
-            Ok(_) => ExitCode::FAILURE,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        };
+        return exit_code(result);
     }
+    let parsed = parse_args(args.clone());
+    let only_a_text = asks_for_help(&args)
+        || matches!(
+            parsed,
+            Ok(Command::Help
+                | Command::AskClient { .. }
+                | Command::OpenCode(opencode::Action::Version))
+        );
+    let parsed = match parsed {
+        // Nothing is opened, asked, or written down for it.
+        Ok(cmd) if only_a_text && handed.is_none() => return exit_code(run_command(cmd).await),
+        parsed => parsed,
+    };
     let telemetry = crate::telemetry::begin(&args);
-    let cmd = match parse_args(args) {
+    let cmd = match parsed {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
+            if let Some(usage) = usage::after(&args, &err) {
+                eprintln!("usage: {usage}");
+            }
             telemetry.finish(crate::telemetry::Outcome::Usage);
             return ExitCode::from(2);
         }
     };
+    if handed.is_none()
+        && let Some(client) = cmd.session()
+        && let Some(opened) = crate::rex::typed::start(client, &args[1..]).await
+    {
+        return finish(telemetry, opened.map(|()| 0));
+    }
 
     if !telemetry.is_trail_wait_report()
-        && !handed
+        && handed.is_none()
         && !matches!(
             cmd,
-            Command::Agent(_)
-                | Command::OpenCode(_)
+            Command::OpenCode(_)
                 | Command::Update(_)
-                | Command::Backup(_)
-                | Command::Sync(_)
                 | Command::Version
                 | Command::Help
                 | Command::Completions(_)
-                | Command::DescribeFact
-                | Command::LocalFacts
+                | Command::Settings(_)
                 | Command::CodexDoctor { .. }
-                | Command::SessionsView(_)
                 | Command::SessionApproval(_)
                 | Command::SessionInput(_)
-                | Command::FuelView(_)
-                | Command::Workflow(_)
-                | Command::Health(_)
-                | Command::HostHealth
-                | Command::HostHealthRecord(_)
+                | Command::RexTyped(_)
         )
     {
         crate::update_cli::daily_notice();
     }
-    match run_command(cmd).await {
-        Ok(code) => {
-            telemetry.finish(crate::telemetry::Outcome::Exit(code));
-            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+    let result = match handed {
+        Some(unread)
+            if matches!(
+                cmd,
+                Command::RunProvider { .. }
+                    | Command::NativeResumeWrapper { .. }
+                    | Command::RexRestore(_)
+            ) =>
+        {
+            crate::host_tty::reset_lost_handover();
+            Err(unread)
         }
+        _ => run_command(cmd).await,
+    };
+    finish(telemetry, result)
+}
+
+impl Command {
+    /// The client whose session this command starts.
+    fn session(&self) -> Option<Client> {
+        match self {
+            Self::RunProvider { provider, .. } => {
+                Some(vapor_providers::model_cache::client(*provider))
+            }
+            Self::OpenCode(opencode::Action::Start { .. } | opencode::Action::Local { .. }) => {
+                Some(Client::OpenCode)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn finish(telemetry: crate::telemetry::Run, result: Result<i32, String>) -> ExitCode {
+    let outcome = match result {
+        Ok(code) => crate::telemetry::Outcome::Exit(code),
+        Err(_) => crate::telemetry::Outcome::Failed,
+    };
+    let code = exit_code(result);
+    telemetry.finish(outcome);
+    code
+}
+
+/// Says what went wrong, and gives the program its exit code.
+fn exit_code(result: Result<i32, String>) -> ExitCode {
+    match result {
+        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
         Err(err) => {
             use std::io::Write;
             // The terminal that closed during the command can also own stderr.
-            let _ = writeln!(std::io::stderr(), "error: {err}");
-            telemetry.finish(crate::telemetry::Outcome::Failed);
+            let _ = writeln!(std::io::stderr(), "error: {}", terminal_safe(&err));
             ExitCode::from(1)
         }
     }
 }
 
-// spec[impl health.sample.evidence]
+/// Becomes the client, which answers without a login.
+fn ask_client(provider: ProviderKind, mut words: Vec<String>) -> Result<i32, String> {
+    // It doesn't know Vapor's own flags.
+    extract_task_flag(&mut words)?;
+    extract_autopilot_flags(&mut words, |_| None)?;
+    let program = match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "agy",
+    };
+    let error = vapor_os::update::exec(std::process::Command::new(program).args(words));
+    Err(format!("Vapor couldn't start `{program}`: {error}"))
+}
+
 /// A Unix time as `2026-12-19 14:02Z`.
 fn utc_minute(secs: u64) -> String {
     let text = vapor_events::Timestamp::from_secs(secs).to_string();
@@ -1518,7 +1227,23 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
     use vapor_proto::QuotaMarkKind;
 
     let mut text = String::new();
-    if history.marks.is_empty() {
+    if let Some(limits) = &history.session_limits {
+        let _ = writeln!(text, "{}", limits.line(since_days));
+        for limit in &limits.exceptions {
+            let session = limit.task_id.as_ref().unwrap_or(&limit.session_id);
+            let _ = writeln!(
+                text,
+                "{}  {}  {}",
+                utc_minute(limit.seen_at_secs),
+                label(session),
+                limit.outcome.words()
+            );
+        }
+        if history.marks.is_empty() {
+            return text;
+        }
+        text.push('\n');
+    } else if history.marks.is_empty() {
         let _ = writeln!(
             text,
             "No usage resets or reached limits in the last {since_days} days."
@@ -1530,14 +1255,16 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
             vapor_proto::QuotaWindowName::FiveHour => "5-hour",
             vapor_proto::QuotaWindowName::Weekly => "weekly",
         });
-        group.map_or_else(|| name.to_owned(), |g| format!("{g} {name}"))
+        group.map_or_else(|| name.to_owned(), |g| format!("{} {name}", label(g)))
     };
-    let _ = writeln!(text, "Last {since_days} days");
+    if history.session_limits.is_none() {
+        let _ = writeln!(text, "Last {since_days} days");
+    }
     for row in &history.summaries {
         let _ = write!(
             text,
             "{}  {}  {}: {} resets",
-            row.account_id.0,
+            label(&row.account_id.0),
             row.provider.as_str(),
             window_name(row.window, row.group.as_deref()),
             row.resets
@@ -1565,7 +1292,7 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
             QuotaMarkKind::Reset => write!(
                 text,
                 "{when}  {}  {window} reset {} -> {}",
-                mark.account_id.0,
+                label(&mark.account_id.0),
                 percent(mark.used_before),
                 percent(mark.used_after)
             ),
@@ -1573,7 +1300,7 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
                 write!(
                     text,
                     "{when}  {}  limit reached ({window})",
-                    mark.account_id.0
+                    label(&mark.account_id.0)
                 )
             }
         };
@@ -1598,7 +1325,8 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
         Some(ExclusiveSlotState::Switching) => " · switching slot",
         None => "",
     };
-    let mut text = format!("{}  {}{slot}", row.account_id.0, row.provider.as_str());
+    let id = label(&row.account_id.0);
+    let mut text = format!("{id}  {}{slot}", row.provider.as_str());
     let problems = [
         ("transient errors", row.transient_errors_5m),
         ("early rate limits", row.early_rate_limits_5m),
@@ -1644,56 +1372,24 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::OpenCode(action) => opencode::run(action).await,
-        Command::Agent(provider) => agent::run(provider).await,
-        Command::Panel(args) => crate::panel::run(&args).await,
-        Command::Notes(args) => crate::panel::library("notes", &args).await,
-        Command::Links(args) => crate::panel::library("links", &args).await,
         Command::History(args) => crate::history_cli::run(&args).await,
-        Command::Workflow(args) => crate::workflow_cli::run(&args),
-        Command::Field(args) => crate::field_cli::run(&args).await,
-        Command::Sync(args) => crate::sync_cli::run(&args).await,
-        Command::FuelView(args) => crate::fuel_view::run(&args).await,
-        Command::SessionsView(args) => crate::sessions_view::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
-        Command::Backup(args) => crate::backup_cli::run(&args),
-        Command::Files(args) => crate::file_cli::run(&args).await,
-        Command::Directory => crate::file_cli::directory::terminal().await,
-        Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
-        Command::Presence(args) => crate::presence_cli::run(&args).await,
-        Command::Attention(args) => crate::attention_cli::run(&args).await,
-        Command::Connection(args) => crate::connection_cli::run(&args).await,
+        Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
+        Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
-        Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
         Command::ApproveHook(args) => crate::approve_hook::run(&args).await,
-        Command::ForumPost => crate::panel::post_forum().await,
-        Command::ForumStart(id) => {
-            let result = crate::client::start_forum_session(&id).await?;
-            println!(
-                "{}",
-                serde_json::to_string(&result).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
-        Command::ForumShow { id, location_only } => {
-            let result = crate::client::read_forum_post(&id, location_only).await?;
-            println!(
-                "{}",
-                serde_json::to_string(&result).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
         Command::Guide => {
             print!("{}", crate::embedded_text::guide()?);
             Ok(0)
         }
-        Command::Routing(args) => crate::mission::routing(&args).await,
+        Command::Settings(args) => settings::run(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
             println!("{}", crate::embedded_text::help()?);
@@ -1703,6 +1399,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("vapor {VERSION}");
             Ok(0)
         }
+        Command::Home { here } => crate::home_link::run(here).await.map(|()| 0),
+        Command::RexOpen => crate::home_link::open_in_rex().await.map(|()| 0),
+        Command::RexKey => crate::rex::settings::print_key().map(|()| 0),
+        Command::RexTyped(file) => crate::rex::typed::run_in_tab(&file).map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Completions(crate::completions::Action::Generate(shell)) => {
             print!("{}", crate::embedded_text::completion(shell)?);
@@ -1712,270 +1412,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{}", crate::completions::help_text());
             Ok(0)
         }
-        Command::Tui {
-            override_graphics,
-            first_run,
-        } => {
-            use std::io::IsTerminal;
-            let _release = crate::update_cli::hold_release();
-            let client = VaporClient::from_env()?;
-            let daemon_label =
-                env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
-            let rex_env = RexEnv::detect();
-            let rex_summary = if rex_env.is_inside_rex() {
-                format!(
-                    "rex: {}",
-                    rex_env
-                        .server
-                        .as_deref()
-                        .or(rex_env.session.as_deref())
-                        .unwrap_or("active")
-                )
-            } else {
-                "rex: standalone".to_string()
-            };
-
-            // Do not open this person's app library from a paired host or a session.
-            let personal = personal_workspace();
-            // spec[impl onboarding.commands.never-delayed]
-            let first_run = first_run
-                && std::io::stdin().is_terminal()
-                && std::io::stdout().is_terminal()
-                && crate::onboarding::eligible(&client, personal, &daemon_label);
-            let mut feed = client.surface_feed().await;
-            let initial_snapshot = if feed.is_some() || first_run {
-                Default::default()
-            } else {
-                client.snapshot().await?
-            };
-            let offer_opencode = personal
-                && daemon_label.trim_end_matches('/') == DEFAULT_DAEMON_URL
-                && opencode::available();
-            let config = TuiConfig {
-                first_run: first_run.then_some(crate::onboarding::request),
-                space_transport: Some(crate::client::spaces::exchange),
-                local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),
-                initial_snapshot,
-                override_graphics,
-                rex_summary,
-                rex_focus_available: client.endpoint().is_some_and(|ep| ep.is_local()),
-                daemon_label,
-                ..TuiConfig::default()
-            };
-
-            let manual_missions = mission_panel::can_create(&client, personal);
-            let handle = tokio::runtime::Handle::current();
-            let running = tokio::task::spawn_blocking(move || {
-                let status = std::cell::Cell::new(if feed.is_some() {
-                    FeedStatus::Active
-                } else {
-                    FeedStatus::Unavailable
-                });
-                let feed = std::cell::RefCell::new(feed.take());
-                let reads = std::cell::RefCell::new(crate::terminal_reads::TerminalReads::default());
-                let mut have_snapshot = feed.borrow().is_none() && !first_run;
-                let mut refresh_after_setup = first_run;
-                let inputs = std::cell::RefCell::new(conversation::Requests::default());
-                if manual_missions {
-                    inputs.borrow_mut().discover_kept(&handle);
-                }
-                let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
-                let work = std::cell::RefCell::new(work_list::Reader::default());
-                let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
-                let marks = std::cell::RefCell::new(session_marks::SessionMarks::new(manual_missions));
-                let summary_panel =
-                    std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
-                let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
-                let mut child = None;
-                let result = run_tui_with_chooser(
-                    config,
-                    offer_opencode.then_some(|| {
-                        child = handle.block_on(opencode::prepare_tui());
-                        child.is_some()
-                    }),
-                    |action, state| match action {
-                        _ if status.get() == FeedStatus::Denied => {}
-                        Some(action @ (TuiAction::NextMissions | TuiAction::PreviousMissions))
-                            if state.showing_sessions() => {
-                                if manual_missions {
-                                    let next = action == TuiAction::NextMissions;
-                                    work.borrow_mut().start(state, &client, &handle, Some(next));
-                                }
-                            }
-                        Some(
-                            action @ (TuiAction::LoadMissions
-                            | TuiAction::MissionHistory { .. }
-                            | TuiAction::NextMissions
-                            | TuiAction::PreviousMissions
-                            | TuiAction::SetupMission
-                            | TuiAction::PrepareMission
-                            | TuiAction::CreateMission
-                            | TuiAction::MissionControl { .. }),
-                        ) => {
-                            work.borrow_mut().cancel();
-                            mission_panel
-                                .borrow_mut()
-                                .start(action, state, &client, &handle);
-                        }
-                        Some(TuiAction::ProbeNow) => reads.borrow_mut().probe(state, &client, &handle, status.get()),
-                        Some(TuiAction::OpenResetUrl(url)) => {
-                            reads.borrow_mut().open_link(state, &handle, RexLink::Reset(url));
-                        }
-                        Some(TuiAction::ReadChapters) => {
-                            summary_panel.borrow_mut().read_chapters(state, &handle);
-                        }
-                        Some(TuiAction::OpenInRex(task)) => {
-                            rex_panel.borrow_mut().focus(task, &client, &handle);
-                        }
-                        Some(TuiAction::SessionMark(request)) => {
-                            marks.borrow_mut().start(request, state, &handle);
-                        }
-                        Some(TuiAction::LoadVisuals(ref visible) | TuiAction::LoadSummaries(ref visible)) => {
-                            let mut panel = summary_panel.borrow_mut();
-                            panel.start(state, visible, &handle);
-                            // One host per batch. Keep the draft transform request
-                            // even when no sessions are visible in the composer.
-                            let host = slot_host.as_deref().or_else(|| {
-                                visible
-                                    .first_host()
-                                    .map(|first| panel.local_host().unwrap_or(first))
-                            });
-                            let periodic = matches!(action, Some(TuiAction::LoadVisuals(_)));
-                            if periodic && personal && status.get() == FeedStatus::Active
-                                && let Some(local) = panel.local_host()
-                            {
-                                reads.borrow_mut().activity(state, local, &handle);
-                            }
-                            reads.borrow_mut().visuals(state, &client, &handle, host, visible.ids_for(host), periodic);
-                        }
-                        Some(TuiAction::LoadIcons(shas)) => {
-                            reads.borrow_mut().icons(state, &client, &handle, shas);
-                        }
-                        Some(TuiAction::LoadForum) => {
-                            let target = Destination::forum(state);
-                            reads.borrow_mut().open(target, state, &client, &handle);
-                        }
-                        Some(TuiAction::LoadPlugins) => {
-                            let host = slot_host.clone().or_else(|| state.selected_task()
-                                .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone())));
-                            let target = Destination::catalog(state, host);
-                            reads.borrow_mut().open(target, state, &client, &handle);
-                        }
-                        Some(TuiAction::OpenWorkspacePage(page)) => {
-                            let target = Destination::page(state, page);
-                            reads.borrow_mut().open(target, state, &client, &handle);
-                        }
-                        Some(TuiAction::ReadOriginal(request)) => {
-                            inputs.borrow_mut().original(request, &handle);
-                        }
-                        Some(TuiAction::ReadAttachment { request, save }) => {
-                            inputs.borrow_mut().media(request, save, &handle);
-                        }
-                        Some(TuiAction::OpenPanelDocs) => {
-                            let url="https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel";
-                            reads.borrow_mut().open_link(state, &handle, RexLink::AppDocs(url));
-                        }
-                        Some(TuiAction::MissionEdit(request)) => {
-                            inputs.borrow_mut().edit(request,&client,&handle);
-                        }
-                        Some(TuiAction::MissionChat(question)) => {
-                            inputs.borrow_mut().chat(question,&client,&handle);
-                        }
-                        Some(TuiAction::Kept(request)) => {
-                            inputs.borrow_mut().kept(request,&handle);
-                        }
-                        Some(TuiAction::SessionInput(request)) => {
-                            inputs.borrow_mut().start(request, state, &handle);
-                        }
-                        Some(TuiAction::Dispatch(prompt)) => {
-                            rex_panel
-                                .borrow_mut()
-                                .dispatch(state, prompt, &client, &handle);
-                        }
-                        None => {
-                            if manual_missions {
-                                work.borrow_mut().start(state, &client, &handle, None);
-                            }
-                            if status.get() == FeedStatus::Active {
-                                // The helper may have read the pool before setup added harnesses.
-                                if std::mem::take(&mut refresh_after_setup)
-                                    && let Some(session) = &mut *feed.borrow_mut()
-                                {
-                                    session.after_mutation();
-                                }
-                            } else {
-                                reads.borrow_mut().refresh(state, &client, &handle, std::mem::take(&mut have_snapshot));
-                            }
-                        }
-                    },
-                    |state| {
-                        if status.get() != FeedStatus::Denied {
-                            if manual_missions {
-                                state.enable_manual_missions();
-                            }
-                            mission_panel.borrow_mut().collect(state, &client, &handle);
-                        }
-                        if status.get() == FeedStatus::Active
-                            && let Some(session) = &mut *feed.borrow_mut()
-                        {
-                            status.set(session.drain(state, &client));
-                        }
-                        if reads.borrow_mut().collect(state, &client, &handle, status.get())
-                            && let Some(session) = &mut *feed.borrow_mut()
-                        {
-                            session.after_mutation();
-                        }
-                        state.enable_session_input(
-                            manual_missions && status.get() != FeedStatus::Denied,
-                        );
-                        inputs.borrow_mut().collect(state);
-                        work.borrow_mut().collect(state, status.get() == FeedStatus::Denied);
-                        inputs.borrow_mut().refresh_tabs(state,manual_missions && status.get()!=FeedStatus::Denied,&client,&handle);
-                        if status.get() == FeedStatus::Denied {
-                            state.set_session_slots(None, &[], Default::default());
-                        }
-                        let marks_changed = marks.borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied, &handle);
-                        if rex_panel
-                            .borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied)
-                            || marks_changed
-                        {
-                            let mut reads = reads.borrow_mut();
-                            reads.after_launch();
-                            if status.get() == FeedStatus::Unavailable {
-                                reads.refresh(state, &client, &handle, false);
-                            } else if let Some(session) = &mut *feed.borrow_mut() {
-                                session.after_mutation();
-                            }
-                        }
-                        summary_panel
-                            .borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied, &handle);
-                    },
-                    || {
-                        if status.get() != FeedStatus::Active {
-                            return None;
-                        }
-                        feed.borrow().as_ref().map(|session| session.ready())
-                    },
-                );
-                if let Some(session) = feed.into_inner() {
-                    handle.block_on(session.stop());
-                }
-                result.map(|_| child).map_err(|e| format!("TUI failed: {e}"))
-            })
-            .await
-            .map_err(|e| format!("TUI task panicked: {e}"))??;
-
-            opencode::finish(running).await
-        }
         Command::RexStatus => {
             println!("{}", rex_status_summary());
             println!("Session recovery: {}", crate::rex::recovery::status());
             Ok(0)
         }
-        Command::RexArrange => crate::rex::arrange().await,
         Command::RexRecovery(mode) => {
             crate::rex::recovery::configure(mode)?;
             Ok(0)
@@ -1995,7 +1436,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let snap = client.snapshot().await?;
             if snap.accounts.is_empty() {
                 println!(
-                    "No harnesses in the pool. Run `vapor harness add` or `vapor harness import`."
+                    "Vapor has no login. Run `vapor harness login <claude|codex|antigravity>`."
                 );
                 return Ok(0);
             }
@@ -2003,7 +1444,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for acc in &snap.accounts {
                 let state = format_readiness(&acc.readiness);
                 let note = harness_notes(acc, snap.generated_at_secs);
-                println!(
+                let row = format!(
                     "{:<24} {:<12} {:<20} {:<10} {:<8} {}{note}",
                     acc.id.0,
                     acc.provider.as_str(),
@@ -2012,6 +1453,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     acc.active_sessions,
                     acc.config_dir.as_deref().unwrap_or("-")
                 );
+                println!("{}", label(&row));
             }
             Ok(0)
         }
@@ -2026,18 +1468,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         } => {
             let client = VaporClient::from_env()?;
             let automatic = id.is_none();
+            let relabel = label.is_some();
+            let name = label
+                .or_else(|| email.clone())
+                .expect("validated label or email");
             let resolved_id = match id {
                 Some(explicit) => AccountId(explicit),
                 None => vapor_providers::import::default_harness_id(
                     provider,
-                    email.as_deref().unwrap_or(&label),
+                    email.as_deref().unwrap_or(&name),
                 )
                 .ok_or("Pass a valid email or specify --id.")?,
             };
             let mut record = AccountRecord {
                 facets: Default::default(),
                 id: resolved_id,
-                label,
+                label: name,
                 provider,
                 host_id: None,
                 pinned_host: host.map(HostId),
@@ -2086,16 +1532,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 }
                 .apply_to_record(&mut record);
             }
-            let stored = if automatic {
-                client.add_harness(&record).await?
+            let (stored, added) = client.add_from_command(&record, automatic, relabel).await?;
+            let action = if added {
+                "Added harness"
             } else {
-                client.upsert_account(&record).await?
+                "Vapor already has login"
             };
             println!(
-                "Added harness `{}` ({}, label: {})",
-                stored.id.0,
+                "{action} `{}` ({}, label: {})",
+                crate::shared::label(&stored.id.0),
                 stored.provider.as_str(),
-                stored.label
+                crate::shared::label(&stored.label)
             );
             Ok(0)
         }
@@ -2109,26 +1556,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
-            let h = &report.pool_horizon;
-            let pressure_label = match h.pressure {
-                vapor_proto::FuelPressureBand::Abundant => "abundant",
-                vapor_proto::FuelPressureBand::Conserving => "conserving",
-                vapor_proto::FuelPressureBand::ProtectedReserve => "protected reserve",
-            };
-            println!(
-                "Pool fuel horizon: {pressure_label} (ready: {}, parked: {}, last standing: {}, missions admitted: {})",
-                h.active_ready_count,
-                h.parked_available_count,
-                if h.last_standing_harness { "yes" } else { "no" },
-                if h.missions_admitted { "yes" } else { "no" },
-            );
-            println!(
-                "  Remaining: {:.1} fuel · Scheduled Missions: {:.1} fuel · Interactive reserve: {:.1} fuel",
-                h.estimated_pool_remaining_microfuel as f64 / 1e6,
-                h.committed_mission_demand_microfuel as f64 / 1e6,
-                h.interactive_reserve_microfuel as f64 / 1e6,
-            );
-            println!("  {}", h.reason);
             if report.harnesses.is_empty() {
                 println!("No harnesses registered.");
                 return Ok(0);
@@ -2160,20 +1587,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::PoolSwitch { account_id } => {
+            only_the_person("switch the active login", &format!("switch {account_id}"))?;
             let client = VaporClient::from_env()?;
             println!("Switching exclusive login slot to `{account_id}` via Vapor Browser...");
             let resp = client.activate_slot(&AccountId(account_id)).await?;
             if resp.switched {
-                match (&resp.previous_account_id, &resp.email) {
-                    (Some(prev), Some(email)) => println!(
+                let said = match (&resp.previous_account_id, &resp.email) {
+                    (Some(prev), Some(email)) => format!(
                         "Switched from `{}` to `{}` ({email}).",
                         prev.0, resp.account_id.0
                     ),
                     (None, Some(email)) => {
-                        println!("Activated `{}` ({email}).", resp.account_id.0);
+                        format!("Activated `{}` ({email}).", resp.account_id.0)
                     }
-                    _ => println!("Activated `{}`.", resp.account_id.0),
-                }
+                    _ => format!("Activated `{}`.", resp.account_id.0),
+                };
+                println!("{}", label(&said));
                 return Ok(0);
             }
             Err(resp
@@ -2182,10 +1611,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::PoolImport => {
             let client = VaporClient::from_env()?;
+            // The daemon doesn't see this shell's CLAUDE_CONFIG_DIR, so save it from here.
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("Set HOME first.")?;
+            let saved = crate::onboarding::logins::save_shell_folder(&client, &home).await?;
+            if let Some(stored) = &saved {
+                println!("{}", imported_line(stored));
+            }
             let resp = client.import_accounts().await?;
-            if resp.imported.is_empty() && resp.skipped.is_empty() && resp.inventory.is_empty() {
+            if saved.is_none()
+                && resp.imported.is_empty()
+                && resp.skipped.is_empty()
+                && resp.inventory.is_empty()
+            {
                 println!(
-                    "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor harness import` again."
+                    "No client is signed in here. Run `vapor harness login <claude|codex|antigravity>`."
                 );
                 return Ok(0);
             }
@@ -2207,7 +1648,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         .unwrap_or_else(|| row.provider.as_str());
                     println!(
                         "{} · {} · {}",
-                        name,
+                        label(name),
                         row.provider.as_str(),
                         import_outcome(row)
                     );
@@ -2215,15 +1656,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 return Ok(0);
             }
             for stored in &resp.imported {
-                println!(
-                    "Imported `{}` ({}) -> {}",
-                    stored.id.0,
-                    stored.provider.as_str(),
-                    stored.config_dir.as_deref().unwrap_or("-")
-                );
+                println!("{}", imported_line(stored));
             }
             for skipped in &resp.skipped {
-                println!("Skipped  `{}` (already enrolled)", skipped.0);
+                println!("Skipped  `{}` (already enrolled)", label(&skipped.0));
             }
             let imported = resp.imported.len();
             println!(
@@ -2272,6 +1708,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::PoolRm { account_id, force } => {
+            let force_too = if force { " --force" } else { "" };
+            only_the_person("remove a login", &format!("rm {account_id}{force_too}"))?;
             let client = VaporClient::from_env()?;
             let resp = client
                 .remove_account(&AccountId(account_id.clone()), force)
@@ -2310,11 +1748,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::DaemonStatus => status_daemon().await,
-        Command::Login { url } => login_cloud(url.as_deref()).await,
-        Command::Logout => logout_cloud().await,
-        Command::CloudStatus => cloud_status().await,
-        Command::CloudLink => link_cloud_from_stdin().await,
-        Command::CloudUnlink => unlink_cloud_from_stdin(),
         Command::PoolStatus => {
             let client = VaporClient::from_env()?;
             let daemon_healthy = client.health().await.unwrap_or(false);
@@ -2337,15 +1770,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Active leases:  {}", snap.leases.len());
             for account in &snap.accounts {
                 let note = harness_notes(account, snap.generated_at_secs);
-                println!(
+                let row = format!(
                     "  {} · {}{note}",
                     account.display_name(),
-                    vapor_tui::ui::account_runway(account)
+                    account_room(account, snap.generated_at_secs)
                 );
+                println!("{}", label(&row));
             }
             Ok(0)
         }
         Command::PoolClaimReset { account_id } => {
+            only_the_person("spend a free reset", &format!("claim-reset {account_id}"))?;
             let client = VaporClient::from_env()?;
             let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;
             println!(
@@ -2356,13 +1791,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Status:    {}", format_claim_reset_status(resp.status));
             println!("Source:    {}", resp.source);
             if let Some(reason) = &resp.reason {
-                println!("Reason:    {reason}");
+                println!("Reason:    {}", label(reason));
             }
             if let Some(url) = &resp.claim_url {
                 println!("Claim URL: {url}");
             }
             Ok(0)
         }
+        Command::HarnessLogin(who) => harness_login::run(who).await,
         Command::PoolRenew { account_id } => {
             let client = VaporClient::from_env()?;
             println!("Renewing the Claude Code sign-in for `{account_id}` in Vapor Browser...");
@@ -2391,136 +1827,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let response = VaporClient::from_env()?
                 .search(&query, project.as_deref())
                 .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
-        Command::IndexMedia { path, project } => {
-            let response = VaporClient::from_env()?
-                .index_media(&path, project.as_deref())
-                .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
-        Command::PluginRegistry(action, selector) => {
-            let result = VaporClient::from_env()?
-                .registry(&action, selector.as_ref())
-                .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
-            );
-            Ok(0)
-        }
-        Command::PluginLs => {
-            let client = VaporClient::from_env()?;
-            let daemon_healthy = client.health().await.unwrap_or(false);
-            let plugins = if daemon_healthy {
-                client.list_plugins().await?
-            } else {
-                let home = env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                offline_plugin_list(&home)
-            };
-
-            if plugins.is_empty() {
-                println!(
-                    "No plugins found. Add manifests under ~/.config/vapor/plugins/<name>/plugin.toml."
-                );
-                return Ok(0);
-            }
-            println!("{}", plugin_table_header());
-            for p in &plugins {
-                let events = if p.events.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.events.join(",")
-                };
-                let caps = if p.capabilities.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.capabilities.join(",")
-                };
-                // A built-in that is listed as off has handed its job to a plugin.
-                let enabled = match (p.enabled, p.builtin) {
-                    (true, _) => "yes",
-                    (false, true) => "replaced",
-                    (false, false) => "no",
-                };
-                println!(
-                    "{:<24} {:<8} {:<9} {:<28} {caps}",
-                    p.name, p.mode, enabled, events
-                );
-                if let Some(err) = &p.last_error {
-                    println!("  last run failed: {err}");
-                }
-            }
-            Ok(0)
-        }
-        Command::PluginReload => {
-            let client = VaporClient::from_env()?;
-            let plugins = client.reload_plugins().await?;
-            let loaded = plugins.iter().filter(|p| !p.builtin).count();
-            println!("Reloaded: {loaded} plugin(s). Run `vapor plugin ls` to see them.");
-            Ok(0)
-        }
-        Command::PluginBundle(args) => {
-            let host = env::current_exe()
-                .map_err(|e| e.to_string())?
-                .with_file_name("vapor-plugin-host");
-            Ok(tokio::process::Command::new(host)
-                .args(args)
-                .status()
-                .await
-                .map_err(|e| e.to_string())?
-                .code()
-                .unwrap_or(1))
-        }
-        Command::PluginEject {
-            builtin,
-            force,
-            dir,
-        } => {
-            let files = plugin_scaffold::eject_files(&builtin)?;
-            let plugins_dir = dir.unwrap_or_else(default_plugins_dir);
-            let written = plugin_scaffold::write_plugin(&plugins_dir, &builtin, &files, force)?;
-            println!("Wrote {}", written.display());
-            for file in &files {
-                println!("  {}", file.name);
-            }
-            println!("Edits to the local plugin take effect on the next invocation.");
-            reload_after_scaffold().await;
-            Ok(0)
-        }
-        Command::PluginNew {
-            name,
-            scaffold,
-            force,
-            dir,
-        } => {
-            let files = plugin_scaffold::new_plugin_files(&name, &scaffold);
-            let plugins_dir = dir.unwrap_or_else(default_plugins_dir);
-            let written = plugin_scaffold::write_plugin(&plugins_dir, &name, &files, force)?;
-            println!("Wrote {}", written.display());
-            for file in &files {
-                println!("  {}", file.name);
-            }
-            println!(
-                "Edit run.sh, then check it with `vapor plugin ls` and `vapor plugin test {name}`."
-            );
-            reload_after_scaffold().await;
-            Ok(0)
-        }
-        Command::PluginTest { name } => {
-            let client = VaporClient::from_env()?;
-            let output = client.test_plugin(&name).await?;
-            println!("{output}");
+            let found = serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?;
+            println!("{}", terminal_safe(&found));
             Ok(0)
         }
         Command::RoutedDispatch {
@@ -2544,6 +1852,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 request.prompt =
                     String::from_utf8(bytes).map_err(|_| "The prompt must be UTF-8.")?;
             }
+            if start_here(
+                &request.cwd,
+                &request.project,
+                &request.host_id,
+                &request.prompt,
+            ) {
+                request.cwd = shell_folder();
+            }
             crate::client::dispatch_with_route(&request, json, person_prompt).await
         }
         Command::Dispatch {
@@ -2554,10 +1870,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             prompt,
         } => {
             let client = VaporClient::from_env()?;
+            let here = start_here(&cwd, &project, &host_id, &prompt);
             let req = DispatchRequest {
                 prompt,
                 project,
-                cwd,
+                cwd: if here { shell_folder() } else { cwd },
                 provider,
                 host_id,
             };
@@ -2565,50 +1882,41 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let task = resp.task;
             let window = task.rex_window.as_deref().unwrap_or("-");
             let block = task.rex_block.as_deref().unwrap_or("-");
-            println!(
+            let said = format!(
                 "Dispatched `{}` -> {} / {} / {} ({})",
                 task.id, task.project, window, block, task.title
             );
+            println!("{}", label(&said));
             Ok(0)
         }
         Command::SessionResume { ids, all } => {
-            const SESSION_ID: &str = "This command resumes Claude conversations. Only lost sessions accept a Vapor session ID.";
-            const CODEX: &str = "For Codex, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex.";
+            const BY_ID: &str = "You can reopen a closed session from any client if it has a saved conversation.\nFind the ID with `vapor sessions`, then run `vapor sessions resume <session-id>`.";
             let client = VaporClient::from_env()?;
-            // The local host checks each named session on the resume request.
-            // Keep the surface read for discovery and for remote endpoints.
-            let local = client.endpoint().is_some_and(|ep| ep.is_local());
-            let lost: Vec<_> = if local && !ids.is_empty() {
+            // The daemon checks each named session on the resume request.
+            let lost: Vec<_> = if !ids.is_empty() {
                 Vec::new()
             } else {
                 client
                     .list_tasks()
                     .await
-                    .map_err(|err| format!("{err}\n{SESSION_ID}\n{CODEX}"))?
+                    .map_err(|err| format!("{err}\n{BY_ID}"))?
                     .into_iter()
                     .filter(|t| t.resumable_conversation().is_some())
                     .collect()
             };
             if ids.is_empty() && !all {
                 if lost.is_empty() {
-                    println!("No lost Claude sessions to resume.\n{CODEX}");
-                    return Ok(0);
-                }
-                println!("{}", session_table_header());
-                for t in &lost {
+                    println!("No lost Claude sessions to resume.");
+                } else {
+                    println!("{}", session_table_header());
+                    for task in &lost {
+                        println!("{}", session_row(task));
+                    }
                     println!(
-                        "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
-                        t.id,
-                        format_task_state(t.state),
-                        t.project,
-                        t.provider.as_str(),
-                        t.title,
-                        t.headline
+                        "Run `vapor sessions resume --all` to reopen all the lost Claude sessions listed here."
                     );
                 }
-                println!(
-                    "\nResume one lost Claude session with `vapor sessions resume <session-id>`, or all with `--all`.\n{CODEX}"
-                );
+                println!("{BY_ID}");
                 return Ok(0);
             }
             let targets: Vec<String> = if all {
@@ -2620,31 +1928,34 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             // One at a time: each opens its pane before the next is asked for.
             for id in targets {
                 match client.resume_task(&id).await {
-                    Ok(task) => println!("Resumed `{id}` as `{}` ({})", task.id, task.title),
+                    Ok(task) => {
+                        // A conversation ID can also name an existing Vapor session.
+                        let new = (task.id != id).then(|| format!(" as `{}`", task.id));
+                        let new = new.unwrap_or_default();
+                        println!(
+                            "{}",
+                            label(&format!("Resumed `{id}`{new} ({})", task.title))
+                        );
+                        let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+                        let open = known.and_then(|known| known["id"].as_str());
+                        if let Some(open) = open.filter(|open| *open != id)
+                            && vapor_proto::is_conversation_id(&id)
+                        {
+                            println!(
+                                "The conversation went on as `{}`, which has the newest message, so Vapor opened that one.",
+                                terminal_safe(open)
+                            );
+                        }
+                    }
                     Err(err) => {
                         failed += 1;
-                        eprintln!("vapor: {err}");
+                        eprintln!("vapor: {}", terminal_safe(&err));
                     }
                 }
             }
-            if failed > 0 && !all {
-                eprintln!("{SESSION_ID}\n{CODEX}");
-            }
             Ok(i32::from(failed > 0))
         }
-        Command::Tasks => work_list::print(&VaporClient::from_env()?).await,
-        Command::DescribeFact | Command::LocalFacts => {
-            let value = if cmd == Command::DescribeFact {
-                crate::host_facts::catalog()
-            } else {
-                crate::host_facts::observe()
-            };
-            println!("{value}");
-            Ok(0)
-        }
-        Command::Health(request) => request.run(),
-        Command::HostHealth => crate::host_health::run(),
-        Command::HostHealthRecord(recording) => recording.run(),
+        Command::Tasks => crate::shared::print_sessions(&VaporClient::from_env()?).await,
         Command::CodexDoctor { json } => Ok(crate::doctor::codex::run(json)),
         Command::Doctor { json } => {
             let report = collect_doctor_report().await;
@@ -2657,6 +1968,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Command::AskClient {
+            provider,
+            extra_args,
+        } => ask_client(provider, extra_args),
         Command::RunProvider {
             provider,
             mut extra_args,
@@ -2673,24 +1988,32 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             )
             .await
         }
-        Command::ModelWrapper { provider, task_id } => {
-            run_session_command(
-                provider,
-                Some(task_id),
-                Vec::new(),
-                SessionLaunch::SelectedModel,
-            )
-            .await
-        }
     }
 }
 
-#[derive(PartialEq, Eq)]
+/// Whether `vapor dispatch` starts the session in the shell's own folder: nothing names another
+/// folder, a project, or another computer.
+fn start_here(
+    cwd: &Option<String>,
+    project: &Option<String>,
+    host: &Option<HostId>,
+    prompt: &str,
+) -> bool {
+    let mentioned = vapor_core::dispatch::extract_at_project(prompt).0.is_some();
+    cwd.is_none() && project.is_none() && host.is_none() && !mentioned
+}
+
+fn shell_folder() -> Option<String> {
+    let folder = std::env::current_dir().ok()?;
+    Some(folder.to_string_lossy().into_owned())
+}
+
 enum SessionLaunch {
     Provider,
-    SelectedModel,
     NativeResume,
     Rex(Box<vapor_providers::rex_recovery::Checkpoint>),
+    /// The client runs already: an earlier release handed its session to this one.
+    Handed(Box<crate::swap::handover::Handover>),
 }
 
 async fn run_session_command(
@@ -2702,22 +2025,20 @@ async fn run_session_command(
     // A session handed over across exec holds the person's terminal raw and in the
     // client's modes. Take both over before anything that can fail, so a failure below
     // still restores them.
-    let handover = match crate::swap::handover::inherited() {
-        Some(Ok(handed)) => Some(handed),
-        Some(Err(err)) => {
-            crate::host_tty::reset_lost_handover();
-            return Err(err);
-        }
-        None => None,
+    let _terminal = match &launch {
+        SessionLaunch::Handed(handed) => Some(crate::host_tty::hold_handed(&handed.host)),
+        _ => None,
     };
-    let _terminal = handover
-        .as_ref()
-        .map(|handed| crate::host_tty::hold_handed(&handed.host));
     let _release = crate::update_cli::hold_release();
-    let client = if matches!(launch, SessionLaunch::Rex(_)) {
-        VaporClient::local_from_env()?
-    } else {
-        VaporClient::from_env()?
+    let client = match &launch {
+        SessionLaunch::Rex(_) => VaporClient::local_from_env()?,
+        // A client that runs already goes on without the pool's file, and without a daemon.
+        SessionLaunch::Handed(_) => VaporClient::from_env()
+            .or_else(|_| VaporClient::local_from_env())
+            .unwrap_or_else(
+                |_| VaporClient::standalone(crate::client::LocalPoolStore::in_memory()),
+            ),
+        _ => VaporClient::from_env()?,
     };
     let spawned = Arc::new(AtomicBool::new(false));
     let result = run_provider(
@@ -2727,19 +2048,57 @@ async fn run_session_command(
         extra_args,
         Arc::clone(&spawned),
         launch,
-        handover,
     )
     .await;
     if result.is_err()
         && !spawned.load(Ordering::Relaxed)
-        && let Some(id) = task_id
-            .as_deref()
-            .filter(|id| !crate::mission::is_run_id(id))
+        && let Some(id) = task_id.as_deref()
         && let Err(error) = client.task_launch_failed(id).await
     {
         eprintln!("vapor: could not report the launch failure: {error}");
     }
     result
+}
+
+const START_WAIT: Duration = Duration::from_secs(30);
+const START_PAUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(500)
+};
+
+/// The record of the session that this wrapper runs. A daemon that is starting again answers
+/// after a few seconds.
+async fn own_record(client: &VaporClient, id: &str) -> Result<TaskRecord, String> {
+    let record = client.get_task(id).await;
+    if record.is_ok() {
+        return record;
+    }
+    let (since, mut said) = (Instant::now(), false);
+    while !matches!(client.health().await, Ok(true)) && since.elapsed() < START_WAIT {
+        if !std::mem::replace(&mut said, true) {
+            eprintln!("Waiting for the Vapor service.");
+        }
+        tokio::time::sleep(START_PAUSE).await;
+    }
+    client.get_task(id).await
+}
+
+/// Reads `vapor.mission.folder` for a worker handover when the older wrapper did not serialize it,
+/// bounded so a slow or restarting daemon never stalls the terminal.
+async fn handover_mission_folder(
+    client: &VaporClient,
+    task_id: &str,
+    limit: Duration,
+) -> Option<String> {
+    let task = tokio::time::timeout(limit, client.get_task(task_id))
+        .await
+        .ok()?
+        .ok()?;
+    let (_, Role::Worker) = vapor_proto::missions::mission_of(&task)? else {
+        return None;
+    };
+    vapor_proto::missions::mission_folder(&task).map(str::to_owned)
 }
 
 async fn run_provider(
@@ -2749,112 +2108,122 @@ async fn run_provider(
     mut extra_args: Vec<String>,
     spawned: Arc<AtomicBool>,
     launch: SessionLaunch,
-    handover: Option<crate::swap::handover::Handover>,
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
-    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
-    let mut handover = handover;
-    if handover.is_some() && (task_id.is_some() || launch != SessionLaunch::Provider) {
-        return Err("A dispatched session cannot be handed over.".into());
-    }
+    let reopens = matches!(launch, SessionLaunch::NativeResume);
+    let (restore, mut handover) = match launch {
+        SessionLaunch::Rex(item) => (Some(item), None),
+        SessionLaunch::Handed(handed) => (None, Some(*handed)),
+        SessionLaunch::Provider | SessionLaunch::NativeResume => (None, None),
+    };
+    let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())
+        .or_else(|error| handover.is_some().then_some(Autopilot::OFF).ok_or(error))?;
 
-    let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
+    let cwd = match &handover {
+        // The folder can be gone or renamed. The client's records keep the name it had.
+        Some(handed) => handed.client.cwd.clone(),
+        None => env::current_dir()
+            .map_err(|e| format!("Resolve session directory: {e}"))?
+            .to_string_lossy()
+            .into_owned(),
+    };
     let rex_env = RexEnv::detect();
-    let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
-    // spec[ref session.rotation.at-limit] A bare client command selects the first
-    // provider. Tasks and Mission passes carry their own routing instructions.
-    config.pin_initial_provider = task_id.is_none();
+    let carried = handover.as_mut().and_then(|h| h.opening.take());
+    let provider = carried.as_ref().map_or(provider, |o| o.provider);
+    let mut config = RunnerConfig::new(provider, cwd.clone());
     let mut native_resume = false;
+    let mut mission = None;
+    let mut kept = restore
+        .as_ref()
+        .map(|item| Saved::from(item.options.clone()));
     let mut recoverable = task_id.is_none();
-    let mission_run =
-        task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
-    if let Some(run) = mission_run {
-        use vapor_proto::missions::MissionLaunchContext;
-        let (prompt, class, path, spare) =
-            match crate::mission_checkpoint::launch_context(&client, run).await? {
-                MissionLaunchContext::Ordinary(context) => context,
-                MissionLaunchContext::Private { private_mailbox_v1 } => {
-                    config.private_mailbox = true;
-                    private_mailbox_v1
-                }
-            };
-        if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
-            crate::mission_checkpoint::wrapper_finished(run, false)?;
-            return Err(
-                "The launch directory or provider arguments differ from the admitted Mission pass."
-                    .into(),
-            );
-        }
-        config.launch_orders = match client.launch_orders(run, false).await {
-            Ok(orders) => orders,
-            Err(err) => {
-                crate::mission_checkpoint::wrapper_finished(run, false)?;
-                return Err(err);
-            }
-        };
-        config.mission_class = Some(class);
-        config.spare_capacity = spare;
-        config.session_id = vapor_proto::SessionId(run.to_owned());
-        config.mission_run_id = Some(run.to_owned());
-        config.initial_prompt = Some(prompt);
-    } else if let Some(tid) = task_id {
-        let task = client.get_task(tid).await?;
-        recoverable = !task.facets.contains_key("vapor.trigger")
-            && !task.facets.contains_key("vapor.mission");
-        config.pin_initial_provider =
-            task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
-        config.native_auto_review =
-            task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
-        if launch == SessionLaunch::SelectedModel
-            && (task.provider != provider
-                || task
-                    .facets
-                    .get("vapor.routing")
-                    .and_then(|route| route.get("choice"))
-                    .is_none())
+    let mut receipt_fd = None;
+    let mut attach_task_id = task_id.map(str::to_owned);
+    config.pin_initial_provider = task_id.is_none();
+    if let Some(opening) = carried {
+        // The first wrapper already claimed this opening and delivered its prompt.
+        attach_task_id = opening.task_id;
+        receipt_fd = opening.receipt_fd;
+        mission = opening.mission;
+        recoverable = opening.recoverable;
+        kept = opening.options;
+        config.started = vapor_os::paths::local_client_home().zip(opening.started);
+        config.knows_the_choice = opening.knows_the_choice;
+        config.native_auto_review = opening.native_review;
+        config.auto_followup = mission.is_none();
+        config.worker = mission == Some(Role::Worker);
+        config.mission_folder = opening.mission_folder;
+        if config.worker
+            && config.mission_folder.is_none()
+            && let Some(tid) = attach_task_id.as_deref()
         {
-            return Err("The selected model could not be confirmed for this task.".into());
+            config.mission_folder =
+                handover_mission_folder(&client, tid, Duration::from_millis(500)).await;
         }
-        if let Some(routing) = task.facets.get("vapor.routing").filter(|routing| {
-            ["work_class", "choice", "family_order"]
-                .iter()
-                .any(|key| routing.get(key).is_some())
-        }) {
-            let class: vapor_proto::missions::WorkClass = serde_json::from_value(
-                routing
-                    .get("work_class")
-                    .cloned()
-                    .ok_or("Missing dispatched work class")?,
-            )
-            .map_err(|_| "Unknown work class in dispatched session")?;
-            if routing.get("choice").is_some() || routing.get("family_order").is_some() {
-                config.launch_orders = Some(vapor_core::mission_routing::admitted_choice(
-                    routing, class,
-                )?);
-            } else if task.facets.contains_key("vapor.settings") {
-                config.launch_orders = client.launch_orders(tid, true).await?;
-            }
-            config.mission_class = Some(class);
+        config.allow_cross_provider = opening.allow_cross_provider;
+        config.resume = opening.resume;
+    } else if let Some(tid) = task_id {
+        use vapor_providers::mission_receipts;
+
+        // An error goes to task_launch_failed. A duplicate pane must leave
+        // the session that won the claim alone.
+        let home = vapor_os::paths::local_client_home()
+            .filter(|path| path.is_absolute())
+            .ok_or("Set HOME to an absolute path before starting this session.")?;
+        let opening = mission_receipts::opening(tid);
+        let Some(receipt) = mission_receipts::hold(&home, tid, &opening, std::process::id())
+            .map_err(|error| mission_receipts::start_error(&error))?
+        else {
+            eprintln!("This session was closed or is already running.");
+            return Ok(1);
+        };
+        // The lock lives as long as this process, including across a release change.
+        #[cfg(unix)]
+        {
+            receipt_fd = Some(std::os::fd::AsRawFd::as_raw_fd(&receipt));
         }
-        if launch == SessionLaunch::NativeResume && !task.resumes_native_conversation() {
+        std::mem::forget(receipt);
+        let task = own_record(&client, tid).await?;
+        recoverable = !task.facets.contains_key("vapor.trigger");
+        mission = follow_record(&mut config, &task);
+        kept = crate::rex::recovery::kept_options(&task);
+        config.take_choice(home, &task, kept.as_mut().map(|kept| &mut kept.options));
+        if reopens && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
         match resume_from(&task)? {
-            Some(_) if provider != ProviderKind::Claude => {
-                return Err("A native Claude resume requires the Claude provider.".into());
+            Some(_) if provider != task.provider => {
+                return Err("A resume requires the client that held the conversation.".into());
             }
             Some(resume) => {
-                // Resuming keeps the conversation on Claude, whichever account leases.
-                config.allow_cross_provider = false;
                 config.resume = Some(resume);
+                config.initial_prompt = task
+                    .facets
+                    .get(vapor_proto::RESUME_FACET)
+                    .and_then(|resume| resume["prompt"].as_str())
+                    .map(str::to_owned);
             }
             None => config.initial_prompt = Some(task.prompt),
         }
+    } else if restore.is_none() && handover.is_none() {
+        let shown = vapor_providers::model_cache::client(provider);
+        config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
     }
-    let cwd = cwd.to_string_lossy().into_owned();
+    // The checkpoint has only what the last login made of the person's choice.
+    if let Some(item) = &restore
+        && let Some(home) = vapor_os::paths::local_client_home()
+        && let Ok(tasks) = client.list_tasks().await
+        && let Some(task) = tasks
+            .iter()
+            .find(|task| task.session_id.as_ref() == Some(&item.session))
+        && vapor_proto::dispatch::Started::is_kept_up(task)
+    {
+        config.take_choice(home, task, kept.as_mut().map(|kept| &mut kept.options));
+    }
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
     if let Some(resume) = &config.resume
+        && handover.is_none()
         && let Some(option) = names_a_session(&extra_args)
     {
         return Err(format!(
@@ -2870,23 +2239,21 @@ async fn run_provider(
     // An ordinary first registration would erase that ID before Claude starts.
     if let (Some(id), Some(resume)) = (task_id, &config.resume) {
         // A timed-out Rex launch cannot claim a retired task.
-        client
-            .attach_task(
-                id,
-                &AttachTaskRequest {
-                    pid: std::process::id(),
-                    host_id: host_id.clone(),
-                    session_id: config.session_id.clone(),
-                    account_id: resume.account.clone(),
-                    rex_block: rex_env.block.clone(),
-                    native_session_id: Some(resume.id.clone()),
-                },
-            )
-            .await?;
+        let request = AttachTaskRequest {
+            pid: std::process::id(),
+            host_id: host_id.clone(),
+            session_id: config.session_id.clone(),
+            account_id: resume.account.clone(),
+            rex_block: rex_env.block.clone(),
+            native_session_id: Some(resume.id.clone()),
+        };
+        to_daemon::register_resume(&client, id, &request).await?;
         native_resume = true;
     }
     config.extra_args = extra_args;
     if let Some(handed) = &mut handover {
+        // Re-register even when the client hasn't reported its conversation ID yet.
+        spawned.store(true, Ordering::Relaxed);
         config.session_id = handed.session_id.clone();
         client.adopt_report_carry(std::mem::take(&mut handed.reports));
     }
@@ -2895,20 +2262,10 @@ async fn run_provider(
     config.answer_status_query = !rex_env.is_inside_rex();
     config.auto_approve_folder = autopilot.approve_folder;
     config.auto_continue = autopilot.continue_turns;
-    config.auto_followup = autopilot.followup_turns;
+    config.auto_followup &= autopilot.followup_turns;
+    config.mission = mission.is_some();
     config.primer = autopilot.primer;
-    let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
-    for problem in problems {
-        eprintln!("vapor: {problem}");
-    }
-    if let Some(mode) = autopilot.approvals {
-        approvals.mode = mode;
-    }
-    let auto_review_scope = if mission_run.is_some() {
-        LaunchAutoReviewScope::Mission {
-            private_mailbox: config.private_mailbox,
-        }
-    } else if task_id.is_some() {
+    let auto_review_scope = if attach_task_id.is_some() {
         LaunchAutoReviewScope::Task {
             opted_out: !config.native_auto_review,
         }
@@ -2918,67 +2275,50 @@ async fn run_provider(
     config.native_auto_review = resolve_native_auto_review(
         auto_review_scope,
         autopilot.approvals.is_some(),
-        approvals.mode,
+        config.approvals.mode,
     );
-    config.approvals = approvals;
-    let (restore, resume_work) = if let SessionLaunch::Rex(item) = launch {
-        crate::rex::recovery::apply(&mut config, &item)?;
-        let may_continue = crate::rex::recovery::claim(&client, &mut config, &item).await?;
-        (Some(item), may_continue)
+    let mut permissions = if let Some(saved) = &kept {
+        config.left_out.clone_from(&saved.left_out);
+        crate::rex::recovery::apply(&mut config, &saved.options)
     } else {
-        (None, false)
+        crate::swap::settings::Permissions::default()
+    };
+    permissions.fixed = autopilot.approvals.or(permissions.fixed);
+    let resume_work = if let Some(item) = &restore {
+        crate::rex::recovery::claim(&client, &mut config, item).await?
+    } else {
+        false
     };
 
-    // Everything the daemon is told goes out from one task, in the order it
-    // happened, so a slow or absent daemon never holds up terminal output and a
-    // registration sent after an account switch arrives after the switch.
-    let event_client = client.clone();
-    let inbox_session = config.session_id.0.clone();
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
-    let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
-    let settling = Arc::clone(&input);
-    let (finish, mut receipt) = mission_run
-        .map(|_| tokio::sync::oneshot::channel::<()>())
-        .unzip();
-    let event_sender = spawn_session_task(&handle, async move {
-        while let Some(message) = event_rx.recv().await {
-            match message {
-                ToDaemon::Event(event, settled) => {
-                    wait_for_wrapper(&event, &mut receipt).await;
-                    let _ = event_client.emit_event(&event).await;
-                    if let Some(settled) = settled {
-                        let _ = settled.send(());
-                    }
-                }
-                ToDaemon::Attach(task_id, request) => {
-                    if let Err(err) = event_client.attach_task(&task_id, &request).await {
-                        // The terminal is in raw mode: a bare newline would stair-step.
-                        eprint!("vapor: warning: failed to attach session `{task_id}`: {err}\r\n");
-                    }
-                }
-                // Best effort; the session runs either way.
-                ToDaemon::Adopt(request) => {
-                    let _ = event_client.adopt_session(&request).await;
-                }
-                // Best effort: a message the daemon never hears about is offered again,
-                // and the session answers with the same outcome without typing it.
-                ToDaemon::InboxSettled(id, outcome) => {
-                    let _ = event_client
-                        .settle_inbox(&inbox_session, &id, outcome)
-                        .await;
-                    if id.starts_with(vapor_proto::session_input::INBOX_REF) {
-                        settling
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .finished(&id);
-                    }
-                }
-            }
+    // Start with all the launch restrictions, including those restored by Rex.
+    let (permission_limit, problems) = config
+        .follow_settings(
+            permissions,
+            mission.is_some(),
+            vapor_os::paths::local_client_home(),
+            |name| env::var(name).ok(),
+        )
+        .await?;
+    let left_out = crate::rex::recovery::left_out_notice(&config);
+    for problem in problems.iter().chain(&left_out) {
+        if handover.is_none() {
+            eprintln!("vapor: {problem}");
         }
-    });
-    let attach_task_id = task_id.map(str::to_owned);
+    }
+
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
+    let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
+    let event_sender = spawn_session_task(
+        &handle,
+        to_daemon::tell(
+            client.clone(),
+            config.session_id.0.clone(),
+            event_rx,
+            Arc::clone(&input),
+        ),
+    );
     let limits = vapor_proto::session_approval::Limits {
-        permissions: match config.approvals.mode {
+        permissions: match permission_limit {
             crate::approvals::ApprovalMode::Auto => {
                 vapor_proto::session_approval::PermissionMode::Auto
             }
@@ -3012,8 +2352,8 @@ async fn run_provider(
         )
         .await;
 
-    // Mission passes and remote daemons do not accept inbox messages.
-    let inbox = has_inbox(mission_run, &client).then(|| {
+    // Remote daemons do not accept inbox messages.
+    let inbox = client.endpoint().is_some().then(|| {
         let idle = Arc::new(AtomicBool::new(false));
         let readiness = Arc::new(AtomicU8::new(
             vapor_proto::SessionDeliveryState::HumanActive.to_u8(),
@@ -3027,7 +2367,6 @@ async fn run_provider(
         let poll_readiness = Arc::clone(&readiness);
         let poll_btw = Arc::clone(&supports_btw);
         let recipient = Arc::clone(&inbox_recipient);
-        let record = task_id.map(str::to_owned);
         let instance = approval_control.instance().map(str::to_owned);
         let fetch = move |poll| {
             let (client, session) = (client.clone(), session.clone());
@@ -3042,7 +2381,6 @@ async fn run_provider(
             let seen = receiver.snapshot();
             let input = Arc::clone(&input);
             let instance = instance.clone();
-            let record = record.clone();
             async move {
                 if let Some(epoch) = receiver.pending_reset() {
                     let outcome = client.reset_session_inbox(&session).await?;
@@ -3052,22 +2390,6 @@ async fn run_provider(
                 if !idle_now || receiver.current_reset_epoch() != claim_epoch {
                     return Ok(None);
                 }
-                let finish_claim = async |m: vapor_proto::InboxMessage| {
-                    if receiver.current_reset_epoch() != claim_epoch {
-                        let is_person = m.id.starts_with(vapor_proto::session_input::INBOX_REF);
-                        let outcome = if is_person
-                            || m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
-                            || m.selection_binding.is_some()
-                        {
-                            crate::autopilot::INBOX_REFUSED
-                        } else {
-                            crate::autopilot::INBOX_STALE
-                        };
-                        let _ = client.settle_inbox(&session, &m.id, outcome).await;
-                        return Ok(None);
-                    }
-                    Ok(Some((claim_epoch, m)))
-                };
                 if let (Some(instance), Some(binding)) = (instance, seen.binding.clone()) {
                     let Some(poll) = input.lock().unwrap_or_else(|e| e.into_inner()).next() else {
                         return Ok(None);
@@ -3110,28 +2432,21 @@ async fn run_provider(
                 let ordinary = receiver
                     .claim_notice(&client, &session, claim_epoch, state, btw)
                     .await?;
-                if let Some(mut m) = ordinary {
-                    if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
-                        || m.id.starts_with(vapor_proto::session_input::INBOX_REF)
-                    {
-                        return Ok(None);
-                    }
-                    m.selection_binding = None;
-                    return finish_claim(m).await;
-                }
-                if poll == InboxPoll::Timer
-                    && state == vapor_proto::SessionDeliveryState::IdlePrompt
-                    && let (Some(session_id), Some(binding)) = (record, seen.binding)
+                let Some(mut m) = ordinary else {
+                    return Ok(None);
+                };
+                if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
+                    || m.id.starts_with(vapor_proto::session_input::INBOX_REF)
                 {
-                    let p = vapor_proto::selection_effects::SelectionPresence {
-                        session_id,
-                        binding,
-                    };
-                    if let Some(m) = client.receive_selection(&session, &p).await? {
-                        return finish_claim(m).await;
-                    }
+                    return Ok(None);
                 }
-                Ok(None)
+                m.selection_binding = None;
+                if receiver.current_reset_epoch() != claim_epoch {
+                    let stale = crate::autopilot::INBOX_STALE;
+                    let _ = client.settle_inbox(&session, &m.id, stale).await;
+                    return Ok(None);
+                }
+                Ok(Some((claim_epoch, m)))
             }
         };
         // A message that arrives as the session ends has nobody to type it.
@@ -3171,10 +2486,13 @@ async fn run_provider(
         None => (None, None),
     };
     let register_tx = event_tx.clone();
+    let sight_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let (open_client, open_handle) = (client.clone(), handle.clone());
+    let this_host = host_id.clone();
     let probe_client = client.clone();
     let probe_handle = handle.clone();
     let probe_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
@@ -3182,87 +2500,95 @@ async fn run_provider(
     let probe_task_cb = Arc::clone(&probe_task);
     let token_client = client.clone();
     let token_session = config.session_id.0.clone();
-    let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)
-        .zip(approval_control.instance().map(str::to_owned))
-        .map(|(run, instance)| {
-            let client = client.clone();
-            let runtime = handle.clone();
-            crate::checkpoint_reminder::Reminder::new(move |after_ms,witness| {
-                let (mut tx, rx) = tokio::sync::oneshot::channel();
-                let client = client.clone();
-                let request = vapor_proto::session_approval::CheckpointReminder {
-                    run: run.clone(), instance: instance.clone(), after_ms, witness
-                };
-                spawn_session_task(&runtime, async move {
-                    tokio::select! {
-                        biased;
-                        _ = tx.closed() => {},
-                        verdict = client.checkpoint_reminder(request) => { let _ = tx.send(verdict); }
-                    }
-                });
-                rx
-            })
-        });
 
-    let local_host = client.endpoint().is_some_and(|ep| ep.is_local());
     let local_access = client
         .session_access_endpoint()
-        .filter(|ep| {
-            ep.is_local()
-                && !ep.is_tls()
-                && !config.private_mailbox
-                && std::env::var_os(crate::swap::SESSION_ID_ENV).is_none()
-        })
+        .filter(|_| std::env::var_os(crate::swap::SESSION_ID_ENV).is_none())
         .cloned();
+    let saved = crate::rex::recovery::for_registration(&config);
+    let left_out = config.left_out.clone();
+    let original = config.provider;
     let outcome = tokio::task::spawn_blocking(move || {
+        use vapor_providers::session_options::{Choices, WithOptions};
         let register_id = attach_task_id.clone();
         let register = move |pid,
                              session_id: &vapor_proto::SessionId,
                              account_id: &AccountId,
                              provider: ProviderKind,
-                             native: Option<&str>| {
-            let message = if let Some(tid) = &register_id {
-                ToDaemon::Attach(
+                             native: Option<&str>,
+                             runs: crate::swap::Runs| {
+            let options = crate::rex::recovery::launched_options(
+                &saved,
+                original,
+                provider,
+                runs.launch.as_ref(),
+            );
+            let choices = Choices {
+                options: Some(Box::new(options)),
+                left_out: left_out.clone(),
+                choice: runs.choice,
+            };
+            let registration = if let Some(tid) = &register_id {
+                Registration::Attach(
                     tid.clone(),
-                    AttachTaskRequest {
+                    WithOptions {
+                        choices,
+                        request: vapor_proto::dispatch::Attachment {
+                            launch: runs.launch,
+                            request: AttachTaskRequest {
+                                pid,
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                account_id: account_id.clone(),
+                                rex_block: rex_env.block.clone(),
+                                native_session_id: native.map(str::to_owned),
+                            },
+                        },
+                    },
+                )
+            } else {
+                Registration::Adopt(WithOptions {
+                    choices,
+                    request: AdoptSessionRequest {
+                        native_session_id: native.map(str::to_owned),
                         pid,
                         host_id: host_id.clone(),
                         session_id: session_id.clone(),
                         account_id: account_id.clone(),
+                        provider,
+                        cwd: cwd.clone(),
+                        rex_session: rex_env.session.clone(),
                         rex_block: rex_env.block.clone(),
-                        native_session_id: native.map(str::to_owned),
                     },
-                )
-            } else {
-                ToDaemon::Adopt(AdoptSessionRequest {
-                    native_session_id: native.map(str::to_owned),
-                    pid,
-                    host_id: host_id.clone(),
-                    session_id: session_id.clone(),
-                    account_id: account_id.clone(),
-                    provider,
-                    cwd: cwd.clone(),
-                    rex_session: rex_env.session.clone(),
-                    rex_block: rex_env.block.clone(),
                 })
             };
-            let _ = register_tx.send(message);
+            let _ = register_tx.send(ToDaemon::Register(registration));
         };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
-        // Only a session a person started here by hand moves to a newer release.
-        let moves = attach_task_id.is_none()
-            && restore.is_none()
-            && config.mission_run_id.is_none()
-            && env::var_os(crate::swap::SESSION_ID_ENV).is_none();
+        let moves = follows_releases(mission, env::var_os(crate::swap::SESSION_ID_ENV).is_some());
+        let opening = (attach_task_id.is_some() || kept.is_some()).then(|| Opening {
+            provider,
+            task_id: attach_task_id,
+            receipt_fd,
+            started: config.started.as_ref().map(|(_, choice)| choice.clone()),
+            knows_the_choice: config.knows_the_choice,
+            resume: config.resume.clone(),
+            allow_cross_provider: config.allow_cross_provider,
+            options: kept,
+            native_review: config.native_auto_review,
+            mission,
+            mission_folder: config.mission_folder.clone(),
+            recoverable,
+        });
         let carry_client = client.clone();
+        let turns = config.handoff_dir.with_file_name("next-client.lock");
         let mut runner = PtySessionRunner::new(config, client)
+            .with_turns(turns)
             .with_handover(handover)
-            .with_rex_recovery(local_host && recoverable, restore, continuation)
-            .with_development_health(attach_task_id.as_deref())
+            .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)
-            .with_checkpoint_reminder(reminder)
-            .with_event_callback(move |event| {
+            .with_report_callback(move |event, progress| {
                 // Before the first child starts, allow the host time to enroll
                 // this wrapper, including a report retry. During rotation only
                 // wait briefly for the host to check the live lease.
@@ -3284,10 +2610,11 @@ async fn run_provider(
                         account_id,
                         *provider,
                         reopening.as_deref(),
+                        crate::swap::Runs::default(),
                     );
                 }
                 let wait = match event {
-                    vapor_proto::PoolEvent::SessionStarted { .. } if local_host => {
+                    vapor_proto::PoolEvent::SessionStarted { .. } => {
                         std::time::Duration::from_secs(3)
                     }
                     vapor_proto::PoolEvent::LimitHit {
@@ -3295,22 +2622,34 @@ async fn run_provider(
                         ..
                     } => std::time::Duration::from_millis(100),
                     _ => {
-                        let _ = event_tx.send(ToDaemon::Event(Box::new(event), None));
+                        let _ = event_tx.send(ToDaemon::report(event, progress));
                         return;
                     }
                 };
                 let (sent, received) = std::sync::mpsc::sync_channel(1);
                 if event_tx
-                    .send(ToDaemon::Event(Box::new(event), Some(sent)))
+                    .send(ToDaemon::Event(Box::new(event), Some(sent), progress))
                     .is_ok()
                 {
                     let _ = received.recv_timeout(wait);
                 }
             })
+            .with_sight_callback(move |sight| {
+                let _ = sight_tx.send(ToDaemon::Sight(sight));
+            })
             .with_claim_reset_callback(move |account| {
                 reset_handle
                     .block_on(reset_client.claim_reset(&account.id))
                     .ok()
+            })
+            // Without an answer in time, the conversation opens as the person asked.
+            .with_open_conversations(move |id| {
+                let tasks = open_client.list_tasks();
+                let tasks = async { tokio::time::timeout(Duration::from_secs(2), tasks).await };
+                let tasks = open_handle.block_on(tasks).ok().and_then(Result::ok);
+                let mut tasks = tasks.iter().flatten();
+                let open = tasks.find(|task| has_open(task, this_host.as_ref(), id));
+                open.map(|task| task.title.clone())
             })
             .with_claude_signed_out_callback(move |_account_id| {
                 let mut slot = probe_task_cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -3343,15 +2682,18 @@ async fn run_provider(
                 .with_inbox_recipient(inbox_recipient);
         }
         if moves {
-            runner = runner.with_release_handover(Box::new(move || carry_client.report_carry()));
+            runner = runner.with_release_handover(Box::new(move || {
+                (carry_client.report_carry(), opening.clone())
+            }));
         }
-        runner = runner.with_active_spawn_callback(
-            move |pid, session_id, account_id, provider, native| {
+        runner = runner.with_launch_callback(
+            move |pid, session_id, account_id, provider, native, runs| {
                 // The first registration names the wrapper. A successful Claude
-                // launch also supplies a conversation ID. Always register again
-                // after a handoff, which clears the host's PID.
-                if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
-                    register(pid, session_id, account_id, provider, native);
+                // launch also supplies a conversation ID, and every client after
+                // the first runs with another login.
+                let first = !spawned.swap(true, Ordering::Relaxed);
+                if !first || native.is_some() || runs.launch.is_some() {
+                    register(pid, session_id, account_id, provider, native, runs);
                 }
             },
         );
@@ -3382,23 +2724,51 @@ async fn run_provider(
             let _ = poller.await;
         }
     }
-    let recorded = mission_run.map(|run| {
-        crate::mission_checkpoint::wrapper_finished(
-            run,
-            outcome.as_ref().is_ok_and(|s| s.exit_code == 0),
-        )
-    });
-    if let Some(finish) = finish {
-        let _ = finish.send(());
-    }
 
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
-    recorded.transpose()?;
+    to_daemon::finish(event_sender).await;
     Ok(outcome?.exit_code)
 }
 
+/// A mission's chat stays open for the person. Workers and nested commands end on their own.
+fn follows_releases(mission: Option<Role>, nested: bool) -> bool {
+    !nested && mission != Some(Role::Worker)
+}
+
+/// Whether this session has the conversation open. A record can outlive its process.
+fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, id: &str) -> bool {
+    use vapor_proto::TaskState::{Exited, Failed};
+    let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+    known.is_some_and(|known| known["id"] == id)
+        && !matches!(task.state, Exited | Failed)
+        && task.host_id.as_ref().is_none_or(|its| Some(its) == host)
+        && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
+}
+
+/// What a session's record says about how Vapor runs it.
+fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> Option<Role> {
+    let says = |facet: &str, value: bool| {
+        let said = task.facets.get(facet).and_then(serde_json::Value::as_bool);
+        said == Some(value)
+    };
+    config.pin_initial_provider = says("vapor.initial_provider", true);
+    let login = task.facets.get(vapor_proto::FIRST_LOGIN);
+    config.first_login = login.and_then(|id| Some(AccountId(id.as_str()?.to_owned())));
+    config.native_auto_review = !says("vapor.native_auto_review", false);
+    // The manager of a mission says what its sessions do next. A follow-up from somebody else
+    // would come between.
+    let mission = vapor_proto::missions::mission_of(task).map(|(_, role)| role);
+    config.auto_followup = mission.is_none();
+    config.worker = mission == Some(Role::Worker);
+    config.mission_folder = config
+        .worker
+        .then(|| vapor_proto::missions::mission_folder(task).map(str::to_owned))
+        .flatten();
+    mission
+}
+
 /// The conversation a session record launched to resume another names, when it is one.
+/// Its `prompt`, when it has one, goes to the client after the resume.
 /// A record meant to resume that names none usable is refused rather than started on its
 /// placeholder prompt.
 fn resume_from(
@@ -3410,16 +2780,14 @@ fn resume_from(
     let id = facet.get("id").and_then(|v| v.as_str());
     let account = facet.get("account_id").and_then(|v| v.as_str());
     match (id, account) {
-        (Some(id), Some(account))
-            if task.provider == ProviderKind::Claude && vapor_proto::is_conversation_id(id) =>
-        {
+        (Some(id), Some(account)) if vapor_proto::is_conversation_id(id) => {
             Ok(Some(crate::swap::ResumeConversation {
                 id: id.to_owned(),
                 account: vapor_proto::AccountId(account.to_owned()),
             }))
         }
         _ => Err(format!(
-            "Session `{}` was opened to resume a Claude conversation it does not name",
+            "Session `{}` was opened to resume a conversation it does not name",
             task.id
         )),
     }
@@ -3439,34 +2807,6 @@ fn names_a_session(args: &[String]) -> Option<&str> {
         })
 }
 
-// SessionEnded wakes Mission recovery. Let the wrapper finish publishing its
-// receipt first. A failed write or cancellation must also release the event.
-// The daemon checks the receipt itself before it settles the pass.
-async fn wait_for_wrapper(
-    event: &vapor_proto::PoolEvent,
-    receipt: &mut Option<tokio::sync::oneshot::Receiver<()>>,
-) {
-    if matches!(event, vapor_proto::PoolEvent::SessionEnded { .. })
-        && let Some(ready) = receipt.take()
-    {
-        let _ = ready.await;
-    }
-}
-
-/// One thing a running session tells the daemon.
-enum ToDaemon {
-    Event(
-        Box<vapor_proto::PoolEvent>,
-        Option<std::sync::mpsc::SyncSender<()>>,
-    ),
-    /// This process now runs the dispatched task with this id.
-    Attach(String, AttachTaskRequest),
-    /// This process runs a session a person started by hand.
-    Adopt(AdoptSessionRequest),
-    /// What became of the inbox message with this id.
-    InboxSettled(String, &'static str),
-}
-
 /// How often an idle session asks the daemon for a message.
 const INBOX_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest wait between two asks of a daemon that keeps failing.
@@ -3480,27 +2820,16 @@ fn inbox_poll_delay(failures: u32) -> std::time::Duration {
         .min(INBOX_POLL_MAX)
 }
 
-/// Whether this session asks the daemon for messages to type: not a Mission pass, and
-/// only a daemon on this machine, which is the only kind that serves an inbox.
-fn has_inbox(mission_run: Option<&str>, client: &VaporClient) -> bool {
-    mission_run.is_none()
-        && client
-            .endpoint()
-            .is_some_and(crate::client::DaemonEndpoint::is_local)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchAutoReviewScope {
     Interactive,
-    Mission { private_mailbox: bool },
     Task { opted_out: bool },
 }
 
 /// Whether a launch enables the provider's native automatic permission review flags.
 ///
-/// Private-mailbox Mission passes keep every permission decision with the person.
-/// Non-Mission tasks that explicitly opted out via `vapor.native_auto_review = false`
-/// stay off unless the caller overrides `--approvals`.
+/// Tasks that explicitly opted out via `vapor.native_auto_review = false` stay off unless
+/// the caller overrides `--approvals`.
 fn resolve_native_auto_review(
     scope: LaunchAutoReviewScope,
     approvals_override: bool,
@@ -3508,7 +2837,6 @@ fn resolve_native_auto_review(
 ) -> bool {
     let permitted = match scope {
         LaunchAutoReviewScope::Interactive => true,
-        LaunchAutoReviewScope::Mission { private_mailbox } => !private_mailbox,
         LaunchAutoReviewScope::Task { opted_out } => !opted_out || approvals_override,
     };
     permitted && mode == crate::approvals::ApprovalMode::Auto
@@ -3673,6 +3001,9 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
             notes.push(format!("same login as {}", peers.join(", ")));
         }
     }
+    if account.is_separate() {
+        notes.push("separate".into());
+    }
     notes.extend(sign_in_note(account, now));
     if notes.is_empty() {
         String::new()
@@ -3681,20 +3012,13 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
     }
 }
 
-/// Column names of `vapor sessions`.
-fn session_table_header() -> String {
-    format!(
-        "{:<20} {:<10} {:<14} {:<10} {:<24} HEADLINE",
-        "ID", "STATE", "PROJECT", "PROVIDER", "TITLE"
-    )
-}
-
-/// Column names of `vapor plugin ls`.
-fn plugin_table_header() -> String {
-    format!(
-        "{:<24} {:<8} {:<9} {:<28} CAPABILITIES",
-        "NAME", "MODE", "ENABLED", "EVENTS"
-    )
+fn imported_line(stored: &AccountRecord) -> String {
+    label(&format!(
+        "Imported `{}` ({}) -> {}",
+        stored.id.0,
+        stored.provider.as_str(),
+        stored.config_dir.as_deref().unwrap_or("-")
+    ))
 }
 
 fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
@@ -3744,315 +3068,19 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
     }
 }
 
-fn format_task_state(state: TaskState) -> &'static str {
-    match state {
-        TaskState::Launching => "launching",
-        TaskState::Working => "working",
-        TaskState::Waiting => "waiting",
-        TaskState::Idle => "idle",
-        TaskState::Exited => "exited",
-        TaskState::Failed => "failed",
-    }
-}
-
-/// `~/.config/vapor/plugins`, where the daemon looks for plugins unless told otherwise.
-fn default_plugins_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("vapor")
-        .join("plugins")
-}
-
-/// Has a running daemon pick a new plugin up at once. It would notice by itself within a
-/// second or two, and a daemon that is not running reads the folder when it starts.
-async fn reload_after_scaffold() {
-    if let Ok(client) = VaporClient::from_env()
-        && client.health().await.unwrap_or(false)
-    {
-        let _ = client.reload_plugins().await;
-    }
-}
-
-fn offline_plugin_list(home: &Path) -> Vec<PluginInfo> {
-    let local = scan_local_plugins(home);
-    let namer_replaced = local
-        .iter()
-        .any(|p| p.enabled && p.mode == "hook" && p.capabilities.iter().any(|c| c == "name_task"));
-    let mut all = Vec::with_capacity(local.len() + 1);
-    all.push(PluginInfo {
-        name: "builtin:session-namer".to_string(),
-        mode: "builtin".to_string(),
-        events: Vec::new(),
-        capabilities: vec!["name_task".to_string()],
-        command: Vec::new(),
-        manifest_path: String::new(),
-        enabled: !namer_replaced,
-        builtin: true,
-        last_error: None,
-        last_run_secs: None,
-    });
-    all.extend(local);
-    all
-}
-
-fn scan_local_plugins(home: &Path) -> Vec<PluginInfo> {
-    let dir = home.join(".config").join("vapor").join("plugins");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut subdirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-        })
-        .collect();
-    subdirs.sort();
-
-    let mut plugins = Vec::new();
-    for subdir in subdirs {
-        let toml_path = subdir.join("plugin.toml");
-        if toml_path.is_file()
-            && let Ok(raw) = fs::read_to_string(&toml_path)
-            && let Some(info) = parse_local_plugin_toml(&raw, &toml_path)
-        {
-            plugins.push(info);
-            continue;
-        }
-        let json_path = subdir.join("plugin.json");
-        if json_path.is_file()
-            && let Ok(raw) = fs::read_to_string(&json_path)
-            && let Some(info) = parse_local_plugin_json(&raw, &json_path)
-        {
-            plugins.push(info);
-        }
-    }
-    plugins
-}
-
-fn parse_local_plugin_json(raw: &str, manifest_path: &Path) -> Option<PluginInfo> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let name = val.get("name")?.as_str()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let command = json_string_array(val.get("command")?);
-    if command.is_empty() {
-        return None;
-    }
-    let mode = val
-        .get("mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("hook")
-        .to_string();
-    let events = val.get("events").map(json_string_array).unwrap_or_default();
-    let capabilities = val
-        .get("capabilities")
-        .map(json_string_array)
-        .unwrap_or_default();
-    let enabled = val
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    Some(PluginInfo {
-        name,
-        mode,
-        events,
-        capabilities,
-        command,
-        manifest_path: manifest_path.display().to_string(),
-        enabled,
-        builtin: false,
-        last_error: None,
-        last_run_secs: None,
-    })
-}
-
-fn json_string_array(val: &serde_json::Value) -> Vec<String> {
-    val.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_local_plugin_toml(raw: &str, manifest_path: &Path) -> Option<PluginInfo> {
-    let mut name: Option<String> = None;
-    let mut mode = "hook".to_string();
-    let mut events = Vec::new();
-    let mut capabilities = Vec::new();
-    let mut command = Vec::new();
-    let mut enabled = true;
-
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut idx = 0;
-    while idx < lines.len() {
-        let line = strip_toml_comment(lines[idx]).trim();
-        idx += 1;
-        if line.is_empty() || line.starts_with('[') {
-            continue;
-        }
-        let Some((k, v_start)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let mut value = v_start.trim().to_string();
-        if value.starts_with('[') && !value.contains(']') {
-            while idx < lines.len() {
-                let next_part = strip_toml_comment(lines[idx]).trim();
-                idx += 1;
-                value.push(' ');
-                value.push_str(next_part);
-                if next_part.contains(']') {
-                    break;
-                }
-            }
-        }
-        match key {
-            "name" => name = parse_toml_string(&value),
-            "mode" => {
-                if let Some(m) = parse_toml_string(&value) {
-                    mode = m;
-                }
-            }
-            "enabled" => {
-                if value == "true" {
-                    enabled = true;
-                } else if value == "false" {
-                    enabled = false;
-                }
-            }
-            "events" => events = parse_toml_string_array(&value),
-            "capabilities" => capabilities = parse_toml_string_array(&value),
-            "command" => command = parse_toml_string_array(&value),
-            _ => {}
-        }
-    }
-
-    let name = name.filter(|s| !s.trim().is_empty())?;
-    if command.is_empty() {
-        return None;
-    }
-    Some(PluginInfo {
-        name,
-        mode,
-        events,
-        capabilities,
-        command,
-        manifest_path: manifest_path.display().to_string(),
-        enabled,
-        builtin: false,
-        last_error: None,
-        last_run_secs: None,
-    })
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '#' && !in_double && !in_single {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn parse_toml_string(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        serde_json::from_str::<String>(trimmed).ok()
-    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        Some(trimmed[1..trimmed.len() - 1].to_string())
-    } else {
-        None
-    }
-}
-
-fn parse_toml_string_array(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            current.push(ch);
-            escaped = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            current.push(ch);
-        } else if ch == '\'' && !in_double {
-            in_single = !in_single;
-            current.push(ch);
-        } else if ch == ',' && !in_double && !in_single {
-            if let Some(s) = parse_toml_string(&current) {
-                items.push(s);
-            }
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-    }
-    if let Some(s) = parse_toml_string(&current) {
-        items.push(s);
-    }
-    items
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
-    fn a_reviewed_sessions_profile_selects_the_scoped_reader() {
-        let Command::SessionsView(args) = parse_args(
-            [
-                "sessions",
-                "view",
-                "open",
-                "desk.json",
-                "--layout",
-                "table.json",
-            ]
-            .map(String::from),
-        )
-        .unwrap() else {
-            panic!("expected scoped Sessions command")
-        };
-        assert_eq!(args, ["open", "desk.json", "--layout", "table.json"]);
+    fn a_name_that_left_with_0_8_does_not_read_like_a_typo() {
+        for name in ["links", "panel", "host"] {
+            let said = parse_args(vec_s(&[name])).unwrap_err();
+            assert!(said.contains("left Vapor with 0.8"), "{said}");
+        }
+        let said = parse_args(vec_s(&["login"])).unwrap_err();
+        assert!(said.contains("vapor harness login"), "{said}");
     }
 
     #[test]
@@ -4080,47 +3108,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_the_manager_follows_up_on_a_missions_sessions() {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{FACET, facet};
+        let mut task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+            "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+            "project": "w", "rex_session": "w", "headline": "",
+            "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+        }))
+        .unwrap();
+        let behavior = |task: &vapor_proto::TaskRecord| {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            let mission = follow_record(&mut config, task);
+            assert!(!follows_releases(mission, true));
+            assert_eq!(config.worker, mission == Some(Role::Worker));
+            (config.auto_followup, follows_releases(mission, false))
+        };
+        assert_eq!(behavior(&task), (true, true));
+        task.facets.insert(FACET.into(), facet("m-1", Role::Chat));
+        assert_eq!(behavior(&task), (false, true));
+        task.facets.insert(FACET.into(), facet("m-1", Role::Worker));
+        assert_eq!(behavior(&task), (false, false));
+
+        // Only a worker record carries the mission's folder for worktree trust.
+        task.facets.insert(
+            FACET.into(),
+            vapor_proto::missions::facet_in("m-1", Role::Worker, Some("/src/app")),
+        );
+        let mut worker = RunnerConfig::new(ProviderKind::Codex, "/state/worktrees/m-1/app-m-1-w1");
+        follow_record(&mut worker, &task);
+        assert_eq!(worker.mission_folder.as_deref(), Some("/src/app"));
+
+        task.facets.insert(
+            FACET.into(),
+            vapor_proto::missions::facet_in("m-1", Role::Chat, Some("/src/app")),
+        );
+        let mut chat = RunnerConfig::new(ProviderKind::Codex, "/src/app");
+        follow_record(&mut chat, &task);
+        assert_eq!(chat.mission_folder, None);
+    }
+
     #[tokio::test]
-    async fn only_mission_exit_waits_for_the_wrapper_receipt() {
-        use futures_util::FutureExt;
-        use vapor_proto::{AccountId, PoolEvent, SessionId};
-        let started = PoolEvent::SessionStarted {
-            session_id: SessionId("session".into()),
-            account_id: AccountId("account".into()),
-            provider: ProviderKind::Claude,
-            cwd: "/work".into(),
-            started_at_secs: 0,
-        };
-        let ended = PoolEvent::SessionEnded {
-            session_id: SessionId("session".into()),
-            account_id: AccountId("account".into()),
-            provider: ProviderKind::Claude,
-            cwd: "/work".into(),
-            exit_code: 1,
-            transcript_path: None,
-            duration_secs: 1,
-        };
-        assert!(wait_for_wrapper(&ended, &mut None).now_or_never().is_some());
-        for cancelled in [false, true] {
-            let (finish, rx) = tokio::sync::oneshot::channel();
-            let mut receipt = Some(rx);
-            assert!(
-                wait_for_wrapper(&started, &mut receipt)
-                    .now_or_never()
-                    .is_some()
-            );
-            let mut exit = std::pin::pin!(wait_for_wrapper(&ended, &mut receipt));
-            assert!(
-                futures_util::poll!(&mut exit).is_pending(),
-                "exit raced the receipt"
-            );
-            if cancelled {
-                drop(finish);
-            } else {
-                finish.send(()).unwrap();
+    async fn handover_mission_folder_reads_worker_folder_and_bounds_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let worker_body = serde_json::json!({
+                "id": "w1", "title": "w1", "prompt": "p", "cwd": "/trees/w1", "provider": "codex",
+                "project": "w1", "rex_session": "m", "headline": "", "state": "launching",
+                "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": {
+                    vapor_proto::missions::FACET:
+                        vapor_proto::missions::facet_in("m-1", Role::Worker, Some("/src/app"))
+                },
+            })
+            .to_string();
+            let chat_body = serde_json::json!({
+                "id": "c1", "title": "c1", "prompt": "p", "cwd": "/src/app", "provider": "codex",
+                "project": "c1", "rex_session": "m", "headline": "", "state": "launching",
+                "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": {
+                    vapor_proto::missions::FACET:
+                        vapor_proto::missions::facet_in("m-1", Role::Chat, Some("/src/app"))
+                },
+            })
+            .to_string();
+            for body in [Some(worker_body), Some(chat_body), None] {
+                let Ok(Ok((mut stream, _))) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                if let Some(body) = body {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                } else {
+                    // Hold open without replying to exercise the timeout bound.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
             }
-            assert!(futures_util::poll!(&mut exit).is_ready());
-        }
+        });
+
+        let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
+        assert_eq!(
+            handover_mission_folder(&client, "w1", Duration::from_secs(1))
+                .await
+                .as_deref(),
+            Some("/src/app")
+        );
+        assert_eq!(
+            handover_mission_folder(&client, "c1", Duration::from_secs(1)).await,
+            None
+        );
+        assert_eq!(
+            handover_mission_folder(&client, "slow", Duration::from_millis(50)).await,
+            None
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn a_record_can_name_the_login_that_its_session_starts_on() {
+        let first = |facets: serde_json::Value| {
+            let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": facets,
+            }))
+            .unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, &task);
+            config.first_login.map(|login| login.0)
+        };
+        assert_eq!(first(serde_json::json!({})), None);
+        let named = serde_json::json!({ vapor_proto::FIRST_LOGIN: "claude:b" });
+        assert_eq!(first(named).as_deref(), Some("claude:b"));
     }
 
     #[test]
@@ -4338,36 +3451,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_session_with_a_daemon_on_this_machine_and_no_mission_has_an_inbox() {
-        let local = VaporClient::new("http://127.0.0.1:7845", None).unwrap();
-        let socket = VaporClient::new("unix:///tmp/vapord.sock", None).unwrap();
-        let remote = VaporClient::new("https://relay.example.test", None).unwrap();
-        let standalone = VaporClient::standalone(crate::client::LocalPoolStore::in_memory());
-        assert!(has_inbox(None, &local));
-        assert!(has_inbox(None, &socket));
-        assert!(!has_inbox(None, &remote));
-        assert!(!has_inbox(None, &standalone));
-        let run = "mission-1234567890abcdef1234567890abcdef";
-        assert!(!has_inbox(Some(run), &local));
-        assert!(!has_inbox(Some(run), &socket));
-    }
-
-    #[test]
-    fn rex_grid_accepts_only_the_local_pipe() {
-        assert!(matches!(
-            parse_args(vec_s(&["rex", "arrange", "--stdin"])),
-            Ok(Command::RexArrange)
-        ));
-        for args in [
-            &["rex", "arrange"][..],
-            &["rex", "arrange", "--stdin", "extra"],
-            &["rex", "arrange", "--host", "elsewhere"],
-        ] {
-            assert!(parse_args(vec_s(args)).is_err());
-        }
-    }
-
-    #[test]
     fn rex_recovery_accepts_only_the_fixed_resume_command() {
         let id = "11111111-2222-4333-8444-555555555555";
         for args in [
@@ -4381,7 +3464,6 @@ mod tests {
         for args in [
             &["rex", "restore", "../outside"][..],
             &["rex", "restore", id, "extra"],
-            &["rex", "restore", "--help"],
             &["rex", "recovery", "off", "--continue"],
         ] {
             assert!(parse_args(vec_s(args)).is_err(), "{args:?}");
@@ -4390,6 +3472,51 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    // Rex runs these words in the tab, and `vapor` finds its way back to the same session.
+    #[test]
+    fn every_client_starts_here_and_never_sees_the_flag() {
+        for client in Client::ALL {
+            let name = client.name().to_lowercase();
+            let command = parse_args(vec_s(&[&name, "--here", "--model", "a/b"])).unwrap();
+            assert_eq!(command.session(), Some(client));
+            let mut args = match command {
+                Command::RunProvider { extra_args, .. } => extra_args,
+                // It takes only words that it knows.
+                command => {
+                    let start = opencode::Action::Start {
+                        model: Some("a/b".into()),
+                        openrouter: true,
+                        flags: opencode::LaunchFlags::default(),
+                    };
+                    assert_eq!(command, Command::OpenCode(start));
+                    continue;
+                }
+            };
+            extract_autopilot_flags(&mut args, |_| None).unwrap();
+            assert_eq!(args, vec_s(&["--model", "a/b"]));
+        }
+        // After a bare `--` it is the client's own.
+        let mut args = vec_s(&["--", "--here"]);
+        extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(args, vec_s(&["--", "--here"]));
+        for other in [
+            &["claude-cli"][..],
+            &["rex", "status"],
+            &["opencode", "login"],
+            &[],
+        ] {
+            let session = parse_args(vec_s(other))
+                .ok()
+                .and_then(|other| other.session());
+            assert_eq!(session, None, "{other:?}");
+        }
+        let typed = Command::RexTyped("/tmp/typed".into());
+        assert_eq!(
+            parse_args(vec_s(&["rex", "typed", "/tmp/typed"])),
+            Ok(typed)
+        );
     }
 
     #[test]
@@ -4417,86 +3544,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_personal_default_terminal_uses_the_local_apps_directory() {
-        let data = Some(PathBuf::from("fixture"));
-        assert_eq!(
-            tui_apps_path(DEFAULT_DAEMON_URL, true, data.clone()),
-            Some(Path::new("fixture").join("apps"))
-        );
-        assert_eq!(tui_apps_path(DEFAULT_DAEMON_URL, false, data.clone()), None);
-        assert_eq!(tui_apps_path(DEFAULT_DAEMON_URL, true, None), None);
-        for other in [
-            "unix:///other",
-            "https://example.org",
-            "http://127.0.0.1:1932",
-        ] {
-            assert_eq!(tui_apps_path(other, true, data.clone()), None);
+    fn the_bare_command_opens_the_screen_and_here_keeps_it_in_this_terminal() {
+        let screen = |words: &[&str]| parse_args(vec_s(words));
+        assert_eq!(screen(&[]), Ok(Command::Home { here: false }));
+        for words in [&["--here"][..], &["home"]] {
+            assert_eq!(screen(words), Ok(Command::Home { here: true }));
         }
+        assert!(screen(&["--here", "now"]).is_err());
+        assert_eq!(screen(&["rex", "open"]), Ok(Command::RexOpen));
+        assert_eq!(screen(&["rex", "key"]), Ok(Command::RexKey));
     }
 
     #[test]
-    // spec[verify onboarding.first-run.cli]
-    // spec[verify onboarding.commands.never-delayed]
-    fn only_bare_vapor_requests_first_run_setup() {
-        let bare = parse_args(vec_s(&[])).unwrap();
-        for command in [
-            &["tui"][..],
-            &["tui", "--graphics"],
-            &["claude"],
-            &["codex"],
-            &["agy"],
-            &["--version"],
+    fn the_name_and_the_flags_of_the_old_screen_open_the_new_one() {
+        let tui = |flags: &[&str]| parse_args(vec_s(&[&["tui"][..], flags].concat()));
+        for flags in [
+            &[][..],
+            &["--graphics"],
+            &["--no-graphics"],
+            &["--directory"],
         ] {
-            assert_ne!(bare, parse_args(vec_s(command)).unwrap(), "{command:?}");
+            assert_eq!(tui(flags), Ok(Command::Home { here: false }));
         }
-    }
-
-    #[test]
-    fn parses_tui_commands() {
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--directory"])).unwrap(),
-            Command::Directory
-        );
-        for args in [
-            ["tui", "--directory", ".."],
-            ["tui", "--directory", "--no-graphics"],
-            ["tui", "--graphics", "--directory"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_err());
-        }
-        assert_eq!(
-            parse_args(vec_s(&[])).unwrap(),
-            Command::Tui {
-                override_graphics: None,
-                first_run: true,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui"])).unwrap(),
-            Command::Tui {
-                override_graphics: None,
-                first_run: false,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--no-graphics"])).unwrap(),
-            Command::Tui {
-                override_graphics: Some(false),
-                first_run: false,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--graphics"])).unwrap(),
-            Command::Tui {
-                override_graphics: Some(true),
-                first_run: false,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--help"])).unwrap(),
-            Command::Help
-        );
-        assert!(parse_args(vec_s(&["tui", "--unknown"])).is_err());
+        assert_eq!(tui(&["--no-graphics", "--help"]), Ok(Command::Help));
+        assert!(tui(&["--unknown"]).is_err());
     }
 
     #[test]
@@ -4527,19 +3598,8 @@ mod tests {
     #[test]
     fn parses_opencode_without_client_argument_passthrough() {
         for action in [
-            "install",
-            "setup",
-            "status",
-            "login",
-            "logout",
-            "models",
-            "usage",
-            "credits",
-            "resolve",
-            "--local",
-            "--auto",
-            "--help",
-            "benchmarks",
+            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
+            "resolve", "--local", "--help",
         ] {
             assert!(matches!(
                 parse_args(vec_s(&["opencode", action])),
@@ -4548,7 +3608,24 @@ mod tests {
         }
         assert_eq!(
             parse_args(vec_s(&["opencode", "--model", "qwen/coder:free"])).unwrap(),
-            Command::OpenCode(opencode::Action::Start(Some("qwen/coder:free".into())))
+            Command::OpenCode(opencode::Action::Start {
+                model: Some("qwen/coder:free".into()),
+                openrouter: true,
+                flags: opencode::LaunchFlags::default(),
+            })
+        );
+        assert_eq!(
+            parse_args(vec_s(&["opencode", "--model", "a/b", "--auto"])).unwrap(),
+            Command::OpenCode(opencode::Action::Start {
+                model: Some("a/b".into()),
+                openrouter: true,
+                flags: opencode::LaunchFlags {
+                    approvals: Some(crate::approvals::ApprovalMode::Auto),
+                    no_auto_approve: false,
+                    no_auto_continue: false,
+                    zdr: true,
+                },
+            })
         );
         for args in [
             ["setup", "login"],
@@ -4556,12 +3633,7 @@ mod tests {
             ["setup", "credits"],
             ["setup", "local"],
             ["status", "--json"],
-            ["benchmarks", "--json"],
             ["models", "--all"],
-            ["--min-terminal-score", "57"],
-            ["--choice", "light"],
-            ["--choice", "frontier"],
-            ["--choice", "standard"],
         ] {
             assert!(matches!(
                 parse_args(vec_s(&["opencode", args[0], args[1]])),
@@ -4575,25 +3647,17 @@ mod tests {
             vec!["setup", "https://example.org"],
             vec!["setup", "login\n"],
             vec!["status", "--verbose"],
-            vec!["benchmarks", "--open"],
-            vec!["benchmarks", "--json", "help"],
             vec!["--all"],
             vec!["models", "--all", "--json"],
             vec!["models", "--all\n"],
             vec!["models", "--model", "example/pin"],
-            vec!["--min-terminal-score", "+57"],
-            vec!["--min-terminal-score", "57.5"],
-            vec!["--min-terminal-score", "101"],
-            vec!["--min-terminal-score", "57;true"],
-            vec!["--min-terminal-score", "55", "--model", "x/y"],
-            vec!["setup", "auto", "--min-terminal-score", "57\n"],
-            vec!["setup", "local", "--min-terminal-score", "57"],
-            vec!["--choice", "opus"],
-            vec!["--auto", "other"],
+            vec!["--choice", "light"],
+            vec!["--min-terminal-score", "57"],
+            vec!["benchmarks"],
             vec!["login", "--answer"],
-            vec!["--model", "--auto"],
-            vec!["--model", "a/b", "--auto"],
+            vec!["login", "--auto"],
             vec!["--prompt", "hello"],
+            vec!["login", "--here"],
         ] {
             assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
         }
@@ -4711,33 +3775,10 @@ mod tests {
                 listen: "127.0.0.1:7846".to_string(),
                 state: Some("~/.config/vapor/custom.json".to_string()),
                 force: true,
-                relay_content: None,
             })
         );
-        // The relay mode is asked for by name. No flag keeps the installed choice.
-        let relay = |flags: &[&str]| {
-            let mut args = vec!["daemon", "install"];
-            args.extend_from_slice(flags);
-            match parse_args(vec_s(&args)) {
-                Ok(Command::DaemonInstall(opts)) => Ok(opts.relay_content),
-                Ok(other) => panic!("unexpected {other:?}"),
-                Err(error) => Err(error),
-            }
-        };
-        assert_eq!(relay(&[]), Ok(None));
-        assert_eq!(relay(&["--relay-content"]), Ok(Some(true)));
-        assert_eq!(relay(&["--force", "--relay-content"]), Ok(Some(true)));
-        assert_eq!(relay(&["--no-relay-content"]), Ok(Some(false)));
-        for both in [
-            &["--relay-content", "--no-relay-content"][..],
-            &["--no-relay-content", "--relay-content"],
-            &["--relay-content", "--relay-content"],
-        ] {
-            assert!(relay(both).is_err(), "{both:?}");
-        }
-        assert!(relay(&["--relay"]).is_err());
         // A forgotten path must not turn the next flag into the state file.
-        assert!(relay(&["--state", "--relay-content"]).is_err());
+        assert!(parse_args(vec_s(&["daemon", "install", "--state", "--force"])).is_err());
         assert_eq!(
             parse_args(vec_s(&["daemon", "start"])).unwrap(),
             Command::DaemonStart
@@ -4753,16 +3794,6 @@ mod tests {
         assert_eq!(
             parse_args(vec_s(&["daemon", "status"])).unwrap(),
             Command::DaemonStatus
-        );
-        assert_eq!(
-            parse_args(vec_s(&["plugin", "ls"])).unwrap(),
-            Command::PluginLs
-        );
-        assert_eq!(
-            parse_args(vec_s(&["plugin", "test", "tokscale"])).unwrap(),
-            Command::PluginTest {
-                name: "tokscale".to_string(),
-            }
         );
         assert_eq!(
             parse_args(vec_s(&["rex", "status"])).unwrap(),
@@ -4790,7 +3821,7 @@ mod tests {
             Command::PoolAdd {
                 id: Some("claude:work".to_string()),
                 provider: ProviderKind::Claude,
-                label: "Work".to_string(),
+                label: Some("Work".to_string()),
                 config_dir: Some("/tmp/work".to_string()),
                 host: Some("mac-1".to_string()),
                 email: None,
@@ -4849,7 +3880,7 @@ mod tests {
             Command::PoolAdd {
                 id: Some("antigravity:two".to_string()),
                 provider: ProviderKind::Antigravity,
-                label: "Work AGY".to_string(),
+                label: Some("Work AGY".to_string()),
                 config_dir: None,
                 host: None,
                 email: Some("two@example.com".to_string()),
@@ -4870,7 +3901,7 @@ mod tests {
             Command::PoolAdd {
                 id: None,
                 provider: ProviderKind::Antigravity,
-                label: "two@example.com".to_string(),
+                label: None,
                 config_dir: None,
                 host: None,
                 email: Some("two@example.com".to_string()),
@@ -4904,9 +3935,6 @@ mod tests {
         assert!(parse_args(vec_s(&["daemon"])).is_err());
         assert!(parse_args(vec_s(&["daemon", "nope"])).is_err());
         assert!(parse_args(vec_s(&["daemon", "install", "--unknown"])).is_err());
-        assert!(parse_args(vec_s(&["plugin"])).is_err());
-        assert!(parse_args(vec_s(&["plugin", "test"])).is_err());
-        assert!(parse_args(vec_s(&["plugin", "nope"])).is_err());
         assert!(parse_args(vec_s(&["rex", "nope"])).is_err());
         assert!(parse_args(vec_s(&["dispatch"])).is_err());
         assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
@@ -4915,43 +3943,19 @@ mod tests {
     }
 
     #[test]
-    fn forum_post_accepts_one_explicit_stdin_document() {
-        assert_eq!(
-            parse_args(vec_s(&["forum", "post", "--json-stdin"])).unwrap(),
-            Command::ForumPost
-        );
-        for args in [
-            vec!["forum", "post"],
-            vec!["forum", "post", "message"],
-            vec!["forum", "post", "--json-stdin", "--author", "Owner"],
+    fn forum_field_and_files_say_what_to_use_now() {
+        for (args, say) in [
+            (&["forum"][..], FORUM_GONE),
+            (&["forum", "post", "--title", "x"], FORUM_GONE),
+            (&["ask", "--forum", "Which one?"], FORUM_GONE),
+            (&["field", "select", "x"], FIELD_GONE),
+            (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
+            (&["report", "--help"], vapor_notify::REPORT_GONE),
+            (&["files", "add", "report.md"], FILES_GONE),
         ] {
-            assert!(parse_args(vec_s(&args)).is_err());
+            assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");
         }
-    }
-
-    #[test]
-    fn forum_show_accepts_one_post_reference_and_an_optional_projection() {
-        for (args, location_only) in [
-            (vec!["forum", "show", "post/p_123"], false),
-            (vec!["forum", "show", "post/p_123", "--json"], false),
-            (vec!["forum", "show", "post/p_123", "--location-json"], true),
-        ] {
-            assert_eq!(
-                parse_args(vec_s(&args)).unwrap(),
-                Command::ForumShow {
-                    id: "p_123".into(),
-                    location_only
-                }
-            );
-        }
-        for args in [
-            vec!["forum", "show", "p_123"],
-            vec!["forum", "show", "post/"],
-            vec!["forum", "show", "post/nested/id"],
-            vec!["forum", "show", "post/p_123", "--json", "extra"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_err());
-        }
+        assert!(parse_args(vec_s(&["ask", "--", "--forum"])).is_ok());
     }
 
     #[test]
@@ -4964,38 +3968,6 @@ mod tests {
             parse_args(vec_s(&["land", "84", "--no-merge"])).unwrap(),
             Command::Land(vec_s(&["84", "--no-merge"]))
         );
-    }
-
-    #[test]
-    fn setup_facts_accept_only_catalog_and_local_read() {
-        for args in [vec!["facts"], vec!["facts", "--json"]] {
-            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::LocalFacts);
-        }
-        for args in [vec!["describe", "fact"], vec!["describe", "fact", "--json"]] {
-            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::DescribeFact);
-        }
-        for args in [
-            vec!["facts", "extra"],
-            vec!["describe"],
-            vec!["describe", "fact", "--json", "extra"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_err());
-        }
-    }
-
-    #[test]
-    fn parses_only_the_local_host_health_read() {
-        for args in [vec!["host", "health"], vec!["host", "health", "--json"]] {
-            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::HostHealth);
-        }
-        for args in [
-            vec!["host"],
-            vec!["host", "other"],
-            vec!["host", "health", "--other"],
-            vec!["host", "health", "--json", "extra"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_err());
-        }
     }
 
     #[test]
@@ -5069,6 +4041,7 @@ mod tests {
         vapor_proto::HarnessQuotaHistory {
             generated_at_secs: 1_797_800_000,
             since_secs: 1_795_208_000,
+            session_limits: None,
             summaries: vapor_core::quota_history::summarize(&marks),
             marks,
         }
@@ -5096,6 +4069,36 @@ mod tests {
             quota_history_text(&empty, 7),
             "No usage resets or reached limits in the last 7 days.\n"
         );
+    }
+
+    #[test]
+    fn harness_resets_shows_session_results_even_without_login_marks() {
+        use vapor_proto::pool_governor::{LimitException, LimitOutcome, SessionLimitSummary};
+        let history = vapor_proto::HarnessQuotaHistory {
+            marks: Vec::new(),
+            summaries: Vec::new(),
+            session_limits: Some(SessionLimitSummary {
+                total: 31,
+                went_on_without_you: 30,
+                exceptions: vec![LimitException {
+                    session_id: "vapor-1-2".into(),
+                    task_id: Some("work-3".into()),
+                    seen_at_secs: 1_797_638_400,
+                    outcome: LimitOutcome::Stood,
+                }],
+            }),
+            ..sample_quota_history()
+        };
+        assert_eq!(
+            quota_history_text(&history, 30),
+            "Last 30 days: 31 limits, 30 went on without you\n2026-12-19 00:00Z  work-3  No answer in 10 min\n"
+        );
+        let json = serde_json::to_value(history).unwrap();
+        let limits = &json["session_limits"];
+        assert_eq!(limits["total"], 31);
+        assert_eq!(limits["went_on_without_you"], 30);
+        assert_eq!(limits["exceptions"][0]["task_id"], "work-3");
+        assert_eq!(limits["exceptions"][0]["outcome"], "stood");
     }
 
     #[test]
@@ -5132,7 +4135,6 @@ mod tests {
         assert_eq!(back, sample_quota_history());
     }
 
-    // spec[verify health.sample.evidence]
     #[test]
     fn harness_health_separates_routing_defaults_from_measured_activity() {
         use vapor_core::health::summarize_harness_health;
@@ -5193,40 +4195,6 @@ mod tests {
     }
 
     #[test]
-    fn health_commands_are_local_and_never_accept_an_ambiguous_filter() {
-        for args in [
-            vec!["health"],
-            vec!["health", "--json", "--session", "s"],
-            vec![
-                "health",
-                "--mission",
-                "m",
-                "--harness",
-                "h",
-                "--model",
-                "x",
-                "--client",
-                "cli",
-            ],
-            vec!["health", "development", "on"],
-            vec!["health", "development", "off"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_ok(), "{args:?}");
-        }
-        for args in [
-            vec!["health", "--session"],
-            vec!["health", "--mission", "--json"],
-            vec!["health", "--session", "s", "--session", "s2"],
-            vec!["health", "--json", "--json"],
-            vec!["health", "development"],
-            vec!["health", "development", "on", "other"],
-            vec!["health", "--json", "development", "on"],
-        ] {
-            assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
-        }
-    }
-
-    #[test]
     fn parses_doctor_command() {
         assert_eq!(
             parse_args(vec_s(&["doctor"])).unwrap(),
@@ -5257,52 +4225,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parses_cloud_and_login_commands() {
-        assert_eq!(
-            parse_args(vec_s(&["cloud", "link", "--json-stdin"])).unwrap(),
-            Command::CloudLink
-        );
-        assert!(
-            parse_args(vec_s(&[
-                "cloud",
-                "link",
-                "--token",
-                "should-not-be-on-argv"
-            ]))
-            .is_err()
-        );
-        assert_eq!(
-            parse_args(vec_s(&["login"])).unwrap(),
-            Command::Login { url: None }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["login", "--url", "https://vapor.town"])).unwrap(),
-            Command::Login {
-                url: Some("https://vapor.town".to_string()),
+    #[tokio::test]
+    async fn a_wrapper_waits_for_a_daemon_that_is_starting_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&address, None).unwrap();
+        let record = serde_json::json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+        });
+        let daemon = async {
+            // It goes away in the middle of two requests.
+            for reply in [None, None, Some("{}".to_owned()), Some(record.to_string())] {
+                let accepted = tokio::time::timeout(Duration::from_secs(20), listener.accept());
+                let mut stream = accepted.await.unwrap().unwrap().0;
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    asked.push(stream.read_u8().await.unwrap());
+                }
+                if let Some(body) = reply {
+                    let length = body.len();
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
             }
-        );
-        assert_eq!(parse_args(vec_s(&["logout"])).unwrap(), Command::Logout);
-        assert_eq!(
-            parse_args(vec_s(&["cloud", "status"])).unwrap(),
-            Command::CloudStatus
-        );
-        assert_eq!(
-            parse_args(vec_s(&["daemon", "restart"])).unwrap(),
-            Command::DaemonRestart { force: false }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["daemon", "restart", "--force"])).unwrap(),
-            Command::DaemonRestart { force: true }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["self-update", "--check"])).unwrap(),
-            Command::Update(vec_s(&["--check"]))
-        );
-        assert!(parse_args(vec_s(&["cloud"])).is_err());
-        assert!(parse_args(vec_s(&["cloud", "nope"])).is_err());
-        assert!(parse_args(vec_s(&["login", "--unknown"])).is_err());
-        assert!(parse_args(vec_s(&["logout", "extra"])).is_err());
+        };
+        let ((), task) = tokio::join!(daemon, own_record(&client, "one"));
+        assert_eq!(task.unwrap().prompt, "Look around");
+    }
+
+    #[test]
+    fn a_dispatch_starts_in_the_shells_folder_unless_it_names_a_place() {
+        let some = |word: &str| Some(word.to_owned());
+        assert!(start_here(&None, &None, &None, "fix the tests"));
+        assert!(!start_here(
+            &some("/src/app"),
+            &None,
+            &None,
+            "fix the tests"
+        ));
+        assert!(!start_here(&None, &some("app"), &None, "fix the tests"));
+        assert!(!start_here(&None, &None, &None, "@app fix the tests"));
+        let host = Some(HostId("studio".into()));
+        assert!(!start_here(&None, &None, &host, "fix the tests"));
     }
 
     #[test]
@@ -5339,92 +4307,6 @@ mod tests {
             for title in ["My name", "--auto"] {
                 assert!(parse_args(vec_s(&[collection, "rename", "task-1", title])).is_err());
             }
-        }
-    }
-
-    #[test]
-    fn parses_plugin_scaffolding_commands() {
-        assert_eq!(
-            parse_args(vec_s(&["plugin", "reload"])).unwrap(),
-            Command::PluginReload
-        );
-        assert_eq!(
-            parse_args(vec_s(&[
-                "plugin",
-                "eject",
-                "builtin:session-namer",
-                "--force"
-            ]))
-            .unwrap(),
-            Command::PluginEject {
-                builtin: "session-namer".into(),
-                force: true,
-                dir: None,
-            }
-        );
-        assert!(parse_args(vec_s(&["plugin", "eject", "dispatcher"])).is_err());
-        assert!(parse_args(vec_s(&["plugin", "eject"])).is_err());
-
-        assert_eq!(
-            parse_args(vec_s(&["plugin", "new", "notify"])).unwrap(),
-            Command::PluginNew {
-                name: "notify".into(),
-                scaffold: Scaffold::Events(vec!["task_lifecycle".into()]),
-                force: false,
-                dir: None,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&[
-                "plugin",
-                "new",
-                "namer",
-                "--capability",
-                "name_task",
-                "--dir",
-                "/tmp/plugins"
-            ]))
-            .unwrap(),
-            Command::PluginNew {
-                name: "namer".into(),
-                scaffold: Scaffold::Capability("name_task".into()),
-                force: false,
-                dir: Some(PathBuf::from("/tmp/plugins")),
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&[
-                "plugin",
-                "new",
-                "log",
-                "--events",
-                "limit_hit, task_removed"
-            ]))
-            .unwrap(),
-            Command::PluginNew {
-                name: "log".into(),
-                scaffold: Scaffold::Events(vec!["limit_hit".into(), "task_removed".into()]),
-                force: false,
-                dir: None,
-            }
-        );
-        for bad in [
-            &["plugin", "new"][..],
-            &["plugin", "new", "Bad Name"],
-            &["plugin", "new", "x", "--events", "no_such_event"],
-            &[
-                "plugin",
-                "new",
-                "x",
-                "--events",
-                "limit_hit",
-                "--capability",
-                "name_task",
-            ],
-            &["plugin", "new", "x", "--nope"],
-            &["plugin", "reload", "extra"],
-        ] {
-            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
         }
     }
 
@@ -5491,7 +4373,6 @@ mod tests {
 
     #[test]
     fn a_malformed_receipt_check_never_becomes_a_plain_start() {
-        // spec[ref writing.send.once-per-request]
         let lookup = [
             "--host",
             "studio",
@@ -5531,7 +4412,6 @@ mod tests {
 
     #[test]
     fn a_provider_receipt_keeps_the_same_pin_on_start_and_check() {
-        // spec[ref writing.send.once-per-request]
         let base = [
             "dispatch",
             "--host",
@@ -5749,7 +4629,6 @@ mod tests {
         (&["tasks", "extra"], &["sessions", "extra"]),
     ];
 
-    // spec[verify naming.compat.alias]
     #[test]
     fn compat_every_retired_form_parses_like_its_replacement() {
         for (retired, current) in RETIRED_AND_CURRENT {
@@ -5812,16 +4691,10 @@ mod tests {
             .map(str::to_ascii_lowercase)
     }
 
-    // spec[verify naming.compat.help]
     #[test]
     fn help_and_table_headers_show_only_glossary_names() {
         let help = crate::embedded_text::help().unwrap();
-        let shown = [
-            help.clone(),
-            harness_table_header(),
-            session_table_header(),
-            plugin_table_header(),
-        ];
+        let shown = [help.clone(), harness_table_header(), session_table_header()];
         for text in &shown {
             for word in words(text) {
                 assert!(
@@ -5840,10 +4713,39 @@ mod tests {
         for current in [
             "vapor harness ls",
             "vapor harness import",
-            "vapor claude [--session <session-id>]",
+            "vapor claude [--here] [--session <session-id>]",
             "<harness-id>",
         ] {
             assert!(help.contains(current), "help lacks `{current}`");
+        }
+    }
+
+    /// Only a process of this machine that still runs can write into the conversation.
+    #[test]
+    fn a_session_has_its_conversation_open_while_its_process_runs() {
+        let here = HostId("here".into());
+        let runs = serde_json::json!({
+            "id": "one", "prompt": "", "title": "", "provider": "claude", "cwd": "",
+            "project": "", "rex_session": "", "state": "idle", "headline": "",
+            "created_at_secs": 1, "updated_at_secs": 1, "host_id": "here",
+            "pid": std::process::id(),
+            "facets": {vapor_proto::NATIVE_SESSION_FACET: {"id": "its-own"}},
+        });
+        let open = |field: &str, value: serde_json::Value| {
+            let mut task = runs.clone();
+            task[field] = value;
+            let task = serde_json::from_value(task).unwrap();
+            has_open(&task, Some(&here), "its-own")
+        };
+        assert!(open("state", "working".into()));
+        for (field, value) in [
+            ("state", "exited".into()),
+            ("pid", u32::MAX.into()),
+            ("pid", serde_json::Value::Null),
+            ("host_id", "elsewhere".into()),
+            ("facets", serde_json::json!({})),
+        ] {
+            assert!(!open(field, value), "{field}");
         }
     }
 
@@ -5881,6 +4783,9 @@ mod tests {
         .unwrap();
         assert_eq!(row.display_name(), "Work");
         assert_eq!(harness_notes(&row, 10), "");
+        let mut alone = row.clone();
+        alone.set_sharing(vapor_proto::Sharing::Separate);
+        assert_eq!(harness_notes(&alone, 10), "  (separate)");
         row.facets.insert(
             vapor_proto::NATIVE_LOGIN.into(),
             serde_json::json!({
@@ -5959,6 +4864,15 @@ mod tests {
             actual, golden,
             "root help differs from tests/golden/help.txt"
         );
+    }
+
+    // [approvals.off]
+    #[test]
+    fn the_approvals_flag_turns_off_review_and_stays_out_of_the_client_arguments() {
+        let mut args = vec_s(&["--approvals", "off", "--resume"]);
+        let flags = extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(flags.approvals, Some(crate::approvals::ApprovalMode::Off));
+        assert_eq!(args, vec_s(&["--resume"]));
     }
 
     #[test]
@@ -6139,50 +5053,16 @@ mod tests {
         let guide = crate::embedded_text::guide().unwrap();
         assert!(guide.starts_with("# Working in a Vapor session"));
         assert!(guide.contains("vapor land --no-merge"));
-        assert!(guide.contains("vapor mission forum-claim-show <project> <work-item-id>"));
+        assert!(guide.contains("vapor ask \"<question>\""));
+        assert!(guide.contains("vapor msg send"));
+        assert!(!guide.contains("Forum") && !guide.contains("vapor files"));
         assert!(guide.contains("--no-primer"));
         assert!(!guide.contains('\u{2014}'), "no em dashes");
     }
 
     #[test]
-    fn ordinary_mission_passes_enable_native_auto_review_except_private_mailbox() {
+    fn a_task_that_opted_out_gets_no_native_auto_review() {
         use crate::approvals::ApprovalMode;
-
-        // Ordinary Mission passes inherit Auto approval mode for native provider auto-review.
-        assert!(resolve_native_auto_review(
-            LaunchAutoReviewScope::Mission {
-                private_mailbox: false
-            },
-            false,
-            ApprovalMode::Auto,
-        ));
-        assert!(!resolve_native_auto_review(
-            LaunchAutoReviewScope::Mission {
-                private_mailbox: false
-            },
-            false,
-            ApprovalMode::Review,
-        ));
-        assert!(!resolve_native_auto_review(
-            LaunchAutoReviewScope::Mission {
-                private_mailbox: false
-            },
-            false,
-            ApprovalMode::Off,
-        ));
-
-        // Private-mailbox Mission passes never enable native auto-review, even with an override.
-        for override_flag in [false, true] {
-            for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
-                assert!(!resolve_native_auto_review(
-                    LaunchAutoReviewScope::Mission {
-                        private_mailbox: true
-                    },
-                    override_flag,
-                    mode,
-                ));
-            }
-        }
 
         // Bare interactive sessions and dispatched tasks preserve prior opt-out rules.
         assert!(resolve_native_auto_review(
@@ -6210,60 +5090,6 @@ mod tests {
             false,
             ApprovalMode::Auto,
         ));
-    }
-
-    #[test]
-    fn scans_local_plugin_toml_and_json_manifests() {
-        let dir = std::env::temp_dir().join(format!("vapor-plugin-scan-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let p1 = dir.join(".config/vapor/plugins/tokscale");
-        let p2 = dir.join(".config/vapor/plugins/custom-reset");
-        fs::create_dir_all(&p1).unwrap();
-        fs::create_dir_all(&p2).unwrap();
-
-        fs::write(
-            p1.join("plugin.toml"),
-            "name = \"tokscale\"\n\
-             mode = \"hook\"\n\
-             events = [\n\
-               \"session_ended\",\n\
-               \"handoff_committed\",\n\
-             ]\n\
-             command = [\"tokscale\", \"sync\"]\n",
-        )
-        .unwrap();
-        fs::write(
-            p2.join("plugin.json"),
-            r#"{"name":"custom-reset","mode":"hook","capabilities":["claim_reset"],"command":["/bin/true"],"enabled":false}"#,
-        )
-        .unwrap();
-
-        let plugins = scan_local_plugins(&dir);
-        assert_eq!(plugins.len(), 2);
-        assert_eq!(plugins[0].name, "custom-reset");
-        assert_eq!(plugins[0].capabilities, vec!["claim_reset"]);
-        assert!(!plugins[0].enabled);
-        assert_eq!(plugins[1].name, "tokscale");
-        assert_eq!(
-            plugins[1].events,
-            vec!["session_ended", "handoff_committed"]
-        );
-        assert!(plugins[1].enabled);
-
-        // Hidden dot-directories are ignored, and the offline CLI list includes the built-in namer.
-        let hidden = dir.join(".config/vapor/plugins/.hidden");
-        fs::create_dir_all(&hidden).unwrap();
-        fs::write(
-            hidden.join("plugin.toml"),
-            "name = \"hidden\"\ncommand = [\"/bin/true\"]\ncapabilities = [\"name_task\"]\n",
-        )
-        .unwrap();
-        let listed = offline_plugin_list(&dir);
-        assert_eq!(listed.len(), 3);
-        assert_eq!(listed[0].name, "builtin:session-namer");
-        assert!(listed[0].builtin && listed[0].enabled);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

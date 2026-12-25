@@ -10,20 +10,22 @@ use super::{
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
+use vapor_core::approval::needs_care;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Decision {
     Block(&'static str),
     Allow(&'static str),
-    Review,
+    Review(Option<String>),
     Unavailable,
     Changed,
 }
 
 pub(super) fn large(request: &ApprovalRequest) -> bool {
     // Six uncertain joins (64 readings) fit the inline path on every client; larger
-    // sets offload to the background worker regardless of provider.
-    request.readings.len() > 64
+    // sets offload to the background worker regardless of provider. So does a long text,
+    // because each of its words is looked up on the disk.
+    request.readings.len() > 64 || request.summary.len() > 2_000
 }
 
 pub(super) fn decide(
@@ -34,10 +36,17 @@ pub(super) fn decide(
     fast: Option<OversightLevel>,
     current: impl Fn() -> bool,
 ) -> Option<Decision> {
-    let facts = FloorFacts { cwd, home, branch };
+    let disk = vapor_providers::links::Disk::default();
+    let facts = FloorFacts {
+        cwd,
+        home,
+        branch,
+        links: Some(&disk),
+    };
     let kind = action_kind(request.kind);
     let mut fast = fast;
     let mut first = None;
+    let mut blocked = None;
     for text in std::iter::once(&request.summary).chain(&request.readings) {
         if !current() {
             return None;
@@ -49,12 +58,17 @@ pub(super) fn decide(
                 ApprovalActionKind::Tool,
             ]
             .into_iter()
-            .find_map(|k| hard_floor_with(k, text, &facts))
+            .filter_map(|k| hard_floor_with(k, text, &facts))
+            .min_by_key(|reason| !needs_care(reason))
             .map_or(ReadingDecision::Review, ReadingDecision::Block)
         } else {
             check_reading(kind, text, &facts, fast)
         };
         match decision {
+            // A worse reason may follow in another reading.
+            ReadingDecision::Block(reason) if !needs_care(reason) => {
+                blocked.get_or_insert(reason);
+            }
             ReadingDecision::Block(reason) => return Some(Decision::Block(reason)),
             ReadingDecision::Allow(reason) => {
                 first.get_or_insert(reason);
@@ -62,9 +76,12 @@ pub(super) fn decide(
             ReadingDecision::Review => fast = None,
         }
     }
+    if let Some(reason) = blocked {
+        return Some(Decision::Block(reason));
+    }
     Some(match (fast, first) {
         (Some(_), Some(reason)) => Decision::Allow(reason),
-        _ => Decision::Review,
+        _ => Decision::Review(branch.map(str::to_owned)),
     })
 }
 
@@ -97,7 +114,7 @@ impl Worker {
             return check
                 .result
                 .get()
-                .copied()
+                .cloned()
                 .or_else(|| done.then_some(Decision::Unavailable));
         }
         // A replaced menu retires its worker at the next reading. Do not
@@ -127,8 +144,8 @@ impl Worker {
                         current,
                     )
                 {
-                    // A checkout during a long scan invalidates the fixed
-                    // rules for implicit targets. Keep both reads off the PTY.
+                    // The judge needs the same checkout throughout the scan.
+                    // Keep both reads off the PTY.
                     let decision = if checked_out_branch(Path::new(&cwd)) == branch {
                         decision
                     } else {
@@ -152,6 +169,8 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn finish(&mut self) {
-        self.0.take().unwrap().join().unwrap();
+        if let Some(worker) = self.0.take() {
+            worker.join().unwrap();
+        }
     }
 }

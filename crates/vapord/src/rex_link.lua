@@ -1,0 +1,340 @@
+-- Vapor's one open connection to Rex. The daemon keeps this script running with
+-- `rex do --all`. It prints one JSON object per line: the server that answers, the layout at
+-- the start and after each change, and a reply to each command.
+--
+-- Commands come through a named pipe that `cat` reads, one JSON object per line. Reading
+-- standard input here would stop everything else. When the daemon goes away, `cat` ends and
+-- so does this script, so nothing is left behind.
+
+io.stdout:setvbuf("no")
+
+local function say(message)
+  io.write(assert(rex.json.encode(message)), "\n")
+end
+
+-- An empty table would arrive as an object, so an empty list is left out.
+local function list(rows)
+  if #rows > 0 then return rows end
+end
+
+local server = assert(rex.call("server.status"))
+if (server.api_revision or 0) < rex.args.oldest then
+  say({ too_old = true })
+  rex.stop()
+  return
+end
+local socket
+for _, listener in ipairs(server.listeners or {}) do
+  if listener.transport == "unix" and (listener.primary or not socket) then
+    socket = (listener.addresses or {})[1]
+  end
+end
+say({ up = { socket = socket, started = server.started_at } })
+
+-- Where each pane of a layer starts, so that Vapor lists a tab's panes in reading order.
+local function corners(node, at)
+  if not node then return end
+  if node.split then
+    corners(node.split.before, at)
+    corners(node.split.after, at)
+  elseif node.block_id and node.rect then
+    at[node.block_id] = node.rect
+  end
+end
+
+-- The app in which the person last used a pane owns it.
+local owner_of = {}
+
+-- Nothing when Rex doesn't answer.
+local function read_tabs(group)
+  local view, tabs = rex.call("session.view", { session_id = group }), {}
+  if not view then return end
+  for _, window in ipairs(view.windows or {}) do
+    local panes = {}
+    for depth, layer in ipairs(window.layers or {}) do
+      local at = {}
+      corners(layer.layout, at)
+      for _, block in ipairs(layer.blocks or {}) do
+        owner_of[block.block_id] = block.owner
+        local corner = at[block.block_id] or { 0, 0 }
+        panes[#panes + 1] = {
+          block = block.block_id, label = block.label, layer = depth, x = corner[1], y = corner[2],
+        }
+      end
+    end
+    tabs[#tabs + 1] = { id = window.window_id, name = window.label, panes = list(panes) }
+  end
+  return tabs
+end
+
+-- `fresh` marks the groups that haven't changed since they were read.
+local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
+
+-- The whole layout, or nothing.
+local function read()
+  local answer = rex.call("session.list")
+  if not answer then return end
+  local groups, kept, now = {}, {}, {}
+  for _, session in ipairs(answer.sessions or {}) do
+    local id = session.session_id
+    if not fresh[id] then
+      -- A change in the meantime clears this again.
+      fresh[id] = true
+      local tabs = read_tabs(id)
+      if not tabs then
+        fresh[id] = nil
+        return
+      end
+      tabs_of[id] = tabs
+    end
+    kept[id] = tabs_of[id]
+    for _, tab in ipairs(kept[id]) do
+      for _, pane in ipairs(tab.panes or {}) do now[pane.block] = true end
+    end
+    groups[#groups + 1] = { id = id, name = session.label, tabs = list(kept[id]) }
+  end
+  tabs_of = kept
+  return groups, now
+end
+
+local function report()
+  waiting = false
+  local groups, now = read()
+  -- A pane that moved to another group isn't closed, but the group it left may say so first.
+  for block in pairs(groups and placed or {}) do
+    if not now[block] then
+      fresh = {}
+      groups, now = read()
+      break
+    end
+  end
+  if not groups then
+    -- Vapor would call the sessions of a group closed that Rex didn't tell about.
+    waiting = true
+    rex.after(0.2, report)
+    return
+  end
+  placed = now
+  for block in pairs(owner_of) do
+    if not now[block] then owner_of[block] = nil end
+  end
+  local text = rex.json.encode(groups)
+  if text ~= last then
+    last = text
+    say({ layout = { groups = list(groups) } })
+  end
+end
+
+-- One change often comes as several events, and a restarted server sends hundreds.
+local function changed(_, event)
+  if event.session_id then fresh[event.session_id] = nil end
+  if not waiting then
+    waiting = true
+    rex.after(0.02, report)
+  end
+end
+for _, event in ipairs({ "session_view_changed", "session_created", "session_destroyed", "session_moved" }) do
+  rex.on(event, changed)
+end
+rex.after(0, report)
+
+local run = {}
+
+-- The app in which the person uses Vapor's screen. Without one, each app on this computer: one
+-- on another device would change a screen that nobody here is looking at.
+local function apps(from)
+  local listed, here = rex.call("client.list", { kinds = { "app" } }), {}
+  for _, app in ipairs(listed and listed.clients or {}) do
+    if app.client_id == owner_of[from] then return { app.client_id } end
+    if app.principal and app.principal.transport == "unix" and app.connection_state ~= "lost" then
+      here[#here + 1] = app.client_id
+    end
+  end
+  return here
+end
+
+-- Shows a tab in one of these apps, or tells why the first one didn't.
+local function show(tab, here)
+  local why
+  for _, app in ipairs(here) do
+    local shown, refused = rex.call("client.perform", {
+      client_id = app, action = "session.select", args = tab, timeout_ms = 1500,
+    })
+    if shown then return { shown = true } end
+    why = why or refused
+  end
+  return { shown = false, why = why }
+end
+
+-- What somebody types in another terminal may open Rex's app only now. So the last tab waits ten
+-- seconds for an app that goes there. One that refuses would do so again, and one that took too
+-- long may still go.
+local last_tab
+local function show_soon(tab, tries)
+  last_tab = tab
+  local done = show(tab, apps())
+  local why = done.why or ""
+  if done.shown or why:find("code=refused", 1, true) or why:find("code=timeout", 1, true) then return done end
+  if tries > 0 then
+    rex.after(0.25, function()
+      if last_tab == tab then show_soon(tab, tries - 1) end
+    end)
+  end
+  return { shown = false }
+end
+
+function run.focus(ask)
+  local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
+  if not focused then return nil, why end
+  if not ask.show then return {} end
+  -- The pane may have moved to another tab a moment ago. The focus made its tab the active one.
+  local view = rex.call("session.view", { session_id = ask.group })
+  local tab = { session_id = ask.group, window_id = view and view.active_window_id }
+  if ask.from then return show(tab, apps(ask.from)) end
+  return show_soon(tab, 40)
+end
+
+local function process(group, block)
+  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
+end
+
+-- The text that a pane shows.
+local function shown(group, block)
+  local text = rex.call("block.method", {
+    session_id = group, block_id = block, method = "format", args = { max_bytes = 4096 },
+  })
+  return text and not text.id and text.content or nil
+end
+
+-- What runs in a pane that Vapor opened: Vapor, the shell that Rex put there after a restart, or
+-- another program.
+function run.look(ask)
+  local was, why = process(ask.group, ask.block)
+  if not was then return nil, why end
+  local child, front = was.child or {}, was.foreground or {}
+  if child.name == "vapor" then return { vapor = true } end
+  if was.last_exit and not was.child then return { ended = true } end
+  -- A Mac runs the shell of a new pane under `login`, and its name begins with a dash.
+  if front.pid ~= child.pid and (front.argv0 or ""):sub(1, 1) ~= "-" then
+    return { program = front.pid }
+  end
+  -- Most shells read each key themselves while they wait at their prompt.
+  local keys = rex.call("block.method", { session_id = ask.group, block_id = ask.block, method = "input_mode" })
+  return {
+    shell = front.pid, folder = front.cwd, text = shown(ask.group, ask.block),
+    ready = keys and keys.canonical == false or false,
+  }
+end
+
+-- Presses Control+D in a shell, if it still shows the same. A shell ends then only while nothing
+-- stands at its prompt.
+function run.leave(ask)
+  local front = (process(ask.group, ask.block) or {}).foreground
+  if front and front.pid == ask.shell and shown(ask.group, ask.block) == ask.text then
+    rex.call("block.method", {
+      session_id = ask.group, block_id = ask.block, method = "write", args = { data = "\4" },
+    })
+  end
+  return {}
+end
+
+-- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
+-- belongs to another session.
+function run.group(ask)
+  local made, why = rex.call("session.create", { label = ask.name, idempotency_key = ask.key })
+  return made and { group = made.session_id }, why
+end
+
+-- This connection owns each pane that it makes. The app sets the size of a pane only when it
+-- owns it, or when nobody does.
+local function opened(group, made)
+  rex.call("session.disown_block", { session_id = group, block_ids = made.block_ids })
+  return { group = group, block = made.block_ids[1] }
+end
+
+-- Rex keeps a pane whose program failed quickly. With the longest time that Rex takes, 49 days,
+-- every failure of a sign-in is a quick one.
+local exits = {
+  never = { on_completion = false },
+  after_success = { on_completion = true, quick_exit_threshold_ms = 4294967295 },
+  always = { on_completion = true },
+}
+
+function run.open(ask)
+  -- What the person typed gets its title later, from Vapor. Until then Rex names the tab.
+  local title = ask.title ~= "" and ask.title or nil
+  local layout = { block = {
+    flavor = "com.superlogical.terminal.shell",
+    label = title,
+    options = { cwd = ask.folder, command = ask.command, exit = exits[ask.closes] },
+  } }
+  local old = ask.instead
+  if old then
+    -- A pane makes room when its program has ended.
+    local was = process(old.group, old.block)
+    local made = was and was.last_exit and not was.child and rex.call("session.new_split", {
+      session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
+      layout = layout, focus = false, idempotency_key = ask.key,
+    })
+    if made then
+      rex.call("block.close", { session_id = old.group, block_id = old.block })
+      return opened(old.group, made)
+    end
+  end
+  local made, why = rex.call("session.new_window", {
+    session_id = ask.group, window_label = title, layout = layout, focus = false,
+    idempotency_key = ask.key,
+  })
+  if not made then return nil, why end
+  return opened(ask.group, made)
+end
+
+-- Vapor's programs start through `env`.
+local ours = { vapor = true, env = true }
+
+function run.close(ask)
+  local was, unknown = process(ask.group, ask.block)
+  if not was then return nil, unknown end
+  -- After a restart, Rex has a shell in the pane, and the person may use it.
+  if was.child and not ours[was.child.name] then return { stays = true } end
+  local closed, why = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
+  if closed and ask.tidy then
+    local view = rex.call("session.view", { session_id = ask.group })
+    if view and #(view.windows or {}) == 0 then
+      rex.call("session.destroy", { session_id = ask.group })
+    end
+  end
+  return closed and {}, why
+end
+
+-- A program that was started in a pane can register from somewhere else, such as tmux. So the
+-- pane gets the title only while the session's own process is in front.
+function run.label(ask)
+  local front = (process(ask.group, ask.block) or {}).foreground
+  if not front or front.pid ~= ask.pid then return {} end
+  local written, why = rex.call("session.set_block_label", {
+    session_id = ask.group, block_id = ask.block, label = ask.label,
+  })
+  if written and ask.tab then
+    rex.call("session.set_window_label", { session_id = ask.group, window_id = ask.tab, label = ask.label })
+  end
+  return written and { written = true }, why
+end
+
+local text = ""
+assert(rex.exec.start({ "/bin/sh", "-c", 'cat "$1"; echo; echo bye', "sh", rex.args.pipe }, {
+  stdout = function(piece)
+    text = text .. piece
+    while true do
+      local line, rest = text:match("^([^\n]*)\n(.*)$")
+      if not line then return end
+      text = rest
+      if line == "bye" then return rex.stop() end
+      local ask = rex.json.decode(line)
+      if ask then
+        local done, why = run[ask.run](ask)
+        say({ to = ask.id, done = done or nil, no = not done and (why or "no reason") or nil })
+      end
+    end
+  end,
+}))

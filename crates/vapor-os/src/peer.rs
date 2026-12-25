@@ -3,7 +3,7 @@
 
 //! Which local process is on the other end of a connection, and whose descendant it
 //! is. This is attribution among processes of the same user, not proof of who sent a
-//! request: a process can leave the tree it was started in.
+//! request: a process can leave the tree and the terminal session it was started in.
 //!
 //! - A Unix socket's peer comes from the socket itself (the caller asks its stream).
 //! - A loopback TCP client is found by the socket it holds: on Linux through
@@ -136,15 +136,41 @@ pub use windows::descends_from;
 /// line of parents cannot be read to the top.
 #[cfg(not(windows))]
 pub fn descends_from(pid: u32, ancestors: &[u32]) -> Option<bool> {
+    climb(pid, parent_pid, |at| ancestors.contains(&at))
+}
+
+/// Whether process `pid` belongs to one of these wrappers: it runs under one, or its terminal
+/// session or that of a program above it began under one. A program that outlives the one that
+/// started it stays in its terminal session. `None` when that can't be told, also when the
+/// program that began the terminal session of `pid` has ended.
+pub fn belongs_to(pid: u32, wrappers: &[u32]) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        belongs(pid, wrappers, parent_pid, session_leader)
+    }
+    #[cfg(not(unix))]
+    {
+        descends_from(pid, wrappers)
+    }
+}
+
+/// Whether `found` holds for `pid` or for a process above it, or `None` when the line of
+/// parents can't be read to the top.
+#[cfg(not(windows))]
+fn climb(
+    pid: u32,
+    parent: impl Fn(u32) -> Option<u32>,
+    found: impl Fn(u32) -> bool,
+) -> Option<bool> {
     let mut at = pid;
     for _ in 0..256 {
-        if ancestors.contains(&at) {
+        if found(at) {
             return Some(true);
         }
         if at <= 1 {
             return Some(false);
         }
-        let parent = parent_pid(at)?;
+        let parent = parent(at)?;
         if parent == at {
             return Some(false);
         }
@@ -153,28 +179,78 @@ pub fn descends_from(pid: u32, ancestors: &[u32]) -> Option<bool> {
     None
 }
 
+/// The rule of [`belongs_to`]. `leader` gives the process that began a terminal session.
+#[cfg(unix)]
+fn belongs(
+    pid: u32,
+    wrappers: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+    leader: impl Fn(u32) -> Option<u32>,
+) -> Option<bool> {
+    // Linux gives 0 for a sender in another container.
+    if pid == 0 {
+        return None;
+    }
+    let runs_under = |at| climb(at, &parent, |at| wrappers.contains(&at)) == Some(true);
+    if climb(pid, &parent, |at| {
+        wrappers.contains(&at) || leader(at).is_some_and(runs_under)
+    })? {
+        return Some(true);
+    }
+    let first = leader(pid)?;
+    (first <= 1 || parent(first).is_some()).then_some(false)
+}
+
+#[cfg(unix)]
+fn session_leader(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: getsid only looks the process up.
+    u32::try_from(unsafe { libc::getsid(pid) }).ok()
+}
+
 /// The process holding the client end of a loopback TCP connection to `server` from
 /// `client`, or `None` when it cannot be found.
 pub fn loopback_client_pid(server: SocketAddr, client: SocketAddr) -> Option<u32> {
-    if !server.ip().is_loopback() || !client.ip().is_loopback() {
-        return None;
-    }
+    loopback_clients(server, client).next()
+}
+
+/// Every process that holds the client end of this connection.
+fn loopback_clients(server: SocketAddr, client: SocketAddr) -> impl Iterator<Item = u32> {
     #[cfg(target_os = "linux")]
-    {
-        linux::client_pid(server.port(), client.port())
-    }
+    let holders = || linux::clients(server, client);
     #[cfg(target_os = "macos")]
-    {
-        macos::client_pid(server.port(), client.port())
-    }
+    let holders = || macos::clients(server, client);
     #[cfg(windows)]
-    {
-        windows::connection_owner(client, server)
-    }
+    let holders = || windows::connection_owner(client, server).into_iter();
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        None
-    }
+    let holders = std::iter::empty::<u32>;
+    let here = server.ip().is_loopback() && client.ip().is_loopback();
+    here.then(holders).into_iter().flatten()
+}
+
+/// Whether the program behind a loopback connection belongs to one of these wrappers
+/// ([`belongs_to`]). `None` when that can't be told.
+pub fn client_belongs_to(server: SocketAddr, client: SocketAddr, wrappers: &[u32]) -> Option<bool> {
+    first_known(
+        loopback_clients(server, client),
+        |pid| belongs_to(pid, wrappers),
+        |pid| owns_loopback_connection(pid, client, server),
+    )
+}
+
+/// What `belongs` says of the first of a connection's `holders`. A program that is being started
+/// has a copy of the connection for a moment. If it has let go of it by now, the next holder
+/// counts.
+fn first_known(
+    mut holders: impl Iterator<Item = u32>,
+    belongs: impl Fn(u32) -> Option<bool>,
+    holds: impl Fn(u32) -> bool,
+) -> Option<bool> {
+    let known = holders.find_map(|pid| {
+        let known = belongs(pid);
+        (known.is_some() || holds(pid)).then_some(known)
+    });
+    known.flatten()
 }
 
 /// Whether the named process owns the accepted side of this exact loopback connection.
@@ -200,9 +276,44 @@ pub fn owns_loopback_connection(pid: u32, local: SocketAddr, remote: SocketAddr)
     }
 }
 
+/// Whether the wrapper `root` or a program that belongs to it holds the end `local` of this
+/// loopback connection. Only their sockets are read, so this takes far less time than
+/// [`loopback_client_pid`], which looks through every process.
+pub fn held_under(root: u32, local: SocketAddr, remote: SocketAddr) -> bool {
+    // `root` asks most often, so it comes first.
+    if owns_loopback_connection(root, local, remote) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    let processes = linux::processes();
+    #[cfg(target_os = "macos")]
+    let processes = macos::processes();
+    #[cfg(windows)]
+    let processes = windows::connection_owner(local, remote).into_iter();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let processes = std::iter::empty();
+    let processes: Vec<u32> = processes.collect();
+    let one_holds_it = |is_its: fn(u32, &[u32]) -> Option<bool>| {
+        let mut its = processes
+            .iter()
+            .filter(|&&pid| is_its(pid, &[root]) == Some(true));
+        its.any(|&pid| owns_loopback_connection(pid, local, remote))
+    };
+    // Few programs outlive the one that started them, and it takes longer to find those.
+    one_holds_it(descends_from) || one_holds_it(belongs_to)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::{IpAddr, SocketAddr};
+
+    pub(super) fn processes() -> impl Iterator<Item = u32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+    }
 
     // Linux prints each native-endian 32-bit word in /proc/net/tcp{,6}.
     fn kernel_address(address: SocketAddr, ipv6: bool) -> Option<String> {
@@ -247,16 +358,18 @@ mod linux {
                     .then(|| fields[9])
             });
             if let Some(inode) = inode {
-                let wanted = format!("socket:[{inode}]");
-                return std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
-                    fds.flatten().any(|fd| {
-                        std::fs::read_link(fd.path())
-                            .is_ok_and(|path| path.as_os_str() == wanted.as_str())
-                    })
-                });
+                return holds(pid, &format!("socket:[{inode}]"));
             }
         }
         false
+    }
+
+    fn holds(pid: u32, socket: &str) -> bool {
+        std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+            fds.flatten().any(|fd| {
+                std::fs::read_link(fd.path()).is_ok_and(|path| path.as_os_str() == socket)
+            })
+        })
     }
 
     /// The inode of the TCP socket bound to `client_port` and connected to
@@ -284,27 +397,12 @@ mod linux {
         None
     }
 
-    pub(super) fn client_pid(server_port: u16, client_port: u16) -> Option<u32> {
-        let inode = socket_inode(server_port, client_port)?;
-        let wanted = format!("socket:[{inode}]");
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-                continue;
-            };
-            for fd in fds.flatten() {
-                if std::fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == wanted.as_str()) {
-                    return Some(pid);
-                }
-            }
-        }
-        None
+    pub(super) fn clients(server: SocketAddr, client: SocketAddr) -> impl Iterator<Item = u32> {
+        let inode = socket_inode(server.port(), client.port());
+        inode.into_iter().flat_map(|inode| {
+            let socket = format!("socket:[{inode}]");
+            processes().filter(move |pid| holds(*pid, &socket))
+        })
     }
 }
 
@@ -319,43 +417,59 @@ mod macos {
     const SOCKINFO_TCP: i32 = 2;
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
 
-    fn all_pids() -> Vec<libc::c_int> {
-        // SAFETY: a null buffer asks for the count only.
-        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if count <= 0 {
-            return Vec::new();
-        }
-        let mut pids = vec![0 as libc::c_int; count as usize + 64];
-        let bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
-        // SAFETY: the buffer holds `bytes` bytes of c_int.
-        let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        pids.truncate(got.max(0) as usize);
-        pids
+    pub(super) fn processes() -> impl Iterator<Item = u32> {
+        all_pids()
+            .into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
     }
 
-    fn socket_fds(pid: libc::c_int) -> Vec<i32> {
-        // SAFETY: a null buffer asks for the size only.
-        let size =
-            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if size <= 0 {
-            return Vec::new();
+    /// Reads one of the system's lists. `fill` copies what fits into the room it's given and says
+    /// how many entries that is. Without room, it says how much the list needs. The list can
+    /// outgrow its room in between, and then its end is missing, so this reads it again.
+    pub(super) fn whole<T: Copy>(empty: T, fill: impl Fn(&mut [T]) -> usize) -> Vec<T> {
+        loop {
+            let mut list = vec![empty; 2 * fill(&mut []) + 16];
+            let got = fill(&mut list);
+            // The table of a program's files has gaps, so its first part doesn't fill the room.
+            if got < list.len() && fill(&mut []) <= list.len() {
+                list.truncate(got);
+                return list;
+            }
         }
-        let each = std::mem::size_of::<libc::proc_fdinfo>();
-        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(size as usize / each + 16);
-        let room = (fds.capacity() * each) as libc::c_int;
-        // SAFETY: the buffer has room for `room` bytes of proc_fdinfo.
-        let wrote = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), room)
+    }
+
+    /// The address and the size of `room` as the system takes them. No room is a null pointer.
+    fn raw<T>(room: &mut [T]) -> (*mut libc::c_void, libc::c_int) {
+        let at = if room.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            room.as_mut_ptr().cast()
         };
-        if wrote <= 0 {
-            return Vec::new();
-        }
-        // SAFETY: the call filled `wrote` bytes of whole proc_fdinfo entries.
-        unsafe { fds.set_len((wrote as usize / each).min(fds.capacity())) };
-        fds.iter()
+        (at, std::mem::size_of_val(room) as libc::c_int)
+    }
+
+    fn all_pids() -> Vec<libc::c_int> {
+        whole(0, |room| {
+            let (at, bytes) = raw(room);
+            // SAFETY: the system writes at most `bytes` bytes to `at`, and nothing to null.
+            unsafe { libc::proc_listallpids(at, bytes) }.max(0) as usize
+        })
+    }
+
+    fn socket_fds(pid: libc::c_int) -> impl Iterator<Item = i32> {
+        let empty = libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        };
+        let fds = whole(empty, |room| {
+            let (at, bytes) = raw(room);
+            // SAFETY: the system writes at most `bytes` bytes to `at`, and nothing to null.
+            let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, at, bytes) };
+            got.max(0) as usize / std::mem::size_of_val(&empty)
+        });
+        fds.into_iter()
             .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
             .map(|fd| fd.proc_fd)
-            .collect()
     }
 
     fn port_at(info: &[u8], at: usize) -> u16 {
@@ -390,7 +504,7 @@ mod macos {
         const FOREIGN: usize = 296;
         const LOCAL: usize = 312;
         let mut info = [0; SOCKET_FDINFO_SIZE];
-        socket_fds(pid).into_iter().any(|fd| {
+        socket_fds(pid).any(|fd| {
             if !socket_info(pid, fd, &mut info) {
                 return false;
             }
@@ -412,26 +526,11 @@ mod macos {
         })
     }
 
-    pub(super) fn client_pid(server_port: u16, client_port: u16) -> Option<u32> {
-        let mut info = vec![0u8; SOCKET_FDINFO_SIZE];
-        for pid in all_pids() {
-            if pid <= 0 {
-                continue;
-            }
-            for fd in socket_fds(pid) {
-                if !socket_info(pid, fd, &mut info) {
-                    continue;
-                }
-                let kind = i32::from_ne_bytes(info[SOI_KIND..SOI_KIND + 4].try_into().ok()?);
-                if kind == SOCKINFO_TCP
-                    && port_at(&info, INSI_LPORT) == client_port
-                    && port_at(&info, INSI_FPORT) == server_port
-                {
-                    return u32::try_from(pid).ok();
-                }
-            }
-        }
-        None
+    pub(super) fn clients(
+        server: std::net::SocketAddr,
+        client: std::net::SocketAddr,
+    ) -> impl Iterator<Item = u32> {
+        processes().filter(move |pid| owns_connection(*pid, client, server))
     }
 }
 
@@ -449,6 +548,206 @@ mod tests {
         assert_eq!(descends_from(me, &[me]), Some(true));
         assert_eq!(descends_from(1, &[me]), Some(false));
         assert_eq!(descends_from(me, &[]), Some(false));
+        assert_eq!(belongs_to(me, &[parent]), Some(true));
+        assert_eq!(belongs_to(1, &[me]), Some(false));
+    }
+
+    #[test]
+    fn a_program_belongs_to_the_wrapper_whose_terminal_session_it_keeps() {
+        // Each process with its parent and the leader of its terminal session.
+        let table = [
+            (1, 0, 1),
+            (10, 1, 10),
+            (20, 10, 20), // the person's shell
+            (21, 20, 20),
+            (30, 10, 30), // a wrapper
+            (31, 30, 31), // its client
+            (32, 31, 32), // a shell of the client
+            (33, 32, 32),
+            (34, 1, 31), // left behind by the client
+            (35, 1, 32), // left behind by the client's shell
+            (36, 35, 36),
+            (37, 1, 99), // the leader has ended
+            (38, 99, 38),
+            (39, 1, 1),   // an app
+            (40, 20, 40), // another wrapper, in the person's shell
+            (41, 40, 41),
+        ];
+        let row = |pid| table.iter().find(|row| row.0 == pid);
+        let parent = |pid| row(pid).map(|row| row.1);
+        let leader = |pid| row(pid).map(|row| row.2);
+        let whose = |pid| belongs(pid, &[30, 40], parent, leader);
+        for pid in 30..=36 {
+            assert_eq!(whose(pid), Some(true), "{pid}");
+        }
+        assert_eq!(whose(41), Some(true));
+        for pid in [1, 10, 20, 21, 39] {
+            assert_eq!(whose(pid), Some(false), "{pid}");
+        }
+        for pid in [0, 37, 38, 50] {
+            assert_eq!(whose(pid), None, "{pid}");
+        }
+        assert_eq!(belongs(34, &[40], parent, leader), Some(false));
+    }
+
+    #[test]
+    fn a_program_left_behind_still_belongs_to_the_wrapper_of_its_client() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut client = Command::new("sh");
+        // The shell waits for the inner one, which leaves its program behind.
+        client.args(["-c", "(sleep 1000 >&- & echo $!); echo; exec cat"]);
+        client.stdin(Stdio::piped()).stdout(Stdio::piped());
+        // SAFETY: setsid is safe between fork and exec.
+        unsafe {
+            client.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut client = client.spawn().unwrap();
+        let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+        let left = lines.next().unwrap().unwrap().parse::<u32>().unwrap();
+        lines.next().unwrap().unwrap();
+
+        let me = std::process::id();
+        assert_eq!(belongs_to(left, &[me]), Some(true));
+        assert_eq!(belongs_to(left, &[client.id()]), Some(true));
+        assert_eq!(belongs_to(left, &[]), Some(false));
+        client.kill().unwrap();
+        client.wait().unwrap();
+        assert_ne!(belongs_to(left, &[]), Some(false));
+        // SAFETY: this signals the program that this test started.
+        unsafe { libc::kill(left as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_connection_is_found_in_the_family_that_holds_it() {
+        use std::process::{Command, Stdio};
+        crate::isolated_ownership_test(|| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = server.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(remote).unwrap();
+            let local = client.local_addr().unwrap();
+            let start = |stdin: Stdio| {
+                let mut program = Command::new("cat");
+                program.stdin(stdin).stdout(Stdio::null()).spawn().unwrap()
+            };
+            let mut holder = start(std::os::fd::OwnedFd::from(client).into());
+            let mut other = start(Stdio::piped());
+            assert!(held_under(std::process::id(), local, remote));
+            assert!(held_under(holder.id(), local, remote));
+            assert!(!held_under(other.id(), local, remote));
+            assert!(!held_under(holder.id(), remote, local));
+            for program in [&mut holder, &mut other] {
+                program.kill().unwrap();
+                program.wait().unwrap();
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_list_that_outgrows_its_room_is_read_again() {
+        use std::cell::Cell;
+        // A program's files stand in every tenth place of its table. Twice, the table grows
+        // after the system said how long it is.
+        let (places, reads) = (Cell::new(50), Cell::new(0));
+        let files = |room: &mut [usize]| {
+            if room.is_empty() {
+                return places.get() + 20;
+            }
+            if reads.replace(reads.get() + 1) < 2 {
+                places.set(4 * places.get());
+            }
+            let copied = (9..places.get().min(room.len())).step_by(10);
+            let entries = copied.clone().zip(room.iter_mut());
+            entries.for_each(|(place, entry)| *entry = place);
+            copied.len()
+        };
+        let all: Vec<usize> = (9..800).step_by(10).collect();
+        assert_eq!(macos::whole(0, files), all);
+        assert_eq!(reads.get(), 3);
+
+        // So many programs start that the list is full, and most have ended right after it.
+        let programs = Cell::new(1_000);
+        let list = |room: &mut [i32]| match room.len() {
+            0 => 20,
+            _ => programs.replace(30).min(room.len()),
+        };
+        assert_eq!(macos::whole(0, list).len(), 30);
+    }
+
+    #[test]
+    fn a_copy_that_is_gone_gives_way_to_the_next_holder_of_a_connection() {
+        // The person's program is 1 and one in a session is 2. Nobody can tell where 3 belongs,
+        // and 4 had a copy of the connection and has ended.
+        let belongs = |pid| match pid {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+        let known = |holders: &[u32]| {
+            let holders = holders.iter().copied();
+            first_known(holders, belongs, |pid| pid != 4)
+        };
+        assert_eq!(known(&[4, 1]), Some(false));
+        assert_eq!(known(&[4, 4, 2, 1]), Some(true));
+        assert_eq!(known(&[3, 1]), None);
+        assert_eq!(known(&[4]), None);
+        assert_eq!(known(&[]), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_sender_is_known_while_programs_start_and_end() {
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        crate::isolated_ownership_test(|| {
+            let mut wrapper = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+            let session = [wrapper.id()];
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = listener.local_addr().unwrap();
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        while !done.load(Relaxed) {
+                            // A fork that ends at once. It lives with a copy of each connection.
+                            let mut program = Command::new("cat");
+                            let fails = || Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+                            // SAFETY: the closure only makes an error from a number.
+                            unsafe { program.pre_exec(fails) };
+                            assert!(program.spawn().is_err());
+                        }
+                    });
+                }
+                scope.spawn(|| {
+                    while !done.load(Relaxed) {
+                        let sockets = (0..100).map(|_| UdpSocket::bind("127.0.0.1:0"));
+                        drop(sockets.collect::<Vec<_>>());
+                    }
+                });
+                let known = |_| -> std::io::Result<_> {
+                    let _asks = TcpStream::connect(server)?;
+                    let (_answers, client) = listener.accept()?;
+                    Ok(client_belongs_to(server, client, &session))
+                };
+                // On Linux a program comes before those that it started, so its copies are never
+                // asked, and each look reads far more.
+                let looks = if cfg!(target_os = "macos") { 200 } else { 20 };
+                let known: Vec<_> = (0..looks).map(known).collect();
+                done.store(true, Relaxed);
+                let wrong = known.iter().filter(|who| !matches!(who, Ok(Some(false))));
+                assert_eq!(wrong.count(), 0, "{known:?}");
+            });
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

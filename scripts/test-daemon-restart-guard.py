@@ -14,6 +14,8 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# HTTPServer looks up its own name, which takes 35 seconds on some Macs.
+socket.getfqdn = lambda name: name
 binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
 requests = []
 routes = {}
@@ -73,8 +75,6 @@ esac
                VAPOR_DAEMON_URL=f'http://127.0.0.1:{server.server_port}',
                MANAGED_PID=str(os.getpid()), RESTART_LOG=str(root / 'actions'))
     routes['/v1/health'] = (200, {'status': 'ok', 'version': '0.7.10'})
-    routes['/v1/tasks'] = (200, [{'id': 'synthetic', 'title': 'Fixture\x1b[31m', 'state': 'working'}])
-    routes['/v1/snapshot'] = (200, {'leases': []})
 
     def check(allow, words=(), force=False):
         (root / 'actions').unlink(missing_ok=True)
@@ -83,9 +83,7 @@ esac
         assert (root / 'actions').exists() == allow, (allow, proc.stderr)
         assert (proc.returncode == 0) == allow, (proc.returncode, proc.stderr)
         assert all(word in proc.stderr.lower() for word in words), proc.stderr
-        assert "\x1b" not in proc.stderr, proc.stderr
 
-    # spec[verify update.daemon.restart-when-idle]
     try:
         if sys.platform == 'darwin':
             plist = root / 'Library/LaunchAgents/town.vapor.vapord.plist'
@@ -103,22 +101,20 @@ esac
                 else:
                     assert len(calls) == 1 and calls[0].split()[0] == action and '-k' not in calls[0].split(), calls
             env['MANAGED_STATE'] = 'running'
-        check(False, ('1 session', 'job', 'unknown'))
-        routes['/v1/tasks'] = (200, [])
+        # A daemon from before 0.7.11 can't say whether it has jobs of its own.
         check(False, ('job', 'unknown'))
-        routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 0})
+        routes['/v2/meta'] = (200, {'liveSessions': 2})
+        check(False, ('job', 'unknown'))
+        # Sessions go on without the daemon, so they don't hold it up. This is what 0.7.85 says.
+        routes['/v2/meta'] = (200, {
+            'host': 'mac', 'features': [{'name': 'events', 'levels': []}],
+            'log': {'id': '0a' * 16, 'head': 9, 'lost': 0}, 'event_types': [], 'open_families': [],
+            'reserved_prefixes': [], 'v1_aliases': {}, 'version': '0.7.85',
+            'daemonProtocol': {'min': 1, 'max': 1}, 'updatePending': {'version': '0.8.0'},
+            'liveSessions': 2, 'runningJobs': 0})
         check(True)
-        routes['/v2/meta'] = (200, {'runningJobs': 0})
-        routes['/v1/snapshot'] = (200, {'leases': [{}, {}]})
-        check(False, ('2 session',))
-        routes['/v1/tasks'] = (403, {})
-        check(False, ('at least 2 session',))
-        routes['/v1/snapshot'] = (404, {})
-        check(False, ('session', 'unknown'))
-        routes['/v2/meta'] = (200, {'liveSessions': 0})
-        check(False, ('job', 'unknown'))
         routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 2})
-        check(False, ('2', 'landing'))
+        check(False, ('2 job',))
         check(True, ('warning',), force=True)
         routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 0})
         pid_override = root / 'actions.pid'

@@ -12,6 +12,8 @@
 //! The layouts are the clients' own, reduced to the rows a reading depends on. They are not
 //! recordings.
 
+use crate::ProviderKind;
+
 /// Claude Code with an empty composer: `ClaudeCodeState::EmptyInputBox`.
 pub const CLAUDE_IDLE: &str = "\x1b[2J\x1b[H⏺ Done.\r\n\r\n────────────────────────────────────────\r\n❯ \r\n────────────────────────────────────────\r\n  ? for shortcuts";
 
@@ -22,12 +24,42 @@ pub const CLAUDE_WORKING: &str = "\x1b[2J\x1b[H✽ Thinking… (12s · ↓ 1.2k 
 /// `ClaudeCodeState::ClientResetWait`.
 pub const CLAUDE_LIMIT_WAIT: &str = "\x1b[2J\x1b[H⏺ Done.\r\n\r\n────────────────────────────────────────\r\n❯ \r\n────────────────────────────────────────\r\n  ⚠ Usage limit reached · limit resets 10pm\r\n    Continuing automatically at 10pm · Esc to cancel";
 
+/// A resumed Claude Code conversation can end with the previous login's
+/// refusal. The same frame on the original client is a live limit.
+pub const CLAUDE_LIMIT_HISTORY: &str = concat!(
+    "\x1b[2J\x1b[H❯ Ship the patch.\r\n",
+    "  ⎿  You've hit your weekly limit · resets 3pm\r\n\r\n",
+    "────────────────────────────────────────\r\n❯ \r\n",
+    "────────────────────────────────────────\r\n  ? for shortcuts"
+);
+
 /// Claude Code asking what to do at a model's limit: `ClaudeCodeState::LimitDialog`.
 pub const CLAUDE_LIMIT_MENU: &str = "\x1b[2J\x1b[H You've hit your limit for this model.\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n   2. Wait here, then continue automatically at 10pm\r\n   3. Switch to usage credits\r\n\r\n Enter to confirm · Esc to cancel";
 
 /// Claude Code's folder question about [`FOLDER`], pointer on "No, exit":
 /// `ClaudeCodeState::FolderTrustDialog`. Accepting takes Down, then Enter.
 pub const CLAUDE_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Accessing workspace:\r\n\r\n /tmp/vapor-fixture/project\r\n\r\n Quick safety check: Is this a project you trust?\r\n\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n\r\n Enter to confirm · Esc to cancel";
+
+/// The worktree beside [`FOLDER`] that [`CLAUDE_REPOSITORY_QUESTION`] was opened from.
+pub const WORKTREE: &str = "/tmp/vapor-fixture/worktree";
+
+/// Claude Code's question about the repository at [`FOLDER`], asked in [`WORKTREE`], pointer
+/// on "No, exit": `ClaudeCodeState::FolderTrustDialog`. In a folder below the root the row
+/// "Opened from" is missing.
+pub const CLAUDE_REPOSITORY_QUESTION: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Trust this repository?\r\n\r\n /tmp/vapor-fixture/project\r\n Opened from /tmp/vapor-fixture/worktree\r\n\r\n Files here can run code without asking. Learn more\r\n\r\n ❯ No, exit\r\n   Yes, I trust this repository\r\n\r\n Enter to confirm · Esc to cancel";
+
+/// Claude Code's question about [`FOLDER`] when `--add-dir` names it and the login doesn't trust
+/// it. The pointer starts on the no. Recorded in 2.1.357, with 120 columns.
+pub const CLAUDE_ADDED_FOLDER_QUESTION: &str = concat!(
+    "\x1b[2J\x1b[H────────────────────────────────────────\r\n",
+    " Adding a new directory:\r\n\r\n /tmp/vapor-fixture/project\r\n\r\n",
+    " This session hasn't worked here before. Is this a directory you created or one you trust?\r\n",
+    " Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run\r\n",
+    " commands, and so can the git settings of its repository. Your answer holds for this session. Starting Claude Code in\r\n",
+    " this directory and trusting it there lasts, and covers its whole repository or everything below it.\r\n\r\n",
+    " Learn more: https://code.claude.com/docs/en/permissions\r\n\r\n",
+    " ❯ No, start without it\r\n   Yes, add it\r\n\r\n enter to confirm · esc to exit"
+);
 
 /// Codex with an empty editor: `CodexState::EmptyInputBox`.
 pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
@@ -103,7 +135,7 @@ pub const ANTIGRAVITY_WORKING: &str = "\x1b[2J\x1b[H⣷  Generating...\r\n──
 pub const ANTIGRAVITY_FOLDER_QUESTION: &str = "\x1b[2J\x1b[HAccessing workspace:\r\n\r\n/tmp/vapor-fixture/project\r\n\r\nDo you trust the contents of this project?\r\n\r\n> Yes, I trust this folder\r\n  No, exit\r\n\r\n  ↑/↓ Navigate · enter Confirm";
 
 /// Antigravity asking to run a command: `AntigravityState::CommandApprovalPrompt`.
-pub const ANTIGRAVITY_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[HRequesting permission for:\r\n   ls\r\n\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow in this conversation\r\n  3. Yes, and always allow for commands like 'ls'\r\n  4. No, cancel\r\n\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
+pub const ANTIGRAVITY_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[HCommand\r\n────────────────────────────────────────\r\nRequesting permission for:\r\n   ls\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow in this conversation\r\n  3. Yes, and always allow for commands like 'ls'\r\n  4. No, cancel\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
 
 /// Claude Code asking to run [`APPROVAL_COMMAND`], pointer on "Yes": read by
 /// [`crate::read_approval_request`]. Allowing it once takes Enter.
@@ -118,6 +150,44 @@ pub const CLAUDE_ACCOUNT_COPY_QUESTION: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔�
 /// [`crate::read_account_copy_question`]. Continuing takes Up, then Enter.
 pub const CLAUDE_ACCOUNT_COPY_CONFIRM: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  Copy this session to user@example.com?\r\n\r\n  Continuing this conversation in a new account shares\r\n  its history, including the files that Claude read,\r\n  with that account.\r\n\r\n    Continue\r\n  ❯ Go Back\r\n\r\n  Enter to confirm · Esc to cancel";
 
+/// `provider` asking to run a command of `lines` rows, from `rm -f build/part-01.o` on, with
+/// the pointer on the choice that allows it once. A terminal without room for all of it keeps
+/// the last rows, as the clients do.
+pub fn command_request(provider: ProviderKind, lines: usize) -> String {
+    let command = |first: &str, next: &str| {
+        let rows = (1..=lines).map(|n| {
+            let margin = if n == 1 { first } else { next };
+            format!("{margin}rm -f build/part-{n:02}.o\r\n")
+        });
+        rows.collect::<String>()
+    };
+    let rule = |c: &str| c.repeat(60) + "\r\n";
+    let dialog = match provider {
+        ProviderKind::ClaudeCode => {
+            rule("─")
+                + " Bash command\r\n Clean the parts\r\n\r\n"
+                + &rule("╌")
+                + &command(" ", " ")
+                + &rule("╌")
+                + "\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and don't ask again for rm commands\r\n   3. No\r\n\r\n Tab to amend · Esc to cancel"
+        }
+        ProviderKind::Codex => {
+            String::from(
+                "  Would you like to run the following command?\r\n\r\n  Reason: Clean the parts\r\n\r\n",
+            ) + &command("  $ ", "  ")
+                + "\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel"
+        }
+        ProviderKind::Antigravity => {
+            String::from("Command\r\n")
+                + &rule("─")
+                + "\r\nRequesting permission for:\r\n"
+                + &command("   ", "   ")
+                + "\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow for commands like 'rm'\r\n  3. No, cancel\r\n\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium"
+        }
+    };
+    format!("\x1b[2J\x1b[H{dialog}")
+}
+
 /// The account the account-copy samples are signed in to.
 pub const LOGIN: &str = "user@example.com";
 
@@ -131,8 +201,8 @@ pub const FOLDER: &str = "/tmp/vapor-fixture/project";
 mod tests {
     use super::*;
     use crate::{
-        AntigravityState, ClaudeCodeState, CodexState, FolderStep, ProviderKind,
-        ScreenClassification, VtScreen, classify, read_folder_question,
+        AntigravityState, ClaudeCodeState, CodexState, FolderStep, ScreenClassification, VtScreen,
+        classify, read_folder_question,
     };
 
     fn shown(frame: &str) -> VtScreen {
@@ -150,7 +220,7 @@ mod tests {
         screen
     }
 
-    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 14] {
+    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 16] {
         use ScreenClassification::{Antigravity, ClaudeCode, Codex};
         [
             (
@@ -170,12 +240,22 @@ mod tests {
             ),
             (
                 ProviderKind::ClaudeCode,
+                CLAUDE_LIMIT_HISTORY,
+                ClaudeCode(ClaudeCodeState::ClientResetWait),
+            ),
+            (
+                ProviderKind::ClaudeCode,
                 CLAUDE_LIMIT_MENU,
                 ClaudeCode(ClaudeCodeState::LimitDialog),
             ),
             (
                 ProviderKind::ClaudeCode,
                 CLAUDE_FOLDER_QUESTION,
+                ClaudeCode(ClaudeCodeState::FolderTrustDialog),
+            ),
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_REPOSITORY_QUESTION,
                 ClaudeCode(ClaudeCodeState::FolderTrustDialog),
             ),
             (
@@ -322,7 +402,7 @@ mod tests {
             ),
         ] {
             let question = read_folder_question(provider, &shown(frame)).expect(frame);
-            assert_eq!(question.names_only(&[FOLDER]), Some(true), "{frame}");
+            assert_eq!(question.names_only(&[FOLDER], &[]), Some(true), "{frame}");
             assert_eq!(question.next_step(), step, "{frame}");
             // No other provider's reader takes the question for its own.
             for other in [

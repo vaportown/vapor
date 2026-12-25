@@ -64,7 +64,7 @@ private def fullGroup (reset : Option Nat) : QuotaGroup :=
 private def reading (atSecs : Nat) (groups : List QuotaGroup) : AccountEntry :=
   { id := "meter", provider := .Antigravity, observedAtSecs := atSecs, groups }
 
--- spec[ref routing.explain.output] The harness and the Gemini pool have
+-- The harness and the Gemini pool have
 -- different deadlines before they have different admission answers.
 theorem witness_meter_differences :
     let gemini := fullGroup (some 4600)

@@ -1,12 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Wire types for exclusive host login slots, pool fuel horizons, and harness health telemetry.
+//! Wire types for exclusive host login slots and harness health telemetry.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-use crate::{AccountId, AccountRecord, BasisPoints, ModelTier, ProviderKind};
+use crate::{AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaWindow};
 
 /// Facet key holding exclusive-slot metadata on a harness record.
 pub const EXCLUSIVE_SLOT_FACET: &str = "vapor-exclusive-slot";
@@ -95,54 +94,6 @@ impl ExclusiveSlotMeta {
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| !e.is_empty())
     }
-}
-
-/// Strategy for distributing new sessions across healthy harnesses.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DrainStrategy {
-    /// Prefer draining one active harness before touching reserve harnesses.
-    #[default]
-    SequentialDrain,
-    /// Spread new sessions across healthy harnesses with fewest active sessions.
-    Spread,
-}
-
-/// Pool-wide fuel conservation band governing model tiers and Mission admission.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FuelPressureBand {
-    /// Pool headroom exceeds scheduled Mission demand plus interactive reserve and margin.
-    #[default]
-    Abundant,
-    /// Entering the last standing harness or nearing committed demand plus reserve.
-    Conserving,
-    /// Remaining pool fuel is at or below the interactive reserve floor.
-    ProtectedReserve,
-}
-
-/// Pool-wide fuel horizon snapshot computed across active and parked harnesses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolFuelHorizon {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderKind>,
-    pub pressure: FuelPressureBand,
-    pub active_ready_count: u32,
-    pub parked_available_count: u32,
-    pub last_standing_harness: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_replenish_at_secs: Option<u64>,
-    pub estimated_pool_remaining_microfuel: i64,
-    pub committed_mission_demand_microfuel: i64,
-    pub interactive_reserve_microfuel: i64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub effective_work_class_caps: BTreeMap<String, ModelTier>,
-    pub missions_admitted: bool,
-    pub reason: String,
 }
 
 /// Kind of per-harness reliability, responsiveness, or quota-yield observation.
@@ -238,17 +189,6 @@ pub struct HarnessHealthSummary {
 pub struct HealthComparisonReport {
     pub generated_at_secs: u64,
     pub harnesses: Vec<HarnessHealthSummary>,
-    pub pool_horizon: PoolFuelHorizon,
-}
-
-/// Request payload for `POST /v1/accounts/{id}/health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordHealthSignalRequest {
-    pub kind: HarnessHealthEventKind,
-    #[serde(default)]
-    pub value: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at_secs: Option<u64>,
 }
 
 /// Response payload for `POST /v1/accounts/{id}/activate`.
@@ -263,6 +203,16 @@ pub struct SwitchSlotResponse {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// What the limits that every model of a login shares have read, for as long as they
+/// read the same. The speed and the forecast come from these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageReading {
+    pub from_secs: u64,
+    pub to_secs: u64,
+    pub weekly: QuotaWindow,
+    pub five_hour: Option<QuotaWindow>,
 }
 
 /// Which usage window of a harness a quota history row describes.
@@ -419,4 +369,56 @@ pub struct HarnessQuotaHistory {
     /// Oldest first.
     pub marks: Vec<HarnessQuotaMark>,
     pub summaries: Vec<HarnessQuotaSummary>,
+    /// Absent on daemons that only recorded login resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_limits: Option<SessionLimitSummary>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLimitSummary {
+    pub total: u64,
+    pub went_on_without_you: u64,
+    /// Newest first, including moves that haven't had an answer yet.
+    pub exceptions: Vec<LimitException>,
+}
+
+impl SessionLimitSummary {
+    pub fn line(&self, days: u64) -> String {
+        let day = if days == 1 { "day" } else { "days" };
+        let limit = if self.total == 1 { "limit" } else { "limits" };
+        format!(
+            "Last {days} {day}: {} {limit}, {} went on without you",
+            self.total, self.went_on_without_you
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitException {
+    pub session_id: String,
+    /// The session record to open, if it is still available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub seen_at_secs: u64,
+    pub outcome: LimitOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitOutcome {
+    Pending,
+    Stood,
+    PersonSteppedIn,
+    Closed,
+}
+
+impl LimitOutcome {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Pending => "Waiting for an answer",
+            Self::Stood => "No answer in 10 min",
+            Self::PersonSteppedIn => "You stepped in",
+            Self::Closed => "Session closed",
+        }
+    }
 }

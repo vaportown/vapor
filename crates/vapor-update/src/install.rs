@@ -40,7 +40,8 @@ impl InstallMethod {
     pub fn update_hint(self) -> &'static str {
         match self {
             Self::Script => "vapor update",
-            Self::Brew => "brew upgrade vapor",
+            // The formula stopped at 0.7.7.
+            Self::Brew => "brew uninstall vapor && curl -fsSL https://vapor.town/install.sh | sh",
             Self::Npm => "npm update --global (the package that installed vapor)",
             Self::Pip => "pipx upgrade (or pip install --upgrade) the package that installed vapor",
             Self::Source => {

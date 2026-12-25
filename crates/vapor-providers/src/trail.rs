@@ -188,9 +188,6 @@ fn bundled_trail_uses_one_release() {
         .filter_map(|line| line.strip_prefix("version="))
         .collect();
     assert_eq!(versions, [version]);
-    let importer = include_str!("../../../scripts/backfill-prompt-history.py");
-    let check = format!(r#"!= b"vapor-trail {version}""#);
-    assert!(importer.lines().any(|line| line.trim() == check));
 
     let mut assets = std::collections::BTreeSet::new();
     for pin in include_str!("../../../scripts/trail-release.sha256").lines() {

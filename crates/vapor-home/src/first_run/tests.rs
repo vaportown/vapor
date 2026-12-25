@@ -1,0 +1,965 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::sample;
+use Found::{Asking, NotInstalled, SignedIn, SignedOut};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+use vapor_proto::home::{HomeRequest, Refusal};
+use vapor_proto::settings::{Quality, Row};
+
+/// Only here so that a broken part fails the test instead of hanging it.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// So wide that no words wrap, except those beside a name.
+const WIDE: Cx = Cx {
+    width: 400,
+    rows: 40,
+    focused: true,
+    now: 0,
+    utc_offset: 0,
+    pictures: false,
+    room: None,
+    tall: false,
+    tiles: false,
+    beside: None,
+};
+
+fn here(claude: Found, codex: Found, antigravity: Found) -> Here {
+    Here {
+        rex: Rex::Connected,
+        startup: Startup::Automatic,
+        login: false,
+        clients: vec![
+            (Client::Claude, claude),
+            (Client::Codex, codex),
+            (Client::Antigravity, antigravity),
+        ],
+    }
+}
+
+/// The rows with words. The highlighted one starts with `>`. The words beside a name are in one
+/// row with it, however many rows they take.
+fn rows(part: &FirstRun, home: &Home) -> Vec<String> {
+    rows_in(part, home, &WIDE)
+}
+
+fn rows_in(part: &FirstRun, home: &Home, cx: &Cx) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for line in part.lines(home, cx).iter().filter(|line| !is_blank(line)) {
+        let mark = if line.marked { "> " } else { "" };
+        let words = line.text();
+        match rows.last_mut() {
+            Some(row) if line.indent > 30 => *row = format!("{row} {words}"),
+            _ => rows.push(format!("{mark}{}", words.trim())),
+        }
+    }
+    rows
+}
+
+// [settings.first-run]
+#[test]
+fn it_shows_only_the_next_thing() {
+    let new = sample::first_run();
+    let shown = |home: &Home, here: Here| rows(&FirstRun::showing(here), home);
+
+    let found = Here {
+        startup: Startup::Install,
+        ..here(SignedIn, SignedIn, NotInstalled)
+    };
+    let list = [
+        "Add a login to start your first session.",
+        "> Add Claude Code and Codex",
+        "Claude Code  signed in  Add",
+        "Codex        signed in  Add",
+        "Antigravity  not installed  Install",
+        "Adding a login starts a small Vapor service that runs while you are logged in to this \
+         computer.",
+    ];
+    assert_eq!(shown(&new, found.clone()), list);
+    // The same before the daemon ever answered.
+    assert_eq!(shown(&Home::empty(), found.clone()), list);
+    // Words that a narrow pane would cut stay away. The button says as much.
+    let row = |width, name: &str| {
+        let cx = Cx { width, ..WIDE };
+        let rows = rows_in(&FirstRun::showing(found.clone()), &new, &cx);
+        rows.into_iter().find(|row| row.starts_with(name)).unwrap()
+    };
+    assert_eq!(row(33, "Codex"), "Codex        signed in  Add");
+    assert_eq!(row(33, "Antigravity"), "Antigravity    Install");
+    assert_eq!(row(35, "Antigravity"), list[4]);
+
+    let button = |here| shown(&new, here).swap_remove(1);
+    let all = "> Add Claude Code, Codex, and Antigravity";
+    assert_eq!(button(here(SignedIn, SignedIn, SignedIn)), all);
+    let one = here(SignedOut, SignedIn, SignedOut);
+    assert_eq!(button(one), "> Add Codex");
+    let nobody = here(NotInstalled, SignedOut, SignedOut);
+    assert_eq!(button(nobody), "> Sign in to Codex");
+    let nothing = here(NotInstalled, NotInstalled, NotInstalled);
+    assert_eq!(button(nothing), "> Claude Code  not installed  Install");
+    let asking = shown(&new, here(Asking, SignedOut, NotInstalled));
+    let looking = ["Looking for your sign-ins…", "Claude Code"];
+    assert_eq!(asking[1..3], looking);
+    assert_eq!(asking[3], "> Codex        not signed in  Sign in");
+
+    // Rex comes first, whoever noticed that it is missing.
+    let steps = |home: &Home, here| {
+        let rows = shown(home, here);
+        (rows.len(), rows.last().cloned().unwrap_or_default())
+    };
+    let without = |rex| Home { rex, ..new.clone() };
+    let get = (3, "> Get Rex".to_owned());
+    assert_eq!(steps(&without(Rex::NotInstalled), found.clone()), get);
+    let mut missing = found.clone();
+    missing.rex = Rex::NotInstalled;
+    assert_eq!(steps(&without(Rex::Connecting), missing), get);
+    // Vapor sees by itself when these are done.
+    for (rex, then) in [
+        (Rex::NotRunning, "Open Rex, and run `vapor` in it."),
+        (Rex::TooOld, "Update Rex, and open it again."),
+    ] {
+        assert_eq!(steps(&without(rex), found.clone()), (2, then.to_owned()));
+    }
+
+    // With a login, only the service can be missing.
+    let quiet = sample::quiet();
+    let install = (2, "> Install the service".to_owned());
+    assert_eq!(steps(&quiet, found.clone()), install);
+    let mut done = found;
+    done.startup = Startup::Automatic;
+    assert_eq!(steps(&quiet, done.clone()), (0, String::new()));
+    // A login that is there already, while the daemon doesn't run.
+    done.login = true;
+    assert_eq!(steps(&Home::empty(), done), (0, String::new()));
+}
+
+#[test]
+fn arrows_leave_at_the_ends_and_a_tap_presses_a_row() {
+    let home = sample::first_run();
+    let stage = Stage::new(home.clone(), here(SignedIn, SignedIn, NotInstalled));
+    let Stage { mut part, .. } = stage;
+    let mut press = |code| {
+        let did = part.key(Key::plain(code), &home, &WIDE);
+        let marked = rows(&part, &home)
+            .iter()
+            .position(|row| row.starts_with('>'));
+        (did, marked.unwrap())
+    };
+    assert_eq!(press(Code::Up), (Did::Pass, 1));
+    assert_eq!(press(Code::Char('x')), (Did::Pass, 1));
+    assert_eq!(press(Code::Down), (Did::Done, 2));
+    assert_eq!(press(Code::Right), (Did::Done, 3));
+    assert_eq!(press(Code::Down), (Did::Done, 4));
+    assert_eq!(press(Code::Down), (Did::Pass, 4));
+    assert_eq!(press(Code::Up), (Did::Done, 3));
+
+    let codex = part.lines(&home, &WIDE);
+    let codex = codex.iter().find(|line| line.key == "Codex").unwrap();
+    part.tap(codex.tap.as_ref().unwrap(), &home, &WIDE);
+    assert_eq!(stage.calls.recv_timeout(PATIENCE).unwrap(), "add Codex");
+}
+
+#[test]
+fn on_a_phone_everything_to_press_has_space_under_it() {
+    let narrow = Cx { width: 27, ..WIDE };
+    let taps = |line: &Line| {
+        let pills = line.left.iter().filter_map(|piece| match piece {
+            Piece::Text { tap, .. } => tap.as_ref(),
+            _ => None,
+        });
+        let mut taps: Vec<_> = line.tap.iter().chain(pills).cloned().collect();
+        taps.dedup();
+        taps
+    };
+    for (home, things) in [
+        // The button adds Claude Code, and so does the first row.
+        (sample::first_run(), 3),
+        // Two qualities, five switches, and the button.
+        (sample::defaults(), 8),
+        (sample::quiet(), 2),
+    ] {
+        let mut part = FirstRun::without_key(here(SignedIn, SignedOut, NotInstalled));
+        part.changed(&home, &narrow);
+        let lines = part.lines(&home, &narrow);
+        let mut to_press: Vec<_> = lines.iter().map(taps).collect();
+        for (n, line) in lines.iter().enumerate() {
+            assert!(to_press[n].len() < 2, "{line:?}");
+            // Each row of an item does the same.
+            let next = lines.get(n + 1).filter(|_| to_press[n] != to_press[n + 1]);
+            let space = next.is_none_or(is_blank);
+            assert!(to_press[n].is_empty() || space, "{line:?}");
+        }
+        to_press.retain(|taps| !taps.is_empty());
+        to_press.dedup();
+        assert_eq!(to_press.len(), things);
+    }
+}
+
+#[test]
+fn tab_goes_around_and_leaves_a_single_button_to_the_prompt() {
+    let home = sample::first_run();
+    let mut part = FirstRun::showing(here(SignedIn, SignedOut, NotInstalled));
+    let mut press = |shift| {
+        let key = Key {
+            shift,
+            ..Key::plain(Code::Tab)
+        };
+        assert_eq!(part.key(key, &home, &WIDE), Did::Done);
+        let rows = rows(&part, &home);
+        rows.iter().position(|row| row.starts_with('>')).unwrap()
+    };
+    assert_eq!([(); 5].map(|()| press(false)), [2, 3, 4, 1, 2]);
+    assert_eq!([(); 3].map(|()| press(true)), [1, 4, 3]);
+
+    let without_service = Here {
+        startup: Startup::Install,
+        ..here(SignedIn, SignedOut, NotInstalled)
+    };
+    let mut part = FirstRun::showing(without_service);
+    let did = part.key(Key::plain(Code::Tab), &sample::quiet(), &WIDE);
+    assert_eq!(did, Did::Pass);
+}
+
+/// A computer that does what a test says. Each call waits for its answer, and so does each
+/// look after the first.
+#[derive(Debug)]
+struct Fake {
+    here: Mutex<Here>,
+    calls: Mutex<Sender<String>>,
+    answers: Mutex<Receiver<Result<(), String>>>,
+    pauses: Mutex<Sender<Sender<()>>>,
+    lacks_key: AtomicBool,
+}
+
+impl Fake {
+    fn call(&self, what: String) -> Result<(), String> {
+        let _ = self.calls.lock().unwrap().send(what);
+        let answer = self.answers.lock().unwrap().recv_timeout(PATIENCE);
+        // The test may have ended.
+        answer.unwrap_or_else(|gone| Err(gone.to_string()))
+    }
+}
+
+impl Computer for Fake {
+    fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+        loop {
+            let here = self.here.lock().unwrap().clone();
+            if !report(here) {
+                return;
+            }
+            let (end, ended) = channel();
+            let _ = self.pauses.lock().unwrap().send(end);
+            // The test has no more use for this look.
+            if ended.recv().is_err() {
+                return;
+            }
+        }
+    }
+
+    fn add(&self, clients: &[Client]) -> Result<(), String> {
+        self.call(format!("add {}", names(clients)))
+    }
+
+    fn sign_in(&self, client: Client) -> Result<(), String> {
+        self.call(format!("sign in to {}", name(client)))
+    }
+
+    fn show_page(&self, program: Program) -> Result<(), String> {
+        self.call(format!("page of {program:?}"))
+    }
+
+    fn lacks_key(&self) -> bool {
+        self.lacks_key.load(SeqCst)
+    }
+
+    fn add_key(&self) -> Result<(), String> {
+        self.call("add the key".into())?;
+        self.lacks_key.store(false, SeqCst);
+        Ok(())
+    }
+}
+
+struct Stage {
+    part: FirstRun,
+    home: Home,
+    computer: Arc<Fake>,
+    calls: Receiver<String>,
+    answers: Sender<Result<(), String>>,
+    woken: Receiver<()>,
+    pauses: Receiver<Sender<()>>,
+    /// Ends the pause after the last look.
+    pause: Option<Sender<()>>,
+}
+
+impl Stage {
+    fn new(home: Home, here: Here) -> Self {
+        Self::in_rex(home, here, false)
+    }
+
+    fn in_rex(home: Home, here: Here, lacks_key: bool) -> Self {
+        let ((call, calls), (answers, answer), (wake, woken)) = (channel(), channel(), channel());
+        let (rest, pauses) = channel();
+        let computer = Arc::new(Fake {
+            here: Mutex::new(here),
+            calls: Mutex::new(call),
+            answers: Mutex::new(answer),
+            pauses: Mutex::new(rest),
+            lacks_key: lacks_key.into(),
+        });
+        let part = FirstRun::new(computer.clone(), move || {
+            let _ = wake.send(());
+        });
+        let mut stage = Self {
+            part,
+            home,
+            computer,
+            calls,
+            answers,
+            woken,
+            pauses,
+            pause: None,
+        };
+        stage.wait();
+        stage
+    }
+
+    /// Waits until a look has reported. The last one is followed by a question to Rex.
+    fn wait(&mut self) {
+        let woken = || self.woken.recv_timeout(PATIENCE).expect("nobody looked");
+        woken();
+        let ready = self.computer.here.lock().unwrap().is_ready();
+        self.pause = (!ready).then(|| self.pauses.recv_timeout(PATIENCE).unwrap());
+        if ready {
+            woken();
+        }
+    }
+
+    /// The pause is over, and nobody pressed anything.
+    fn later(&mut self) {
+        self.pause.take().unwrap().send(()).unwrap();
+        self.wait();
+    }
+
+    fn finds(&self, here: Here) {
+        *self.computer.here.lock().unwrap() = here;
+    }
+
+    fn enter(&mut self) {
+        let did = self.part.key(Key::plain(Code::Enter), &self.home, &WIDE);
+        assert_eq!(did, Did::Done);
+    }
+
+    /// Presses Enter, answers the call, and returns what was called.
+    fn does(&mut self, answer: Result<(), &str>) -> String {
+        self.enter();
+        self.answers.send(answer.map_err(str::to_owned)).unwrap();
+        self.wait();
+        self.calls.recv_timeout(PATIENCE).unwrap()
+    }
+
+    fn row(&self, at: usize) -> String {
+        rows(&self.part, &self.home).swap_remove(at)
+    }
+
+    fn last(&self) -> String {
+        rows(&self.part, &self.home).pop().unwrap()
+    }
+}
+
+#[test]
+fn a_manual_daemon_needs_no_install_and_explains_the_next_restart_once() {
+    let mut found = here(SignedIn, NotInstalled, NotInstalled);
+    found.startup = Startup::Install;
+    let mut stage = Stage::new(sample::first_run(), found.clone());
+    stage.does(Err("Start the daemon in another pane."));
+    found.startup = Startup::Manual;
+    found.login = true;
+    assert!(found.is_ready());
+    stage.finds(found);
+    assert_eq!(stage.does(Ok(())), "add Claude Code");
+    // The list of what Vapor does by itself has the page to itself.
+    stage.home = sample::defaults();
+    stage.part.changed(&stage.home, &WIDE);
+    assert_eq!(rows(&stage.part, &stage.home).last().unwrap(), KEEPS);
+    stage.home = sample::quiet();
+    stage.part.changed(&stage.home, &WIDE);
+    assert_eq!(
+        rows(&stage.part, &stage.home),
+        ["> After you restart this computer, start Vapor's daemon again."]
+    );
+    stage.part.leave();
+    stage.part.enter(From::Above, &stage.home, &WIDE);
+    assert!(rows(&stage.part, &stage.home).is_empty());
+}
+
+#[test]
+fn a_button_says_that_it_works_and_then_what_came_of_it() {
+    let found = here(SignedIn, NotInstalled, NotInstalled);
+    let mut stage = Stage::new(sample::first_run(), found.clone());
+    assert_eq!(stage.row(1), "> Add Claude Code");
+    stage.enter();
+    assert_eq!(stage.row(1), "> Adding Claude Code…");
+    // A second press does nothing while the first one works.
+    stage.enter();
+    let failed = Err("The service didn't start.".to_owned());
+    stage.answers.send(failed).unwrap();
+    stage.wait();
+    assert_eq!(stage.row(1), "> Add Claude Code");
+    assert_eq!(stage.last(), "The service didn't start.");
+
+    stage.finds(Here {
+        login: true,
+        ..found
+    });
+    stage.does(Ok(()));
+    // The login is there, so the list is gone before the daemon says anything.
+    assert!(rows(&stage.part, &stage.home).is_empty());
+    assert_eq!(stage.calls.try_iter().count(), 1, "one call for each try");
+}
+
+#[test]
+fn signing_in_and_installing_say_what_to_do_next() {
+    let nothing = here(NotInstalled, NotInstalled, NotInstalled);
+    let mut stage = Stage::new(sample::first_run(), nothing);
+    assert_eq!(stage.does(Ok(())), "page of Client(Claude)");
+    let next = "Install Claude Code as its page says, then come back here.";
+    assert_eq!(stage.last(), next);
+
+    stage.finds(here(SignedOut, NotInstalled, NotInstalled));
+    stage.later();
+    assert_eq!(stage.row(1), "> Sign in to Claude Code");
+    assert_eq!(stage.does(Ok(())), "sign in to Claude Code");
+    let next = "Sign in to Claude Code in the pane that opened.";
+    assert_eq!(stage.last(), next);
+    // The client is slow to answer. It is what it was before.
+    stage.finds(here(Asking, NotInstalled, NotInstalled));
+    stage.part.enter(From::Above, &stage.home, &WIDE);
+    stage.wait();
+    assert_eq!(stage.row(1), "> Sign in to Claude Code");
+    assert_eq!(stage.last(), next);
+
+    // The daemon has the login, and the next question is about something else.
+    let home = sample::defaults();
+    stage.part.changed(&home, &WIDE);
+    assert_eq!(rows(&stage.part, &home).last().unwrap(), KEEPS);
+}
+
+#[test]
+fn the_list_follows_what_the_person_does_elsewhere() {
+    let nothing = here(NotInstalled, NotInstalled, NotInstalled);
+    let mut stage = Stage::new(sample::first_run(), nothing);
+    stage.part.key(Key::plain(Code::Down), &stage.home, &WIDE);
+    let failed = "Open https://example.com in your browser.";
+    assert_eq!(stage.does(Err(failed)), "page of Client(Codex)");
+    // The words stay for as long as they are true.
+    stage.later();
+    assert_eq!(stage.last(), failed);
+
+    // A button comes above the highlighted row, and the row keeps the highlight.
+    stage.finds(here(NotInstalled, SignedOut, NotInstalled));
+    stage.later();
+    let list = [
+        "Add a login to start your first session.",
+        "Sign in to Codex",
+        "Claude Code  not installed  Install",
+        "> Codex        not signed in  Sign in",
+        "Antigravity  not installed  Install",
+    ];
+    assert_eq!(rows(&stage.part, &stage.home), list);
+    stage.finds(here(NotInstalled, SignedIn, NotInstalled));
+    stage.later();
+    assert_eq!(stage.row(3), "> Codex        signed in  Add");
+}
+
+#[test]
+fn it_looks_again_when_the_last_login_is_gone() {
+    let with_login = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let mut stage = Stage::new(sample::quiet(), with_login);
+    stage.part.changed(&stage.home, &WIDE);
+    stage.finds(here(SignedOut, NotInstalled, NotInstalled));
+    stage.home = sample::first_run();
+    stage.part.changed(&stage.home, &WIDE);
+    stage.wait();
+    assert_eq!(stage.row(1), "> Sign in to Claude Code");
+}
+
+#[test]
+fn rex_gets_a_key_after_a_yes_and_a_no_is_kept() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let mut stage = Stage::in_rex(sample::defaults(), ready.clone(), true);
+    stage.part.changed(&stage.home, &WIDE);
+    // One question after the other, and none before the daemon says what is set up.
+    assert_eq!(stage.last(), KEEPS);
+    assert!(rows(&stage.part, &Home::empty()).is_empty());
+    stage.home = sample::quiet();
+    stage.part.changed(&stage.home, &WIDE);
+    assert!(stage.row(0).contains("Cmd+J") && stage.row(1).contains("Option+Cmd+["));
+    assert_eq!(stage.last(), "> Add the key    No");
+
+    let failed = "Rex refused: the file has an error.";
+    assert_eq!(stage.does(Err(failed)), "add the key");
+    assert_eq!(stage.last(), failed);
+    stage.enter();
+    assert_eq!(stage.last(), "> Adding the key…    No");
+    stage.answers.send(Ok(())).unwrap();
+    stage.wait();
+    assert_eq!(stage.calls.recv_timeout(PATIENCE).unwrap(), "add the key");
+    assert_eq!(rows(&stage.part, &stage.home), ["> Cmd+J opens Vapor."]);
+    assert_eq!(stage.part.save(), serde_json::Value::Null);
+    stage.part.leave();
+    assert!(rows(&stage.part, &stage.home).is_empty());
+    let already_set = Stage::in_rex(sample::quiet(), ready.clone(), false);
+    assert!(rows(&already_set.part, &already_set.home).is_empty());
+
+    let home = sample::quiet();
+    let mut part = FirstRun::without_key(ready.clone());
+    assert_eq!(part.save(), serde_json::Value::Null);
+    for code in [Code::Right, Code::Enter] {
+        assert_eq!(part.key(Key::plain(code), &home, &WIDE), Did::Done);
+    }
+    assert!(rows(&part, &home).is_empty());
+    let mut next = FirstRun::without_key(ready);
+    assert_eq!(rows(&next, &home).len(), 3);
+    next.restore(part.save());
+    assert!(rows(&next, &home).is_empty());
+}
+
+#[test]
+fn second_look_the_words_about_lines_to_remove_by_hand_stay_on_the_screen() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let mut stage = Stage::in_rex(sample::quiet(), ready, true);
+    // The lines stayed in the file, so the computer finds a key there.
+    stage.computer.lacks_key.store(false, SeqCst);
+    let why = "Rex refused: line 1. In init.lua, remove only Vapor's lines.";
+    assert_eq!(stage.does(Err(why)), "add the key");
+    let shown = rows(&stage.part, &stage.home);
+    assert!(shown.iter().any(|row| row.contains(why)), "{shown:?}");
+    for width in [40, 60, 80] {
+        let lines = stage.part.lines(&stage.home, &Cx { width, ..WIDE });
+        let words = lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+        assert_eq!(words, why);
+    }
+    stage.part.leave();
+    assert!(rows(&stage.part, &stage.home).is_empty());
+}
+
+/// The last row of the list, with the highlight.
+const KEEPS: &str = "> Keep these";
+
+/// Somebody who has a login and nothing else to do.
+fn asked(home: &Home) -> FirstRun {
+    let here = Here {
+        login: true,
+        ..here(SignedIn, SignedIn, SignedIn)
+    };
+    let mut part = FirstRun::showing(here);
+    part.changed(home, &WIDE);
+    part
+}
+
+fn press(part: &mut FirstRun, home: &Home, codes: &[Code]) -> Did {
+    let mut did = Did::Done;
+    for code in codes {
+        did = part.key(Key::plain(*code), home, &WIDE);
+    }
+    did
+}
+
+/// What the last row of the screen says.
+fn foot(part: &FirstRun, home: &Home, width: u16) -> String {
+    let foot = part.foot(home, &Cx { width, ..WIDE });
+    crate::settings::tests::foot(foot, width)
+}
+
+/// The names in the list. In this pane, the sentences stand in rows of their own.
+fn listed(part: &FirstRun, home: &Home) -> Vec<String> {
+    crate::settings::tests::listed(&part.lines(home, &Cx { width: 60, ..WIDE }))
+}
+
+fn row(home: &mut Home, setting: Setting) -> &mut Row {
+    let mut rows = home.settings.rows.iter_mut();
+    rows.find(|row| row.setting == setting).unwrap()
+}
+
+/// Keeps the list with these off, and with this quality if the person chose one.
+fn keeps(quality: Option<Quality>, off: &[Setting]) -> Did {
+    let to = Setting::FIRST_RUN.map(|setting| {
+        let on = !off.contains(&setting);
+        if on && setting == Setting::SummarizeSessions {
+            (Setting::SummarizeWithClaudeCodexAntigravity, true)
+        } else {
+            (setting, on)
+        }
+    });
+    Did::And(Then::Ask(HomeRequest::Set {
+        to: to.into(),
+        quality,
+        confirm: true,
+    }))
+}
+
+// [settings.first-run]
+#[test]
+fn the_list_says_everything_and_one_enter_keeps_it() {
+    let home = sample::defaults();
+    let mut part = asked(&home);
+    assert!(part.open());
+    let row = |setting: Setting| {
+        let says = match setting {
+            Setting::ClaimResets => "Free ones only, never paid ones.",
+            Setting::ApprovePermissions => setting.says(),
+            Setting::ContinueTurns => "After errors, limits, or missed work.",
+            Setting::SwitchLogins => "The conversation can go to any client.",
+            _ => Setting::SummarizeWithClaudeCodexAntigravity.says(),
+        };
+        format!("[✓] {:<31}{says}", setting.label())
+    };
+    let mut all = vec![
+        "Model quality for new sessions     Best uses up your limits sooner.".to_owned(),
+        "(•) Best                           Opus and Astra max, Neon xhigh.".to_owned(),
+        "( ) Balanced                       Opus, Astra, and Neon at medium.".to_owned(),
+        "Vapor does these without asking.".to_owned(),
+    ];
+    all.extend(Setting::FIRST_RUN.map(row));
+    all.push(KEEPS.to_owned());
+    assert_eq!(rows(&part, &home), all);
+    // The name of the page and its keys stand above and below that.
+    let heading = |width| {
+        let head = part.head(&home, &Cx { width, ..WIDE }).unwrap();
+        let words = Foot {
+            left: vec![Token::new(Tone::Name, head.name)],
+            right: head.right,
+        };
+        crate::settings::tests::foot(words, width)
+    };
+    assert_eq!(heading(76), "Vapor defaults  Esc later");
+    assert_eq!(heading(37), "Vapor defaults  Esc later");
+    for (width, says) in [
+        (
+            76,
+            "Change them here, or later in Settings.  Enter keep these",
+        ),
+        (50, "Change them here, or later in Settings.  ↵ keep"),
+        (37, "Change them later in Settings.  ↵ keep"),
+        (27, "↵"),
+    ] {
+        assert_eq!(foot(&part, &home, width), says);
+    }
+    // Nobody chose the quality, so a default that the person saved goes on.
+    let keep = keeps(None, &[]);
+    assert_eq!(press(&mut part, &home, &[Code::Enter]), keep);
+
+    // Nothing changes while the daemon saves it, and nothing moves.
+    let codes = [Code::Enter, Code::Up, Code::Enter, Code::Down];
+    assert_eq!(press(&mut part, &home, &codes), Did::Done);
+    *all.last_mut().unwrap() = "> Saving…".to_owned();
+    assert_eq!(rows(&part, &home), all);
+    // Its answer comes before its state, which can still be about something else.
+    part.reply(HomeReply::Done, &home, &WIDE);
+    part.changed(&home, &WIDE);
+    assert!(!part.open() && rows(&part, &home).is_empty());
+    let home = sample::quiet();
+    part.changed(&home, &WIDE);
+    assert!(!part.open() && rows(&part, &home).is_empty());
+}
+
+// [settings.first-run]
+#[test]
+fn the_list_comes_after_the_login_and_before_the_key() {
+    let mut rex = sample::defaults();
+    rex.rex = Rex::NotInstalled;
+    let install = Here {
+        startup: Startup::Install,
+        ..here(SignedIn, SignedIn, SignedIn)
+    };
+    let here = here(SignedIn, SignedIn, SignedIn);
+    let defaults = sample::defaults();
+    for (home, here, last) in [
+        (&rex, &here, "> Get Rex"),
+        (&sample::first_run(), &here, "Antigravity  signed in  Add"),
+        (&defaults, &install, "> Install the service"),
+        (&defaults, &here, KEEPS),
+        (&sample::quiet(), &here, "> Add the key    No"),
+    ] {
+        let mut part = FirstRun::without_key(here.clone());
+        part.changed(home, &WIDE);
+        assert_eq!(rows(&part, home).last().unwrap(), last);
+        assert_eq!(part.open(), last == KEEPS);
+    }
+    // Nobody is asked because of what an earlier screen has saved, or by an earlier daemon.
+    let part = FirstRun::showing(here.clone());
+    assert!(rows(&part, &defaults).is_empty() && !part.open());
+    let mut earlier = defaults.clone();
+    earlier.settings.rows.clear();
+    assert!(rows(&asked(&earlier), &earlier).is_empty());
+}
+
+// [settings.first-run]
+#[test]
+fn a_choice_waits_for_the_button() {
+    let home = sample::defaults();
+    let mut part = asked(&home);
+    // Space, Enter, and a tap turn a switch. The arrows leave it alone.
+    let codes = [Code::Up, Code::Char(' '), Code::Left, Code::Right];
+    assert_eq!(press(&mut part, &home, &codes), Did::Done);
+    assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
+    // Enter is for that switch, and the last row of the screen says what it does there.
+    let says = "Titles and chapters, covered by your plans.  Enter turn on";
+    assert_eq!(foot(&part, &home, 76), says);
+    let codes = [Code::Up, Code::Enter, Code::Up, Code::Enter, Code::Enter];
+    assert_eq!(press(&mut part, &home, &codes), Did::Done);
+    let tap = Tap(Setting::ClaimResets.name().into());
+    assert_eq!(part.tap(&tap, &home, &WIDE), Did::Done);
+    let all = [
+        "(•) Best",
+        "( ) Balanced",
+        "> [ ] Claim usage resets",
+        "[✓] Approve routine permissions",
+        "[✓] Continue incomplete turns",
+        "[ ] Switch logins at usage limits",
+        "[ ] Summarize sessions",
+    ];
+    assert_eq!(listed(&part, &home), all);
+
+    // One of the qualities is always chosen. Another press on it changes nothing.
+    let qualities = |part: &FirstRun| listed(part, &home)[..2].to_vec();
+    press(&mut part, &home, &[Code::Up]);
+    assert_eq!(qualities(&part), ["(•) Best", "> ( ) Balanced"]);
+    let says = "The models think less. Limits last longer.";
+    assert_eq!(foot(&part, &home, 50), format!("{says}  ↵ choose"));
+    for code in [Code::Enter, Code::Enter, Code::Char(' '), Code::Left] {
+        assert_eq!(press(&mut part, &home, &[code]), Did::Done);
+        assert_eq!(qualities(&part), ["( ) Best", "> (•) Balanced"]);
+        assert_eq!(foot(&part, &home, 50), says);
+    }
+    for (tap, then) in [
+        ("best", ["> (•) Best", "( ) Balanced"]),
+        ("best", ["> (•) Best", "( ) Balanced"]),
+        ("balanced", ["( ) Best", "> (•) Balanced"]),
+    ] {
+        assert_eq!(part.tap(&Tap(tap.into()), &home, &WIDE), Did::Done);
+        assert_eq!(qualities(&part), then);
+    }
+
+    // Space never keeps the list, and the button sends all of it.
+    let off = [
+        Setting::ClaimResets,
+        Setting::SwitchLogins,
+        Setting::SummarizeSessions,
+    ];
+    let codes = [Code::End, Code::Char(' '), Code::Left, Code::Right];
+    assert_eq!(press(&mut part, &home, &codes), Did::Done);
+    assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
+    let tap = Tap("Keep".into());
+    let did = part.tap(&tap, &home, &WIDE);
+    assert_eq!(did, keeps(Some(Quality::Balanced), &off));
+}
+
+// [settings.first-run]
+#[test]
+fn a_list_that_nobody_could_save_stays_as_it_is() {
+    let home = sample::defaults();
+    let mut part = asked(&home);
+    press(&mut part, &home, &[Code::Up, Code::Enter, Code::Down]);
+    let keep = keeps(None, &[Setting::SummarizeSessions]);
+    let say = "Vapor couldn't write the settings.".to_owned();
+    // The person can press the button again, however many times that fails.
+    for _ in 0..2 {
+        assert_eq!(press(&mut part, &home, &[Code::Enter]), keep);
+        let refused = HomeReply::Refused {
+            why: Refusal::Failed,
+            say: say.clone(),
+        };
+        let did = part.reply(refused, &home, &WIDE);
+        assert_eq!(did, Did::And(Then::Say(say.clone())));
+        assert!(part.open());
+        assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
+        assert_eq!(listed(&part, &home)[6], "[ ] Summarize sessions");
+    }
+}
+
+// [settings.first-run]
+#[test]
+fn the_list_keeps_its_highlight_until_somebody_goes_on_without_it() {
+    let home = sample::defaults();
+    let mut part = asked(&home);
+    // An arrow too many doesn't leave it, and a letter does.
+    assert_eq!(press(&mut part, &home, &[Code::Down]), Did::Done);
+    assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
+    assert_eq!(press(&mut part, &home, &[Code::Up; 9]), Did::Done);
+    assert_eq!(listed(&part, &home)[0], "> (•) Best");
+    let tabs = [Code::Tab, Code::Tab, Code::Tab, Code::Enter];
+    press(&mut part, &home, &tabs);
+    assert_eq!(press(&mut part, &home, &[Code::Home]), Did::Done);
+    assert_eq!(listed(&part, &home)[0], "> (•) Best");
+    for code in [Code::Char('x'), Code::Esc] {
+        assert_eq!(press(&mut part, &home, &[code]), Did::Pass);
+    }
+
+    // Then it waits as one row, with what was chosen in it.
+    part.leave();
+    assert!(!part.open());
+    let review = "> Review Vapor defaults…";
+    part.enter(From::Above, &home, &WIDE);
+    assert_eq!(rows(&part, &home), [review]);
+    assert_eq!(part.head(&home, &WIDE), None);
+    assert_eq!(foot(&part, &home, 76), "Enter open");
+    part.changed(&home, &WIDE);
+    assert_eq!(rows(&part, &home), [review]);
+    press(&mut part, &home, &[Code::Enter]);
+    assert!(part.open());
+    assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
+    assert_eq!(listed(&part, &home)[3], "[ ] Approve routine permissions");
+    // The word in its heading leads to the prompt, as Esc does.
+    let closed = part.tap(&Tap("close".into()), &home, &WIDE);
+    assert_eq!(closed, Did::And(Then::Focus(Which::Prompt)));
+
+    // Whoever leaves an earlier step hasn't seen the list.
+    let mut part = FirstRun::showing(here(SignedIn, SignedIn, SignedIn));
+    part.changed(&sample::first_run(), &WIDE);
+    part.leave();
+    part.changed(&home, &WIDE);
+    assert!(part.open());
+}
+
+#[test]
+fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
+    let mut home = sample::defaults();
+    // Vapor 0.7.85 had a no for summaries, and it stays a no.
+    row(&mut home, Setting::SummarizeSessions).on = false;
+    let no = [Setting::SummarizeSessions];
+    let did = press(&mut asked(&home), &home, &[Code::Enter]);
+    assert_eq!(did, keeps(None, &no));
+
+    // The person turns one off, and then the daemon changes the rows under them.
+    let mut part = asked(&home);
+    let claim = [Code::Home, Code::Down, Code::Down, Code::Enter];
+    press(&mut part, &home, &claim);
+    row(&mut home, Setting::ApprovePermissions).on = false;
+    let why = "Vapor's service turns this off.";
+    let fixed = row(&mut home, Setting::ContinueTurns);
+    (fixed.on, fixed.fixed) = (false, Some(why.into()));
+    part.changed(&home, &WIDE);
+    let mut all = [
+        "(•) Best",
+        "( ) Balanced",
+        "> [ ] Claim usage resets",
+        "[ ] Approve routine permissions",
+        "[ ] Continue incomplete turns",
+        "[✓] Switch logins at usage limits",
+        "[ ] Summarize sessions",
+    ];
+    assert_eq!(listed(&part, &home), all);
+    // Nobody can change that one, and the daemon would refuse the whole list because of it.
+    press(&mut part, &home, &[Code::Down, Code::Down, Code::Enter]);
+    (all[2], all[4]) = ("[ ] Claim usage resets", "> [ ] Continue incomplete turns");
+    assert_eq!(listed(&part, &home), all);
+    assert!(rows(&part, &home)[6].ends_with(why));
+    assert_eq!(foot(&part, &home, 76), "You can't change this here.");
+    let to = |did| match did {
+        Did::And(Then::Ask(HomeRequest::Set { to, .. })) => Vec::from_iter(to),
+        other => panic!("{other:?}"),
+    };
+    let sent = [
+        (Setting::ClaimResets, false),
+        (Setting::ApprovePermissions, false),
+        (Setting::SwitchLogins, true),
+        (Setting::SummarizeSessions, false),
+    ];
+    let mut other = asked(&home);
+    press(&mut other, &home, &claim);
+    assert_eq!(
+        to(press(&mut other, &home, &[Code::End, Code::Enter])),
+        sent
+    );
+
+    // One that goes away leaves the highlight to the button.
+    let rows_left = &mut home.settings.rows;
+    rows_left.retain(|row| row.setting != Setting::ContinueTurns);
+    part.changed(&home, &WIDE);
+    assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
+    assert_eq!(to(press(&mut part, &home, &[Code::Enter])), sent);
+
+    // Somebody kept the list on another screen. What was chosen here is gone with it.
+    home.settings.confirmed = true;
+    part.changed(&home, &WIDE);
+    assert!(!part.open() && rows(&part, &home).is_empty());
+    home.settings.confirmed = false;
+    row(&mut home, Setting::ClaimResets).on = true;
+    part.changed(&home, &WIDE);
+    assert_eq!(listed(&part, &home)[2], "[✓] Claim usage resets");
+}
+
+// [settings.first-run]
+#[test]
+fn the_whole_list_shows_at_once_from_54_by_24_on() {
+    let home = sample::defaults();
+    let part = asked(&home);
+    let shown = |width, rows| {
+        let cx = Cx {
+            width,
+            rows,
+            ..WIDE
+        };
+        part.lines(&home, &cx).len()
+    };
+    // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it. In the narrower one there is
+    // none for the space above the button.
+    assert_eq!(shown(50, 19), 19);
+    assert_eq!(shown(76, 19), 14);
+    // With more rows it has that, and at last space between the switches. In a lower pane it
+    // scrolls, and no sentence goes away.
+    assert_eq!(shown(50, 20), 20);
+    assert_eq!(shown(50, 24), 20);
+    assert_eq!(shown(50, 25), 25);
+    assert_eq!(shown(50, 5), 20);
+}
+
+// [settings.first-run] [screen.guard]
+#[test]
+fn the_button_counts_with_the_price_and_an_item_without_it() {
+    let home = sample::defaults();
+    let part = asked(&home);
+    for width in [27, 37, 40, 60, 75, 80, 100] {
+        let lines = part.lines(&home, &Cx { width, ..WIDE });
+        let button = lines.iter().position(|line| line.marked).unwrap();
+        let key = &lines[button].key;
+        let rows = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.key == *key);
+        let (at, rows): (Vec<_>, Vec<_>) = rows.unzip();
+        // They follow each other, so the loop sees one item.
+        assert!(at.windows(2).all(|pair| pair[0] + 1 == pair[1]));
+        assert_eq!(at.last(), Some(&button));
+        let (asks, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|line| line.asks);
+        let words: Vec<_> = asks.iter().map(|line| line.text()).collect();
+        let words = words.join(" ");
+        let words: Vec<_> = words.split_whitespace().collect();
+        let words = words.join(" ");
+        let mut price = "] Summarize sessions Session text goes to Claude, Codex, or Antigravity, \
+                         at most 20 cents a day."
+            .to_owned();
+        if width < 48 {
+            // On a phone the last row of the screen has no room for this.
+            price += " Titles and chapters, covered by your plans.";
+        }
+        assert!(words.ends_with(&price), "{words}");
+        // A tap on the item doesn't wait for the button, which can be out of view.
+        let button = others.last().unwrap();
+        assert_eq!(button.text().trim(), "Keep these");
+        assert!(others.iter().all(|line| is_blank(line) || line == button));
+    }
+}

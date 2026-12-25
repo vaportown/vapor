@@ -199,7 +199,7 @@ def daemon(binary, home, version):
     sock_path = home / "api.sock"
     with launch(binary, [
         "--socket", str(sock_path), "--state", str(home / "pool.json"),
-        "--plugins-dir", str(home / "plugins"), "--probe-interval-secs", "0",
+        "--probe-interval-secs", "0",
     ], home) as (child, log):
         deadline = child.start + DEADLINE_SECONDS
         with health_deadline(deadline), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -281,7 +281,6 @@ def exercise(package, root, label, expected_version=None):
     for index in range(SAMPLES):
         home = root / f"h{index}"
         home.mkdir()
-        (home / "plugins").mkdir()
         version_text, elapsed, rss = command(binaries["vapor"], home, "--version")
         match = re.fullmatch(r"vapor (\d+\.\d+\.\d+)", version_text)
         if not match or (expected_version and expected_version != match[1]):
@@ -289,7 +288,7 @@ def exercise(package, root, label, expected_version=None):
         version = match[1]
         rows["version"].append((elapsed, rss))
         help_text, elapsed, rss = command(binaries["vapor"], home, "--help")
-        if not help_text.startswith(f"vapor {version} ") or "vapor tui" not in help_text:
+        if not help_text.startswith(f"vapor {version} ") or "vapor guide" not in help_text:
             raise RuntimeError("vapor --help did not open the CLI")
         rows["help"].append((elapsed, rss))
         rows["health"].append(daemon(binaries["vapord"], home, version))

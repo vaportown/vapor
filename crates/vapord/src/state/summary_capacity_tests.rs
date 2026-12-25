@@ -91,20 +91,18 @@ async fn fixture(dir: &Path, persist: bool) -> (DaemonState, AccountRecord, Leas
     (state, account, lease)
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom] spec[verify helper.leased+2]
 #[tokio::test]
 async fn automatic_summary_can_share_only_a_verified_idle_login() {
     let dir = tempfile::tempdir().unwrap();
     let (state, account, lease) = fixture(dir.path(), false).await;
     let id = &account.id;
-    let automatic = |own| state.helper_capacity_binding(id, own, true);
+    let automatic = |own| state.helper_capacity_binding(id, own);
     assert!(automatic(None).await.is_none(), "no live wrapper");
     crate::session_approval::register_test_wrapper(&state, &lease.session_id);
     test_prompt(&state, &lease, 1, true).await;
     let idle = automatic(None)
         .await
         .expect("a finished turn can use its idle login");
-    assert!(state.mission_capacity_binding(id, None).await.is_none());
     let helper = acquire(&state, "summary").await;
     assert!(automatic(None).await.is_none(), "a second helper must wait");
     assert!(automatic(Some(helper.token)).await.as_ref() == Some(&idle));
@@ -129,7 +127,6 @@ async fn automatic_summary_can_share_only_a_verified_idle_login() {
     assert!(automatic(None).await.is_none(), "unverified listener");
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     let dir = tempfile::tempdir().unwrap();
@@ -140,12 +137,13 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     test_prompt(&state, &lease, 1, true).await;
     assert!(
         state
-            .helper_capacity_binding(&account.id, None, true)
+            .helper_capacity_binding(&account.id, None)
             .await
             .is_some()
     );
     state.persist_tasks().await.unwrap();
-    assert!(state.renew_lease(lease.token, 120).await.unwrap());
+    let renewal = state.renew_lease(lease.token, 120).await.unwrap();
+    assert_eq!(renewal, vapor_core::Renewal::Kept);
     state.persist().await.unwrap();
     drop(state);
     assert!(
@@ -158,7 +156,7 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
             .unwrap()
     };
     let restored = reload();
-    let available = || restored.helper_capacity_binding(&account.id, None, true);
+    let available = || restored.helper_capacity_binding(&account.id, None);
     assert!(available().await.is_none(), "no fresh reading");
     meter(&restored, &account, "initial-payer").await;
     assert!(available().await.is_none(), "no local wrapper heartbeat");
@@ -193,25 +191,24 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
     meter(&again, &account, "different").await;
     assert!(
         again
-            .helper_capacity_binding(&account.id, None, true)
+            .helper_capacity_binding(&account.id, None)
             .await
             .is_none()
     );
     meter(&again, &account, "initial-payer").await;
     assert!(
         again
-            .helper_capacity_binding(&account.id, None, true)
+            .helper_capacity_binding(&account.id, None)
             .await
             .is_some()
     );
 }
 
-// spec[verify helper.headroom] spec[verify summary.turn.automatic]
 #[tokio::test]
 async fn the_last_holder_to_go_idle_allows_the_summary_and_changes_the_forecast_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let (state, account, first) = fixture(dir.path(), false).await;
-    let capacity = || state.helper_capacity_binding(&account.id, None, true);
+    let capacity = || state.helper_capacity_binding(&account.id, None);
     crate::session_approval::register_test_wrapper(&state, &first.session_id);
     test_prompt(&state, &first, 1, true).await;
     let one = capacity().await.unwrap();
@@ -251,14 +248,13 @@ async fn the_last_holder_to_go_idle_allows_the_summary_and_changes_the_forecast_
     meter(&state, &alias, "initial-payer").await;
     assert!(
         state
-            .helper_capacity_binding(&alias.id, None, true)
+            .helper_capacity_binding(&alias.id, None)
             .await
             .is_none(),
         "an idle subscription cannot be shared through another name"
     );
 }
 
-// spec[verify helper.headroom]
 #[tokio::test]
 async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,7 +288,6 @@ async fn missing_or_invalid_login_evidence_does_not_make_an_open_lease_available
     assert!(!local.same_summary_owner(&changed, &binding));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn missing_attention_is_not_an_explicit_idle_prompt() {
     let dir = tempfile::tempdir().unwrap();
@@ -301,21 +296,20 @@ async fn missing_attention_is_not_an_explicit_idle_prompt() {
     test_prompt(&state, &lease, 1, true).await;
     assert!(
         state
-            .helper_capacity_binding(&account.id, None, true)
+            .helper_capacity_binding(&account.id, None)
             .await
             .is_some()
     );
     report(&state, &lease, SessionActivity::NeedsYou);
     assert!(
         state
-            .helper_capacity_binding(&account.id, None, true)
+            .helper_capacity_binding(&account.id, None)
             .await
             .is_none(),
         "the task list hides a missing reason, but the summary cannot assume idle"
     );
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test]
 async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
     let dir = tempfile::tempdir().unwrap();
@@ -324,7 +318,7 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
     test_prompt(&state, &lease, 1, true).await;
     let helper = acquire(&state, "summary").await;
     let expected = state
-        .helper_capacity_binding(&account.id, Some(helper.token), true)
+        .helper_capacity_binding(&account.id, Some(helper.token))
         .await
         .unwrap();
     let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
@@ -365,7 +359,6 @@ async fn a_turn_starting_during_consent_cannot_reserve_fuel() {
     assert_eq!(result, Err("capacity"));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
     let dir = tempfile::tempdir().unwrap();
@@ -374,7 +367,7 @@ async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
     test_prompt(&state, &lease, 1, true).await;
     let helper = acquire(&state, "summary").await;
     let expected = state
-        .helper_capacity_binding(&account.id, Some(helper.token), true)
+        .helper_capacity_binding(&account.id, Some(helper.token))
         .await
         .unwrap();
     let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
@@ -407,7 +400,6 @@ async fn a_new_lease_during_the_final_prompt_check_defers_the_reservation() {
     assert_eq!(admitted, Ok("reserved"));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn idle_status_can_arrive_before_the_empty_prompt_report() {
     let dir = tempfile::tempdir().unwrap();
@@ -415,7 +407,7 @@ async fn idle_status_can_arrive_before_the_empty_prompt_report() {
     crate::session_approval::register_test_wrapper(&state, &lease.session_id);
     test_prompt(&state, &lease, 1, false).await;
     let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
-    let capacity = state.helper_capacity_binding(&account.id, None, true);
+    let capacity = state.helper_capacity_binding(&account.id, None);
     tokio::pin!(capacity);
     tokio::select! {
         biased;
@@ -430,7 +422,6 @@ async fn idle_status_can_arrive_before_the_empty_prompt_report() {
     );
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_prompt_in_flight_between_approval_polls_can_complete_the_forecast() {
     let dir = tempfile::tempdir().unwrap();
@@ -441,13 +432,12 @@ async fn a_prompt_in_flight_between_approval_polls_can_complete_the_forecast() {
     // Start the forecast before that report reaches the host.
     let (capacity, ()) = tokio::join!(
         biased;
-        state.helper_capacity_binding(&account.id, None, true),
+        state.helper_capacity_binding(&account.id, None),
         test_prompt(&state, &lease, 2, true),
     );
     assert!(capacity.is_some(), "missed the in-flight empty prompt");
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_during_prompt_confirmation_prevents_the_call() {
     check_prompt_change(true).await;
@@ -460,7 +450,7 @@ async fn a_login_change_during_prompt_confirmation_prevents_the_call() {
 
 async fn check_prompt_change(forget: bool) {
     use vapor_search::{SearchIndex, history::DigestSource};
-    use vapor_store::mission_effects::digest::Reserved;
+    use vapor_store::summaries::digest::Reserved;
 
     let dir = tempfile::tempdir().unwrap();
     let (state, account, lease) = fixture(dir.path(), false).await;
@@ -468,7 +458,7 @@ async fn check_prompt_change(forget: bool) {
     test_prompt(&state, &lease, 1, true).await;
     let helper = acquire(&state, "summary").await;
     let meter = state
-        .helper_capacity_binding(&account.id, Some(helper.token), true)
+        .helper_capacity_binding(&account.id, Some(helper.token))
         .await
         .unwrap();
     let identity = meter.identity.clone();
@@ -534,7 +524,6 @@ async fn check_prompt_change(forget: bool) {
     assert_eq!(outcome, Err("withdrawn"));
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.headroom]
 #[tokio::test(start_paused = true)]
 async fn a_stale_idle_prompt_needs_a_new_authenticated_poll_before_the_forecast() {
     use crate::session_approval::input::expire_test_prompt;
@@ -544,7 +533,7 @@ async fn a_stale_idle_prompt_needs_a_new_authenticated_poll_before_the_forecast(
     test_prompt(&state, &lease, 1, true).await;
     expire_test_prompt(&state, &lease);
     let mut request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
-    let capacity = state.helper_capacity_binding(&account.id, None, true);
+    let capacity = state.helper_capacity_binding(&account.id, None);
     tokio::pin!(capacity);
     tokio::select! {
         biased;
@@ -560,7 +549,7 @@ async fn a_stale_idle_prompt_needs_a_new_authenticated_poll_before_the_forecast(
     expire_test_prompt(&state, &lease);
     assert!(
         state
-            .helper_capacity_binding(&account.id, None, true)
+            .helper_capacity_binding(&account.id, None)
             .await
             .is_none(),
         "a silent wrapper must not make an old idle flag valid"
@@ -571,7 +560,7 @@ async fn a_stale_idle_prompt_needs_a_new_authenticated_poll_before_the_forecast(
     let request = crate::session_approval::test_prompt_request(&state, &lease.session_id);
     assert!(
         state
-            .helper_capacity_binding(&account.id, Some(helper.token), true)
+            .helper_capacity_binding(&account.id, Some(helper.token))
             .await
             .is_none()
     );

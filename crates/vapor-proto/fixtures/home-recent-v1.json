@@ -1,0 +1,180 @@
+{
+  "look": {
+    "do": "look",
+    "sessions": ["s0", "s13"],
+    "rows": ["s5"]
+  },
+  "live": {
+    "change": {
+      "version": 1,
+      "live": [
+        {
+          "id": "s0",
+          "live": [
+            {
+              "steps": {
+                "name": "review-sdk-plan",
+                "done": 4,
+                "of": 8
+              }
+            },
+            {
+              "pull": {
+                "number": 596,
+                "state": "checking",
+                "passed": 2,
+                "checks": 7
+              }
+            },
+            {
+              "doing": "Editing usage.rs"
+            },
+            {
+              "beside": 12
+            }
+          ]
+        },
+        {
+          "id": "s5",
+          "live": [
+            {
+              "changing": {
+                "login": "claude:work"
+              }
+            }
+          ]
+        },
+        {
+          "id": "s6",
+          "live": [
+            {
+              "changing": "compacting"
+            }
+          ]
+        },
+        {
+          "id": "s7",
+          "live": [
+            {
+              "changing": "reopening"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "event": {
+    "change": {
+      "version": 2,
+      "recent": [
+        {
+          "session": "s0",
+          "seq": 7,
+          "moments": [
+            {
+              "at": 1798122660,
+              "kind": "asked",
+              "text": "The upload test fails now and then. Find out why, fix it, and add a test for it."
+            },
+            {
+              "at": 1798122690,
+              "kind": "ran",
+              "text": "git switch -c fix-upload-lock",
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "Switched to a new branch 'fix-upload-lock'"
+                }
+              ]
+            },
+            {
+              "at": 1798123080,
+              "kind": "said",
+              "text": "Everything passes on a fresh checkout, so the failure depends on timing.\n\nI'll read the test first, then the queue that it goes through."
+            },
+            {
+              "at": 1798123100,
+              "kind": "read",
+              "text": "tests/upload.rs"
+            },
+            {
+              "at": 1798123120,
+              "kind": "used",
+              "text": "Grep fn retry",
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "src/upload/queue.rs"
+                }
+              ]
+            },
+            {
+              "at": 1798123920,
+              "kind": "ran",
+              "text": "cargo test upload -- --count 50",
+              "lines": [
+                {
+                  "kind": "failed",
+                  "text": "test upload::two_writers ... FAILED"
+                },
+                {
+                  "kind": "failed",
+                  "text": "3 of 50 runs failed"
+                }
+              ]
+            },
+            {
+              "at": 1798124940,
+              "kind": "said",
+              "text": "The retry starts before the lock is released, so two jobs write the same part."
+            },
+            {
+              "at": 1798125300,
+              "kind": "edited",
+              "text": "src/upload/queue.rs",
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "        let job = self.next(worker)?;"
+                },
+                {
+                  "kind": "removed",
+                  "text": "        self.retry(&job);"
+                },
+                {
+                  "kind": "removed",
+                  "text": "        drop(lock);"
+                },
+                {
+                  "kind": "added",
+                  "text": "        drop(lock);"
+                },
+                {
+                  "kind": "added",
+                  "text": "        self.retry(&job);"
+                },
+                {
+                  "kind": "plain",
+                  "text": "        Ok(())"
+                }
+              ],
+              "added": 2,
+              "removed": 2
+            },
+            {
+              "at": 1798125480,
+              "kind": "ran",
+              "text": "cargo test upload -- --count 50"
+            }
+          ]
+        },
+        {
+          "session": "s13",
+          "seq": 1,
+          "moments": [],
+          "more": true
+        }
+      ]
+    }
+  }
+}

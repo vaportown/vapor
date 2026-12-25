@@ -12,15 +12,13 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
+use std::{collections::VecDeque, sync::Arc};
 use vapor_proto::{
     TaskRecord, TaskState,
     chapters::{SessionSummaryCheck, SummaryGate, SummaryObservation},
 };
-use vapor_store::mission_effects::automatic::Work;
+use vapor_store::locks::Mutex;
+use vapor_store::summaries::automatic::Work;
 
 #[derive(Default)]
 pub(crate) struct Checks(Mutex<VecDeque<Observation>>);
@@ -67,10 +65,8 @@ impl Checks {
         if native["provider"] != task.provider.as_str() {
             return None;
         }
-        let conversation = vapor_app_core::presenter::trail_session_id(
-            task.provider.as_str(),
-            native["id"].as_str()?,
-        )?;
+        let conversation =
+            crate::trail::trail_session_id(task.provider.as_str(), native["id"].as_str()?)?;
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -85,10 +81,10 @@ impl Checks {
     }
 }
 
-// spec[impl helper.vendor-setting] spec[impl summary.turn.automatic]
 pub(super) async fn read(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
+    peer: crate::prompt_history::Origin,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
@@ -100,7 +96,9 @@ pub(super) async fn read(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
+    let peer = peer.map(|p| p.0.0);
+    let writer = guard.authenticated_writer(&headers, peer);
+    let writer = writer.map_err(|e| e.0)?;
     let Writer::Session { session } = &writer else {
         return Err(StatusCode::FORBIDDEN);
     };
@@ -125,7 +123,7 @@ pub(super) async fn read(
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     // Recheck after the database read. Borrow the binding in place so
     // even large prompts and unrelated facets stay out of the check.
-    if guard.authenticated_writer(&headers).ok().as_ref() != Some(&writer)
+    if guard.authenticated_writer(&headers, peer).ok().as_ref() != Some(&writer)
         || state.task_id_for_session(session).as_ref() != Some(&record)
     {
         return Err(StatusCode::FORBIDDEN);
@@ -150,7 +148,6 @@ pub(super) async fn read(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response())
 }
 
-// spec[verify summary.turn.automatic] spec[verify helper.vendor-setting]
 #[tokio::test]
 async fn a_summary_check_belongs_to_one_wrapper_conversation_and_policy() {
     use vapor_proto::{
@@ -184,7 +181,7 @@ async fn a_summary_check_belongs_to_one_wrapper_conversation_and_policy() {
         .unwrap()
         .unwrap();
     assert_eq!(work.record, task.id);
-    let conversation = vapor_app_core::presenter::trail_session_id("codex", NATIVE).unwrap();
+    let conversation = crate::trail::trail_session_id("codex", NATIVE).unwrap();
     let rev = policy.revision();
     let result = |task: &TaskRecord| checks.result(task, "test-session", rev);
     assert_eq!(result(&task), None);

@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! One broker per supervised PTY. Scope the listener to one client lifetime,
-//! one selected source, and one model or the previewed Auto pool. The only
+//! one selected source, and the one model the person named. The only
 //! upstream credential stays in this process.
 
 use super::{
-    Profile,
+    Profile, SessionPolicy,
     api::{self, Router},
     local::Device,
     login,
@@ -14,6 +14,7 @@ use super::{
     wallet::{Wallet, now},
 };
 use crate::command::FileLock;
+pub mod summary;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -30,12 +31,17 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use vapor_os::{peer, secrets::openrouter::Login};
 use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
     request::{INVALID, Prompt, Review},
-    routing::{AUTO, Catalog, Offer},
+    routing::{Catalog, Offer},
     usage::{Balance, LOCAL, Stream, Usage},
 };
 
@@ -49,7 +55,8 @@ pub(super) struct Cloud {
     pub wallet: Wallet,
     pub login: Login,
     pub catalog: Catalog,
-    pub pin: Option<String>,
+    pub model: String,
+    pub zdr: bool,
 }
 
 pub(super) enum Target {
@@ -60,7 +67,7 @@ pub(super) enum Target {
 impl Target {
     pub(super) fn model(&self) -> &str {
         match self {
-            Self::Cloud(cloud) => cloud.pin.as_deref().unwrap_or(AUTO),
+            Self::Cloud(cloud) => &cloud.model,
             Self::Local(device) => &device.weights.id,
         }
     }
@@ -68,7 +75,7 @@ impl Target {
     pub(super) fn review(&self) -> Review {
         match self {
             Self::Local(device) => device.review,
-            Self::Cloud(cloud) => cloud.catalog.review(cloud.pin.as_deref()),
+            Self::Cloud(cloud) => cloud.catalog.review(&cloud.model),
         }
     }
 
@@ -121,19 +128,51 @@ struct Debit {
 }
 
 impl Cloud {
-    async fn reserve(&self, prompt: &str) -> Result<Debit, &'static str> {
+    /// Settle a prior interrupted generation if OpenRouter already has a final
+    /// receipt for it, so one dropped stream does not wedge the live session.
+    async fn reconcile(&self) -> Result<(), &'static str> {
+        let current = self.wallet.read()?;
+        if current.connection.as_deref() != Some(self.login.id()) || current.paused {
+            return Ok(());
+        }
+        let Some(hold) = current.pending.as_ref() else {
+            return Ok(());
+        };
+        let Some(id) = hold.generation.as_deref() else {
+            return Ok(());
+        };
+        for wait_ms in [0_u64, 250, 500] {
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            let Ok(receipt) = self.router.generation(&self.login, id).await else {
+                continue;
+            };
+            if let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+                &receipt,
+                id,
+                &hold.model,
+                hold.canonical.as_deref().unwrap_or(&hold.model),
+            ) {
+                self.wallet
+                    .update(|ledger| ledger.settle(hold.number, charge, false))?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn reserve(&self) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
+        self.reconcile().await?;
         ready(&self.wallet.read()?, self.login.id())?;
         let (usage, balance, current) = tokio::try_join!(
             self.router.usage(&self.login),
             self.router.balance(&self.login),
-            self.router.catalog(&self.login)
+            self.router.catalog(&self.login, self.zdr)
         )?;
         let eligible = current.within_selection(&self.catalog);
-        if eligible
-            .choose(self.pin.as_deref(), prompt, Usd::MAX)
-            .is_none()
-        {
+        if eligible.get(&self.model).is_none() {
             return Err(
                 "The model selection or prices changed. Start OpenCode again to review them.",
             );
@@ -141,9 +180,7 @@ impl Cloud {
         self.wallet.update(|ledger| {
             ready(ledger, self.login.id())?;
             let funds = available(ledger, usage, balance);
-            let offer = eligible
-                .choose(self.pin.as_deref(), prompt, funds)
-                .ok_or(EXHAUSTED)?;
+            let offer = eligible.affordable(&self.model, funds).ok_or(EXHAUSTED)?;
             let number = ledger.reserve(
                 self.login.id(),
                 &offer.id,
@@ -178,8 +215,7 @@ impl Debit {
         })
     }
 
-    fn settle(&self, stream: &Stream) -> Result<(), &'static str> {
-        let charge = stream.receipt().ok_or(PENDING)?;
+    fn settle_charge(&self, charge: Usd) -> Result<(), &'static str> {
         self.wallet
             .update(|ledger| ledger.settle(self.number, charge, false))?;
         if charge > self.offer.maximum {
@@ -187,19 +223,84 @@ impl Debit {
         }
         Ok(())
     }
+
+    async fn settle(&self, stream: &Stream, cloud: Option<&Cloud>) -> Result<(), &'static str> {
+        let inline = if stream.ended() {
+            stream.receipt()
+        } else {
+            stream.finished_receipt()
+        };
+        if let Some(charge) = inline {
+            return self.settle_charge(charge);
+        }
+        // When a stream finishes cleanly without an inline usage.cost chunk,
+        // fetch the generation receipt before failing the completed turn.
+        if stream.has_finished()
+            && let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref())
+        {
+            for wait_ms in [0_u64, 200, 400] {
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                if let Ok(receipt) = cloud.router.generation(&cloud.login, id).await
+                    && let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+                        &receipt,
+                        id,
+                        &self.offer.id,
+                        &self.offer.canonical,
+                    )
+                {
+                    return self.settle_charge(charge);
+                }
+            }
+        }
+        Err(PENDING)
+    }
 }
+
+/// A request to the model and its answer. When the answer ends with a call to a tool, OpenCode
+/// runs that and asks again.
+struct Turn {
+    works: watch::Sender<bool>,
+    goes_on: bool,
+}
+
+impl Turn {
+    fn begin(works: &watch::Sender<bool>) -> Self {
+        works.send_replace(true);
+        Self {
+            works: works.clone(),
+            goes_on: false,
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.works.send_replace(self.goes_on);
+    }
+}
+
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 async fn relay(
     mut source: Incoming,
     tx: &mpsc::Sender<Bytes>,
-    model: &str,
-    review: Review,
+    session: &Session,
     debit: Option<&Debit>,
+    turn: &mut Turn,
 ) -> Result<(), &'static str> {
     let mut stream = Stream::default();
     let mut stopped = None;
     let interrupted = if debit.is_some() { PENDING } else { LOCAL };
-    while let Some(frame) = timeout(Duration::from_secs(120), source.frame())
+    let model = session.target.model();
+    let review = session.target.review();
+    let automation = session.policy.automation;
+    let cloud = match &session.target {
+        Target::Cloud(cloud) => Some(cloud),
+        Target::Local(_) => None,
+    };
+    while let Some(frame) = timeout(STREAM_IDLE_TIMEOUT, source.frame())
         .await
         .map_err(|_| interrupted)?
     {
@@ -222,10 +323,13 @@ async fn relay(
             if stopped.is_some() {
                 continue;
             }
-            if let Err(reason) = review.check_delta(&value) {
+            if let Err(reason) = review.check_delta_with(&value, automation.continue_turns) {
                 stopped = Some(reason);
                 continue;
             }
+            let finish = &value["choices"][0]["finish_reason"];
+            turn.goes_on |=
+                finish == "tool_calls" || (automation.continue_turns && finish == "length");
             value["model"] = Value::from(model);
             tx.send(Bytes::from(format!("data: {value}\n\n")))
                 .await
@@ -233,7 +337,7 @@ async fn relay(
         }
         if stream.ended() {
             if let Some(d) = debit {
-                d.settle(&stream)?;
+                d.settle(&stream, cloud).await?;
             }
             if let Some(reason) = stopped {
                 return Err(reason);
@@ -241,6 +345,16 @@ async fn relay(
             let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
             return Ok(());
         }
+    }
+    if let Some(d) = debit
+        && stream.has_finished()
+    {
+        d.settle(&stream, cloud).await?;
+        if let Some(reason) = stopped {
+            return Err(reason);
+        }
+        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+        return Ok(());
     }
     Err(interrupted)
 }
@@ -254,19 +368,22 @@ fn response(status: StatusCode, value: Value) -> Answer {
         .expect("constant JSON response")
 }
 
-fn stream(source: Incoming, model: String, review: Review, debit: Option<Debit>) -> Answer {
+fn stream(source: Incoming, session: Arc<Session>, debit: Option<Debit>, mut turn: Turn) -> Answer {
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
-        tokio::select! {
-            _ = tx.closed() => (),
-            result = relay(source, &tx, &model, review, debit.as_ref()) => {
+        let failed = tokio::select! {
+            () = tx.closed() => true,
+            result = relay(source, &tx, &session, debit.as_ref(), &mut turn) => {
                 if let Err(reason) = result {
                     let error = json!({"error":{"message":reason,"code":400}});
                     let event = format!("data: {error}\n\ndata: [DONE]\n\n");
                     let _ = tx.send(Bytes::from(event)).await;
                 }
+                result.is_err()
             }
-        }
+        };
+        turn.goes_on &= !failed;
+        drop(turn);
     });
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
         let chunk = rx.recv().await?;
@@ -347,12 +464,17 @@ impl Client {
 struct Session {
     target: Target,
     client: Client,
+    policy: SessionPolicy,
     last_paid: Mutex<Option<[u8; 32]>>,
+    /// Whether the model is at work.
+    works: watch::Sender<bool>,
+    /// The person's first request.
+    asked: watch::Sender<Option<String>>,
 }
 
 impl Session {
     async fn request(
-        &self,
+        self: &Arc<Self>,
         request: Request<Incoming>,
         source: SocketAddr,
     ) -> Result<Answer, &'static str> {
@@ -370,16 +492,24 @@ impl Session {
         if request.method() != Method::POST || path != endpoint {
             return Err(REFUSED);
         }
-        let bytes = api::bounded(request.into_body(), 2 * 1024 * 1024)
+        let bytes = api::bounded(request.into_body(), 16 * 1024 * 1024)
             .await
             .map_err(|_| INVALID)?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         let review = self.target.review();
         let model = self.target.model();
         let prompt = Prompt::parse(raw, model, review)?;
+        self.asked.send_if_modified(|asked| {
+            let first = asked.is_none();
+            if first {
+                *asked = Some(prompt.text.clone());
+            }
+            first
+        });
+        let turn = Turn::begin(&self.works);
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
-                let d = cloud.reserve(&prompt.text).await?;
+                let d = cloud.reserve().await?;
                 let mut body = prompt.body(model, Some(&d.offer));
                 let hash = digest(
                     &SHA256,
@@ -403,7 +533,7 @@ impl Session {
                 };
                 let result = cloud
                     .router
-                    .chat(&cloud.login, data.into())
+                    .chat_interactive(&cloud.login, data.into())
                     .await
                     .map_err(|_| PENDING)?;
                 let status = result.status();
@@ -437,15 +567,10 @@ impl Session {
         {
             return Err(if debit.is_some() { PENDING } else { LOCAL });
         }
-        Ok(stream(
-            upstream.into_body(),
-            model.to_owned(),
-            review,
-            debit,
-        ))
+        Ok(stream(upstream.into_body(), self.clone(), debit, turn))
     }
 
-    async fn serve(&self, socket: tokio::net::TcpStream, source: SocketAddr) {
+    async fn serve(self: &Arc<Self>, socket: tokio::net::TcpStream, source: SocketAddr) {
         loopback::serve(socket, 32 * 1024, &|request| {
             async move {
                 let result = self
@@ -472,21 +597,49 @@ pub(in crate::command) struct Running {
     session: Arc<Session>,
 }
 
-pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
+impl Running {
+    pub(super) fn model(&self) -> &str {
+        self.session.target.model()
+    }
+
+    pub(super) fn policy(&self) -> SessionPolicy {
+        self.session.policy
+    }
+
+    /// Follows whether the model is at work.
+    pub(super) fn works(&self) -> watch::Receiver<bool> {
+        self.session.works.subscribe()
+    }
+
+    /// Gives the person's first request, once they sent it.
+    pub(super) fn asked(&self) -> watch::Receiver<Option<String>> {
+        self.session.asked.subscribe()
+    }
+}
+
+pub(super) async fn start(
+    profile: Profile,
+    target: Target,
+    policy: SessionPolicy,
+) -> Result<Running, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
     let address = listener.local_addr().map_err(|_| START)?;
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
-    let child = tokio::process::Command::from(profile.launch(&target, address, &token))
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let child =
+        tokio::process::Command::from(profile.launch(&target, address, &token, policy.automation))
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
     let client = Client::new(child.id().ok_or(START)?, &token, address)?;
     let session = Arc::new(Session {
         target,
         client,
+        policy,
         last_paid: Mutex::new(None),
+        works: watch::Sender::new(false),
+        asked: watch::Sender::default(),
     });
     Ok(Running {
         child,
@@ -502,8 +655,10 @@ pub(super) async fn run(running: Running) -> Result<i32, String> {
         session,
     } = running;
     let mut handlers = JoinSet::new();
+    let mut minute = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
+            _ = minute.tick() => vapor_os::process::clear_orphans(child.id().as_slice()),
             result = child.wait() => {
                 let status = result.map_err(|_| "OpenCode stopped unexpectedly.")?;
                 handlers.shutdown().await;

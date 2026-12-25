@@ -8,20 +8,29 @@
 //! folder question is the last block on the screen, and a live composer sits between two
 //! rules above the client's status rows. Text that is merely displayed has neither shape.
 //!
-//! [`crate::VtScreen`] keeps characters only: no ink (bold, dim) and no cursor shape. A
-//! reader that had them could check a little more. Each place where such a check is
-//! missing says so, and why the reading is still safe.
+//! [`crate::VtScreen`] keeps characters, and which of them are in dim ink: no other ink and no
+//! cursor shape. A reader that had them could check a little more. Each place where such a check
+//! is missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, hint_clauses, indent,
-    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char, reach,
-    split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
-    text_width,
+    above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
+    eq_norm_words_iter, hint_clauses, indent, is_blank, is_decorative, is_dialog_hint,
+    is_frame_rule, is_hint_separator, is_title_rule, menu_option, norm_char, reach, split_once_ci,
+    strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
 };
 
-/// The client's own accepting choice. An accepting choice on the screen's last row is read
-/// only with this label, because that row may not be drawn to its end yet.
+/// The client's own accepting choices, for a folder and for the repository it is part of. An
+/// accepting choice on the screen's last row is read only with one of these labels, because
+/// that row may not be drawn to its end yet.
 const ACCEPT_LABEL: &str = "Yes, I trust this folder";
+const ACCEPT_REPOSITORY: &str = "Yes, I trust this repository";
+/// What stands before the session's folder when it lies outside the repository's root, as a
+/// worktree can.
+const OPENED_FROM: &str = "Opened from";
+/// What stands above the repository's root when the question is about a folder in it.
+const PART_OF: &str = "This folder is part of the repository at:";
+/// The bar in front of each row of a name that needs more than one.
+const NAME_BAR: &str = "│ ";
 /// The client's question under the folder. A compact layout sets it right below the folder.
 const QUESTION_PREFIX: &str = "Quick safety check:";
 /// Pointers a menu of the client's can show beside its selected choice.
@@ -45,19 +54,25 @@ const DECLINES: [&[&str]; 7] = [
 ];
 /// What the accepting choice grants, after "yes" and an optional "i".
 const GRANTS: [&str; 3] = ["trust", "proceed", "continue"];
-/// What the accepting choice may name after its grant: the folder the question shows, and
-/// nothing past it.
-const GRANTED: [&[&str]; 10] = [
-    &[],
-    &["this", "folder"],
-    &["the", "folder"],
-    &["this", "directory"],
-    &["the", "directory"],
-    &["this", "workspace"],
-    &["the", "workspace"],
-    &["this", "project"],
-    &["the", "project"],
-    &["it"],
+/// What the accepting choice may name after its grant, and what the answer then covers. It
+/// names nothing past what the question shows.
+const GRANTED: [(&[&str], Covers); 13] = [
+    (&[], Covers::Folder),
+    (&["this", "folder"], Covers::Folder),
+    (&["the", "folder"], Covers::Folder),
+    (&["this", "directory"], Covers::Folder),
+    (&["the", "directory"], Covers::Folder),
+    (&["this", "workspace"], Covers::Folder),
+    (&["the", "workspace"], Covers::Folder),
+    (&["this", "project"], Covers::Folder),
+    (&["the", "project"], Covers::Folder),
+    (&["it"], Covers::Folder),
+    (&["this", "repository"], Covers::Repository),
+    (&["the", "repository"], Covers::Repository),
+    (
+        &["this", "folder", "and", "its", "repository"],
+        Covers::Both,
+    ),
 ];
 /// The keys a row under the choices may name.
 const KEYS: [&str; 5] = ["enter", "esc", "escape", "return", "tab"];
@@ -68,17 +83,26 @@ const DRAFT_ROWS: usize = 40;
 /// A task list can sit between the progress row and the composer.
 const ACTIVITY_ROWS: usize = 16;
 
-/// The folder question as Claude Code draws it.
-pub(crate) struct FolderReading {
-    pub folder: String,
-    pub selected: usize,
-    pub accept: usize,
+/// What an accepting choice covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Covers {
+    /// The folder the question shows. In a narrow terminal the client leaves out that it is
+    /// also the repository around it, and only the text above the choices says so.
+    Folder,
+    /// The repository whose root the question shows.
+    Repository,
+    /// The folder, and the repository it is part of.
+    Both,
 }
 
-/// The rule the client draws across the terminal over a dialog: dashes only, from the first
-/// column.
-fn is_frame_rule(line: &str) -> bool {
-    line.chars().count() >= 8 && line.chars().all(|c| c == '─')
+/// The folder question as Claude Code draws it.
+pub(crate) struct FolderReading {
+    /// The session's folder. A question about the repository around it can leave it out.
+    pub folder: Option<String>,
+    /// The root of the repository, when the answer covers one.
+    pub repository: Option<String>,
+    pub selected: usize,
+    pub accept: usize,
 }
 
 /// Whether `next`, a trimmed row, can carry on the paragraph that `row` ends in a terminal
@@ -158,17 +182,70 @@ fn declines(words: &[String]) -> bool {
     })
 }
 
-/// The accepting choice: "yes", an optional "i", a grant, and at most the folder it is for.
-fn accepts(words: &[String]) -> bool {
+/// The accepting choice: "yes", an optional "i", a grant, and at most the folder or the
+/// repository it is for.
+fn accepts(words: &[String]) -> Option<Covers> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let Some((yes, rest)) = words.split_first() else {
-        return false;
-    };
+    let (yes, rest) = words.split_first()?;
     let rest = rest.strip_prefix(&["i"][..]).unwrap_or(rest);
-    *yes == "yes"
-        && rest
-            .split_first()
-            .is_some_and(|(grant, named)| GRANTS.contains(grant) && GRANTED.contains(&named))
+    let (grant, named) = rest.split_first()?;
+    if *yes != "yes" || !GRANTS.contains(grant) {
+        return None;
+    }
+    GRANTED
+        .iter()
+        .find(|(name, _)| *name == named)
+        .map(|(_, covers)| *covers)
+}
+
+/// Whether a row starts with a folder name, with or without the bar in front.
+fn names_a_path(row: &str) -> bool {
+    let text = row.trim_start();
+    text.strip_prefix(NAME_BAR)
+        .unwrap_or(text)
+        .starts_with(['/', '~'])
+}
+
+/// The names from the row `start` on, and the row after them: a folder or a root, and under
+/// it at most "Opened from" with the session's folder. A name has one row, or all of them
+/// have a bar in front of every row. `margin` is the width of a full row.
+fn names_at(rows: &[&str], start: usize, margin: usize) -> (Vec<String>, usize) {
+    let padding = indent(rows[start]);
+    let barred = |at: usize| {
+        rows.get(at)
+            .filter(|row| indent(row) == padding)
+            .and_then(|row| row[padding..].strip_prefix(NAME_BAR))
+    };
+    let opened = |text: &str| {
+        text.strip_prefix(OPENED_FROM)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut end = start;
+    while let Some(text) = barred(end) {
+        match names.last_mut() {
+            Some(name) if !opened(text) => {
+                // A row short of a full one ended at a word boundary.
+                if text_width(rows[end - 1]) < margin {
+                    name.push(' ');
+                }
+                name.push_str(text);
+            }
+            _ => names.push(text.to_owned()),
+        }
+        end += 1;
+    }
+    if names.is_empty() {
+        names.push(rows[start].trim_start().to_owned());
+        end += 1;
+        if let Some(row) = rows.get(end)
+            && opened(row.trim_start())
+        {
+            names.push(row.trim_start().to_owned());
+            end += 1;
+        }
+    }
+    (names, end)
 }
 
 /// Whether a row under the choices names a key that answers them.
@@ -195,13 +272,15 @@ fn says_trust(row: &str) -> bool {
 /// folder, a body that asks about trust, two choices next to each other, and at most one
 /// row that names a key. Between the rule and the choices there is no other rule and no
 /// other pointer. One choice declines and the other trusts or proceeds, each in a few
-/// allowed words, and the accepting one names nothing past the folder the question shows.
-/// A choice or a hint that reaches the terminal's last column may have been cut off, and
-/// the screen is not read.
+/// allowed words, and the accepting one names nothing past the folder and the repository the
+/// question shows. An answer that covers a repository is read only together with its root. A
+/// choice or a hint that reaches the terminal's last column may have been cut off, and the
+/// screen is not read.
 ///
 /// No ink is read here or in the reader this is ported from: the question is recognised by
 /// its rows alone.
 pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Option<FolderReading> {
+    let lines = above_title_rule(lines);
     // Most screens have no pointer on a choice. Those are left before anything is allocated.
     let lowest = lines
         .iter()
@@ -222,7 +301,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
             .filter(|choice| choice.column == column)
     };
     let (first, choices) = match (
-        pointer.checked_sub(1).and_then(&choice_at),
+        pointer.checked_sub(1).and_then(choice_at),
         choice_at(pointer + 1),
     ) {
         (Some(above), None) => (pointer - 1, [above, chosen]),
@@ -232,7 +311,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     };
     let second = first + 1;
     if choices.iter().all(|choice| choice.selected)
-        || first.checked_sub(1).and_then(&choice_at).is_some()
+        || first.checked_sub(1).and_then(choice_at).is_some()
         || choice_at(second + 1).is_some()
     {
         return None;
@@ -251,13 +330,29 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     {
         return None;
     }
+    let [one, two] = &choices;
+    let words = [choice_words(one.label)?, choice_words(two.label)?];
+    let (accept, covers) = match (accepts(&words[0]), accepts(&words[1])) {
+        (None, Some(covers)) if declines(&words[0]) => (1, covers),
+        (Some(covers), None) if declines(&words[1]) => (0, covers),
+        _ => return None,
+    };
+    // With nothing drawn under it, the last row may not be drawn to its end yet.
+    if hint.is_none()
+        && accept == 1
+        && ![ACCEPT_LABEL, ACCEPT_REPOSITORY]
+            .iter()
+            .any(|label| eq_norm_words(two.label, label))
+    {
+        return None;
+    }
     // The dialog's own rule, with no other rule and no other pointer between it and the
     // choices.
     let rule = (first.saturating_sub(RULE_REACH)..first)
         .rev()
         .find(|row| drawn_as_rule(rows[*row]) || rows[*row].contains(FOLDER_POINTER))
-        .filter(|row| is_frame_rule(rows[*row]))?;
-    let names_a_folder = |row: usize| rows[row].trim_start().starts_with(['/', '~']);
+        .filter(|row| is_frame_rule(rows[*row], '─'))?;
+    let names_a_folder = |row: usize| names_a_path(rows[row]);
     let title = rule + 1;
     if title >= first || blank(title) || names_a_folder(title) {
         return None;
@@ -275,57 +370,103 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     let right_margin = columns
         .unwrap_or_else(|| text_width(rows[rule]))
         .saturating_sub(padding);
-    let mut end = start;
-    let mut folder = String::new();
-    while end < first.min(start + FOLDER_ROWS) {
-        let text = rows[end].trim();
-        if text.is_empty()
-            || strip_prefix_norm_words(text, QUESTION_PREFIX).is_some()
-            || (end > start && compact.is_some_and(|width| !wraps_onto(rows[end - 1], text, width)))
-        {
-            break;
-        }
-        // Only the screen's indentation is padding. A space within a path names a
-        // different folder.
-        if indent(rows[end]) < padding {
+    let barred = |row: usize| rows[row].trim_start().starts_with(NAME_BAR.trim_end());
+    let (folder, mut repository, end) = if covers == Covers::Repository || barred(start) {
+        let (names, end) = names_at(&rows[..first], start, right_margin);
+        let mut names = names.into_iter();
+        let name = names.next();
+        let opened = match names.next() {
+            Some(row) => Some(row.strip_prefix(OPENED_FROM)?.trim_start().to_owned()),
+            None => None,
+        };
+        if names.next().is_some() {
             return None;
         }
-        // A row short of the wrapping column ended at a word boundary.
-        if end > start && text_width(rows[end - 1]) < right_margin {
-            folder.push(' ');
+        match (covers, opened) {
+            (Covers::Repository, opened) => (opened, name, end),
+            (_, None) => (name, None, end),
+            (_, Some(_)) => return None,
         }
-        // `padding` leading bytes of this row are spaces, so the cut is on a boundary.
-        folder.push_str(&lines[end].trim_end_matches(' ')[padding..]);
-        end += 1;
+    } else {
+        // Older clients wrap the session's folder without a bar.
+        let mut end = start;
+        let mut name = String::new();
+        while end < first.min(start + FOLDER_ROWS) {
+            let text = rows[end].trim();
+            if text.is_empty()
+                || strip_prefix_norm_words(text, QUESTION_PREFIX).is_some()
+                || (end > start
+                    && compact.is_some_and(|width| !wraps_onto(rows[end - 1], text, width)))
+            {
+                break;
+            }
+            // Only the screen's indentation is padding. A space within a path names a
+            // different folder. A second folder has no place under this choice.
+            if indent(rows[end]) < padding
+                || (end > start && strip_prefix_norm_words(text, OPENED_FROM).is_some())
+            {
+                return None;
+            }
+            // A row short of the wrapping column ended at a word boundary.
+            if end > start && text_width(rows[end - 1]) < right_margin {
+                name.push(' ');
+            }
+            // `padding` leading bytes of this row are spaces, so the cut is on a boundary.
+            name.push_str(&lines[end].trim_end_matches(' ')[padding..]);
+            end += 1;
+        }
+        if end == start
+            || (end == start + FOLDER_ROWS
+                && end < first
+                && !blank(end)
+                && strip_prefix_norm_words(rows[end], QUESTION_PREFIX).is_none())
+        {
+            return None;
+        }
+        (Some(name), None, end)
+    };
+    // Under the names there is only the client's text. When the answer covers more than the
+    // folder, that text ends with the root of the repository, in one row or with bars.
+    let mut root = first..first;
+    if let Some(at) = (end..first).find(|row| names_a_folder(*row) || barred(*row)) {
+        let above = rows[end..at].iter().flat_map(|row| row.split_whitespace());
+        let introduces = PART_OF.split_whitespace();
+        if covers == Covers::Repository
+            || !above
+                .rev()
+                .take(introduces.clone().count())
+                .eq(introduces.rev())
+        {
+            return None;
+        }
+        let (names, after) = names_at(&rows[..first], at, right_margin);
+        if names.len() != 1 || (after..first).any(|row| names_a_folder(row) || barred(row)) {
+            return None;
+        }
+        repository = names.into_iter().next();
+        root = at..after;
     }
-    if end == start
-        || columns.is_some_and(|width| reach(lines[end - 1].trim_end_matches(' ')) >= width)
-        || (end == start + FOLDER_ROWS
-            && end < first
-            && !blank(end)
-            && strip_prefix_norm_words(rows[end], QUESTION_PREFIX).is_none())
-    {
+    let mut text = (title..first).filter(|row| !(start..end).contains(row) && !root.contains(row));
+    let speaks_of_one = |row: usize| contains_ci(rows[row], "repository");
+    if repository.is_none() && (covers != Covers::Folder || text.clone().any(speaks_of_one)) {
+        return None;
+    }
+    // A name that reaches the last column may have been cut off.
+    if columns.is_some_and(|width| {
+        (start..end)
+            .filter(|row| row + 1 == end || barred(*row))
+            .chain(root.clone())
+            .any(|row| reach(lines[row].trim_end_matches(' ')) >= width)
+    }) {
         return None;
     }
     // Only Codex shortens a folder name with an ellipsis.
-    if folder.contains('…')
-        || !(title..first)
-            .filter(|row| !(start..end).contains(row))
-            .any(|row| says_trust(rows[row]))
+    if [&folder, &repository]
+        .into_iter()
+        .flatten()
+        .any(|name| name.contains('…') || !name.starts_with(['/', '~']))
+        || !text.any(|row| says_trust(rows[row]))
     {
-        return None;
-    }
-    let [one, two] = &choices;
-    let words = [choice_words(one.label)?, choice_words(two.label)?];
-    let accept = if declines(&words[0]) && accepts(&words[1]) {
-        1
-    } else if accepts(&words[0]) && declines(&words[1]) {
-        0
-    } else {
-        return None;
-    };
-    // With nothing drawn under it, the last row may not be drawn to its end yet.
-    if hint.is_none() && accept == 1 && !eq_norm_words(two.label, ACCEPT_LABEL) {
         return None;
     }
     // Older clients number both choices, in the order they are drawn. The numbers are only
@@ -335,6 +476,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     }
     Some(FolderReading {
         folder,
+        repository,
         selected: usize::from(two.selected),
         accept,
     })
@@ -352,8 +494,8 @@ pub(crate) struct Composer {
     pub placeholder: Option<(usize, usize)>,
     /// The client shows a turn in progress.
     pub working: bool,
-    /// The client's usage-limit notice is on the first row under the composer.
-    pub limit_notice: bool,
+    /// The current status takes precedence over an earlier inline refusal.
+    pub limit_notice: Option<ClaudeLimitNotice>,
 }
 
 fn is_rule(line: &str) -> bool {
@@ -365,13 +507,10 @@ fn is_rule(line: &str) -> bool {
         && dashes * 2 >= line.chars().filter(|c| !c.is_whitespace()).count()
 }
 
-/// A long session name can leave only the final dash of the top rule.
-/// Accept that shape only beside the client's own inline limit notice.
-fn named_limit_rule(above: &[String], row: usize) -> bool {
-    let title = above[row].trim_end();
-    title.ends_with('─')
-        && title.trim_end_matches('─').ends_with("… ")
-        && inline_limit_notice(&above[..row])
+/// A copy's title can replace every dash but the last one. The row still
+/// spans the editor and sits directly above the prompt, even before a turn.
+fn titled_rule(top: &str, prompt: &str, bottom: &str) -> bool {
+    prompt.strip_prefix(' ').unwrap_or(prompt).starts_with('❯') && is_title_rule(top, bottom)
 }
 
 fn is_pointer_row(line: &str) -> bool {
@@ -411,24 +550,203 @@ const LIMIT_NOTICE: &str = "Usage limit reached";
 /// Rows under the notice that belong to it: its waiting row, which can wrap once.
 const LIMIT_NOTICE_ROWS: usize = 2;
 
+/// Claude can keep working when it starts spending credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeLimitNotice {
+    Refusal,
+    /// Claude is spending credits or will do so automatically after its included wrap-up.
+    UsageCredits,
+}
+
+impl ClaudeLimitNotice {
+    #[must_use]
+    pub fn using_credits(self) -> bool {
+        self == Self::UsageCredits
+    }
+}
+
+impl crate::VtScreen {
+    /// Read the notice separately from keyboard state. A menu offering credits
+    /// does not mean Claude will continue on paid usage.
+    #[must_use]
+    pub fn claude_limit_notice(&self) -> Option<ClaudeLimitNotice> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let editor = composer(&rows(self))?;
+        editor.limit_notice.filter(|notice| {
+            notice.using_credits()
+                || (!editor.working && (editor.empty || editor.placeholder == Some(self.cursor())))
+        })
+    }
+
+    /// Whether Claude has said that it pays with credits, and waits at an empty editor.
+    #[must_use]
+    pub fn claude_rests_on_credits(&self) -> bool {
+        self.frame_complete()
+            && self.drawn_since_resize()
+            && composer(&rows(self)).is_some_and(|editor| {
+                !editor.working
+                    && editor.limit_notice == Some(ClaudeLimitNotice::UsageCredits)
+                    && (editor.empty || editor.placeholder == Some(self.cursor()))
+            })
+    }
+
+    /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
+    /// back into the editor after the next prompt, and a menu can hide it there. So only an empty
+    /// editor without the client's words says that it is gone. `None` when the screen doesn't tell.
+    #[must_use]
+    pub fn claude_draft_put_aside(&self) -> Option<bool> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = rows(self);
+        let (top, bottom, _) = composer_bounds(&lines)?;
+        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside)
+            || below_editor(&lines, bottom).1
+        {
+            return Some(true);
+        }
+        let editor = composer(&lines)?;
+        (editor.empty || editor.placeholder == Some(self.cursor())).then_some(false)
+    }
+}
+
+/// How Claude Code says that it goes on with credits.
+const PAYS: [&str; 6] = [
+    "Now using credits",
+    "Now using usage credits",
+    "You're now using usage credits",
+    "Continuing with usage credits",
+    "Now using extra usage",
+    "You're now using extra usage",
+];
+
+/// What Claude Code 2.1.357 says at the right end of the row above the editor, two columns
+/// before the edge, and whether it says last that a draft is put aside:
+/// `Now using usage credits · draft stashed`. No row of a conversation stands there.
+fn above_editor(lines: &[String], top: usize, bottom: usize) -> Option<(&str, bool)> {
+    let row = lines.get(top.checked_sub(1)?)?.trim_end();
+    if text_width(row) + 2 != text_width(lines[bottom].trim_end()) {
+        return None;
+    }
+    let says = row.trim_start();
+    let before =
+        strip_suffix_norm(says, "draft stashed").and_then(|before| match before.trim_end() {
+            "" => Some(""),
+            before => before.strip_suffix(is_hint_separator),
+        });
+    Some(before.map_or((says, false), |before| (before.trim_end(), true)))
+}
+
+/// Whether that is the notice that the client pays. A narrow terminal cuts it off.
+fn pays_above(notice: &str) -> bool {
+    const SHORTEST: usize = "You're now using".len();
+    using_credits(notice, None)
+        || notice.strip_suffix('…').is_some_and(|cut| {
+            PAYS.iter().any(|pays| {
+                strip_prefix_norm(cut, pays).is_some()
+                    || (cut.len() >= SHORTEST && strip_prefix_norm(pays, cut.trim_end()).is_some())
+            })
+        })
+}
+
+fn notice_body(row: &str) -> &str {
+    let row = row.trim();
+    row.strip_prefix('⚠').map_or(row, str::trim_start)
+}
+
+fn using_credits(row: &str, next: Option<&str>) -> bool {
+    let mut parts = notice_body(row).split(is_hint_separator);
+    let message = parts.next().unwrap_or_default();
+    if eq_norm_words(message, LIMIT_NOTICE) {
+        const WRAP_UP: &str = "brief included wrap-up, then usage credits";
+        return parts.next().is_some_and(|detail| {
+            eq_norm_words(detail, WRAP_UP)
+                || next.is_some_and(|line| {
+                    !is_blank(line) && eq_norm_compact_rows(&[detail, line], WRAP_UP)
+                })
+        }) && parts.next().is_none();
+    }
+    if !PAYS.iter().any(|pays| eq_norm_words(message, pays)) {
+        return false;
+    }
+    parts.next().is_none_or(|reset| {
+        parts.next().is_none()
+            && ["Your 5-hour limit resets", "Your weekly limit resets"]
+                .iter()
+                .any(|prefix| {
+                    strip_prefix_norm_words(reset, prefix)
+                        .is_some_and(|when| !when.trim().is_empty())
+                })
+    })
+}
+
+fn status_notice(status: &[String]) -> Option<ClaudeLimitNotice> {
+    let row = status.first()?;
+    if limit_notice(row) {
+        Some(ClaudeLimitNotice::Refusal)
+    } else {
+        using_credits(row, status.get(1).map(String::as_str))
+            .then_some(ClaudeLimitNotice::UsageCredits)
+    }
+}
+
+/// The same two things in the client's classic renderer, which says them below the editor: whether
+/// it pays, and whether a draft is put aside. They stand at the right end of its row of modes and
+/// keys, or in a narrow terminal on rows of their own under that. A single column can lie between
+/// the two sides. The words about a draft stand last, in the last row, and all others end before
+/// them. Nothing of a conversation stands there.
+fn below_editor(lines: &[String], bottom: usize) -> (bool, bool) {
+    const STASHED: &str = " · draft stashed";
+    let rows = || lines[bottom + 1..].iter().map(|row| row.trim_end());
+    let ends = |row: &str, at: usize, words: &str| {
+        row.chars().count() == at
+            && strip_suffix_norm(row, words).is_some_and(|before| before.ends_with(' '))
+    };
+    let edge = (lines[bottom].trim_end().chars().count()).saturating_sub(2);
+    let aside = rows().any(|row| ends(row, edge, "draft stashed"));
+    let edge = edge.saturating_sub(if aside { STASHED.chars().count() } else { 0 });
+    let pays = rows()
+        .map(|row| strip_suffix_norm(row, STASHED).unwrap_or(row))
+        .any(|row| PAYS.iter().any(|pays| ends(row, edge, pays)));
+    (pays, aside)
+}
+
+/// What the client says about itself around the editor, whatever its conversation says.
+fn live_notice(lines: &[String], top: usize, bottom: usize) -> Option<ClaudeLimitNotice> {
+    status_notice(&lines[bottom + 1..]).or_else(|| {
+        let above = above_editor(lines, top, bottom);
+        (above.is_some_and(|(notice, _)| pays_above(notice)) || below_editor(lines, bottom).0)
+            .then_some(ClaudeLimitNotice::UsageCredits)
+    })
+}
+
 /// Claude Code's notice that a usage limit stopped this session, as the client draws it on
 /// the first row under its composer: a warning sign, its own words and the reset time when
 /// it knows it. A notice that says more, a wrap-up that is still running or work continuing
 /// at lower priority, does not stop the session.
 fn limit_notice(row: &str) -> bool {
-    let row = row.trim();
-    let row = row.strip_prefix('⚠').map_or(row, str::trim_start);
+    let row = notice_body(row);
     strip_prefix_norm_words(row, LIMIT_NOTICE).is_some_and(|rest| {
         let rest = rest.trim_start();
         if rest.is_empty() {
             return true;
         }
-        let mut chars = rest.chars();
-        chars.next().is_some_and(is_hint_separator)
-            && strip_prefix_norm_words(chars.as_str(), "limit resets").is_some_and(|when| {
-                let when = when.trim();
-                !when.is_empty() && !when.chars().any(is_hint_separator)
-            })
+        let again = strip_prefix_norm_words(rest, "again");
+        let Some(detail) = again
+            .unwrap_or(rest)
+            .trim_start()
+            .strip_prefix(is_hint_separator)
+        else {
+            return false;
+        };
+        let has_time = |prefix| {
+            strip_prefix_norm_words(detail, prefix)
+                .is_some_and(|when| !when.trim().is_empty() && !when.chars().any(is_hint_separator))
+        };
+        (again.is_none() && has_time("limit resets"))
+            || has_time("set to continue automatically at")
     })
 }
 
@@ -458,6 +776,27 @@ fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
     if cont.is_empty() && limit_notice(first) {
         return true;
     }
+    // Some refusals give no reset time. Match the whole response, including wrapped rows.
+    let words = first
+        .split_whitespace()
+        .chain(cont.iter().flat_map(|row| row.split_whitespace()));
+    if [
+        "You've hit your limit",
+        "You've hit your usage limit",
+        "You've hit your session limit",
+        "You've hit your org's monthly spend limit · contact your admin to increase it",
+        "You've hit your channel's monthly spend limit.",
+        "You're out of usage credits · /usage-credits to buy more",
+        "You're out of usage credits. Switch to another model",
+        "You're out of usage credits. /model to switch models.",
+        "You're out of extra usage",
+        "Your organization is out of usage credits. Contact your admin to add more.",
+        "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
+        "Your organization is out of usage credits for Claude Code · Add credits",
+        "The organization you're using is out of usage credits for Claude Code · Whoever manages its billing can add credits",
+    ].iter().any(|text| eq_norm_words_iter(words.clone(), text)) {
+        return true;
+    }
     let Some(rest) = strip_prefix_norm_words(first, "You've hit your") else {
         return false;
     };
@@ -480,7 +819,36 @@ fn is_composer_top_banner(line: &str) -> bool {
         || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))
 }
 
-fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
+/// Claude uses the same gutter for a tool's output and its own refusal. Follow
+/// wrapped rows back to the start of the answer or tool call. An earlier gutter
+/// already holds that tool's result, so the next one can be a new refusal. The
+/// person's own shell command starts with "!" and prints into that gutter too.
+fn follows_answer_or_tool_call(before: &[String]) -> bool {
+    for row in before.iter().rev().filter(|row| !is_blank(row)) {
+        let body = row.trim_start();
+        if body.starts_with(['⏺', '●', '•']) || row.starts_with("! ") {
+            return true;
+        }
+        if body.starts_with(['⎿', '❯', '›', '>']) || indent(row) == 0 {
+            break;
+        }
+    }
+    false
+}
+
+/// The editor leaves only a few rows below the refusal. A menu can leave a
+/// whole pane of blank rows. In either case only one helper status can follow.
+fn last_inline_limit(above: &[String], tail_rows: usize) -> Option<&[String]> {
+    let mut rows = above
+        .iter()
+        .enumerate()
+        .rev()
+        .take(tail_rows)
+        .filter(|(_, row)| !is_blank(row));
+    let (mut end, row) = rows.next()?;
+    if waiting_for_helpers(row) {
+        end = rows.next()?.0;
+    }
     let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
     for start in (earliest..=end).rev() {
         if let Some((lead, body)) = inline_gutter_body(&above[start]) {
@@ -494,55 +862,72 @@ fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
                     && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷', '…'])
                     && !contains_ci(trimmed, "ctrl+o to expand")
             });
-            return cont_valid && matches_inline_limit_words(body, cont);
+            return (cont_valid
+                && matches_inline_limit_words(body, cont)
+                && !follows_answer_or_tool_call(&above[..start]))
+            .then_some(&above[start..=end]);
         }
         if is_blank(&above[start]) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
-/// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
-/// idle composer's top rule (`You've hit your weekly limit · resets ...`).
-fn inline_limit_notice(above: &[String]) -> bool {
-    let Some(end) = (above.len().saturating_sub(4)..above.len())
-        .rev()
-        .find(|&r| !is_blank(&above[r]))
+/// The main turn can stop while Claude waits for background work to finish.
+/// This status starts at the left margin, unlike a quoted line in a reply.
+fn waiting_for_helpers(row: &str) -> bool {
+    let Some((count, what)) = row
+        .trim_end()
+        .strip_prefix("✻ Waiting for ")
+        .and_then(|rest| rest.split_once(' '))
     else {
         return false;
     };
-    if inline_limit_notice_ending_at(above, end) {
-        return true;
+    match count.parse::<u32>() {
+        Ok(1) => matches!(
+            what,
+            "background agent to finish" | "dynamic workflow to finish"
+        ),
+        Ok(2..) => matches!(
+            what,
+            "background agents to finish" | "dynamic workflows to finish"
+        ),
+        _ => false,
     }
-    if end + 1 == above.len() && is_composer_top_banner(&above[end]) {
-        let before = &above[..end];
-        if let Some(prev_end) = (before.len().saturating_sub(4)..before.len())
-            .rev()
-            .find(|&r| !is_blank(&before[r]))
-        {
-            return inline_limit_notice_ending_at(before, prev_end);
-        }
-    }
-    false
 }
 
-/// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
-/// connection, an overloaded or failed server). Like the welcome example, it stands in for
-/// an empty draft.
-const RESEND_HINT: &str = "Resend your message to try again";
+/// Claude Code's inline `⎿` refusal above an idle editor. Only the client's
+/// own banner and background status can stand between them.
+fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
+    let above = match above.split_last() {
+        Some((banner, rest)) if is_composer_top_banner(banner) => rest,
+        _ => above,
+    };
+    last_inline_limit(above, 4)
+}
 
-/// One of Claude Code's own placeholders for an empty editor: the welcome example or the
-/// resend hint. Claude Code sets a no-break space after its mark; older clients drew a
+/// What Claude Code draws in its empty editor after a request fails. Another try can cure
+/// the first (a dropped connection, an overloaded or failed server). After the second the
+/// person has to fix something, such as the sign-in, and after the third the conversation
+/// holds too much for one request. The last is from earlier clients. Like the welcome
+/// example, each stands in for an empty draft.
+const FAILURE_HINTS: [&str; 4] = [
+    "Send a message to try again",
+    "Once fixed, send a message",
+    "Run /rewind to go back",
+    "Resend your message to try again",
+];
+
+/// One of Claude Code's own placeholders for an empty editor: the welcome example or a
+/// failure hint. Claude Code sets a no-break space after its mark; older clients drew a
 /// plain one.
 ///
-/// Missing for lack of ink: the client draws its placeholder dim, and the grid does not
-/// keep that. It does keep the cursor, and the client holds its insertion point on the
-/// placeholder's first letter, where typing the same words would never leave it.
+/// This is for a client that draws without ink, such as one with `NO_COLOR`. [`rows`] leaves the
+/// client's words out by their dim ink, whatever they say. The client holds its insertion point on
+/// the placeholder's first letter, where typing the same words would never leave it.
 /// [`Composer::placeholder`] says where that is, and only a reader that knows the cursor
-/// counts the placeholder as an empty editor. The suggestion a finished turn leaves in the
-/// editor has free wording, so it cannot be told from a draft without ink and reads as a
-/// draft.
+/// counts the placeholder as an empty editor.
 fn placeholder(prompt: &str) -> bool {
     let Some(text) = prompt
         .strip_prefix('❯')
@@ -551,7 +936,7 @@ fn placeholder(prompt: &str) -> bool {
     else {
         return false;
     };
-    eq_norm_words(text, RESEND_HINT)
+    FAILURE_HINTS.iter().any(|hint| eq_norm_words(text, hint))
         || strip_prefix_norm(text, "Try \"")
             .and_then(|example| strip_suffix_norm(example, "\""))
             .is_some_and(|example| {
@@ -559,17 +944,53 @@ fn placeholder(prompt: &str) -> bool {
             })
 }
 
+/// The rows of the screen without the words that the client itself put into an empty editor: an
+/// example, or after a turn its suggestion for the next prompt. It draws them in dim ink on one
+/// row, which it cuts off at the edge, and keeps the cursor on the first letter. Typed or pasted
+/// text takes their place. Tab and the right arrow take them over, and then they have ordinary
+/// ink, as every draft has.
+pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
+    let mut lines = screen.visible_lines();
+    let (row, col) = screen.cursor();
+    let Some((top, bottom, _)) = composer_bounds(&lines) else {
+        return lines;
+    };
+    let cells = &screen.grid()[row];
+    let mark: String = cells[..col].iter().collect();
+    if row == top + 1
+        && matches!(mark.trim(), "❯" | ">")
+        && mark.ends_with(char::is_whitespace)
+        && cells[col] != ' '
+        && screen.dim_from(row, col)
+        && lines[row + 1..bottom].iter().all(|line| is_blank(line))
+    {
+        lines[row] = mark;
+    }
+    lines
+}
+
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
 /// row with text.
 pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)> {
+    let lines = above_title_rule(lines);
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let bottom = (last.saturating_sub(STATUS_ROWS)..=last)
         .rev()
         .find(|row| is_rule(&lines[*row]))?;
     let top = (bottom.saturating_sub(DRAFT_ROWS)..bottom)
         .rev()
-        .find(|row| is_rule(&lines[*row]) || named_limit_rule(lines, *row))?;
+        .find(|&row| {
+            is_rule(&lines[row]) || titled_rule(&lines[row], &lines[row + 1], &lines[bottom])
+        })?;
     Some((top, bottom, last))
+}
+
+/// Only the conversation above the editor contains the notice. A new
+/// client can show that history before it has attempted its first turn.
+pub fn claude_limit_in_history(lines: &[String]) -> bool {
+    composer_bounds(lines).is_some_and(|(top, bottom, _)| {
+        live_notice(lines, top, bottom).is_none() && inline_limit_notice(&lines[..top]).is_some()
+    })
 }
 
 /// The composer at the bottom of a Claude Code screen: a prompt row between two rules, with
@@ -586,14 +1007,22 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
 /// ```
 ///
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
-/// `⎿` limit response directly above an idle composer's top rule.
+/// `⎿` limit response directly above an idle composer's top rule. That the client goes on
+/// with credits is read above the composer too ([`pays_above`]), and at the right end of a row
+/// below it ([`below_editor`]).
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
+    composer_with_status(lines).map(|(editor, _)| editor)
+}
+
+pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[String])> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
-    let status_limit_notice = status.first().is_some_and(|l| limit_notice(l));
+    let status_limit_notice = status_notice(status);
     if status.iter().enumerate().any(|(row, l)| {
         is_pointer_row(l)
-            || if status_limit_notice && (1..=LIMIT_NOTICE_ROWS).contains(&row) {
+            || if status_limit_notice == Some(ClaudeLimitNotice::Refusal)
+                && (1..=LIMIT_NOTICE_ROWS).contains(&row)
+            {
                 waiting_row_hint(l)
             } else {
                 is_dialog_hint(l)
@@ -629,13 +1058,20 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
             .rev()
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
-    let limit_notice = status_limit_notice || (!working && inline_limit_notice(&lines[..top]));
-    Some(Composer {
-        empty,
-        placeholder,
-        working,
-        limit_notice,
-    })
+    // A paid continuation can leave the earlier refusal above the editor.
+    let limit_notice = live_notice(lines, top, bottom).or_else(|| {
+        (!working && inline_limit_notice(&lines[..top]).is_some())
+            .then_some(ClaudeLimitNotice::Refusal)
+    });
+    Some((
+        Composer {
+            empty,
+            placeholder,
+            working,
+            limit_notice,
+        },
+        status,
+    ))
 }
 
 /// A numbered or pointed row of the limit menu, with the label a wrapped row adds to.
@@ -677,10 +1113,8 @@ fn limit_choice(line: &str) -> Option<(LimitChoice, Option<usize>)> {
     })
 }
 
-/// Claude's limit choices are distinguished by the two wait actions, numbered first and
-/// second. The choices after them vary with the plan (switching models, adding funds,
-/// upgrading), and there may be none. Only the final numbered menu is read, so quoted
-/// refusal text and the wording of a payment offer cannot trigger it.
+/// The first wait choice identifies Claude's limit menu even on plans without
+/// automatic continuation. Only read the final numbered menu and its key hints.
 pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
     model_limit_parts(lines).is_some()
 }
@@ -708,15 +1142,15 @@ impl LimitMenu {
     }
 }
 
-/// Claude's limit menu at the foot of the screen, read as [`LimitMenu`].
+/// Only a unique automatic wait choice gives Vapor a target for the keyboard.
 pub(crate) fn limit_menu(lines: &[String]) -> Option<LimitMenu> {
-    model_limit_parts(lines).map(|(_, selected)| LimitMenu { selected, wait: 1 })
+    model_limit_parts(lines)?.1
 }
 
 /// The model a limit stopped, as Claude's model-limit menu names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LimitedModel {
-    /// The menu's heading names the model: `You've hit your Fable limit`.
+    /// The refusal names the model, as in `You've hit your Fable limit`.
     Named(String),
     /// Older clients say `You've hit your limit for this model.` and name none.
     Unnamed,
@@ -728,18 +1162,58 @@ const HEADING_ROWS: usize = 3;
 /// Longest model name read from a heading. Claude Code names a family (`Fable`, `Opus`).
 const MODEL_NAME_CHARS: usize = 24;
 
-/// The model a Claude model-limit menu at the foot of the screen names, read only from
-/// the block right above its choices. `None` when the screen does not end in that menu,
-/// or when its heading, if in view, does not say the limit is on one model.
+/// The refusal can be inline above an idle editor or in a menu heading.
+/// Claude Code 2.1.357 leaves it above the menu rule, sometimes many blank
+/// rows away. Only the last notice there can name the model.
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
-    let (heading, _) = model_limit_parts(lines)?;
-    let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+    let (rows, inline) = if let Some((heading, _)) = model_limit_parts(lines) {
+        let last = heading.last()?;
+        if eq_norm_words(last, "What do you want to do?") {
+            let question = lines.iter().rposition(|row| row == last)?;
+            let (rule, above) = lines[..question].split_last()?;
+            let rule = rule.trim_end();
+            if !is_frame_rule(rule, '▔') && !is_frame_rule(rule, '─') {
+                return None;
+            }
+            // The classic renderer shows the command that opened the menu under the refusal.
+            let above = match above.iter().rposition(|row| !is_blank(row)) {
+                Some(at) if eq_norm_words(&above[at], "❯ /rate-limit-options") => &above[..at],
+                _ => above,
+            };
+            (last_inline_limit(above, above.len())?, true)
+        } else {
+            let heading = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+            let rows = heading
+                .rsplit(|row| {
+                    is_frame_rule(row.trim_end(), '─') || is_frame_rule(row.trim_end(), '▔')
+                })
+                .next()?;
+            (rows, false)
+        }
+    } else {
+        let editor = composer(lines)?;
+        if editor.limit_notice != Some(ClaudeLimitNotice::Refusal)
+            || editor.working
+            || !editor.empty
+        {
+            return None;
+        }
+        let (top, _, _) = composer_bounds(lines)?;
+        (inline_limit_notice(&lines[..top])?, true)
+    };
     let text = rows
         .iter()
         .map(|row| row.trim())
         .collect::<Vec<_>>()
         .join(" ");
-    let rest = split_once_ci(&text, "hit your ")?.1;
+    // In older menus the heading itself must begin with the refusal. A quote
+    // inside an answer or a command can contain the same words.
+    let body = if inline {
+        text.strip_prefix('⎿')?
+    } else {
+        notice_body(&text)
+    };
+    let rest = strip_prefix_norm_words(body, "You've hit your")?.trim_start();
     if strip_prefix_norm_words(rest, "limit for this model").is_some() {
         return Some(LimitedModel::Unnamed);
     }
@@ -793,10 +1267,13 @@ fn is_limit_menu_hint(footer: &[String]) -> bool {
     (2..=4).contains(&count) && has_confirm && has_cancel
 }
 
-/// The block of rows right above Claude's model-limit choices (empty when there is none)
-/// and the choice the pointer is on, when the screen ends in that menu.
-fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
-    const STOP: &str = "Stop and wait for limit to reset";
+/// The heading above Claude's limit choices and, when available, the way to wait here.
+fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)> {
+    const STOP: [&str; 2] = [
+        "Stop and wait for limit to reset",
+        "Wait for limit to reset",
+    ];
+    let lines = above_title_rule(lines);
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
@@ -807,11 +1284,11 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
         return None;
     }
     let block = blocks.next()?;
-    let mut choices: Vec<LimitChoice> = Vec::with_capacity(LIMIT_CHOICES);
+    let mut choices: Vec<LimitChoice> = Vec::with_capacity(block.len());
     for line in block {
         let (row, number) = limit_choice(line)?;
         if let Some(number) = number {
-            if number != choices.len() + 1 || number > LIMIT_CHOICES {
+            if number != choices.len() + 1 {
                 return None;
             }
             choices.push(row);
@@ -826,19 +1303,28 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
             previous.label.push_str(&row.label);
         }
     }
-    let [first, second, ..] = choices.as_slice() else {
+    let [first, _, ..] = choices.as_slice() else {
         return None;
     };
     let selected = choices.iter().position(|choice| choice.selected)?;
-    (choices.iter().all(|choice| choice.column == first.column)
-        && eq_norm_compact_rows(&[first.label.as_str()], STOP)
-        && waits_here(&second.label)
-        && choices.iter().filter(|choice| choice.selected).count() == 1)
-        .then(|| (blocks.next().unwrap_or(&[]), selected))
+    if !STOP
+        .iter()
+        .any(|label| eq_norm_compact_rows(&[first.label.as_str()], label))
+        || choices.iter().any(|choice| choice.column != first.column)
+        || choices.iter().filter(|choice| choice.selected).count() != 1
+    {
+        return None;
+    }
+    let mut waits = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| waits_here(&choice.label));
+    let menu = match (waits.next(), waits.next()) {
+        (Some((wait, _)), None) => Some(LimitMenu { selected, wait }),
+        _ => None,
+    };
+    Some((blocks.next().unwrap_or(&[]), menu))
 }
-
-/// The most choices Claude's limit menu offers: the two waits and up to three offers.
-const LIMIT_CHOICES: usize = 5;
 
 /// Claude's choice to wait at the limit and continue on its own, in each of the client's
 /// wordings: at a time it names, shortly, or when the limit resets.
@@ -880,7 +1366,7 @@ fn is_menu_hint(line: &str) -> bool {
 pub(crate) fn legacy_limit_menu(lines: &[String]) -> bool {
     let mut tail: [&str; LEGACY_TAIL_ROWS] = [""; LEGACY_TAIL_ROWS];
     let mut count = 0;
-    for line in lines.iter().rev() {
+    for line in above_title_rule(lines).iter().rev() {
         let row = strip_box_frame(line);
         if row.is_empty() || is_decorative(row) {
             continue;
@@ -965,7 +1451,10 @@ mod tests {
 
     /// The reading where the terminal's width is not known: (folder, selected, accept).
     fn read(rows: &[String]) -> Option<(String, usize, usize)> {
-        folder_question(rows, None).map(|q| (q.folder, q.selected, q.accept))
+        folder_question(rows, None).map(|q| {
+            assert_eq!(q.repository, None);
+            (q.folder.unwrap_or_default(), q.selected, q.accept)
+        })
     }
 
     fn row_with(rows: &[String], text: &str) -> usize {
@@ -975,7 +1464,7 @@ mod tests {
     }
 
     fn accepting(label: &str) -> bool {
-        choice_words(label).is_some_and(|words| accepts(&words))
+        choice_words(label).is_some_and(|words| accepts(&words) == Some(Covers::Folder))
     }
 
     fn declining(label: &str) -> bool {
@@ -1373,7 +1862,7 @@ mod tests {
         empty: true,
         placeholder: None,
         working: false,
-        limit_notice: false,
+        limit_notice: None,
     };
 
     #[test]
@@ -1393,6 +1882,9 @@ mod tests {
         for (placeholder, column) in [
             ("❯\u{a0}Try \"fix lint errors\"", 2),
             ("❯ Try \"how does main.rs work?\"", 2),
+            ("❯\u{a0}Send a message to try again", 2),
+            ("❯\u{a0}Once fixed, send a message", 2),
+            ("❯\u{a0}Run /rewind to go back", 2),
             ("❯ Resend your message to try again", 2),
             (" ❯ Try \"fix lint errors\"", 3),
         ] {
@@ -1413,6 +1905,9 @@ mod tests {
             &["❯ Press up to edit queued messages"],
             &["❯ Try \"a\" and \"b\""],
             &["❯ Try this"],
+            &["❯ Send a message to try again tomorrow"],
+            &["❯ Once fixed, send a message to the group"],
+            &["❯ /rewind"],
             &["! ls -la"],
             &["# remember this"],
         ] {
@@ -1540,11 +2035,17 @@ mod tests {
         const WAITING: &str =
             "    Continuing automatically at 10pm · Esc to cancel · /usage-credits to continue now";
         let noticed = |status: &[&str]| {
-            composer(&composed(&["⏺ Done."], &["❯ "], status)).map(|c| c.limit_notice)
+            composer(&composed(&["⏺ Done."], &["❯ "], status)).map(|c| c.limit_notice.is_some())
         };
         assert_eq!(noticed(&[NOTICE, WAITING]), Some(true));
         assert_eq!(noticed(&[NOTICE]), Some(true));
         assert_eq!(noticed(&["  Usage limit reached"]), Some(true));
+        for notice in [
+            "Usage limit reached · set to continue automatically at 10pm",
+            "Usage limit reached again · set to continue automatically at 10pm",
+        ] {
+            assert_eq!(noticed(&[notice]), Some(true));
+        }
         // The waiting row can wrap once.
         assert_eq!(
             noticed(&[
@@ -1559,9 +2060,13 @@ mod tests {
             "  ⚠ Usage limit reached · limit resets 10pm · wrapping up",
             "  ⚠ Usage limit reached soon",
             "  ⚠ Usage limit reached · limit resets ",
+            "  Usage limit reached again · set to continue automatically at",
+            "  Usage limit reached · wrapping up",
+            "  Fable limit reached · continuing on Opus",
             "  Approaching usage limit · resets 10pm",
         ] {
             assert_eq!(noticed(&[other]), Some(false), "{other}");
+            assert!(!using_credits(other, None));
         }
         // Lower down it is some other status row.
         assert_eq!(noticed(&["  ⏵⏵ auto mode on", NOTICE]), Some(false));
@@ -1574,6 +2079,58 @@ mod tests {
         // Above the composer the same words are conversation.
         let quoted = composed(&[NOTICE, WAITING], &["❯ "], &STATUS);
         assert_eq!(composer(&quoted), Some(IDLE));
+    }
+
+    #[test]
+    fn an_offer_or_an_incomplete_notice_does_not_mean_paid_use() {
+        for row in [
+            "Switch to usage credits",
+            "Add funds to continue with usage credits",
+            "Now using usage credits?",
+            "Now using credits?",
+            "Now using credits · press Enter to confirm",
+            "You're now using usage credits · Your 5-hour limit resets",
+            "Now using usage credits · Your weekly limit resets 2pm · press Enter",
+            "Usage limit reached · brief included wrap-up, then usage credits?",
+            "Usage limit reached · brief included wrap-up, then usage credits · press Enter",
+        ] {
+            assert!(!using_credits(row, None), "{row}");
+        }
+    }
+
+    #[test]
+    fn some_inline_refusals_have_no_reset_time() {
+        for body in [
+            "You've hit your limit",
+            "You've hit your usage limit",
+            "You've hit your session limit",
+            "You've hit your channel's monthly spend limit.",
+            "You've hit your monthly spend limit · /usage-credits to raise it",
+            "You're out of usage credits · /usage-credits to buy more",
+            "You're out of usage credits. Switch to another model",
+            "You're out of usage credits. /model to switch models.",
+            "You're out of extra usage",
+            "Your organization is out of usage credits. Contact your admin to add more.",
+            "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
+            "Your organization is out of usage credits for Claude Code · Add credits",
+        ] {
+            let inline = format!("  ⎿  {body}");
+            assert!(inline_limit_notice(&screen(&[&inline])).is_some(), "{body}");
+        }
+        assert!(
+            inline_limit_notice(&screen(&[
+                "  ⎿  You’re out of usage credits ·",
+                "     /usage-credits to buy more",
+            ]))
+            .is_some()
+        );
+        for body in [
+            "You've hit your fast limit",
+            "You've hit your limit soon",
+            "You're out of usage credits?",
+        ] {
+            assert!(!matches_inline_limit_words(body, &[]), "{body}");
+        }
     }
 
     #[test]
@@ -1608,7 +2165,6 @@ mod tests {
         for (row, text) in [
             (2, "   1. Stop and wait for limit to reset"),
             (2, " ❯ 1. Stop"),
-            (3, "   2. Wait here, then continue automatically at"),
             (3, " ❯ 2. Wait here, then continue automatically at 10pm"),
             (4, "   4. Switch to usage credits"),
             (6, " Press any key"),
@@ -1641,7 +2197,8 @@ mod tests {
                 String::new(),
                 " Enter to confirm · Esc to cancel".to_string(),
             ]);
-            model_limit_menu(&rows)
+            assert!(model_limit_menu(&rows));
+            limit_menu(&rows).is_some()
         };
         let funds = ["   3. Add funds to continue with usage credits"];
         for wait in [
@@ -1653,7 +2210,7 @@ mod tests {
         ] {
             assert!(menu(wait, &funds), "{wait}");
         }
-        // The other choices depend on the plan: none, or as many as three.
+        // Other choices depend on the plan and can change with the client.
         let w = "Wait here, then continue automatically when the limit resets";
         assert!(menu(w, &[]));
         assert!(menu(
@@ -1664,7 +2221,7 @@ mod tests {
                 "   5. Upgrade your plan",
             ]
         ));
-        assert!(!menu(
+        assert!(menu(
             w,
             &[
                 "   3. Switch to Opus",
@@ -1673,7 +2230,7 @@ mod tests {
                 "   6. Something else",
             ]
         ));
-        // Cut-off or unknown wait wordings are not the menu.
+        // A cut-off or unknown label must never authorize a key.
         for wait in [
             "Wait here, then continue automatically",
             "Wait here, then continue automatically at",
@@ -1694,6 +2251,114 @@ mod tests {
             " Enter to confirm · Esc to cancel",
         ];
         assert!(model_limit_menu(&screen(&wrapped)));
+    }
+
+    #[test]
+    fn a_free_reset_among_the_choices_doesnt_hide_the_limit_menu() {
+        // Claude Code 2.1.357 adds its free resets to the choices.
+        let state = |choices: &[&str]| {
+            let mut rows = vec!["  What do you want to do?", ""];
+            rows.extend_from_slice(choices);
+            rows.extend_from_slice(&["", "  enter to confirm · esc to cancel"]);
+            crate::classify_claude_code_lines(&screen(&rows))
+        };
+        let stop = "  ❯ 1. Stop and wait for limit to reset";
+        let wait = "    2. Wait here, then continue automatically at Dec 26 at 1:45pm";
+        let limit = crate::ClaudeCodeState::LimitDialog;
+        assert_eq!(
+            state(&[stop, wait, "    3. Switch to usage credits"]),
+            limit
+        );
+        let without_wait = [
+            stop,
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Switch to usage credits",
+        ];
+        let every_choice = [
+            stop,
+            wait,
+            "    3. Switch to Opus",
+            "    4. Use a weekly reset (1 left, until Jan 3)",
+            "    5. Switch to usage credits",
+            "    6. Upgrade your plan",
+        ];
+        for choices in [&without_wait[..], &every_choice[..]] {
+            assert_eq!(state(choices), limit, "{choices:?}");
+        }
+    }
+
+    /// Put Claude Code 2.1.357's admin, funding, and reset labels, then an
+    /// unfamiliar label, in the second position of the recorded menu.
+    #[test]
+    fn a_limit_menu_without_the_choice_to_wait_here_is_a_limit_menu() {
+        for second in [
+            "    2. Ask your admin for more usage",
+            "    2. Add funds to continue with usage credits",
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    2. Another option",
+        ] {
+            let rows = screen(&[
+                "❯ Now do the long task.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "",
+                "  enter to confirm · esc to cancel",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::LimitDialog,
+                "{second}"
+            );
+            assert_eq!(limit_menu(&rows), None, "{second}");
+        }
+    }
+
+    #[test]
+    fn only_one_explicit_wait_choice_can_receive_enter() {
+        let mut rows = screen(&[
+            "  What do you want to do?",
+            "",
+            "    1. Stop and wait for limit to reset",
+            "  ❯ 2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Wait here, then continue automatically at 10pm",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert_eq!(
+            limit_menu(&rows).unwrap().step_to_wait(),
+            crate::FolderStep::MoveDown
+        );
+        rows[3] = "    2. Use a weekly reset (1 left, until Jan 3)".into();
+        rows[4] = "  ❯ 3. Wait here, then continue automatically at 10pm".into();
+        assert_eq!(
+            limit_menu(&rows).unwrap().step_to_wait(),
+            crate::FolderStep::Confirm
+        );
+        rows[3] = "    2. Wait here, then continue automatically shortly".into();
+        assert!(model_limit_menu(&rows));
+        assert_eq!(limit_menu(&rows), None);
+    }
+
+    #[test]
+    fn the_question_about_the_monthly_spend_limit_sells_usage() {
+        // Claude Code 2.1.357 asks this when paid usage reaches the limit for the month.
+        let rows = screen(&[
+            "  ❯ 1. Wait for limit to reset",
+            "    2. Adjust monthly spend limit: remove limit",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert!(crate::offers_paid_usage_lines(&rows));
+        assert_eq!(
+            crate::classify_claude_code_lines(&rows),
+            crate::ClaudeCodeState::LimitDialog
+        );
+        assert_eq!(limit_menu(&rows), None);
     }
 
     #[test]
@@ -1793,7 +2458,6 @@ mod tests {
 
     #[test]
     fn the_model_limit_menu_names_the_model_its_heading_names() {
-        // spec[verify session.rotation.none-left]
         let menu = |heading: &[&str]| {
             let mut rows = heading.to_vec();
             rows.extend_from_slice(&[
@@ -1817,11 +2481,79 @@ mod tests {
             menu(&["⏺ Earlier reply.", "", "  You've hit your Sonnet limit."]),
             named("Sonnet")
         );
+        // Claude Code 2.1.357 puts the refusal above the rule, sometimes
+        // with blank rows between the last answer and the menu.
+        let recent = |line| menu(&[line, "", "", "▔▔▔▔▔▔▔▔", "  What do you want to do?"]);
+        assert_eq!(
+            recent("  ⎿  You've hit your Opus limit · resets Mon at 7pm"),
+            named("Opus")
+        );
+        assert_eq!(
+            recent("  ⏺ You've hit your Opus limit · resets Mon at 7pm"),
+            None
+        );
+        assert_eq!(
+            recent("  ⎿  You've hit your weekly limit · resets Mon at 7pm"),
+            None
+        );
         // A narrow window wraps the heading.
         assert_eq!(
             menu(&["  You've hit your", "  Fable limit"]),
             named("Fable")
         );
+        // The newer menu leaves the refusal in the conversation above its rule.
+        let question = "  What do you want to do?";
+        let notice = "  ⎿  You’ve hit your Sonnet limit · resets 10pm";
+        assert_eq!(
+            menu(&[
+                "  ⎿  You’ve hit your Sonnet",
+                "     limit · resets 10pm",
+                "",
+                RULE,
+                question
+            ]),
+            named("Sonnet")
+        );
+        assert_eq!(menu(&[notice, RULE, question]), named("Sonnet"));
+        let wait = "✻ Waiting for 2 background agents to finish";
+        assert_eq!(
+            menu(&[notice, "", wait, "", RULE, question]),
+            named("Sonnet")
+        );
+        assert_eq!(
+            limited_model(&composed(&[notice, "", wait, ""], &["❯ "], &STATUS)),
+            named("Sonnet")
+        );
+        // The same inline refusal above the editor stops naming a model
+        // once Claude continues on credits.
+        let editor = |status: &[&str]| composed(&[notice], &["❯ "], status);
+        assert_eq!(limited_model(&editor(&STATUS)), named("Sonnet"));
+        assert_eq!(limited_model(&editor(&["  Now using usage credits"])), None);
+        // A real wait menu can follow a tool that printed a different model's limit.
+        for quote in ["⏺ Bash(cat notice.txt)", "⏺ The previous error was"] {
+            assert_eq!(menu(&[quote, notice, "", RULE, question]), None);
+            assert_eq!(
+                limited_model(&composed(&[quote, notice], &["❯ "], &STATUS)),
+                None
+            );
+        }
+        assert_eq!(menu(&["⏺ You've hit your Opus limit"]), None);
+        assert_eq!(menu(&["❯ You've hit your Opus limit"]), None);
+        assert_eq!(menu(&["⏺ Bash(cat notice.txt)", notice]), None);
+        assert_eq!(
+            menu(&[RULE, "  You've hit your Fable limit"]),
+            named("Fable")
+        );
+        for newer in [
+            "❯ A new request",
+            "⏺ A later answer",
+            "  ⎿  You've hit your weekly limit · resets 10pm",
+            "  ⎿  You've hit your Fable limit",
+        ] {
+            assert_eq!(menu(&[notice, newer, "", RULE, question]), None, "{newer}");
+        }
+        assert_eq!(menu(&[notice, "", question]), None);
+        assert_eq!(menu(&[notice, "────", question]), None);
         // Older clients do not name the model.
         assert_eq!(
             menu(&["  You've hit your limit for this model."]),
@@ -1838,7 +2570,7 @@ mod tests {
             assert_eq!(menu(&[heading]), None, "{heading}");
         }
         assert_eq!(menu(&[]), None);
-        // Not a model-limit menu: nothing is read, whatever the conversation says.
+        // A reply quoting the refusal is not a notice from the client.
         assert_eq!(
             limited_model(&screen(&[
                 "⏺ You've hit your Fable limit",
@@ -1850,6 +2582,46 @@ mod tests {
             None
         );
         assert_eq!(limited_model(&[]), None);
+    }
+
+    /// Claude Code 2.1.357 names the model above the question, in the conversation.
+    #[test]
+    fn the_model_is_read_from_the_refusal_above_the_limit_menu() {
+        let menu = |refusal: &str, second: &str| {
+            limited_model(&screen(&[
+                "❯ Now do the long task.",
+                refusal,
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "    3. Switch to usage credits",
+                "",
+                "  enter to confirm · esc to cancel",
+            ]))
+        };
+        for second in [
+            "    2. Wait here, then continue automatically at Dec 25 at 1:46pm",
+            "    2. Ask your admin for more usage",
+        ] {
+            assert_eq!(
+                menu(
+                    "  ⎿  You've hit your Opus limit · resets Dec 25 at 1:46pm (UTC)",
+                    second
+                ),
+                Some(LimitedModel::Named("Opus".to_string()))
+            );
+            // A limit on the whole login names no model.
+            assert_eq!(
+                menu(
+                    "  ⎿  You've hit your weekly limit · resets Dec 25 at 1:46pm (UTC)",
+                    second
+                ),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1896,6 +2668,87 @@ mod tests {
         ] {
             assert!(!asked(rows), "{rows:?}");
         }
+    }
+
+    /// Claude Code 2.1.357 can show background work under a refusal.
+    /// These rows come from separate frames in the helper recordings.
+    #[test]
+    fn a_refusal_above_a_row_about_background_agents_stops_the_session() {
+        use crate::ClaudeCodeState::{ClientResetWait, EmptyInputBox, Unknown, Working};
+        let mut rows = screen(&[
+            "❯ Now do the long task.",
+            "  ⎿  You've hit your weekly limit · resets Dec 26 at 2:02pm (UTC)",
+            "",
+            "✻ Waiting for 1 background agent to finish",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+        ]);
+        assert_eq!(crate::classify_claude_code_lines(&rows), ClientResetWait);
+        for status in [
+            "✻ Waiting for 2 background agents to finish",
+            "✻ Waiting for 1 dynamic workflow to finish",
+        ] {
+            rows[3] = status.into();
+            assert_eq!(crate::classify_claude_code_lines(&rows), ClientResetWait);
+        }
+        for other in [
+            "⏺ Waiting for 1 background agent to finish",
+            "  ✻ Waiting for 1 background agent to finish",
+            "✻ Waiting for 0 background agents to finish",
+            "✻ Waiting for 1 background agent to finish later",
+        ] {
+            rows[3] = other.into();
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                EmptyInputBox,
+                "{other}"
+            );
+        }
+        rows[3] = "✻ Waiting for 1 background agent to finish".into();
+        rows[6] = "❯ draft".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), Unknown);
+        rows[6] = "❯ ".into();
+        rows[8] = "  esc to interrupt".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), Working);
+        rows[8] = "  ? for shortcuts".into();
+        rows[0] = "⏺ Bash(cat notice.txt)".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), EmptyInputBox);
+    }
+
+    /// These refusals use Claude Code 2.1.357's strings in synthetic frames.
+    #[test]
+    fn refusals_without_a_reset_time_stop_the_session() {
+        for words in [
+            "You've hit your org's monthly spend limit · contact your admin to increase it",
+            "You've hit your channel's monthly spend limit.",
+            "You're out of usage credits. /model to switch models.",
+            "The organization you're using is out of usage credits for Claude Code · Whoever manages its billing can add credits",
+        ] {
+            let refusal = format!("  ⎿  {words}");
+            let rows = screen(&[
+                "❯ ship the patch",
+                &refusal,
+                "",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::ClientResetWait,
+                "{words}"
+            );
+        }
+        let first = "  ⎿  You’ve hit your org’s monthly spend limit ·";
+        assert!(
+            inline_limit_notice(&screen(&[first, "     contact your admin to increase it"]))
+                .is_some()
+        );
+        assert!(inline_limit_notice(&screen(&[first, "     contact your admin"])).is_none());
     }
 
     #[test]
@@ -1974,6 +2827,10 @@ mod tests {
             RULE,
             "  week 52% (resets Mon 19:00)",
         ]);
+        assert_eq!(
+            limited_model(&narrow_wrapped),
+            Some(LimitedModel::Named("Fable".into()))
+        );
         assert_eq!(
             crate::classify_claude_code_lines(&narrow_wrapped),
             crate::ClaudeCodeState::ClientResetWait

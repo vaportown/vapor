@@ -70,14 +70,15 @@ EXAMPLES:
 /// Specification of a top-level `vapor` command for completion generation.
 ///
 /// Lists glossary command and flag names only; retired aliases are omitted.
-struct CommandSpec {
-    name: &'static str,
+pub struct CommandSpec {
+    pub name: &'static str,
     description: &'static str,
-    subcommands: &'static [&'static str],
+    pub subcommands: &'static [&'static str],
     flags: &'static [&'static str],
 }
 
 const PROVIDER_FLAGS: &[&str] = &[
+    "--here",
     "--session",
     "--no-auto-approve",
     "--no-auto-continue",
@@ -88,20 +89,32 @@ const PROVIDER_FLAGS: &[&str] = &[
     "--help",
 ];
 
-// Keep output flags off the launch command. In particular, --a should complete to --auto.
-const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[
-    ("models", "all"),
-    ("status", "json"),
-    ("benchmarks", "json"),
+// Keep subcommand-only flags off the launch command (except --no-zdr, which applies to both).
+const OPENCODE_OUTPUT_FLAGS: &[(&str, &[&str])] = &[
+    (
+        "models",
+        &["all", "max-price", "min-bench", "open-weight", "no-zdr"],
+    ),
+    ("status", &["json"]),
 ];
 
-const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        name: "tui",
-        description: "Launch the interactive TUI",
-        subcommands: &[],
-        flags: &["--no-graphics", "--graphics", "-h", "--help"],
-    },
+// The build script generates the completions without linking vapor-proto.
+const SETTING_NAMES: &[&str] = &[
+    "model-quality",
+    "claim-resets",
+    "approve-permissions",
+    "continue-turns",
+    "switch-logins",
+    "summarize-sessions",
+    "other-clients",
+    "renew-sign-ins",
+];
+
+pub(super) fn switches() -> &'static [&'static str] {
+    &SETTING_NAMES[1..]
+}
+
+pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "claude",
         description: "Start a Claude Code session",
@@ -124,33 +137,21 @@ const COMMANDS: &[CommandSpec] = &[
         name: "opencode",
         description: "Start OpenCode with OpenRouter or local Ollama models",
         subcommands: &[
-            "install",
-            "setup",
-            "status",
-            "login",
-            "logout",
-            "models",
-            "usage",
-            "credits",
-            "budget",
-            "resolve",
-            "benchmarks",
+            "install", "setup", "status", "login", "logout", "models", "usage", "credits",
+            "budget", "resolve",
         ],
         flags: &[
-            "--auto",
-            "--choice",
-            "--min-terminal-score",
+            "--here",
             "--model",
             "--local",
+            "--no-zdr",
+            "--auto",
+            "--approvals",
+            "--no-auto-approve",
+            "--no-auto-continue",
             "-h",
             "--help",
         ],
-    },
-    CommandSpec {
-        name: "agent",
-        description: "Answer one app request on the selected provider",
-        subcommands: &["claude", "codex", "agy"],
-        flags: &["--stdio"],
     },
     CommandSpec {
         name: "dispatch",
@@ -179,66 +180,11 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["-h", "--help"],
     },
     CommandSpec {
-        name: "field",
-        description: "Manage Field apps, quotes, memory, selections, and fuel marks",
-        subcommands: &[
-            "app",
-            "quotes",
-            "memory",
-            "selection",
-            "fuel-marks",
-            "feedback",
-        ],
-        flags: &["--stdin", "--markdown", "--app", "--digest", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "notes",
-        description: "Manage private meeting transcripts",
-        subcommands: &["save", "read", "list", "library", "forget"],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "links",
-        description: "Find and save articles and PDF readings",
-        subcommands: &[
-            "save",
-            "import-pdf",
-            "read",
-            "list",
-            "search",
-            "choices",
-            "edit",
-            "keep",
-            "forget",
-            "status",
-            "on",
-            "off",
-        ],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "panel",
-        description: "Read or arrange tabs in a conversation",
-        subcommands: &["read", "set"],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
         name: "history",
-        description: "Search and manage local prompt history and chapters",
-        subcommands: &[
-            "prompts",
-            "import",
-            "embed",
-            "chapters",
-            "turn",
-            "attachment",
-            "session-summaries",
-            "auto-summaries",
-        ],
+        description: "Read chapters and manage summaries of local sessions",
+        subcommands: &["chapters", "session-summaries", "auto-summaries", "forget"],
         flags: &[
             "--query-stdin",
-            "--after",
-            "--next-batch",
             "--source",
             "--daily-fuel",
             "--turn-fuel",
@@ -252,29 +198,12 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
-        name: "routing",
-        description: "Choose models for your work",
-        subcommands: &["show", "review", "preview", "setup", "set"],
-        flags: &[
-            "--json-stdin",
-            "--if-unchanged-stdin",
-            "--project",
-            "--cwd",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
         name: "mission",
-        description: "Create and steer a project Mission",
+        description: "Keep a piece of work going until it is done",
         subcommands: &[
-            "list",
-            "show",
-            "forum-claim-id",
-            "forum-claim",
-            "forum-claim-show",
+            "list", "show", "log", "edit", "worker", "pause", "resume", "archive", "reopen",
         ],
-        flags: &["--json-stdin", "-h", "--help"],
+        flags: &["-h", "--help"],
     },
     CommandSpec {
         name: "event",
@@ -283,87 +212,16 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--type", "--json", "-h", "--help"],
     },
     CommandSpec {
-        name: "backup",
-        description: "Back up, verify, and recover local data",
-        subcommands: &["create", "verify", "restore"],
-        flags: &["--from", "--to", "--key-file", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "files",
-        description: "Add, read, and restore local files",
-        subcommands: &[
-            "add", "ls", "meta", "cat", "path", "pin", "unpin", "rm", "restore", "trash", "status",
-            "export",
-        ],
-        flags: &[
-            "--kind",
-            "--held-by",
-            "--json",
-            "--after",
-            "--to",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "trigger",
-        description: "Run actions when events happen on this host",
-        subcommands: &["ls", "show"],
-        flags: &["--json", "-h", "--help"],
-    },
-    CommandSpec {
         name: "notification",
         description: "Read and answer what needs you on this host",
-        subcommands: &["ls", "form", "paired"],
+        subcommands: &["ls"],
         flags: &["--stdin", "--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "presence",
-        description: "Check whether the person is free before you interrupt",
-        subcommands: &["wait"],
-        flags: &["--until", "--timeout", "--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "attention",
-        description: "Wait for your turn to interrupt the person",
-        subcommands: &["take", "release", "status"],
-        flags: &[
-            "--for",
-            "--urgent",
-            "--now",
-            "--hold",
-            "--timeout",
-            "--pid",
-            "--json",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "connection",
-        description: "Inspect and manage host connections",
-        subcommands: &[],
-        flags: &["-h", "--help"],
     },
     CommandSpec {
         name: "ask",
         description: "Ask the person and wait for the answer",
         subcommands: &[],
-        flags: &[
-            "--choice",
-            "--many",
-            "--key",
-            "--no-wait",
-            "--forum",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "report",
-        description: "Leave the person a report",
-        subcommands: &[],
-        flags: &["--body", "--problem", "-h", "--help"],
+        flags: &["--choice", "--many", "--key", "--no-wait", "-h", "--help"],
     },
     CommandSpec {
         name: "land",
@@ -373,7 +231,6 @@ const COMMANDS: &[CommandSpec] = &[
             "--no-merge",
             "--merge",
             "--method",
-            "--forges",
             "--list",
             "--cancel",
             "-h",
@@ -399,12 +256,6 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
-        name: "forum",
-        description: "Publish from this session, read a Forum post or start a session from it",
-        subcommands: &["post", "show", "start"],
-        flags: &["--json", "--location-json", "--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
         name: "trail",
         description: "Run Vapor Trail on this machine",
         subcommands: &["status", "list", "show", "fuel", "forecast", "advise"],
@@ -419,21 +270,9 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "sessions",
-        description: "List, view, approve, or resume sessions",
-        subcommands: &["view", "approve", "resume"],
+        description: "List, approve, or resume sessions",
+        subcommands: &["approve", "resume"],
         flags: &["--all", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "fuel",
-        description: "Review and read a host Fuel chart",
-        subcommands: &["view"],
-        flags: &["-h", "--help"],
-    },
-    CommandSpec {
-        name: "workflow",
-        description: "List bundled workflows and their pinned links",
-        subcommands: &["list"],
-        flags: &["-h", "--help"],
     },
     CommandSpec {
         name: "harness",
@@ -451,6 +290,7 @@ const COMMANDS: &[CommandSpec] = &[
             "rm",
             "claim-reset",
             "renew",
+            "login",
         ],
         flags: &[
             "--id",
@@ -492,105 +332,22 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
-        name: "login",
-        description: "Sign in to Vapor Cloud",
-        subcommands: &[],
-        flags: &["--url", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "logout",
-        description: "Sign out of Vapor Cloud",
-        subcommands: &[],
-        flags: &["-h", "--help"],
-    },
-    CommandSpec {
-        name: "sync",
-        description: "Inspect the local sync queue and recover edits",
-        subcommands: &["status", "retry", "export", "answers", "select-answer"],
-        flags: &[
-            "--json",
-            "--to",
-            "--after",
-            "--questions-after",
-            "--project",
-            "--expected",
-            "--version",
-            "--choose",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "cloud",
-        description: "Inspect or link Vapor Cloud credentials",
-        subcommands: &["status", "link", "unlink"],
-        flags: &["--json-stdin", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "plugin",
-        description: "Manage plugins and built-in extensions",
-        subcommands: &[
-            "ls", "test", "reload", "new", "inspect", "registry", "install", "eject",
-        ],
-        flags: &[
-            "--capability",
-            "--events",
-            "--force",
-            "--approve",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
         name: "rex",
-        description: "Check Rex status and configure session recovery",
-        subcommands: &["status", "recovery"],
+        description: "Check Rex status, print a key for Rex, and configure session recovery",
+        subcommands: &["status", "key", "open", "recovery"],
         flags: &["--continue", "-h", "--help"],
     },
     CommandSpec {
         name: "search",
-        description: "Search Forum posts, session records, and indexed media",
+        description: "Search session titles and summaries",
         subcommands: &[],
         flags: &["--project", "-h", "--help"],
     },
     CommandSpec {
-        name: "index-media",
-        description: "Index a PNG, JPEG, or WAV file for search",
-        subcommands: &[],
-        flags: &["--project", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "describe",
-        description: "List local fact kinds and their evidence",
-        subcommands: &["fact"],
+        name: "settings",
+        description: "See or change what Vapor does by itself",
+        subcommands: SETTING_NAMES,
         flags: &["--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "facts",
-        description: "Find setup commands on this machine",
-        subcommands: &[],
-        flags: &["--json", "-h", "--help"],
-    },
-    CommandSpec {
-        name: "health",
-        description: "Inspect local performance and interruptions",
-        subcommands: &["development"],
-        flags: &[
-            "--json",
-            "--session",
-            "--mission",
-            "--harness",
-            "--model",
-            "--client",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "host",
-        description: "Sample local host health",
-        subcommands: &["health"],
-        flags: &["--json", "--count", "--every-ms", "-h", "--help"],
     },
     CommandSpec {
         name: "doctor",
@@ -662,6 +419,17 @@ fn generate_bash() -> String {
             continue;
         }
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "settings" {
+            let _ = writeln!(
+                out,
+                r#"            case "${{COMP_WORDS[COMP_CWORD-1]}}" in
+                model-quality) COMPREPLY=( $(compgen -W 'best balanced --json' -- "$cur") ); return 0 ;;
+                {}) COMPREPLY=( $(compgen -W 'on off --json' -- "$cur") ); return 0 ;;
+                on|off|best|balanced) COMPREPLY=( $(compgen -W '--json' -- "$cur") ); return 0 ;;
+            esac"#,
+                switches().join("|")
+            );
+        }
         if spec.name == "doctor" {
             out.push_str("            if (( COMP_CWORD >= 3 )); then\n");
             out.push_str("                COMPREPLY=()\n");
@@ -676,13 +444,25 @@ fn generate_bash() -> String {
         if spec.name == "opencode" {
             out.push_str("            if (( COMP_CWORD >= 3 )); then\n");
             out.push_str("                case \"${COMP_WORDS[2]}\" in\n");
-            for (name, flag) in OPENCODE_OUTPUT_FLAGS {
+            for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
+                let words = flags
+                    .iter()
+                    .map(|flag| format!("--{flag}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let _ = writeln!(out, "                    {name})");
                 out.push_str("                        COMPREPLY=()\n");
-                let _ = writeln!(
-                    out,
-                    "                        if (( COMP_CWORD == 3 )); then COMPREPLY=( $(compgen -W '--{flag}' -- \"$cur\") ); fi"
-                );
+                if flags.len() == 1 {
+                    let _ = writeln!(
+                        out,
+                        "                        if (( COMP_CWORD == 3 )); then COMPREPLY=( $(compgen -W '{words}' -- \"$cur\") ); fi"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "                        COMPREPLY=( $(compgen -W '{words}' -- \"$cur\") )"
+                    );
+                }
                 out.push_str("                        return 0 ;;\n");
             }
             out.push_str("                esac\n            fi\n");
@@ -747,6 +527,17 @@ fn generate_zsh() -> String {
             .map(|w| format!("'{}'", escape_single_quotes(w)))
             .collect();
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "settings" {
+            let _ = writeln!(
+                out,
+                r#"            case "${{words[CURRENT-1]}}" in
+                model-quality) _values 'quality' 'best' 'balanced' '--json'; return ;;
+                {}) _values 'setting' 'on' 'off' '--json'; return ;;
+                on|off|best|balanced) _values 'output' '--json'; return ;;
+            esac"#,
+                switches().join("|")
+            );
+        }
         if spec.name == "doctor" {
             out.push_str("            if (( CURRENT >= 4 )); then\n");
             out.push_str(
@@ -762,11 +553,23 @@ fn generate_zsh() -> String {
         if spec.name == "opencode" {
             out.push_str("            if (( CURRENT >= 4 )); then\n");
             out.push_str("                case \"${words[3]}\" in\n");
-            for (name, flag) in OPENCODE_OUTPUT_FLAGS {
-                let _ = writeln!(
-                    out,
-                    "                    {name}) (( CURRENT == 4 )) && _values '{name} options' '--{flag}'; return ;;"
-                );
+            for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
+                let values = flags
+                    .iter()
+                    .map(|flag| format!("'--{flag}'"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if flags.len() == 1 {
+                    let _ = writeln!(
+                        out,
+                        "                    {name}) (( CURRENT == 4 )) && _values '{name} options' {values}; return ;;"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "                    {name}) _values '{name} options' {values}; return ;;"
+                    );
+                }
             }
             out.push_str("                esac\n            fi\n");
         }
@@ -824,6 +627,22 @@ fn generate_fish() -> String {
                 "test (count (commandline -opc)) -gt 1; and test (commandline -opc)[2] = codex"
                     .to_owned();
         }
+        if spec.name == "settings" {
+            let _ = writeln!(
+                out,
+                "complete -c vapor -n '{condition}; and test (commandline -opc)[-1] = model-quality' -a 'best balanced'"
+            );
+            let _ = writeln!(
+                out,
+                "complete -c vapor -n '{condition}; and contains -- (commandline -opc)[-1] {}' -a 'on off'",
+                switches().join(" ")
+            );
+            let _ = write!(
+                condition,
+                "; and not __fish_seen_subcommand_from {}",
+                spec.subcommands.join(" ")
+            );
+        }
         if spec.name == "doctor" {
             condition =
                 "test (count (commandline -opc)) -eq 2; and test (commandline -opc)[2] = doctor"
@@ -831,12 +650,20 @@ fn generate_fish() -> String {
         }
         if spec.name == "opencode" {
             let mut names = Vec::new();
-            for &(name, flag) in OPENCODE_OUTPUT_FLAGS {
+            for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
                 names.push(name);
-                let _ = writeln!(
-                    out,
-                    "complete -c vapor -n 'test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = opencode; and test (commandline -opc)[3] = {name}' -l {flag}"
-                );
+                for &flag in flags {
+                    let cond = if flags.len() == 1 {
+                        format!(
+                            "test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = opencode; and test (commandline -opc)[3] = {name}"
+                        )
+                    } else {
+                        format!(
+                            "test (count (commandline -opc)) -ge 3; and test (commandline -opc)[2] = opencode; and test (commandline -opc)[3] = {name}"
+                        )
+                    };
+                    let _ = writeln!(out, "complete -c vapor -n '{cond}' -l {flag}");
+                }
             }
             let _ = write!(
                 condition,
@@ -850,6 +677,9 @@ fn generate_fish() -> String {
                 "complete -c vapor -n '{condition}' -a '{}'",
                 spec.subcommands.join(" ")
             );
+        }
+        if spec.name == "settings" {
+            condition = "__fish_seen_subcommand_from settings".to_owned();
         }
         if spec.name == "doctor" {
             condition =
@@ -874,12 +704,10 @@ mod tests {
     use super::*;
 
     const MAJOR_SUBCOMMANDS: &[&str] = &[
-        "tui",
         "claude",
         "codex",
         "agy",
         "opencode",
-        "agent",
         "dispatch",
         "guide",
         "harness",
@@ -890,15 +718,11 @@ mod tests {
         "land",
         "prs",
         "ask",
-        "report",
         "msg",
         "event",
-        "trigger",
         "notification",
-        "presence",
-        "attention",
-        "plugin",
         "doctor",
+        "settings",
         "update",
         "completions",
     ];
@@ -942,9 +766,6 @@ mod tests {
         let script = generate(Shell::Bash);
         assert!(script.contains("_vapor_completions()"));
         assert!(script.contains("complete -o default -F _vapor_completions vapor"));
-        assert!(
-            script.contains(r#"compgen -W "app quotes memory selection fuel-marks feedback --stdin --markdown --app --digest"#)
-        );
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(cmd),
@@ -959,9 +780,6 @@ mod tests {
         assert!(script.starts_with("#compdef vapor\n"));
         assert!(script.contains("_vapor()"));
         assert!(script.contains("compdef _vapor vapor"));
-        assert!(script.contains(
-            "_values 'field options' 'app' 'quotes' 'memory' 'selection' 'fuel-marks' 'feedback' '--stdin' '--markdown' '--app' '--digest'"
-        ));
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("'{cmd}:")),
@@ -974,17 +792,33 @@ mod tests {
     fn fish_completion_contains_major_subcommands_and_structure() {
         let script = generate(Shell::Fish);
         assert!(script.contains("complete -c vapor -f"));
-        assert!(script.contains(
-            "__fish_seen_subcommand_from field' -a 'app quotes memory selection fuel-marks feedback'"
-        ));
-        for option in ["app", "digest"] {
-            assert!(script.contains(&format!("__fish_seen_subcommand_from field' -l {option}")));
-        }
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("-a '{cmd}'")),
                 "fish completion missing subcommand `{cmd}`"
             );
+        }
+    }
+
+    #[test]
+    fn settings_complete_the_names_and_switch_values() {
+        use vapor_proto::settings::{Quality, Setting};
+
+        assert_eq!(SETTING_NAMES[0], Quality::NAME);
+        assert_eq!(switches(), Setting::ALL.map(Setting::name));
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = generate(shell);
+            for &name in SETTING_NAMES {
+                assert!(script.contains(name));
+            }
+            let quality = script
+                .lines()
+                .find(|s| s.contains(Quality::NAME) && s.contains("balanced"))
+                .unwrap();
+            for value in Quality::ALL {
+                assert!(quality.contains(value.name()));
+            }
+            assert!(script.contains("on off") || script.contains("'on' 'off'"));
         }
     }
 
@@ -1012,17 +846,8 @@ mod tests {
         let bash = generate(Shell::Bash);
         let zsh = generate(Shell::Zsh);
         let fish = generate(Shell::Fish);
-        assert!(launch.flags.contains(&"--auto"));
-        assert!(
-            fish.contains("and not __fish_seen_subcommand_from models status benchmarks' -l auto")
-        );
-        for (name, flag) in [
-            ("models", "all"),
-            ("status", "json"),
-            ("benchmarks", "json"),
-        ] {
+        for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
             assert!(launch.subcommands.contains(&name));
-            assert!(!launch.flags.contains(&format!("--{flag}").as_str()));
             let arm = bash
                 .split_once(&format!(" {name})\n"))
                 .unwrap()
@@ -1030,13 +855,14 @@ mod tests {
                 .split_once(";;")
                 .unwrap()
                 .0;
-            assert!(arm.contains(&format!(
-                "COMP_CWORD == 3 )); then COMPREPLY=( $(compgen -W '--{flag}'"
-            )));
-            assert!(zsh.contains(&format!(
-                "{name}) (( CURRENT == 4 )) && _values '{name} options' '--{flag}'"
-            )));
-            assert!(fish.contains(&format!("(commandline -opc)[3] = {name}' -l {flag}")));
+            for &flag in flags {
+                if flag != "no-zdr" {
+                    assert!(!launch.flags.contains(&format!("--{flag}").as_str()));
+                }
+                assert!(arm.contains(&format!("--{flag}")));
+                assert!(zsh.contains(&format!("'--{flag}'")));
+                assert!(fish.contains(&format!("(commandline -opc)[3] = {name}' -l {flag}")));
+            }
         }
     }
 

@@ -187,11 +187,9 @@ fn profiles_hold_the_active_database_and_lock_both_locations_until_close() {
     assert!(profile::acquire(other.path(), Some(&custom)).is_err());
     let data = custom.parent().unwrap();
     assert!(fs::rename(data, home.path().join("archive")).is_err());
-    for name in ["vapor.db", "vapor.db.session-views"] {
-        let path = data.join(name);
-        assert!(owned_private_regular(&open_regular(&path).unwrap()).unwrap());
-        assert!(fs::rename(&path, data.join("moved")).is_err());
-    }
+    let path = data.join("vapor.db");
+    assert!(owned_private_regular(&open_regular(&path).unwrap()).unwrap());
+    assert!(fs::rename(&path, data.join("moved")).is_err());
     drop(first);
     // A host that stops without closing SQLite leaves journals that SQLite
     // created itself. They carry only the entry inherited from the private folder.
@@ -206,13 +204,9 @@ fn profiles_hold_the_active_database_and_lock_both_locations_until_close() {
 }
 
 #[test]
-fn a_profile_cannot_adopt_detached_journals_or_a_foreign_witness() {
+fn a_profile_cannot_adopt_detached_journals() {
     use crate::private_file::profile;
-    for name in [
-        "vapor.db-wal",
-        "vapor.db.session-views",
-        "vapor.db.session-views-shm",
-    ] {
+    for name in ["vapor.db-wal", "vapor.db-shm"] {
         let home = tempfile::tempdir().unwrap();
         let db = crate::paths::default_vapor_db_path(home.path());
         create_dir(db.parent().unwrap(), true).unwrap();

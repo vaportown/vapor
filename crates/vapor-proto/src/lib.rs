@@ -6,28 +6,16 @@
 
 pub mod chapters;
 pub mod dispatch;
-pub mod field_evidence;
-pub mod field_feedback;
-pub mod field_memory;
-pub mod forum_claim;
-pub mod fuel_views;
-pub mod local_apps;
+pub mod home;
 mod login;
-pub use login::{NATIVE_LOGIN, login_address, login_plan_code};
+pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
-pub mod panel;
 pub mod pool_governor;
-pub mod portable_app;
-pub mod rex_grid;
-
-pub mod search;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
-pub mod session_views;
-
-pub mod surface;
+pub mod settings;
 
 pub use messaging_shepherd::{
     ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
@@ -36,24 +24,14 @@ pub use messaging_shepherd::{
     SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
 };
 pub use pool_governor::{
-    DrainStrategy, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand,
-    HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
-    HarnessQuotaHistory, HarnessQuotaMark, HarnessQuotaSummary, HealthComparisonReport,
-    PoolFuelHorizon, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS, QuotaMarkKind,
-    QuotaResetCause, QuotaWindowName, RecordHealthSignalRequest, SwitchSlotResponse,
+    EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, HEALTH_FACET, HarnessHealthEvent,
+    HarnessHealthEventKind, HarnessHealthSummary, HarnessQuotaHistory, HarnessQuotaMark,
+    HarnessQuotaSummary, HealthComparisonReport, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS,
+    QuotaMarkKind, QuotaResetCause, QuotaWindowName, SwitchSlotResponse, UsageReading,
 };
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-// Serde's internally tagged unit visitor skips unknown fields even under
-// deny_unknown_fields.
-fn no_variant_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
-    Empty::deserialize(d).map(|_| ())
-}
 
 /// Supported AI coding agent providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -102,6 +80,19 @@ pub struct HostId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+impl SessionId {
+    /// The session whose wrapper has this `pid` and `began` then, in seconds since 1970.
+    pub fn new(pid: u32, began: u64) -> Self {
+        Self(format!("vapor-{pid}-{began}"))
+    }
+
+    /// When its wrapper began, or none if the ID has another form.
+    pub fn began(&self) -> Option<u64> {
+        let (_, began) = self.0.strip_prefix("vapor-")?.split_once('-')?;
+        began.parse().ok()
+    }
+}
+
 /// Monotonic fencing token issued by `vapord` for every lease acquisition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LeaseToken(pub u64);
@@ -127,7 +118,6 @@ impl BasisPoints {
     pub const ZERO: Self = Self(0);
     pub const FULL: Self = Self(10_000);
     pub const NINETY_PERCENT: Self = Self(9_000);
-    pub const EIGHTY_PERCENT: Self = Self(8_000);
 
     pub fn from_percent(pct: u8) -> Self {
         Self((pct.min(100) as u16) * 100)
@@ -344,6 +334,123 @@ pub struct PoolSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Facts the wrapper adds to its local reports while a session is at a limit.
+/// A move and an answer are separate observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitProgress {
+    pub seen_at_secs: u64,
+    /// The login that hit this limit, even after a move to another login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<AccountId>,
+    /// That login's client, from the report of the limit on. The daemon can miss that report,
+    /// and then takes the limit from a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    pub kind: Option<LimitKind>,
+    pub model: Option<String>,
+    pub effort: Option<home::Effort>,
+    pub waited: bool,
+    pub person_typed: bool,
+    pub first_answer_at_secs: Option<u64>,
+}
+
+impl LimitProgress {
+    pub const ANSWER_WAIT_SECS: u64 = 10 * 60;
+
+    pub fn identifier(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    Session,
+    Week,
+    Model,
+}
+
+/// A session at its limit that did not go on with another login. The wrapper tries again
+/// for as long as it takes, and reports each reason once per limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchMissed {
+    pub session_id: SessionId,
+    /// The login at its limit. The session stays on it.
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// The login that was tried last, if there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account: Option<AccountId>,
+    pub why: SwitchMissedWhy,
+    pub at_secs: u64,
+}
+
+/// Why a switch failed or was called off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchMissedWhy {
+    /// No other login has room.
+    NoRoom,
+    /// The next login's client did not get ready.
+    NotStarted,
+    /// The daemon did not say which login has room.
+    NoAnswer,
+    /// The session's folder is gone.
+    Folder,
+    /// The person typed.
+    Person,
+    /// The client went on, or drew something else.
+    Client,
+    /// The client's record of the conversation changed.
+    Record,
+}
+
+impl SwitchMissedWhy {
+    /// `false` for a switch that was called off.
+    #[must_use]
+    pub const fn failed(self) -> bool {
+        matches!(
+            self,
+            Self::NoRoom | Self::NotStarted | Self::NoAnswer | Self::Folder
+        )
+    }
+}
+
+/// Vapor's picture of a client's screen contradicted the client, so Vapor had the client draw
+/// everything again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRedrawn {
+    pub session_id: SessionId,
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub why: ScreenDoubt,
+    /// The last control since the redraw before that Vapor's screen model didn't know, such as
+    /// `CSI ?6h`. It never has the text or the numbers that came with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// Whether the two agreed after that.
+    pub helped: bool,
+    pub at_secs: u64,
+}
+
+/// What the picture didn't show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenDoubt {
+    /// The client reports that it waits for the person.
+    Dialog,
+    /// The client reports that its turn is over.
+    Ended,
+    /// The client's record of the conversation ends at a usage limit.
+    Limit,
+    /// The client moved something in a way that Vapor's screen model doesn't know.
+    Control,
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
 /// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +526,8 @@ pub enum PoolEvent {
     /// Vapor had a client copy a native session from another login. Older daemons and
     /// apps do not know this event and pass over it.
     NativeSessionCopied(NativeSessionCopy),
+    SwitchMissed(SwitchMissed),
+    ScreenRedrawn(ScreenRedrawn),
 }
 
 impl PoolEvent {
@@ -428,28 +537,6 @@ impl PoolEvent {
     #[must_use]
     pub const fn is_host_local(&self) -> bool {
         matches!(self, Self::SessionStatus { .. } | Self::SessionTitle { .. })
-    }
-
-    /// Returns the canonical snake_case event name used by plugin manifests (`events = [...]`).
-    pub fn event_name(&self) -> &'static str {
-        match self {
-            Self::Snapshot(_) => "snapshot",
-            Self::LeaseAcquired(_) => "lease_acquired",
-            Self::LeaseReleased { .. } => "lease_released",
-            Self::AccountUpdated(_) => "account_updated",
-            Self::UsageObserved { .. } => "usage_observed",
-            Self::SessionStarted { .. } => "session_started",
-            Self::SessionEnded { .. } => "session_ended",
-            Self::LimitHit { .. } => "limit_hit",
-            Self::HandoffCommitted(_) => "handoff_committed",
-            Self::ResetEligible { .. } => "reset_eligible",
-            Self::TaskUpdated(_) => "task_updated",
-            Self::TaskRemoved { .. } => "task_removed",
-            Self::SessionStatus { .. } => "session_status",
-            Self::SessionTitle { .. } => "session_title",
-            Self::ApprovalUpdated(_) => "approval_updated",
-            Self::NativeSessionCopied(_) => "native_session_copied",
-        }
     }
 }
 
@@ -493,7 +580,6 @@ impl ApprovalState {
 
 /// What closed an approval request without a confirmed answer.
 /// This is separate from the stage it reached and any earlier handoff.
-// spec[impl health.review.outcomes]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum WithdrawalEvent {
@@ -572,28 +658,11 @@ pub struct ApprovalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     /// What closed a withdrawn request. The reviewer's reason stays in `rationale`.
-    // spec[impl timeline.approval.shown]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn_on: Option<WithdrawalEvent>,
     pub requested_at_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at_secs: Option<u64>,
-}
-
-impl ApprovalRecord {
-    /// The record without anything the client, the person or a judge wrote: no summary,
-    /// folder, reason or rationale. What leaves this host, as session titles do not.
-    #[must_use]
-    pub fn without_text(&self) -> Self {
-        Self {
-            summary: String::new(),
-            client_reason: None,
-            cwd: String::new(),
-            rationale: None,
-            withdrawn_on: None,
-            ..self.clone()
-        }
-    }
 }
 
 /// Lifecycle state of a dispatched Rex task.
@@ -632,6 +701,21 @@ pub struct TaskAttention {
     pub since_secs: u64,
 }
 
+/// What a session at its limit says last when it stays there until the person acts.
+pub const KEPT_BY_TEXT: &str = "Vapor keeps this login, because you typed in the session.";
+
+impl TaskAttention {
+    /// Whether the session waits for usage and then goes on by itself.
+    #[must_use]
+    pub fn waits_for_usage(&self) -> bool {
+        self.kind == AttentionKind::Limit && !self.message.ends_with(KEPT_BY_TEXT)
+    }
+}
+
+/// A request closed without a new report from the client. The session
+/// remains active, but this does not establish work or a successful switch.
+pub const AWAITING_CLIENT: &str = "Waiting for client status";
+
 /// Coarse live activity of a wrapped session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -654,6 +738,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    Compacting,
 }
 
 impl LiveActivity {
@@ -666,21 +751,8 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::Compacting => "Compacting the conversation",
         }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        [
-            Self::Working,
-            Self::Thinking,
-            Self::ReadingFiles,
-            Self::EditingFiles,
-            Self::RunningCommands,
-            Self::Searching,
-            Self::CallingTools,
-        ]
-        .into_iter()
-        .find(|activity| activity.label() == label)
     }
 }
 
@@ -691,8 +763,8 @@ pub enum TaskOrigin {
     /// Created by `POST /v1/dispatch`; `vapord` opened the terminal for it.
     #[default]
     Dispatch,
-    /// A person ran `vapor <provider>` in their own terminal and the wrapper registered it.
-    /// Such a task lives exactly as long as its session.
+    /// A person ran `vapor <provider>` in a terminal and the wrapper registered it. When it
+    /// ends, its record stays only if its conversation can be opened again.
     Terminal,
 }
 
@@ -737,10 +809,6 @@ pub struct TaskRecord {
     /// Open extension facets bag (`namespace -> json`), omitted on the wire when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facets: BTreeMap<String, serde_json::Value>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl TaskRecord {
@@ -973,18 +1041,6 @@ pub enum MergeRecall {
     Failed,
 }
 
-impl MergeRecall {
-    /// The wire name.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Recalled => "recalled",
-            Self::Merged => "merged",
-            Self::Failed => "failed",
-        }
-    }
-}
-
 /// One landing as `vapord` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingRecord {
@@ -1065,6 +1121,9 @@ pub struct InboxMessage {
     /// Optional original message id this reply answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
+    /// The session had this message before, and nobody heard what became of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offered_before: bool,
 }
 
 impl InboxMessage {
@@ -1140,12 +1199,17 @@ pub struct DispatchRequest {
 pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 
 /// The facet of a session whose wrapper vanished without reporting an exit, or whose
-/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed.
+/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed. `began`, the
+/// time when its wrapper did, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
-/// The facet of a session record launched to resume another: `{"from", "id",
-/// "account_id"}`. Its wrapper resumes conversation `id`, last run on `account_id`,
-/// instead of typing a prompt.
+/// The recovery conflict that the wrapper can explain in the original Rex pane.
+pub const REX_RECOVERY_LIMIT: &str =
+    "Vapor tried to reopen this session three times in ten minutes. It stopped trying.";
+
+/// The wrapper resumes conversation `id` from `account_id`, then sends the facet's
+/// optional `prompt` to the client. It ignores the task's original prompt.
+/// When present, `from` names the original session.
 pub const RESUME_FACET: &str = "vapor.resume";
 
 /// Response payload for `POST /v1/tasks/{id}/resume`.
@@ -1203,7 +1267,7 @@ pub struct AttachTaskRequest {
     pub native_session_id: Option<String>,
 }
 
-/// Response payload for `POST /v1/tasks/{id}/focus`.
+/// Response payload for `POST /v1/tasks/{id}/focus-pane`.
 ///
 /// The daemon makes the task's tab the active one of its Rex session and focuses its block.
 /// Bringing the Rex app forward on that session is the caller's part whenever
@@ -1223,12 +1287,6 @@ pub struct FocusTaskResponse {
     /// The session's label in Rex, when the session was found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex_session_label: Option<String>,
-}
-
-/// Response payload for `DELETE /v1/tasks/{id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DismissTaskResponse {
-    pub dismissed: bool,
 }
 
 /// Known project directory discovered under `~/src` or active Rex sessions (`GET /v1/projects`).
@@ -1317,49 +1375,6 @@ pub struct RenewSignInResponse {
     /// Why the renewal did not happen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-}
-
-/// Stdin JSON payload sent by `vapord` to a capability plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum PluginActionRequest {
-    ClaimReset {
-        idempotency_key: String,
-        account: AccountRecord,
-        claim_url: Option<String>,
-    },
-}
-
-/// Stdout JSON payload returned by a capability plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginActionResponse {
-    pub status: ClaimResetStatus,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub claim_url: Option<String>,
-}
-
-/// Public summary of a discovered plugin returned by `GET /v1/plugins`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginInfo {
-    pub name: String,
-    pub mode: String,
-    pub events: Vec<String>,
-    pub capabilities: Vec<String>,
-    pub command: Vec<String>,
-    pub manifest_path: String,
-    pub enabled: bool,
-    /// Ships inside the daemon rather than living in the plugins folder. A built-in steps
-    /// aside (`enabled` is false) while a plugin from the folder declares its capability.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub builtin: bool,
-    /// Why the plugin's most recent run failed; absent after a run that succeeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    /// When the plugin last ran, in seconds since the Unix epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_run_secs: Option<u64>,
 }
 
 /// Request payload for `POST /v1/events/emit` (used by `vapor` CLI to publish
@@ -1453,306 +1468,6 @@ pub struct AcquireLeaseRequest {
     pub ttl_secs: u64,
 }
 
-/// A discoverable page from an active, locally granted workspace plugin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacePage {
-    pub id: String,
-    pub title: String,
-    pub plugin_id: String,
-}
-
-/// True when a page identifier is one portable HTTP path component on all clients.
-pub fn valid_workspace_page_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && !matches!(id, "." | "..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
-/// Structured output accepted from a `name_task` capability plugin or embedded TS plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NameTaskOutput {
-    /// Requests a local text model title when the invoking device grants llm.local.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub use_local_title: bool,
-    /// Legacy plugin request for session art. Built-in avatars are drawn from the session ID.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub use_local_icon: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub facets: BTreeMap<String, serde_json::Value>,
-}
-
-/// Responsive layout breakpoint shared across `Vapor.app`, `VaporIOS`, and `vapor-tui`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ViewportClass {
-    Compact,
-    Regular,
-}
-
-impl ViewportClass {
-    /// Classifies logical point width (`< 620pt` -> `Compact`, `>= 620pt` -> `Regular`).
-    #[must_use]
-    pub fn from_width_pt(width_pt: f32) -> Self {
-        if width_pt < f32::from(surface::REGULAR_MIN_POINTS) {
-            Self::Compact
-        } else {
-            Self::Regular
-        }
-    }
-
-    /// Classifies terminal column width (`< 100 cols` -> `Compact`, `>= 100 cols` -> `Regular`).
-    #[must_use]
-    pub const fn from_terminal_cols(cols: u16) -> Self {
-        if cols < surface::REGULAR_MIN_COLUMNS {
-            Self::Compact
-        } else {
-            Self::Regular
-        }
-    }
-}
-
-/// Canonical Obsidian Swiss-Grid design tokens shared across Mac, iOS, and TUI surfaces.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThemeTokens {
-    pub panel_hex: String,
-    pub footer_hex: String,
-    pub field_hex: String,
-    pub menu_hex: String,
-    pub paper_white_hex: String,
-    pub muted_ink_hex: String,
-    pub hairline_hex: String,
-    pub accent_hex: String,
-    pub provider_hexes: [String; 6],
-}
-
-impl ThemeTokens {
-    /// Returns the canonical Obsidian Swiss-Grid palette.
-    #[must_use]
-    pub fn obsidian_swiss_grid() -> Self {
-        Self {
-            panel_hex: surface::PANEL.hex.into(),
-            footer_hex: surface::FOOTER.hex.into(),
-            field_hex: surface::FIELD.hex.into(),
-            menu_hex: surface::MENU.hex.into(),
-            paper_white_hex: surface::PAPER.hex.into(),
-            muted_ink_hex: surface::MUTED.hex.into(),
-            hairline_hex: surface::HAIRLINE.hex.into(),
-            accent_hex: surface::ACCENT.hex.into(),
-            provider_hexes: [
-                surface::CLAUDE,
-                surface::CODEX,
-                surface::ANTIGRAVITY,
-                surface::PROVIDER_4,
-                surface::PROVIDER_5,
-                surface::PROVIDER_6,
-            ]
-            .map(|color| color.hex.into()),
-        }
-    }
-}
-
-impl Default for ThemeTokens {
-    fn default() -> Self {
-        Self::obsidian_swiss_grid()
-    }
-}
-
-/// Named semantic UI slot exposed by Vapor surfaces for plugin advice lenses.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct UiSlotId(pub String);
-
-impl UiSlotId {
-    #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Advice composition mode for a UI slot lens (`:before`, `:after`, `:around`, `:replace`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SlotAdviceMode {
-    Before,
-    After,
-    Around,
-    Replace,
-}
-
-/// Layout axis for [`ViewNode::Stack`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StackAxis {
-    Horizontal,
-    Vertical,
-}
-
-/// Deterministic 2D vector draw command inside [`ViewNode::Canvas2D`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum DrawCmd {
-    Clear {
-        color_hex: String,
-    },
-    FillRect {
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        #[serde(default)]
-        radius: f32,
-        color_hex: String,
-    },
-    StrokeRect {
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        #[serde(default)]
-        radius: f32,
-        width: f32,
-        color_hex: String,
-    },
-    Circle {
-        cx: f32,
-        cy: f32,
-        r: f32,
-        color_hex: String,
-    },
-    Line {
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-        width: f32,
-        color_hex: String,
-    },
-}
-
-/// Row item inside a [`ViewSection`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ViewListItem {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accent_hex: Option<String>,
-}
-
-/// Section inside [`ViewNode::SectionList`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ViewSection {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-    #[serde(default)]
-    pub items: Vec<ViewListItem>,
-}
-
-/// Inclusive position in a Forum thread, with a UTF-8 byte offset into the displayed post.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumPageCursor {
-    pub post: String,
-    #[serde(default)]
-    pub offset: usize,
-}
-
-/// Post node inside [`ViewNode::ThreadView`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ThreadPostNode {
-    pub id: String,
-    pub author: String,
-    pub body: String,
-    pub created_at_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-}
-
-/// Declarative cross-surface presentation node returned by UI slot lenses and plugin pages.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ViewNode {
-    DefaultSlot,
-    IconTile {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        icon_sha256: Option<String>,
-        fallback_glyph: String,
-        accent_hex: String,
-        #[serde(default = "default_icon_tile_size")]
-        size_pt: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        child: Option<Box<ViewNode>>,
-    },
-    BadgePill {
-        label: String,
-        accent_hex: String,
-    },
-    Stack {
-        axis: StackAxis,
-        #[serde(default)]
-        gap_pt: u16,
-        children: Vec<ViewNode>,
-    },
-    SectionList {
-        sections: Vec<ViewSection>,
-    },
-    ThreadView {
-        thread_id: String,
-        title: String,
-        status: String,
-        posts: Vec<ThreadPostNode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        start: Option<ForumPageCursor>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next: Option<ForumPageCursor>,
-    },
-    KeyValueCard {
-        title: String,
-        rows: Vec<(String, String)>,
-    },
-    StatusBanner {
-        tone: String,
-        message: String,
-    },
-    ActionButton {
-        id: String,
-        label: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shortcut: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        accent_hex: Option<String>,
-    },
-    IsolatedWebSurface {
-        #[serde(default)]
-        plugin_id: String,
-        title: String,
-        html: String,
-        height_pt: u16,
-    },
-    Canvas2D {
-        width: u32,
-        height: u32,
-        commands: Vec<DrawCmd>,
-    },
-}
-
-fn default_icon_tile_size() -> u16 {
-    18
-}
-
 /// Fixed-width lexicographic Hybrid Logical Clock stamp: `<ms:13><counter:4>-<device:16hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1779,501 +1494,14 @@ impl HlcStamp {
         Self(format!("{clamped_ms:013}{clamped_counter:04}-{dev}"))
     }
 
-    /// Parses `(wall_ms, counter, device_hex16)` from a canonical HLC stamp.
-    pub fn parse_parts(&self) -> Option<(u64, u16, &str)> {
-        let raw = self.0.as_str();
-        if raw.len() != 34
-            || !raw.as_bytes()[..17].iter().all(u8::is_ascii_digit)
-            || raw.as_bytes()[17] != b'-'
-        {
-            return None;
-        }
-        let ms = raw[0..13].parse::<u64>().ok()?;
-        let counter = raw[13..17].parse::<u16>().ok()?;
-        let dev = &raw[18..34];
-        if !dev.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some((ms, counter, dev))
-    }
-
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Deduplicated outbound mutation queued in `_vapor_outbox` and pushed to `/api/relay/v1/sync/push`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncOp {
-    pub local_seq: i64,
-    pub namespace: String,
-    #[serde(alias = "table_name", alias = "tableName")]
-    pub table: String,
-    pub pk: String,
-    pub op: String,
-    pub hlc: HlcStamp,
-    #[serde(default)]
-    pub fence: i64,
-    #[serde(default)]
-    pub changed_cols: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    pub envelope: serde_json::Value,
-}
-
-/// Per-account D1 + R2 + monthly write-op quota accounting returned by Cloud Relay sync.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserSyncQuota {
-    pub d1_bytes: u64,
-    pub d1_max_bytes: u64,
-    pub r2_bytes: u64,
-    pub r2_max_bytes: u64,
-    pub monthly_write_ops: u64,
-    pub max_monthly_write_ops: u64,
-}
-
-/// Request payload for `POST /api/relay/v1/sync/push`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncPushRequest {
-    pub device_id: String,
-    #[serde(default)]
-    pub watermark_seq: i64,
-    pub ops: Vec<SyncOp>,
-}
-
-/// The outcome of one operation, in request order. A stale claim has to be
-/// reconciled even when the rest of its batch committed.
-// spec[impl forum.hold.stale-fence]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncOpStatus {
-    Applied,
-    Identical,
-    Superseded,
-    StaleFence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncOpOutcome {
-    pub local_seq: i64,
-    pub status: SyncOpStatus,
-    pub server_seq: i64,
-    pub fence: i64,
-}
-
-/// Return bounded routing information for the queue. Never propagate a relay's
-/// diagnostic text or unknown error codes into logs or the local issue list.
-pub fn sync_http_error(status: u16, body: &[u8]) -> String {
-    let mut message = format!("relay returned HTTP {status}");
-    if !matches!(status, 400 | 409 | 413 | 422) || body.len() > 4096 {
-        return message;
-    }
-    let Ok(reply) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return message;
-    };
-    let error = &reply["error"];
-    match (status, error["code"].as_str()) {
-        (409, Some("APPEND_ONLY_VIOLATION")) => message.push_str(" APPEND_ONLY_VIOLATION"),
-        (409, Some("BLOB_METADATA_MISMATCH")) => {
-            return format!("{message} BLOB_METADATA_MISMATCH");
-        }
-        (409, Some("BLOB_REPAIR_REQUIRED")) => {
-            return format!("{message} BLOB_REPAIR_REQUIRED");
-        }
-        (409, Some("BLOB_NOT_READY")) => return format!("{message} BLOB_NOT_READY"),
-        (413, Some("USE_BLOB_STORAGE")) => message.push_str(" USE_BLOB_STORAGE"),
-        (409 | 413, _) => return message,
-        _ => {}
-    }
-    if let Some(seq) = error["localSeq"].as_i64().filter(|v| *v > 0) {
-        message.push_str(&format!(" localSeq={seq}"));
-    }
-    message
-}
-
-#[test]
-fn sync_failure_classifies_known_refusals_without_echoing_private_text() {
-    assert_eq!(
-        sync_http_error(
-            413,
-            br#"{"error":{"localSeq":9,"code":"USE_BLOB_STORAGE","message":"private"}}"#
-        ),
-        "relay returned HTTP 413 USE_BLOB_STORAGE localSeq=9"
-    );
-    assert_eq!(
-        sync_http_error(409, br#"{"error":{"code":"APPEND_ONLY_VIOLATION"}}"#),
-        "relay returned HTTP 409 APPEND_ONLY_VIOLATION"
-    );
-    assert_eq!(
-        sync_http_error(
-            409,
-            br#"{"error":{"code":"BLOB_METADATA_MISMATCH","message":"private"}}"#
-        ),
-        "relay returned HTTP 409 BLOB_METADATA_MISMATCH"
-    );
-    assert_eq!(
-        sync_http_error(
-            409,
-            br#"{"error":{"code":"BLOB_REPAIR_REQUIRED","localSeq":8,"message":"private"}}"#
-        ),
-        "relay returned HTTP 409 BLOB_REPAIR_REQUIRED"
-    );
-    assert_eq!(
-        sync_http_error(
-            409,
-            br#"{"error":{"code":"BLOB_NOT_READY","localSeq":9,"message":"private"}}"#
-        ),
-        "relay returned HTTP 409 BLOB_NOT_READY"
-    );
-    for body in [
-        b"bad".as_slice(),
-        br#"{"error":{"code":"UNKNOWN","localSeq":9}}"#,
-        &[42; 4097],
-    ] {
-        assert_eq!(sync_http_error(409, body), "relay returned HTTP 409");
-    }
-    assert_eq!(
-        sync_http_error(400, br#"{"error":{"localSeq":-2}}"#),
-        "relay returned HTTP 400"
-    );
-}
-
-/// Response payload for `POST /api/relay/v1/sync/push`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncPushResponse {
-    pub accepted: usize,
-    pub server_seq: i64,
-    /// Older relays return only the aggregate count.
-    #[serde(
-        default,
-        deserialize_with = "present_outcomes",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub outcomes: Option<Vec<SyncOpOutcome>>,
-    #[serde(default)]
-    pub rejected_quota: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota: Option<UserSyncQuota>,
-}
-
-// Only an absent field identifies a legacy reply. A null or malformed field
-// cannot turn an unverified response into a successful legacy receipt.
-fn present_outcomes<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<SyncOpOutcome>>, D::Error> {
-    Vec::<SyncOpOutcome>::deserialize(d).map(Some)
-}
-
-/// Sequenced change record returned by `GET /api/relay/v1/sync/pull` or `sync_delta` WS frames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncChange {
-    pub server_seq: i64,
-    pub namespace: String,
-    #[serde(alias = "table_name", alias = "tableName")]
-    pub table: String,
-    pub pk: String,
-    pub op: String,
-    pub hlc: HlcStamp,
-    #[serde(default)]
-    pub fence: i64,
-    #[serde(default)]
-    pub changed_cols: Vec<String>,
-    #[serde(default)]
-    pub col_hlcs: BTreeMap<String, HlcStamp>,
-    #[serde(default)]
-    pub envelope: serde_json::Value,
-    #[serde(
-        default,
-        alias = "originDeviceId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub device_id: Option<String>,
-}
-
-/// Response payload for `GET /api/relay/v1/sync/pull`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncPullResponse {
-    pub changes: Vec<SyncChange>,
-    pub head_seq: i64,
-    #[serde(default)]
-    pub watermark_seq: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota: Option<UserSyncQuota>,
-}
-
-/// Request payload for `POST /v1/ml/transcribe` (Parakeet ANE / fallback).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MlTranscribeRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_base64: Option<String>,
-    #[serde(default)]
-    pub sample_rate_hz: u32,
-    #[serde(default)]
-    pub rolling_tail: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_hint: Option<String>,
-}
-
-/// Response payload for `POST /v1/ml/transcribe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MlTranscribeResponse {
-    pub text: String,
-    pub is_final: bool,
-    pub model_id: String,
-    pub latency_ms: u64,
-}
-
-/// Request payload for `POST /v1/ml/embed` (`EmbeddingGemma 2` 256d `int8` + 256-bit binary).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MlEmbedRequest {
-    pub texts: Vec<String>,
-}
-
-/// Response payload for `POST /v1/ml/embed`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MlEmbedResponse {
-    pub model_id: String,
-    pub vectors_int8_base64: Vec<String>,
-    pub vectors_bits_hex: Vec<String>,
-}
-
-/// Request payload for `POST /v1/ml/decide` (`Cerebellum-2B` / `clef-flash` single-pass scorer).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MlDecideRequest {
-    pub prompt: String,
-    pub candidates: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_tag: Option<String>,
-}
-
-/// Response payload for `POST /v1/ml/decide`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MlDecideResponse {
-    pub winner: String,
-    pub scores: BTreeMap<String, f64>,
-    pub model_id: String,
-    pub latency_ms: u64,
-}
-
-/// Request payload for `POST /v1/ml/complete` (`Gemma 4` / `Inkling 2 Mini`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MlCompleteRequest {
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-}
-
-/// Response payload for `POST /v1/ml/complete`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MlCompleteResponse {
-    pub text: String,
-    pub model_id: String,
-    pub latency_ms: u64,
-}
-
-/// Request payload for `POST /v1/ml/icon` (`Bonsai Image 4B` / deterministic procedural `128×128` PNG).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MlIconRequest {
-    pub seed_text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accent_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_px: Option<u32>,
-}
-
-/// Response payload for `POST /v1/ml/icon`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MlIconResponse {
-    pub sha256: String,
-    pub png_base64: String,
-    pub accent_hex: String,
-    pub fallback_glyph: String,
-    pub model_id: String,
-}
-
-/// Capability permission scopes declared by a `.vpkg` or local Vapor plugin.
-/// Every accepted field must participate in the signed permission review.
-// spec[ref plugin.permission.scopes]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PluginPermissions {
-    #[serde(default)]
-    pub storage: bool,
-    #[serde(default)]
-    pub facets_read: Vec<String>,
-    #[serde(default)]
-    pub facets_write: Vec<String>,
-    #[serde(default)]
-    pub ml: Vec<String>,
-    #[serde(default)]
-    pub network: Vec<String>,
-    #[serde(default)]
-    pub ui_slots: Vec<String>,
-}
-
-/// First-party `@vapor/forum` thread record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumThread {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    pub status: String,
-    pub created_by: String,
-    pub created_at_secs: u64,
-    pub updated_at_secs: u64,
-}
-
-/// Whether an identifier can be addressed as one Forum post path segment.
-#[must_use]
-pub fn valid_forum_post_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// The coordinates the person confirmed before starting a session from a post.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForumDispatchRequest {
-    pub host_id: HostId,
-    pub thread_id: String,
-    pub project: String,
-    pub cwd: String,
-}
-
-/// A post with its original author and the project of its thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumPost {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub facets: BTreeMap<String, serde_json::Value>,
-    pub id: String,
-    pub thread_id: String,
-    pub project: String,
-    pub author: String,
-    pub body: String,
-    pub created_at_secs: u64,
-}
-
-/// First-party `@vapor/forum` fenced task claim record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumTask {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
-    pub fence: i64,
-    #[serde(default)]
-    pub advisory_paths: Vec<String>,
-    /// Claim deadline in Unix seconds. An unconfirmed replica carries a reported deadline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_secs: Option<u64>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    pub updated_at_secs: u64,
-}
-
-/// Target audience of a `@vapor/forum` question (`agent` peer vs `owner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForumQuestionAudience {
-    Agent,
-    Owner,
-}
-
-/// First-party `@vapor/forum` question record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumQuestion {
-    pub id: String,
-    pub project: String,
-    pub audience: ForumQuestionAudience,
-    pub author: String,
-    pub question: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promoted_decision_id: Option<String>,
-    pub created_at_secs: u64,
-    pub updated_at_secs: u64,
-}
-
-/// Lifecycle status of a `@vapor/forum` architectural decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForumDecisionStatus {
-    Proposed,
-    Kept,
-    Retired,
-}
-
-/// First-party `@vapor/forum` architectural decision record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumDecision {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    pub summary: String,
-    pub status: ForumDecisionStatus,
-    pub author: String,
-    pub created_at_secs: u64,
-    pub updated_at_secs: u64,
-}
-
-/// Snapshot of a project's Forum state for UI surfaces and `prime(project, max_tokens)`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ForumSnapshot {
-    pub project: String,
-    pub threads: Vec<ForumThread>,
-    pub posts: Vec<ForumPost>,
-    pub tasks: Vec<ForumTask>,
-    pub questions: Vec<ForumQuestion>,
-    pub decisions: Vec<ForumDecision>,
-    pub unanswered_owner_questions: usize,
-}
-
-/// Compact context payload built by `prime(project, max_tokens)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumPrimeContext {
-    pub project: String,
-    pub max_tokens: usize,
-    pub estimated_tokens: usize,
-    pub markdown: String,
-    pub kept_decisions: usize,
-    pub open_owner_questions: usize,
-    pub active_tasks: usize,
-}
-
-/// Hybrid search hit returned by `vapor-store` two-pass Hamming/`int8` + FTS5 RRF search.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HybridSearchHit {
-    pub doc_id: String,
-    pub kind: String,
-    pub project: String,
-    pub title: String,
-    pub snippet: String,
-    pub rrf_score: f64,
-    pub kept_decision_boosted: bool,
-}
-
 #[cfg(test)]
 mod tests {
-    // spec[verify timeline.approval.shown]
     #[test]
     fn approval_withdrawal_keeps_the_closing_event_separate_from_review() {
         use super::*;
@@ -2299,9 +1527,7 @@ mod tests {
         let PoolEvent::ApprovalUpdated(record) = event else {
             unreachable!()
         };
-        let public = serde_json::to_value(record.without_text()).unwrap();
-        assert!(public.get("rationale").is_none());
-        assert!(public.get("withdrawn_on").is_none());
+        assert_eq!(record.withdrawn_on, Some(WithdrawalEvent::OtherDialog));
         value["withdrawn_on"] = serde_json::json!("future_closing_event");
         let future: PoolEvent = serde_json::from_value(value).unwrap();
         let result = serde_json::to_value(future).unwrap();
@@ -2354,10 +1580,57 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<PoolEvent>(value).unwrap(), event);
-        assert_eq!(event.event_name(), "approval_updated");
         assert!(!event.is_host_local());
         assert!(ApprovalState::Approved.is_final());
         assert!(!ApprovalState::Escalated.is_final());
+    }
+
+    #[test]
+    fn switch_missed_has_a_stable_wire_shape() {
+        let mut miss = SwitchMissed {
+            session_id: SessionId("wrap-1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            to_account: Some(AccountId("claude:b".into())),
+            why: SwitchMissedWhy::NotStarted,
+            at_secs: 100,
+        };
+        let wire = |miss: &SwitchMissed| {
+            let event = PoolEvent::SwitchMissed(miss.clone());
+            let value = serde_json::to_value(&event).unwrap();
+            let read: PoolEvent = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(read, event);
+            assert!(!event.is_host_local());
+            value
+        };
+        assert_eq!(
+            wire(&miss),
+            serde_json::json!({
+                "type": "switch_missed",
+                "session_id": "wrap-1",
+                "account_id": "claude:a",
+                "provider": "claude",
+                "to_account": "claude:b",
+                "why": "not_started",
+                "at_secs": 100
+            })
+        );
+        miss.to_account = None;
+        for (why, name, failed) in [
+            (SwitchMissedWhy::NoRoom, "no_room", true),
+            (SwitchMissedWhy::NotStarted, "not_started", true),
+            (SwitchMissedWhy::NoAnswer, "no_answer", true),
+            (SwitchMissedWhy::Folder, "folder", true),
+            (SwitchMissedWhy::Person, "person", false),
+            (SwitchMissedWhy::Client, "client", false),
+            (SwitchMissedWhy::Record, "record", false),
+        ] {
+            miss.why = why;
+            let value = wire(&miss);
+            assert_eq!(value["why"], name);
+            assert_eq!(value.get("to_account"), None);
+            assert_eq!(why.failed(), failed, "{name}");
+        }
     }
 
     #[test]
@@ -2386,7 +1659,6 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<PoolEvent>(value).unwrap(), event);
-        assert_eq!(event.event_name(), "native_session_copied");
         assert!(!event.is_host_local());
 
         // A copy whose id was never found, from a wrapper that predates `outcome`, and an
@@ -2433,7 +1705,6 @@ mod tests {
         focus_task_response: FocusTaskResponse,
         project_info: ProjectInfo,
         pool_events: BTreeMap<String, PoolEvent>,
-        plugin_infos: Vec<PluginInfo>,
     }
 
     fn build_golden_fixtures_v1() -> GoldenFixturesV1 {
@@ -2730,8 +2001,8 @@ mod tests {
 
         let mut pool_events = BTreeMap::new();
         for ev in events {
-            let key = ev.event_name().to_string();
-            let prev = pool_events.insert(key, ev);
+            let wire = serde_json::to_value(&ev).unwrap();
+            let prev = pool_events.insert(wire["type"].as_str().unwrap().to_owned(), ev);
             assert!(prev.is_none(), "duplicate PoolEvent variant in fixture");
         }
         assert_eq!(
@@ -2753,33 +2024,6 @@ mod tests {
             focus_task_response,
             project_info,
             pool_events,
-            plugin_infos: vec![
-                PluginInfo {
-                    name: "builtin:session-namer".to_string(),
-                    mode: "builtin".to_string(),
-                    events: Vec::new(),
-                    capabilities: vec!["name_task".to_string()],
-                    command: Vec::new(),
-                    manifest_path: String::new(),
-                    enabled: true,
-                    builtin: true,
-                    last_error: None,
-                    last_run_secs: None,
-                },
-                PluginInfo {
-                    name: "notify".to_string(),
-                    mode: "hook".to_string(),
-                    events: vec!["task_lifecycle".to_string()],
-                    capabilities: Vec::new(),
-                    command: vec!["./notify.sh".to_string()],
-                    manifest_path: "/Users/dev/.config/vapor/plugins/notify/plugin.toml"
-                        .to_string(),
-                    enabled: true,
-                    builtin: false,
-                    last_error: Some("plugin 'notify' exited with exit status: 1".to_string()),
-                    last_run_secs: Some(1_765_000_130),
-                },
-            ],
         }
     }
 
@@ -2993,7 +2237,17 @@ mod tests {
     }
 
     #[test]
-    fn sync_ui_ml_and_facets_wire_types_round_trip() {
+    fn a_session_id_says_when_its_wrapper_began() {
+        let id = SessionId::new(25047, 1_798_026_219);
+        assert_eq!(id.0, "vapor-25047-1798026219");
+        assert_eq!(id.began(), Some(1_798_026_219));
+        for other in ["", "vapor-", "vapor-25047", "vapor-25047-", "mission-1-2"] {
+            assert_eq!(SessionId(other.into()).began(), None);
+        }
+    }
+
+    #[test]
+    fn facets_round_trip() {
         let mut task = build_golden_fixtures_v1().task_record;
         task.facets.insert(
             "session-art".to_string(),
@@ -3008,126 +2262,5 @@ mod tests {
         let decoded_task: TaskRecord = serde_json::from_str(&encoded_task).unwrap();
         assert_eq!(decoded_task, task);
         assert_eq!(task.landing(), None);
-
-        assert_eq!(ViewportClass::from_width_pt(619.9), ViewportClass::Compact);
-        assert_eq!(ViewportClass::from_width_pt(620.0), ViewportClass::Regular);
-        assert_eq!(
-            ViewportClass::from_terminal_cols(99),
-            ViewportClass::Compact
-        );
-        assert_eq!(
-            ViewportClass::from_terminal_cols(100),
-            ViewportClass::Regular
-        );
-
-        let theme = ThemeTokens::obsidian_swiss_grid();
-        assert_eq!(theme.panel_hex, "#141414");
-        assert_eq!(theme.footer_hex, "#101010");
-        assert_eq!(theme.accent_hex, "#e85d2a");
-
-        let hlc = HlcStamp::format(1_765_000_120_000, 7, "0123456789abcdef");
-        assert_eq!(hlc.as_str(), "17650001200000007-0123456789abcdef");
-        assert_eq!(
-            hlc.parse_parts(),
-            Some((1_765_000_120_000, 7, "0123456789abcdef"))
-        );
-
-        let push = SyncPushRequest {
-            device_id: "0123456789abcdef".to_string(),
-            watermark_seq: 42,
-            ops: vec![SyncOp {
-                local_seq: 9,
-                namespace: "core".to_string(),
-                table: "core_tasks".to_string(),
-                pk: "task-01".to_string(),
-                op: "upsert".to_string(),
-                hlc: hlc.clone(),
-                fence: 3,
-                changed_cols: BTreeMap::from([("title".into(), serde_json::json!("Router lint"))]),
-                envelope: serde_json::json!({"title": "Router lint"}),
-            }],
-        };
-        let push_json = serde_json::to_value(&push).unwrap();
-        assert_eq!(push_json["deviceId"], "0123456789abcdef");
-        assert_eq!(push_json["watermarkSeq"], 42);
-        assert_eq!(push_json["ops"][0]["localSeq"], 9);
-        assert_eq!(
-            push_json["ops"][0]["changedCols"],
-            serde_json::json!({"title":"Router lint"})
-        );
-        let decoded_push: SyncPushRequest = serde_json::from_value(push_json).unwrap();
-        assert_eq!(decoded_push, push);
-
-        let push_resp = SyncPushResponse {
-            accepted: 1,
-            server_seq: 108,
-            outcomes: None,
-            rejected_quota: false,
-            quota: None,
-        };
-        let push_resp_json = serde_json::to_value(&push_resp).unwrap();
-        assert_eq!(push_resp_json["serverSeq"], 108);
-        assert_eq!(push_resp_json["rejectedQuota"], false);
-        assert!(push_resp_json.get("outcomes").is_none());
-        assert_eq!(
-            serde_json::from_value::<SyncPushResponse>(push_resp_json).unwrap(),
-            push_resp
-        );
-        let response = SyncPushResponse {
-            outcomes: Some(vec![SyncOpOutcome {
-                local_seq: 9,
-                status: SyncOpStatus::StaleFence,
-                server_seq: 107,
-                fence: 4,
-            }]),
-            accepted: 0,
-            ..push_resp
-        };
-        let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(
-            json["outcomes"][0],
-            serde_json::json!({
-                "localSeq":9,"status":"stale_fence","serverSeq":107,"fence":4
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<SyncPushResponse>(json).unwrap(),
-            response
-        );
-
-        let pull_resp = SyncPullResponse {
-            changes: vec![SyncChange {
-                server_seq: 108,
-                namespace: "core".to_string(),
-                table: "core_tasks".to_string(),
-                pk: "task-01".to_string(),
-                op: "upsert".to_string(),
-                hlc,
-                fence: 3,
-                changed_cols: vec!["title".to_string()],
-                col_hlcs: BTreeMap::new(),
-                envelope: serde_json::json!({"title": "Router lint"}),
-                device_id: Some("0123456789abcdef".to_string()),
-            }],
-            head_seq: 108,
-            watermark_seq: 0,
-            quota: None,
-        };
-        let pull_json = serde_json::to_value(&pull_resp).unwrap();
-        assert_eq!(pull_json["changes"][0]["serverSeq"], 108);
-        assert_eq!(pull_json["headSeq"], 108);
-        let decoded_pull: SyncPullResponse = serde_json::from_value(pull_json).unwrap();
-        assert_eq!(decoded_pull, pull_resp);
-
-        let node = ViewNode::IconTile {
-            icon_sha256: Some("abc".to_string()),
-            fallback_glyph: "󰚩".to_string(),
-            accent_hex: surface::ACCENT.hex.into(),
-            size_pt: 18,
-            child: Some(Box::new(ViewNode::DefaultSlot)),
-        };
-        let node_json = serde_json::to_string(&node).unwrap();
-        let decoded_node: ViewNode = serde_json::from_str(&node_json).unwrap();
-        assert_eq!(decoded_node, node);
     }
 }

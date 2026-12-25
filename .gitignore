@@ -6,7 +6,5 @@
 /specs/states
 *.tla.old
 .DS_Store
-/.ra/
-/.vlint/
 __pycache__/
 *.pyc

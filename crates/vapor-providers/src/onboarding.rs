@@ -14,24 +14,43 @@ use vapor_proto::{
     ImportSource, ImportStatus, ProviderKind,
 };
 
-/// Pick the first available ID while the caller holds the ledger write lock.
+/// Only a new login needs saving. Adding an exclusive slot can also change its owner.
+pub enum Addition {
+    Existing(AccountRecord),
+    New { promoted: Option<AccountRecord> },
+}
+
+/// Match a local folder or pick the first available ID under the same ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
-// spec[impl harness.identity.not-fungible]
 pub fn prepare_add(
     ledger: &mut PoolLedger,
     record: &mut AccountRecord,
     installation: Option<&HostId>,
-) -> Option<AccountRecord> {
+) -> Addition {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
+    let hostname = crate::host_identity::local_hostname();
+    let local =
+        |row: &AccountRecord| crate::host_identity::local_enrollment(row, installation, &hostname);
+    // Two screens may both have discovered the login before either one saved it.
+    // A missing folder says nothing about whether the two logins share files.
+    if local(record)
+        && let Some(folder) = record.config_dir.as_deref().filter(|dir| !dir.is_empty())
+        && let Some(saved) = ledger.accounts().find(|row| {
+            row.provider == record.provider
+                && local(row)
+                && row.config_dir.as_deref().is_some_and(|other| {
+                    !other.is_empty()
+                        && crate::claude_auth::same_folder(Path::new(folder), Path::new(other))
+                })
+        })
+    {
+        return Addition::Existing(saved.clone());
+    }
     let used = ledger.accounts().map(|a| a.id.clone()).collect();
     record.id = crate::import::next_unique_account_id(record.id.clone(), &used);
     if record.provider.concurrency_mode() == ProviderConcurrency::ExclusiveHostSlot
         && let Some(mut slot) = ExclusiveSlotMeta::from_record(record)
     {
-        let hostname = crate::host_identity::local_hostname();
-        let local = |row: &AccountRecord| {
-            crate::host_identity::local_enrollment(row, installation, &hostname)
-        };
         let on_this_host = local(record);
         if ledger.accounts().any(|other| {
             other.provider == record.provider
@@ -51,7 +70,6 @@ pub fn prepare_add(
         slot.apply_to_record(record);
         // A lone legacy profile owns the slot implicitly. Make that ownership
         // explicit before a second row makes the local login ambiguous.
-        // spec[impl harness.slot.exclusive-switching]
         if on_this_host
             && slot.state == ExclusiveSlotState::Parked
             && let Some(mut owner) =
@@ -71,10 +89,12 @@ pub fn prepare_add(
             }
             .apply_to_record(&mut owner);
             ledger.upsert_account(owner.clone());
-            return Some(owner);
+            return Addition::New {
+                promoted: Some(owner),
+            };
         }
     }
-    None
+    Addition::New { promoted: None }
 }
 
 #[derive(Default)]
@@ -334,7 +354,6 @@ pub fn discover_local_inventory(
     discover_local_inventory_for_host(home, existing, loaded_host.as_ref(), Reconcile::Import)
 }
 
-// spec[impl harness.identity.not-fungible]
 fn discover_local_inventory_for_host(
     home: &Path,
     existing: &[AccountRecord],
@@ -408,7 +427,6 @@ fn discover_local_inventory_for_host(
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
         let mut use_address = |record: &mut AccountRecord, email: &str| {
             // Keep an enrolled directory's ID across sign-outs and account changes.
-            // spec[impl harness.identity.not-fungible]
             if enrollment(existing, record).is_none()
                 && let Some(base) = crate::import::default_harness_id(record.provider, email)
             {
@@ -462,10 +480,7 @@ fn discover_local_inventory_for_host(
                     out.native_displays.push(display);
                 }
             } else {
-                record.readiness = AccountReadiness::Limited {
-                    reason: "Local login unavailable".into(),
-                    resets_at_secs: None,
-                };
+                record.readiness = signed_out_of_codex();
             }
         }
         out.add_candidate(record, key, managed_by_vapor, login_hint, unanswered);
@@ -478,9 +493,26 @@ use crate::trail::valid_account_key as digest;
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
 const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
 const RECHECK_SEAT: &str = "Checking local login";
+const UNAVAILABLE: &str = "Local login unavailable";
+
+/// A Codex profile that nobody is signed in to.
+pub fn signed_out_of_codex() -> AccountReadiness {
+    AccountReadiness::Limited {
+        reason: UNAVAILABLE.into(),
+        resets_at_secs: None,
+    }
+}
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
+}
+
+/// Keep a restored profile out of routing until its seat has been compared.
+pub fn checking_codex_seat() -> AccountReadiness {
+    AccountReadiness::Limited {
+        reason: RECHECK_SEAT.into(),
+        resets_at_secs: None,
+    }
 }
 
 pub fn rechecking_seat(state: &AccountReadiness) -> bool {
@@ -526,13 +558,7 @@ pub fn defer_early_recovery(
     {
         return false;
     }
-    ledger.observe_account_readiness(
-        id,
-        AccountReadiness::Limited {
-            reason: RECHECK_SEAT.into(),
-            resets_at_secs: None,
-        },
-    );
+    ledger.observe_account_readiness(id, checking_codex_seat());
     true
 }
 
@@ -584,8 +610,7 @@ impl LocalAccountInventory {
                 Some("signed_out".into())
             }
             AccountReadiness::Limited { reason, .. }
-                if reason == "Local login unavailable"
-                    || reason == crate::claude_auth::UNVERIFIED =>
+                if reason == UNAVAILABLE || reason == crate::claude_auth::UNVERIFIED =>
             {
                 Some("unavailable".into())
             }
@@ -624,7 +649,6 @@ impl LocalAccountInventory {
         // Native commands ran outside the ledger lock. Discard a conflicting or
         // stale observation before it can vouch for another seat, change an
         // enrollment, or bring back a profile removed during an import.
-        // spec[impl harness.identity.not-fungible]
         let mut rejected = BTreeSet::new();
         let conflicts = |row: &AccountRecord, record: &AccountRecord| {
             !local(row)
@@ -688,7 +712,7 @@ impl LocalAccountInventory {
                                 && matches!(
                                     provider_readiness(r).as_ref(),
                                     AccountReadiness::Limited { reason, .. }
-                                        if reason == "Local login unavailable"
+                                        if reason == UNAVAILABLE
                                 )
                         });
                     if !unblocked_unavailable {
@@ -723,7 +747,10 @@ impl LocalAccountInventory {
             // The owner must stay unavailable until the last restriction on
             // this login lifts, even if another profile has a live session.
             (
-                prior.is_none_or(|p| !matches!(p.readiness, AccountReadiness::Held { .. })),
+                prior.is_none_or(|p| {
+                    !matches!(p.readiness, AccountReadiness::Held { .. })
+                        && !crate::interrupted::account_held(p)
+                }),
                 std::cmp::Reverse(prior.and_then(|p| blocked_until(p, now_secs))),
                 prior.is_none(),
                 prior.is_none_or(|p| p.active_sessions == 0),
@@ -796,6 +823,7 @@ impl LocalAccountInventory {
                 };
                 if known.is_some()
                     && let Some(prior) = ledger.get_account(&id)
+                    && !crate::interrupted::account_held(prior)
                     && let readiness = provider_readiness(prior)
                     && *readiness != AccountReadiness::SignedOut
                     && !vapor_core::ranking::operator_hold(&readiness)
@@ -876,7 +904,7 @@ impl LocalAccountInventory {
                         let refresh_native = same_directory(prior, &record)
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
-                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
+                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == UNAVAILABLE));
                         // An unanswered check is no evidence that a ready login left.
                         // The next check that the helper answers decides.
                         let kept = unanswered && *readiness == AccountReadiness::Ready;

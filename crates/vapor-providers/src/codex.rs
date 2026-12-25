@@ -3,9 +3,12 @@
 
 //! OpenAI Codex CLI provider adapter (`codex` CLI + `CODEX_HOME` isolation).
 
-mod active_tools;
+mod rollout;
 mod turn_status;
-pub use active_tools::{active_tool_run, turn_token};
+pub use rollout::{
+    conversation_of, folder_of, last_written, named_conversation, on_the_screen, only_opens,
+    place_conversation, saved_rollout, takes_value, without_folder,
+};
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
 
@@ -15,12 +18,43 @@ use crate::stage::{
 };
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
 const MAX_RECENT_TURNS: usize = 20;
+
+/// Without a prompt, Codex asks about a newer release before it opens. A move would never get
+/// past that, so Vapor turns the question off and keeps Codex up to date itself. Of two values
+/// Codex takes the later one, so these words go first, and the person's own win.
+pub const NO_UPDATE_QUESTION: [&str; 2] = ["-c", "check_for_update_on_startup=false"];
+
+/// Codex asks in which folder a conversation goes on when it was last in another one than this
+/// client. Vapor opens it for the person, so it goes on in its own.
+pub const STAYS_IN_ITS_FOLDER: [&str; 2] = ["-c", "tui.resume_cwd=\"session\""];
+
+/// The setting in which Codex keeps the newer models that the person declined.
+pub(crate) const DECLINED_MODELS: &str = "notice.model_migrations=";
+
+/// Codex asks at its start whether to leave a model that has a newer one, in each login anew.
+/// A client that starts out of sight can't ask, and the session keeps its model. The login's
+/// own list names the newer ones.
+#[must_use]
+pub fn declines_newer_models(profile: &Path) -> Option<[String; 2]> {
+    let list = fs::read(profile.join("models_cache.json")).ok()?;
+    let list: serde_json::Value = serde_json::from_slice(&list).ok()?;
+    let newer = list["models"].as_array()?.iter().filter_map(|model| {
+        // TOML quotes a name as JSON does.
+        let (old, new) = (&model["slug"], &model["upgrade"]["model"]);
+        (old.is_string() && new.is_string()).then(|| format!("{old}={new}"))
+    });
+    let newer = newer.collect::<Vec<_>>().join(",");
+    (!newer.is_empty()).then(|| ["-c".into(), format!("{DECLINED_MODELS}{{{newer}}}")])
+}
+
+/// Keep the current model when Codex approaches its usage limit.
+pub const NO_MODEL_NUDGE: [&str; 2] = ["-c", "notice.hide_rate_limit_model_nudge=true"];
 
 /// Provider adapter for OpenAI's Codex CLI.
 #[derive(Debug, Default, Clone, Copy)]
@@ -32,107 +66,11 @@ impl CodexAdapter {
     }
 }
 
-/// Scans a Codex rollout JSONL transcript and returns the latest refusal message, if any.
-///
-/// Recognizes Responses API refusal content items (`{"type":"refusal","refusal":"..."}`),
-/// wrapped `response_item` / `message` payloads, direct refusal objects, and error/event
-/// records carrying refusal or policy-violation codes.
-pub fn parse_rollout_latest_refusal(jsonl: &str) -> Option<String> {
-    let mut latest: Option<String> = None;
-
-    for line in jsonl.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if let Some(refusal) = extract_refusal_from_value(&val) {
-            latest = Some(refusal);
-        }
-    }
-
-    latest
-}
-
-fn extract_refusal_from_value(val: &Value) -> Option<String> {
-    // Unwrap `payload` when present (Codex rollout `response_item` / `event_msg` envelope).
-    let target = val.get("payload").unwrap_or(val);
-
-    // 1. Direct `"refusal": "..."` string field on the object or payload.
-    if let Some(s) = target.get("refusal").and_then(Value::as_str) {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-
-    // 2. Object whose own `type == "refusal"`.
-    if target.get("type").and_then(Value::as_str) == Some("refusal") {
-        for key in ["refusal", "text", "message", "reason"] {
-            if let Some(s) = target.get(key).and_then(Value::as_str) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-
-    // 3. Message `content` array containing a `{"type": "refusal", ...}` item.
-    if let Some(content) = target.get("content").and_then(Value::as_array) {
-        let mut found = None;
-        for item in content {
-            if item.get("type").and_then(Value::as_str) == Some("refusal") {
-                for key in ["refusal", "text", "message"] {
-                    if let Some(s) = item.get(key).and_then(Value::as_str) {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            found = Some(trimmed.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if found.is_some() {
-            return found;
-        }
-    }
-
-    // 4. Error / abort event explicitly tagged as a refusal or policy/content filter.
-    let obj_type = target.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(obj_type, "error" | "turn_aborted" | "response.failed") {
-        let code_or_reason = target
-            .get("code")
-            .or_else(|| target.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if code_or_reason.contains("refusal")
-            || code_or_reason.contains("policy")
-            || code_or_reason.contains("content_filter")
-        {
-            for key in ["message", "reason", "code"] {
-                if let Some(s) = target.get(key).and_then(Value::as_str) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
 /// Extracts public user/assistant conversation turns from a Codex rollout JSONL transcript.
 ///
 /// Omits developer/system instructions, reasoning traces, and tool calls.
-pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
+#[cfg(test)]
+pub(crate) fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     if max_turns == 0 {
         return Vec::new();
     }
@@ -258,21 +196,72 @@ impl ReviewWindow {
             self.boundary = 0;
         }
         if self.records.len() + line.len() > RECORD_LIMIT {
-            self.invalidate();
-            return;
+            self.thin();
+            // Without room to spare, every row that follows would do this again.
+            if self.records.len() + line.len() > RECORD_LIMIT / 4 * 3 {
+                self.invalidate();
+                return;
+            }
         }
         if kind == ReviewRowKind::OrdinaryWork {
             self.last_work_start = Some(self.records.len());
         }
         self.records.push_str(line);
     }
+
+    /// A turn of several days outgrows the window. Its requests, questions, and
+    /// subagents stay, and so does everything new. What was said on the way goes.
+    fn thin(&mut self) {
+        let records = std::mem::take(&mut self.records);
+        let recent = records.len().saturating_sub(RECORD_LIMIT / 4);
+        let (carried, answer) = (self.carried_start, self.first_answer);
+        let mut at = 0;
+        // Either offset can also name the row that comes next, after the last one.
+        for line in records.split_inclusive('\n').chain([""]) {
+            if carried == Some(at) {
+                self.carried_start = Some(self.records.len());
+            }
+            if answer == Some(at) {
+                self.first_answer = Some(self.records.len());
+            }
+            let old = at < recent;
+            at += line.len();
+            if !old || !serde_json::from_str(line).is_ok_and(is_progress) {
+                self.records.push_str(line);
+            }
+        }
+    }
 }
 
 const RECORD_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Cut a picture or a sound that stands in a record. It says nothing about what
+/// was asked or done, and a few of them outweigh the rest of a long turn.
+fn drop_media(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            const MARK: &str = ";base64,";
+            let Some(at) = text.find(MARK).filter(|at| {
+                text.starts_with("data:") && !text[..*at].contains(char::is_whitespace)
+            }) else {
+                return false;
+            };
+            let cut = text.len() > at + MARK.len();
+            text.truncate(at + MARK.len());
+            cut
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |cut, item| drop_media(item) | cut),
+        Value::Object(fields) => fields
+            .values_mut()
+            .fold(false, |cut, field| drop_media(field) | cut),
+        _ => false,
+    }
+}
+
 /// Keep the activity marker for ordinary work. Messages, questions and
 /// subagent state need their own records, as do all exits after a refusal.
-// spec[impl session.rotation.at-limit]
 fn compact_review_row(row: &mut Value, ordinary_output: bool) -> ReviewRowKind {
     use ReviewRowKind::{Keep, Metadata, OrdinaryWork};
     fn retain_fields(value: &mut Value, keys: &[&str]) {
@@ -365,16 +354,32 @@ fn compact_review_row(row: &mut Value, ordinary_output: bool) -> ReviewRowKind {
     OrdinaryWork
 }
 
+/// What the agent did, said, or heard from another agent on the way to its answer.
+fn is_progress(mut row: Value) -> bool {
+    let item = &row["payload"];
+    let answer = item["phase"] == "final_answer";
+    match (row["type"].as_str(), item["type"].as_str()) {
+        (Some("response_item"), Some("message")) if item["role"] == "assistant" => !answer,
+        (Some("response_item" | "event_msg"), Some("agent_message")) => !answer,
+        (Some("event_msg"), Some("item_started" | "item_completed"))
+            if item["item"]["type"] == "AgentMessage" =>
+        {
+            true
+        }
+        _ => {
+            let emptied = item["output"].is_null();
+            compact_review_row(&mut row, emptied) != ReviewRowKind::Keep
+        }
+    }
+}
+
 fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read};
     // An ordinary tool result can be much bigger than the decision
-    // window. Read one bounded row at a time and keep the activity and
-    // timestamp, never its bulk output. Question results stay intact.
-    let limit = if turns.review.is_some() {
-        8 * RECORD_LIMIT
-    } else {
-        RECORD_LIMIT
-    };
+    // window, and so can the pictures of a request. Read one bounded row at a
+    // time and keep the activity and timestamp, never its bulk output.
+    // Question results stay intact.
+    let limit = 32 * RECORD_LIMIT;
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
     loop {
@@ -404,19 +409,20 @@ fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io:
             }
             continue;
         };
+        let cut = drop_media(&mut row);
         let mut kind = ReviewRowKind::Keep;
         if turns.review.is_some() {
             let ordinary_output = !turns.forms.expects_output(&row["payload"]);
             kind = compact_review_row(&mut row, ordinary_output);
-            if kind != ReviewRowKind::Keep {
-                line.clear();
-                serde_json::to_writer(&mut line, &row)?;
-                line.push(b'\n');
-                if turns.completed {
-                    // Never collapse rows across or after a completed turn.
-                    kind = ReviewRowKind::Keep;
-                }
-            }
+        }
+        if cut || kind != ReviewRowKind::Keep {
+            line.clear();
+            serde_json::to_writer(&mut line, &row)?;
+            line.push(b'\n');
+        }
+        if turns.completed {
+            // Never collapse rows across or after a completed turn.
+            kind = ReviewRowKind::Keep;
         }
         if line.len() > RECORD_LIMIT {
             if let Some(window) = &mut turns.review {
@@ -453,6 +459,13 @@ impl RolloutCheck {
         self.checked.as_ref().is_some_and(|checked| {
             checked.revision == *revision && checked.history.completions.rejects_refusal()
         })
+    }
+
+    /// [`TurnStatus::waiting`](turn_status::TurnStatus::waiting) from the whole file, if this
+    /// state of it was read.
+    pub(crate) fn waiting(&self, revision: &Revision) -> Option<bool> {
+        let checked = (self.checked.as_ref()).filter(|checked| checked.revision == *revision)?;
+        Some(checked.history.forms.pending() || checked.history.completions.disputed)
     }
 
     pub(crate) fn current(&self, revision: &Revision) -> std::task::Poll<Option<&str>> {
@@ -560,8 +573,13 @@ impl std::io::Read for CheckedInput {
 /// status-only turn can have an answer without a corresponding request.
 struct CodexHistory {
     public: HandoffHistory,
-    active_prompt: Option<String>,
+    /// The current turn has a request.
+    asked: bool,
+    /// An earlier request that the answer to its question took up again.
+    resumed: Option<String>,
     completed: bool,
+    /// The person stopped the newest request, and nothing was asked since.
+    stopped: bool,
     last_user_was_item: Option<bool>,
     turn_id: Option<String>,
     interrupted: bool,
@@ -576,8 +594,10 @@ impl CodexHistory {
     fn new(limit: usize) -> Self {
         Self {
             public: HandoffHistory::new(limit),
-            active_prompt: None,
+            asked: false,
+            resumed: None,
             completed: false,
+            stopped: false,
             last_user_was_item: None,
             turn_id: None,
             interrupted: false,
@@ -589,6 +609,12 @@ impl CodexHistory {
         }
     }
 
+    /// What the current turn works on, or what it answered.
+    fn active_prompt(&self) -> Option<String> {
+        let own = || self.public.last_request().filter(|_| self.asked);
+        self.resumed.clone().or_else(own)
+    }
+
     fn finish_message(&mut self) {
         if let Some(turn) = self.provisional.take() {
             self.public.push(turn, true);
@@ -598,10 +624,6 @@ impl CodexHistory {
     fn flush_replies(&mut self) {
         self.finish_message();
         self.public.add_replies(self.forms.take_replies());
-    }
-
-    fn record(&mut self, record: &Value) {
-        self.record_line(record, "", ReviewRowKind::Keep);
     }
 
     fn record_line(&mut self, record: &Value, line: &str, row_kind: ReviewRowKind) {
@@ -627,6 +649,7 @@ impl CodexHistory {
             }
             return;
         }
+        self.stopped |= self.completions.aborted;
         if disposition == turn_status::Disposition::NewRequestAfterAbort {
             // An accepted new request after cancellation is a new exchange,
             // even on clients that skip the start marker. Keep public turns,
@@ -683,10 +706,21 @@ impl CodexHistory {
         if matches!(kind, Some("task_started" | "turn_started"))
             || (end && self.completed && !repeated_end)
         {
-            self.active_prompt = None;
+            self.asked = false;
+            self.resumed = None;
             self.last_user_was_item = None;
             self.completed = false;
             self.turn_id = None;
+        }
+        if record["type"] == "response_item"
+            && matches!(
+                kind,
+                Some("custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call")
+            )
+            && self.public.ran_tool()
+        {
+            self.asked = true;
+            self.resumed = None;
         }
         // Older logs put the final text on an unlabelled agent event.
         // Keep it as progress until this same turn has a clean completion.
@@ -716,8 +750,11 @@ impl CodexHistory {
             }
         }
         let Some(turn) = parse_codex_turn(record) else {
-            if end && let Some(answer) = self.unlabelled.take() {
-                self.public.mark_answer(answer);
+            if end {
+                match self.unlabelled.take() {
+                    Some(answer) => self.public.mark_answer(answer),
+                    None => self.public.close(),
+                }
             }
             return;
         };
@@ -736,8 +773,9 @@ impl CodexHistory {
                 // Forms already kept the matched items. A replayed envelope
                 // must not duplicate them or become the new task.
                 self.last_user_was_item = None;
-                if self.completed || self.active_prompt.is_none() {
-                    self.active_prompt.clone_from(&self.forms.resumed_request);
+                if self.completed || self.active_prompt().is_none() {
+                    self.asked = false;
+                    self.resumed.clone_from(&self.forms.resumed_request);
                 }
                 self.completed = false;
                 return;
@@ -749,12 +787,20 @@ impl CodexHistory {
                 return;
             }
             self.last_user_was_item = Some(response_item);
-            self.active_prompt = Some(turn.text.clone());
             self.completed = false;
-        } else {
-            self.last_user_was_item = None;
+            if std::mem::take(&mut self.stopped) {
+                let role = "user".to_owned();
+                let text = format!("{}]", crate::stage::STOPPED);
+                self.public.push(PublicTurn { role, text }, false);
+            }
+            self.public.push(turn, false);
+            // News of a merge, or Vapor's word to go on, names an earlier one.
+            self.asked = true;
+            self.resumed = None;
+            return;
         }
-        if complete && !end && turn.role == "assistant" {
+        self.last_user_was_item = None;
+        if complete && !end {
             self.provisional = Some(turn);
         } else {
             self.public.push(turn, complete);
@@ -943,7 +989,7 @@ fn public_text(s: &str, user: bool) -> bool {
                 .any(|prefix| s.starts_with(prefix))))
 }
 
-fn extract_text_content(content: &Value, user: bool) -> Option<String> {
+pub(crate) fn extract_text_content(content: &Value, user: bool) -> Option<String> {
     let public = |s: &str| public_text(s, user);
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
@@ -954,8 +1000,10 @@ fn extract_text_content(content: &Value, user: bool) -> Option<String> {
     let mut parts = Vec::new();
     for item in arr {
         let item_type = item.get("type").and_then(Value::as_str);
-        if matches!(item_type, Some("text" | "input_text" | "output_text"))
-            && let Some(text) = item.get("text").and_then(Value::as_str)
+        if matches!(
+            item_type,
+            Some("text" | "Text" | "input_text" | "output_text")
+        ) && let Some(text) = item.get("text").and_then(Value::as_str)
         {
             let trimmed = text.trim();
             if public(trimmed) {
@@ -969,50 +1017,6 @@ fn extract_text_content(content: &Value, user: bool) -> Option<String> {
     } else {
         Some(parts.join("\n"))
     }
-}
-
-/// Finds the newest conversation outside a worker or side chat for history
-/// readers. The live wrapper supplies its own writer to the handoff.
-#[must_use]
-pub fn find_latest_rollout(codex_home: &Path) -> Option<PathBuf> {
-    let mut best = None;
-    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
-        let candidate = (modified, path);
-        if best.as_ref().is_none_or(|current| candidate > *current)
-            && !crate::conversation::is_secondary_codex_rollout(&candidate.1)
-        {
-            best = Some(candidate);
-        }
-    });
-    best.map(|(_, path)| path)
-}
-
-/// Finds the newest primary record in the requested folder. A legacy
-/// history with no session headers can supply its newest unscoped entry.
-#[must_use]
-pub fn find_latest_rollout_for_cwd(codex_home: &Path, cwd: &str) -> Option<PathBuf> {
-    let mut best = None;
-    let mut legacy = None;
-    let mut saw_header = false;
-    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
-        let candidate = (modified, path);
-        if best.as_ref().is_some_and(|current| candidate <= *current) {
-            return;
-        }
-        match crate::conversation::codex_rollout_matches_primary_cwd(&candidate.1, cwd) {
-            Some(matches) => {
-                saw_header = true;
-                if matches {
-                    best = Some(candidate);
-                }
-            }
-            None if !saw_header && legacy.as_ref().is_none_or(|current| candidate > *current) => {
-                legacy = Some(candidate);
-            }
-            None => {}
-        }
-    });
-    if saw_header { best } else { legacy }.map(|(_, path)| path)
 }
 
 /// Stages only the file the wrapper identified. Losing that file must not
@@ -1056,54 +1060,55 @@ pub fn build_session_handoff(
     let mut watermark = None;
     let mut staged_transcript_path = None;
     let mut history = CodexHistory::new(MAX_RECENT_TURNS);
+    let mut unread = None;
 
-    if source
-        .path
-        .is_some_and(|path| !crate::conversation::is_root_codex_rollout_for_cwd(path, cwd))
-    {
-        return Err("The active Codex conversation changed before handoff.".to_string());
-    }
-    if let Some(src_rollout) = source.path {
-        let wm = capture_watermark(src_rollout)
-            .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
-        watermark = Some(wm);
+    if let Some(path) = source.path {
+        // Another conversation never stands in for this one.
+        let found = crate::conversation::is_primary_codex_rollout(path)
+            .then(|| Some((capture_watermark(path).ok()?, read_public_turns(path).ok()?)))
+            .flatten();
+        if let Some((mark, turns)) = found {
+            watermark = Some(mark);
+            history = turns;
 
-        history = read_public_turns(src_rollout)
-            .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
+            // A clipped tail cannot overrule an unresolved form or a
+            // replay recognized only while streaming the full history.
+            if history.completions.disputed || history.forms.pending() {
+                source.action = HandoffAction::Recap;
+            }
 
-        // A clipped tail cannot overrule an unresolved form or a
-        // replay recognized only while streaming the full history.
-        if history.completions.disputed || history.forms.pending() {
-            source.action = HandoffAction::Recap;
+            // claim[rotation.handoff]
+            // Only Codex gets a staged copy. The watermark can retain the original path.
+            // Without room for it, the turns still go along.
+            if target_account.provider == ProviderKind::Codex
+                && let Some(file_name) = path.file_name()
+            {
+                let copy = handoff_dir
+                    .join("staged-transcripts")
+                    .join(&handoff_id)
+                    .join(file_name);
+                staged_transcript_path = (stage_file_atomic(path, &copy).ok())
+                    .map(|()| copy.to_string_lossy().into_owned());
+            }
+        } else {
+            unread = Some(source.unread(&mut history.public));
+            history.asked = true;
         }
-
-        // claim[rotation.handoff]
-        // Only Codex gets a staged copy. The watermark can retain the original path.
-        if target_account.provider == ProviderKind::Codex
-            && let Some(file_name) = src_rollout.file_name()
-        {
-            let staged_dst = handoff_dir
-                .join("staged-transcripts")
-                .join(&handoff_id)
-                .join(file_name);
-            stage_file_atomic(src_rollout, &staged_dst)
-                .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
-            staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
-        }
     }
 
-    let background_note = history
+    let mut active_prompt = history.active_prompt();
+    let inherited = history
         .public
-        .inherit(&mut source, &mut history.active_prompt);
+        .inherit(&mut source, &mut active_prompt, handoff_dir);
+    let background_note = unread.or(inherited);
     let (recent_turns, last_final_answer_index) = history.public.finish();
-    let active_prompt = history.active_prompt;
 
     let extra_note = if let Some(staged) = &staged_transcript_path {
         Some(format!(
             "Staged Codex rollout available at {}.",
             vapor_core::typed_input::quote_path(staged)
         ))
-    } else if target_account.provider != ProviderKind::Codex {
+    } else if target_account.provider != ProviderKind::Codex && watermark.is_some() {
         Some(
             "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
                 .to_string(),
@@ -1142,6 +1147,46 @@ pub fn build_session_handoff(
         .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))
 }
 
+// Accept dotted and quoted keys, [notice] and inline tables. A possible
+// override always takes precedence over Vapor's default.
+fn sets_model_nudge(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or_default();
+    let key = "hide_rate_limit_model_nudge";
+    line.match_indices(key).any(|(at, _)| {
+        let before = line[..at].trim_end_matches(['"', '\'']).trim_end();
+        (before.is_empty() || before.ends_with(['.', '{', ',']))
+            && line[at + key.len()..]
+                .trim_start_matches(['"', '\''])
+                .trim_start()
+                .starts_with('=')
+    })
+}
+
+fn chooses_model_nudge(login: Option<&str>, cwd: &str, options: &[String]) -> bool {
+    if crate::primer::codex_override(options, |arg| sets_model_nudge(arg.trim_start_matches('='))) {
+        return true;
+    }
+    let home = std::env::var_os("HOME");
+    crate::primer::codex_config_folders(login, home.as_deref().map(Path::new), cwd)
+        .into_iter()
+        .any(
+            |folder| match fs::read_to_string(folder.join("config.toml")) {
+                Ok(text) => text.lines().any(sets_model_nudge),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            },
+        )
+}
+
+/// Whether the person's own settings for this login say if Codex asks about updates.
+fn chooses_update_question(login_folder: &str) -> bool {
+    let settings = fs::read_to_string(Path::new(login_folder).join("config.toml"));
+    settings.unwrap_or_default().lines().any(|line| {
+        let line = line.trim_start();
+        let value = line.strip_prefix("check_for_update_on_startup");
+        value.is_some_and(|value| value.trim_start().starts_with('='))
+    })
+}
+
 impl ProviderAdapter for CodexAdapter {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Codex
@@ -1166,7 +1211,14 @@ impl ProviderAdapter for CodexAdapter {
             ));
         }
 
+        let own = account.config_dir.as_deref().filter(|dir| !dir.is_empty());
         let mut argv = Vec::new();
+        if !own.is_some_and(chooses_update_question) {
+            argv.extend(NO_UPDATE_QUESTION.map(String::from));
+        }
+        if !chooses_model_nudge(own, cwd, extra_args) {
+            argv.extend(NO_MODEL_NUDGE.map(String::from));
+        }
         if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty()) {
             argv.push("--model".to_string());
             argv.push(model_id.to_string());
@@ -1176,7 +1228,7 @@ impl ProviderAdapter for CodexAdapter {
             return Err(crate::onboarding::RETIRED_CODEX_NOTICE.into());
         }
         let mut env = Vec::new();
-        if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
+        if let Some(config_dir) = own {
             env.push(("CODEX_HOME".to_string(), config_dir.to_string()));
         }
 
@@ -1227,10 +1279,17 @@ impl ProviderAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use vapor_proto::{AccountId, AccountReadiness};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    impl CodexHistory {
+        pub(super) fn record(&mut self, record: &Value) {
+            self.record_line(record, "", ReviewRowKind::Keep);
+        }
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1275,7 +1334,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(spec.program, "codex");
-        assert_eq!(spec.argv, vec!["--model", "gpt-5.4", "--full-auto"]);
+        assert_eq!(spec.argv[..2], NO_UPDATE_QUESTION);
+        assert_eq!(spec.argv[2..4], NO_MODEL_NUDGE);
+        assert_eq!(spec.argv[4..], ["--model", "gpt-5.4", "--full-auto"]);
         assert_eq!(
             spec.env,
             vec![("CODEX_HOME".to_string(), "/tmp/codex-home-1".to_string())]
@@ -1294,30 +1355,81 @@ mod tests {
         assert!(refusal.contains("after its sessions finish"));
     }
 
+    /// The question would hold up a move, which waits for an empty prompt.
     #[test]
-    fn parse_rollout_latest_refusal_finds_latest_and_ignores_normal_turns() {
-        let normal = concat!(
-            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
-            "\n",
-            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}"#,
-            "\n"
-        );
-        assert_eq!(parse_rollout_latest_refusal(normal), None);
-
-        let with_refusals = concat!(
-            "not valid json\n",
-            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"First refusal"}]}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"error","code":"policy_violation","message":"Second refusal"}}"#,
-            "\n"
-        );
-        assert_eq!(
-            parse_rollout_latest_refusal(with_refusals).as_deref(),
-            Some("Second refusal")
-        );
+    fn codex_asks_about_updates_only_where_the_person_wants_it() {
+        let home = tempfile::tempdir().unwrap();
+        let login = account_for(ProviderKind::Codex, "codex:one", Some(home.path()));
+        let options = |settings: &str| {
+            fs::write(home.path().join("config.toml"), settings).unwrap();
+            let spec = CodexAdapter::new().build_spawn_spec(&login, "/work", None, &[]);
+            spec.unwrap().argv
+        };
+        for other in ["", "model = \"m\"\n# check_for_update_on_startup = true\n"] {
+            assert_eq!(
+                options(other),
+                [NO_UPDATE_QUESTION, NO_MODEL_NUDGE].concat(),
+                "{other}"
+            );
+        }
+        for theirs in [
+            "check_for_update_on_startup = true",
+            "check_for_update_on_startup=false",
+        ] {
+            let settings = format!("model = \"m\"\n{theirs}\n");
+            assert_eq!(options(&settings), NO_MODEL_NUDGE, "{theirs}");
+        }
     }
 
-    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_keeps_the_model_unless_the_owner_configured_the_offer() {
+        let home = tempfile::tempdir().unwrap();
+        let login = account_for(ProviderKind::Codex, "codex:one", Some(home.path()));
+        let cwd = home.path().to_str().unwrap();
+        let launch = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let spec = CodexAdapter::new()
+                .build_spawn_spec(&login, cwd, None, &args)
+                .unwrap();
+            spec.argv[2..].to_vec()
+        };
+        for options in [
+            &["-c", "notice.hide_rate_limit_model_nudge=false"][..],
+            &["--config", "notice.'hide_rate_limit_model_nudge' = true"],
+            &["--config=notice.hide_rate_limit_model_nudge=false"],
+            &["-cnotice.hide_rate_limit_model_nudge=true"],
+            &["-c=notice.hide_rate_limit_model_nudge=false"],
+        ] {
+            assert_eq!(launch(options), options);
+        }
+        assert_eq!(
+            launch(&["--", "-c", "notice.hide_rate_limit_model_nudge=false"])[..2],
+            NO_MODEL_NUDGE
+        );
+        let config = home.path().join("config.toml");
+        for settings in [
+            "[notice]\nhide_rate_limit_model_nudge = false",
+            "notice.hide_rate_limit_model_nudge = true",
+            "notice = { hide_rate_limit_model_nudge = false }",
+        ] {
+            fs::write(&config, settings).unwrap();
+            assert!(launch(&[]).is_empty(), "{settings}");
+        }
+        fs::write(&config, "# notice.hide_rate_limit_model_nudge = false").unwrap();
+        assert_eq!(
+            launch(&[]),
+            ["-c", "notice.hide_rate_limit_model_nudge=true"]
+        );
+        let project = home.path().join(".codex");
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            project.join("config.toml"),
+            "[notice]\nhide_rate_limit_model_nudge = false",
+        )
+        .unwrap();
+        assert!(launch(&[]).is_empty());
+    }
+
     #[test]
     fn rollout_checks_follow_only_complete_appends_and_restart_on_a_rewrite() {
         use std::io::Write;
@@ -1435,13 +1547,13 @@ mod tests {
         drop(file);
         let (turns, _) = read_public_turns(&path).unwrap().public.finish();
         assert_eq!(turns.len(), MAX_RECENT_TURNS);
-        assert_eq!(turns[0].text, "10");
+        // Nobody answered any of them. The first one says what the work is about.
+        assert_eq!([&*turns[0].text, &*turns[1].text], ["0", "11"]);
         assert!(turns.iter().all(|t| t.text != "wrong"));
         assert_eq!(turns.last().unwrap().text, "last");
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_the_last_answer_and_request_through_many_progress_updates() {
         let mut rows = concat!(
@@ -1467,7 +1579,6 @@ mod tests {
         assert!(extract_public_turns(&rows, 0).is_empty());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn handoff_keeps_the_final_answer_even_when_only_the_completion_carries_it() {
         let dir = unique_temp_dir("final-answer");
@@ -1512,14 +1623,13 @@ mod tests {
         data.push_str("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Latest answer\"}}\n");
         fs::write(&path, data).unwrap();
         let history = read_public_turns(&path).unwrap();
-        assert!(history.active_prompt.is_none());
+        assert!(history.active_prompt().is_none());
         let (turns, answer) = history.public.finish();
         assert_eq!(turns[answer.unwrap()].text, "Latest answer");
         assert_eq!(turns.iter().filter(|turn| turn.role == "user").count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_keeps_form_answers_as_context_for_the_original_request() {
         use serde_json::json;
@@ -1565,12 +1675,15 @@ mod tests {
                         .count(),
                     1
                 );
-                assert_eq!(history.active_prompt.as_deref(), Some("Check both builds."));
-                assert_eq!(history.public.last_request(), history.active_prompt);
+                assert_eq!(
+                    history.active_prompt().as_deref(),
+                    Some("Check both builds.")
+                );
+                assert_eq!(history.public.last_request(), history.active_prompt());
                 for i in 0..23 {
                     history.record(&json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("Progress {i}.")}}));
                 }
-                assert_eq!(history.public.last_request(), history.active_prompt);
+                assert_eq!(history.public.last_request(), history.active_prompt());
                 history.flush_replies();
                 let (turns, index) = history.public.finish();
                 assert_eq!(turns[index.unwrap()].text, "First build complete.");
@@ -1581,12 +1694,14 @@ mod tests {
                     history.record(row);
                 }
                 history.record(&message("Hold the release."));
-                assert_eq!(history.active_prompt.as_deref(), Some("Hold the release."));
+                assert_eq!(
+                    history.active_prompt().as_deref(),
+                    Some("Hold the release.")
+                );
             }
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn refreshed_agents_md_instructions_are_excluded_from_public_turns_and_active_prompt() {
         use serde_json::json;
@@ -1609,7 +1724,7 @@ mod tests {
         fs::write(&path, &data).unwrap();
         let history = read_public_turns(&path).unwrap();
         assert_eq!(
-            history.active_prompt.as_deref(),
+            history.active_prompt().as_deref(),
             Some("Audit the verification setup.")
         );
         let (turns, _) = history.public.finish();
@@ -1629,7 +1744,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn rollout_check_retains_long_turn_across_bulk_tool_and_reasoning_rows() {
         use serde_json::json;
@@ -1722,7 +1836,116 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
+    /// What the readers of a decision and the next client are told of `rows`.
+    fn read_back(label: &str, rows: &[Value]) -> (Option<String>, CodexHistory) {
+        let dir = unique_temp_dir(label);
+        let path = dir.join("rollout.jsonl");
+        let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&path, data).unwrap();
+        let mut check = RolloutCheck::default();
+        check.refresh(&path).unwrap();
+        let window = match check.current(&Revision::read(&path).unwrap()) {
+            std::task::Poll::Ready(window) => window.map(str::to_owned),
+            std::task::Poll::Pending => panic!("the whole file was read"),
+        };
+        let history = read_public_turns(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        (window, history)
+    }
+
+    fn started() -> Value {
+        serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}})
+    }
+
+    fn ended(answer: Option<&str>) -> Value {
+        let limit = serde_json::json!({"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"});
+        let error = answer.map_or(limit, |_| Value::Null);
+        serde_json::json!({"timestamp":"2026-12-18T10:03:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":answer,"error":error}})
+    }
+
+    #[test]
+    fn pictures_never_hide_what_was_asked_before_a_limit() {
+        let asked = |text: &str, size: usize| {
+            let picture = format!("data:image/png;base64,{}", "A".repeat(size));
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                {"type":"input_text","text":text},{"type":"input_image","image_url":picture}]}})
+        };
+        let (window, history) = read_back(
+            "three-pictures",
+            &[
+                started(),
+                asked("Match the page to these pictures.", 900_000),
+                asked("This is the second one.", 900_000),
+                asked("And here is the third.", 900_000),
+                ended(None),
+            ],
+        );
+        let window = window.expect("the turn fits once its pictures are cut");
+        assert!(window.contains("Match the page to these pictures.") && window.len() < 4096);
+        let failure = crate::interrupted::codex_turn_failure(&window).unwrap();
+        assert_eq!(failure.kind, crate::interrupted::FailureKind::UsageLimit);
+        assert_eq!(
+            history.active_prompt().as_deref(),
+            Some(
+                "Match the page to these pictures.\n\nThis is the second one.\n\nAnd here is the third."
+            )
+        );
+
+        // One picture alone can be larger than the longest row that is kept.
+        let request = asked("Copy this drawing.", 3 * 1024 * 1024);
+        let (window, history) = read_back("large-picture", &[started(), request, ended(None)]);
+        assert!(window.is_some_and(|rows| rows.contains("Copy this drawing.")));
+        assert_eq!(
+            history.active_prompt().as_deref(),
+            Some("Copy this drawing.")
+        );
+    }
+
+    #[test]
+    fn a_turn_of_days_keeps_its_requests_and_subagents_when_its_progress_goes() {
+        use serde_json::json;
+        let asked = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let agent = |kind: &str| json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","agent_thread_id":"a","kind":kind,"id":"call-a"}}});
+        let mut rows = vec![
+            started(),
+            asked("Rebuild the index."),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-a","arguments":"{}"}}),
+            agent("interacted"),
+        ];
+        for n in 0..90 {
+            let words = format!("{n} {}", "x".repeat(8_000));
+            rows.extend([
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":words}]}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":words}}),
+                json!({"type":"response_item","payload":{"type":"agent_message","author":"/root/a","content":[{"type":"input_text","text":words}]}}),
+                json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m","content":[{"type":"Text","text":words}]}}}),
+            ]);
+            if n == 10 {
+                rows.push(asked("Keep the old names."));
+            }
+        }
+        let mut limited = rows.clone();
+        limited.push(ended(None));
+        let (window, _) = read_back("days-to-a-limit", &limited);
+        let window = window.expect("the turn is still known from its start");
+        assert!(window.len() < RECORD_LIMIT);
+        let failure = crate::interrupted::codex_turn_failure(&window).unwrap();
+        assert_eq!(failure.kind, crate::interrupted::FailureKind::UsageLimit);
+        for kept in ["Rebuild the index.", "Keep the old names.", "\"89 x"] {
+            assert!(window.contains(kept), "{kept}");
+        }
+        assert!(!window.contains("\"0 x"), "the oldest progress goes first");
+        assert!(turn_status(&window).has_active_background);
+
+        rows.extend([agent("completed"), ended(Some("The index is new."))]);
+        let (window, _) = read_back("days-to-an-answer", &rows);
+        let turn = crate::completed_turn::codex_completed_turn(&window.unwrap()).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Keep the old names."));
+        assert_eq!(turn.earlier_requests, ["Rebuild the index."]);
+        assert_eq!(turn.assistant_response, "The index is new.");
+        assert!(!turn.has_active_background);
+    }
+
     #[test]
     fn an_ordinary_request_after_an_async_form_restores_review() {
         use serde_json::json;
@@ -1818,7 +2041,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_keeps_a_form_across_repeated_starts_but_not_a_new_request() {
         use serde_json::json;
@@ -1846,7 +2068,7 @@ mod tests {
             ],
         );
         assert_eq!(first.user_prompt.as_deref(), Some("Check the builds."));
-        assert_eq!(history.active_prompt, first.user_prompt);
+        assert_eq!(history.active_prompt(), first.user_prompt);
         assert!(first.has_pending_question);
         // Older completions lack an ID. Two open markers still carry
         // their own matching ID and refer to this same request.
@@ -1863,7 +2085,7 @@ mod tests {
             ],
         );
         assert_eq!(replay.user_prompt, first.user_prompt);
-        assert_eq!(history.active_prompt, first.user_prompt);
+        assert_eq!(history.active_prompt(), first.user_prompt);
         assert!(replay.has_pending_question);
         let next = append(
             &mut log,
@@ -1871,11 +2093,10 @@ mod tests {
             vec![user("Check the logs instead."), complete("b")],
         );
         assert_eq!(next.user_prompt.as_deref(), Some("Check the logs instead."));
-        assert_eq!(history.active_prompt, next.user_prompt);
+        assert_eq!(history.active_prompt(), next.user_prompt);
         assert!(!next.has_pending_question);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_marks_an_unlabelled_codex_answer_only_at_its_clean_completion() {
         use serde_json::json;
@@ -1991,17 +2212,39 @@ mod tests {
 
         // A live session may only use its own file. Another conversation in the same
         // folder must never be staged when the active one disappears or is unknown.
+        // No other client can know the work, so that waits for the person.
         let missing = rollout_dir.join("rollout-missing.jsonl");
-        let lost = build_handoff_with_rollout(
-            &SessionId("closed".into()),
-            "/Users/dev/src/vapor",
-            &src,
-            &codex_dst,
-            "limit",
-            &handoff_dir,
-            Some(&missing),
-        );
-        assert!(lost.is_err());
+        for target in [&codex_dst, &claude_dst] {
+            let lost = build_handoff_with_rollout(
+                &SessionId("closed".into()),
+                "/Users/dev/src/vapor",
+                &src,
+                target,
+                "limit",
+                &handoff_dir,
+                Some(&missing),
+            )
+            .unwrap();
+            assert!(lost.staged_transcript_path.is_none() && lost.watermark.is_none());
+            assert!(lost.recent_turns.is_empty() && lost.active_prompt.is_none());
+            assert!(lost.continuation_prompt.contains(crate::stage::UNREAD));
+            assert!(crate::stage::left_unread(&lost));
+            // What an earlier handoff named is still known.
+            let mut earlier = lost.clone();
+            earlier.active_prompt = Some("Refactor the router".into());
+            let source = HandoffSource {
+                path: Some(&missing),
+                action: HandoffAction::Resume,
+                previous: Some(&earlier),
+            };
+            let id = SessionId("closed".into());
+            let cwd = "/Users/dev/src/vapor";
+            let again =
+                build_session_handoff(&id, cwd, &src, target, "limit", &handoff_dir, source)
+                    .unwrap();
+            assert_eq!(again.active_prompt, earlier.active_prompt);
+            assert!(crate::stage::left_unread(&again));
+        }
         let unknown = build_handoff_with_rollout(
             &SessionId("unknown".into()),
             "/Users/dev/src/vapor",
@@ -2068,33 +2311,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_headerless_history_can_supply_an_unscoped_result() {
-        let home = unique_temp_dir("legacy-rollout");
-        let day = home.join("sessions");
-        fs::create_dir_all(&day).unwrap();
-        let before = day.join("rollout-a.jsonl");
-        let after = day.join("rollout-b.jsonl");
-        let now = SystemTime::now();
-        for path in [&before, &after] {
-            fs::write(path, r#"{"type":"event_msg"}"#).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(now)
-                .unwrap();
-        }
-        assert_eq!(find_latest_rollout_for_cwd(&home, "/work/app"), Some(after));
-        fs::write(
-            before,
-            r#"{"type":"session_meta","payload":{"cwd":"/work/other"}}"#,
-        )
-        .unwrap();
-        assert!(find_latest_rollout_for_cwd(&home, "/work/app").is_none());
-        let _ = fs::remove_dir_all(home);
-    }
-
-    #[test]
     fn build_handoff_excludes_side_chat_subagent_and_other_cwd_rollouts() {
         let dir = unique_temp_dir("primary-handoff-filter");
         let codex_home = dir.join("codex-home");
@@ -2157,12 +2373,6 @@ mod tests {
             60,
         );
 
-        assert_eq!(find_latest_rollout(&codex_home).as_ref(), Some(&other));
-        assert_eq!(
-            find_latest_rollout_for_cwd(&codex_home, "/work/demo").as_ref(),
-            Some(&primary)
-        );
-        assert!(find_latest_rollout_for_cwd(&codex_home, "/work/missing").is_none());
         let src = account_for(ProviderKind::Codex, "codex:src", Some(&codex_home));
         let dst = account_for(ProviderKind::Codex, "codex:dst", None);
         let adapter = CodexAdapter::new();
@@ -2196,20 +2406,25 @@ mod tests {
         assert!(missing.recent_turns.is_empty());
         assert!(missing.staged_transcript_path.is_none());
 
-        for bad in [&side_chat, &subagent, &other] {
-            assert!(
-                build_handoff_with_rollout(
-                    &SessionId("explicit".into()),
-                    "/work/demo",
-                    &src,
-                    &dst,
-                    "limit",
-                    &handoff_dir,
-                    Some(bad)
-                )
-                .is_err()
-            );
+        let explicit = |file: &PathBuf| {
+            build_handoff_with_rollout(
+                &SessionId("explicit".into()),
+                "/work/demo",
+                &src,
+                &dst,
+                "limit",
+                &handoff_dir,
+                Some(file),
+            )
+            .unwrap()
+        };
+        for bad in [&side_chat, &subagent] {
+            let bundle = explicit(bad);
+            assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
         }
+        // The client had this one open, and works in another folder than Vapor started it in.
+        assert_eq!(explicit(&other).recent_turns[0].text, "unrelated repo work");
         let second = fs::read_to_string(&primary)
             .unwrap()
             .replace("primary release verification", "a second root");

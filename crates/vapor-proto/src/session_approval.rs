@@ -5,7 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CHECKPOINT_FEATURE: &str = "local-session-mission-checkpoint-reminder-v1";
 pub const FEATURE: &str = "local-session-vapor-approve-v1";
 pub const ENROLL_FEATURE: &str = "local-report-enrollment-v1";
 
@@ -50,23 +49,6 @@ pub struct ReportEnrollment {
     pub report_id: String,
     pub instance: String,
     pub birth: String,
-}
-
-/// First reviewer process attempted for this request. Local Health only.
-/// A successful spawn says nothing about when the client became responsive.
-// spec[impl health.measurement.content]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReviewerStartup {
-    Standby,
-    Starting,
-    Failed {
-        spawn_ms: u64,
-    },
-    Started {
-        spawn_ms: u64,
-        first_output_ms: Option<u64>,
-    },
 }
 
 /// A host-local record and the exact wrapper session currently attached to it.
@@ -175,17 +157,6 @@ pub struct LaunchChoiceReceipt {
 }
 
 pub const MAX_LAUNCH_CHOICES: u32 = 4096;
-
-/// A live Mission wrapper may check only the checkpoint owed by its own current pass.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointReminder {
-    pub run: String,
-    pub instance: String,
-    pub after_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub witness: Option<String>,
-}
 
 pub fn valid_checkpoint_witness(value: &str) -> bool {
     value.len() == 64

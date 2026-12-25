@@ -21,6 +21,7 @@ const INPUT: Input<'static> = Input {
 
 fn fixture(dir: &Path) -> (AccountRecord, ModelRoute, String) {
     let bin = dir.join("codex");
+    fs::write(dir.join("auth.json"), "{}").unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -60,7 +61,6 @@ fn fixture(dir: &Path) -> (AccountRecord, ModelRoute, String) {
     )
 }
 
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn withdrawal_on_the_final_live_account_reply_prevents_turn_start() {
     let dir = PrivateTempDir::create().unwrap();
@@ -85,17 +85,43 @@ fn withdrawal_on_the_final_live_account_reply_prevents_turn_start() {
     );
 }
 
-// spec[verify helper.no-tools+3] spec[verify helper.one-per-turn] spec[verify helper.metered]
 #[test]
 fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() {
-    let dir = PrivateTempDir::create().unwrap();
-    let (a, r, payer) = fixture(dir.path());
-    let calls = dir.path().join("dispatched");
+    // Give just this test two distinct home paths without changing the other tests' environment.
+    const CHILD: &str = "VAPOR_TEST_CODEX_SUMMARY";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let dir = PrivateTempDir::create().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("home")).unwrap();
+        fs::create_dir(root.join("fixed")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, &root)
+            .env("HOME", root.join("home"))
+            .env("CFFIXED_USER_HOME", root.join("fixed"))
+            .env("TMPDIR", &root)
+            .args([
+                "--exact",
+                "digest::codex::tests::a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(root.join("profile/dispatched").is_file());
+        return;
+    };
+    let profile = Path::new(&root).join("profile");
+    fs::create_dir(&profile).unwrap();
+    let (a, r, payer) = fixture(&profile);
+    let calls = profile.join("dispatched");
     assert!(crate::digest::eligible(&a, &r, 2_000_000));
-    fs::write(dir.path().join("mode"), "empty-balance").unwrap();
+    fs::write(profile.join("mode"), "empty-balance").unwrap();
+    assert!(crate::digest::eligible(&a, &r, 2_000_000));
+    fs::remove_file(profile.join("auth.json")).unwrap();
+    fs::write(profile.join("mode"), "keyring").unwrap();
     assert!(crate::digest::eligible(&a, &r, 2_000_000));
     assert!(!calls.exists());
-    let result = crate::digest::run_bound(&a, &r, 2_000_000, &payer, &INPUT).unwrap();
+    let result = crate::digest::run_authorized(&a, &r, 2_000_000, &payer, &INPUT, || true).unwrap();
     assert!(result.digest.is_some());
     let u = result.usage.unwrap();
     assert_eq!(
@@ -123,7 +149,6 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
     );
 }
 
-// spec[verify helper.headroom] spec[verify helper.no-step-up] spec[verify helper.small-tier+2]
 #[test]
 fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     let dir = PrivateTempDir::create().unwrap();

@@ -16,10 +16,10 @@
 //! that report through v1, where the log marks it `legacy` and triggers ignore it by
 //! default. Nothing the daemon sends is ever written to the terminal.
 //!
-//! A report costs no more time than v1 emit when the daemon hangs: an attempt that
-//! timed out is not repeated, and a `/v2/meta` probe that timed out is not asked
-//! again for [`PROBE_PAUSE`]. Only failures that return at once (a refused or reset
-//! connection, a 503 from a daemon that could not record the report) are retried.
+//! Each call waits through at most one timeout. A timed-out `/v2/meta` probe
+//! pauses further probes for [`PROBE_PAUSE`]. One-off events get quick retries
+//! on immediate failures such as a reset connection or HTTP 503. The session
+//! sender schedules its own retries of the latest state.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -153,6 +153,8 @@ pub(crate) fn reported(event: &PoolEvent) -> bool {
             | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
+            | PoolEvent::SwitchMissed(_)
+            | PoolEvent::ScreenRedrawn(_)
     )
 }
 
@@ -179,7 +181,6 @@ struct State {
     enrollment: Option<Enrollment>,
     /// The wrapper token, and the session it was issued for.
     wrapper: Option<(String, String)>,
-    selection_actions: bool,
     session_input: bool,
     steering: bool,
     /// Reasons already given for sending a report through v1, at most [`MAX_TOLD`].
@@ -269,7 +270,7 @@ impl std::fmt::Debug for ReportCarry {
 /// report is dropped, as before the asking.
 fn v1_unless(type_unlisted: bool) -> Sent {
     if type_unlisted {
-        Sent::Done
+        Sent::Unsupported
     } else {
         Sent::UseV1
     }
@@ -291,6 +292,8 @@ pub(crate) struct Reports {
     // Other wrapper requests can span a successful report that renewed its role.
     wrapper_generation: Arc<AtomicU64>,
     wrapper_changed: tokio::sync::Notify,
+    /// One sender restores the session when the daemon forgets a known wrapper.
+    pub(super) restarted: tokio::sync::Notify,
     /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
     /// The session token issued with the wrapper token, and its session, for the
@@ -312,10 +315,29 @@ impl std::fmt::Debug for Reports {
 /// How a report went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Sent {
-    /// The report route took it, or it was given up after retries.
-    Done,
+    /// The daemon acknowledged the report.
+    Accepted,
+    /// No acknowledgment arrived within this attempt's time budget.
+    Retry,
+    /// No daemon is configured or this daemon lacks the event type.
+    Unsupported,
     /// Send it through `POST /v1/events/emit`.
     UseV1,
+}
+
+impl super::VaporClient {
+    /// The daemon binds its socket or replaces its local file on each start.
+    /// Only the directory entry is needed, even if reports use v1.
+    pub(crate) fn daemon_marker(&self) -> Option<&Path> {
+        match self.endpoint()? {
+            #[cfg(unix)]
+            DaemonEndpoint::Unix { path } => Some(path),
+            DaemonEndpoint::Tcp { .. } if !self.reports.in_session => {
+                self.reports.token_file.as_deref()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Reports {
@@ -350,7 +372,6 @@ impl Reports {
                 route: Route::Unknown,
                 enrollment: None,
                 wrapper: None,
-                selection_actions: false,
                 session_input: false,
                 steering: false,
                 told: Vec::new(),
@@ -365,6 +386,7 @@ impl Reports {
             next: AtomicU64::new(1),
             wrapper_generation: Arc::default(),
             wrapper_changed: tokio::sync::Notify::new(),
+            restarted: tokio::sync::Notify::new(),
             retries,
             session_token: std::sync::Mutex::new(None),
             connect_timeout: CONNECT_TIMEOUT,
@@ -398,12 +420,10 @@ impl Reports {
         self.state.lock().await.wrapper.is_some()
     }
 
-    pub(crate) async fn wrapper_token_for(&self, session: &str) -> Option<String> {
+    /// The token of this wrapper, once the daemon gave it one.
+    pub(super) async fn wrapper_token(&self) -> Option<String> {
         let state = self.state.lock().await;
-        if !state.selection_actions {
-            return None;
-        }
-        state.wrapper_for(session)
+        state.wrapper.as_ref().map(|(token, _)| token.clone())
     }
 
     pub(super) async fn steering(&self) -> bool {
@@ -501,9 +521,7 @@ impl Reports {
         !self.in_session
             && self.auth.is_none()
             && (DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).as_ref() == Ok(ep)
-                || ep
-                    .surface_target()
-                    .is_ok_and(|(target, _)| target.starts_with("unix:///")))
+                || ep.url().starts_with("unix://"))
     }
 
     fn next_report_id(&self) -> String {
@@ -526,6 +544,11 @@ impl Reports {
     }
 
     fn forget_roles(&self, state: &mut State, retrying: Option<&str>) {
+        if state.wrapper.is_some() {
+            // The approval watch can discover this while the client is idle.
+            // Keep a wakeup even if the sender is finishing another report.
+            self.restarted.notify_one();
+        }
         if let Some((_, session)) = state.wrapper.take()
             && let Some(attempt) = &mut state.enrollment
             && attempt.session == session
@@ -681,11 +704,32 @@ impl Reports {
             })
     }
 
-    /// Sends one report on the route when the daemon serves it. Answers `UseV1` when
-    /// the report should go through `POST /v1/events/emit` instead.
-    pub(crate) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
-        // The local token, and the tokens it buys, never leave this machine.
-        if !ep.is_local() || !reported(event) {
+    #[cfg(test)]
+    pub(super) async fn send(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Sent {
+        self.send_progress(ep, event, None).await
+    }
+
+    pub(super) async fn send_progress(
+        &self,
+        ep: &DaemonEndpoint,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Sent {
+        self.send_with_id(ep, event, &mut None, &self.retries, progress)
+            .await
+    }
+
+    /// A lost reply can follow a successful write. Keep the ID the daemon saw
+    /// so a later attempt can finish that write without applying it twice.
+    pub(super) async fn send_with_id(
+        &self,
+        ep: &DaemonEndpoint,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+        retries: &[Duration],
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Sent {
+        if !reported(event) {
             return Sent::UseV1;
         }
         let Some(session) = vapor_events::map::wrapper_session(event) else {
@@ -698,10 +742,10 @@ impl Reports {
             return Sent::UseV1;
         };
         let mut state = self.state.lock().await;
-        let mut id = self.next_report_id();
+        let mut id = retry_id.clone().unwrap_or_else(|| self.next_report_id());
         // Reserve the ID even if the metadata probe loses its reply. The
         // watcher independently requires an offer from the original host.
-        if matches!(event, PoolEvent::SessionStarted { .. }) {
+        if retry_id.is_none() && matches!(event, PoolEvent::SessionStarted { .. }) {
             state.enrollment = self.can_enroll(ep).then(|| Enrollment {
                 endpoint: ep.clone(),
                 session: session.to_owned(),
@@ -748,7 +792,6 @@ impl Reports {
                                 .as_array()
                                 .is_some_and(|f| f.iter().any(|entry| entry["name"] == name))
                         };
-                        state.selection_actions = supports(vapor_proto::selection_effects::FEATURE);
                         state.session_input = supports(vapor_proto::session_input::FEATURE);
                         state.steering = supports(vapor_proto::session_input::STEER_FEATURE);
                         state.types = meta["event_types"].as_array().map(|types| {
@@ -769,12 +812,11 @@ impl Reports {
                         );
                         Route::V1
                     }
-                    // The daemon hangs: v1 would wait out its own timeout on it too, so this
-                    // report is dropped, as v1 drops it, and the next reports go through
-                    // v1 for a while without asking.
+                    // A second request would cost another timeout. Later reports
+                    // go through v1 for a while without probing first.
                     Err(err) if timed_out(&err.to_string()) => {
                         state.quiet_until = Some(tokio::time::Instant::now() + PROBE_PAUSE);
-                        return Sent::Done;
+                        return Sent::Retry;
                     }
                     // Not reachable now: v1 fails the same way at once, and the next report
                     // asks again.
@@ -800,13 +842,13 @@ impl Reports {
                     state.route = Route::Unknown;
                     continue;
                 }
-                return Sent::Done;
+                return Sent::Unsupported;
             }
             break;
         }
         let mut body = None;
         let mut refused = false;
-        let mut retries = self.retries.iter();
+        let mut retries = retries.iter();
         loop {
             let (token, kind) = match self.token(&state, session) {
                 Ok(found) => found,
@@ -816,7 +858,8 @@ impl Reports {
                 }
             };
             let body = body.get_or_insert_with(|| {
-                if kind == Kind::Person
+                if retry_id.is_none()
+                    && kind == Kind::Person
                     && let Some(attempt) = &mut state.enrollment
                     && attempt.session == session
                     && &attempt.endpoint == ep
@@ -824,7 +867,13 @@ impl Reports {
                 {
                     id = attempt.reserve();
                 }
-                json!({ "id": id, "type": event_type, "event": event }).to_string()
+                *retry_id = Some(id.clone());
+                let mut report = json!({ "id": id, "type": event_type, "event": event });
+                // Older daemons ignore extra fields inside a lifecycle event.
+                if let Some(progress) = progress {
+                    report["event"]["limit_progress"] = json!(progress);
+                }
+                report.to_string()
             });
             let answer = http_request_async_with_auth(
                 ep,
@@ -844,7 +893,7 @@ impl Reports {
                     if let Some(issued) = issued {
                         self.install_roles(&mut state, session, &issued);
                     }
-                    return Sent::Done;
+                    return Sent::Accepted;
                 }
                 // The daemon was replaced by one that predates the route.
                 Ok(answer) if answer.status == 404 => {
@@ -867,21 +916,19 @@ impl Reports {
                     );
                     return Sent::UseV1;
                 }
-                // The daemon could not record it, or the connection failed at once: the
-                // same report again, which the daemon applies once however often it
-                // arrives. After the last retry it is dropped, as v1 drops what an
-                // absent daemon misses; sending it through v1 could record it twice.
+                // Keep the same report on v2. Sending it through v1 after
+                // an uncertain result could record it twice.
                 Ok(answer) if answer.status == 503 => match retries.next() {
                     Some(wait) => tokio::time::sleep(*wait).await,
-                    None => return Sent::Done,
+                    None => return Sent::Retry,
                 },
                 Err(err) if !timed_out(&err.to_string()) => match retries.next() {
                     Some(wait) => tokio::time::sleep(*wait).await,
-                    None => return Sent::Done,
+                    None => return Sent::Retry,
                 },
                 // A timeout, or another failure of the daemon's: not repeated, so a
                 // hanging daemon costs one timeout per report, as v1 emit does.
-                _ => return Sent::Done,
+                _ => return Sent::Retry,
             }
         }
     }
@@ -1112,11 +1159,11 @@ mod tests {
         .await;
         let once = token_file("once", "local-secret");
         let reports = Reports::new(Some(once.path()), false, None, vec![]);
-        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
         assert!(reports.holds_wrapper_token().await);
         assert_eq!(reports.session_token_for("s1").as_deref(), Some("s-1"));
         assert_eq!(reports.session_token_for("s2"), None);
-        assert_eq!(reports.send(&ep, &ended("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &ended("s1")).await, Sent::Accepted);
         assert_eq!(
             lines(&seen),
             vec![
@@ -1139,7 +1186,7 @@ mod tests {
         );
         assert_ne!(bodies[1]["id"], bodies[2]["id"]);
         // A report for another session does not borrow this session's wrapper token.
-        assert_eq!(reports.send(&ep, &ended("s2")).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &ended("s2")).await, Sent::Accepted);
         assert_eq!(lines(&seen)[3].1.as_deref(), Some("local-secret"));
 
         // The client's own bearer token, which may be the cloud token, is not what a
@@ -1151,6 +1198,7 @@ mod tests {
             bearer_token: Some("cloud-token".into()),
             reports: Arc::new(Reports::new(Some(cloud.path()), false, None, vec![])),
         };
+        assert_eq!(client.daemon_marker(), Some(cloud.as_ref()));
         let before = seen.lock().unwrap().len();
         client.emit_event(&started("s3")).await.unwrap();
         assert_eq!(
@@ -1161,10 +1209,8 @@ mod tests {
             ]
         );
 
-        // A daemon reached over the network, or a process inside a session, reports
-        // through v1 and never reads or sends the local token.
-        let remote = DaemonEndpoint::parse("http://192.0.2.1:7845").unwrap();
-        assert_eq!(reports.send(&remote, &ended("s1")).await, Sent::UseV1);
+        // A process inside a session reports through v1 and never reads or sends the
+        // local token.
         let inside_token = token_file("inside", "local-secret");
         let inside = Reports::new(Some(inside_token.path()), true, None, vec![]);
         let before = seen.lock().unwrap().len();
@@ -1177,15 +1223,12 @@ mod tests {
         );
     }
 
-    // spec[verify files.agents.scoped-access]
     #[test]
     fn enrollment_requires_a_local_wrapper_without_a_configured_bearer() {
         for (url, allowed) in [
             (super::super::DEFAULT_DAEMON_URL, true),
             ("unix:///host.sock", true),
             ("http://127.0.0.1:8000", false),
-            ("https://127.0.0.1:7845", false),
-            ("http://remote.invalid", false),
         ] {
             let ep = match DaemonEndpoint::parse(url) {
                 Err(_) if url.starts_with("unix:") => continue,
@@ -1199,7 +1242,6 @@ mod tests {
         }
     }
 
-    // spec[verify files.agents.scoped-access]
     #[tokio::test]
     async fn a_later_report_can_own_the_lost_enrollment_reply() {
         let file = token_file("lost", "");
@@ -1251,9 +1293,8 @@ mod tests {
             attention: None,
             detail: None,
         };
-        for _ in 0..2 {
-            assert_eq!(reports.send(&ep, &activity).await, Sent::Done);
-        }
+        assert_eq!(reports.send(&ep, &activity).await, Sent::Retry);
+        assert_eq!(reports.send(&ep, &activity).await, Sent::Accepted);
         for _ in 0..3 {
             reports
                 .state
@@ -1278,12 +1319,95 @@ mod tests {
         assert_eq!(log.last().unwrap().body["report_id"], log[0].body["id"]);
     }
 
+    #[tokio::test]
+    async fn a_later_attempt_keeps_the_report_id_until_the_daemon_acknowledges_it() {
+        let answers = Mutex::new([503, 500, 1, 200, 200, 503, 200].into_iter());
+        let (ep, seen) = mock(Arc::new(move |request: &Seen| {
+            meta(request).unwrap_or_else(|| {
+                assert!(request.line.starts_with("POST /v2/events/reports "));
+                (answers.lock().unwrap().next().unwrap(), json!({}))
+            })
+        }))
+        .await;
+        let file = token_file("retry", "fixture");
+        let client = super::super::VaporClient {
+            endpoint: Some(ep),
+            fallback: None,
+            bearer_token: None,
+            reports: Arc::new(Reports::new(
+                Some(file.path()),
+                false,
+                None,
+                vec![Duration::ZERO],
+            )),
+        };
+        let status = PoolEvent::SessionStatus {
+            session_id: SessionId("s1".into()),
+            activity: vapor_proto::SessionActivity::Idle,
+            attention: None,
+            detail: None,
+        };
+        let mut id = None;
+        // Even with quick retries enabled, give the sender a chance to
+        // replace an obsolete status after each failure.
+        for expected in [Sent::Retry, Sent::Retry, Sent::Retry, Sent::Accepted] {
+            assert_eq!(
+                client.report_event(&status, &mut id).await.unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            client.report_event(&status, &mut None).await.unwrap(),
+            Sent::Accepted
+        );
+        // A one-off event has no sender waiting to retry it.
+        client.emit_event(&started("s2")).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 8);
+        assert!(seen[1].body["id"].is_string());
+        assert!(seen[2..=4].iter().all(|r| r.body == seen[1].body));
+        assert_ne!(seen[5].body["id"], seen[1].body["id"]);
+        assert_eq!(seen[6].body, seen[7].body);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_daemon_must_answer_before_a_report_counts() {
+        let answers = Mutex::new([404, 1, 503, 204].into_iter());
+        let (ep, seen) = mock(Arc::new(move |_: &Seen| {
+            (answers.lock().unwrap().next().unwrap(), json!({}))
+        }))
+        .await;
+        let client = super::super::VaporClient {
+            endpoint: Some(ep),
+            fallback: None,
+            bearer_token: None,
+            reports: Arc::new(Reports::new(None, false, None, vec![])),
+        };
+        let mut id = None;
+        let event = ended("s1");
+        assert_eq!(
+            client.report_event(&event, &mut id).await.unwrap(),
+            Sent::Retry
+        );
+        assert!(client.report_event(&event, &mut id).await.is_err());
+        assert_eq!(
+            client.report_event(&event, &mut id).await.unwrap(),
+            Sent::Accepted
+        );
+        assert!(
+            seen.lock().unwrap()[1..]
+                .iter()
+                .all(|r| r.line.starts_with("POST /v1/events/emit "))
+        );
+    }
+
     // An older daemon gets v1, silently. A daemon that restarted refuses the wrapper
     // token: the same report goes again with the local token, read afresh. A report
     // the daemon did not answer goes again with the same id. A refusal sends that
     // report through v1 and says why.
     #[tokio::test]
     async fn older_and_restarted_daemons_and_lost_answers() {
+        use futures_util::FutureExt;
         let (old, _) = mock(Arc::new(|_: &Seen| (404, json!({})))).await;
         let reports = Reports::new(None, false, None, vec![]);
         assert_eq!(reports.send(&old, &started("s1")).await, Sent::UseV1);
@@ -1322,8 +1446,9 @@ mod tests {
         }))
         .await;
         let reports = Reports::new(Some(file.path()), false, None, vec![Duration::ZERO]);
-        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
         let first_role = reports.wrapper_generation();
+        assert!(reports.restarted.notified().now_or_never().is_none());
         assert!(reports.session_token_for("s1").is_some());
         // The daemon restarts: it forgets w-1 and writes a new local token.
         std::fs::write(&file, "local-2").unwrap();
@@ -1331,14 +1456,16 @@ mod tests {
             session_id: SessionId("s1".into()),
             title: "t".into(),
         };
-        assert_eq!(reports.send(&ep, &titled).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &titled).await, Sent::Accepted);
         assert_ne!(reports.wrapper_generation(), first_role);
+        assert!(reports.restarted.notified().now_or_never().is_some());
         // The old long poll can finish after this replacement. It cannot
         // invalidate either the replacement or a different session's pair.
         let renewed = reports.wrapper_generation();
         reports.refused_wrapper("s1", "w-1").await;
         reports.refused_wrapper("s2", "w-2").await;
         assert_eq!(reports.wrapper_generation(), renewed);
+        assert!(reports.restarted.notified().now_or_never().is_none());
         assert!(reports.holds_wrapper_token().await);
         // A replacement that did not issue a session role cannot reuse the old one.
         assert!(reports.session_token_for("s1").is_none());
@@ -1372,15 +1499,15 @@ mod tests {
         );
         assert_eq!(
             reports.send(&ep, &ended("s1")).await,
-            Sent::Done,
+            Sent::Accepted,
             "the route stays in use"
         );
         assert_eq!(
             seen.lock().unwrap().last().unwrap().bearer.as_deref(),
             Some("w-2")
         );
-        // A report the daemon never answers is dropped after its retries, never sent
-        // through v1, where it could be recorded a second time.
+        // A report with no answer is still due after the quick retries.
+        // Sending it through v1 could record it a second time.
         let status = PoolEvent::SessionStatus {
             session_id: SessionId("s1".into()),
             activity: vapor_proto::SessionActivity::Working,
@@ -1388,7 +1515,7 @@ mod tests {
             detail: None,
         };
         let before = seen.lock().unwrap().len();
-        assert_eq!(reports.send(&ep, &status).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &status).await, Sent::Retry);
         assert_eq!(
             seen.lock().unwrap().len() - before,
             2,
@@ -1396,6 +1523,8 @@ mod tests {
         );
         // Debug output never shows the wrapper token.
         assert!(!format!("{reports:?}").contains("w-2"));
+        reports.refused_wrapper("s1", "w-2").await;
+        assert!(reports.restarted.notified().now_or_never().is_some());
         let _ = std::fs::remove_file(file);
     }
 
@@ -1479,7 +1608,7 @@ mod tests {
             vec![Duration::ZERO, Duration::ZERO],
         )
         .for_test(quick, Box::new(Screen::default()));
-        assert_eq!(reports.send(&hung, &started("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&hung, &started("s1")).await, Sent::Retry);
         assert_eq!(reports.send(&hung, &ended("s1")).await, Sent::UseV1);
         assert_eq!(lines(&seen).len(), 1, "one probe, not asked again");
 
@@ -1492,7 +1621,7 @@ mod tests {
             vec![Duration::ZERO, Duration::ZERO],
         )
         .for_test(quick, Box::new(Screen::default()));
-        assert_eq!(reports.send(&slow, &ended("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&slow, &ended("s1")).await, Sent::Retry);
         assert_eq!(lines(&seen).len(), 2, "the probe and one attempt");
 
         let (closing, seen) =
@@ -1505,7 +1634,7 @@ mod tests {
             vec![Duration::ZERO, Duration::ZERO],
         )
         .for_test(quick, Box::new(Screen::default()));
-        assert_eq!(reports.send(&closing, &ended("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&closing, &ended("s1")).await, Sent::Retry);
         assert_eq!(
             lines(&seen).len(),
             4,
@@ -1527,9 +1656,13 @@ mod tests {
             copied_at_secs: 1,
             outcome: vapor_proto::NativeSessionCopyOutcome::Continued,
         });
-        for (listed, sent) in [
-            (vec!["session.started"], 2),
-            (vec!["session.started", "session.native.copied"], 3),
+        for (listed, sent, expected) in [
+            (vec!["session.started"], 2, Sent::Unsupported),
+            (
+                vec!["session.started", "session.native.copied"],
+                3,
+                Sent::Accepted,
+            ),
         ] {
             let (ep, seen) = mock(Arc::new(move |seen: &Seen| {
                 if seen.line.starts_with("GET /v2/meta ") {
@@ -1546,8 +1679,8 @@ mod tests {
             let types_token = token_file("types", "local-secret");
             let reports = Reports::new(Some(types_token.path()), false, None, vec![])
                 .for_test(Duration::from_secs(5), Box::new(screen.clone()));
-            assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
-            assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+            assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
+            assert_eq!(reports.send(&ep, &copied).await, expected);
             assert_eq!(lines(&seen).len(), sent, "{:?}", lines(&seen));
             assert!(reports.told().await.is_empty());
             assert!(screen.0.lock().unwrap().is_empty());
@@ -1587,9 +1720,9 @@ mod tests {
         let types_again = token_file("types-again", "local-secret");
         let reports = Reports::new(Some(types_again.path()), false, None, vec![])
             .for_test(Duration::from_secs(5), Box::new(Screen::default()));
-        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
         // Read a moment ago: dropped without asking.
-        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Unsupported);
         assert_eq!(lines(&seen).len(), 2, "{:?}", lines(&seen));
         upgraded.store(true, Ordering::SeqCst);
         // The list was read a while ago.
@@ -1597,7 +1730,7 @@ mod tests {
         // asks again just the same.
         reports.state.lock().await.types_at =
             tokio::time::Instant::now().checked_sub(TYPES_RECHECK);
-        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Accepted);
         let sent = lines(&seen);
         assert_eq!(sent.len(), 4, "{sent:?}");
         assert_eq!(sent[2].0, "/v2/meta", "{sent:?}");
@@ -1605,10 +1738,10 @@ mod tests {
         // Read again just now: dropped without asking, until the daemon restarts.
         upgraded.store(false, Ordering::SeqCst);
         reports.state.lock().await.types = Some(vec!["session.started".into()]);
-        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Unsupported);
         assert_eq!(lines(&seen).len(), 4);
         reports.state.lock().await.types_at = None;
-        assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
+        assert_eq!(reports.send(&ep, &copied).await, Sent::Unsupported);
         assert_eq!(lines(&seen).len(), 5, "asked again, and still not listed");
         // Asked again with the daemon gone: still dropped, never sent through v1.
         reports.state.lock().await.types_at = None;
@@ -1620,10 +1753,8 @@ mod tests {
         let gone = DaemonEndpoint::Tcp {
             host: "127.0.0.1".into(),
             port,
-            base_path: String::new(),
-            tls: false,
         };
-        assert_eq!(reports.send(&gone, &copied).await, Sent::Done);
+        assert_eq!(reports.send(&gone, &copied).await, Sent::Unsupported);
     }
 
     #[test]

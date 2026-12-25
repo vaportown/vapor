@@ -63,31 +63,6 @@ fn process(pid: pid_t, descendants: bool) -> Result<(Stamp, Vec<pid_t>), Failure
     Ok((stamp, children))
 }
 
-#[cfg(feature = "local-reply")]
-pub(super) fn only_child(root: u32) -> Option<u32> {
-    let (_, children) = process(root.try_into().ok()?, true).ok()?;
-    let [pid] = children.as_slice() else {
-        return None;
-    };
-    u32::try_from(*pid).ok().filter(|&pid| pid != 0)
-}
-
-#[cfg(feature = "local-reply")]
-pub(super) fn open_writers(
-    child: u32,
-    deadline: Instant,
-) -> Option<super::child_writers::OpenWriters> {
-    let pid = pid_t::try_from(child).ok()?;
-    let (stamp, _) = process(pid, false).ok()?;
-    let files = writers(&vec![(pid, stamp)], deadline).ok()?;
-    Some(
-        files
-            .into_iter()
-            .map(|w| (PathBuf::from(w.path), (w.file[0], w.file[1])))
-            .collect(),
-    )
-}
-
 fn tree(
     root: pid_t,
     mut read: impl FnMut(pid_t) -> Result<(Stamp, Vec<pid_t>), Failure>,
@@ -271,7 +246,6 @@ mod tests {
     use super::super::writable_paths;
     use super::*;
 
-    // spec[ref session.rotation.at-limit]
     #[test]
     fn dropping_one_of_two_writers_in_a_stable_tree_is_a_conflict() {
         let writer = |fd| Writer {
@@ -321,7 +295,6 @@ mod tests {
         assert!(writable_paths(u32::MAX, true).is_none());
     }
 
-    // spec[ref session.rotation.at-limit]
     #[test]
     fn a_short_lived_helper_cannot_turn_two_writers_into_one() {
         use std::io::{Read, Write};

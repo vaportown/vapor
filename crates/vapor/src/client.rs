@@ -1,10 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Zero-dependency HTTP/1.1 client for `vapord` (TCP + Unix domain socket)
-//! with optional standalone `LocalPoolStore` fallback (`~/.config/vapor/pool.json`).
+//! Zero-dependency HTTP/1.1 client for the `vapord` on this computer (loopback TCP or a Unix
+//! socket), with the pool file (`~/.config/vapor/pool.json`) for when none runs.
 
-pub(crate) mod spaces;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,15 +14,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use vapor_core::contracts::{PoolTransport, RoutingPolicy};
+use vapor_core::contracts::{PoolTransport, Renewal, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_os::secrets::Zeroizing;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, EmitEventRequest,
     HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken,
-    PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
-    RemoveAccountResponse, TaskRecord,
+    PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict, RemoveAccountResponse,
+    TaskRecord,
 };
 use vapor_providers::onboarding::{EnrollmentScan, LocalAccountInventory};
 
@@ -37,10 +36,7 @@ pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:7845";
 
 /// A scoped client must never replace its credential with the local person's.
 pub(crate) fn local_history_home(purpose: &str) -> Result<PathBuf, String> {
-    if [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some())
-    {
+    if std::env::var_os(AUTH_TOKEN_ENV).is_some() {
         return Err(format!("{purpose} requires the person's local client"));
     }
     local_person_home(purpose)
@@ -78,15 +74,13 @@ pub(crate) fn require_person_context(purpose: &str) -> Result<(), String> {
 /// Environment variable overriding the `vapord` URL.
 pub const DAEMON_URL_ENV: &str = "VAPOR_DAEMON_URL";
 
-/// Environment variable supplying a Bearer token for local or remote `vapord`.
+/// Environment variable with the token of a `vapord` that was started with `--auth-token`.
 pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 
-/// Environment variable supplying a Vapor Cloud Bearer token.
-pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
-
 mod input;
+mod permission_menu;
 mod report;
-pub(crate) use report::ReportCarry;
+pub(crate) use report::{ReportCarry, Sent};
 pub(crate) mod session_access;
 mod session_approval;
 pub(crate) mod session_summary;
@@ -110,53 +104,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RESET_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn request_io_timeout(method: &str, path: &str) -> Duration {
+fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
-        ("POST", "/v1/routing/preview") => ROUTING_PREVIEW_TIMEOUT,
-        ("POST", "/v1/dispatch") if path.contains("?beside=") => Duration::from_secs(60),
-        ("POST", route)
-            if route.starts_with("/v1/accounts/") && route.ends_with("/claim-reset") =>
-        {
-            RESET_CLAIM_TIMEOUT
-        }
-        _ => IO_TIMEOUT,
-    }
-}
-
-#[test]
-fn reset_claim_waits_for_the_provider_without_changing_other_response_deadlines() {
-    assert_eq!(
-        request_io_timeout("POST", "/v1/accounts/claude%3Awork/claim-reset?by=person"),
-        RESET_CLAIM_TIMEOUT
-    );
-    assert_eq!(
-        request_io_timeout("POST", "/v1/accounts/codex%3Awork/claim-reset"),
-        RESET_CLAIM_TIMEOUT
-    );
-    assert_eq!(request_io_timeout("GET", "/v1/snapshot"), IO_TIMEOUT);
-}
-
-// Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
-const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
-
-fn actor_io_timeout(method: &str, path: &str) -> Duration {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    match (method, route) {
         // The host may take 15 seconds each to project and verify a chapter prefix.
-        ("GET", "/v1/history/chapters" | "/v1/history/turn") => Duration::from_secs(40),
-        // Resolve the selected turn, capture one attachment, and check the revision again.
-        ("GET", "/v1/history/attachment") => Duration::from_secs(55),
+        ("GET", "/v1/history/chapters") => Duration::from_secs(40),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // The catalog's four workers share one 20-second discovery deadline.
         ("GET", "/v1/history/auto-summaries/models")
         | ("POST", "/v1/history/auto-summaries" | "/v1/history/auto-summaries/selection") => {
             Duration::from_secs(25)
-        }
-        // A cold local model can use the host's whole 60-second inference budget.
-        ("POST", "/v1/history/embed") => Duration::from_secs(70),
-        ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
-            Duration::from_secs(70)
         }
         // PR shepherd sweeps query GitHub for every tracked pull request.
         ("POST", "/v1/prs/sweep") => Duration::from_secs(90),
@@ -171,7 +128,6 @@ fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<Stri
         "/v1/history/auto-summaries/models" | "/v1/history/auto-summaries/selection" => {
             "summary model selection"
         }
-        "/v1/routing/review" => "routing review",
         _ => return None,
     };
     let message = match status {
@@ -183,268 +139,150 @@ fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<Stri
             }).unwrap_or("unknown version");
             format!("The running host ({running}) doesn’t offer {feature}. This CLI is {}. Check `vapor daemon status`. If an update is pending, run `vapor daemon restart` when sessions and jobs are idle.", env!("CARGO_PKG_VERSION"))
         }
-        409 if path == "/v1/routing/review" => "Routing changed or is managed on this host. Run `vapor routing review` before editing.".to_owned(),
         409 => "The summary settings changed or the selected model or effort is unavailable. Check `vapor history auto-summaries status` and `vapor history auto-summaries models`.".to_owned(),
         _ => format!("The host couldn’t confirm {feature}. Check the host and review the settings before trying again."),
     };
     Some(format!("{message} (HTTP {status})"))
 }
 
-/// Parsed daemon transport endpoint.
+/// Where the daemon on this computer listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonEndpoint {
     Tcp {
         host: String,
         port: u16,
-        base_path: String,
-        tls: bool,
     },
     #[cfg(unix)]
-    Unix { path: PathBuf, base_path: String },
+    Unix {
+        path: PathBuf,
+    },
 }
 
+/// What any other address gets.
+const ELSEWHERE: &str = "Vapor uses only the daemon on this computer, so unset VAPOR_DAEMON_URL or set it to an address like http://127.0.0.1:7845.";
+
 impl DaemonEndpoint {
-    /// Parses `http://host:port[/prefix]`, `https://host[:port][/prefix]`,
-    /// or `unix:///path/to/vapord.sock`.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("empty daemon URL".to_string());
-        }
-        if trimmed.chars().any(char::is_control) {
-            return Err("daemon URL contains invalid control characters".to_string());
-        }
+    /// Parses `http://127.0.0.1:port`, or `unix:///path/to/vapord.sock`.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        Self::here(url.trim()).ok_or_else(|| ELSEWHERE.to_owned())
+    }
 
+    fn here(url: &str) -> Option<Self> {
+        if url.chars().any(char::is_control) {
+            return None;
+        }
         #[cfg(unix)]
-        if let Some(rest) = trimmed
+        if let Some(path) = url
             .strip_prefix("unix://")
-            .or_else(|| trimmed.strip_prefix("http+unix://"))
+            .or_else(|| url.strip_prefix("http+unix://"))
         {
-            if rest.is_empty() {
-                return Err(format!("missing Unix socket path in `{raw}`"));
+            let path = PathBuf::from(path);
+            return path.is_absolute().then_some(Self::Unix { path });
+        }
+        let address = url.strip_prefix("http://")?.trim_end_matches('/');
+        let (host, port) = match address.strip_prefix('[') {
+            Some(v6) => {
+                let (host, rest) = v6.split_once(']')?;
+                let port = if rest.is_empty() { ":80" } else { rest };
+                (host, port.strip_prefix(':')?)
             }
-            return Ok(Self::Unix {
-                path: PathBuf::from(rest),
-                base_path: String::new(),
-            });
-        }
-
-        if trimmed.chars().any(|ch| ch.is_ascii_whitespace()) || trimmed.contains(['\\', '#']) {
-            return Err("daemon URL contains invalid whitespace, escape, or fragment".to_string());
-        }
-
-        let (tls, default_port, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://")
-        {
-            (true, 443u16, rest)
-        } else if let Some(rest) = trimmed.strip_prefix("http://") {
-            (false, 80u16, rest)
-        } else {
-            return Err(format!("unsupported daemon URL scheme in `{raw}`"));
+            None => address.split_once(':').unwrap_or((address, "80")),
         };
-
-        let (authority, base_path) = match after_scheme.find('/') {
-            Some(idx) => {
-                let path = after_scheme[idx..].trim_end_matches('/').to_string();
-                (&after_scheme[..idx], path)
-            }
-            None => (after_scheme, String::new()),
-        };
-
-        if authority.is_empty() {
-            return Err(format!("missing host in `{raw}`"));
-        }
-        if authority.contains(['@', '?']) {
-            return Err(
-                "daemon URL must not contain user information or an authority query".to_string(),
-            );
-        }
-
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            // IPv6 literal `[::1]:7845`
-            let end = rest
-                .find(']')
-                .ok_or_else(|| format!("invalid IPv6 host in `{raw}`"))?;
-            let host = &rest[..end];
-            let port_part = &rest[end + 1..];
-            let port = if let Some(p) = port_part.strip_prefix(':') {
-                p.parse::<u16>()
-                    .map_err(|e| format!("invalid port in `{raw}`: {e}"))?
-            } else if port_part.is_empty() {
-                default_port
-            } else {
-                return Err(format!("invalid authority in `{raw}`"));
-            };
-            (host.to_string(), port)
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            let port = p
-                .parse::<u16>()
-                .map_err(|e| format!("invalid port in `{raw}`: {e}"))?;
-            (h.to_string(), port)
-        } else {
-            (authority.to_string(), default_port)
-        };
-
-        if host.is_empty() {
-            return Err(format!("empty host in `{raw}`"));
-        }
-        if authority.starts_with('[') {
-            host.parse::<std::net::Ipv6Addr>()
-                .map_err(|_| "invalid IPv6 daemon host".to_string())?;
-        } else if !host
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-'))
-        {
-            return Err("invalid daemon host".to_string());
-        }
-
-        Ok(Self::Tcp {
-            host,
+        let here = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let port = port.parse().ok()?;
+        here.then(|| Self::Tcp {
+            host: host.to_owned(),
             port,
-            base_path,
-            tls,
         })
     }
 
-    pub(crate) fn is_local(&self) -> bool {
+    pub(crate) fn url(&self) -> String {
         match self {
+            Self::Tcp { .. } => format!("http://{}", self.host_header()),
             #[cfg(unix)]
-            Self::Unix { .. } => true,
-            Self::Tcp {
-                host, base_path, ..
-            } => {
-                base_path.is_empty()
-                    && (host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback()))
-            }
-        }
-    }
-
-    /// Returns the WebSocket URL for `/v1/events` (`ws://` for HTTP, `wss://` for HTTPS).
-    /// Returns `None` for Unix domain sockets.
-    pub fn events_ws_url(&self) -> Option<String> {
-        match self {
-            Self::Tcp {
-                host,
-                port,
-                base_path,
-                tls,
-            } => {
-                let scheme = if *tls { "wss" } else { "ws" };
-                let default_port = if *tls { 443 } else { 80 };
-                let host_fmt = if host.contains(':') {
-                    format!("[{host}]")
-                } else {
-                    host.clone()
-                };
-                let authority = if *port == default_port {
-                    host_fmt
-                } else {
-                    format!("{host_fmt}:{port}")
-                };
-                Some(format!("{scheme}://{authority}{base_path}/v1/events"))
-            }
-            #[cfg(unix)]
-            Self::Unix { .. } => None,
-        }
-    }
-
-    /// Returns `true` if this endpoint uses HTTPS/TLS.
-    pub fn is_tls(&self) -> bool {
-        matches!(self, Self::Tcp { tls: true, .. })
-    }
-
-    /// Compares origins without paths; saved cloud credentials never cross origins.
-    pub fn same_origin(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Tcp {
-                    host: a,
-                    port: ap,
-                    tls: at,
-                    ..
-                },
-                Self::Tcp {
-                    host: b,
-                    port: bp,
-                    tls: bt,
-                    ..
-                },
-            ) => a.eq_ignore_ascii_case(b) && ap == bp && at == bt,
-            #[cfg(unix)]
-            (Self::Unix { path: a, .. }, Self::Unix { path: b, .. }) => a == b,
-            #[cfg(unix)]
-            _ => false,
+            Self::Unix { path } => format!("unix://{}", path.display()),
         }
     }
 
     pub(crate) fn host_header(&self) -> String {
         match self {
-            Self::Tcp {
-                host, port, tls, ..
-            } => {
-                let default_port = if *tls { 443 } else { 80 };
-                let host_fmt = if host.contains(':') {
+            Self::Tcp { host, port } => {
+                let host = if host.contains(':') {
                     format!("[{host}]")
                 } else {
                     host.clone()
                 };
-                if *port == default_port {
-                    host_fmt
-                } else {
-                    format!("{host_fmt}:{port}")
+                match port {
+                    80 => host,
+                    port => format!("{host}:{port}"),
                 }
             }
             #[cfg(unix)]
             Self::Unix { .. } => "localhost".to_string(),
         }
     }
-
-    pub(crate) fn surface_target(&self) -> io::Result<(String, bool)> {
-        match self {
-            Self::Tcp { tls, base_path, .. } => {
-                let scheme = if *tls { "https" } else { "http" };
-                Ok((
-                    format!("{scheme}://{}{base_path}", self.host_header()),
-                    base_path == "/api/relay",
-                ))
-            }
-            #[cfg(unix)]
-            Self::Unix { path, .. } => Ok((
-                format!(
-                    "unix://{}",
-                    path.to_str()
-                        .ok_or_else(|| io::Error::other("invalid Unix socket path"))?
-                ),
-                false,
-            )),
-        }
-    }
-
-    fn full_path(&self, path: &str) -> String {
-        let base = match self {
-            Self::Tcp { base_path, .. } => base_path.as_str(),
-            #[cfg(unix)]
-            Self::Unix { base_path, .. } => base_path.as_str(),
-        };
-        if base.is_empty() {
-            path.to_string()
-        } else {
-            format!("{base}{path}")
-        }
-    }
 }
 
-/// On-disk JSON representation for standalone `~/.config/vapor/pool.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Keep the original JSON alongside the fields a standalone session uses. Daemon leases
+/// and their watermark must never enter the local ledger's separate token sequence.
+#[derive(Deserialize)]
 struct PersistedPool {
-    #[serde(default)]
-    accounts: Vec<AccountRecord>,
-    #[serde(default)]
+    #[serde(flatten)]
+    snapshot: PoolSnapshot,
     policy: RoutingPolicy,
-    #[serde(default)]
     handoffs: Vec<HandoffReceipt>,
+}
+
+impl PersistedPool {
+    fn read(path: &Path) -> Result<(Self, serde_json::Value), String> {
+        if path.as_os_str().is_empty() {
+            return Err("Missing local pool path".into());
+        }
+        let invalid = || {
+            format!(
+                "Vapor can't read the login data in `{}`. Restore the file from a backup or move it aside and add your logins again.",
+                path.display()
+            )
+        };
+        let mut file: serde_json::Map<String, serde_json::Value> =
+            match vapor_os::private_file::profile::open_entry(path) {
+                Ok(file) => {
+                    serde_json::from_reader(io::BufReader::new(file)).map_err(|_| invalid())?
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    serde_json::Map::from_iter([("accounts".into(), serde_json::json!([]))])
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Can't open `{}` ({error}). Check the file permissions.",
+                        path.display()
+                    ));
+                }
+            };
+        file.entry("generated_at_secs").or_insert(0.into());
+        file.entry("leases")
+            .or_insert_with(|| serde_json::json!([]));
+        file.entry("metadata")
+            .or_insert_with(|| serde_json::json!({}));
+        file.entry("policy")
+            .or_insert_with(|| serde_json::json!(RoutingPolicy::default()));
+        file.entry("handoffs")
+            .or_insert_with(|| serde_json::json!([]));
+        let raw = serde_json::Value::Object(file);
+        let saved = Self::deserialize(&raw).map_err(|_| invalid())?;
+        if saved
+            .snapshot
+            .metadata
+            .get("lease_token_watermark")
+            .is_some_and(|n| n.parse::<u64>().is_err())
+        {
+            return Err(invalid());
+        }
+        Ok((saved, raw))
+    }
 }
 
 fn removal_conflict(id: &AccountId, count: Option<u32>) -> String {
@@ -466,11 +304,91 @@ pub struct LocalPoolStore {
     state: Mutex<LocalPoolState>,
 }
 
+enum AccountEdit {
+    Replace,
+    SignIn,
+    Add,
+}
+
+struct PoolWriter {
+    file: fs::File,
+    _parent: vapor_os::private_file::profile::Profile,
+}
+
+impl Drop for PoolWriter {
+    fn drop(&mut self) {
+        // A child between fork and exec can still have a copy of the file.
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug)]
 struct LocalPoolState {
     ledger: PoolLedger,
+    // Local tokens start at one and have no gaps, even after leases expire.
+    last_issued: LeaseToken,
+    file: serde_json::Value,
     policy: RoutingPolicy,
     handoffs: Vec<HandoffReceipt>,
+}
+
+impl LocalPoolState {
+    fn for_disk(&self) -> Result<serde_json::Value, String> {
+        use serde_json::{Value, json};
+        let mut file = self.file.clone();
+        file["generated_at_secs"] = now_secs().into();
+        let Value::Array(original) = file["accounts"].take() else {
+            return Err("Missing saved logins".into());
+        };
+        let mut added: BTreeMap<_, _> = self.ledger.accounts().map(|a| (&a.id, a)).collect();
+        let mut rows = Vec::new();
+        for mut raw in original {
+            let prior = AccountRecord::deserialize(&raw).map_err(|e| e.to_string())?;
+            if let Some(account) = added.remove(&prior.id) {
+                update_saved_login(&mut raw, prior, account);
+            } else if !vapor_providers::onboarding::is_retired_managed_codex(&prior) {
+                continue;
+            }
+            rows.push(raw);
+        }
+        rows.extend(added.into_values().map(|account| json!(account)));
+        file["accounts"] = Value::Array(rows);
+        if let Some(receipts) = file["handoffs"].as_array_mut() {
+            receipts.extend(
+                self.handoffs
+                    .iter()
+                    .skip(receipts.len())
+                    .map(|receipt| json!(receipt)),
+            );
+        }
+        Ok(file)
+    }
+}
+
+/// Change only fields the CLI edited. The daemon counts its own sessions, and a newer
+/// version may have saved fields this version can't interpret.
+fn update_saved_login(
+    raw: &mut serde_json::Value,
+    mut prior: AccountRecord,
+    account: &AccountRecord,
+) {
+    prior.active_sessions = account.active_sessions;
+    prior.active_frontier_sessions = account.active_frontier_sessions;
+    if &prior == account {
+        return;
+    }
+    let old = serde_json::json!(prior);
+    let new = serde_json::json!(account);
+    if let (Some(row), Some(before), Some(after)) =
+        (raw.as_object_mut(), old.as_object(), new.as_object())
+    {
+        row.retain(|key, _| !before.contains_key(key) || after.contains_key(key));
+        for (key, value) in after {
+            if before.get(key) != Some(value) {
+                row.insert(key.clone(), value.clone());
+            }
+        }
+    }
 }
 
 impl LocalPoolStore {
@@ -480,6 +398,8 @@ impl LocalPoolStore {
             path: None,
             state: Mutex::new(LocalPoolState {
                 ledger: PoolLedger::new(),
+                last_issued: LeaseToken(0),
+                file: serde_json::Value::Null,
                 policy: RoutingPolicy::default(),
                 handoffs: Vec::new(),
             }),
@@ -488,50 +408,62 @@ impl LocalPoolStore {
 
     /// Opens or initializes a local pool backed by `path` (e.g. `~/.config/vapor/pool.json`).
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let mut ledger = PoolLedger::new();
-        let mut policy = RoutingPolicy::default();
-        let mut handoffs = Vec::new();
-
-        if path.as_os_str().is_empty() {
-            return Err("Missing local pool path".into());
-        }
-        let file = match vapor_os::private_file::profile::open_entry(&path) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(format!(
-                    "failed to open local pool `{}`: {error}",
-                    path.display()
-                ));
-            }
-        };
-        if let Some(file) = file {
-            let raw = io::read_to_string(file)
-                .map_err(|e| format!("failed to read local pool `{}`: {e}", path.display()))?;
-            if !raw.trim().is_empty() {
-                let persisted: PersistedPool = serde_json::from_str(&raw)
-                    .map_err(|e| format!("failed to parse local pool `{}`: {e}", path.display()))?;
-                for mut acc in persisted.accounts {
-                    if vapor_providers::onboarding::is_retired_managed_codex(&acc) {
-                        continue;
-                    }
-                    // A persisted file cannot attest to the current provider sign-in.
-                    acc.facets.remove(vapor_proto::NATIVE_LOGIN);
-                    ledger.upsert_account(acc);
-                }
-                policy = persisted.policy;
-                handoffs = persisted.handoffs;
-            }
-        }
-
-        Ok(Self {
+        let store = Self {
             path: Some(path),
-            state: Mutex::new(LocalPoolState {
-                ledger,
-                policy,
-                handoffs,
-            }),
-        })
+            ..Self::in_memory()
+        };
+        drop(store.current_pool()?);
+        Ok(store)
+    }
+
+    fn current_pool(&self) -> Result<std::sync::MutexGuard<'_, LocalPoolState>, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let Some(path) = &self.path else {
+            return Ok(guard);
+        };
+        let (saved, file) = PersistedPool::read(path)?;
+        guard.file = file;
+        guard.policy = saved.policy;
+        guard.handoffs = saved.handoffs;
+
+        // Update the existing ledger so live leases and the next token survive a reload.
+        let accounts: BTreeMap<_, _> = saved
+            .snapshot
+            .accounts
+            .into_iter()
+            .filter(|a| !vapor_providers::onboarding::is_retired_managed_codex(a))
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let removed: Vec<_> = guard
+            .ledger
+            .accounts()
+            .filter(|a| {
+                accounts
+                    .get(&a.id)
+                    .is_none_or(|new| new.provider != a.provider)
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        for id in removed {
+            let _ = guard.ledger.remove_account(&id, true);
+        }
+        for mut account in accounts.into_values() {
+            // A persisted file cannot attest to the current provider sign-in.
+            account.facets.remove(vapor_proto::NATIVE_LOGIN);
+            if let Some(current) = guard.ledger.get_account(&account.id) {
+                // A different set of daemon leases isn't an edit to the login.
+                account.active_sessions = current.active_sessions;
+                account.active_frontier_sessions = current.active_frontier_sessions;
+                if current == &account {
+                    continue;
+                }
+            }
+            guard.ledger.upsert_account(account);
+        }
+        Ok(guard)
     }
 
     /// Returns the default local pool path or an empty path without an absolute profile.
@@ -550,38 +482,76 @@ impl LocalPoolStore {
 
     /// Inserts or updates an account and persists to disk if a path is configured.
     pub fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
-        self.save_account(account, false)
+        self.save_account(account, AccountEdit::Replace)
     }
 
     fn save_account(
         &self,
-        mut account: AccountRecord,
-        allocate: bool,
+        account: AccountRecord,
+        edit: AccountEdit,
     ) -> Result<AccountRecord, String> {
+        let relabel = !matches!(edit, AccountEdit::Add);
+        self.save_login(account, edit, relabel).map(|(row, _)| row)
+    }
+
+    fn save_login(
+        &self,
+        mut account: AccountRecord,
+        edit: AccountEdit,
+        relabel: bool,
+    ) -> Result<(AccountRecord, bool), String> {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
-        if allocate {
-            let _ = vapor_providers::onboarding::prepare_add(
-                &mut guard.ledger,
-                &mut account,
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
-                    .as_ref(),
-            );
+        let _writer = self.begin_write()?;
+        let mut guard = self.current_pool()?;
+        let previous = self.path.as_ref().map(|_| guard.ledger.clone());
+        if matches!(edit, AccountEdit::Add) {
+            use vapor_providers::onboarding::{Addition, prepare_add};
+            let host = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
+            if let Addition::Existing(saved) =
+                prepare_add(&mut guard.ledger, &mut account, host.as_ref())
+            {
+                if !relabel || account.label == saved.label {
+                    return Ok((saved, false));
+                }
+                account = AccountRecord {
+                    label: account.label,
+                    ..saved
+                };
+            }
+        } else if matches!(edit, AccountEdit::SignIn)
+            && let Some(live) = guard.ledger.get_account(&account.id)
+            && live.provider == account.provider
+            && (live.config_dir.as_deref().is_none_or(str::is_empty)
+                || live.config_dir == account.config_dir)
+            && vapor_core::ranking::operator_hold(&live.readiness)
+        {
+            account.readiness.clone_from(&live.readiness);
         }
         let id = account.id.clone();
+        let added = guard.ledger.get_account(&id).is_none();
+        if let Some(saved) = guard.ledger.get_account(&id)
+            && saved.provider == account.provider
+        {
+            if !relabel {
+                account.label.clone_from(&saved.label);
+            }
+            account.keep_sharing_of(saved);
+        }
         guard.ledger.upsert_account(account);
         let stored = guard
             .ledger
             .get_account(&id)
             .cloned()
             .ok_or_else(|| "added harness missing from the ledger".to_string())?;
-        self.persist_locked(&guard)?;
-        Ok(stored)
+        if let Some(previous) = previous
+            && let Err(why) = self.persist_locked(&guard)
+        {
+            guard.ledger = previous;
+            return Err(why);
+        }
+        Ok((stored, added))
     }
 
     /// Insert-only import of discovered accounts into the local pool.
@@ -589,10 +559,8 @@ impl LocalPoolStore {
         &self,
         discovered: LocalAccountInventory,
     ) -> Result<ImportAccountsResponse, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let _writer = self.begin_write()?;
+        let mut guard = self.current_pool()?;
         let applied = discovered.apply(&mut guard.ledger, now_secs());
         if !applied.changed.is_empty() {
             self.persist_locked(&guard)?;
@@ -613,10 +581,8 @@ impl LocalPoolStore {
         reason: String,
         until: Option<u64>,
     ) -> Result<AccountRecord, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let _writer = self.begin_write()?;
+        let mut guard = self.current_pool()?;
         let updated = guard
             .ledger
             .set_account_readiness(id, vapor_core::ranking::hold_readiness(reason, until))
@@ -629,10 +595,7 @@ impl LocalPoolStore {
     pub fn unhold_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
         use vapor_providers::claude_auth;
         let (revision, profile) = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| "pool mutex poisoned".to_owned())?;
+            let guard = self.current_pool()?;
             let row = guard
                 .ledger
                 .get_account(id)
@@ -658,10 +621,8 @@ impl LocalPoolStore {
                 claude_auth::status(&claude_auth::bin(), &p, Duration::from_secs(3)).as_ref(),
             )
         });
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_owned())?;
+        let _writer = self.begin_write()?;
+        let mut guard = self.current_pool()?;
         let updated =
             claude_auth::finish_unhold(&mut guard.ledger, id, revision, native, now_secs())
                 .ok_or_else(|| format!("harness `{}` not found", id.0))?;
@@ -675,10 +636,8 @@ impl LocalPoolStore {
         id: &AccountId,
         force: bool,
     ) -> Result<RemoveAccountResponse, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let _writer = self.begin_write()?;
+        let mut guard = self.current_pool()?;
         let revoked = guard
             .ledger
             .remove_account(id, force)
@@ -695,10 +654,7 @@ impl LocalPoolStore {
 
     /// Returns a current `PoolSnapshot`.
     pub fn snapshot(&self) -> Result<PoolSnapshot, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         let mut snap = guard.ledger.snapshot(now);
@@ -709,21 +665,35 @@ impl LocalPoolStore {
 
     /// Records a committed handoff receipt.
     pub fn record_handoff(&self, receipt: HandoffReceipt) -> Result<(), String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let _writer = self.begin_write()?;
+        let mut guard = self.current_pool()?;
         guard.handoffs.push(receipt);
         self.persist_locked(&guard)
     }
 
     /// Returns recorded handoff receipts.
     pub fn handoffs(&self) -> Result<Vec<HandoffReceipt>, String> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let guard = self.current_pool()?;
         Ok(guard.handoffs.clone())
+    }
+
+    // Each offline command has its own mutex. Lock a stable sibling before
+    // reloading the pool and keep it until the rename, never across a sign-in.
+    fn begin_write(&self) -> Result<Option<PoolWriter>, String> {
+        use vapor_os::private_file::{self, Create, profile};
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let parent = profile::hold_parent_for_write(path)
+            .map_err(|e| format!("failed to open local pool directory: {e}"))?;
+        let file = private_file::open(&path.with_added_extension("lock"), Create::OpenOrCreate)
+            .map_err(|e| format!("Could not open the login file lock ({e})."))?;
+        file.try_lock()
+            .map_err(|e| format!("Could not lock the login file ({e}). Try again."))?;
+        Ok(Some(PoolWriter {
+            file,
+            _parent: parent,
+        }))
     }
 
     fn persist_locked(&self, state: &LocalPoolState) -> Result<(), String> {
@@ -731,14 +701,8 @@ impl LocalPoolStore {
             return Ok(());
         };
         use std::io::Write;
-        use vapor_os::private_file::{self, Create, profile};
-        let _parent = profile::hold_parent_for_write(path)
-            .map_err(|e| format!("failed to open local pool directory: {e}"))?;
-        let persisted = PersistedPool {
-            accounts: state.ledger.accounts().cloned().collect(),
-            policy: state.policy.clone(),
-            handoffs: state.handoffs.clone(),
-        };
+        use vapor_os::private_file::{self, Create};
+        let persisted = state.for_disk()?;
         let payload = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("failed to serialize local pool: {e}"))?;
 
@@ -756,16 +720,13 @@ impl LocalPoolStore {
     }
 }
 
-impl PoolTransport for LocalPoolStore {
-    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+impl LocalPoolStore {
+    fn acquire(&self, req: &AcquireLeaseRequest, at_limit: bool) -> Result<Option<Lease>, String> {
+        let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         let policy = guard.policy.clone();
-        let slot = vapor_providers::antigravity::slot_admission(&guard.ledger, &req, true, || {
+        let slot = vapor_providers::antigravity::slot_admission(&guard.ledger, req, true, || {
             vapor_os::paths::local_client_home()
                 .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
         });
@@ -773,9 +734,26 @@ impl PoolTransport for LocalPoolStore {
             slot: &slot,
             ..Default::default()
         };
-        Ok(guard
-            .ledger
-            .acquire_with_selection(&req, now, &policy, selection))
+        let ledger = &mut guard.ledger;
+        let lease = if at_limit {
+            ledger.acquire_at_limit(req, now, &slot)
+        } else {
+            ledger.acquire_with_selection(req, now, &policy, selection)
+        };
+        if let Some(lease) = &lease {
+            guard.last_issued = lease.token;
+        }
+        Ok(lease)
+    }
+}
+
+impl PoolTransport for LocalPoolStore {
+    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, false)
+    }
+
+    fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, true)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
@@ -783,6 +761,10 @@ impl PoolTransport for LocalPoolStore {
             .state
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
+        // A refusal would make the heartbeat take a second lease during a daemon restart.
+        if token.0 == 0 || token > guard.last_issued {
+            return Err("The local pool did not issue this lease.".into());
+        }
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         Ok(guard.ledger.renew(token, now, ttl_secs))
@@ -798,10 +780,7 @@ impl PoolTransport for LocalPoolStore {
     }
 
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         Ok(guard.ledger.accounts_at(now).collect())
@@ -839,6 +818,16 @@ impl std::fmt::Debug for VaporClient {
 }
 
 #[derive(Debug, Serialize)]
+struct AcquireLeaseBody<'a> {
+    #[serde(flatten)]
+    lease: &'a AcquireLeaseRequest,
+    use_reserve: bool,
+    at_limit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at_work: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
 struct RenewLeaseBody {
     token: LeaseToken,
     ttl_secs: u64,
@@ -847,6 +836,8 @@ struct RenewLeaseBody {
 #[derive(Debug, Deserialize)]
 struct RenewLeaseResponse {
     renewed: bool,
+    #[serde(default)]
+    leave: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -855,13 +846,11 @@ struct ReleaseLeaseBody {
 }
 
 impl VaporClient {
-    /// Creates a client using `VAPOR_DAEMON_URL` (default `http://127.0.0.1:7845`)
-    /// with optional Bearer token (`VAPOR_AUTH_TOKEN`, `VAPOR_CLOUD_TOKEN`, or
-    /// `~/.config/vapor/cloud.json` for HTTPS endpoints) and fallback to `~/.config/vapor/pool.json`.
+    /// Creates a client using `VAPOR_DAEMON_URL` (default `http://127.0.0.1:7845`) and
+    /// `VAPOR_AUTH_TOKEN`, with a fallback to `~/.config/vapor/pool.json`.
     pub fn from_env() -> Result<Self, String> {
         let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
         let endpoint = DaemonEndpoint::parse(&url)?;
-        let bearer_token = resolve_env_bearer_token(&endpoint);
         let path = LocalPoolStore::default_path();
         let fallback = (!path.as_os_str().is_empty())
             .then(|| LocalPoolStore::open(path))
@@ -869,24 +858,19 @@ impl VaporClient {
         Ok(Self {
             endpoint: Some(endpoint),
             fallback: fallback.map(Arc::new),
-            bearer_token,
+            bearer_token: auth_token_from_env(),
             reports: Arc::new(report::Reports::from_env()),
         })
     }
 
-    /// Creates a lightweight client targeting the local daemon (`VAPOR_DAEMON_URL` or
-    /// `http://127.0.0.1:7845`) without opening or parsing `~/.config/vapor/pool.json`.
+    /// Creates a client for the daemon at `VAPOR_DAEMON_URL` without reading the pool file.
     pub fn local_from_env() -> Result<Self, String> {
         let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
         let endpoint = DaemonEndpoint::parse(&url)?;
-        if !endpoint.is_local() {
-            return Err("local vapord endpoint required".to_string());
-        }
-        let bearer_token = resolve_env_bearer_token(&endpoint);
         Ok(Self {
             endpoint: Some(endpoint),
             fallback: None,
-            bearer_token,
+            bearer_token: auth_token_from_env(),
             reports: Arc::new(report::Reports::from_env()),
         })
     }
@@ -910,14 +894,6 @@ impl VaporClient {
             bearer_token: None,
             reports: Arc::new(report::Reports::from_env()),
         }
-    }
-
-    /// Attaches an optional Bearer token sent as `Authorization: Bearer <token>`.
-    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
-        self.bearer_token = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        self
     }
 
     /// Returns the configured Bearer token, if any.
@@ -946,41 +922,6 @@ impl VaporClient {
         self.endpoint().filter(|ep| self.reports.can_enroll(ep))
     }
 
-    pub async fn surface_feed(&self) -> Option<crate::surface_session::SurfaceFeed> {
-        crate::surface_session::SurfaceFeed::open(self.endpoint.as_ref()?, self.bearer_token())
-            .await
-            .ok()
-    }
-
-    pub fn allows_standalone_view(&self) -> bool {
-        self.endpoint.as_ref().is_none_or(DaemonEndpoint::is_local)
-    }
-
-    pub fn standalone_snapshot(&self) -> Option<PoolSnapshot> {
-        self.fallback
-            .as_ref()
-            .and_then(|store| store.snapshot().ok())
-    }
-
-    pub(crate) fn standalone_path(&self) -> Option<&Path> {
-        self.fallback.as_ref()?.path()
-    }
-
-    async fn surface_read(
-        &self,
-        ep: &DaemonEndpoint,
-        resource: &str,
-    ) -> Result<HttpResponse, crate::surface_session::ReadFailure> {
-        if let Some(response) =
-            crate::surface_session::fetch(ep, self.bearer_token(), resource).await?
-        {
-            return Ok(response);
-        }
-        self.req_async(ep, "GET", &format!("/v1/{resource}"), None)
-            .await
-            .map_err(crate::surface_session::ReadFailure::Unavailable)
-    }
-
     async fn req_async(
         &self,
         ep: &DaemonEndpoint,
@@ -988,7 +929,6 @@ impl VaporClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, String> {
-        let io_timeout = request_io_timeout(method, path);
         http_request_async_with_auth(
             ep,
             method,
@@ -996,9 +936,20 @@ impl VaporClient {
             body,
             self.bearer_token.as_deref(),
             CONNECT_TIMEOUT,
-            io_timeout,
+            IO_TIMEOUT,
         )
         .await
+    }
+
+    /// A long list, which a busy daemon may take a while to send.
+    async fn read_list(
+        &self,
+        ep: &DaemonEndpoint,
+        path: &str,
+    ) -> Result<HttpResponse, RequestFailure> {
+        let token = self.bearer_token.as_deref();
+        let wait = Duration::from_secs(18);
+        dispatch_http(ep, "GET", path, None, token, CONNECT_TIMEOUT, wait).await
     }
 
     fn req_sync(
@@ -1014,36 +965,6 @@ impl VaporClient {
     /// Checks whether `vapord` is reachable and healthy (`GET /v1/health`).
     pub async fn health(&self) -> Result<bool, String> {
         Ok(self.health_info().await?.is_some())
-    }
-
-    /// Setup needs a live snapshot. A refusal can offer service setup, but a
-    /// timeout, denial, or malformed response cannot establish that it's stopped.
-    pub(crate) async fn setup_snapshot(&self) -> Result<Option<PoolSnapshot>, &'static str> {
-        let endpoint = self
-            .endpoint()
-            .filter(|ep| ep.is_local())
-            .ok_or("Open Vapor on the host that runs your coding client.")?;
-        let reply = dispatch_http(
-            endpoint,
-            "GET",
-            "/v1/snapshot",
-            None,
-            self.bearer_token(),
-            CONNECT_TIMEOUT,
-            IO_TIMEOUT,
-        )
-        .await;
-        match reply {
-            Err(RequestFailure::Connect(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(None),
-            Err(_) => Err("The service did not answer. Wait for it to start, then retry."),
-            Ok(response) if response.status == 200 => serde_json::from_slice(&response.body)
-                .map(Some)
-                .map_err(|_| "The service returned an unreadable list of harnesses. Check the local Vapor version and retry."),
-            Ok(response) if matches!(response.status, 401 | 403) => {
-                Err("The service denied access. Check the local service settings and retry.")
-            }
-            Ok(_) => Err("The service could not list harnesses. Check the local service and retry."),
-        }
     }
 
     /// Fetches `GET /v1/health` from `vapord`, returning `Ok(None)` if unreachable or non-2xx.
@@ -1069,7 +990,7 @@ impl VaporClient {
     /// Fetches the current `PoolSnapshot` (`GET /v1/snapshot`), falling back locally if configured.
     pub async fn snapshot(&self) -> Result<PoolSnapshot, String> {
         if let Some(ep) = &self.endpoint {
-            match self.surface_read(ep, "snapshot").await {
+            match self.read_list(ep, "/v1/snapshot").await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"));
@@ -1077,14 +998,11 @@ impl VaporClient {
                 Ok(resp) => {
                     return Err(format!("vapord /v1/snapshot returned HTTP {}", resp.status));
                 }
-                Err(crate::surface_session::ReadFailure::Invalid(error)) => return Err(error),
-                Err(crate::surface_session::ReadFailure::Unavailable(err)) => {
-                    if self.allows_standalone_view()
-                        && let Some(fb) = &self.fallback
-                    {
-                        return fb.snapshot();
-                    }
-                    return Err(err);
+                // The daemon saves each login in the pool file. A sandbox that denies the
+                // connection doesn't mean that no daemon runs.
+                Err(failure) => {
+                    let pool = self.fallback.as_ref().filter(|_| !failure.is_denied());
+                    return pool.ok_or_else(|| failure.message())?.snapshot();
                 }
             }
         }
@@ -1092,6 +1010,16 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
             .snapshot()
+    }
+
+    /// A missing row in the fallback file cannot authorize deleting a profile.
+    /// A standalone client has only the local pool, which it rereads from disk.
+    pub(crate) async fn snapshot_for_cleanup(&self) -> Result<PoolSnapshot, String> {
+        let mut direct = self.clone();
+        if direct.endpoint.is_some() {
+            direct.fallback = None;
+        }
+        direct.snapshot().await
     }
 
     /// Triggers an immediate probe on `vapord` (`POST /v1/probe`) and returns the refreshed
@@ -1120,37 +1048,65 @@ impl VaporClient {
         self.snapshot().await
     }
 
-    /// Inserts or updates an account in `vapord` (`POST /v1/accounts`), falling back locally.
-    pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
-        if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(account)
-                .map_err(|e| format!("failed to serialize harness: {e}"))?;
-            match self
-                .req_async(ep, "POST", "/v1/accounts", Some(&body))
-                .await
-            {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() {
-                        return Ok(account.clone());
-                    }
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid harness JSON from vapord: {e}"));
-                }
-                Ok(resp) => {
-                    return Err(format!("vapord /v1/accounts returned HTTP {}", resp.status));
-                }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.upsert_account(account.clone());
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        self.fallback
+    /// The pool file, when no daemon runs on this computer. A change to a login goes there then.
+    async fn pool_file(&self) -> Option<&Arc<LocalPoolStore>> {
+        let pool = self.fallback.as_ref()?;
+        let Some(ep) = &self.endpoint else {
+            return Some(pool);
+        };
+        let nobody = matches!(
+            plain_stream(ep, CONNECT_TIMEOUT, None).await,
+            Err(RequestFailure::Connect(error)) if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            )
+        );
+        nobody.then_some(pool)
+    }
+
+    /// Sends a change to a login. The token says who makes it: the session it comes from, or the
+    /// person.
+    async fn send_login(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        wait: Duration,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let ep = self
+            .endpoint
             .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .upsert_account(account.clone())
+            .ok_or("Start Vapor's daemon first: vapor daemon start")?;
+        if self.bearer_token.is_none() {
+            return crate::shared::send(self, method, path, body, wait).await;
+        }
+        // A daemon that has its own token takes no other one.
+        let token = self.bearer_token.as_deref();
+        let reply =
+            http_request_async_with_auth(ep, method, path, body, token, CONNECT_TIMEOUT, wait)
+                .await?;
+        Ok((reply.status, reply.body))
+    }
+
+    async fn change_login<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        wait: Duration,
+    ) -> Result<T, String> {
+        let (status, reply) = self.send_login(method, path, body, wait).await?;
+        changed_login(status, &reply)
+    }
+
+    /// Saves a login (`POST /v1/accounts`).
+    pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
+        if let Some(pool) = self.pool_file().await {
+            return pool.save_account(account.clone(), AccountEdit::SignIn);
+        }
+        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        self.change_login("POST", "/v1/accounts", Some(&body), IO_TIMEOUT)
+            .await
     }
 
     /// A new harness may need a suffix. A lost reply cannot be retried as an upsert.
@@ -1158,87 +1114,54 @@ impl VaporClient {
         &self,
         account: &AccountRecord,
     ) -> Result<AccountRecord, String> {
-        if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
-            match dispatch_http(
-                ep,
-                "POST",
-                "/v1/accounts/new",
-                Some(&body),
-                self.bearer_token.as_deref(),
-                CONNECT_TIMEOUT,
-                Duration::from_secs(30),
-            )
-            .await
-            {
-                Ok(response) if (200..300).contains(&response.status) => {
-                    return serde_json::from_slice(&response.body)
-                        .map_err(|_| "Invalid harness response.".to_owned());
-                }
-                Ok(response) => {
-                    return Err(format!(
-                        "vapord /v1/accounts/new returned HTTP {}",
-                        response.status
-                    ));
-                }
-                Err(RequestFailure::Connect(error))
-                    if self.allows_standalone_view()
-                        && matches!(
-                            error.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) => {}
-                Err(error) => return Err(error.message()),
-            }
+        if let Some(pool) = self.pool_file().await {
+            return pool.save_account(account.clone(), AccountEdit::Add);
         }
-        self.fallback
-            .as_ref()
-            .ok_or("No local pool configured")?
-            .save_account(account.clone(), true)
+        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        let wait = Duration::from_secs(30);
+        self.change_login("POST", "/v1/accounts/new", Some(&body), wait)
+            .await
     }
 
-    /// Triggers insert-only local account discovery and import (`POST /v1/accounts/import`),
-    /// falling back locally if `vapord` is unreachable.
-    pub async fn import_accounts(&self) -> Result<ImportAccountsResponse, String> {
-        if let Some(ep) = &self.endpoint {
-            let result = dispatch_http(
-                ep,
-                "POST",
-                "/v1/accounts/import",
-                None,
-                self.bearer_token.as_deref(),
-                CONNECT_TIMEOUT,
-                Duration::from_secs(35),
-            )
-            .await;
-            match result {
-                Ok(reply) if (200..300).contains(&reply.status) => {
-                    return serde_json::from_slice(&reply.body)
-                        .map_err(|e| format!("Invalid import response: {e}"));
-                }
-                Ok(reply) => {
-                    return Err(format!(
-                        "vapord /v1/accounts/import returned HTTP {}",
-                        reply.status
-                    ));
-                }
-                Err(RequestFailure::Connect(error))
-                    if self.allows_standalone_view()
-                        && matches!(
-                            error.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) => {}
-                Err(error) => return Err(error.message()),
-            }
+    /// Only an explicit label in `harness add` renames a matching login.
+    pub(crate) async fn add_from_command(
+        &self,
+        account: &AccountRecord,
+        allocate: bool,
+        relabel: bool,
+    ) -> Result<(AccountRecord, bool), String> {
+        if let Some(pool) = self.pool_file().await {
+            let edit = if allocate {
+                AccountEdit::Add
+            } else {
+                AccountEdit::SignIn
+            };
+            return pool.save_login(account.clone(), edit, relabel);
         }
-        let fb = self
-            .fallback
-            .as_ref()
-            .ok_or_else(|| "No local pool configured".to_owned())?;
+        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        let path = format!("/v1/accounts/add?allocate={allocate}&relabel={relabel}");
+        let (status, reply) = self
+            .send_login("POST", &path, Some(&body), Duration::from_secs(30))
+            .await?;
+        if matches!(status, 404 | 405) {
+            return Err("Vapor's service is older than this command. Restart it with `vapor daemon restart`.".into());
+        }
+        Ok((changed_login(status, &reply)?, status == 201))
+    }
+
+    /// Finds the logins on this computer and adds the new ones (`POST /v1/accounts/import`).
+    pub async fn import_accounts(&self) -> Result<ImportAccountsResponse, String> {
+        let Some(pool) = self.pool_file().await else {
+            let wait = Duration::from_secs(35);
+            return self
+                .change_login("POST", "/v1/accounts/import", None, wait)
+                .await;
+        };
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
         let scan = {
-            let pool = fb
+            let pool = pool
                 .state
                 .lock()
                 .map_err(|_| "pool mutex poisoned".to_owned())?;
@@ -1247,7 +1170,7 @@ impl VaporClient {
         let discovered = tokio::task::spawn_blocking(move || scan.discover(&home))
             .await
             .map_err(|e| e.to_string())?;
-        fb.import_accounts(discovered)
+        pool.import_accounts(discovered)
     }
 
     /// Renews a Claude Code sign-in through Vapor Browser
@@ -1257,31 +1180,9 @@ impl VaporClient {
         &self,
         account_id: &AccountId,
     ) -> Result<vapor_proto::RenewSignInResponse, String> {
-        let endpoint = self
-            .endpoint
-            .as_ref()
-            .ok_or("Start the local Vapor daemon to renew a sign-in")?;
-        let path = format!(
-            "/v1/accounts/{}/renew-sign-in",
-            encode_path_segment(&account_id.0)
-        );
-        let response = http_request_async_with_auth(
-            endpoint,
-            "POST",
-            &path,
-            Some(b"{}"),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(660),
-        )
-        .await?;
-        if response.status != 200 {
-            return Err(format!(
-                "The sign-in renewal returned HTTP {}.",
-                response.status
-            ));
-        }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+        let path = login_path(account_id, "/renew-sign-in");
+        let wait = Duration::from_secs(660);
+        self.change_login("POST", &path, Some(b"{}"), wait).await
     }
 
     /// Switches this host's exclusive login slot (such as Antigravity) to `account_id`
@@ -1290,35 +1191,12 @@ impl VaporClient {
         &self,
         account_id: &AccountId,
     ) -> Result<vapor_proto::SwitchSlotResponse, String> {
-        let endpoint = self
-            .endpoint
-            .as_ref()
-            .ok_or("Start the local Vapor daemon to switch a harness login slot")?;
-        let path = format!(
-            "/v1/accounts/{}/activate",
-            encode_path_segment(&account_id.0)
-        );
-        let response = http_request_async_with_auth(
-            endpoint,
-            "POST",
-            &path,
-            Some(b"{}"),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(660),
-        )
-        .await?;
-        if response.status != 200 {
-            return Err(format!(
-                "The harness switch returned HTTP {}.",
-                response.status
-            ));
-        }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+        let path = login_path(account_id, "/activate");
+        let wait = Duration::from_secs(660);
+        self.change_login("POST", &path, Some(b"{}"), wait).await
     }
 
-    /// Reads the per-harness health comparison report and live pool fuel horizon
-    /// (`GET /v1/accounts/health`).
+    /// Reads the per-harness health comparison report (`GET /v1/accounts/health`).
     pub async fn health_report(
         &self,
         provider: Option<ProviderKind>,
@@ -1361,132 +1239,62 @@ impl VaporClient {
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
-    /// Places an account into `Held` state (`POST /v1/accounts/{id}/hold`), falling back locally.
-    pub async fn hold_account(
-        &self,
-        account_id: &AccountId,
-        reason: Option<&str>,
-    ) -> Result<AccountRecord, String> {
-        self.hold_account_until(account_id, reason, None).await
-    }
-
     /// Holds a harness (`POST /v1/accounts/{id}/hold`), until `until` (Unix seconds) when
-    /// given, when the hold lifts by itself. Falls back to the local pool.
+    /// given, when the hold lifts by itself.
     pub async fn hold_account_until(
         &self,
         account_id: &AccountId,
         reason: Option<&str>,
         until: Option<u64>,
     ) -> Result<AccountRecord, String> {
-        let resolved_reason = reason
+        let reason = reason
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .unwrap_or("held by operator")
             .to_string();
-
-        if let Some(ep) = &self.endpoint {
-            let path = format!("/v1/accounts/{}/hold", encode_path_segment(&account_id.0));
-            let body = serde_json::to_vec(&HoldAccountRequest {
-                reason: Some(resolved_reason.clone()),
-                until_secs: until,
-            })
-            .map_err(|e| format!("failed to serialize hold request: {e}"))?;
-            match self.req_async(ep, "POST", &path, Some(&body)).await {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid harness JSON from vapord: {e}"));
-                }
-                Ok(resp) if resp.status == 404 => {
-                    return Err(format!("harness `{}` not found", account_id.0));
-                }
-                Ok(resp) => {
-                    return Err(format!("vapord {path} returned HTTP {}", resp.status));
-                }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.hold_account_until(account_id, resolved_reason, until);
-                    }
-                    return Err(err);
-                }
-            }
+        if let Some(pool) = self.pool_file().await {
+            return pool.hold_account_until(account_id, reason, until);
         }
-        self.fallback
-            .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .hold_account_until(account_id, resolved_reason, until)
+        let body = serde_json::to_vec(&HoldAccountRequest {
+            reason: Some(reason),
+            until_secs: until,
+        })
+        .map_err(|e| e.to_string())?;
+        let path = login_path(account_id, "/hold");
+        self.change_login("POST", &path, Some(&body), IO_TIMEOUT)
+            .await
     }
 
-    /// Releases an operator hold (`POST /v1/accounts/{id}/unhold`), falling back locally.
+    /// Releases an operator hold (`POST /v1/accounts/{id}/unhold`).
     pub async fn unhold_account(&self, account_id: &AccountId) -> Result<AccountRecord, String> {
-        if let Some(ep) = &self.endpoint {
-            let path = format!("/v1/accounts/{}/unhold", encode_path_segment(&account_id.0));
-            match self.req_async(ep, "POST", &path, None).await {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid harness JSON from vapord: {e}"));
-                }
-                Ok(resp) if resp.status == 404 => {
-                    return Err(format!("harness `{}` not found", account_id.0));
-                }
-                Ok(resp) => {
-                    return Err(format!("vapord {path} returned HTTP {}", resp.status));
-                }
-                Err(err) if self.fallback.is_none() => return Err(err),
-                Err(_) => {}
-            }
-        }
-        let store = self
-            .fallback
-            .clone()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_owned())?;
-        let id = account_id.clone();
-        tokio::task::spawn_blocking(move || store.unhold_account(&id))
+        let Some(pool) = self.pool_file().await else {
+            let path = login_path(account_id, "/unhold");
+            return self.change_login("POST", &path, None, IO_TIMEOUT).await;
+        };
+        let (pool, id) = (pool.clone(), account_id.clone());
+        tokio::task::spawn_blocking(move || pool.unhold_account(&id))
             .await
             .map_err(|e| e.to_string())?
     }
 
-    /// Removes an account from the pool (`DELETE /v1/accounts/{id}[?force=true]`), falling back locally.
+    /// Removes a login from the pool (`DELETE /v1/accounts/{id}[?force=true]`).
     pub async fn remove_account(
         &self,
         account_id: &AccountId,
         force: bool,
     ) -> Result<RemoveAccountResponse, String> {
-        if let Some(ep) = &self.endpoint {
-            let base = format!("/v1/accounts/{}", encode_path_segment(&account_id.0));
-            let path = if force {
-                format!("{base}?force=true")
-            } else {
-                base
-            };
-            match self.req_async(ep, "DELETE", &path, None).await {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid remove response JSON from vapord: {e}"));
-                }
-                Ok(resp) if resp.status == 404 => {
-                    return Err(format!("harness `{}` not found", account_id.0));
-                }
-                Ok(resp) if resp.status == 409 => {
-                    let count = serde_json::from_slice::<RemoveAccountConflict>(&resp.body)
-                        .ok()
-                        .map(|conflict| conflict.active_sessions);
-                    return Err(removal_conflict(account_id, count));
-                }
-                Ok(resp) => {
-                    return Err(format!("vapord {path} returned HTTP {}", resp.status));
-                }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.remove_account(account_id, force);
-                    }
-                    return Err(err);
-                }
-            }
+        if let Some(pool) = self.pool_file().await {
+            return pool.remove_account(account_id, force);
         }
-        self.fallback
-            .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .remove_account(account_id, force)
+        let path = login_path(account_id, if force { "?force=true" } else { "" });
+        let (status, reply) = self.send_login("DELETE", &path, None, IO_TIMEOUT).await?;
+        if status == 409 {
+            let count = serde_json::from_slice::<RemoveAccountConflict>(&reply)
+                .ok()
+                .map(|conflict| conflict.active_sessions);
+            return Err(removal_conflict(account_id, count));
+        }
+        changed_login(status, &reply)
     }
 
     /// Acquires a lease from `vapord` (`POST /v1/leases/acquire`), falling back locally.
@@ -1525,6 +1333,49 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
             .acquire_lease(req.clone())
+    }
+
+    /// Asks the daemon for a lease. `use_reserve` lets this session use what is left for mission
+    /// managers, and the local pool holds nothing back. `at_limit` asks for a login without room.
+    /// For a move, `at_work` says how many sessions worked on that login when this one looked.
+    fn acquire(
+        &self,
+        req: &AcquireLeaseRequest,
+        use_reserve: bool,
+        at_limit: bool,
+        at_work: Option<u32>,
+    ) -> Result<Option<Lease>, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&AcquireLeaseBody {
+                lease: req,
+                use_reserve,
+                at_limit,
+                at_work,
+            })
+            .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
+                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
+                        return Ok(None);
+                    }
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/acquire returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) if self.fallback.is_none() => return Err(err),
+                Err(_) => {}
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .acquire(req, at_limit)
     }
 
     /// Renews a lease (`POST /v1/leases/renew`), falling back locally.
@@ -1621,214 +1472,75 @@ impl VaporClient {
         }
     }
 
-    /// Requests an earned-reset claim for `account_id` (`POST /v1/accounts/{id}/claim-reset`)
-    /// with no person asking, as a session does at a limit. The daemon redeems at most one
-    /// credit per limit window for such a claim.
+    /// Claims a reset for the session of this wrapper, which has reached a limit
+    /// (`POST /v1/accounts/{id}/claim-reset`). The daemon redeems at most one credit per limit
+    /// window for such a claim.
     ///
     /// In standalone mode or when `vapord` is unreachable, returns a `ClaimResetResponse`
     /// with `ClaimResetStatus::Unavailable` and reason `"vapord daemon not reachable"`.
     pub async fn claim_reset(&self, account_id: &AccountId) -> Result<ClaimResetResponse, String> {
-        self.claim_reset_as(account_id, "").await
+        let token = match &self.bearer_token {
+            Some(token) => Some(token.clone()),
+            None => self.reports.wrapper_token().await,
+        };
+        self.claim_reset_with(account_id, token).await
     }
 
-    /// Requests an earned-reset claim that a person asked for, with
-    /// `vapor harness claim-reset`. Inside a session (`VAPOR_SESSION_ID` set) the claim
-    /// names the session instead and counts as unattended: this marks a person's request
-    /// so a repeated automatic claim is refused; it does not authenticate the person.
+    /// Claims a reset that the person asked for, with `vapor harness claim-reset`.
     pub async fn claim_reset_by_person(
         &self,
         account_id: &AccountId,
     ) -> Result<ClaimResetResponse, String> {
-        let session = std::env::var(crate::swap::SESSION_ID_ENV).ok();
-        self.claim_reset_asked_from(account_id, session.as_deref())
-            .await
+        let token = match &self.bearer_token {
+            Some(token) => token.clone(),
+            None => crate::shared::token(self).await?,
+        };
+        self.claim_reset_with(account_id, Some(token)).await
     }
 
-    /// [`Self::claim_reset_by_person`] asked from inside `session`, or from outside any.
-    pub async fn claim_reset_asked_from(
+    async fn claim_reset_with(
         &self,
         account_id: &AccountId,
-        session: Option<&str>,
-    ) -> Result<ClaimResetResponse, String> {
-        self.claim_reset_as(account_id, &person_claim_query(session))
-            .await
-    }
-
-    async fn claim_reset_as(
-        &self,
-        account_id: &AccountId,
-        query: &str,
+        token: Option<String>,
     ) -> Result<ClaimResetResponse, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(self.unavailable_claim_reset(account_id));
         };
-        let path = format!(
-            "/v1/accounts/{}/claim-reset{query}",
-            encode_path_segment(&account_id.0)
+        let path = login_path(account_id, "/claim-reset");
+        let sent = http_request_async_with_auth(
+            ep,
+            "POST",
+            &path,
+            None,
+            token.as_deref(),
+            CONNECT_TIMEOUT,
+            RESET_CLAIM_TIMEOUT,
         );
-        match self.req_async(ep, "POST", &path, None).await {
-            Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
-                .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
-            Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
+        match sent.await {
+            Ok(reply) => changed_login(reply.status, &reply.body),
             Err(error) => Ok(self.failed_claim_reply(account_id, &error)),
-        }
-    }
-
-    /// Synchronous wrapper for `claim_reset` (used by blocking PTY loops without a Tokio runtime).
-    pub fn claim_reset_sync(&self, account_id: &AccountId) -> Result<ClaimResetResponse, String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(self.unavailable_claim_reset(account_id));
-        };
-        let path = format!(
-            "/v1/accounts/{}/claim-reset",
-            encode_path_segment(&account_id.0)
-        );
-        match self.req_sync(ep, "POST", &path, None) {
-            Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
-                .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
-            Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
-            Err(error) => Ok(self.failed_claim_reply(account_id, &error)),
-        }
-    }
-
-    /// Lists discovered lifecycle plugins (`GET /v1/plugins`).
-    ///
-    /// Returns an empty list if `vapord` is unreachable or not configured.
-    pub async fn list_plugins(&self) -> Result<Vec<PluginInfo>, String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(Vec::new());
-        };
-        match self.req_async(ep, "GET", "/v1/plugins", None).await {
-            Ok(resp) if (200..300).contains(&resp.status) => parse_plugin_list(&resp.body),
-            Ok(resp) => Err(format!("vapord /v1/plugins returned HTTP {}", resp.status)),
-            Err(_) => Ok(Vec::new()),
-        }
-    }
-
-    /// Runs a synthetic test dispatch against a plugin (`POST /v1/plugins/{name}/test`)
-    /// and returns the `"output"` field from the JSON response.
-    pub async fn test_plugin(&self, name: &str) -> Result<String, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not reachable".to_string())?;
-        let path = format!("/v1/plugins/{}/test", encode_path_segment(name));
-        let resp = self.req_async(ep, "POST", &path, None).await?;
-        if !(200..300).contains(&resp.status) {
-            let detail = String::from_utf8_lossy(&resp.body);
-            let detail = detail.trim();
-            return if detail.is_empty() {
-                Err(format!("vapord {path} returned HTTP {}", resp.status))
-            } else {
-                Err(format!(
-                    "vapord {path} returned HTTP {}: {detail}",
-                    resp.status
-                ))
-            };
-        }
-        let val: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid plugin test JSON from vapord: {e}"))?;
-        if let Some(output) = val.get("output").and_then(serde_json::Value::as_str) {
-            Ok(output.to_string())
-        } else {
-            serde_json::to_string_pretty(&val)
-                .map_err(|e| format!("failed to format plugin test response: {e}"))
         }
     }
 
     /// Dispatches a prompt to Rex via `vapord` (`POST /v1/dispatch`).
     pub async fn dispatch_task(&self, req: &DispatchRequest) -> Result<DispatchResponse, String> {
-        self.dispatch_from_panel(req, None)
-            .await
-            .map_err(crate::rex_panel::LaunchFailure::message)
-    }
-
-    pub(crate) async fn dispatch_from_panel(
-        &self,
-        req: &DispatchRequest,
-        panel: Option<&str>,
-    ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
-        self.dispatch_legacy(req, panel, false).await
-    }
-
-    /// Only the terminal composer reaches this path. Unattributed CLI and
-    /// Mission starts deliberately use the unchanged legacy transport.
-    pub(crate) async fn dispatch_composed(
-        &self,
-        mut req: DispatchRequest,
-        panel: Option<&str>,
-    ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
-        if req.prompt.contains("://")
-            && let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local())
-            && let Ok(token) = local_actor_token(Some("Enter a prompt outside the session."))
-            && let Ok(Ok(reply)) = tokio::time::timeout(
-                Duration::from_secs(1),
-                self.req_async(ep, "GET", "/v2/meta", None),
-            )
-            .await
-            && reply.status == 200
-            && reply.body.len() <= 256 * 1024
-            && let Ok(meta) = serde_json::from_slice::<vapor_events::Meta>(&reply.body)
-            && !meta.host.trim().is_empty()
-            && meta
-                .features
-                .iter()
-                .any(|f| f.name == vapor_proto::dispatch::WRITING_FEATURE)
-        {
-            req.host_id = Some(vapor_proto::HostId(meta.host));
-            let mut client = self.clone();
-            client.bearer_token = Some(token);
-            return client.dispatch_legacy(&req, panel, true).await;
-        }
-        self.dispatch_from_panel(&req, panel).await
-    }
-
-    async fn dispatch_legacy(
-        &self,
-        req: &DispatchRequest,
-        panel: Option<&str>,
-        person: bool,
-    ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
-        use crate::rex_panel::LaunchFailure::{Rejected, Unconfirmed};
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or_else(|| Rejected("vapord daemon not configured".into()))?;
-        let submission = if ep.is_local() {
-            crate::health::Submission::begin().await
-        } else {
-            None
-        };
-        let body = serde_json::to_vec(req)
-            .map_err(|e| Rejected(format!("failed to serialize dispatch request: {e}")))?;
-        let path;
-        let target = if let Some(block) =
-            panel.filter(|b| ep.is_local() && vapor_core::dispatch::panel::valid_block(b))
-        {
-            let marker = if person { "&prompt_author=person" } else { "" };
-            path = format!("/v1/dispatch?beside={block}{marker}");
-            path.as_str()
-        } else if person {
-            "/v1/dispatch?prompt_author=person"
-        } else {
-            "/v1/dispatch"
-        };
+            .ok_or("vapord daemon not configured")?;
+        let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let resp = self
-            .req_async(ep, "POST", target, Some(&body))
-            .await
-            .map_err(Unconfirmed)?;
+            .req_async(ep, "POST", "/v1/dispatch", Some(&body))
+            .await?;
         if !(200..300).contains(&resp.status) {
-            return Err(crate::rex_panel::LaunchFailure::http(
-                resp.status,
-                &resp.body,
-            ));
+            let why = String::from_utf8_lossy(&resp.body);
+            return Err(match why.trim() {
+                "" => format!("vapord /v1/dispatch returned HTTP {}", resp.status),
+                why => format!("Vapor started no session (HTTP {}): {why}", resp.status),
+            });
         }
-        let receipt: DispatchResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| Unconfirmed(format!("invalid dispatch JSON from vapord: {e}")))?;
-        if let Some(submission) = submission {
-            submission.confirmed(&receipt.task.id).await;
-        }
-        Ok(receipt)
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))
     }
 
     /// Lists tracked Rex tasks (`GET /v1/tasks`).
@@ -1838,9 +1550,9 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
         let resp = self
-            .surface_read(ep, "tasks")
+            .read_list(ep, "/v1/tasks")
             .await
-            .map_err(crate::surface_session::ReadFailure::message)?;
+            .map_err(RequestFailure::message)?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord /v1/tasks returned HTTP {}", resp.status));
         }
@@ -1858,7 +1570,7 @@ impl VaporClient {
             .as_ref()
             .ok_or("vapord daemon not configured")?;
         let path = format!(
-            "/v1/forum/search?q={}&project={}",
+            "/v1/search?q={}&project={}",
             encode_path_segment(query),
             encode_path_segment(project.unwrap_or(""))
         );
@@ -1872,316 +1584,18 @@ impl VaporClient {
             Duration::from_secs(65),
         )
         .await?;
-        if response.status != 200 {
-            return Err(format!("Search returned HTTP {}", response.status));
-        }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
-    }
-
-    pub async fn index_media(
-        &self,
-        file: &Path,
-        project: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        let local = match ep {
-            DaemonEndpoint::Tcp {
-                host, base_path, ..
-            } => {
-                base_path.is_empty()
-                    && host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|addr| addr.is_loopback())
+        match response.status {
+            200 => serde_json::from_slice(&response.body).map_err(|e| e.to_string()),
+            // Version 0.7.85 and earlier searched at another address.
+            404 => {
+                Err("The daemon runs another version of Vapor. Run `vapor daemon restart`.".into())
             }
-            #[cfg(unix)]
-            DaemonEndpoint::Unix { base_path, .. } => base_path.is_empty(),
-        };
-        if !local {
-            return Err(
-                "Media indexing requires a loopback IP or a local Vapor Unix socket".into(),
-            );
+            status => Err(format!("Search returned HTTP {status}")),
         }
-        let title = file
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("Invalid media filename")?;
-        let bytes = crate::media::read_file(file)?;
-        let (format, body) = crate::media::payload(&bytes)?;
-        let path = format!(
-            "/v1/search/media?format={format}&title={}&project={}",
-            encode_path_segment(title),
-            encode_path_segment(project.unwrap_or(""))
-        );
-        let response = http_request_async_with_auth(
-            ep,
-            "POST",
-            &path,
-            Some(body),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(70),
-        )
-        .await?;
-        if response.status != 200 {
-            return Err(format!(
-                "Local media indexing returned HTTP {}",
-                response.status
-            ));
-        }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
-    }
-    pub async fn registry(
-        &self,
-        action: &str,
-        selector: Option<&serde_json::Value>,
-    ) -> Result<serde_json::Value, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        let (verb, path) = match action {
-            "list" => ("GET", "/v1/registry"),
-            "preview" => ("POST", "/v1/registry/preview"),
-            "install" => ("POST", "/v1/registry/install"),
-            _ => return Err("Unknown registry action".into()),
-        };
-        let body = selector
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let resp = http_request_async_with_auth(
-            ep,
-            verb,
-            path,
-            body.as_deref(),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(50),
-        )
-        .await?;
-        if resp.status != 200 {
-            return Err(format!(
-                "Registry HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
-        }
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
-    }
-
-    /// Build a native deep link after the selected host confirmed this exact page and owner.
-    pub fn native_page_link(
-        &self,
-        page: &vapor_proto::WorkspacePage,
-        host: Option<&str>,
-    ) -> Option<String> {
-        if !vapor_proto::valid_workspace_page_id(&page.id)
-            || page.plugin_id.is_empty()
-            || page.plugin_id.len() > 128
-            || !page.plugin_id.bytes().all(|b| b.is_ascii_graphic())
-        {
-            return None;
-        }
-        let ep = self.endpoint.as_ref()?;
-        let mut uri = format!(
-            "vapor://workspace/page?id={}&plugin_id={}",
-            encode_path_segment(&page.id),
-            encode_path_segment(&page.plugin_id)
-        );
-        let local = match ep {
-            DaemonEndpoint::Tcp {
-                host, base_path, ..
-            } => {
-                base_path.is_empty()
-                    && (host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback()))
-            }
-            #[cfg(unix)]
-            DaemonEndpoint::Unix { base_path, .. } => base_path.is_empty(),
-        };
-        let authenticated_remote = matches!(ep, DaemonEndpoint::Tcp { tls: true, .. })
-            && self
-                .bearer_token
-                .as_deref()
-                .is_some_and(|token| !token.is_empty());
-        if host.is_some_and(|id| {
-            id.is_empty()
-                || id.len() > 128
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        }) {
-            return None;
-        }
-        if cfg!(target_os = "macos") && local && host.is_none() {
-            return Some(uri);
-        }
-        match host {
-            Some(id) if local || authenticated_remote => {
-                uri.push_str("&host_id=");
-                uri.push_str(&encode_path_segment(id));
-            }
-            _ => return None,
-        }
-        Some(uri)
-    }
-
-    pub async fn workspace_pages(
-        &self,
-        host: Option<&str>,
-    ) -> Result<Vec<vapor_proto::WorkspacePage>, String> {
-        let path = workspace_page_path(None, host)?;
-        serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
-    }
-
-    pub async fn workspace_page(
-        &self,
-        page: &vapor_proto::WorkspacePage,
-        host: Option<&str>,
-    ) -> Result<vapor_proto::ViewNode, String> {
-        let path = workspace_page_path(Some(page), host)?;
-        serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
-    }
-
-    pub async fn mission_list(
-        &self,
-        host: Option<&str>,
-    ) -> Result<vapor_proto::missions::MissionList, String> {
-        self.mission_page(host, None, 64).await
-    }
-
-    pub async fn mission_page(
-        &self,
-        host: Option<&str>,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<vapor_proto::missions::MissionList, String> {
-        let mut path = format!("/v1/missions?limit={limit}");
-        if let Some(after) = after {
-            path.push_str("&after=");
-            path.push_str(&encode_path_segment(after));
-        }
-        let page: vapor_proto::missions::MissionList =
-            self.mission_request("GET", &path, host, None).await?;
-        if page.host.is_empty()
-            || host.is_some_and(|h| h != page.host)
-            || page
-                .next_cursor
-                .as_ref()
-                .is_some_and(|c| page.missions.last().map(|m| &m.id) != Some(c))
-            || page.missions.len() > limit
-            || page
-                .missions
-                .iter()
-                .any(|m| m.host != page.host || after.is_some_and(|cursor| m.id.as_str() <= cursor))
-            || page
-                .missions
-                .windows(2)
-                .any(|pair| pair[0].id >= pair[1].id)
-        {
-            return Err("The host returned an inconsistent Mission page.".into());
-        }
-        Ok(page)
-    }
-
-    pub async fn mission_passes(
-        &self,
-        host: &str,
-        id: &str,
-        after: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        self.mission_pass_page(host, id, after)
-            .await
-            .map_err(String::from)
-    }
-
-    pub(crate) async fn mission_pass_page(
-        &self,
-        host: &str,
-        id: &str,
-        after: Option<&str>,
-    ) -> Result<serde_json::Value, MissionFailure> {
-        let mut path = format!("/v1/missions/{}/passes?limit=32", encode_path_segment(id));
-        if let Some(after) = after {
-            path.push_str("&after=");
-            path.push_str(&encode_path_segment(after));
-        }
-        let result: serde_json::Value = self
-            .mission_exchange("GET", &path, Some(host), None)
-            .await?;
-        if result["host"].as_str() != Some(host)
-            || !result["passes"].as_array().is_some_and(|rows| {
-                rows.len() <= 32
-                    && rows
-                        .iter()
-                        .all(|row| row["mission_id"].as_str() == Some(id))
-            })
-        {
-            return Err("The host returned a different Mission history.".into());
-        }
-        Ok(result)
-    }
-
-    pub async fn mission_get(
-        &self,
-        host: Option<&str>,
-        id: &str,
-    ) -> Result<vapor_proto::missions::Mission, String> {
-        let mission: vapor_proto::missions::Mission = self
-            .mission_request(
-                "GET",
-                &format!("/v1/missions/{}", encode_path_segment(id)),
-                host,
-                None,
-            )
-            .await?;
-        if mission.id != id || host.is_some_and(|h| h != mission.host) {
-            return Err("The host returned a different Mission.".into());
-        }
-        Ok(mission)
-    }
-
-    pub async fn mission_command(
-        &self,
-        cmd: &vapor_proto::missions::MissionCommand,
-    ) -> Result<vapor_proto::missions::Mission, String> {
-        self.post_mission_command(cmd, MISSION_COMMANDS)
-            .await
-            .map_err(String::from)
-    }
-
-    pub(crate) async fn reviewed_mission_command(
-        &self,
-        cmd: &vapor_proto::missions::MissionCommand,
-    ) -> Result<vapor_proto::missions::Mission, MissionFailure> {
-        self.post_mission_command(cmd, REVIEWED_MISSION_COMMANDS)
-            .await
-    }
-
-    async fn post_mission_command(
-        &self,
-        cmd: &vapor_proto::missions::MissionCommand,
-        resource: &str,
-    ) -> Result<vapor_proto::missions::Mission, MissionFailure> {
-        let body = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
-        let mission: vapor_proto::missions::Mission = self
-            .mission_exchange("POST", resource, Some(&cmd.host), Some(&body))
-            .await?;
-        if mission.id != cmd.mission_id || mission.host != cmd.host {
-            return Err(MissionFailure::Other(
-                "The host returned a different Mission.".into(),
-            ));
-        }
-        Ok(mission)
     }
 
     /// Reads a `/v2` resource from a daemon on this host and returns its status and
-    /// body. The `/v2` event routes are not served through Cloud Relay.
+    /// body.
     pub(crate) async fn v2_get(
         &self,
         path: &str,
@@ -2205,17 +1619,9 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or("Connect to vapord to reach its /v2 routes.")?;
-        if matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if !base_path.is_empty()) {
-            return Err(
-                "The event log and triggers are reachable only on their own host. Run this command there.".into(),
-            );
-        }
-        let response =
-            http_request_async_with_auth(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
-                .await
-                .map_err(|err| {
-                    format!("Could not reach vapord: {err}. Start it with `vapor daemon start`.")
-                })?;
+        let response = dispatch_http(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
+            .await
+            .map_err(RequestFailure::service_message)?;
         Ok((response.status, response.body))
     }
 
@@ -2232,7 +1638,7 @@ impl VaporClient {
                 Some(&body),
                 None,
                 None,
-                Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(home))),
+                Box::new(|| crate::shared::write_token(None, None, Some(home))),
             )
             .await?;
         serde_json::from_slice(&bytes)
@@ -2278,8 +1684,7 @@ impl VaporClient {
         let endpoint = self
             .endpoint
             .as_ref()
-            .filter(|e| e.is_local())
-            .ok_or("Run this command on the mission's host.")?;
+            .ok_or("vapord daemon not configured")?;
 
         if session.is_some_and(|s| {
             s.is_empty() || s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic())
@@ -2337,186 +1742,6 @@ impl VaporClient {
         Ok(response.body)
     }
 
-    pub(crate) async fn mission_request<T: serde::de::DeserializeOwned>(
-        &self,
-        method: &str,
-        resource: &str,
-        host: Option<&str>,
-        body: Option<&[u8]>,
-    ) -> Result<T, String> {
-        self.mission_exchange(method, resource, host, body)
-            .await
-            .map_err(String::from)
-    }
-
-    async fn mission_exchange<T: serde::de::DeserializeOwned>(
-        &self,
-        method: &str,
-        resource: &str,
-        host: Option<&str>,
-        body: Option<&[u8]>,
-    ) -> Result<T, MissionFailure> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "Connect to vapord to open Missions.".to_owned())?;
-        let relay =
-            matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if base_path == "/api/relay");
-        if relay && host.is_none() {
-            return Err(MissionFailure::Other(
-                "Set VAPOR_HOST_ID to the Mac that owns this Mission.".into(),
-            ));
-        }
-        let mut path = resource.to_owned();
-        if let Some(host) = host {
-            path.push_str(if path.contains('?') {
-                "&host_id="
-            } else {
-                "?host_id="
-            });
-            path.push_str(&encode_path_segment(host));
-        }
-        let response = self
-            .req_async(ep, method, &path, body)
-            .await
-            .map_err(|message| {
-                if method == "GET" {
-                    MissionFailure::Interrupted(message)
-                } else {
-                    MissionFailure::Other(message)
-                }
-            })?;
-        if !(200..300).contains(&response.status) {
-            if let Some(hint) = mission_project_hint(method, resource, &response) {
-                return Err(MissionFailure::Project(format!(
-                    "{hint} (HTTP {})",
-                    response.status
-                )));
-            }
-            let message = match response.status {
-                404 => "The Mission or endpoint is unavailable on this host.",
-                409 if relay
-                    && resource.starts_with("/v1/fuel-pools/")
-                    && serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(
-                        |error| {
-                            error.pointer("/error/code").and_then(|code| code.as_str())
-                                == Some("HOST_UPDATE_REQUIRED")
-                        },
-                    ) =>
-                {
-                    "Update the selected host to Vapor 0.7.2 or later, or run the fuel pool command directly on it."
-                }
-                409 => {
-                    "The Mission changed or the request conflicts with a previous command. Read its current state."
-                }
-                403 | 401 => "Check the selected host and its authorization.",
-                _ => "The host could not complete the Mission request.",
-            };
-            let message = format!("{message} (HTTP {})", response.status);
-            return Err(
-                if method == "GET" && matches!(response.status, 408 | 429 | 502..=504) {
-                    MissionFailure::Interrupted(message)
-                } else {
-                    MissionFailure::Other(message)
-                },
-            );
-        }
-        serde_json::from_slice(&response.body)
-            .map_err(|e| MissionFailure::Other(format!("Invalid Mission response: {e}")))
-    }
-
-    pub(crate) async fn forum_matches(
-        &self,
-        host: &str,
-        project: &str,
-        q: &str,
-        semantic: bool,
-    ) -> Result<vapor_proto::search::ForumMatches, String> {
-        let path = format!(
-            "/v1/forum/search/posts?host_id={}&project={}&q={}&semantic={semantic}",
-            encode_path_segment(host),
-            encode_path_segment(project),
-            encode_path_segment(q)
-        );
-        let bytes = self.workspace_resource(&path).await?;
-        if bytes.len() > 128 * 1024 {
-            return Err("Forum results too large".into());
-        }
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid Forum search response".into())
-    }
-
-    pub async fn forum_page(
-        &self,
-        project: &str,
-        thread: Option<&str>,
-    ) -> Result<vapor_proto::ViewNode, String> {
-        self.forum_page_at(project, thread, None).await
-    }
-
-    pub async fn forum_page_at(
-        &self,
-        project: &str,
-        thread: Option<&str>,
-        cursor: Option<&vapor_proto::ForumPageCursor>,
-    ) -> Result<vapor_proto::ViewNode, String> {
-        let mut path = format!("/v1/forum?project={}", encode_path_segment(project));
-        if let Some(thread) = thread {
-            path.push_str("&thread=");
-            path.push_str(&encode_path_segment(thread));
-        }
-        if let Some(cursor) = cursor {
-            path.push_str("&post=");
-            path.push_str(&encode_path_segment(&cursor.post));
-            path.push_str("&offset=");
-            path.push_str(&cursor.offset.to_string());
-        }
-        let body = self.workspace_resource(&path).await?;
-        let page =
-            serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))?;
-        if cursor.is_some()
-            && !matches!(&page, vapor_proto::ViewNode::ThreadView {thread_id, start, ..}
-            if Some(thread_id.as_str()) == thread && start.as_ref() == cursor)
-        {
-            return Err("The host could not open this page. Press Esc to return to Forum.".into());
-        }
-        Ok(page)
-    }
-
-    pub async fn session_slots(
-        &self,
-        ids: &[String],
-    ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
-        self.session_slots_for(None, ids).await
-    }
-
-    pub(crate) async fn session_slots_for(
-        &self,
-        host: Option<&str>,
-        ids: &[String],
-    ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        let body = serde_json::to_vec(
-            &serde_json::json!({"ids":ids,"slots":vapor_proto::UiSlotId::SESSION_SLOTS}),
-        )
-        .map_err(|e| e.to_string())?;
-        let path = session_slots_path(host);
-        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
-        if resp.status != 200 {
-            return Err(format!("Session visuals returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
-    }
-
-    pub async fn session_icon(&self, sha: &str) -> Result<Vec<u8>, String> {
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Invalid icon digest".into());
-        }
-        self.workspace_resource(&format!("/v1/blobs/{sha}")).await
-    }
-
     pub async fn trail_advice(
         &self,
         provider: ProviderKind,
@@ -2531,19 +1756,15 @@ impl VaporClient {
             path.push_str("&model=");
             path.push_str(&encode_path_segment(model));
         }
-        serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
-    }
-
-    async fn workspace_resource(&self, path: &str) -> Result<Vec<u8>, String> {
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_owned())?;
-        let resp = self.req_async(ep, "GET", path, None).await?;
+            .ok_or("vapord daemon not configured")?;
+        let resp = self.req_async(ep, "GET", &path, None).await?;
         if resp.status != 200 {
             return Err(format!("vapord returned HTTP {}", resp.status));
         }
-        Ok(resp.body)
+        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
     }
 
     /// Fetches a single tracked task by ID (`GET /v1/tasks/{id}`).
@@ -2562,71 +1783,6 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid session JSON from vapord: {e}"))
-    }
-
-    /// Ask the local host to select the pane that is still bound to the visible row.
-    pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {
-        let ep = self.endpoint().filter(|ep| ep.is_local()).ok_or(())?;
-        let fresh = self.get_task(&target.id).await.map_err(|_| ())?;
-        if !vapor_tui::app::same_rex_target(target, &fresh) {
-            return Err(());
-        }
-        let block = target.rex_block.as_deref().ok_or(())?;
-        let mut path = format!(
-            "/v1/tasks/{}/focus-pane?block={}",
-            encode_path_segment(&target.id),
-            encode_path_segment(block)
-        );
-        if let Some(session) = &target.session_id {
-            path.push_str("&wrapper=");
-            path.push_str(&encode_path_segment(&session.0));
-        }
-        let resp = self
-            .req_async(ep, "POST", &path, None)
-            .await
-            .map_err(|_| ())?;
-        if resp.status != 200 {
-            return Err(());
-        }
-        let focus: vapor_proto::FocusTaskResponse =
-            serde_json::from_slice(&resp.body).map_err(|_| ())?;
-        if !focus.focused_block || focus.rex_block != target.rex_block {
-            return Err(());
-        }
-        Ok(focus.needs_app_activate)
-    }
-
-    /// An older daemon has no versioned routing endpoint and only supports file orders.
-    pub(crate) async fn launch_orders(
-        &self,
-        task: &str,
-        recorded: bool,
-    ) -> Result<Option<vapor_core::mission_routing::MissionRoutingPreferences>, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        if !ep.is_local() {
-            return Err("Recorded launch routing must be read from the local daemon".into());
-        }
-        let path = format!("/v1/routing/launch/{}", encode_path_segment(task));
-        let response = self.req_async(ep, "GET", &path, None).await?;
-        match response.status {
-            404 => Ok(None),
-            200 => {
-                let orders: Option<vapor_core::mission_routing::MissionRoutingPreferences> =
-                    serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-                if let Some(prefs) = &orders {
-                    prefs.validate()?;
-                } else if recorded {
-                    return Err("The admitted session's routing version is missing".into());
-                }
-                Ok(orders)
-            }
-            status => Err(format!(
-                "Cannot read the admitted session's routing version (HTTP {status})"
-            )),
-        }
     }
 
     /// Opens a new session that resumes the conversation a lost session was running
@@ -2652,27 +1808,8 @@ impl VaporClient {
             .map_err(|e| format!("invalid resume response from vapord: {e}"))
     }
 
-    /// Asks the daemon to scan its plugins folder again (`POST /v1/plugins/reload`) and
-    /// returns the plugins it then has.
-    pub async fn reload_plugins(&self) -> Result<Vec<PluginInfo>, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not reachable".to_string())?;
-        let resp = self
-            .req_async(ep, "POST", "/v1/plugins/reload", None)
-            .await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "vapord /v1/plugins/reload returned HTTP {}",
-                resp.status
-            ));
-        }
-        parse_plugin_list(&resp.body)
-    }
-
     pub async fn task_launch_failed(&self, id: &str) -> Result<(), String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+        let Some(ep) = &self.endpoint else {
             return Ok(());
         };
         let path = format!("/v1/tasks/{}/launch-failed", encode_path_segment(id));
@@ -2691,9 +1828,7 @@ impl VaporClient {
         let ep = self
             .endpoint
             .as_ref()
-            .filter(|ep| ep.is_local())
-            .ok_or("Rex recovery needs a local host.")?;
-        // spec[impl naming.compat.features]
+            .ok_or("vapord daemon not configured")?;
         // A missing feature on a known local host admits an in-pane restore.
         // A failed request or denied claim never permits a second path.
         let reply = self.req_async(ep, "GET", "/v2/meta", None).await?;
@@ -2715,13 +1850,24 @@ impl VaporClient {
             return Ok(None);
         }
         let body = serde_json::to_vec(claim).map_err(|err| err.to_string())?;
-        let response = self
-            .req_async(ep, "POST", "/v1/sessions/recover-rex", Some(&body))
-            .await?;
+        // Rex starts the panes together, but the daemon checks one claim at a time.
+        let response = http_request_async_with_auth(
+            ep,
+            "POST",
+            "/v1/sessions/recover-rex",
+            Some(&body),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(60),
+        )
+        .await?;
         match response.status {
             200 => serde_json::from_slice::<bool>(&response.body)
                 .map(Some)
                 .map_err(|_| "The host could not confirm recovery.".into()),
+            409 if response.body == vapor_proto::REX_RECOVERY_LIMIT.as_bytes() => {
+                Err(vapor_proto::REX_RECOVERY_LIMIT.into())
+            }
             _ => Err(format!(
                 "The host declined this recovery (HTTP {}).",
                 response.status
@@ -2734,59 +1880,70 @@ impl VaporClient {
         &self,
         id: &str,
         req: &AttachTaskRequest,
-    ) -> Result<TaskRecord, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+    ) -> Result<TaskRecord, NotRegistered> {
+        self.attach_launch(
+            id,
+            &vapor_providers::session_options::WithOptions {
+                choices: Default::default(),
+                request: vapor_proto::dispatch::Attachment {
+                    request: req.clone(),
+                    launch: None,
+                },
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: &vapor_providers::session_options::WithOptions<vapor_proto::dispatch::Attachment>,
+    ) -> Result<TaskRecord, NotRegistered> {
         let path = format!("/v1/tasks/{}/attach", encode_path_segment(id));
-        let body = serde_json::to_vec(req)
-            .map_err(|e| format!("failed to serialize attach request: {e}"))?;
-        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("vapord {path} returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid attach session JSON from vapord: {e}"))
+        self.register(&path, req).await
     }
 
     /// Registers a session started in the user's own terminal (`POST /v1/sessions/adopt`) so
     /// its status is tracked like a dispatched task.
-    pub async fn adopt_session(&self, req: &AdoptSessionRequest) -> Result<TaskRecord, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let path = "/v1/sessions/adopt";
-        let body = serde_json::to_vec(req)
-            .map_err(|e| format!("failed to serialize adopt request: {e}"))?;
-        let resp = self.req_async(ep, "POST", path, Some(&body)).await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("vapord {path} returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid adopt session JSON from vapord: {e}"))
+    pub async fn adopt_session(
+        &self,
+        req: &AdoptSessionRequest,
+    ) -> Result<TaskRecord, NotRegistered> {
+        self.adopt_with_options(&vapor_providers::session_options::WithOptions {
+            request: req.clone(),
+            choices: Default::default(),
+        })
+        .await
     }
 
-    /// Claims the next message the daemon holds for wrapper session `session`
-    /// (`GET /v1/sessions/{id}/inbox`). `None` when nothing waits, or when the daemon is
-    /// not on this machine. A daemon without the route answers 404, which is an error
-    /// here like any other, for the caller to pass over.
-    pub async fn session_inbox(
+    pub(crate) async fn adopt_with_options(
         &self,
-        session: &str,
-    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
-            return Ok(None);
+        req: &vapor_providers::session_options::WithOptions<AdoptSessionRequest>,
+    ) -> Result<TaskRecord, NotRegistered> {
+        self.register("/v1/sessions/adopt", req).await
+    }
+
+    async fn register(
+        &self,
+        path: &str,
+        req: &impl serde::Serialize,
+    ) -> Result<TaskRecord, NotRegistered> {
+        let never = |why| NotRegistered { why, later: false };
+        let later = |why| NotRegistered { why, later: true };
+        let Some(ep) = &self.endpoint else {
+            return Err(never("vapord daemon not configured".into()));
         };
-        let resp = self
-            .req_async(ep, "GET", &inbox_path(session, None), None)
-            .await?;
-        if resp.status != 200 {
-            return Err(format!("vapord inbox returned HTTP {}", resp.status));
+        let body = serde_json::to_vec(req).map_err(|e| never(e.to_string()))?;
+        let resp = self.req_async(ep, "POST", path, Some(&body)).await;
+        let resp = resp.map_err(later)?;
+        let why = format!("vapord {path} returned HTTP {}", resp.status);
+        match resp.status {
+            200..300 => serde_json::from_slice(&resp.body)
+                .map_err(|e| never(format!("invalid session JSON from vapord: {e}"))),
+            // The pane is about to change hands, or the daemon is in trouble.
+            409 | 500.. => Err(later(why)),
+            _ => Err(never(why)),
         }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
     }
 
     /// Claims the next inbox message that fits the wrapper's current delivery readiness
@@ -2797,7 +1954,7 @@ impl VaporClient {
         readiness: vapor_proto::SessionDeliveryState,
         supports_btw: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+        let Some(ep) = &self.endpoint else {
             return Ok(None);
         };
         let path = format!(
@@ -2823,6 +1980,26 @@ impl VaporClient {
         Ok(message)
     }
 
+    /// Says what the session's terminal shows of its work (`PUT /v1/sessions/{id}/sight`). An
+    /// error means that it is worth another try.
+    pub(crate) async fn tell_sight(
+        &self,
+        session: &str,
+        sight: &vapor_proto::home::Sight,
+    ) -> Result<(), String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(());
+        };
+        let path = format!("/v1/sessions/{}/sight", encode_path_segment(session));
+        let body =
+            serde_json::to_vec(sight).map_err(|e| format!("failed to serialize a sight: {e}"))?;
+        // An older daemon has no place for it and answers 404.
+        match self.req_async(ep, "PUT", &path, Some(&body)).await?.status {
+            status @ 500.. => Err(format!("vapord sight returned HTTP {status}")),
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
     /// against the local daemon's guarded endpoint, safety floor, and warm mid-tier judge.
     pub async fn evaluate_approve_hook(
@@ -2830,9 +2007,6 @@ impl VaporClient {
         session: &str,
         request: &vapor_proto::ApproveHookRequest,
     ) -> Result<Option<vapor_proto::ApproveHookResponse>, String> {
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Ok(None);
-        }
         let path = format!("/v1/sessions/{}/approve-hook", encode_path_segment(session));
         let body = serde_json::to_vec(request)
             .map_err(|e| format!("failed to serialize approve-hook request: {e}"))?;
@@ -2847,47 +2021,6 @@ impl VaporClient {
         .map(Some)
     }
 
-    pub(crate) async fn receive_selection(
-        &self,
-        session: &str,
-        presence: &vapor_proto::selection_effects::SelectionPresence,
-    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
-        use vapor_proto::selection_effects::*;
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Ok(None);
-        }
-        let Some(token) = self.reports.wrapper_token_for(session).await else {
-            return Ok(None);
-        };
-        let body = serde_json::to_vec(presence).map_err(|_| "invalid selection receiver")?;
-        let (status, body) = self
-            .v2_send(
-                "POST",
-                "/v2/selection-effects/receive",
-                Some(&body),
-                Some(&token),
-                IO_TIMEOUT,
-            )
-            .await?;
-        if status != 200 {
-            return Ok(None);
-        }
-        let Some(answer) = serde_json::from_slice::<Option<ClaimedSelection>>(&body)
-            .map_err(|_| "invalid selection response")?
-        else {
-            return Ok(None);
-        };
-        if !request_id(&answer.request_id) || answer.binding != presence.binding {
-            return Ok(None);
-        }
-        let mut m = vapor_proto::InboxMessage::simple(
-            format!("{INBOX_REF}{}", answer.request_id),
-            answer.passage,
-        );
-        m.selection_binding = Some(answer.binding);
-        Ok(Some(m))
-    }
-
     async fn guarded_local_json<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -2896,16 +2029,7 @@ impl VaporClient {
         timeout: Duration,
         label: &str,
     ) -> Result<T, String> {
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Err(format!("{label} requires a local vapord"));
-        }
-        let token = match method {
-            "GET" => self.bearer_token().map(str::to_owned),
-            _ => Some(crate::trigger_cli::token(self)?),
-        };
-        let (status, resp_body) = self
-            .v2_send(method, path, body, token.as_deref(), timeout)
-            .await?;
+        let (status, resp_body) = crate::shared::send(self, method, path, body, timeout).await?;
         if !(200..300).contains(&status) {
             let detail = String::from_utf8_lossy(&resp_body);
             return Err(format!(
@@ -2964,14 +2088,9 @@ impl VaporClient {
 
     /// Marks a persisted revival packet acknowledged (`POST /v1/prs/revivals/{event_key}/ack`).
     pub async fn ack_pr_revival(&self, event_key: &str) -> Result<bool, String> {
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Err("pull request tracking requires a local vapord".to_owned());
-        }
-        let token = crate::trigger_cli::token(self)?;
         let path = format!("/v1/prs/revivals/{}/ack", encode_path_segment(event_key));
-        let (status, resp_body) = self
-            .v2_send("POST", &path, None, Some(&token), IO_TIMEOUT)
-            .await?;
+        let (status, resp_body) =
+            crate::shared::send(self, "POST", &path, None, IO_TIMEOUT).await?;
         match status {
             204 => Ok(true),
             404 => Ok(false),
@@ -2998,14 +2117,9 @@ impl VaporClient {
 
     /// Removes a tracked pull request (`DELETE /v1/prs/{id}`).
     pub async fn untrack_pr(&self, id: &str) -> Result<bool, String> {
-        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
-            return Err("pull request tracking requires a local vapord".to_owned());
-        }
-        let token = crate::trigger_cli::token(self)?;
         let path = format!("/v1/prs/{}", encode_path_segment(id));
-        let (status, resp_body) = self
-            .v2_send("DELETE", &path, None, Some(&token), IO_TIMEOUT)
-            .await?;
+        let (status, resp_body) =
+            crate::shared::send(self, "DELETE", &path, None, IO_TIMEOUT).await?;
         match status {
             204 => Ok(true),
             404 => Ok(false),
@@ -3044,24 +2158,14 @@ impl VaporClient {
         message: &str,
         outcome: &str,
     ) -> Result<(), String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+        let Some(ep) = &self.endpoint else {
             return Ok(());
         };
-        use vapor_proto::{selection_effects, session_input};
-        let person = message.strip_prefix(session_input::INBOX_REF);
-        if let Some(id) = person.or_else(|| message.strip_prefix(selection_effects::INBOX_REF)) {
-            use selection_effects::{SettleSelection, WrapperObservation};
-            let (path, token) = if person.is_some() {
-                (
-                    "/v2/session-input/settle",
-                    self.reports.input_token(session).await,
-                )
-            } else {
-                (
-                    "/v2/selection-effects/settle",
-                    self.reports.wrapper_token_for(session).await,
-                )
-            };
+        use vapor_proto::session_input;
+        if let Some(id) = message.strip_prefix(session_input::INBOX_REF) {
+            use vapor_proto::selection_effects::{SettleSelection, WrapperObservation};
+            let path = "/v2/session-input/settle";
+            let token = self.reports.input_token(session).await;
             let token = token.ok_or("no current wrapper enrollment")?;
             let observation = match outcome {
                 vapor_proto::InboxSettle::SENT => WrapperObservation::Submitted,
@@ -3081,9 +2185,8 @@ impl VaporClient {
             if status != 200 {
                 return Err(format!("vapord {path} returned HTTP {status}"));
             }
-            if person.is_some()
-                && !serde_json::from_slice::<session_input::Receipt>(&answer)
-                    .is_ok_and(|r| r.request_id == id)
+            if !serde_json::from_slice::<session_input::Receipt>(&answer)
+                .is_ok_and(|r| r.request_id == id)
             {
                 return Err("The host returned a different reply receipt.".into());
             }
@@ -3107,7 +2210,7 @@ impl VaporClient {
     /// An older host can serve notices without supporting a reset. Its
     /// queued messages cannot be tied to the new conversation.
     pub async fn reset_session_inbox(&self, session: &str) -> Result<InboxReset, String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+        let Some(ep) = &self.endpoint else {
             return Ok(InboxReset::Unsupported);
         };
         let path = inbox_path(session, None);
@@ -3119,24 +2222,70 @@ impl VaporClient {
         }
     }
 
-    /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
-    /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
-    /// everything on an older daemon, on `POST /v1/events/emit`.
-    ///
-    /// Best-effort no-op if `vapord` is unreachable or not configured.
     /// The session token the daemon issued for `session` in answer to this
     /// wrapper's reports, once it has.
     pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {
         self.reports.session_token_for(session)
     }
 
+    /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
+    /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
+    /// everything on an older daemon, on `POST /v1/events/emit`.
+    ///
+    /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(());
-        };
-        if self.reports.send(ep, event).await == report::Sent::Done {
-            return Ok(());
+        self.emit_progress(event, None).await
+    }
+
+    pub(crate) async fn emit_progress(
+        &self,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<(), String> {
+        if let Some(ep) = &self.endpoint
+            && self.reports.send_progress(ep, event, progress).await == Sent::UseV1
+        {
+            self.emit_v1(ep, event).await?;
         }
+        Ok(())
+    }
+
+    /// The session sender is the sole listener for a lost wrapper registration.
+    pub(crate) fn daemon_restarted(&self) -> &tokio::sync::Notify {
+        &self.reports.restarted
+    }
+
+    /// Keep `retry_id` with this event until acknowledged. A new state gets its own ID.
+    #[cfg(test)]
+    pub(crate) async fn report_event(
+        &self,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+    ) -> Result<Sent, String> {
+        self.report_progress(event, retry_id, None).await
+    }
+
+    pub(crate) async fn report_progress(
+        &self,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<Sent, String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(Sent::Unsupported);
+        };
+        // Let the sender process newer state before trying this report again.
+        match self
+            .reports
+            .send_with_id(ep, event, retry_id, &[], progress)
+            .await
+        {
+            Sent::UseV1 => self.emit_v1(ep, event).await,
+            outcome => Ok(outcome),
+        }
+    }
+
+    async fn emit_v1(&self, ep: &DaemonEndpoint, event: &PoolEvent) -> Result<Sent, String> {
         let payload = EmitEventRequest {
             event: event.clone(),
         };
@@ -3146,32 +2295,12 @@ impl VaporClient {
             .req_async(ep, "POST", "/v1/events/emit", Some(&body))
             .await
         {
-            Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
+            Ok(resp) if (200..300).contains(&resp.status) => Ok(Sent::Accepted),
             Ok(resp) => Err(format!(
                 "vapord /v1/events/emit returned HTTP {}",
                 resp.status
             )),
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// Synchronous best-effort wrapper for `emit_event`.
-    pub fn emit_event_sync(&self, event: &PoolEvent) -> Result<(), String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(());
-        };
-        let payload = EmitEventRequest {
-            event: event.clone(),
-        };
-        let body = serde_json::to_vec(&payload)
-            .map_err(|e| format!("failed to serialize pool event: {e}"))?;
-        match self.req_sync(ep, "POST", "/v1/events/emit", Some(&body)) {
-            Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
-            Ok(resp) => Err(format!(
-                "vapord /v1/events/emit returned HTTP {}",
-                resp.status
-            )),
-            Err(_) => Ok(()),
+            Err(_) => Ok(Sent::Retry),
         }
     }
 
@@ -3221,42 +2350,6 @@ fn infer_provider_from_id(id: &str) -> ProviderKind {
     }
 }
 
-fn session_slots_path(host: Option<&str>) -> String {
-    let mut path = String::from("/v1/ui/session-slots");
-    if let Some(host) = host {
-        path.push_str("?host_id=");
-        path.push_str(&encode_path_segment(host));
-    }
-    path
-}
-
-fn workspace_page_path(
-    page: Option<&vapor_proto::WorkspacePage>,
-    host: Option<&str>,
-) -> Result<String, String> {
-    let mut route = String::from("/v1/ui/pages");
-    let mut query = Vec::new();
-    if let Some(page) = page {
-        if !vapor_proto::valid_workspace_page_id(&page.id) {
-            return Err("Invalid workspace page".into());
-        }
-        route.push('/');
-        route.push_str(&page.id);
-        query.push(format!(
-            "plugin_id={}",
-            encode_path_segment(&page.plugin_id)
-        ));
-    }
-    if let Some(host) = host.filter(|s| !s.is_empty()) {
-        query.push(format!("host_id={}", encode_path_segment(host)));
-    }
-    if !query.is_empty() {
-        route.push('?');
-        route.push_str(&query.join("&"));
-    }
-    Ok(route)
-}
-
 /// The inbox route of wrapper session `session`, or of one message in it. A message id
 /// holds slashes, and goes in as one path segment.
 fn inbox_path(session: &str, message: Option<&str>) -> String {
@@ -3281,35 +2374,9 @@ pub(crate) fn encode_path_segment(raw: &str) -> String {
     out
 }
 
-fn parse_plugin_list(body: &[u8]) -> Result<Vec<PluginInfo>, String> {
-    if body.is_empty() {
-        return Ok(Vec::new());
-    }
-    if let Ok(list) = serde_json::from_slice::<Vec<PluginInfo>>(body) {
-        return Ok(list);
-    }
-    #[derive(Deserialize)]
-    struct PluginListWrapper {
-        plugins: Vec<PluginInfo>,
-    }
-    serde_json::from_slice::<PluginListWrapper>(body)
-        .map(|w| w.plugins)
-        .map_err(|e| format!("invalid plugins JSON from vapord: {e}"))
-}
-
 impl PoolTransport for VaporClient {
     fn trail_binding(&self, token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
         let endpoint = self.endpoint.as_ref()?;
-        match endpoint {
-            DaemonEndpoint::Tcp {
-                host, base_path, ..
-            } if base_path.is_empty()
-                && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") => {}
-            #[cfg(unix)]
-            DaemonEndpoint::Unix { path, base_path }
-                if path.is_absolute() && base_path.is_empty() => {}
-            _ => return None,
-        }
         let home = vapor_os::paths::local_client_home()?;
         let local_id = vapor_providers::host_identity::load_host_id(&home)?;
         let res = self
@@ -3327,89 +2394,42 @@ impl PoolTransport for VaporClient {
         (proof.daemon_host == local_id).then_some(proof)
     }
 
-    fn permits_spare_capacity(
-        &self,
-        run: &str,
-        lease: LeaseToken,
-        model: &str,
-    ) -> Result<bool, String> {
-        if !self.allows_standalone_view() || !crate::mission::is_run_id(run) {
-            return Ok(false);
-        }
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("Spare capacity requires the owning daemon")?;
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .ok_or("Missing Mission home")?;
-        let token =
-            vapor_providers::mission_receipts::capability(&home, run).map_err(|e| e.to_string())?;
-        let body = serde_json::to_vec(
-            &serde_json::json!({"capability":token,"lease":lease,"model":model}),
-        )
-        .map_err(|e| e.to_string())?;
-        let resp = self.req_sync(
-            ep,
-            "POST",
-            &format!("/v1/missions/runs/{run}/capacity"),
-            Some(&body),
-        )?;
-        if resp.status != 200 {
-            return Ok(false);
-        }
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
+    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, false, false, None)
     }
 
-    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(&req)
-                .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
-            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
-                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
-                        return Ok(None);
-                    }
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
-                }
-                Ok(resp) => {
-                    return Err(format!(
-                        "vapord /v1/leases/acquire returned HTTP {}",
-                        resp.status
-                    ));
-                }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.acquire_lease(req);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        self.fallback
-            .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .acquire_lease(req)
+    fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        use_reserve: bool,
+        at_work: u32,
+    ) -> Result<Option<Lease>, String> {
+        self.acquire(&req, use_reserve, false, Some(at_work))
+    }
+
+    fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(&req, false, true, None)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        Ok(self.renew_or_leave(token, ttl_secs)? != Renewal::Lost)
+    }
+
+    fn renew_or_leave(&self, token: LeaseToken, ttl_secs: u64) -> Result<Renewal, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
                 .map_err(|e| format!("failed to serialize renew request: {e}"))?;
             match self.req_sync(ep, "POST", "/v1/leases/renew", Some(&body)) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() {
-                        return Ok(true);
-                    }
-                    if let Ok(parsed) = serde_json::from_slice::<RenewLeaseResponse>(&resp.body) {
-                        return Ok(parsed.renewed);
-                    }
-                    return serde_json::from_slice::<bool>(&resp.body)
-                        .map_err(|e| format!("invalid renew response from vapord: {e}"));
+                    let answer: RenewLeaseResponse = serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid renew response from vapord: {e}"))?;
+                    return Ok(match answer {
+                        RenewLeaseResponse { renewed: false, .. } => Renewal::Lost,
+                        RenewLeaseResponse { leave: true, .. } => Renewal::Leave,
+                        _ => Renewal::Kept,
+                    });
                 }
-                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(false),
+                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(Renewal::Lost),
                 Ok(resp) => {
                     return Err(format!(
                         "vapord /v1/leases/renew returned HTTP {}",
@@ -3418,7 +2438,7 @@ impl PoolTransport for VaporClient {
                 }
                 Err(err) => {
                     if let Some(fb) = &self.fallback {
-                        return fb.renew_lease(token, ttl_secs);
+                        return fb.renew_or_leave(token, ttl_secs);
                     }
                     return Err(err);
                 }
@@ -3427,7 +2447,7 @@ impl PoolTransport for VaporClient {
         self.fallback
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .renew_lease(token, ttl_secs)
+            .renew_or_leave(token, ttl_secs)
     }
 
     fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
@@ -3486,11 +2506,7 @@ impl PoolTransport for VaporClient {
 
 pub(crate) fn local_endpoint() -> Result<DaemonEndpoint, String> {
     let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
-    let endpoint = DaemonEndpoint::parse(&url)?;
-    if !endpoint.is_local() {
-        return Err("Run this command on the host that owns the session.".into());
-    }
-    Ok(endpoint)
+    DaemonEndpoint::parse(&url)
 }
 
 /// Starting a session requires the person.
@@ -3502,9 +2518,9 @@ fn local_dispatch_endpoint() -> Result<(DaemonEndpoint, String), String> {
     Ok((endpoint, token))
 }
 
-/// A wrapped caller always uses its session credential, including after a failed refresh.
-pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String, String> {
-    let inside = [
+/// Whether this program runs in a session: its wrapper sets some of these.
+pub(crate) fn in_a_session() -> bool {
+    [
         crate::swap::SESSION_ID_ENV,
         SESSION_TOKEN_ENV,
         SESSION_CREDENTIAL_ENV,
@@ -3514,15 +2530,18 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
         "VAPOR_TASK_ID",
     ]
     .iter()
-    .any(|key| std::env::var_os(key).is_some());
-    if inside {
+    .any(|key| std::env::var_os(key).is_some())
+}
+
+/// A wrapped caller always uses its session credential, including after a failed refresh.
+pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String, String> {
+    if in_a_session() {
         if let Some(message) = person_required {
             return Err(message.into());
         }
         session_token_from_env().ok_or_else(|| session_access::MISSING.to_owned())
     } else {
-        crate::trigger_cli::write_token(
-            true,
+        crate::shared::write_token(
             None,
             std::env::var(AUTH_TOKEN_ENV).ok(),
             vapor_os::paths::local_client_home().as_deref(),
@@ -3560,15 +2579,6 @@ pub(crate) async fn dispatch_with_route(
     as_json: bool,
     person_prompt: bool,
 ) -> Result<i32, String> {
-    let submission = if request
-        .receipt
-        .as_ref()
-        .is_some_and(|r| r.action == vapor_proto::dispatch::ReceiptAction::Check)
-    {
-        None
-    } else {
-        crate::health::Submission::begin().await
-    };
     let (endpoint, token) = match local_dispatch_endpoint() {
         Ok(local) => local,
         Err(_) if as_json => {
@@ -3628,186 +2638,22 @@ pub(crate) async fn dispatch_with_route(
         ));
     }
     let receipt = decode_dispatch_receipt(request, &response.body)?;
-    if let Some(submission) = submission {
-        submission.confirmed(&receipt.task.id).await;
-    }
     if as_json {
         println!(
             "{}",
             serde_json::to_string(&receipt).map_err(|_| "Could not encode the session receipt.")?
         );
     } else {
-        println!("Dispatched {} to {}", receipt.task.id, receipt.task.project);
+        let said = format!("Dispatched {} to {}", receipt.task.id, receipt.task.project);
+        println!("{}", crate::shared::label(&said));
     }
     Ok(0)
 }
 
-pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
-    use std::io::Read;
-    let (endpoint, token) = local_dispatch_endpoint()?;
-    let mut body = Vec::new();
-    const LIMIT: usize = 16 * 1024;
-    io::stdin()
-        .lock()
-        .take((LIMIT + 1) as u64)
-        .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
-    if body.len() > LIMIT {
-        return Err("Forum confirmation is too large.".into());
-    }
-    let confirmed: vapor_proto::ForumDispatchRequest =
-        serde_json::from_slice(&body).map_err(|_| "Invalid Forum project confirmation.")?;
-    let path = format!("/v1/forum/posts/{}/dispatch", encode_path_segment(id));
-    let response = http_request_async_with_auth(
-        &endpoint,
-        "POST",
-        &path,
-        Some(&body),
-        Some(&token),
-        CONNECT_TIMEOUT,
-        Duration::from_secs(60),
-    )
-    .await?;
-    if response.status != 200 {
-        return Err(format!(
-            "The host did not confirm the Forum start (HTTP {}).",
-            response.status
-        ));
-    }
-    let reply: DispatchResponse =
-        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum start receipt.")?;
-    if reply.task.host_id.as_ref() != Some(&confirmed.host_id)
-        || reply.task.project != confirmed.project
-        || reply.task.cwd != confirmed.cwd
-    {
-        return Err("The session receipt did not match the confirmed project.".into());
-    }
-    Ok(reply)
-}
-
-pub(crate) async fn read_forum_post(
-    id: &str,
-    location_only: bool,
-) -> Result<serde_json::Value, String> {
-    let endpoint = local_endpoint()?;
-    let token = session_access::for_delivery(&endpoint).await?;
-    let mut path = format!("/v1/forum/posts/{}", encode_path_segment(id));
-    let host = std::env::var_os("VAPOR_HOST_ID")
-        .map(|id| id.into_string().map_err(|_| "Invalid selected host."))
-        .transpose()?;
-    if let Some(host) = &host {
-        path.push_str("?host_id=");
-        path.push_str(&encode_path_segment(host));
-    }
-    let response = http_request_async_with_auth(
-        &endpoint,
-        "GET",
-        &path,
-        None,
-        Some(&token),
-        CONNECT_TIMEOUT,
-        IO_TIMEOUT,
-    )
-    .await?;
-    match response.status {
-        200 => {}
-        401 | 403 => return Err("The daemon refused this Forum credential.".into()),
-        404 => return Err(
-            "The post is unavailable on this host. A daemon with Forum post lookup is required."
-                .into(),
-        ),
-        code => return Err(format!("The Forum read failed (HTTP {code}).")),
-    }
-    #[derive(Deserialize)]
-    struct Answer {
-        host: String,
-        post: vapor_proto::ForumPost,
-    }
-    let answer: Answer =
-        serde_json::from_slice(&response.body).map_err(|_| "Invalid Forum post answer.")?;
-    if answer.post.id != id
-        || answer.host.is_empty()
-        || host.as_ref().is_some_and(|id| id != &answer.host)
-    {
-        return Err("The daemon returned a different Forum post or host.".into());
-    }
-    let post = answer.post;
-    let record = if location_only {
-        serde_json::json!({"id":post.id,"thread_id":post.thread_id,"project":post.project})
-    } else {
-        serde_json::to_value(post).map_err(|e| e.to_string())?
-    };
-    Ok(serde_json::json!({"host":answer.host,"post":record}))
-}
-
-fn resolve_env_bearer_token(endpoint: &DaemonEndpoint) -> Option<String> {
-    for key in [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    if endpoint.is_tls()
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && let Some(cfg) = crate::cloud::load_cloud_config(&home)
-        && let Ok(configured) = DaemonEndpoint::parse(&cfg.relay_url)
-        && endpoint.same_origin(&configured)
-        && !cfg.token.trim().is_empty()
-    {
-        return Some(cfg.token);
-    }
-    None
-}
-
-/// Both executables ship with this sibling transport, so certificate verification and
-/// TLS versions match the daemon. The helper receives credentials only after its handshake.
-async fn exchange_https(
-    endpoint: &DaemonEndpoint,
-    request: &[u8],
-    connect_timeout: Duration,
-    io_timeout: Duration,
-) -> Result<HttpResponse, String> {
-    let helper = crate::surface_session::installed_helper().map_err(|e| e.to_string())?;
-    let mut child = tokio::process::Command::new(helper)
-        .arg("--relay-stream")
-        .env_clear()
-        .envs(vapor_os::process::network_helper_environment().map_err(|e| e.to_string())?)
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("could not start the installed Vapor TLS helper: {e}"))?;
-    let mut input = child.stdin.take().ok_or("missing TLS writer")?;
-    let mut output = child.stdout.take().ok_or("missing TLS reader")?;
-    let origin = format!("https://{}\n", endpoint.host_header());
-    tokio::time::timeout(connect_timeout, async {
-        input.write_all(origin.as_bytes()).await?;
-        let ready = output.read_u8().await?;
-        if ready != 1 {
-            return Err(std::io::Error::other("invalid TLS handshake response"));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| "TLS handshake timed out")?
-    .map_err(|e| format!("TLS handshake failed: {e}"))?;
-    let response = tokio::time::timeout(
-        io_timeout,
-        exchange_http_async(tokio::io::join(output, input), request),
-    )
-    .await
-    .map_err(|_| "TLS request timed out")??;
-    let status = tokio::time::timeout(io_timeout, child.wait())
-        .await
-        .map_err(|_| "TLS helper shutdown timed out")?
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("TLS response was interrupted".into());
-    }
-    Ok(response)
+/// The token of a daemon that was started with `--auth-token`.
+fn auth_token_from_env() -> Option<String> {
+    let token = std::env::var(AUTH_TOKEN_ENV).ok()?;
+    Some(token.trim().to_owned()).filter(|token| !token.is_empty())
 }
 
 #[derive(Debug)]
@@ -3816,112 +2662,61 @@ pub(crate) struct HttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
-/// A rejected project can be chosen again. A lost write may already have
-/// succeeded, so only its original request can be retried.
+/// Why the daemon has no registration of a session, and whether it may take it later.
 #[derive(Debug)]
-pub(crate) enum MissionFailure {
-    Project(String),
-    Interrupted(String),
-    Other(String),
+pub struct NotRegistered {
+    why: String,
+    pub later: bool,
 }
 
-impl From<&str> for MissionFailure {
-    fn from(message: &str) -> Self {
-        Self::Other(message.into())
-    }
-}
-
-impl From<String> for MissionFailure {
-    fn from(message: String) -> Self {
-        Self::Other(message)
+impl std::fmt::Display for NotRegistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
     }
 }
 
-impl From<MissionFailure> for String {
-    fn from(error: MissionFailure) -> Self {
-        match error {
-            MissionFailure::Project(message)
-            | MissionFailure::Interrupted(message)
-            | MissionFailure::Other(message) => message,
-        }
+impl From<NotRegistered> for String {
+    fn from(no: NotRegistered) -> Self {
+        no.why
     }
 }
 
-const MISSION_COMMANDS: &str = "/v1/missions/commands";
-const REVIEWED_MISSION_COMMANDS: &str = "/v1/missions/commands?reviewed_cwd=true";
-const ROUTING_PREVIEW: &str = "/v1/routing/preview";
-
-// spec[impl mission.compat.earlier-apps]
-// Older hosts return a sentence for a rejected directory. Match known replies
-// exactly and keep arbitrary host or proxy text out of the terminal.
-fn mission_project_hint(
-    method: &str,
-    resource: &str,
-    response: &HttpResponse,
-) -> Option<&'static str> {
-    if method != "POST"
-        || !matches!(
-            resource,
-            MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS | ROUTING_PREVIEW
-        )
-        || !matches!(response.status, 400 | 412)
-    {
-        return None;
-    }
-    #[derive(serde::Deserialize)]
-    struct Rejection<'a> {
-        error: &'a str,
-    }
-    if resource == ROUTING_PREVIEW {
-        // Earlier hosts answer a rejected preview directory with this plain text.
-        let error = match serde_json::from_slice::<Rejection<'_>>(&response.body) {
-            Ok(rejection) => rejection.error,
-            Err(_) if response.body == b"Select a project on this host" => {
-                "Select a project and its matching directory on this host."
-            }
-            Err(_) => return None,
-        };
-        return match (response.status, error) {
-            (400, "Select a project and its matching directory on this host.") => Some(
-                "Run `vapor routing preview taste` from a Git project directly under ~/src or a folder open in Rex, or pass `--project NAME --cwd PATH` for one.",
-            ),
-            (400, "Choose an absolute project directory.") => {
-                Some("Pass `--project NAME --cwd PATH` with an absolute folder path on the host.")
-            }
-            (400, "The project directory is unavailable." | "Choose a project directory.") => {
-                Some("The project folder is unavailable. Check the `--cwd` path on the host.")
-            }
-            _ => None,
-        };
-    }
-    let rejection: Rejection<'_> = serde_json::from_slice(&response.body).ok()?;
-    match (response.status, rejection.error) {
-        (400, "Select a project and its matching directory on this host.") => Some(
-            "Choose a Git project directly under ~/src or a folder open in Rex on the selected host. Match the project name to the folder or Rex session.",
-        ),
-        (400, "Choose an absolute project directory.") => {
-            Some("Give the project name and an absolute folder path on the selected host.")
-        }
-        (400, "The project directory is unavailable.") => {
-            Some("The project folder is unavailable. Check the path on the selected host.")
-        }
-        (400, "Choose a project directory.") => Some("Select the project folder on the host."),
-        (412, "The Mission project directory changed.")
-            if resource == REVIEWED_MISSION_COMMANDS =>
-        {
-            Some("The project folder changed. Review the Mission again.")
-        }
-        _ => None,
-    }
+/// The path of a login, with what follows its ID.
+fn login_path(id: &AccountId, rest: &str) -> String {
+    format!("/v1/accounts/{}{rest}", encode_path_segment(&id.0))
 }
 
-/// The query of a claim a person asked for: `by=person`, unless it is asked from inside
-/// the session `session`, which it names instead.
-fn person_claim_query(session: Option<&str>) -> String {
-    match session.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(session) => format!("?session={}", encode_path_segment(session)),
-        None => "?by=person".to_string(),
+/// The daemon's answer to a change to a login. A refusal says why, in a sentence or as JSON.
+fn changed_login<T: serde::de::DeserializeOwned>(status: u16, reply: &[u8]) -> Result<T, String> {
+    if (200..300).contains(&status) {
+        return serde_json::from_slice(reply)
+            .map_err(|e| format!("Vapor couldn't read the daemon's answer: {e}"));
     }
+    let json = serde_json::from_slice::<serde_json::Value>(reply).ok();
+    let why = json
+        .as_ref()
+        .and_then(|json| json["error"].as_str())
+        .map_or_else(
+            || String::from_utf8_lossy(reply).into_owned(),
+            str::to_owned,
+        );
+    let why = crate::shared::label(why.trim());
+    Err(if why.is_empty() {
+        format!("The daemon refused this with HTTP {status}.")
+    } else {
+        format!("The daemon refused this: {why}")
+    })
+}
+
+/// Some changes to logins are for the person alone. In a session, the answer has the command that
+/// the person can type.
+pub(crate) fn only_the_person(what: &str, command: &str) -> Result<(), String> {
+    if !in_a_session() {
+        return Ok(());
+    }
+    Err(format!(
+        "A session can't {what}, so ask the person to type this in a terminal of their own: vapor harness {command}"
+    ))
 }
 
 fn build_http_request(
@@ -3932,12 +2727,11 @@ fn build_http_request(
     bearer_token: Option<&str>,
     acting_session: Option<&str>,
 ) -> Vec<u8> {
-    let full_path = endpoint.full_path(path);
     let host = endpoint.host_header();
     let payload = body.unwrap_or(&[]);
 
     let mut req = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
     if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
         req.push_str(&format!("Authorization: Bearer {token}\r\n"));
@@ -3979,16 +2773,6 @@ async fn http_request_async(
     .await
 }
 
-pub(crate) async fn http_request_async_with_timeout(
-    endpoint: &DaemonEndpoint,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<HttpResponse, String> {
-    http_request_async_with_auth(endpoint, method, path, body, None, timeout, timeout).await
-}
-
 enum RequestFailure {
     Connect(std::io::Error),
     Other(String),
@@ -3999,8 +2783,27 @@ impl From<String> for RequestFailure {
     }
 }
 impl RequestFailure {
+    fn is_denied(&self) -> bool {
+        matches!(self, Self::Connect(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+
+    fn service_message(self) -> String {
+        // A denied connect sent no bytes. After a timeout the host may have
+        // queued the message already, so don't suggest sending it again.
+        match self {
+            denied if denied.is_denied() => "A sandbox or local rule blocked the connection to Vapor. The request was not sent. Ask for permission to connect to the local service for this command. Retry only if allowed.".into(),
+            Self::Connect(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                format!("Vapor refused the connection ({e}). Start the service with `vapor daemon start`.")
+            }
+            other => other.message(),
+        }
+    }
+
     fn message(self) -> String {
         match self {
+            denied if denied.is_denied() => {
+                "a sandbox or another rule on this computer denied the connection".into()
+            }
             Self::Connect(error) => error.to_string(),
             Self::Other(message) => message,
         }
@@ -4052,12 +2855,7 @@ async fn send_prepared_http(
 ) -> Result<HttpResponse, RequestFailure> {
     // The serialized buffer may carry a connection value or acting credential.
     let raw_req = Zeroizing::new(raw_req);
-    if matches!(endpoint, DaemonEndpoint::Tcp { tls: true, .. }) {
-        return exchange_https(endpoint, &raw_req, connect_timeout, io_timeout)
-            .await
-            .map_err(Into::into);
-    }
-    let stream = plain_stream(endpoint, connect_timeout, false, None).await?;
+    let stream = plain_stream(endpoint, connect_timeout, None).await?;
     tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
         .await
         .map_err(|_| "HTTP request timed out".to_string())?
@@ -4067,32 +2865,22 @@ async fn send_prepared_http(
 async fn plain_stream(
     endpoint: &DaemonEndpoint,
     limit: Duration,
-    local_only: bool,
     managed_pid: Option<u32>,
 ) -> Result<Box<dyn crate::http1::Stream>, RequestFailure> {
     match endpoint {
-        DaemonEndpoint::Tcp {
-            host, port, tls, ..
-        } => {
-            if *tls {
-                return Err("A plain connection cannot serve a TLS endpoint."
-                    .to_owned()
-                    .into());
-            }
+        DaemonEndpoint::Tcp { host, port } => {
             let stream = tokio::time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
                 .await
                 .map_err(|_| format!("connect timeout to {host}:{port}"))?
                 .map_err(RequestFailure::Connect)?;
-            if local_only
-                && !stream
-                    .peer_addr()
-                    .map_err(RequestFailure::Connect)?
-                    .ip()
-                    .is_loopback()
+            // `localhost` is whatever this computer's settings say.
+            if !stream
+                .peer_addr()
+                .map_err(RequestFailure::Connect)?
+                .ip()
+                .is_loopback()
             {
-                return Err("The file daemon must be on the loopback interface."
-                    .to_owned()
-                    .into());
+                return Err(ELSEWHERE.to_owned().into());
             }
             if let Some(pid) = managed_pid {
                 let peer = stream.peer_addr().map_err(|_| unverified_service())?;
@@ -4119,12 +2907,7 @@ async fn plain_stream(
             Ok(Box::new(stream))
         }
         #[cfg(unix)]
-        DaemonEndpoint::Unix { path, .. } => {
-            if local_only && !path.is_absolute() {
-                return Err("The local daemon socket requires an absolute path."
-                    .to_owned()
-                    .into());
-            }
+        DaemonEndpoint::Unix { path } => {
             let stream = tokio::time::timeout(limit, UnixStream::connect(path))
                 .await
                 .map_err(|_| format!("connect timeout to socket {}", path.display()))?
@@ -4144,7 +2927,7 @@ async fn plain_stream(
     }
 }
 
-fn unverified_service() -> String {
+pub(crate) fn unverified_service() -> String {
     "could not verify the local endpoint belongs to the managed vapord process".into()
 }
 
@@ -4155,10 +2938,7 @@ pub(crate) async fn managed_service_get(
     pid: u32,
     path: &str,
 ) -> Result<HttpResponse, String> {
-    if !endpoint.is_local() || endpoint.is_tls() {
-        return Err(unverified_service());
-    }
-    let stream = plain_stream(endpoint, CONNECT_TIMEOUT, true, Some(pid))
+    let stream = plain_stream(endpoint, CONNECT_TIMEOUT, Some(pid))
         .await
         .map_err(RequestFailure::message)?;
     let token = std::env::var(AUTH_TOKEN_ENV).ok().map(Zeroizing::new);
@@ -4175,15 +2955,26 @@ pub(crate) async fn managed_service_get(
 pub(crate) async fn local_stream(
     endpoint: &DaemonEndpoint,
 ) -> Result<Box<dyn crate::http1::Stream>, String> {
-    if !endpoint.is_local() {
-        return Err("File commands require the local daemon.".into());
-    }
-    plain_stream(endpoint, CONNECT_TIMEOUT, true, None)
+    plain_stream(endpoint, CONNECT_TIMEOUT, None)
         .await
         .map_err(RequestFailure::message)
 }
 
-async fn exchange_http_async<S>(mut stream: S, raw_req: &[u8]) -> Result<HttpResponse, String>
+/// No answer of the daemon is longer than this many bytes.
+const LARGEST_REPLY: u64 = 64 * 1024 * 1024;
+
+async fn exchange_http_async<S>(stream: S, raw_req: &[u8]) -> Result<HttpResponse, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    exchange_up_to(LARGEST_REPLY, stream, raw_req).await
+}
+
+async fn exchange_up_to<S>(
+    limit: u64,
+    mut stream: S,
+    raw_req: &[u8],
+) -> Result<HttpResponse, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -4196,58 +2987,14 @@ where
         .await
         .map_err(|e| format!("failed to flush HTTP request: {e}"))?;
 
-    // Local launches and form reads have bounded records. Limit the wire
-    // response before parsing headers or decoding chunks. Allow 1 MiB for
-    // framing above the largest decoded mailbox page. Other callers, including
-    // snapshots and downloads, keep their own response contracts.
-    let mission = raw_req
-        .strip_prefix(b"GET /v2/missions")
-        .or_else(|| raw_req.strip_prefix(b"POST /v2/missions"))
-        .is_some_and(|rest| matches!(rest.first(), Some(b' ' | b'?' | b'/')));
-    let bounded = mission
-        || raw_req.starts_with(b"GET /api/native/spaces ")
-        || raw_req.starts_with(b"POST /api/native/spaces ")
-        || raw_req.starts_with(b"POST /v2/dispatch ")
-        || raw_req.starts_with(b"POST /v2/dispatch?")
-        || raw_req.starts_with(b"GET /v1/history/turn?")
-        || raw_req.starts_with(b"GET /v2/meta ")
-        || raw_req.starts_with(b"POST /v2/session-approval/")
-        || raw_req.starts_with(b"POST /v2/session-input/")
-        || raw_req.starts_with(b"POST /v2/paired-session-input/")
-        || raw_req.starts_with(b"POST /v2/session-views/")
-        || raw_req.starts_with(b"POST /v2/selection-effects/")
-        || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
-        || raw_req.starts_with(b"GET /v2/files/preview/visit ")
-        || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
-        || raw_req.starts_with(b"GET /v2/notifications/")
-        || raw_req.starts_with(b"POST /v2/paired-notifications/")
-        || raw_req.starts_with(b"POST /v2/notifications/");
-    // One scrubbed, oversized pending edit can include the same value twice,
-    // in the row and in its changes. Bound an explicit local recovery read.
-    let limit: u64 =
-        if raw_req.starts_with(b"GET /v2/sync/") || raw_req.starts_with(b"POST /v2/sync/") {
-            64 * 1024 * 1024
-        } else if raw_req.starts_with(b"GET /v1/history/attachment?") {
-            17 * 1024 * 1024
-        } else if raw_req.starts_with(b"POST /rpc ") {
-            // Local Browser metadata or a small preview, plus HTTP framing.
-            1024 * 1024
-        } else if bounded {
-            4 * 1024 * 1024
-        } else {
-            u64::MAX
-        };
     let mut raw_resp = Vec::new();
     stream
-        .take(limit.saturating_add(1))
+        .take(limit + 1)
         .read_to_end(&mut raw_resp)
         .await
         .map_err(|e| format!("failed to read HTTP response: {e}"))?;
     if raw_resp.len() as u64 > limit {
-        return Err(format!(
-            "The host response exceeded {} MiB.",
-            limit / (1024 * 1024)
-        ));
+        return Err("The daemon's answer is too long.".into());
     }
     parse_http_response(&raw_resp)
 }
@@ -4260,52 +3007,26 @@ fn http_request_sync_with_auth(
     bearer_token: Option<&str>,
 ) -> Result<HttpResponse, String> {
     validate_http_request(method, path, bearer_token)?;
-    let io_timeout = request_io_timeout(method, path);
     let raw_req = build_http_request(endpoint, method, path, body, bearer_token, None);
 
     match endpoint {
-        DaemonEndpoint::Tcp {
-            host, port, tls, ..
-        } => {
-            if *tls {
-                // Blocking clients also run inside async applications. Own this runtime on a
-                // scoped thread rather than nesting a Tokio runtime on the calling thread.
-                return std::thread::scope(|scope| {
-                    scope
-                        .spawn(|| {
-                            tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .map_err(|e| e.to_string())?
-                                .block_on(exchange_https(
-                                    endpoint,
-                                    &raw_req,
-                                    CONNECT_TIMEOUT,
-                                    io_timeout,
-                                ))
-                        })
-                        .join()
-                        .map_err(|_| "TLS worker exited unexpectedly")?
-                });
-            }
+        DaemonEndpoint::Tcp { host, port } => {
             let mut stream = StdTcpStream::connect((host.as_str(), *port))
                 .map_err(|e| format!("failed to connect to {host}:{port}: {e}"))?;
-            let _ = stream.set_read_timeout(Some(io_timeout));
-            let _ = stream.set_write_timeout(Some(io_timeout));
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             exchange_http_sync(&mut stream, &raw_req)
         }
         #[cfg(unix)]
-        DaemonEndpoint::Unix {
-            path: sock_path, ..
-        } => {
+        DaemonEndpoint::Unix { path: sock_path } => {
             let mut stream = StdUnixStream::connect(sock_path).map_err(|e| {
                 format!(
                     "failed to connect to vapord socket {}: {e}",
                     sock_path.display()
                 )
             })?;
-            let _ = stream.set_read_timeout(Some(io_timeout));
-            let _ = stream.set_write_timeout(Some(io_timeout));
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             exchange_http_sync(&mut stream, &raw_req)
         }
     }
@@ -4454,10 +3175,16 @@ mod tests {
     };
 
     #[test]
-    fn a_claim_asked_from_inside_a_session_names_it_and_carries_no_person_mark() {
-        assert_eq!(person_claim_query(None), "?by=person");
-        assert_eq!(person_claim_query(Some(" ")), "?by=person");
-        assert_eq!(person_claim_query(Some("s-1")), "?session=s-1");
+    fn a_blocked_connection_can_retry_with_permission_but_a_lost_reply_cannot() {
+        let blocked = RequestFailure::Connect(std::io::ErrorKind::PermissionDenied.into());
+        let advice = blocked.service_message();
+        assert!(advice.contains("not sent"));
+        assert!(advice.contains("permission"));
+        assert!(!advice.contains("daemon start"));
+        let lost = RequestFailure::Other("HTTP request timed out".into());
+        assert_eq!(lost.service_message(), "HTTP request timed out");
+        let stopped = RequestFailure::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(stopped.service_message().contains("daemon start"));
     }
 
     #[cfg(unix)]
@@ -4474,11 +3201,12 @@ mod tests {
             vapor_test_support::write_executable(
                 &bin,
                 r#"#!/bin/sh
-: > "$CLAUDE_CONFIG_DIR/entered"
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+: > "$dir/entered"
 [ "$*" = 'auth status --json' ] || exit 2
-: > "$CLAUDE_CONFIG_DIR/args-matched"
+: > "$dir/args-matched"
 printf '%s\n' '{"loggedIn":false}' || exit 3
-: > "$CLAUDE_CONFIG_DIR/output-written"
+: > "$dir/output-written"
 exit 1
 "#,
                 0o700,
@@ -4539,24 +3267,6 @@ exit 1
     }
 
     #[test]
-    fn standalone_projection_only_admitted_for_direct_local_daemons() {
-        for (target, expected) in [
-            ("http://127.0.0.1:7845", true),
-            ("http://localhost:8432/api/relay", false),
-            ("https://vapor.town/api/relay", false),
-            ("http://127.0.0.1:8432/custom-workspace", false),
-        ] {
-            assert_eq!(
-                VaporClient::new(target, None)
-                    .unwrap()
-                    .allows_standalone_view(),
-                expected,
-                "{target}"
-            );
-        }
-    }
-
-    #[test]
     fn summary_picker_and_save_allow_discovery_and_old_hosts_show_recovery() {
         let status = "/v1/history/auto-summaries";
         let models = "/v1/history/auto-summaries/models";
@@ -4579,38 +3289,134 @@ exit 1
                 .unwrap()
                 .contains("status")
         );
-        assert!(
-            settings_error("/v1/routing/review", 409, None)
-                .unwrap()
-                .contains("routing review")
-        );
         assert!(settings_error("/v2/missions", 404, None).is_none());
     }
 
     #[test]
-    fn local_history_inference_allows_the_model_deadline_only_for_explicit_requests() {
+    fn history_reads_wait_for_the_host_to_verify_the_requested_chapters() {
         assert!(
             actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
                 >= Duration::from_secs(36)
         );
-        assert!(actor_io_timeout("GET", "/v1/history/turn?turn=1") >= Duration::from_secs(30));
-        assert!(
-            actor_io_timeout("GET", "/v1/history/attachment?turn=1") >= Duration::from_secs(45)
+        assert_eq!(
+            actor_io_timeout("POST", "/v1/history/session-summaries"),
+            Duration::from_secs(10)
         );
-        let cold_load = Duration::from_secs(65);
-        assert!(
-            actor_io_timeout("GET", "/v1/history/prompts?q=words&hybrid=true&limit=5") >= cold_load
-        );
-        assert!(actor_io_timeout("POST", "/v1/history/embed") >= cold_load);
-        for (method, path) in [
-            ("GET", "/v1/history/prompts?q=hybrid%3Dtrue"),
-            ("GET", "/v1/history/prompts?hybrid=false"),
-            ("GET", "/v1/history/embed"),
-            ("GET", "/v2/missions?hybrid=true"),
-            ("POST", "/v1/history/prompts?hybrid=true"),
-        ] {
-            assert_eq!(actor_io_timeout(method, path), IO_TIMEOUT);
+        assert_eq!(actor_io_timeout("POST", "/v1/history/chapters"), IO_TIMEOUT);
+    }
+
+    // [sessions.reopen] The pane explains when automatic recovery has stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rex_restore_waits_one_minute_for_its_pane_and_never_replays_a_claim() {
+        use tokio::net::UnixListener;
+        use tokio::time::{pause, resume, timeout};
+        use vapor_providers::rex_recovery::{Claim, FEATURE};
+
+        async fn receive(listener: &UnixListener, route: &str, body: &[u8]) -> UnixStream {
+            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(route.as_bytes()));
+            let mut received = vec![0; body.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, body);
+            stream
         }
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = VaporClient::new(&format!("unix://{}", path.display()), None).unwrap();
+        let host = HostId("local".into());
+        let meta = serde_json::json!({
+            "host": host.0,
+            "features": [{"name": vapor_proto::session_approval::FEATURE}, {"name": FEATURE}]
+        })
+        .to_string();
+        let claim = Claim {
+            reference: "saved".into(),
+            session: SessionId("restored".into()),
+            pid: std::process::id(),
+            block: "original-pane".into(),
+            digest: "fixture".into(),
+        };
+        let body = serde_json::to_vec(&claim).unwrap();
+        let begin = || async {
+            let mut request = Box::pin(client.claim_rex_restore(&claim, &host));
+            let serve = async {
+                let mut socket = receive(&listener, "GET /v2/meta ", &[]).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{meta}",
+                    meta.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                drop(socket);
+                receive(&listener, "POST /v1/sessions/recover-rex ", &body).await
+            };
+            let socket = tokio::select! {
+                socket = serve => socket,
+                result = &mut request => panic!("claim ended before reaching the daemon: {result:?}"),
+            };
+            (request, socket)
+        };
+
+        let (request, mut socket) = begin().await;
+        drop(request);
+        let mut byte = [0];
+        let read = timeout(IO_TIMEOUT, socket.read(&mut byte)).await.unwrap();
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "canceling a claim should close the socket"
+        );
+
+        let (request, socket) = begin().await;
+        drop(socket);
+        tokio::select! {
+            _ = listener.accept() => panic!("replayed a claim after losing its reply"),
+            result = request => assert!(result.is_err()),
+        }
+
+        // Pause only after the client has sent the claim, so the socket setup
+        // and the metadata exchange don't advance the simulated clock.
+        let (mut request, mut socket) = begin().await;
+        pause();
+        let wait = timeout(Duration::from_secs(59), &mut request).await;
+        assert!(wait.is_err(), "claim ended before the reply: {wait:?}");
+        resume();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
+            .await
+            .unwrap();
+        drop(socket);
+        assert_eq!(request.await.unwrap(), Some(true));
+
+        for reason in [vapor_proto::REX_RECOVERY_LIMIT, "other refusal"] {
+            let (request, mut socket) = begin().await;
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{reason}",
+                reason.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            drop(socket);
+            let message = request.await.unwrap_err();
+            if reason == vapor_proto::REX_RECOVERY_LIMIT {
+                assert_eq!(message, reason);
+            } else {
+                assert_eq!(message, "The host declined this recovery (HTTP 409).");
+            }
+        }
+
+        let (request, _silent) = begin().await;
+        pause();
+        let result = timeout(Duration::from_secs(61), request).await.unwrap();
+        assert!(result.unwrap_err().contains("timed out"));
     }
 
     pub(super) async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
@@ -4629,49 +3435,8 @@ exit 1
     }
 
     #[tokio::test]
-    async fn the_person_client_waits_for_a_cold_local_model() {
-        use tokio::io::AsyncBufReadExt;
-        for (method, path) in [
-            ("POST", "/v1/history/embed"),
-            ("GET", "/v1/history/prompts?hybrid=true&q=phrase"),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client =
-                VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
-                    .unwrap();
-            let call = tokio::spawn(async move {
-                client
-                    .actor_request(method, path, None, None, None, || {
-                        Ok("fixture-person".into())
-                    })
-                    .await
-            });
-            let mut stream = accept_tcp_bounded(&listener).await;
-            let mut header = String::new();
-            tokio::io::BufReader::new(&mut stream)
-                .read_line(&mut header)
-                .await
-                .unwrap();
-            assert_eq!(header, format!("{method} {path} HTTP/1.1\r\n"));
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(59)).await;
-            tokio::task::yield_now().await;
-            tokio::time::resume();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                .await
-                .unwrap();
-            drop(stream);
-            assert_eq!(call.await.unwrap().unwrap(), serde_json::json!({}));
-        }
-    }
-
-    #[tokio::test]
-    async fn paired_management_does_not_replay_a_post_after_losing_its_reply() {
-        for path in [
-            "/v2/paired-session-input/approve",
-            "/v2/session-views/admit",
-        ] {
+    async fn a_post_is_not_sent_again_after_its_reply_is_lost() {
+        for path in ["/v2/session-input/send", "/v2/session-approval/set"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client =
                 VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
@@ -4769,7 +3534,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn actor_request_cannot_refresh_a_session_as_the_person_or_send_to_a_relay() {
+    async fn actor_request_cannot_refresh_a_session_as_the_person() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
@@ -4796,14 +3561,6 @@ exit 1
                 .await
                 .unwrap_err()
                 .contains("invalid")
-        );
-        let relay = VaporClient::new("http://localhost:7845/api/relay", None).unwrap();
-        assert!(
-            relay
-                .actor_request("GET", "/v2/missions", None, None, None, never)
-                .await
-                .unwrap_err()
-                .contains("mission's host")
         );
     }
 
@@ -4880,6 +3637,8 @@ exit 1
             Err(e) => panic!("probe connect failed: {e}"),
         }
         let server = tokio::spawn(async move {
+            // The first connection only shows that a daemon is there.
+            drop(accept_tcp_bounded(&listener).await);
             let mut socket = accept_tcp_bounded(&listener).await;
             let mut buf = [0u8; 1024];
             use tokio::io::AsyncReadExt;
@@ -4890,7 +3649,7 @@ exit 1
         let client = VaporClient {
             endpoint: Some(DaemonEndpoint::parse(&format!("http://{addr}")).unwrap()),
             fallback: Some(local.clone()),
-            bearer_token: None,
+            bearer_token: Some("person".into()),
             reports: Arc::new(report::Reports::from_env()),
         };
         assert!(client.import_accounts().await.is_err());
@@ -4898,118 +3657,81 @@ exit 1
         assert!(local.snapshot().unwrap().accounts.is_empty());
     }
 
-    #[tokio::test]
-    #[ignore = "requires the installed sibling TLS helper and public Vapor health endpoint"]
-    async fn installed_tls_transport_reaches_public_health_from_async_and_blocking_clients() {
-        let endpoint = DaemonEndpoint::parse("https://vapor.town").unwrap();
-        let asynchronous = http_request_async_with_auth(
-            &endpoint,
-            "GET",
-            "/api/health",
-            None,
-            None,
-            Duration::from_secs(15),
-            Duration::from_secs(20),
-        )
-        .await
-        .unwrap();
-        assert_eq!(asynchronous.status, 200);
-        let blocking =
-            http_request_sync_with_auth(&endpoint, "GET", "/api/health", None, None).unwrap();
-        assert_eq!(blocking.status, 200);
-        for response in [asynchronous, blocking] {
-            assert!(
-                serde_json::from_slice::<serde_json::Value>(&response.body)
-                    .unwrap()
-                    .is_object()
-            );
-        }
-    }
-
     #[test]
-    fn parses_tcp_and_unix_endpoints() {
-        let http_ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
-        assert_eq!(
-            http_ep,
-            DaemonEndpoint::Tcp {
-                host: "127.0.0.1".to_string(),
-                port: 7845,
-                base_path: String::new(),
-                tls: false,
-            }
-        );
-        assert_eq!(
-            http_ep.events_ws_url().as_deref(),
-            Some("ws://127.0.0.1:7845/v1/events")
-        );
-
-        let ipv6_ep = DaemonEndpoint::parse("http://[::1]:8080/api/").unwrap();
-        assert_eq!(
-            ipv6_ep,
-            DaemonEndpoint::Tcp {
-                host: "::1".to_string(),
-                port: 8080,
-                base_path: "/api".to_string(),
-                tls: false,
-            }
-        );
-
-        let https_ep = DaemonEndpoint::parse("https://vapor.town/relay/").unwrap();
-        assert_eq!(
-            https_ep,
-            DaemonEndpoint::Tcp {
-                host: "vapor.town".to_string(),
-                port: 443,
-                base_path: "/relay".to_string(),
-                tls: true,
-            }
-        );
-        assert_eq!(
-            https_ep.events_ws_url().as_deref(),
-            Some("wss://vapor.town/relay/v1/events")
-        );
-        assert_eq!(https_ep.host_header(), "vapor.town");
-
-        let req_bytes = build_http_request(
-            &https_ep,
-            "GET",
-            "/v1/snapshot",
-            None,
-            Some("tok-abc"),
-            None,
-        );
-        let req_str = String::from_utf8(req_bytes).unwrap();
-        assert!(req_str.contains("Authorization: Bearer tok-abc\r\n"));
-
+    fn an_address_elsewhere_gets_a_sentence_that_says_so() {
+        let tcp = |host: &str, port| DaemonEndpoint::Tcp {
+            host: host.into(),
+            port,
+        };
+        for (url, endpoint, name) in [
+            (
+                "http://127.0.0.1:7845",
+                tcp("127.0.0.1", 7845),
+                "127.0.0.1:7845",
+            ),
+            (
+                " http://localhost:8432/ ",
+                tcp("localhost", 8432),
+                "localhost:8432",
+            ),
+            ("http://127.0.0.1", tcp("127.0.0.1", 80), "127.0.0.1"),
+            ("http://[::1]:8080", tcp("::1", 8080), "[::1]:8080"),
+            ("http://[::1]", tcp("::1", 80), "[::1]"),
+        ] {
+            assert_eq!(DaemonEndpoint::parse(url).as_ref(), Ok(&endpoint), "{url}");
+            assert_eq!(endpoint.host_header(), name);
+            assert_eq!(endpoint.url(), format!("http://{name}"));
+        }
         #[cfg(unix)]
         for path in ["/tmp/vapord.sock", "/tmp/Vapor Support/vapord.sock"] {
-            assert_eq!(
-                DaemonEndpoint::parse(&format!("unix://{path}")).unwrap(),
-                DaemonEndpoint::Unix {
-                    path: PathBuf::from(path),
-                    base_path: String::new(),
-                }
-            );
+            let socket = DaemonEndpoint::parse(&format!("unix://{path}")).unwrap();
+            assert_eq!(socket, DaemonEndpoint::Unix { path: path.into() });
+            assert_eq!(socket.url(), format!("unix://{path}"));
+        }
+        for url in [
+            "",
+            "unix://",
+            "unix://relative.sock",
+            "https://127.0.0.1:7845",
+            "https://vapor.town/api/relay",
+            "http://vapor.town",
+            "http://192.0.2.1:7845",
+            "http://127.0.0.1:7845/api/relay",
+            "http://127.0.0.1:7845@vapor.town",
+            "http://127.0.0.1.vapor.town",
+            "http://user:secret@127.0.0.1",
+            "http://127.0.0.1\r\nInjected:yes",
+            "http://[::1]7845",
+            "127.0.0.1:7845",
+        ] {
+            assert_eq!(DaemonEndpoint::parse(url), Err(ELSEWHERE.into()), "{url}");
         }
     }
 
     #[test]
-    fn endpoint_credentials_are_origin_bound_and_headers_reject_injection() {
-        let relay = DaemonEndpoint::parse("https://vapor.town").unwrap();
-        assert!(relay.same_origin(&DaemonEndpoint::parse("https://vapor.town/api/relay").unwrap()));
-        assert!(!relay.same_origin(&DaemonEndpoint::parse("https://another.example").unwrap()));
-        assert!(!relay.same_origin(&DaemonEndpoint::parse("http://vapor.town").unwrap()));
-        assert!(!relay.same_origin(&DaemonEndpoint::parse("https://vapor.town:444").unwrap()));
-        for url in [
-            "https://user:secret@vapor.town",
-            "https://vapor.town\r\nInjected:yes",
-            "https://vapor.town#fragment",
-            "https://vapor.town?query",
-        ] {
-            assert!(DaemonEndpoint::parse(url).is_err());
-        }
+    fn a_request_line_and_a_token_take_no_second_line() {
         assert!(validate_http_request("GET", "/v1/tasks", Some("token\r\nInjected:yes")).is_err());
         assert!(validate_http_request("GET", "/v1/tasks\r\nInjected:yes", None).is_err());
+        let endpoint = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).unwrap();
+        let request = build_http_request(&endpoint, "GET", "/v1/tasks", None, Some("one"), None);
+        let request = String::from_utf8(request).unwrap();
+        assert!(
+            request.contains("Authorization: Bearer one\r\n"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_an_end_is_cut_off() {
+        let (stream, mut server) = tokio::io::duplex(64);
+        let reply = tokio::spawn(async move {
+            let mut request = [0; 4];
+            server.read_exact(&mut request).await.unwrap();
+            while server.write_all(&[b'x'; 64]).await.is_ok() {}
+        });
+        let answer = exchange_up_to(1024, stream, b"GET ").await;
+        assert!(answer.unwrap_err().contains("too long"));
+        join_bounded(reply).await;
     }
 
     #[test]
@@ -5123,7 +3845,27 @@ exit 1
         );
     }
 
-    // spec[verify harness.slot.exclusive-switching]
+    #[test]
+    fn a_sign_in_without_the_daemon_keeps_what_the_person_chose_about_sharing() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let mut login = sample_account("claude:b");
+        login.set_sharing(Sharing::Separate);
+        let saved = store.save_account(login, AccountEdit::Add).unwrap();
+        assert_eq!(saved.sharing(), Sharing::Separate);
+
+        for edit in [AccountEdit::SignIn, AccountEdit::Replace] {
+            let mut before = sample_account(&saved.id.0);
+            before.set_sharing(Sharing::With("/home/dev/.claude"));
+            let again = store.save_account(before, edit).unwrap();
+            assert_eq!(again.sharing(), Sharing::Separate);
+        }
+        let reopened = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let row = reopened.snapshot().unwrap().accounts.remove(0);
+        assert_eq!(row.sharing(), Sharing::Separate);
+    }
+
     #[test]
     fn standalone_leases_cannot_reach_a_paused_login_through_an_old_name() {
         let store = LocalPoolStore::in_memory();
@@ -5161,6 +3903,263 @@ exit 1
         );
     }
 
+    /// What a client sends for one request, and what it makes of the daemon's `answer`.
+    async fn exchange<T: Send + 'static>(
+        answer: &str,
+        ask: impl FnOnce(VaporClient) -> T + Send + 'static,
+    ) -> (String, T) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&url, None).unwrap();
+        let asks = tokio::task::spawn_blocking(move || ask(client));
+        let mut daemon = accept_tcp_bounded(&listener).await;
+        let mut sent = Vec::new();
+        while !sent.ends_with(b"}") {
+            assert!(daemon.read_buf(&mut sent).await.unwrap() > 0);
+        }
+        let length = answer.len();
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        daemon.write_all((head + answer).as_bytes()).await.unwrap();
+        drop(daemon);
+        (String::from_utf8(sent).unwrap(), asks.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_renewal_says_when_only_the_managers_reserve_is_left() {
+        for (answer, renewal) in [
+            // The daemon can be of an earlier version.
+            (r#"{"renewed":true}"#, Renewal::Kept),
+            (r#"{"renewed":true,"leave":false}"#, Renewal::Kept),
+            (r#"{"renewed":true,"leave":true}"#, Renewal::Leave),
+            (r#"{"renewed":false,"leave":false}"#, Renewal::Lost),
+        ] {
+            let renew = |client: VaporClient| client.renew_or_leave(LeaseToken(7), 60);
+            assert_eq!(exchange(answer, renew).await.1, Ok(renewal), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_says_when_it_takes_the_reserve_or_a_full_login() {
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("one".into()),
+            host_id: HostId("here".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        type Ask = fn(&VaporClient, AcquireLeaseRequest) -> Result<Option<Lease>, String>;
+        let asks: [(Ask, &str); 3] = [
+            (
+                PoolTransport::acquire_lease,
+                r#""use_reserve":false,"at_limit":false}"#,
+            ),
+            (
+                |client, request| client.acquire_next(request, true, 3),
+                r#""use_reserve":true,"at_limit":false,"at_work":3}"#,
+            ),
+            (
+                PoolTransport::acquire_at_limit,
+                r#""use_reserve":false,"at_limit":true}"#,
+            ),
+        ];
+        for (ask, says) in asks {
+            let request = request.clone();
+            let (sent, _) = exchange("null", move |client| ask(&client, request)).await;
+            assert!(sent.contains(r#""session_id":"one""#), "{sent}");
+            assert!(sent.ends_with(says), "{sent}");
+        }
+    }
+
+    #[test]
+    fn local_fallback_cannot_declare_a_daemon_lease_lost() {
+        let store = LocalPoolStore::in_memory();
+        assert!(store.renew_or_leave(LeaseToken(1), 60).is_err());
+    }
+
+    #[test]
+    fn offline_add_reuses_only_a_local_folder_of_the_same_client() {
+        crate::onboarding::stand_in::alone(|home| async move {
+            let first = home.store();
+            let second = home.store();
+            let mut row = sample_account("claude:first");
+            row.config_dir = Some(home.0.to_string_lossy().into_owned());
+            let mut remote = row.clone();
+            remote.host_id = Some(HostId("other-installation".into()));
+            first.save_account(remote, AccountEdit::Add).unwrap();
+            let saved = first.save_account(row.clone(), AccountEdit::Add).unwrap();
+            assert_ne!(saved.id, row.id);
+            assert_eq!(
+                second.save_account(row.clone(), AccountEdit::Add).unwrap(),
+                saved
+            );
+            row.provider = ProviderKind::Codex;
+            row.id = AccountId("codex:first".into());
+            let added = second.save_account(row, AccountEdit::Add).unwrap();
+            assert_eq!(added.provider, ProviderKind::Codex);
+            assert_eq!(first.snapshot().unwrap().accounts.len(), 3);
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_offline_save_leaves_no_login_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        // The pool doesn't exist, and the missing parent can't be created.
+        let parent = dir.path().join("private");
+        std::os::unix::fs::symlink("missing", &parent).unwrap();
+        let store = LocalPoolStore::open(parent.join("pool.json")).unwrap();
+        let row = sample_account("claude:new");
+        assert!(store.upsert_account(row.clone()).is_err());
+        assert!(
+            store
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .get_account(&row.id)
+                .is_none()
+        );
+        assert!(store.snapshot().unwrap().accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_offline_renewal_keeps_a_hold_placed_after_the_last_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let editor = LocalPoolStore::open(path.clone()).unwrap();
+        let mut login = editor.upsert_account(sample_account("claude:a")).unwrap();
+        let client = VaporClient::standalone(LocalPoolStore::open(path.clone()).unwrap());
+        login.label = "New name".into();
+        {
+            // An overlapping save must retry from disk, even if both edits
+            // have the same timestamp. Readers still see the old login.
+            let _writer = editor.begin_write().unwrap();
+            assert!(client.upsert_account(&login).await.is_err());
+            assert!(editor.hold_account(&login.id, "Busy".into()).is_err());
+            assert_ne!(
+                client.snapshot().await.unwrap().accounts[0].label,
+                login.label
+            );
+        }
+        let held = editor.hold_account(&login.id, "Review".into()).unwrap();
+        let stored = client.upsert_account(&login).await.unwrap();
+        assert_eq!(stored.label, login.label);
+        assert_eq!(stored.readiness, held.readiness);
+        assert_eq!(
+            LocalPoolStore::open(path)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .accounts,
+            [stored]
+        );
+    }
+
+    #[test]
+    fn offline_login_keeps_the_latest_daemon_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/pool.json");
+        let editor = LocalPoolStore::open(path.clone()).unwrap();
+        let first = editor.upsert_account(sample_account("claude:a")).unwrap();
+        let read = || fs::read(&path).unwrap();
+        let fresh: PoolSnapshot = serde_json::from_slice(&read()).unwrap();
+        assert_eq!(fresh.accounts, [first]);
+        assert!(fresh.leases.is_empty());
+
+        // A daemon wrote the pool while the person was signing in.
+        let mut saved: serde_json::Value = serde_json::from_slice(&read()).unwrap();
+        saved["accounts"][0]["active_sessions"] = 1.into();
+        saved["accounts"][0]["future_field"] = true.into();
+        saved["policy"]["allow_cross_provider"] = false.into();
+        saved["policy"]["future_rule"] = 7.into();
+        saved["leases"] = serde_json::json!([{
+            "token":42, "session_id":"session", "host_id":"local", "account_id":"claude:a",
+            "provider":"claude", "tier":"standard", "acquired_at_secs":1, "expires_at_secs":100
+        }]);
+        saved["metadata"] = serde_json::json!({"lease_token_watermark":"75", "other":"value"});
+        saved["future"] = serde_json::json!({"keep":[1,2]});
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let second = editor.upsert_account(sample_account("claude:b")).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&read()).unwrap();
+        for field in ["leases", "metadata", "policy", "future"] {
+            assert_eq!(after[field], saved[field]);
+        }
+        assert_eq!(after["accounts"][0], saved["accounts"][0]);
+        let snapshot: PoolSnapshot = serde_json::from_value(after).unwrap();
+        assert_eq!(snapshot.accounts[1], second);
+        assert_eq!(snapshot.leases[0].token, LeaseToken(42));
+        assert!(editor.renew_lease(LeaseToken(42), 60).is_err());
+        editor
+            .hold_account(&snapshot.accounts[0].id, "pause".into())
+            .unwrap();
+        let held: serde_json::Value = serde_json::from_slice(&read()).unwrap();
+        assert_ne!(
+            held["accounts"][0]["readiness"],
+            saved["accounts"][0]["readiness"]
+        );
+        assert_eq!(held["accounts"][0]["future_field"], true);
+        assert_eq!(held["accounts"][0]["active_sessions"], 1);
+    }
+
+    #[test]
+    fn offline_switch_reads_holds_before_listing_and_again_before_leasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/pool.json");
+        let editor = LocalPoolStore::open(path.clone()).unwrap();
+        editor.upsert_account(sample_account("claude:a")).unwrap();
+        let next = editor.upsert_account(sample_account("claude:b")).unwrap();
+        let session = LocalPoolStore::open(path.clone()).unwrap();
+        let mut request = AcquireLeaseRequest {
+            session_id: SessionId("switch".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let active = session.acquire_lease(request.clone()).unwrap().unwrap();
+        request.exclude_accounts.push(active.account_id.clone());
+
+        let held = editor.hold_account(&next.id, "pause".into()).unwrap();
+        assert!(session.list_accounts().unwrap().contains(&held));
+        editor.upsert_account(next.clone()).unwrap();
+        assert!(session.list_accounts().unwrap().contains(&next));
+        editor.hold_account(&next.id, "pause".into()).unwrap();
+        assert!(session.acquire_lease(request.clone()).unwrap().is_none());
+
+        let backup = fs::read(&path).unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(session.list_accounts().is_err());
+        assert!(session.acquire_lease(request.clone()).is_err());
+        assert!(session.renew_lease(active.token, 60).unwrap());
+        assert!(editor.remove_account(&next.id, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::write(&path, backup).unwrap();
+
+        editor.remove_account(&next.id, false).unwrap();
+        let added = editor.upsert_account(sample_account("claude:c")).unwrap();
+        session.release_lease(active.token).unwrap();
+        let replacement = session.acquire_lease(request).unwrap().unwrap();
+        assert_eq!(replacement.account_id, added.id);
+        assert!(replacement.token > active.token);
+        assert!(
+            !session
+                .list_accounts()
+                .unwrap()
+                .iter()
+                .any(|a| a.id == next.id)
+        );
+    }
+
     #[test]
     fn local_pool_store_persists_and_implements_pool_transport() {
         let dir = tempfile::tempdir().unwrap();
@@ -5192,8 +4191,15 @@ exit 1
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(second.account_id.0, "claude:b");
+            // Sessions use up one login before the next.
+            assert_eq!(second.account_id.0, "claude:a");
             store.release_lease(second.token).unwrap();
+            assert_eq!(store.renew_or_leave(second.token, 60), Ok(Renewal::Lost));
+            assert!(
+                store
+                    .renew_or_leave(LeaseToken(second.token.0 + 1), 60)
+                    .is_err()
+            );
             let conflict = store.remove_account(&lease.account_id, false).unwrap_err();
             assert!(conflict.contains("vapor sessions"));
             assert!(!conflict.contains("--force"));
@@ -5210,313 +4216,6 @@ exit 1
         assert_eq!(accounts.len(), 2);
 
         let _ = fs::remove_file(&path);
-    }
-
-    // spec[verify mission.compat.earlier-apps]
-    #[tokio::test]
-    async fn mission_project_errors_offer_recovery_without_printing_host_text() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
-        let command = "/v1/missions/commands";
-        let reviewed = "/v1/missions/commands?reviewed_cwd=true";
-        let preview = "/v1/routing/preview";
-        let mismatch = r#"{"error":"Select a project and its matching directory on this host."}"#;
-        let changed = r#"{"error":"The Mission project directory changed."}"#;
-        let generic = "The host could not complete the Mission request.";
-        for (path, status, body, hint) in [
-            (command, 400, mismatch, "~/src"),
-            (
-                command,
-                400,
-                r#"{"error":"Choose an absolute project directory."}"#,
-                "absolute",
-            ),
-            (
-                command,
-                400,
-                r#"{"error":"The project directory is unavailable."}"#,
-                "unavailable",
-            ),
-            (
-                command,
-                400,
-                r#"{"error":"Choose a project directory."}"#,
-                "folder",
-            ),
-            (reviewed, 400, mismatch, "project"),
-            (reviewed, 412, changed, "Review the Mission again"),
-            (
-                command,
-                400,
-                r#"{"error":"Choose a project directory. /private/untrusted"}"#,
-                generic,
-            ),
-            (
-                command,
-                400,
-                r#"{"error":{"message":"/private/untrusted"}}"#,
-                generic,
-            ),
-            (command, 400, "untrusted", generic),
-            (command, 412, mismatch, generic),
-            ("/v1/fuel-pools/commands", 400, mismatch, generic),
-            (command, 409, mismatch, "Read its current state"),
-            (preview, 400, mismatch, "--project NAME --cwd PATH"),
-            (
-                preview,
-                400,
-                "Select a project on this host",
-                "--project NAME --cwd PATH",
-            ),
-            (
-                preview,
-                400,
-                r#"{"error":"Choose an absolute project directory."}"#,
-                "absolute",
-            ),
-            (
-                preview,
-                400,
-                r#"{"error":"The project directory is unavailable."}"#,
-                "--cwd",
-            ),
-            (
-                preview,
-                400,
-                "Select a project on this host /private/untrusted",
-                generic,
-            ),
-            (preview, 412, mismatch, generic),
-        ] {
-            let serve = async {
-                let mut stream = accept_tcp_bounded(&listener).await;
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(stream.read_u8().await.unwrap());
-                }
-                let mut payload = [0; 2];
-                stream.read_exact(&mut payload).await.unwrap();
-                let response = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            };
-            let ((), result) = tokio::join!(
-                serve,
-                client.mission_exchange::<bool>("POST", path, Some("studio"), Some(b"{}"))
-            );
-            let failure = result.unwrap_err();
-            assert_eq!(
-                matches!(failure, MissionFailure::Project(_)),
-                hint != generic && status != 409
-            );
-            let error = String::from(failure);
-            assert!(error.contains(hint), "{path} {status}: {error}");
-            assert!(error.ends_with(&format!("(HTTP {status})")));
-            assert!(!error.contains("untrusted"));
-        }
-    }
-
-    #[tokio::test]
-    async fn relay_pool_upgrade_and_revision_conflict_have_distinct_recovery() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/api/relay", listener.local_addr().unwrap());
-        let client = VaporClient::new(&url, None).unwrap();
-        for (code, expected) in [
-            (
-                "HOST_UPDATE_REQUIRED",
-                "Update the selected host to Vapor 0.7.2",
-            ),
-            ("REVISION_CONFLICT", "Read its current state"),
-        ] {
-            let serve = async {
-                let mut stream = accept_tcp_bounded(&listener).await;
-                let mut header = Vec::new();
-                while !header.ends_with(b"\r\n\r\n") {
-                    header.push(stream.read_u8().await.unwrap());
-                }
-                let body = serde_json::json!({"error":{"code":code}}).to_string();
-                let response = format!(
-                    "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            };
-            let ((), result) = tokio::join!(
-                serve,
-                client.mission_request::<bool>(
-                    "GET",
-                    "/v1/fuel-pools/guides",
-                    Some("studio"),
-                    None
-                )
-            );
-            assert!(result.unwrap_err().contains(expected));
-        }
-    }
-
-    #[tokio::test]
-    async fn launch_orders_distinguish_a_legacy_endpoint_from_a_broken_pin() {
-        use tokio::io::AsyncBufReadExt;
-        use vapor_core::mission_routing::MissionRoutingPreferences;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
-        let valid = serde_json::to_string(&MissionRoutingPreferences::default()).unwrap();
-        let responses = [
-            ("404 Not Found", ""),
-            ("200 OK", "null"),
-            ("200 OK", "null"),
-            ("409 Conflict", ""),
-            ("503 Service Unavailable", ""),
-            ("200 OK", "{}"),
-            (
-                "200 OK",
-                r#"{"version":2,"taste":[],"complex":[],"routine":[]}"#,
-            ),
-            ("200 OK", &valid),
-        ];
-        let server = async {
-            for (status, body) in responses {
-                let mut stream = accept_tcp_bounded(&listener).await;
-                let mut first = String::new();
-                tokio::io::BufReader::new(&mut stream)
-                    .read_line(&mut first)
-                    .await
-                    .unwrap();
-                assert_eq!(first, "GET /v1/routing/launch/task%20one HTTP/1.1\r\n");
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
-        };
-        let wrapper = async {
-            assert_eq!(client.launch_orders("task one", true).await.unwrap(), None);
-            assert_eq!(client.launch_orders("task one", false).await.unwrap(), None);
-            for _ in 0..5 {
-                assert!(client.launch_orders("task one", true).await.is_err());
-            }
-            assert_eq!(
-                client.launch_orders("task one", true).await.unwrap(),
-                Some(MissionRoutingPreferences::default())
-            );
-        };
-        tokio::join!(server, wrapper);
-    }
-
-    #[tokio::test]
-    async fn slow_routing_preview_outlasts_an_ordinary_relay_request() {
-        use tokio::io::AsyncBufReadExt;
-
-        for (method, resource, should_complete) in [
-            ("POST", "/v1/routing/preview", true),
-            ("GET", "/v1/routing/preferences", false),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/api/relay", listener.local_addr().unwrap());
-            let client = VaporClient::new(&url, None).unwrap();
-            let call = tokio::spawn(async move {
-                client
-                    .mission_request::<bool>(method, resource, Some("studio"), None)
-                    .await
-            });
-            let mut stream = accept_tcp_bounded(&listener).await;
-            let mut first_line = String::new();
-            tokio::io::BufReader::new(&mut stream)
-                .read_line(&mut first_line)
-                .await
-                .unwrap();
-            assert_eq!(
-                first_line,
-                format!("{method} /api/relay{resource}?host_id=studio HTTP/1.1\r\n")
-            );
-
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(23)).await;
-            tokio::task::yield_now().await;
-            tokio::time::resume();
-            if should_complete {
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
-                    .await
-                    .unwrap();
-            }
-            drop(stream);
-            let result = call.await.unwrap();
-            if should_complete {
-                assert!(result.unwrap());
-            } else {
-                assert!(result.unwrap_err().contains("timed out"));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_launch_or_form_reply_is_bounded_before_decoding_http() {
-        let ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
-        for (method, path) in [
-            ("POST", "/v2/dispatch"),
-            ("GET", "/v2/meta"),
-            ("GET", "/v2/missions"),
-            ("GET", "/v2/missions?host_id=local"),
-            ("GET", "/v2/missions/kept?host_id=local&after=m_one"),
-            ("GET", "/v2/missions/root/requests/keep"),
-            ("GET", "/v2/missions/m_one/requests/work"),
-            ("POST", "/v2/missions"),
-            ("POST", "/v2/missions?host_id=local"),
-            ("POST", "/v2/missions/keep"),
-            ("POST", "/v2/missions/m_one/prompt"),
-            ("POST", "/v2/missions/m_one/commands"),
-            ("POST", "/v2/session-approval/sync"),
-            ("POST", "/v2/session-input/receive"),
-            ("POST", "/v2/paired-session-input/approve"),
-            ("POST", "/v2/session-views/create-paired"),
-            ("POST", "/v2/session-approval/launch-choice"),
-            ("POST", "/v2/selection-effects/confirm"),
-            ("POST", "/v2/field/fuel-marks/prepare"),
-            ("GET", "/v2/files/preview/visit"),
-            ("GET", "/v2/notifications?mailbox_for=mac&limit=32"),
-            ("GET", "/v2/notifications/ntf_one"),
-            ("POST", "/v2/notifications/ntf_one/answer"),
-            ("POST", "/v2/paired-notifications/prepare"),
-            ("POST", "/v2/paired-notifications/grants"),
-        ] {
-            let request = build_http_request(&ep, method, path, None, None, None);
-            let (stream, mut server) = tokio::io::duplex(64 * 1024);
-            let expected = request.clone();
-            let task = tokio::spawn(async move {
-                let mut buf = vec![0; expected.len()];
-                server.read_exact(&mut buf).await.unwrap();
-                assert_eq!(buf, expected);
-                server
-                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-                let block = [b'x'; 64 * 1024];
-                for _ in 0..66 {
-                    if server.write_all(&block).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let wait = Duration::from_secs(5);
-            let reply = tokio::time::timeout(wait, exchange_http_async(stream, &request))
-                .await
-                .expect("bounded duplex reply");
-            assert!(
-                reply.is_err_and(|error| error.contains("response exceeded")),
-                "{path}"
-            );
-            tokio::time::timeout(wait, task)
-                .await
-                .expect("bounded mock server join")
-                .unwrap();
-        }
     }
 
     #[tokio::test]
@@ -5651,8 +4350,6 @@ exit 1
         assert_eq!(claim.provider, ProviderKind::Codex);
         assert_eq!(claim.reason.as_deref(), Some("vapord daemon not reachable"));
 
-        assert!(standalone.list_plugins().await.unwrap().is_empty());
-        assert!(standalone.test_plugin("tokscale").await.is_err());
         standalone
             .emit_event(&PoolEvent::LimitHit {
                 session_id: SessionId("s1".into()),
@@ -5675,7 +4372,6 @@ exit 1
             offline_claim.reason.as_deref(),
             Some("vapord daemon not reachable")
         );
-        assert!(offline.list_plugins().await.unwrap().is_empty());
         offline
             .emit_event(&PoolEvent::LimitHit {
                 session_id: SessionId("s1".into()),
@@ -5707,10 +4403,10 @@ exit 1
             Err(e) => panic!("probe connect failed: {e}"),
         }
 
-        // Sixteen v1 requests, and the GET /v2/meta a lifecycle report asks first: this
+        // The v1 requests below, and the GET /v2/meta a lifecycle report asks first: this
         // daemon answers 404, so the report goes through v1 as it does on an older one.
         let server = tokio::spawn(async move {
-            for _ in 0..18 {
+            for _ in 0..15 {
                 let mut sock = accept_tcp_bounded(&listener).await;
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -5758,18 +4454,6 @@ exit 1
                         revoked_leases: 1,
                     };
                     ("200 OK", serde_json::to_string(&resp).unwrap())
-                } else if first_line.starts_with("POST /v1/accounts/codex:a/claim-reset?by=person ")
-                {
-                    let resp = ClaimResetResponse {
-                        account_id: AccountId("codex:a".into()),
-                        provider: ProviderKind::Codex,
-                        status: ClaimResetStatus::Restored,
-                        reason: None,
-                        reason_code: None,
-                        claim_url: None,
-                        source: "person".into(),
-                    };
-                    ("200 OK", serde_json::to_string(&resp).unwrap())
                 } else if first_line.starts_with("POST /v1/accounts/codex:a/claim-reset ") {
                     let resp = ClaimResetResponse {
                         account_id: AccountId("codex:a".into()),
@@ -5804,22 +4488,6 @@ exit 1
                     ("204 No Content", String::new())
                 } else if first_line.starts_with("POST /v1/handoffs ") {
                     ("201 Created", String::new())
-                } else if first_line.starts_with("GET /v1/plugins ") {
-                    let plugins = vec![PluginInfo {
-                        name: "tokscale".into(),
-                        mode: "hook".into(),
-                        events: vec!["session_ended".into()],
-                        capabilities: vec![],
-                        command: vec!["tokscale".into(), "sync".into()],
-                        manifest_path: "/tmp/plugins/tokscale/plugin.toml".into(),
-                        enabled: true,
-                        builtin: false,
-                        last_error: None,
-                        last_run_secs: None,
-                    }];
-                    ("200 OK", serde_json::to_string(&plugins).unwrap())
-                } else if first_line.starts_with("POST /v1/plugins/tokscale/test ") {
-                    ("200 OK", r#"{"output":"synced 42 tokens"}"#.to_string())
                 } else if first_line.starts_with("POST /v1/events/emit ") {
                     ("202 Accepted", String::new())
                 } else {
@@ -5833,7 +4501,10 @@ exit 1
             }
         });
 
-        let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
+        let client = VaporClient {
+            bearer_token: Some("person".into()),
+            ..VaporClient::new(&format!("http://{addr}"), None).unwrap()
+        };
         assert!(client.health().await.unwrap());
         let snap = client.snapshot().await.unwrap();
         assert_eq!(snap.accounts.len(), 1);
@@ -5882,19 +4553,6 @@ exit 1
             .unwrap();
         assert_eq!(claim.status, ClaimResetStatus::Restored);
         assert_eq!(claim.source, "native:codex");
-        // A person's command says so; a session's claim carries nothing.
-        let by_person = client
-            .claim_reset_asked_from(&AccountId("codex:a".into()), None)
-            .await
-            .unwrap();
-        assert_eq!(by_person.source, "person");
-
-        let plugins = client.list_plugins().await.unwrap();
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].name, "tokscale");
-
-        let test_out = client.test_plugin("tokscale").await.unwrap();
-        assert_eq!(test_out, "synced 42 tokens");
 
         client
             .emit_event(&PoolEvent::SessionStarted {
@@ -5912,7 +4570,7 @@ exit 1
         assert_eq!(imported.skipped, vec![AccountId("codex:existing".into())]);
 
         let held = client
-            .hold_account(&AccountId("claude:a".into()), Some("maintenance"))
+            .hold_account_until(&AccountId("claude:a".into()), Some("maintenance"), None)
             .await
             .unwrap();
         assert_eq!(
@@ -5935,6 +4593,26 @@ exit 1
         assert!(removed.removed);
         assert_eq!(removed.revoked_leases, 1);
 
+        join_bounded(server).await;
+    }
+
+    #[tokio::test]
+    async fn a_search_on_a_daemon_without_the_route_says_what_to_run() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let client = VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let server = tokio::spawn(async move {
+            let mut sock = accept_tcp_bounded(&listener).await;
+            let _ = sock.read(&mut [0; 4096]).await.unwrap();
+            let missing =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(missing.as_bytes()).await.unwrap();
+        });
+        let error = client.unwrap().search("login", None).await.unwrap_err();
+        assert!(error.contains("Run `vapor daemon restart`."), "{error}");
         join_bounded(server).await;
     }
 
@@ -6003,34 +4681,43 @@ exit 1
         });
 
         let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
-        let message = client.session_inbox("wrap-1").await.unwrap().unwrap();
+        let claim = |client: &VaporClient| {
+            let client = client.clone();
+            async move {
+                client
+                    .session_inbox_with_readiness(
+                        "wrap-1",
+                        vapor_proto::SessionDeliveryState::ActivelyWorking,
+                        true,
+                    )
+                    .await
+            }
+        };
+        let message = claim(&client).await.unwrap().unwrap();
         assert_eq!(message.id, "landing/7/failed/abc/1");
         assert_eq!(message.text, "Check lint failed.");
-        assert_eq!(client.session_inbox("wrap-1").await.unwrap(), None);
+        assert_eq!(claim(&client).await.unwrap(), None);
         client
             .settle_inbox("wrap-1", &message.id, vapor_proto::InboxSettle::SENT)
             .await
             .unwrap();
-        assert!(client.session_inbox("wrap-1").await.is_err());
+        assert!(claim(&client).await.is_err());
         assert!(
             client
                 .settle_inbox("wrap-1", "gone", vapor_proto::InboxSettle::SENT)
                 .await
                 .is_err()
         );
-        let next = || {
-            client.session_inbox_with_readiness(
-                "wrap-1",
-                vapor_proto::SessionDeliveryState::ActivelyWorking,
-                true,
-            )
-        };
+        let next = || claim(&client);
         let legacy = next().await.unwrap().unwrap();
         assert!(legacy.expires_at_secs.is_some());
         assert_eq!(next().await.unwrap().unwrap().expires_at_secs, Some(7));
 
         let seen = join_bounded(server).await;
-        assert_eq!(seen[0].0, "GET /v1/sessions/wrap-1/inbox HTTP/1.1");
+        assert_eq!(
+            seen[0].0,
+            "GET /v1/sessions/wrap-1/inbox?readiness=actively_working&supports_btw=true HTTP/1.1"
+        );
         assert_eq!(
             seen[2],
             (
@@ -6041,7 +4728,7 @@ exit 1
 
         // No daemon on this machine: there is no inbox to ask, and that is not an error.
         let standalone = VaporClient::standalone(LocalPoolStore::in_memory());
-        assert_eq!(standalone.session_inbox("wrap-1").await.unwrap(), None);
+        assert_eq!(claim(&standalone).await.unwrap(), None);
         standalone
             .settle_inbox("wrap-1", "m", "sent")
             .await
@@ -6049,7 +4736,6 @@ exit 1
         standalone.reset_session_inbox("wrap-1").await.unwrap();
     }
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn reset_session_inbox_distinguishes_an_older_host_from_a_cleared_queue() {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -6189,61 +4875,5 @@ exit 1
 
         join_bounded(server).await;
         let _ = fs::remove_file(&sock_path);
-    }
-}
-
-#[cfg(test)]
-mod native_page_link_tests {
-    use super::*;
-
-    #[test]
-    fn host_visuals_send_one_encoded_host_or_an_unqualified_legacy_request() {
-        assert_eq!(session_slots_path(None), "/v1/ui/session-slots");
-        assert_eq!(
-            session_slots_path(Some("studio&host_id=laptop")),
-            "/v1/ui/session-slots?host_id=studio%26host_id%3Dlaptop"
-        );
-    }
-
-    #[test]
-    fn native_link_encodes_descriptor_and_requires_verified_local_or_remote_host() {
-        let remote = VaporClient::new("https://relay.example.invalid/api/relay", None).unwrap();
-        let local = VaporClient::new("http://127.0.0.1:7845", None).unwrap();
-        let page = vapor_proto::WorkspacePage {
-            id: "report".into(),
-            title: "Reports".into(),
-            plugin_id: "@sample/with&field".into(),
-        };
-        assert!(remote.native_page_link(&page, Some("host-a")).is_none());
-        let remote = remote.with_bearer_token(Some("test-device".into()));
-        let plaintext = VaporClient::new("http://relay.example.invalid/api/relay", None)
-            .unwrap()
-            .with_bearer_token(Some("test-device".into()));
-        assert!(plaintext.native_page_link(&page, Some("host-a")).is_none());
-        assert!(remote.native_page_link(&page, None).is_none());
-        assert_eq!(
-            remote.native_page_link(&page, Some("host-2.a")).as_deref(),
-            Some(
-                "vapor://workspace/page?id=report&plugin_id=%40sample%2Fwith%26field&host_id=host-2.a"
-            )
-        );
-        assert_eq!(
-            local.native_page_link(&page, None).is_some(),
-            cfg!(target_os = "macos")
-        );
-        assert_eq!(
-            local.native_page_link(&page, Some("local-id")).as_deref(),
-            Some(
-                "vapor://workspace/page?id=report&plugin_id=%40sample%2Fwith%26field&host_id=local-id"
-            )
-        );
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                local.native_page_link(&page, None).as_deref(),
-                Some("vapor://workspace/page?id=report&plugin_id=%40sample%2Fwith%26field")
-            );
-        }
-        assert!(remote.native_page_link(&page, Some("host&other")).is_none());
-        assert!(local.native_page_link(&page, Some("\u{1b}")).is_none());
     }
 }

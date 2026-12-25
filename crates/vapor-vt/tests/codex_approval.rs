@@ -32,7 +32,6 @@ fn read(text: &str, cols: usize) -> Option<ApprovalRequest> {
     read_approval_request(Codex, &screen)
 }
 
-// spec[verify approval-request.reread]
 #[test]
 fn a_verdict_belongs_to_one_thread_and_environment() {
     let first = read(MENU, 96).unwrap();
@@ -57,7 +56,6 @@ fn a_verdict_belongs_to_one_thread_and_environment() {
     assert_eq!(second.next_step(), FolderStep::MoveUp);
 }
 
-// spec[verify approval-request.reread]
 #[test]
 fn terminal_input_keeps_the_destination_distinct_from_a_command() {
     for threaded in [false, true] {
@@ -111,7 +109,6 @@ fn narrow(menu: &str) -> String {
     .replace("cancel or o", "cancel or\r\n  o")
 }
 
-// spec[verify approval-request.detected]
 #[test]
 fn a_narrow_menu_needs_the_whole_refusal_and_key_hint() {
     let full = narrow(MENU);
@@ -215,7 +212,6 @@ fn wrapped(parts: &[String], cols: usize) -> ApprovalRequest {
     read_approval_request_lines(Codex, &rows, cols).unwrap()
 }
 
-// spec[verify approval-request.floor]
 #[test]
 fn a_wrap_budget_never_returns_partial_or_truncated_alternatives() {
     // Ten doubtful joins, at most 1,024 bytes each including all ten spaces.
@@ -246,7 +242,6 @@ fn a_space_between_rows_cannot_hide_the_final_character() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(40))]
 
-    // spec[verify approval-request.detected]
     #[test]
     fn every_possible_join_is_preserved(
         breaks in 1..=10usize, position in 0..=10usize,

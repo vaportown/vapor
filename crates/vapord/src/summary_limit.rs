@@ -58,7 +58,6 @@ fn waiting(
 }
 
 impl Job<'_> {
-    // spec[impl summary.turn.automatic]
     pub(super) async fn note_estimate_limit(
         &self,
         next_id: &str,
@@ -66,9 +65,7 @@ impl Job<'_> {
         generation: u64,
         previous: u64,
     ) -> Result<Publication, &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
+        let approval = self.approval.clone();
         let sid = &self.grant.session_id;
         let request = json!({
             "session_id": sid, "exchange_id": next_id,
@@ -95,10 +92,9 @@ impl Job<'_> {
             finalized: None,
         };
         self.verify_context(&record, generation, previous).await?;
-        if !automatic::current(self.state, approval).await {
+        if !automatic::current(self.state, &approval).await {
             return Err("withdrawn");
         }
-        let approval = approval.clone();
         let grant = self.grant.clone();
         let store = self.db.clone();
         let host = self.host.clone();
@@ -110,8 +106,7 @@ impl Job<'_> {
                     (generation, previous),
                     DaemonState::now_secs(),
                     || db.commit_digest(&host, &record, generation, previous, text),
-                )
-                .map_err(vapor_search::SearchError::Store)?
+                )?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })
         .await?;
@@ -128,7 +123,6 @@ impl Job<'_> {
 mod tests {
     use super::*;
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn only_a_verified_terminal_successor_after_consent_can_advance_the_lane() {
         let previous = DigestSource {
@@ -191,7 +185,6 @@ mod tests {
         ));
     }
 
-    // spec[verify summary.turn.automatic] spec[verify summary.chapter.context]
     #[test]
     fn status_unlocks_the_next_digest_without_becoming_its_context() {
         const HOST: &str = "local";
@@ -245,7 +238,6 @@ mod tests {
         assert_eq!(lane[0].short_turn, ABOVE_LIMIT);
     }
 
-    // spec[verify summary.chapter.context]
     #[test]
     fn status_is_not_chapter_content_and_the_original_remains_available() {
         let latest = "The previous turn published the changes.";
@@ -273,9 +265,5 @@ mod tests {
         assert!(ABOVE_LIMIT.starts_with("Summary unavailable."));
         assert!(vapor_proto::chapters::has_original(ABOVE_LIMIT));
         assert!(!ABOVE_LIMIT.contains("Excerpt"));
-        let result = "original response ".repeat(20);
-        for status in [ABOVE_LIMIT, NO_CHAPTER] {
-            assert!(vapor_proto::missions::usable_summary(status, &result).is_none());
-        }
     }
 }

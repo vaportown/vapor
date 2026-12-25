@@ -4,4 +4,4 @@ Vapor started this session.
 - Keep sessions running during harness cleanup unless the person names which to stop.
 - After pushing a pull request, run `vapor land --no-merge` and follow what it prints. Drop `--no-merge` only when the person or project asks for a merge.
 - `vapor ask "<question>"` asks the person.
-- `vapor guide` covers trails, fuel, search, Missions, and Vapor Browser.
+- `vapor guide` covers messages between sessions, landing, missions, and usage.

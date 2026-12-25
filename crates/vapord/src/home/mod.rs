@@ -1,0 +1,183 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The daemon's half of Vapor's one screen. `vapor_proto::home` says what travels.
+//!
+//! Each file here reads one part of the screen and carries out that part's requests. When a
+//! part's data changes, its code calls [`touch`]. The feed then reads every part again and
+//! sends what differs, so no part needs to work out its own changes.
+//!
+//! Only `recent` and `live` differ. Nobody tells the daemon when a client writes into its own
+//! record, so each feed looks for itself, and only at the sessions in view.
+
+pub(crate) mod actions;
+mod feed;
+mod live;
+pub(crate) mod missions;
+pub(crate) mod models;
+pub(crate) mod needs;
+mod recent;
+pub(crate) mod sessions;
+pub(crate) mod usage;
+pub(crate) mod used;
+
+pub(crate) use live::sight;
+
+use crate::events_v2::Guard;
+use crate::state::DaemonState;
+use axum::{
+    Extension, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use std::sync::Arc;
+use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Target};
+
+/// Wakes every open feed, and knows what each screen has in view.
+#[derive(Debug, Default)]
+pub(crate) struct Signal {
+    wake: tokio::sync::watch::Sender<u64>,
+    looks: recent::Looks,
+    sights: live::Sights,
+}
+
+impl Signal {
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
+    }
+}
+
+/// Something on the screen may have changed. It costs nothing while no screen is open.
+pub(crate) fn touch(state: &DaemonState) {
+    state.home_signal().wake.send_modify(|n| *n += 1);
+}
+
+/// Reads every part. The feed sets the version.
+pub(crate) fn read(state: &DaemonState) -> Home {
+    let needs = needs::read(state);
+    let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
+    let missions = missions::read(state, &sessions, &needs);
+    let usage = usage::read(state);
+    let (models, choices) = models::board(state);
+    Home {
+        version: 0,
+        rex: crate::rex_link::status(state),
+        groups,
+        sessions,
+        chapters,
+        closed,
+        recently_closed,
+        settings: crate::settings::read(state),
+        needs,
+        missions,
+        usage,
+        choices,
+        models,
+        recent: Vec::new(),
+        live: Vec::new(),
+    }
+}
+
+/// Merge these behind `events_v2::guarded_read`, on the local listener only.
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new().route(wire::FEED, get(feed::open)).route(
+        wire::ACT,
+        // A prompt may hold a pasted file.
+        post(act).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+    )
+}
+
+async fn act(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
+    headers: HeaderMap,
+    Json(request): Json<HomeRequest>,
+) -> Response {
+    // A session must never answer its own question or start work as the person.
+    let peer = peer.map(|p| p.0.0);
+    if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
+        return refused;
+    }
+    if let HomeRequest::Look { sessions, rows } = &request {
+        // The words go only to the screen that asks.
+        let screen = peer.map(|peer| peer.named_by(&headers));
+        let view = recent::View {
+            tiles: sessions.clone(),
+            rows: rows.clone(),
+            count: 0,
+        };
+        let looks = &state.home_signal().looks;
+        looks.update(screen, view, headers.get("x-vapor-look"));
+    }
+    Json(carry_out(&state, request).await).into_response()
+}
+
+pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
+    let result = match request {
+        HomeRequest::Start {
+            key,
+            prompt,
+            choice,
+            from,
+            instead_of,
+        } => match choice.target {
+            Target::Model(family) => {
+                actions::start(state, key, prompt, (family, choice), from, instead_of).await
+            }
+            Target::Mission => missions::start(state, key, prompt, choice.folder).await,
+        },
+        HomeRequest::Open { session, from } => match missions::chat(state, session).await {
+            Ok(session) => actions::open(state, session, from).await,
+            Err(no) => Err(no),
+        },
+        HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
+        HomeRequest::Later { need } => needs::later(state, need).await,
+        HomeRequest::SetDefault { choice } => models::set_default(state, choice).await,
+        HomeRequest::Mission { id, act } => missions::act(state, id, act).await,
+        HomeRequest::Login { id, act } => usage::act(state, id, act).await,
+        HomeRequest::AddLogin { client } => usage::add(state, client).await,
+        HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
+        HomeRequest::Set {
+            to,
+            quality,
+            confirm,
+        } => crate::settings::set_choices(state, to, quality, confirm).await,
+        // [`act`] knows which screen asks, so it has done this.
+        HomeRequest::Look { .. } => Ok(HomeReply::Done),
+        HomeRequest::Show {
+            from,
+            folder,
+            front,
+        } => {
+            // First, so that the prompt has the folder when the person arrives.
+            if let Some(folder) = folder {
+                models::typed_in(state, folder);
+            }
+            crate::rex_link::show(state, from, front).await
+        }
+        HomeRequest::Run {
+            client,
+            args,
+            folder,
+        } => crate::rex_link::run(state, client, args, folder).await,
+    };
+    result.unwrap_or_else(|no| HomeReply::Refused {
+        why: no.0,
+        say: no.1,
+    })
+}
+
+/// Why nothing happened, and the words to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct No(pub(crate) Refusal, pub(crate) String);
+
+impl No {
+    pub(crate) fn new(why: Refusal, say: impl Into<String>) -> Self {
+        Self(why, say.into())
+    }
+}
+
+pub(crate) type Reply = Result<HomeReply, No>;

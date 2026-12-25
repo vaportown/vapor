@@ -15,7 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 vapor-test-support = { workspace = true }
 proptest = { workspace = true }
+tempfile = "3"

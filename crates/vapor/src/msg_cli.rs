@@ -4,7 +4,6 @@
 //! `vapor msg`: session-to-session messaging with `/btw` side-chat and replies.
 
 use crate::VaporClient;
-use std::env;
 use vapor_proto::{MessageDeliveryMode, ReplySessionMessageRequest, SendSessionMessageRequest};
 
 const HELP: &str = "Ask another Vapor session on this host a question or send a reply.
@@ -20,7 +19,8 @@ Delivery modes
 Side questions and urgent messages expire after two minutes. Use --mode main for work
 that can wait longer. A queue receipt confirms only that the host accepted the message.
 
-When run inside a Vapor session, --from defaults to VAPOR_SESSION_ID (or VAPOR_TASK_ID).
+Vapor identifies the sending session by its key. --from can name only that session.
+Outside a session, you send as the person and have no session to receive replies.
 Pass --expect-reply to include a correlation ID so the recipient can answer with
 `vapor msg reply <correlation-id> <answer>`.";
 
@@ -187,17 +187,6 @@ fn parse_reply(args: &[String]) -> Result<Plan, String> {
     })
 }
 
-fn current_session_id() -> Option<String> {
-    env::var("VAPOR_SESSION_ID")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            env::var("VAPOR_TASK_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-}
-
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
         Plan::Help => {
@@ -216,7 +205,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             let req = SendSessionMessageRequest {
                 text,
                 delivery_mode: mode,
-                from_session: from_session.or_else(current_session_id),
+                from_session,
                 expects_reply,
                 correlation_id: None,
             };
@@ -247,7 +236,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             let client = VaporClient::from_env()?;
             let req = ReplySessionMessageRequest {
                 text,
-                from_session: from_session.or_else(current_session_id),
+                from_session,
                 delivery_mode: mode,
             };
             let resp = client.reply_session_message(&correlation_id, &req).await?;

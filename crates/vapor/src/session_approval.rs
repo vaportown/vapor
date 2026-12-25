@@ -19,8 +19,23 @@ pub(crate) enum ReviewRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub enabled: bool,
+    /// A missing reply disables writes but leaves new menus eligible for review.
+    pub known: bool,
     // May change even if the master switch was turned off and on between two frames.
     pub revision: u64,
+}
+
+impl Policy {
+    pub(crate) fn setting(self) -> Option<bool> {
+        self.known.then_some(self.enabled)
+    }
+
+    /// Whether the person changed the setting after `earlier`. They can turn it off and on
+    /// again between two looks. A service that is away for a moment is no choice of theirs.
+    pub(crate) fn changed_by_person(self, earlier: Self) -> bool {
+        let twice = self.revision > earlier.revision.saturating_add(1);
+        self.known && (!self.enabled || earlier.enabled || twice)
+    }
 }
 
 #[derive(Clone)]
@@ -29,6 +44,8 @@ pub struct SessionApproval {
     /// The registration confirmed by a service predating Rex recovery.
     pub(crate) earlier_terminal: Arc<OnceLock<vapor_proto::session_approval::Subject>>,
     pub(crate) audit: Option<crate::launch_choice::Audit>,
+    /// The person's answers to permission menus, from outside the terminal.
+    pub(crate) answers: crate::approvals::answers::Answers,
     // Hook support belongs to one connection. The person's setting is separate.
     generation: Arc<AtomicU64>,
     hook: watch::Sender<(u64, ReviewRoute)>,
@@ -39,21 +56,23 @@ impl SessionApproval {
     /// The previous behavior of a standalone wrapper without a local control channel.
     #[must_use]
     pub fn new(enabled: bool) -> Self {
-        Self::with_route(enabled, ReviewRoute::Native, Arc::default())
+        Self::with_route(Some(enabled), ReviewRoute::Native, Arc::default())
     }
 
     pub(crate) fn unavailable(enabled: bool) -> Self {
-        Self::with_route(enabled, ReviewRoute::Person, Arc::default())
+        Self::with_route(Some(enabled), ReviewRoute::Person, Arc::default())
     }
 
-    fn with_route(enabled: bool, route: ReviewRoute, generation: Arc<AtomicU64>) -> Self {
+    fn with_route(enabled: Option<bool>, route: ReviewRoute, generation: Arc<AtomicU64>) -> Self {
         Self {
             policy: Arc::new(RwLock::new(Policy {
-                enabled,
+                enabled: enabled.unwrap_or(false),
+                known: enabled.is_some(),
                 revision: 0,
             })),
             earlier_terminal: Arc::default(),
             audit: None,
+            answers: Default::default(),
             hook: watch::Sender::new((0, route)),
             generation,
             instance: None,
@@ -63,7 +82,7 @@ impl SessionApproval {
     pub(crate) fn watched(instance: &str, generation: Arc<AtomicU64>) -> Self {
         Self {
             instance: Some(Arc::from(instance)),
-            ..Self::with_route(false, ReviewRoute::Terminal, generation)
+            ..Self::with_route(None, ReviewRoute::Terminal, generation)
         }
     }
 
@@ -96,12 +115,25 @@ impl SessionApproval {
     /// Set by the single ordered host reader. Older results are discarded by that reader.
     /// Setting the same state twice cannot reopen a retired decision.
     pub fn set_enabled(&self, enabled: bool) {
+        self.update(Some(enabled));
+    }
+
+    pub(crate) fn disconnected(&self) {
+        self.update(None);
+    }
+
+    fn update(&self, setting: Option<bool>) {
         let mut policy = self
             .policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if policy.enabled != enabled {
-            policy.enabled = enabled;
+        // A disconnect cannot undo a person's Off choice.
+        if setting.is_none() && !policy.enabled {
+            return;
+        }
+        if policy.setting() != setting {
+            policy.known = setting.is_some();
+            policy.enabled = setting.unwrap_or(false);
             policy.revision = policy.revision.saturating_add(1);
         }
     }
@@ -202,11 +234,9 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         Command::Set(change) => serde_json::to_value(change),
     }
     .map_err(|_| "Invalid Vapor Approve request")?;
-    let reply = crate::sessions_view::person_view_request(
-        &format!("/v2/session-approval/{operation}"),
-        &body,
-    )
-    .await?;
+    let reply =
+        crate::shared::person_view_request(&format!("/v2/session-approval/{operation}"), &body)
+            .await?;
     if reply.len() > 4096 {
         return Err("Invalid Vapor Approve response".into());
     }
@@ -234,15 +264,7 @@ check status. An unknown outcome may mean the client received the turn.
 
 Steering requires a local Codex app server on macOS or Linux. In /statusline, choose
 Model with reasoning and Session ID in that order. Keep the full ID visible below
-the working prompt. In the Vapor terminal, F7 check refreshes availability without
-sending. Press F7 when you see F7 steer to correct the running turn. Enter queues.
-
-A local person can manage an explicitly shared live row with
-vapor sessions input view create-paired|prepare|admit|forget|revoke --stdin
-On hosts with paired-session-input-v1, review a separate five-minute grant with
-vapor sessions input paired selection|prepare|approve|revoke --stdin
-Revoking input leaves read access in place. Forget removes one row. Revoking
-the view removes every shared row in that view. Check selection after a lost reply.";
+the working prompt.";
 
 fn checked_input(operation: &str, body: &[u8], reply: &[u8]) -> Result<String, String> {
     use vapor_proto::{selection_effects::request_id, session_approval::Subject, session_input::*};
@@ -292,15 +314,12 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
         println!("{INPUT_HELP}");
         return Ok(0);
     }
-    let (scope, operation) = match args {
+    let operation = match args {
         [op, flag]
             if flag == "--stdin"
                 && matches!(op.as_str(), "read" | "send" | "status" | "cancel") =>
         {
-            ("session-input", op)
-        }
-        [group, op, flag] if flag == "--stdin" => {
-            (management_scope(group, op).ok_or(INPUT_HELP)?, op)
+            op
         }
         _ => return Err(INPUT_HELP.into()),
     };
@@ -313,54 +332,10 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
     if body.len() > 4096 {
         return Err("The session request exceeds 4096 bytes".into());
     }
-    let reply =
-        crate::sessions_view::person_view_bytes(&format!("/v2/{scope}/{operation}"), &body).await?;
-    if scope == "session-input" {
-        println!("{}", checked_input(operation, &body, &reply)?);
-    } else {
-        if reply.len() > 512 * 1024
-            || !serde_json::from_slice::<serde_json::Value>(&reply).is_ok_and(|v| v.is_object())
-        {
-            return Err("Invalid host access response".into());
-        }
-        // Keep the original JSON so typed clients still detect duplicate fields.
-        println!(
-            "{}",
-            std::str::from_utf8(&reply).map_err(|_| "Invalid access response")?
-        );
-    }
+    let path = format!("/v2/session-input/{operation}");
+    let reply = crate::shared::person_view_bytes(&path, &body).await?;
+    println!("{}", checked_input(operation, &body, &reply)?);
     Ok(0)
-}
-
-// Bind both path segments here. The bridge never accepts a caller-provided
-// path, arbitrary RPC, delivery operation or a remote endpoint.
-fn management_scope(group: &str, op: &str) -> Option<&'static str> {
-    match (group, op) {
-        ("paired", "selection" | "prepare" | "approve" | "revoke") => Some("paired-session-input"),
-        ("view", "create-paired" | "prepare" | "admit" | "forget" | "revoke") => {
-            Some("session-views")
-        }
-        _ => None,
-    }
-}
-
-#[test]
-fn paired_grants_and_read_management_have_closed_command_lists() {
-    assert_eq!(
-        management_scope("paired", "selection"),
-        Some("paired-session-input")
-    );
-    assert_eq!(management_scope("view", "forget"), Some("session-views"));
-    for (group, op) in [
-        ("paired", "admit"),
-        ("view", "approve"),
-        ("paired", "send"),
-        ("paired", "approve/../receive"),
-        ("view", "create"),
-        ("input", "read"),
-    ] {
-        assert_eq!(management_scope(group, op), None);
-    }
 }
 
 #[cfg(test)]
@@ -432,6 +407,49 @@ mod tests {
         );
         let duplicate=br#"{"host_id":"desk","host_id":"desk","task_id":"t","created_at_secs":1,"session_id":"s"}"#;
         assert!(Command::parse("read", duplicate).is_err());
+    }
+
+    #[test]
+    fn a_lost_connection_retires_keys_without_forgetting_an_explicit_off() {
+        let gate = SessionApproval::watched("wrapper", Arc::default());
+        assert_eq!(gate.current().setting(), None);
+        gate.set_enabled(true);
+        let enabled = gate.current();
+        gate.disconnected();
+        assert_eq!(gate.current().setting(), None);
+        assert!(gate.if_current(enabled, || ()).is_none());
+        gate.set_enabled(true);
+        assert!(gate.if_current(enabled, || ()).is_none());
+        gate.set_enabled(false);
+        gate.disconnected();
+        assert_eq!(gate.current().setting(), Some(false));
+    }
+
+    #[test]
+    fn only_the_persons_own_change_leaves_a_question_to_them() {
+        let gate = SessionApproval::new(true);
+        let first = gate.current();
+        gate.disconnected();
+        let away = gate.current();
+        assert!(!away.changed_by_person(first));
+        gate.set_enabled(true);
+        let back = gate.current();
+        assert!(!back.changed_by_person(away));
+
+        // Off, seen at once, and off and on again between two looks.
+        gate.set_enabled(false);
+        let off = gate.current();
+        assert!(off.changed_by_person(back));
+        gate.set_enabled(true);
+        let on = gate.current();
+        assert!(on.changed_by_person(back));
+        assert!(!on.changed_by_person(off));
+
+        // Off while the service was away.
+        gate.disconnected();
+        let away = gate.current();
+        gate.set_enabled(false);
+        assert!(gate.current().changed_by_person(away));
     }
 
     #[test]

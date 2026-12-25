@@ -17,7 +17,8 @@ pub(super) async fn record(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let Ok(Writer::Wrapper { session }) = guard.authenticated_writer(&headers) else {
+    let peer = peer.map(|p| p.0.0);
+    let Ok(Writer::Wrapper { session }) = guard.authenticated_writer(&headers, peer) else {
         return Error::FORBIDDEN;
     };
     let Ok(receipt) = serde_json::from_slice::<LaunchChoiceReceipt>(&body) else {
@@ -30,13 +31,20 @@ pub(super) async fn record(
         return Error::FORBIDDEN;
     }
     crate::blocking::run(move || {
-        observe_current(&state, peer.map(|p| p.0.0), &receipt, || {
-            matches!(guard.authenticated_writer(&headers), Ok(Writer::Wrapper {session: s}) if s == session)
+        observe_current(&state, peer, &receipt, || {
+            still_its_token(&guard, &headers, &session)
         })
     })
     .await
     .unwrap_or(Err(Error::SERVICE_UNAVAILABLE))
     .unwrap_or_else(|status| status)
+}
+
+/// Whether the request's token is still the wrapper's own. This runs while the table of the
+/// sessions is locked for reading, and must not lock it again: a change that waits between the
+/// two would stop both, and then everybody else.
+fn still_its_token(guard: &Guard, headers: &HeaderMap, session: &str) -> bool {
+    matches!(guard.token_writer(headers), Ok(Writer::Wrapper { session: s }) if s == session)
 }
 
 fn observe_current(
@@ -142,7 +150,7 @@ fn append(
         event,
         &state.host_id().0,
         Origin::INTERNAL,
-        crate::triggers_v2::now(),
+        crate::events_v2::now(),
     )
     .map_err(|_| Error::BAD_REQUEST)?;
     record.id = event_id(receipt.phase);
@@ -166,17 +174,17 @@ mod tests {
         use vapor_proto::{
             AccountId, AdoptSessionRequest, AttachTaskRequest, ProviderKind, SessionId,
         };
-        let first_pid = std::process::id();
-        if vapor_os::peer::process_birth(first_pid).is_none() {
+        let pid = std::process::id();
+        if vapor_os::peer::process_birth(pid).is_none() {
             return;
         }
         // stdin is a private pipe. The child exits on EOF, including test unwinding.
-        let mut other = Command::new("cat")
+        let mut first = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = other.id();
+        let first_pid = first.id();
         let session = SessionId("fixture-wrapper".into());
         let account = AccountId("fixture-harness".into());
         let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);
@@ -221,6 +229,8 @@ mod tests {
         state.approval_controls().0.lock().unwrap().clear();
         synchronize(&state, Some(Peer::Process(first_pid)), &request, true).unwrap();
         assert_eq!(emit(first_pid, Phase::InputWritten), Ok(Error::NO_CONTENT));
+        drop(first.stdin.take());
+        assert!(first.wait().unwrap().success());
         state
             .attach_task(
                 &task.id,
@@ -244,8 +254,72 @@ mod tests {
             Err(Error::FORBIDDEN)
         );
         assert_eq!(emit(pid, Phase::Presented), Ok(Error::NO_CONTENT));
-        drop(other.stdin.take());
-        assert!(other.wait().unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_recorded_while_a_change_to_the_sessions_waits() {
+        use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
+        let pid = std::process::id();
+        if vapor_os::peer::process_birth(pid).is_none() {
+            return;
+        }
+        let session = SessionId("fixture-wrapper".into());
+        let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);
+        state
+            .adopt_session(AdoptSessionRequest {
+                pid,
+                host_id: Some(state.host_id().clone()),
+                session_id: session.clone(),
+                account_id: AccountId("fixture-harness".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/fixture".into(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let request = Synchronize {
+            sequence: 1,
+            session_id: session.0.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: vapor_proto::session_approval::PermissionMode::Off,
+                launch_questions: true,
+                transient_retries: false,
+            },
+            applied_revision: None,
+        };
+        let peer = Some(Peer::Process(pid));
+        synchronize(&state, peer, &request, true).unwrap();
+        let (token, _) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let guard = Guard::new(state.clone(), crate::events_v2::HostRule::Socket, None);
+        assert!(guard.authenticated_writer(&headers, peer).is_ok());
+        let receipt = LaunchChoiceReceipt {
+            session_id: session.0.clone(),
+            instance: request.instance.clone(),
+            ordinal: 1,
+            kind: LaunchChoiceKind::FolderTrust,
+            phase: Phase::Presented,
+        };
+        let (done, recorded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = observe_current(&state, peer, &receipt, || {
+                let changes = state.clone();
+                std::thread::spawn(move || drop(changes.hold_tasks()));
+                // Nobody else may read once the change waits.
+                while state.tasks_can_be_read() {
+                    std::thread::yield_now();
+                }
+                still_its_token(&guard, &headers, &session.0)
+            });
+            let _ = done.send(result);
+        });
+        let recorded = recorded.recv_timeout(std::time::Duration::from_secs(20));
+        let recorded = recorded.expect("the receipt waits for a lock that it holds");
+        assert_eq!(recorded, Ok(Error::NO_CONTENT));
     }
 
     #[test]

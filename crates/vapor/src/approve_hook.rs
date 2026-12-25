@@ -140,7 +140,14 @@ pub(crate) fn parse_antigravity_payload(payload: &Value) -> Option<ApproveHookRe
 /// Extract a canonical [`ApproveHookRequest`] from Claude Code's `PermissionRequest` JSON.
 pub(crate) fn parse_claude_payload(payload: &Value) -> Option<ApproveHookRequest> {
     let name = payload.get("tool_name")?.as_str()?.trim();
-    if name.is_empty() {
+    // In plan mode Claude Code asks before the first change of a file, and a yes writes it.
+    // Only the person ends the plan. Its auto mode allows by itself what is routine, so what
+    // it asks isn't.
+    if name.is_empty()
+        || payload
+            .get("permission_mode")
+            .is_some_and(|mode| mode == "plan" || mode == "auto")
+    {
         return None;
     }
     let input = payload.get("tool_input").unwrap_or(&Value::Null);
@@ -254,14 +261,30 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         emit_fallback(None);
         return Ok(0);
     };
-    match client.evaluate_approve_hook(&session_id, &req).await {
-        Ok(Some(resp)) => {
+    // Claude keeps its menu usable. It cancels the hook after the person's no, but not
+    // after a yes. The daemon hears of that from the session's wrapper.
+    // During a restart wait for the daemon and the wrapper to reconnect before
+    // submitting. A lost reply might already have cost one judgment.
+    let review = async {
+        if provider == ProviderKind::Claude {
+            while !client.health().await?
+                || crate::shared::token(&client)
+                    .await
+                    .is_err_and(|err| err == crate::client::session_access::PENDING)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        client.evaluate_approve_hook(&session_id, &req).await
+    };
+    match tokio::time::timeout(vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT, review).await {
+        Ok(Ok(Some(resp))) => {
             let allow = resp.decision == "allow";
             if let Some(line) = format_hook_output(provider, allow, Some(&resp.rationale)) {
                 println!("{line}");
             }
         }
-        Ok(None) | Err(_) => {
+        _ => {
             emit_fallback(None);
         }
     }
@@ -347,6 +370,24 @@ mod tests {
         assert_eq!(req.kind, "command");
         assert_eq!(req.summary, "cargo test --workspace");
         assert_eq!(req.reason.as_deref(), Some("Run workspace tests"));
+    }
+
+    // [approvals.person]
+    #[test]
+    fn only_the_person_answers_in_plan_mode_and_auto_mode() {
+        for (mode, judged) in [
+            ("default", true),
+            ("acceptEdits", true),
+            ("plan", false),
+            ("auto", false),
+        ] {
+            let payload = json!({
+                "tool_name": "Write",
+                "permission_mode": mode,
+                "tool_input": {"file_path": "/work/app/notes.txt"}
+            });
+            assert_eq!(parse_claude_payload(&payload).is_some(), judged, "{mode}");
+        }
     }
 
     #[test]

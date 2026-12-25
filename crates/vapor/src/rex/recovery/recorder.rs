@@ -5,30 +5,18 @@
 
 use super::{
     Checkpoint, Recovery, Server, file_matches, home, now, options, profile, profile_key, server,
-    uuid,
 };
 use crate::swap::RunnerConfig;
-use crate::trail::NativeSource;
+use crate::swap::running::Kept;
+use crate::trail::{NativeSource, antigravity_presence};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vapor_proto::{AccountId, AccountRecord, HostId, ProviderKind, SessionId};
-use vapor_providers::rex_recovery::{Options, Replacement, Settings, reference};
-
-/// The record this wrapper owns, for the thread that runs while a signal ends it.
-static OWNED: OnceLock<(Recovery, SessionId)> = OnceLock::new();
-
-/// Marks this wrapper's record while `signal` ends it. The recorder thread can run
-/// once more before the process exits: its saves leave the mark alone, and [`clear`]
-/// keeps a marked record.
-fn ended_by(signal: i32) {
-    if let Some((store, session)) = OWNED.get() {
-        let _ = store.ended_by_signal(session, std::process::id(), signal);
-    }
-}
+use vapor_providers::rex_recovery::{Options, Settings, reference};
 
 /// Removes this wrapper's record, unless a signal from elsewhere is ending the wrapper.
 fn clear(store: &Recovery, session: &SessionId) {
@@ -72,7 +60,6 @@ struct Owner {
     cwd: String,
     cwd_key: String,
     server: Option<Server>,
-    moved: Option<(String, Replacement)>,
     earlier_terminal: Option<String>,
 }
 
@@ -95,13 +82,15 @@ enum Change {
     Client(u64, Option<Box<Client>>),
     Activity(Activity),
     Registered(vapor_proto::session_approval::Subject),
+    /// The session ended in order.
+    Over,
 }
 
 pub(crate) struct Recorder {
     previous_terminal: Option<String>,
     registered: bool,
     tx: mpsc::Sender<Change>,
-    ready: mpsc::Receiver<(u64, u32, Option<String>)>,
+    ready: mpsc::Receiver<(u64, u32, String)>,
     worker: std::thread::JoinHandle<()>,
     generation: u64,
     child: Option<u32>,
@@ -111,9 +100,7 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     pub(crate) fn start(config: &RunnerConfig, restored: Option<&Checkpoint>) -> Option<Self> {
-        if config.mission_run_id.is_some()
-            || config.private_mailbox
-            || !std::io::stdout().is_terminal()
+        if !std::io::stdout().is_terminal()
             || !std::io::stdin().is_terminal()
             || std::env::var_os("OSC7577_TOKEN").is_none_or(|v| v.is_empty())
             || std::env::var_os("VAPOR_SESSION_ID").is_some()
@@ -132,17 +119,18 @@ impl Recorder {
             cwd: config.cwd.clone(),
             cwd_key: profile_key(Path::new(&config.cwd))?,
             server: None,
-            moved: restored.and_then(|c| Some((c.conversation.clone(), c.replacement.clone()?))),
             earlier_terminal: None,
         };
-        let _ = OWNED.set((store.clone(), owner.session.clone()));
-        crate::host_tty::on_end_signal(ended_by);
+        let (marks, session) = (store.clone(), owner.session.clone());
+        crate::host_tty::on_end_signal(move |signal| {
+            let _ = marks.ended_by_signal(&session, std::process::id(), signal);
+        });
         let (tx, rx) = mpsc::channel();
         let (notify, ready) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("vapor-rex".into())
             .spawn(move || {
-                owner.server = server(&owner.block, None);
+                owner.server = server(&owner.block);
                 record(owner, store, rx, notify);
             })
             .ok()?;
@@ -163,7 +151,7 @@ impl Recorder {
         &mut self,
         config: &RunnerConfig,
         account: &AccountRecord,
-        route: Option<&vapor_providers::mission_routing::ModelRoute>,
+        used: Option<&Kept>,
         child: Option<u32>,
         native: Option<&str>,
         out: &mut impl Write,
@@ -174,7 +162,7 @@ impl Recorder {
                 account: account.id.clone(),
                 provider: account.provider,
                 profile: profile(account)?,
-                options: options::capture(config, account.provider, route)?,
+                options: options::capture(config, account.provider, &account.id, used)?,
                 claude: native.map(str::to_owned),
             }))
         })();
@@ -216,8 +204,9 @@ impl Recorder {
         }
         let mut changed = None;
         while let Ok((client_gen, pid, id)) = self.ready.try_recv() {
+            let id = Some(id);
             if client_gen == self.generation && self.child == Some(pid) && self.sent != id {
-                publish(out, id.as_ref().map(|_| reference(session)).as_deref());
+                publish(out, Some(&reference(session)));
                 self.sent.clone_from(&id);
                 changed = id;
             }
@@ -225,20 +214,26 @@ impl Recorder {
         changed
     }
 
+    /// The client ended, and the wrapper is about to say so. Without this call, for example when
+    /// the terminal is gone, the record stays.
     pub(crate) fn finish(self, out: &mut impl Write) {
         if self.sent.is_some() {
             publish(out, None);
         }
-        drop(self.tx);
+        let _ = self.tx.send(Change::Over);
         let _ = self.worker.join();
     }
 }
 
+/// Keeps the record of the session. It goes when the session ended in order. In every other case
+/// the daemon opens the session again from it, unless the person closed the pane. When a newer
+/// one can't be written, for example on a full disk, the last one stays, unless the person has
+/// switched Vapor's approvals off since.
 fn record(
     mut owner: Owner,
     store: Recovery,
     rx: mpsc::Receiver<Change>,
-    ready: mpsc::Sender<(u64, u32, Option<String>)>,
+    ready: mpsc::Sender<(u64, u32, String)>,
 ) {
     let mut generation = 0u64;
     let mut active = None;
@@ -248,12 +243,17 @@ fn record(
     // activity update must neither defer the retry nor cause a probe per event.
     let mut probed = Instant::now();
     let mut retry = Duration::from_secs(2);
+    let mut unwritten = Duration::ZERO;
     loop {
-        let mut delay = Duration::from_secs(if last.is_some() { 15 } else { 2 });
+        let mut delay = Duration::from_secs(if last.is_some() { 15 } else { 2 }).max(unwritten);
         if active.is_some() && owner.server.is_none() {
             delay = delay.min(retry.saturating_sub(probed.elapsed()));
         }
-        match rx.recv_timeout(delay) {
+        let change = rx.recv_timeout(delay);
+        if crate::host_tty::ending() {
+            return;
+        }
+        match change {
             Ok(Change::Client(client_gen, client)) => {
                 if last.take().is_some() {
                     clear(&store, &owner.session);
@@ -268,42 +268,45 @@ fn record(
                     owner.earlier_terminal = Some(binding.task_id);
                 }
             }
+            Ok(Change::Over) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         let Some(client) = &active else { continue };
         if owner.server.is_none() && probed.elapsed() >= retry {
-            owner.server = server(&owner.block, None);
+            owner.server = server(&owner.block);
             probed = Instant::now();
             retry = (retry * 2).min(Duration::from_secs(60));
         }
-        let mut next = checkpoint(&owner, client, state);
-        if let (Some(prev), Some(item)) = (&last, &mut next)
-            && item.saved.saturating_sub(prev.saved) < 60
+        // The client can be gone, or between two conversations. The last one is still the best.
+        let Some(mut next) = checkpoint(&owner, client, state) else {
+            continue;
+        };
+        if let Some(prev) = &last
+            && next.saved.saturating_sub(prev.saved) < 60
         {
-            item.saved = prev.saved;
+            next.saved = prev.saved;
         }
-        if next == last {
+        if last.as_ref() == Some(&next) {
             continue;
         }
-        if let Some(item) = &next {
-            if store.save(item).is_err() {
+        if store.save(&next).is_err() {
+            if store.revoked(&next.generation) {
                 break;
             }
-            if let Some((conversation, previous)) = owner.moved.take()
-                && previous.previous.is_some()
-                && item.conversation == conversation
-            {
-                let _ = server(&owner.block, Some(&previous));
+            let wider = |last: &mut Checkpoint| !state.approved && last.options != next.options;
+            if last.take_if(wider).is_some() {
+                clear(&store, &owner.session);
             }
-        } else {
-            clear(&store, &owner.session);
+            unwritten = (unwritten * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
+            continue;
         }
-        let id = next.as_ref().map(|s| s.conversation.clone());
+        unwritten = Duration::ZERO;
+        let id = next.conversation.clone();
         if ready.send((generation, client.child, id)).is_err() {
-            break;
+            return;
         }
-        last = next;
+        last = Some(next);
     }
     clear(&store, &owner.session);
 }
@@ -312,19 +315,17 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
     let root = client.profile.canonicalize().ok()?;
     let profile_key = profile_key(&root)?;
     let (conversation, path) = if client.provider == ProviderKind::Antigravity {
-        let id = presence(&root, vapor_os::process::writable_files(client.child)?)?;
+        let id = antigravity_presence(&root, &vapor_os::process::writable_files(client.child)?)?;
         let file = root.join("conversations").join(format!("{id}.db"));
         (id, file)
     } else {
         let source = NativeSource {
-            harness: client.account.0.clone(),
             pid: client.child,
             profile: root.clone(),
             bin: String::new(),
             cwd: owner.cwd.clone(),
             profile_key: profile_key.clone(),
             kind: client.provider,
-            mission_run_id: None,
             explicit_id: client.claude.clone(),
         };
         source.receipt_source()?
@@ -363,23 +364,122 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
     file_matches(&item, &root).then_some(item)
 }
 
-/// Antigravity can keep several databases open. Its own writable presence
-/// lock names the foreground conversation, including while it is idle.
-fn presence(root: &Path, files: Vec<PathBuf>) -> Option<String> {
-    let dir = root.join("presence");
-    let mut ids = files
-        .iter()
-        .filter(|p| p.parent() == Some(&dir) && p.extension().is_some_and(|e| e == "lock"))
-        .filter_map(|p| p.file_stem()?.to_str())
-        .filter(|id| uuid(id));
-    let first = ids.next()?;
-    ids.all(|id| id == first).then(|| first.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     const ID: &str = "12345678-aaaa-4bbb-8ccc-0123456789ab";
+
+    /// When Rex ends, the wrapper lives on for a moment, and its client can be gone before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_stays_until_the_session_ends_in_order() {
+        for (case, kept) in [
+            ("the client is gone, and the wrapper fails", true),
+            ("nobody can read the client's conversation", true),
+            ("a signal ends the client and the wrapper", true),
+            ("the disk is full, and the wrapper fails", true),
+            ("approvals end on a full disk, and the wrapper fails", false),
+            ("recovery is off, and the wrapper fails", false),
+            ("the person ends the client", false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, cwd) = (home.path().join("login"), "/work".to_owned());
+            let file = vapor_providers::claude::conversation_path(&profile, &cwd, ID);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "{}\n").unwrap();
+            let store = Recovery::new(home.path());
+            store.configure(Some(true)).unwrap();
+            let session = SessionId("fixture".into());
+            let owner = Owner {
+                settings: store.settings().unwrap(),
+                session: session.clone(),
+                host: HostId("here".into()),
+                block: "pane".into(),
+                cwd,
+                cwd_key: "folder".into(),
+                server: None,
+                earlier_terminal: None,
+            };
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let client = Client {
+                child: child.id(),
+                account: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                profile,
+                options: Options::default(),
+                claude: Some(ID.into()),
+            };
+            let (tx, rx) = mpsc::channel();
+            let (notify, ready) = mpsc::channel();
+            let files = store.clone();
+            let recorder = std::thread::spawn(move || record(owner, files, rx, notify));
+            tx.send(Change::Client(1, Some(Box::new(client)))).unwrap();
+            assert_eq!(ready.recv(), Ok((1, child.id(), ID.to_owned())));
+            let mut saved = store.get(&reference(&session));
+            assert!(saved.is_some());
+            let earlier = |task_id: &str| {
+                let subject = vapor_proto::session_approval::Subject {
+                    host_id: "here".into(),
+                    task_id: task_id.into(),
+                    created_at_secs: 1,
+                    session_id: session.0.clone(),
+                };
+                tx.send(Change::Registered(subject)).unwrap();
+            };
+            if case.starts_with("nobody") {
+                std::fs::remove_file(&file).unwrap();
+            } else if case.starts_with("recovery is off") {
+                store.configure(None).unwrap();
+                earlier("session-earlier");
+            } else if case.starts_with("approvals end") {
+                let approved = Activity {
+                    working: false,
+                    approved: true,
+                };
+                tx.send(Change::Activity(approved)).unwrap();
+                assert!(ready.recv().is_ok(), "{case}");
+                earlier(&"x".repeat(20_000));
+            } else if case.starts_with("the disk") {
+                // A record is never this long, so it fails as on a full disk. The next one fits.
+                earlier(&"x".repeat(20_000));
+                earlier("session-earlier");
+                assert!(ready.recv().is_ok(), "{case}");
+                saved = store.get(&reference(&session));
+                let terminal = saved.as_ref().and_then(|it| it.earlier_terminal.as_deref());
+                assert_eq!(terminal, Some("session-earlier"));
+                earlier(&"x".repeat(20_000));
+            } else {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            if case.starts_with("a signal") {
+                let marked = store.ended_by_signal(&session, std::process::id(), libc::SIGTERM);
+                marked.unwrap();
+            }
+            // It looks once more before it hears of the end.
+            let activity = Activity {
+                working: true,
+                approved: false,
+            };
+            // Without recovery it has stopped by itself.
+            let _ = tx.send(Change::Activity(activity));
+            if case.starts_with("a signal") || case.starts_with("the person") {
+                tx.send(Change::Over).unwrap();
+            }
+            drop(tx);
+            recorder.join().unwrap();
+            let left = store.get(&reference(&session));
+            assert_eq!(left, saved.filter(|_| kept), "{case}");
+            let files = home.path().join(".local/state/vapor/rex-recovery");
+            let on_disk = files.join(reference(&session)).exists();
+            assert_eq!(on_disk, kept, "{case}");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 
     #[test]
     fn reports_only_the_fixed_argv_and_can_clear_its_own_record() {
@@ -398,62 +498,5 @@ mod tests {
                 "mac=c3e8f1992492468bbb9c43c67df7b6cadbfa65641fab6dcd1b53a487a78b697d\x1b\\"
             )
         );
-    }
-
-    #[test]
-    fn a_signal_from_elsewhere_marks_the_record_this_wrapper_owns() {
-        let home = tempfile::tempdir().unwrap();
-        let store = Recovery::new(home.path());
-        store.configure(Some(true)).unwrap();
-        let item = Checkpoint {
-            generation: store.settings().unwrap().generation,
-            host: HostId("here".into()),
-            session: SessionId("fixture".into()),
-            block: "pane".into(),
-            server: None,
-            replacement: None,
-            wrapper: std::process::id(),
-            wrapper_birth: "first".into(),
-            child: 2,
-            child_birth: "second".into(),
-            saved: 10,
-            cwd: "/work".into(),
-            cwd_key: "folder".into(),
-            account: AccountId("claude:a".into()),
-            provider: ProviderKind::Claude,
-            profile_key: "profile".into(),
-            conversation: ID.into(),
-            relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
-            working: true,
-            earlier_terminal: None,
-            options: Options::default(),
-        };
-        store.save(&item).unwrap();
-        OWNED
-            .set((store.clone(), item.session.clone()))
-            .ok()
-            .unwrap();
-        ended_by(15);
-        assert_eq!(store.signal_that_ended(&item), Some(15));
-        // The recorder thread clears its record when the client is gone. While a signal
-        // ends the wrapper, the record stays for the session that reopens it.
-        clear(&store, &item.session);
-        assert_eq!(store.get(&reference(&item.session)), Some(item));
-    }
-
-    #[test]
-    fn agy_may_open_many_databases_but_must_own_one_presence_lock() {
-        let root = Path::new("/local");
-        let mut files = vec![
-            root.join(format!("conversations/{ID}.db")),
-            root.join(format!("unrelated/{ID}.lock")),
-            root.join("presence/not-an-id.lock"),
-        ];
-        assert!(presence(root, files.clone()).is_none());
-        let held = root.join(format!("presence/{ID}.lock"));
-        files.extend([held.clone(), held]);
-        assert_eq!(presence(root, files.clone()).as_deref(), Some(ID));
-        files.push(root.join("presence/12345678-aaaa-4bbb-8ccc-0123456789ac.lock"));
-        assert!(presence(root, files).is_none());
     }
 }

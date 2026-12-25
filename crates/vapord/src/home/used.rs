@@ -1,0 +1,730 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What each mission used: its chat, its manager, and all its workers, on every login.
+//!
+//! The clients write down what each answer used, and `vapor_providers::used` reads that. Every
+//! half minute this looks for what is new and adds it to the sums in the database. One fuel is
+//! one US cent at the price of the API, and only Trail knows the prices. Whatever has no
+//! numbers or no price makes the sum "at least".
+//!
+//! All of it happens in the background. The screen gets what the last look found.
+
+mod letters;
+
+use crate::state::DaemonState;
+use crate::tasks::EARLIER;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime};
+use vapor_core::missions::{FUEL, Week, whole};
+use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
+use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, TaskRecord};
+use vapor_providers::manager_turn::transcript;
+use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
+use vapor_store::VaporStore;
+use vapor_store::locks::Mutex;
+use vapor_store::used::{Counted, Tokens, UsedAnswer, UsedDay, UsedFile};
+
+const LOOK: Duration = Duration::from_secs(30);
+/// While there is more to read than one look may.
+const SOON: Duration = Duration::from_secs(1);
+/// How much one look reads, and how much of it the database gets at once.
+const MOST: u64 = 16 << 20;
+const PART: u64 = 4 << 20;
+/// A client may write its last lines after its mission was archived.
+const QUIET: Duration = Duration::from_secs(60);
+/// A session that nothing happened in for so long has no new file.
+const SEARCH: Secs = 600;
+const DAY: Secs = 86_400;
+/// So many looks in a row that came to nothing are no moment's trouble.
+const TRIES: u32 = 4;
+/// So many days later, no copy of an answer counts, so nobody has to remember the answer.
+const REMEMBERED: i64 = 60;
+
+/// What the last look found out about a mission.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) code: String,
+    pub(crate) fuel: Option<MissionFuel>,
+    /// The same seven days for the mission's limit. The screen doesn't get them.
+    pub(crate) week: Option<Week>,
+}
+
+/// What the last look found.
+#[derive(Debug, Default)]
+pub(crate) struct Board {
+    shown: Mutex<HashMap<String, Shown>>,
+    /// The looks in a row that came to nothing.
+    failed: AtomicU32,
+    pub(crate) wake: tokio::sync::Notify,
+}
+
+impl Board {
+    pub(crate) fn of(&self, mission: &str) -> Shown {
+        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let mut its = shown.get(mission).cloned().unwrap_or_default();
+        if self.fails() {
+            // The mission may have used more since, and may be at its limit by now.
+            its.week = None;
+            its.fuel = its.fuel.map(incomplete);
+        }
+        its
+    }
+
+    /// Whether Vapor has tried for minutes and couldn't count.
+    pub(crate) fn fails(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) >= TRIES
+    }
+
+    /// Notes whether a look came to its end. Says whether the screen has something new to show.
+    fn ended(&self, whole: bool) -> bool {
+        let before = self.fails();
+        let failed = self.failed.load(Ordering::Relaxed).saturating_add(1);
+        self.failed
+            .store(if whole { 0 } else { failed }, Ordering::Relaxed);
+        self.fails() != before
+    }
+
+    /// As if one look after another had come to nothing.
+    #[cfg(test)]
+    pub(crate) fn fail(&self) {
+        self.failed.store(TRIES, Ordering::Relaxed);
+    }
+
+    /// As if a look had found this.
+    #[cfg(test)]
+    pub(crate) fn set(&self, mission: &str, week: Week) {
+        self.failed.store(0, Ordering::Relaxed);
+        let shown = Shown {
+            week: Some(week),
+            ..Shown::default()
+        };
+        let mut all = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(mission.into(), shown);
+    }
+
+    /// Says whether the screen has something new to show.
+    fn put(&self, new: &HashMap<String, Shown>) -> bool {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let news = new.iter().any(|(id, new)| {
+            let old = shown.get(id).map(|old| (&old.code, old.fuel));
+            old != Some((&new.code, new.fuel))
+        });
+        shown.clone_from(new);
+        news
+    }
+}
+
+pub(crate) async fn keep(state: DaemonState) {
+    let mut books = Books::default();
+    let mut said = String::new();
+    loop {
+        let (daemon, handle) = (state.clone(), tokio::runtime::Handle::current());
+        let looked = crate::blocking::run(move || {
+            let looked = books.look_at(&daemon, &handle);
+            (books, looked)
+        });
+        let (back, looked) = match looked.await {
+            Ok((back, looked)) => (back, looked),
+            Err(why) => (Books::default(), Err(why.to_string())),
+        };
+        books = back;
+        if state.used().ended(books.whole) {
+            super::touch(&state);
+        }
+        let (more, why) = match looked {
+            Ok(more) => (more, String::new()),
+            Err(why) => (false, why),
+        };
+        if why != said && !why.is_empty() {
+            eprintln!("vapord: can't count what the missions used: {why}");
+        }
+        said = why;
+        let next = tokio::time::sleep(if more { SOON } else { LOOK });
+        if books.whole {
+            tokio::select! {
+                () = next => {}
+                () = state.used().wake.notified() => {}
+            }
+        } else {
+            // A moment's trouble fails one look, however often somebody asks for another.
+            next.await;
+        }
+    }
+}
+
+/// Adds what a turn of a manager used, or that nobody knows. Such a turn keeps no conversation,
+/// so there is no file to read. A turn that runs again on another login begins at another time.
+pub(crate) fn add_turn(
+    state: &DaemonState,
+    (mission, turn, now): (&str, u64, Secs),
+    provider: ProviderKind,
+    used: Option<&[(String, used::Tokens)]>,
+) {
+    let answer = |model: &str, tokens| UsedAnswer {
+        id: used::id("manager", &format!("{mission}/{turn}/{now}/{model}")),
+        day: day(now, offset(now)),
+        client: client(provider),
+        model: model.into(),
+        tokens,
+    };
+    let answers: Vec<_> = match used {
+        Some(used) => {
+            let each = used.iter();
+            let each = each.map(|(model, tokens)| answer(model, Some(numbers(tokens))));
+            each.collect()
+        }
+        None => vec![answer("", None)],
+    };
+    let db = state.vapor_store().map_err(|e| e.to_string());
+    if let Err(why) = db.and_then(|db| db.count_used(mission, None, &answers)) {
+        eprintln!("vapord: can't count what a manager used: {why}");
+    }
+    state.used().wake.notify_one();
+}
+
+const fn client(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Claude => Writer::Claude.client(),
+        ProviderKind::Codex => Writer::Codex.client(),
+        ProviderKind::Antigravity => Writer::Antigravity.client(),
+    }
+}
+
+const fn numbers(t: &used::Tokens) -> Tokens {
+    [
+        t.input,
+        t.cache_read,
+        t.cache_write,
+        t.cache_write_hour,
+        t.output,
+    ]
+}
+
+/// Days begin at midnight where the person is.
+fn day(at: Secs, offset: i32) -> i64 {
+    let at = i64::try_from(at).unwrap_or(i64::MAX - i64::from(i32::MAX));
+    (at + i64::from(offset)).div_euclid(86_400)
+}
+
+fn offset(at: Secs) -> i32 {
+    vapor_os::terminal::utc_offset(at).unwrap_or(0)
+}
+
+/// What a call would cost: provider, model, and tokens. The inner `None` says that Trail has
+/// no price for it. The error says that Trail didn't answer.
+type Ask<'a> = dyn FnMut(&str, &str, Tokens) -> Result<Option<u64>, ()> + 'a;
+
+/// Where and when a look happens.
+struct At<'a> {
+    home: &'a Path,
+    logins: &'a [AccountRecord],
+    now: Secs,
+    /// How far the clock on the wall is from UTC at a time, in seconds.
+    offset: &'a dyn Fn(Secs) -> i32,
+}
+
+/// A file that is read for a mission.
+struct Followed {
+    path: PathBuf,
+    since: Secs,
+    reader: Reader,
+    /// How it was when it was read to the end.
+    done: Option<(u64, Option<SystemTime>)>,
+}
+
+/// What a look remembers for the next one. After a restart it comes back from the database.
+#[derive(Default)]
+struct Books {
+    files: HashMap<String, Vec<Followed>>,
+    /// The conversations whose file is found, and when a session last changed whose isn't.
+    found: HashSet<(String, AccountId)>,
+    missing: HashMap<(String, AccountId), Secs>,
+    helpers: Helpers,
+    prices: HashMap<(&'static str, String), Price>,
+    shown: HashMap<String, Shown>,
+    today: Option<i64>,
+    /// Everything was read once since the daemon started.
+    counted: bool,
+    /// The last look came to its end.
+    whole: bool,
+}
+
+impl Books {
+    fn look_at(
+        &mut self,
+        state: &DaemonState,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<bool, String> {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        let trail = crate::trail::executable();
+        let mut ask = |provider: &str, model: &str, tokens: Tokens| {
+            let path = trail.as_deref().ok_or(())?;
+            handle.block_on(receipt(path, provider, model, tokens))
+        };
+        let at = At {
+            home: &state.effective_home_dir(),
+            logins: &handle.block_on(state.accounts()),
+            now: DaemonState::now_secs(),
+            offset: &offset,
+        };
+        // What fails for one mission holds back no other one.
+        let more = self.look(&db, &at, &mut ask);
+        if state.used().put(&self.shown) {
+            super::touch(state);
+        }
+        more
+    }
+
+    /// Says whether there is more to read.
+    fn look(&mut self, db: &VaporStore, at: &At<'_>, ask: &mut Ask<'_>) -> Result<bool, String> {
+        self.whole = false;
+        let (mut missions, began) = db.counted_missions(at.now)?;
+        letters::keep(db, &mut missions)?;
+        let today = day(at.now, (at.offset)(at.now));
+        let new_day = self.today != Some(today);
+        if new_day {
+            db.forget_used(today - REMEMBERED - 1)?;
+        }
+        let mut why = None;
+        // What can't be read of one mission doesn't stop the others.
+        let mut partly = HashSet::new();
+        let open = |m: &&Counted| !m.settled;
+        for mission in missions.iter().filter(open) {
+            if let Err(e) = self.sessions(db, mission, began, at) {
+                why = Some(e);
+                partly.insert(&mission.id);
+            }
+        }
+        self.rollouts(&missions, at.now);
+        let mut left = MOST;
+        for mission in missions.iter().filter(open) {
+            match self.count(db, mission, at, &mut left) {
+                Ok(true) if mission.archived => {
+                    db.settle_used(&mission.id, mission.revision)?;
+                    self.files.remove(&mission.id);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    why = Some(e);
+                    partly.insert(&mission.id);
+                }
+            }
+        }
+        self.counted |= left > 0 || why.is_some();
+        let mut answers = true;
+        for mission in &missions {
+            let old = self.shown.get(&mission.id);
+            let code = mission.code.as_ref().map(|(_, _, code)| code.clone());
+            let code = code.unwrap_or_default();
+            if mission.settled && !new_day && old.is_some_and(|old| old.code == code) {
+                continue;
+            }
+            let days = db.used_days(&mission.id)?;
+            let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
+            let (mut fuel, mut week) = fuel(&days, at, &mut price);
+            if partly.contains(&mission.id) {
+                week.at_least = true;
+                fuel = fuel.map(incomplete);
+            }
+            let week = self.counted.then_some(week);
+            self.shown
+                .insert(mission.id.clone(), Shown { code, fuel, week });
+        }
+        self.whole = true;
+        // Without prices there may be nothing to show, and then the next look tries again.
+        self.today = answers.then_some(today);
+        match why {
+            Some(why) => Err(why),
+            None => Ok(left == 0),
+        }
+    }
+
+    /// Finds the files of a mission's sessions.
+    fn sessions(
+        &mut self,
+        db: &VaporStore,
+        mission: &Counted,
+        began: Secs,
+        at: &At<'_>,
+    ) -> Result<(), String> {
+        if !self.files.contains_key(&mission.id) {
+            let files = db.used_files(&mission.id)?.into_iter().filter_map(|file| {
+                Some(Followed {
+                    path: file.path.into(),
+                    since: file.since,
+                    reader: serde_json::from_str(&file.reader).ok()?,
+                    done: None,
+                })
+            });
+            self.files.insert(mission.id.clone(), files.collect());
+        }
+        let unknown = |client, name: &str, when| UsedAnswer {
+            id: used::id(client, name),
+            day: day(when, (at.offset)(when)),
+            client,
+            model: String::new(),
+            tokens: None,
+        };
+        let mut gaps = Vec::new();
+        if mission.created < began {
+            // Nobody wrote down which conversations it had before that, or its manager's turns.
+            gaps.push(unknown("vapor", &mission.id, began));
+        }
+        for task in db.mission_sessions(&mission.id)? {
+            if super::sessions::client(&task) == Client::OpenCode {
+                // Vapor reads no numbers from it, so the days on which it worked are unknown.
+                let when = task.updated_at_secs;
+                let name = format!("{}/{}", task.id, day(when, (at.offset)(when)));
+                gaps.push(unknown("opencode", &name, when));
+                continue;
+            }
+            let now = task.facets.get(NATIVE_SESSION_FACET);
+            let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+            for its in now.into_iter().chain(earlier.into_iter().flatten()) {
+                if let Some((path, writer, id)) = self.conversation(&task, its, at) {
+                    self.follow(
+                        &mission.id,
+                        path,
+                        Reader::new(writer, &id),
+                        task.created_at_secs,
+                    );
+                }
+            }
+        }
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        db.count_used(&mission.id, None, &gaps)
+    }
+
+    /// The file of one of a session's conversations, once for each login that has it.
+    fn conversation(
+        &mut self,
+        task: &TaskRecord,
+        its: &serde_json::Value,
+        at: &At<'_>,
+    ) -> Option<(PathBuf, Writer, String)> {
+        let id = its["id"].as_str()?;
+        let login = its["account_id"].as_str().map(|id| AccountId(id.into()));
+        let key = (id.to_owned(), login.or_else(|| task.account_id.clone())?);
+        let changed = task.updated_at_secs;
+        let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
+        if silent || self.found.contains(&key) {
+            return None;
+        }
+        let login = at.logins.iter().find(|login| login.id == key.1);
+        // Older records don't name the client.
+        let client = its["provider"].as_str().unwrap_or(task.provider.as_str());
+        let login = login.filter(|login| login.provider.as_str() == client);
+        let Some(path) = login.and_then(|login| transcript(login, at.home, &task.cwd, id)) else {
+            self.missing.insert(key, changed);
+            return None;
+        };
+        let writer = match login?.provider {
+            ProviderKind::Claude => Writer::Claude,
+            ProviderKind::Codex => Writer::Codex,
+            ProviderKind::Antigravity => Writer::Antigravity,
+        };
+        self.missing.remove(&key);
+        self.found.insert(key);
+        Some((path, writer, id.to_owned()))
+    }
+
+    fn follow(&mut self, mission: &str, path: PathBuf, reader: Reader, since: Secs) {
+        let files = self.files.entry(mission.to_owned()).or_default();
+        match files.iter_mut().find(|file| file.path == path) {
+            Some(file) => file.since = file.since.min(since),
+            None => files.push(Followed {
+                path,
+                since,
+                reader,
+                done: None,
+            }),
+        }
+    }
+
+    /// Looks for the helpers that Codex started since the first of these missions did.
+    fn rollouts(&mut self, missions: &[Counted], now: Secs) {
+        let mut folders = HashMap::<PathBuf, Secs>::new();
+        for mission in missions.iter().filter(|m| !m.settled) {
+            for file in self.files.get(&mission.id).into_iter().flatten() {
+                // It is in sessions/2026/12/23.
+                if file.reader.writer == Writer::Codex
+                    && let Some(sessions) = file.path.ancestors().nth(4)
+                {
+                    let since = folders.entry(sessions.to_owned()).or_insert(file.since);
+                    *since = file.since.min(*since);
+                }
+            }
+        }
+        for (sessions, since) in folders {
+            self.helpers.rollouts(&sessions, since, now);
+        }
+    }
+
+    /// Reads what is new in a mission's files. Says whether that was all, and nobody writes
+    /// any more.
+    fn count(
+        &mut self,
+        db: &VaporStore,
+        mission: &Counted,
+        at: &At<'_>,
+        left: &mut u64,
+    ) -> Result<bool, String> {
+        let mut next = 0;
+        let mut quiet = true;
+        while let Some(file) = self
+            .files
+            .get(&mission.id)
+            .and_then(|files| files.get(next))
+        {
+            let since = file.since;
+            for (path, reader) in self.helpers.of(&file.path, &file.reader) {
+                self.follow(&mission.id, path, reader, since);
+            }
+            let files = self.files.get_mut(&mission.id);
+            let Some(file) = files.and_then(|files| files.get_mut(next)) else {
+                break;
+            };
+            next += 1;
+            let Ok(meta) = file.path.metadata() else {
+                continue;
+            };
+            let changed = meta.modified().ok();
+            let age = changed.and_then(|changed| changed.elapsed().ok());
+            quiet &= age.is_some_and(|age| age > QUIET);
+            let whole = Some((meta.len(), changed));
+            while file.done != whole {
+                if *left == 0 {
+                    return Ok(false);
+                }
+                let Ok(rest) = part(db, mission, file, at, left)? else {
+                    quiet = false;
+                    break;
+                };
+                if !rest {
+                    file.done = whole;
+                }
+            }
+        }
+        Ok(quiet)
+    }
+
+    /// What this model costs. Trail knows it, and is asked once a day.
+    fn price(&mut self, day: &UsedDay, now: Secs, answers: &mut bool, ask: &mut Ask<'_>) -> Price {
+        let Some((provider, model)) = listed(&day.client, &day.model) else {
+            return Price::default();
+        };
+        let price = self.prices.entry((provider, model.to_owned())).or_default();
+        // The list learns a new model's price within hours.
+        let good = if price.rates == [None; 5] {
+            DAY / 24
+        } else {
+            DAY
+        };
+        if price.asked.is_none_or(|asked| now > asked + good) && *answers {
+            let rates = [0, 1, 2, 3, 4].map(|kind| {
+                let mut tokens = [0; 5];
+                tokens[kind] = PROBE;
+                let rate = if *answers {
+                    ask(provider, model, tokens)
+                } else {
+                    Err(())
+                };
+                *answers &= rate.is_ok();
+                rate.unwrap_or(None)
+            });
+            if *answers {
+                *price = Price {
+                    rates,
+                    usual: PROBE,
+                    dearer: u64::MAX,
+                    asked: Some(now),
+                    silent: false,
+                };
+            }
+        }
+        let open = day.largest > price.usual && day.largest < price.dearer;
+        if open && price.rates[0].is_some() && *answers {
+            match ask(provider, model, [day.largest, 0, 0, 0, 0]) {
+                Ok(Some(_)) => price.usual = day.largest,
+                Ok(None) => price.dearer = day.largest,
+                Err(()) => *answers = false,
+            }
+        }
+        Price {
+            silent: price.asked.is_none(),
+            ..price.clone()
+        }
+    }
+}
+
+/// Reads one part of a file into the database. Says whether more is left, or that the file
+/// can't be read.
+fn part(
+    db: &VaporStore,
+    mission: &Counted,
+    file: &mut Followed,
+    at: &At<'_>,
+    left: &mut u64,
+) -> Result<Result<bool, ()>, String> {
+    let mut reader = file.reader.clone();
+    let Ok((answers, rest)) = reader.read(&file.path, PART.min(*left)) else {
+        return Ok(Err(()));
+    };
+    let oldest = at.now.saturating_sub(REMEMBERED.unsigned_abs() * DAY);
+    let since = file.since.max(oldest);
+    let answer = |answer: Answer| UsedAnswer {
+        id: answer.id,
+        day: day(answer.at, (at.offset)(answer.at)),
+        client: reader.writer.client(),
+        model: answer.model,
+        tokens: answer.tokens.as_ref().map(numbers),
+    };
+    let its = answers.into_iter().filter(|answer| answer.at >= since);
+    let its: Vec<_> = its.map(answer).collect();
+    let row = UsedFile {
+        path: file.path.to_string_lossy().into_owned(),
+        since: file.since,
+        reader: serde_json::to_string(&reader).map_err(|e| e.to_string())?,
+    };
+    db.count_used(&mission.id, Some(&row), &its)?;
+    let read = reader.at().saturating_sub(file.reader.at());
+    *left = left.saturating_sub(read.max(1));
+    file.reader = reader;
+    Ok(Ok(rest))
+}
+
+/// So many tokens tell what a kind of them costs, to the last digit that prices have.
+const PROBE: u64 = 100_000;
+// Trail says what they cost in millionths of a fuel.
+const _: () = assert!(FUEL == PROBE as u128 * 1_000_000);
+
+/// What a model costs.
+#[derive(Debug, Clone, Default)]
+struct Price {
+    /// For [`PROBE`] tokens of each kind, in millionths of a fuel.
+    rates: [Option<u64>; 5],
+    /// An answer that read this much has the usual price.
+    usual: u64,
+    /// One that read this much has another, and Trail doesn't say which.
+    dearer: u64,
+    asked: Option<Secs>,
+    /// Trail hasn't said yet whether it knows a price.
+    silent: bool,
+}
+
+/// How Trail's price list names a model.
+fn listed<'a>(client: &str, model: &'a str) -> Option<(&'static str, &'a str)> {
+    // `claude-opus-5-6[1m]` can read more, at the same price.
+    let model = model.split('[').next().unwrap_or(model);
+    let word = |c: char| c.is_ascii_alphanumeric() || "-_.:".contains(c);
+    if model.is_empty() || !model.chars().all(word) {
+        return None;
+    }
+    match client {
+        "claude" => Some(("anthropic", model)),
+        "codex" => Some(("openai", model)),
+        "antigravity" if model.starts_with("claude-") => {
+            let level = ["-low", "-medium", "-high", "-xhigh", "-max", "-persistent"];
+            let plain = level.iter().find_map(|end| model.strip_suffix(end));
+            Some(("anthropic", plain.unwrap_or(model)))
+        }
+        "antigravity" => Some(("google", model)),
+        _ => None,
+    }
+}
+
+async fn receipt(
+    trail: &Path,
+    provider: &str,
+    model: &str,
+    [input, cache_read, cache_write, hour, output]: Tokens,
+) -> Result<Option<u64>, ()> {
+    let body = serde_json::json!({
+        "provider": provider, "model": model,
+        "input": input, "cache_read": cache_read, "output": output,
+        "cache_write": cache_write + hour,
+        "cache_write_1h": (hour > 0).then_some(hour),
+    });
+    let body = body.to_string();
+    let mut command = tokio::process::Command::new(trail);
+    command.arg("helper-receipt");
+    let said = crate::trail::revisions::pipe(command, Some(body.as_bytes()), 65_536);
+    let said = said.await.ok_or(())?;
+    let said: serde_json::Value = serde_json::from_slice(&said).map_err(|_| ())?;
+    match said["microfuel"].as_u64() {
+        Some(price) => Ok(Some(price)),
+        None if said["reason"] == "unpriced_call" => Ok(None),
+        None => Err(()),
+    }
+}
+
+/// Something of the last seven days may be missing.
+fn incomplete(fuel: MissionFuel) -> MissionFuel {
+    MissionFuel {
+        gap: Some(Gap::Week),
+        ..fuel
+    }
+}
+
+/// Adds up what a mission used, at today's prices.
+fn fuel(
+    days: &[UsedDay],
+    at: &At<'_>,
+    price: &mut dyn FnMut(&UsedDay) -> Price,
+) -> (Option<MissionFuel>, Week) {
+    let utc_offset = (at.offset)(at.now);
+    let today = day(at.now, utc_offset);
+    let midnight = |day: i64| {
+        let begins = |offset: i32| day * 86_400 - i64::from(offset);
+        let about = u64::try_from(begins(utc_offset)).unwrap_or(0);
+        u64::try_from(begins((at.offset)(about))).unwrap_or(0)
+    };
+    // Today and the six days before it.
+    let mut week = Week {
+        days: [0, 1, 2, 3, 4, 5, 6].map(|ago| (0, midnight(today - ago + 7))),
+        at_least: false,
+        unsure: false,
+        utc_offset,
+    };
+    let (mut all, mut all_at_least) = (0_u128, false);
+    for day in days {
+        let known = day.tokens == [0; 5];
+        let price = if known { Price::default() } else { price(day) };
+        let mut gap = day.unknown > 0 || day.largest > price.usual;
+        let mut cost = 0;
+        for (tokens, rate) in day.tokens.iter().zip(price.rates) {
+            match rate {
+                Some(rate) => cost += u128::from(*tokens) * u128::from(rate),
+                None => gap |= *tokens > 0,
+            }
+        }
+        all += cost;
+        all_at_least |= gap;
+        // A clock that was set back has written days that are yet to come.
+        let ago = usize::try_from((today - day.day).max(0)).unwrap_or(usize::MAX);
+        if let Some((used, _)) = week.days.get_mut(ago) {
+            *used += cost;
+            week.at_least |= gap;
+            week.unsure |= price.silent;
+        }
+    }
+    let fuel = MissionFuel {
+        week: week.fuel(),
+        all: whole(all),
+        gap: match (week.at_least, all_at_least) {
+            (true, _) => Some(Gap::Week),
+            (false, true) => Some(Gap::All),
+            (false, false) => None,
+        },
+    };
+    ((!days.is_empty()).then_some(fuel), week)
+}
+
+#[cfg(test)]
+#[path = "used_tests.rs"]
+mod tests;

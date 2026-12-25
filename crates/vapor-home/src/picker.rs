@@ -1,0 +1,1254 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What a prompt will start, the words for it, what the chosen model has left, and the lists
+//! of names and folders.
+
+use crate::cursor::{Field, Typed};
+use crate::ends;
+use crate::files::Found;
+use crate::names::{Word, last, words};
+use crate::view::{CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::{curve, usage};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+use vapor_core::choice;
+use vapor_core::strength;
+use vapor_core::usage_outlook::{back, when};
+use vapor_proto::dispatch::Started;
+use vapor_proto::home::{
+    Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, Room, Target,
+    Window,
+};
+use vapor_proto::settings::Quality;
+
+/// How many earlier choices the list of models offers.
+const RECENT: usize = 3;
+/// As many as a model can have, with Ultra.
+const LEVELS: usize = 8;
+
+/// What a tap on a word of the prompt does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Hit {
+    /// Opens the session that was started last.
+    Open,
+    /// Opens or closes the list of models.
+    Models,
+    /// Raises the effort by one level.
+    Raise,
+    /// Switches Ultra.
+    Ultra,
+    /// Enter and Esc.
+    Start,
+    Undo,
+    /// Opens the list of folders.
+    Folders,
+    /// F2.
+    Speak,
+    /// Shows the page with every key.
+    Keys,
+    MakeDefault,
+    Pick(Word),
+    /// Chooses this login for the next start. Only its own page has it.
+    Login(String),
+}
+
+impl Hit {
+    pub(crate) fn tap(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub(crate) fn read(tap: &Tap) -> Option<Self> {
+        serde_json::from_str(&tap.0).ok()
+    }
+}
+
+// ---- The choice ----
+
+/// Every model that some login offers.
+pub(crate) fn models(home: &Home) -> impl Iterator<Item = &Model> {
+    home.models.iter().flat_map(|row| &row.models)
+}
+
+pub(crate) fn find(home: &Home, family: Family) -> Option<&Model> {
+    models(home).find(|m| m.family == family)
+}
+
+pub(crate) fn room(target: Target, home: &Home) -> Room {
+    match target {
+        // The manager waits for usage by itself.
+        Target::Mission => Room::Ready,
+        Target::Model(family) => find(home, family).map_or(Room::NoLogin, |m| m.room),
+    }
+}
+
+/// What the person changed for the next start. Anything absent is the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Pick {
+    target: Option<Target>,
+    /// The level they asked for. It stays while they look at a model that lacks it.
+    effort: Option<Effort>,
+    /// Whether it may split large tasks among agents.
+    ultra: Option<bool>,
+    pub(crate) folder: Option<String>,
+    /// The ID of the login that this start has to use.
+    pub(crate) login: Option<String>,
+}
+
+/// The last different choices that can be made again, newest first. The default isn't one of
+/// them, because Enter alone makes it.
+pub(crate) fn recent(home: &Home) -> Vec<Choice> {
+    let default = Pick::default().wanted(home);
+    let mut found: Vec<Choice> = Vec::new();
+    for old in &home.choices.recent {
+        let offered = match old.target {
+            Target::Model(family) => find(home, family).is_some(),
+            Target::Mission => !home.models.is_empty(),
+        };
+        let again = Pick::of(old).choice(home);
+        let new = !choice::same(&again, &default) && !found.contains(&again);
+        // Without its login it would be another choice.
+        if offered && new && again.login == old.login && found.len() < RECENT {
+            found.push(again);
+        }
+    }
+    found
+}
+
+/// Ultra splits large tasks, so a lower level turns it off, and it raises one that is lower.
+/// Codex has it in place of a level, so a low one beside it would promise what doesn't happen.
+pub(crate) fn goes_with_ultra(effort: Effort) -> bool {
+    effort.is_step() && effort >= Effort::Xhigh
+}
+
+impl Pick {
+    /// The changes that make this choice again.
+    pub(crate) fn of(choice: &Choice) -> Self {
+        Self {
+            target: Some(choice.target),
+            effort: choice.effort,
+            ultra: Some(choice.ultra),
+            folder: choice.folder.clone(),
+            login: choice.login.clone(),
+        }
+    }
+
+    /// The login that the person chose, while Vapor has it and it runs the chosen model.
+    pub(crate) fn named<'a>(&self, home: &'a Home) -> Option<&'a Login> {
+        let id = self.login.as_ref()?;
+        let Target::Model(family) = self.target.unwrap_or(home.choices.default.target) else {
+            return None;
+        };
+        let logins = &mut home.usage.logins.iter();
+        logins.find(|login| login.id == *id && login.client == family.client())
+    }
+
+    /// The changes that ask for the default again, with this level and folder.
+    pub(crate) fn of_default(wanted: &Choice) -> Self {
+        Self {
+            target: None,
+            ..Self::of(wanted)
+        }
+    }
+
+    /// What a start leaves for the next prompt: its folder. The daemon needs a moment to put
+    /// that first in its list, and the next Enter may come sooner.
+    pub(crate) fn after(started: &Choice) -> Self {
+        Self {
+            folder: started.folder.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The exact choice that Enter starts.
+    pub(crate) fn choice(&self, home: &Home) -> Choice {
+        let instead = self.instead(home).map(|(choice, _)| choice);
+        instead.unwrap_or_else(|| self.wanted(home))
+    }
+
+    /// What stands in for the default while that has no room, and why. Whoever names a model or
+    /// a login gets that one or none.
+    pub(crate) fn instead<'a>(&self, home: &'a Home) -> Option<(Choice, &'a str)> {
+        let Instead { choice, why } = home.choices.instead.as_ref()?;
+        let wanted = self.wanted(home);
+        let (Target::Model(wish), Target::Model(family)) = (wanted.target, choice.target) else {
+            return None;
+        };
+        if self.target.is_some() || wanted.login.is_some() {
+            return None;
+        }
+        let (effort, ultra) = if self.effort.is_none() && self.ultra.is_none() {
+            (choice.effort, choice.ultra)
+        } else {
+            // The daemon spoke of the default's own level, and it checks another one like this.
+            let wish = Started {
+                ultra: Some(wanted.ultra),
+                ..Started::new(wish, wanted.effort)
+            };
+            let offered = |other| {
+                let model = find(home, family).filter(|_| other == family);
+                model.map(|model| model.efforts.clone())
+            };
+            let quality = Quality::Best;
+            let runs = strength::counterpart(&wish, family.client(), quality, offered)?.runs;
+            (runs.effort, runs.ultra == Some(true))
+        };
+        let choice = Choice {
+            target: choice.target,
+            effort,
+            ultra,
+            ..wanted
+        };
+        Some((choice, why))
+    }
+
+    /// What the person asks for, whether or not it has room.
+    pub(crate) fn wanted(&self, home: &Home) -> Choice {
+        let default = &home.choices.default;
+        let target = self.target.unwrap_or(default.target);
+        let (effort, ultra) = match target {
+            Target::Mission => (None, false),
+            Target::Model(family) => {
+                let usual = || choice::usual(&home.choices, family);
+                let want = self.effort.unwrap_or_else(usual);
+                let model = find(home, family);
+                let effort = model.map_or(Some(want), |m| choice::fit(&m.efforts, want));
+                let saved = default.ultra && default.target == target;
+                let can = model.is_none_or(|m| m.efforts.contains(&Effort::Ultra));
+                (effort, can && self.ultra.unwrap_or(saved))
+            }
+        };
+        let folder = self.folder.as_ref().or(home.choices.folders.first());
+        Choice {
+            target,
+            effort,
+            ultra,
+            folder: folder.cloned(),
+            login: self.named(home).map(|login| login.id.clone()),
+        }
+    }
+
+    /// The same changes with another model or a mission.
+    pub(crate) fn with(&self, target: Target) -> Self {
+        Self {
+            target: Some(target),
+            ..self.clone()
+        }
+    }
+
+    /// Whether Ctrl+S would change the default.
+    pub(crate) fn differs(&self, home: &Home) -> bool {
+        // A login is chosen for one start, and it never becomes the default.
+        let choice = Choice {
+            login: None,
+            ..self.wanted(home)
+        };
+        !choice::same(&choice, &Self::default().wanted(home))
+    }
+
+    /// One level up, then the highest one with Ultra, and then the lowest again. A model that
+    /// sets its own effort has none to raise.
+    pub(crate) fn raise(&mut self, home: &Home) {
+        let shown = |pick: &Self| {
+            let choice = pick.choice(home);
+            (choice.effort, choice.ultra)
+        };
+        let before = self.clone();
+        // What stands in for the default can lack a level, and a key that changes nothing on the
+        // screen looks broken.
+        for _ in 0..LEVELS {
+            self.raise_wanted(home);
+            if shown(self) != shown(&before) {
+                return;
+            }
+        }
+        *self = before;
+    }
+
+    fn raise_wanted(&mut self, home: &Home) {
+        let choice = self.wanted(home);
+        if let Target::Model(family) = choice.target
+            && let Some(model) = find(home, family)
+            && let Some(effort) = choice.effort
+        {
+            let next = strength::raise(effort, &model.efforts);
+            let last = next.is_none_or(|next| next <= effort);
+            let ultra = last && !choice.ultra && model.efforts.contains(&Effort::Ultra);
+            if !ultra {
+                self.effort = next;
+            }
+            self.ultra = Some(ultra);
+        }
+    }
+
+    /// Turns Ultra on or off. Only a model that offers it has it on.
+    pub(crate) fn switch_ultra(&mut self, home: &Home) {
+        if self.choice(home).ultra {
+            self.ultra = Some(false);
+        } else {
+            self.take(&Word::Effort(Effort::Ultra), home);
+        }
+    }
+
+    pub(crate) fn take(&mut self, word: &Word, home: &Home) {
+        match word {
+            Word::Again(choice) => {
+                self.target = Some(choice.target);
+                self.effort = choice.effort;
+                self.ultra = Some(choice.ultra);
+                self.login = choice.login.clone();
+            }
+            Word::Client(client) => {
+                let usual = choice::first_model(&home.choices, *client);
+                let row = home.models.iter().find(|row| row.client == *client);
+                let families = || row.iter().flat_map(|r| &r.models).map(|m| m.family);
+                let strongest = || strength::models(*client).iter().copied();
+                let family = families().find(|f| *f == usual);
+                let family = family.or_else(|| strongest().find(|f| families().any(|x| x == *f)));
+                let family = family.or_else(|| families().next());
+                self.target = family.map(Target::Model).or(self.target);
+            }
+            Word::Target(target) => self.target = Some(*target),
+            Word::Effort(Effort::Ultra) => {
+                self.ultra = Some(true);
+                if !self.wanted(home).effort.is_none_or(goes_with_ultra) {
+                    self.effort = Some(Effort::Max);
+                }
+            }
+            Word::Effort(effort) => {
+                self.effort = Some(*effort);
+                if !goes_with_ultra(*effort) {
+                    self.ultra = Some(false);
+                }
+            }
+            Word::Folder(path) => self.folder = Some(path.clone()),
+            Word::Folders | Word::File(_) | Word::Command(_) => {}
+        }
+    }
+}
+
+// ---- Words ----
+
+/// The number of a release as people say it, such as `5.6` or `7`.
+fn number(id: &str) -> Option<String> {
+    let (_, mut version) = choice::release(id)?;
+    // The last part is the date of a snapshot.
+    version.truncate(3);
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
+    let parts: Vec<_> = version.iter().map(u32::to_string).collect();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
+/// use or runs on this computer always has its whole name, such as `DeepSeek V3.2`.
+pub(crate) fn name(family: Family, home: &Home) -> String {
+    if family.client() == Client::OpenCode {
+        return full(family, home);
+    }
+    let older = find(home, family).filter(|m| m.newest.is_some());
+    match older.and_then(|m| number(m.release.as_deref()?)) {
+        Some(number) => format!("{} {number}", family.name()),
+        None => family.name().into(),
+    }
+}
+
+/// `Opus 5.6`, or `Opus` while nobody knows the release.
+pub(crate) fn full(family: Family, home: &Home) -> String {
+    let model = find(home, family);
+    if let Some(name) = model.and_then(|m| m.name.clone()) {
+        return name;
+    }
+    let release = model.and_then(|m| m.release.as_deref());
+    match release.and_then(number) {
+        Some(number) => format!("{} {number}", family.name()),
+        None => family.name().into(),
+    }
+}
+
+/// Why a start gets something else than usual: another model while the default has no room, an
+/// older release, or a lower level than the one that the person made its default.
+pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
+    if let Some((_, why)) = pick.instead(home) {
+        return Some(format!("{why}."));
+    }
+    let choice = pick.choice(home);
+    let Target::Model(family) = choice.target else {
+        return None;
+    };
+    let model = find(home, family).filter(|m| m.room == Room::Ready)?;
+    if let Some(newest) = model.newest.as_deref().and_then(number) {
+        return Some(format!("No login with {newest} has room."));
+    }
+    if pick.ultra == Some(true) && !choice.ultra {
+        return Some(match family.client() {
+            Client::Claude | Client::Codex => "No login with room offers Ultra.".into(),
+            Client::Antigravity | Client::OpenCode => format!("{} has no Ultra.", family.name()),
+        });
+    }
+    // Only a level that the person saved for this model says that some login has it.
+    let usual = choice::saved_level(&home.choices, family)?;
+    let lower = pick.effort.is_none() && choice.effort.is_some_and(|level| level < usual);
+    lower.then(|| format!("No login with room offers {}.", usual.name()))
+}
+
+/// OpenCode's models cost money for each start, except the one on this computer.
+fn pays(family: Family) -> bool {
+    family.client() == Client::OpenCode && family != Family::Local
+}
+
+/// A path as a person writes it. `me` is their own folder.
+pub(crate) fn short(path: &str, me: Option<&str>) -> String {
+    match me.and_then(|me| path.strip_prefix(me)) {
+        Some("") => "~".into(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.into(),
+    }
+}
+
+/// The end of a path in at most `width` cells, because its last folder says the most.
+pub(crate) fn tail(path: &str, width: usize) -> String {
+    tail_by(path, width, CellWidth::width)
+}
+
+fn tail_by(path: &str, width: usize, mut cells: impl FnMut(&str) -> usize) -> String {
+    let mut end = path.len();
+    let mut room = width;
+    let mut suffix = None;
+    // Count each folder with its slash. Only the whole path can use the ellipsis cell.
+    let starts = path.rmatch_indices('/').map(|(at, _)| at);
+    for at in starts.chain([0]) {
+        let Some(left) = room.checked_sub(cells(&path[at..end])) else {
+            break;
+        };
+        if at == 0 {
+            return path.into();
+        }
+        if left > 0 && at + 1 < path.len() {
+            suffix = Some(&path[at..]);
+        }
+        room = left;
+        end = at;
+    }
+    match suffix {
+        Some(end) => format!("…{end}"),
+        None => cut(last(path), width),
+    }
+}
+
+/// A hold and an empty login both give the model no room. When logins differ,
+/// the board doesn't know which of them offer this model.
+fn on_hold(target: Target, home: &Home) -> bool {
+    let Target::Model(family) = target else {
+        return false;
+    };
+    let mut logins = home
+        .usage
+        .logins
+        .iter()
+        .filter(|l| l.client == family.client())
+        .peekable();
+    logins.peek().is_some() && logins.all(|l| matches!(l.state, LoginState::OnHold { .. }))
+}
+
+/// The login that a start has to name, because no other one has the model and this one is
+/// separate.
+fn apart(target: Target, home: &Home) -> Option<&Login> {
+    let Target::Model(family) = target else {
+        return None;
+    };
+    let model = find(home, family).filter(|m| m.room == Room::NoLogin)?;
+    let first = model.order.first()?;
+    home.usage.logins.iter().find(|login| login.id == *first)
+}
+
+/// Why something can't start, or when it comes back.
+pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
+    match room(target, home) {
+        Room::Ready => None,
+        Room::UsedUp { .. } if on_hold(target, home) => Some("on hold".into()),
+        Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
+        Room::UsedUp { until: None } => Some("no room".into()),
+        Room::NoLogin if apart(target, home).is_some() => Some("separate".into()),
+        Room::NoLogin => Some("signed out".into()),
+    }
+}
+
+/// Why the login that the person chose can't start this model, as far as the screen knows. The
+/// daemon looks again, also at a limit that only this model has.
+fn refuses(login: &Login, model: &str) -> Option<String> {
+    let who = &login.name;
+    Some(match login.state {
+        LoginState::Ready | LoginState::Unknown => return None,
+        LoginState::SignedOut => format!("{who} is signed out."),
+        LoginState::OnHold { .. } => format!("{who} is on hold."),
+        LoginState::Parked => format!("{who} isn't the active login."),
+        LoginState::Empty | LoginState::Kept => format!("{who} has no room for {model}."),
+    })
+}
+
+/// Why this choice can't start, if it can't. Vapor never picks another model by itself.
+pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
+    let target = pick.choice(home).target;
+    let name = Word::Target(target).text();
+    if let Some(login) = pick.named(home) {
+        return refuses(login, &name);
+    }
+    Some(match room(target, home) {
+        Room::Ready => return None,
+        Room::NoLogin => match apart(target, home) {
+            Some(login) => {
+                let login = usage::name(login, &home.usage.logins);
+                format!("Only {login} offers {name}. Start it on that login's page.")
+            }
+            None => format!("No signed-in login offers {name}."),
+        },
+        Room::UsedUp { until } => {
+            let why = if on_hold(target, home) {
+                format!("Every login for {name} is on hold.")
+            } else {
+                format!("No login has room for {name}.")
+            };
+            match until {
+                Some(at) => format!("{why} It's {}.", back(at, cx.now, cx.utc_offset)),
+                None => why,
+            }
+        }
+    })
+}
+
+/// A word to click, with the space on both sides that the highlight needs.
+fn word(tone: Tone, text: &str, does: Word) -> Piece {
+    Piece::tap(tone, format!(" {text} "), Hit::Pick(does).tap())
+}
+
+pub(crate) fn space(cells: usize) -> Option<Piece> {
+    (cells > 0).then(|| Piece::new(Tone::Text, " ".repeat(cells)))
+}
+
+pub(crate) fn width(pieces: &[Piece]) -> usize {
+    pieces.iter().map(Piece::width).sum()
+}
+
+/// The next place in a list, and from its end to its start.
+pub(crate) fn around(at: usize, len: usize, forward: bool) -> usize {
+    match (len, forward) {
+        (0, _) => 0,
+        (_, true) => (at + 1) % len,
+        (_, false) => (at + len - 1) % len,
+    }
+}
+
+/// On a phone, every row has a blank one under it for a thumb.
+pub(crate) fn thumb(cx: &Cx) -> Option<Line> {
+    cx.narrow().then(Line::blank)
+}
+
+/// What the chosen model has left, for the column beside the board: the logins that can run
+/// it, in the order in which Vapor takes them, each with the curve of its week. With few rows,
+/// the curves go first.
+pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
+    let choice = pick.choice(home);
+    let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
+    let about = |text: &str| {
+        let rows = wrap(text, cx.width.into(), 0).into_iter();
+        rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
+    };
+    let Target::Model(family) = choice.target else {
+        lines.extend(about(
+            "A manager picks the models and keeps the work going.",
+        ));
+        return lines;
+    };
+    let model = find(home, family);
+    let release = model.and_then(|m| m.release.as_deref());
+    let release = release.map(|id| Piece::new(Tone::Dim, id));
+    lines[0].right.extend(release);
+
+    let all = &home.usage.logins;
+    let order = model
+        .iter()
+        .flat_map(|m| m.order_for(choice.effort, choice.ultra));
+    let login = |id: &String| all.iter().find(|login| login.id == *id);
+    let logins: Vec<_> = match pick.named(home) {
+        Some(only) => vec![only],
+        None => order.filter_map(login).collect(),
+    };
+    let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
+    let who = match (refusal(pick, home, cx), &names[..]) {
+        (Some(why), _) => why,
+        (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
+        (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
+        (None, []) => String::new(),
+        (None, [only]) => format!("Uses {only}."),
+        (None, [first, then @ ..]) => format!("Uses {first} first, then {}.", then.join(", then ")),
+    };
+    lines.extend(about(&who));
+    lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
+
+    let named = logins.iter().zip(&names);
+    let rows = named.map(|(login, name)| login_rows(login, name, family, cx));
+    let rows: Vec<_> = rows.collect();
+    let used = lines.len() + rows.iter().map(|rows| rows.len() + 1).sum::<usize>();
+    let free = usize::from(cx.rows).saturating_sub(used) / rows.len().max(1);
+    // The days stand below a curve, and a blank row on each side of the login's other limits.
+    let high = free.saturating_sub(3).min(8) as u16;
+    for (login, mut rows) in logins.into_iter().zip(rows) {
+        lines.push(Line::blank());
+        if high >= 3 {
+            let mut week = curve::week(login, high, cx);
+            if rows.len() > 1 {
+                week.push(Line::blank());
+            }
+            rows.splice(1..1, week);
+            rows.push(Line::blank());
+        }
+        lines.extend(rows);
+    }
+    lines
+}
+
+/// The limits of a login that count for this model, the one for every model first.
+fn limits(login: &Login, family: Family) -> impl Iterator<Item = &Window> {
+    let counts = move |limit: &&Window| limit.only.is_none_or(|only| only == family);
+    login.windows.iter().filter(counts)
+}
+
+/// A row for each limit. The login's name takes the place of the first one's.
+fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
+    let dim = |text: String| Piece::new(Tone::Dim, text);
+    let row = |limit: &Window| {
+        let back = limit.resets.map(|at| when(at, cx.now, cx.utc_offset));
+        let mut right = Vec::from_iter(back.map(|at| dim(format!("resets {at}   "))));
+        right.push(Piece::new(Tone::Text, format!("{}%", limit.left)));
+        Line::new("", vec![dim(limit.name.clone())]).right(right)
+    };
+    let mut rows: Vec<_> = limits(login, family).map(row).collect();
+    if rows.is_empty() {
+        rows.push(Line::default().right(vec![dim("not read yet".into())]));
+    }
+    let head = &mut rows[0];
+    head.left = vec![Piece::new(Tone::Text, name)];
+    let many = if login.sessions == 1 { "" } else { "s" };
+    let sessions = dim(format!("   {} session{many}", login.sessions));
+    let all = width(&head.left) + sessions.width() + 2 + width(&head.right);
+    if login.sessions > 0 && all <= usize::from(cx.width) {
+        head.left.push(sessions);
+    }
+    rows
+}
+
+// ---- The lists ----
+
+/// The part of a list that shows: a phone's keyboard covers the rest.
+fn shown(at: usize, len: usize, most: usize, cx: &Cx) -> std::ops::Range<usize> {
+    let most = if cx.narrow() { 4 } else { most };
+    let top = (at + 1).saturating_sub(most);
+    top..len.min(top + most)
+}
+
+/// What a name stands for, from the most words to the fewest.
+fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<String> {
+    let model = |family: Family| {
+        let mark = match find(home, family).map(Model::cost) {
+            Some(Cost::PerRequest) => " $",
+            Some(Cost::Local) => " local",
+            _ => "",
+        };
+        let client = family.client().name();
+        let full = full(family, home);
+        vec![format!("{client} · {full}{mark}"), client.into()]
+    };
+    let both = |words: [&str; 2]| words.map(str::to_owned).to_vec();
+    match (name, choice.target) {
+        (Word::Folder(path), _) => vec![short(path, me)],
+        (Word::Folders, _) => both(["lists your folders", "folders"]),
+        (Word::File(_), _) => Vec::new(),
+        (Word::Command(command), _) => both(command.about()),
+        (Word::Effort(Effort::Ultra), _) => {
+            both(["splits large tasks among agents", "splits large tasks"])
+        }
+        (Word::Effort(_), _) => both(["effort", "effort"]),
+        (_, Target::Model(family)) => model(family),
+        (_, Target::Mission) => both(["a manager picks the models", "a manager picks"]),
+    }
+}
+
+/// A path with the letters that were typed. Its start gives way when there is no room.
+fn path(file: &Found, tone: Tone, room: usize) -> Vec<Piece> {
+    let shown = tail(&file.path, room.saturating_sub(1));
+    let words = shown.trim_start_matches('…');
+    let mut pieces = vec![Piece::new(tone, "@")];
+    if !file.path.ends_with(words) {
+        // Even the name of the file is too long.
+        pieces.push(Piece::new(tone, shown));
+        return pieces;
+    }
+    pieces.extend((words.len() < shown.len()).then(|| Piece::new(Tone::Dim, "…")));
+    let gone = file.path.len() - words.len();
+    let mut at = gone;
+    let mut push = |tone, end: usize, at: &mut usize| {
+        if end > *at {
+            pieces.push(Piece::new(tone, &file.path[*at..end]));
+            *at = end;
+        }
+    };
+    for mark in file.marks.iter().filter(|mark| mark.start >= gone) {
+        push(tone, mark.start, &mut at);
+        push(Tone::Match, mark.end, &mut at);
+    }
+    push(tone, file.path.len(), &mut at);
+    pieces
+}
+
+/// The names, files, or commands that fit what is typed, one in a row.
+pub(crate) fn list(
+    (names, at): &(Vec<Word>, Option<usize>),
+    files: &[Found],
+    pick: &Pick,
+    home: &Home,
+    cx: &Cx,
+    me: Option<&str>,
+) -> Vec<Line> {
+    let commands = matches!(names.first(), Some(Word::Command(_)));
+    let seen = shown(
+        at.unwrap_or(0),
+        names.len(),
+        if commands { 8 } else { 6 },
+        cx,
+    );
+    let width = usize::from(cx.width);
+    let labels = names.iter().filter(|name| !matches!(name, Word::File(_)));
+    let label = labels.map(|name| name.typed().width()).max().unwrap_or(0);
+    let label = label.min(width / 3) + 2;
+
+    let choices: Vec<_> = names[seen.clone()]
+        .iter()
+        .map(|name| match name {
+            Word::Again(_) | Word::Client(_) | Word::Target(_) => {
+                let mut pick = pick.clone();
+                pick.take(name, home);
+                pick.choice(home)
+            }
+            // A mission has no login, so nothing stands at the right of these.
+            _ => pick.with(Target::Mission).choice(home),
+        })
+        .collect();
+    let mut ends = ends::column(&choices, width / 3, home, cx).into_iter();
+    let first_file = names.len() - files.len();
+
+    let mut lines = Vec::new();
+    for ((i, name), choice) in seen.map(|i| (i, &names[i])).zip(&choices) {
+        let mut end = ends.next().unwrap_or_default();
+        let on = *at == Some(i);
+        let tap = Hit::Pick(name.clone()).tap();
+        let tone = match away(choice.target, home, cx) {
+            _ if on => Tone::Title,
+            None => Tone::Text,
+            Some(_) => Tone::Dim,
+        };
+        let left = if let Some(file) = i.checked_sub(first_file).and_then(|i| files.get(i)) {
+            path(file, tone, width)
+        } else {
+            if let Word::Command(command) = name
+                && let Some([word, sign]) = command.key()
+            {
+                end.push(Piece::new(Tone::Dim, ends::key(cx, word, sign)));
+            }
+            let text = cut(&name.typed(), width);
+            let used = label.max(text.width() + 2);
+            let mut left = vec![Piece::tap(tone, &*text, tap.clone())];
+            left.extend(space(used - text.width()));
+            let about = about(name, choice, home, me);
+            let fitting = |end: &[Piece]| {
+                let taken = used
+                    + if end.is_empty() {
+                        0
+                    } else {
+                        self::width(end) + 2
+                    };
+                let room = width.saturating_sub(taken);
+                let words = about.iter().find(|words| words.width() <= room).cloned();
+                // The end of a path says the most.
+                let is_path = matches!(name, Word::Folder(_)) && room > 4;
+                words.or_else(|| {
+                    let path = about.last().filter(|_| is_path)?;
+                    Some(tail(path, room))
+                })
+            };
+            let mut words = fitting(&end);
+            if words.is_none() && matches!(name, Word::Command(_)) {
+                end.clear();
+                words = fitting(&end);
+            }
+            let words = words.unwrap_or_default();
+            left.push(Piece::new(Tone::Dim, words));
+            left
+        };
+        lines.push(Line {
+            tap: Some(Tap(tap)),
+            marked: on,
+            ..Line::new(format!("name {i}"), left).right(end)
+        });
+        lines.extend(thumb(cx));
+    }
+    lines
+}
+
+/// The list of folders, with a field to find one or to type another.
+#[derive(Debug, Clone)]
+pub(crate) struct Folders {
+    field: Field,
+    at: usize,
+    /// Only this Tab can still add letters. Editing or closing the field drops it.
+    pending: Option<Arc<OnceLock<String>>>,
+}
+
+impl Folders {
+    pub(crate) fn open() -> Self {
+        Self {
+            field: Field::one_line(),
+            at: 0,
+            pending: None,
+        }
+    }
+
+    fn path(typed: &str, me: Option<&str>) -> Option<String> {
+        match (typed.strip_prefix('~'), me) {
+            (Some(rest), Some(me)) if rest.is_empty() || rest.starts_with('/') => {
+                Some(format!("{me}{rest}"))
+            }
+            _ => typed.starts_with('/').then(|| typed.to_owned()),
+        }
+    }
+
+    /// Tab on a search or on another highlighted row still picks that folder.
+    pub(crate) fn complete(
+        &mut self,
+        me: Option<&str>,
+        reader: Option<&mut crate::run::FolderReader>,
+    ) -> bool {
+        let typed = self.field.text();
+        let Some(path) = Self::path(typed, me).filter(|_| self.at == 0) else {
+            return false;
+        };
+        if self.field.at() != typed.len() || self.pending.is_some() {
+            return true;
+        }
+        if typed == "~" {
+            self.field.insert("/");
+        } else if let Some(reader) = reader {
+            self.pending = Some(reader.lookup(path));
+        }
+        true
+    }
+
+    pub(crate) fn completed(&mut self) {
+        if let Some(rest) = self.pending.as_ref().and_then(|p| p.get()) {
+            self.field.insert(rest);
+            self.pending = None;
+        }
+    }
+
+    /// The path that was typed, if it is one, and then the folders that have these letters.
+    fn matches(&self, home: &Home, me: Option<&str>) -> Vec<String> {
+        let typed = self.field.text().trim();
+        let path = Self::path(typed, me).map(|p| match p.trim_end_matches('/') {
+            "" => "/".to_owned(),
+            p => p.to_owned(),
+        });
+        let letters = typed.to_lowercase();
+        let known = home.choices.folders.iter().filter(|p| {
+            short(p, me).to_lowercase().contains(&letters) && path.as_ref() != Some(*p)
+        });
+        path.clone().into_iter().chain(known.cloned()).collect()
+    }
+
+    pub(crate) fn chosen(&self, home: &Home, me: Option<&str>) -> Option<String> {
+        // Enter arriving with Tab must not choose the unfinished path.
+        if self.pending.is_some() {
+            return None;
+        }
+        self.matches(home, me).into_iter().nth(self.at)
+    }
+
+    pub(crate) fn paste(&mut self, text: &str) {
+        self.pending = None;
+        self.field.paste(text);
+        self.at = 0;
+    }
+
+    pub(crate) fn key(&mut self, key: Key, home: &Home, cx: &Cx, me: Option<&str>) {
+        self.pending = None;
+        let len = self.matches(home, me).len();
+        match key.code {
+            Code::Up | Code::Down => self.at = around(self.at, len, key.code == Code::Down),
+            _ if self.field.key(key, cx) == Typed::Changed => self.at = 0,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn field_lines(&self, cx: &Cx) -> Vec<Line> {
+        let one = Cx { rows: 1, ..*cx };
+        let mut lines = self.field.lines("folder", "Find or type a folder", &one);
+        for line in &mut lines {
+            // The prompt's field would take this tap for its own.
+            line.tap = None;
+        }
+        lines
+    }
+
+    pub(crate) fn lines(&self, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
+        let mut lines = self.field_lines(cx);
+        let all = self.matches(home, me);
+        for i in shown(self.at, all.len(), 6, cx) {
+            let tone = if i == self.at { Tone::On } else { Tone::Text };
+            let text = tail(&short(&all[i], me), cx.width.into());
+            let name = Word::Folder(all[i].clone());
+            lines.push(Line {
+                tap: Some(Tap(Hit::Pick(name.clone()).tap())),
+                ..Line::new(format!("folder {i}"), vec![word(tone, &text, name)])
+            });
+            lines.extend(thumb(cx));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::chooser::Chooser;
+    use crate::ends;
+
+    pub(crate) const CX: Cx = Cx {
+        width: 75,
+        rows: 10,
+        focused: true,
+        now: crate::sample::NOW,
+        utc_offset: 0,
+        pictures: false,
+        room: None,
+        tall: false,
+        tiles: false,
+        beside: None,
+    };
+
+    #[test]
+    fn a_release_has_the_number_that_people_say() {
+        let said = |id| number(id).unwrap_or_default();
+        assert_eq!(said("claude-opus-5-6"), "5.6");
+        assert_eq!(said("claude-opus-6-20261224"), "6");
+        assert_eq!(said("gpt-6.3.1-astra"), "6.3.1");
+        assert_eq!(said("gemini-helium"), "");
+    }
+
+    /// The day of the drawings, with room for every model.
+    pub(crate) fn sample() -> Home {
+        let mut home = crate::sample::quiet();
+        home.choices.folders = vec!["/Users/me/src/api".into(), "/Users/me/src/site".into()];
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.room = Room::Ready;
+        }
+        let logins = &mut home.usage.logins;
+        logins.retain(|l| ["Claude A", "Codex A"].contains(&&*l.name));
+        for login in logins {
+            login.windows[0].left = if login.client == Client::Claude {
+                62
+            } else {
+                18
+            };
+        }
+        let left: Vec<_> = home.usage.logins.iter().map(|l| l.id.clone()).collect();
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.order.retain(|id| left.contains(id));
+        }
+        home
+    }
+
+    /// Every login of the busy day, in the order that the daemon would take them.
+    pub(crate) fn all_logins(home: &mut Home) {
+        home.usage.logins = crate::sample::busy().usage.logins;
+        let models = |home: Home| home.models.into_iter().flat_map(|row| row.models);
+        let mut all = models(crate::sample::quiet());
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.order = all.next().unwrap().order;
+        }
+    }
+
+    fn model(family: Family, effort: Effort) -> Choice {
+        Choice {
+            target: Target::Model(family),
+            effort: Some(effort),
+            ultra: false,
+            folder: None,
+            login: None,
+        }
+    }
+
+    #[test]
+    fn earlier_choices_leave_out_the_default_and_what_nobody_offers() {
+        let mut home = sample();
+        home.choices.recent = vec![
+            model(Family::Opus, Effort::Max),
+            model(Family::Local, Effort::High),
+            model(Family::Sol, Effort::Ultra),
+            // An earlier Vapor called the switch a level. Sol ran at max with it.
+            model(Family::Sol, Effort::Max),
+            model(Family::Astra, Effort::Low),
+            Choice {
+                target: Target::Mission,
+                effort: None,
+                ultra: false,
+                folder: None,
+                login: None,
+            },
+            model(Family::Terra, Effort::Low),
+        ];
+        let names = |home: &Home| recent(home).iter().map(words).collect::<Vec<_>>();
+        assert_eq!(names(&home), ["Sol max", "Astra low", "Mission"]);
+        // Another default lets the old one in.
+        choice::make_default(&mut home.choices, &model(Family::Sol, Effort::Max));
+        assert_eq!(names(&home), ["Opus max", "Astra low", "Mission"]);
+    }
+
+    #[test]
+    fn a_chosen_login_counts_while_vapor_has_it_and_it_runs_the_model() {
+        let mut home = sample();
+        let id = |home: &Home, client: Client| {
+            let login = home.usage.logins.iter().find(|l| l.client == client);
+            login.unwrap().id.clone()
+        };
+        let (claude, codex) = (id(&home, Client::Claude), id(&home, Client::Codex));
+        let on = |login: &str| Pick {
+            login: Some(login.into()),
+            ..Pick::default()
+        };
+        let pick = on(&claude);
+        assert_eq!(pick.choice(&home).login, Some(claude.clone()));
+        assert!(!pick.differs(&home), "a login never becomes the default");
+        assert_eq!(Pick::after(&pick.choice(&home)).login, None);
+        assert_eq!(on(&codex).choice(&home).login, None, "it can't run Opus");
+        let mission = Pick {
+            target: Some(Target::Mission),
+            ..pick.clone()
+        };
+        assert_eq!(mission.choice(&home).login, None);
+
+        // Enter starts it only on this login. Another one with room doesn't help.
+        let mut full = home.clone();
+        let login = full.usage.logins.iter_mut().find(|l| l.id == claude);
+        login.unwrap().state = LoginState::Empty;
+        assert_eq!(refusal(&Pick::default(), &full, &CX), None);
+        assert_eq!(
+            refusal(&pick, &full, &CX).as_deref(),
+            Some("Claude A has no room for Opus.")
+        );
+
+        home.choices.recent = vec![pick.choice(&home)];
+        let again = recent(&home);
+        assert_eq!(
+            again.len(),
+            1,
+            "the default without the login is another one"
+        );
+        let mut taken = Pick::default();
+        taken.take(&Word::Again(again[0].clone()), &home);
+        assert_eq!(taken.choice(&home).login, Some(claude.clone()));
+        home.usage.logins.retain(|login| login.id != claude);
+        assert!(recent(&home).is_empty(), "the login is gone");
+        assert_eq!(pick.choice(&home).login, None);
+    }
+
+    #[test]
+    fn a_model_that_only_a_separate_login_has_names_that_login() {
+        let mut home = sample();
+        let claude = &mut home.models[0].models;
+        let opus = claude.iter_mut().find(|m| m.family == Family::Opus);
+        let opus = opus.unwrap();
+        (opus.room, opus.order) = (Room::NoLogin, vec!["claude-a".into()]);
+        let target = Target::Model(Family::Opus);
+        let mut pick = Pick::default().with(target);
+        assert_eq!(away(target, &home, &CX).as_deref(), Some("separate"));
+        let why = "Only Claude A offers Opus. Start it on that login's page.";
+        assert_eq!(refusal(&pick, &home, &CX).as_deref(), Some(why));
+        let shown = |pick: &Pick| {
+            let lines = preview(pick, &home, &CX);
+            lines.iter().map(Line::text).collect::<Vec<_>>().join("\n")
+        };
+        assert!(shown(&pick).contains(why), "{}", shown(&pick));
+
+        pick.login = Some("claude-a".into());
+        assert_eq!(refusal(&pick, &home, &CX), None);
+        assert!(shown(&pick).contains("Uses Claude A."), "{}", shown(&pick));
+    }
+
+    #[test]
+    fn the_logins_beside_the_models_are_those_that_a_start_can_use() {
+        let mut home = sample();
+        all_logins(&mut home);
+        let claude = home
+            .usage
+            .logins
+            .iter()
+            .filter(|l| l.client == Client::Claude);
+        let ids: Vec<_> = claude.map(|login| login.id.clone()).collect();
+        assert!(ids.len() > 1);
+        let last = ids.last().unwrap();
+        let pick = Pick {
+            login: Some(last.clone()),
+            ..Pick::default()
+        };
+        let login = home
+            .usage
+            .logins
+            .iter_mut()
+            .find(|l| l.id == *last)
+            .unwrap();
+        login.state = LoginState::Ready;
+        let name = usage::name(pick.named(&home).unwrap(), &home.usage.logins);
+        let lines = preview(&pick, &home, &CX);
+        let text: Vec<_> = lines.iter().map(Line::text).collect();
+        assert!(text.contains(&format!("Uses {name}.")), "{text:?}");
+    }
+
+    #[test]
+    fn a_client_picks_its_own_model_or_the_first_one_it_has() {
+        let mut home = sample();
+        let pick = |home: &Home, client| {
+            let mut pick = Pick::default();
+            pick.take(&Word::Client(client), home);
+            words(&pick.choice(home))
+        };
+        assert_eq!(pick(&home, Client::Antigravity), "Neon xhigh");
+        assert_eq!(pick(&home, Client::OpenCode), "DeepSeek");
+        choice::make_default(&mut home.choices, &model(Family::Carbon, Effort::Low));
+        assert_eq!(pick(&home, Client::Antigravity), "Carbon low");
+        // Only a local model is set up.
+        home.models[3].models.truncate(1);
+        home.models[3].models[0].family = Family::Local;
+        assert_eq!(pick(&home, Client::OpenCode), "Local");
+    }
+
+    /// Claude has one login with room left, and the person put it on hold.
+    pub(crate) fn hold_claude(home: &mut Home, until: Option<u64>) {
+        let logins = &mut home.usage.logins;
+        let login = logins
+            .iter_mut()
+            .find(|l| l.client == Client::Claude)
+            .unwrap();
+        login.state = LoginState::OnHold {
+            until,
+            reason: String::new(),
+        };
+        for model in &mut home.models[0].models {
+            model.room = Room::UsedUp { until };
+            model.order.clear();
+        }
+    }
+
+    #[test]
+    fn a_timed_hold_explains_the_wait_only_if_every_login_is_held() {
+        let mut home = sample();
+        hold_claude(&mut home, Some(CX.now + 3_600));
+        let pick = Pick::default();
+        let opus = pick.choice(&home).target;
+        assert_eq!(away(opus, &home, &CX).as_deref(), Some("on hold"));
+        assert_eq!(
+            refusal(&pick, &home, &CX).as_deref(),
+            Some("Every login for Opus is on hold. It's back at 4:20pm.")
+        );
+
+        let empty = |l: &Login| l.client == Client::Claude && l.state == LoginState::Empty;
+        let other = crate::sample::quiet()
+            .usage
+            .logins
+            .into_iter()
+            .find(empty)
+            .unwrap();
+        home.usage.logins.push(other);
+        assert_eq!(away(opus, &home, &CX).as_deref(), Some("back at 4:20pm"));
+    }
+
+    #[test]
+    fn a_path_keeps_its_end() {
+        let me = Some("/Users/me");
+        assert_eq!(short("/Users/me", me), "~");
+        assert_eq!(short("/Users/me/src/api", me), "~/src/api");
+        assert_eq!(short("/Users/mean", me), "/Users/mean");
+        assert_eq!(
+            tail("~/src/vapor/lanes/prompt", 24),
+            "~/src/vapor/lanes/prompt"
+        );
+        assert_eq!(tail("~/src/vapor/lanes/prompt", 20), "…/vapor/lanes/prompt");
+        assert_eq!(tail("~/src/vapor/lanes/prompt", 15), "…/lanes/prompt");
+        assert_eq!(tail("~/src/vapor/lanes/prompt", 5), "prom…");
+        assert_eq!(tail("~/src/api", 0), "");
+        assert_eq!(tail("/src/鍵/e\u{301}", 6), "…/鍵/e\u{301}");
+        assert_eq!(tail("/src/api/", 3), "api");
+    }
+
+    #[test]
+    fn a_long_path_measures_each_folder_at_most_once() {
+        let path = "/a".repeat(50_000);
+        let mut scanned = 0;
+        let shown = tail_by(&path, 75, |part| {
+            scanned += part.len();
+            // One more folder than the 37 that fit is enough to stop.
+            assert!(scanned <= 76);
+            part.width()
+        });
+        assert_eq!(shown, format!("…{}", "/a".repeat(37)));
+
+        let mut folders = Folders::open();
+        folders.paste(&path);
+        let home = sample();
+        for width in [40, 60, 80] {
+            let lines = folders.lines(&home, &Cx { width, ..CX }, None);
+            let row = lines.iter().find(|line| line.key == "folder 0").unwrap();
+            let end = "/a".repeat(usize::from(width / 2 - 1));
+            assert_eq!(row.text().trim(), format!("…{end}"));
+        }
+        assert_eq!(folders.chosen(&home, None).as_deref(), Some(path.as_str()));
+    }
+
+    /// Local makes a fourth model in OpenCode's row, and every width has a place for it.
+    #[test]
+    fn every_word_fits_on_a_pane_of_any_width() {
+        let mut home = sample();
+        let mut local = home.models[3].models[0].clone();
+        local.family = Family::Local;
+        home.models[3].models.push(local);
+        home.choices
+            .folders
+            .insert(0, format!("/src/{}", "long-".repeat(9)));
+        for wide in 30..=120 {
+            let cx = Cx { width: wide, ..CX };
+            for row in &home.models {
+                for model in &row.models {
+                    let pick = Pick {
+                        target: Some(Target::Model(model.family)),
+                        ..Pick::default()
+                    };
+                    let list = Chooser::open(&pick, &home);
+                    let mut lines = list.lines(&pick, &home, &cx, false);
+                    let keys = ends::of_prompt(&cx, true);
+                    lines.push(ends::place(&pick, &home, &cx, &keys, None));
+                    // The loop may cut what the list says about a mission.
+                    for line in lines.iter().filter(|l| l.key != "Mission") {
+                        let used = usize::from(line.indent) + width(&line.left);
+                        let gap = if line.right.is_empty() { 0 } else { 2 };
+                        let all = used + gap + width(&line.right);
+                        // The spaces of the first and the last word hang over the edges.
+                        assert!(all <= usize::from(wide) + 2, "{wide}: {}", line.text());
+                    }
+                    let name = |l: &Line| l.text().contains(model.family.name());
+                    assert!(lines.iter().any(name), "{wide}");
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,677 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A session whose own login has room again, beside clients that act as the installed ones
+//! do when their conversation is opened a second time.
+
+use super::*;
+
+const HELD: &str = "\x1b[2J\x1b[H  >_ OpenAI Codex (v0.179.0)\r\n     ~/work\r\n\r\n› Build it.\r\n\r\n\r\n  🔒  This conversation is open in another app          r to retry\r\n      Close it there and press R to continue here.\r\n\r\n   r retry   f fork   ←/esc command center   ⌃c/q exit   ⌃t transcript";
+
+/// The login stays full until the running client receives the host's focus report.
+struct Meters {
+    pool: PathBuf,
+    account: AccountRecord,
+    focused: PathBuf,
+}
+
+impl Meters {
+    fn read(&self) {
+        let mut account = self.account.clone();
+        let usage = account.usage.as_mut().unwrap();
+        usage.observed_at_secs = now_secs();
+        usage.five_hour = Some(vapor_proto::QuotaWindow {
+            used: if self.focused.exists() {
+                vapor_proto::BasisPoints(0)
+            } else {
+                vapor_proto::BasisPoints::FULL
+            },
+            resets_at_secs: Some(now_secs() + 5 * 3600),
+            window_secs: 18_000,
+        });
+        LocalPoolStore::open(self.pool.clone())
+            .unwrap()
+            .upsert_account(account)
+            .unwrap();
+    }
+}
+
+/// The host refocuses the pane while the client waits.
+struct Host(BufWriter, Option<mpsc::Sender<Vec<u8>>>);
+
+impl Write for Host {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.0.write(buf)?;
+        let text = self.0.text();
+        let waits = ["will try again", "goes on after that"];
+        if waits.iter().any(|words| text.contains(words))
+            && let Some(keys) = self.1.take()
+        {
+            keys.send(b"\x1b[I".to_vec()).unwrap();
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Only the client that already owns the conversation may take the continuation.
+pub(super) fn assert_goes_on(provider: ProviderKind, limit: &str, switching_off: bool) {
+    let dir = unique_temp_dir("second-look");
+    let login = dir.join("login");
+    let slug = claude::slug_for_cwd(dir.to_str().unwrap());
+    fs::create_dir_all(login.join("sessions/2026")).unwrap();
+    fs::create_dir_all(login.join("projects").join(&slug)).unwrap();
+    let rollout = login.join("sessions/2026/rollout-1.jsonl");
+    let meta = serde_json::json!({"type":"session_meta","payload":{
+        "id":"client", "cwd":&*dir, "source":"cli", "thread_source":"user"
+    }});
+    fs::write(&rollout, format!("{meta}\n")).unwrap();
+
+    let codex = provider == ProviderKind::Codex;
+    let (idle, working) = if codex {
+        (
+            vapor_vt::samples::CODEX_IDLE,
+            vapor_vt::samples::CODEX_WORKING,
+        )
+    } else {
+        (
+            vapor_vt::samples::CLAUDE_LIMIT_HISTORY,
+            vapor_vt::samples::CLAUDE_WORKING,
+        )
+    };
+    // Codex records the turn that the limit cuts off.
+    let hold = if codex {
+        format!(
+            "exec 3>>'{}'\n\
+             now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+             for payload in '\"task_started\"' '\"user_message\",\"message\":\"Build it.\"' \
+             '\"task_complete\",\"last_agent_message\":null,\"error\":{{\"codex_error_info\":\"usage_limit_exceeded\"}}'; do\n\
+             printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"turn_id\":\"one\",\"type\":%s}}}}\\n' \"$now\" \"$payload\" >&3\n\
+             done",
+            rollout.display()
+        )
+    } else {
+        String::new()
+    };
+    let original = dir.join("original");
+    let reopen = if codex {
+        // Only one Codex can own this conversation at a time.
+        format!(
+            r#"while [ "$id" = client ] && kill -0 "$(< '{}')" 2>/dev/null; do
+                    printf '%s' "$(< '{}')"
+                    read -r -n 1 || exit 8
+                done
+                exec 3>>'{}'"#,
+            original.display(),
+            frame_file(&dir, "held", HELD),
+            rollout.display()
+        )
+    } else {
+        // Claude Code updates the time without appending a record, then replays history.
+        format!(
+            r#"touch -c 'login/projects/{slug}/'"$id.jsonl"
+                printf '{{"pid":%s,"sessionId":"%s","cwd":{}}}' "$$" "$id" > '{}/sessions/'"$$.json""#,
+            serde_json::to_string(&*dir).unwrap(),
+            login.display()
+        )
+    };
+    let typed = dir.join("typed");
+    let starts = dir.join("starts");
+    let focused = dir.join("focused");
+    let script = dir.join("client.sh");
+    write_script(
+        &script,
+        &format!(
+            r#"#!/bin/bash
+{MOCK_CLIENT_TIMEOUT}
+echo start >> '{starts}'
+stty -echo
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session-id) echo '{{}}' > 'login/projects/{slug}/'"$2.jsonl" ;;
+        resume|--resume)
+            id=$2
+            {reopen}
+            printf '%s' "$(< '{idle}')"
+            IFS= read -r line || exit 8
+            printf '%s' "$line" > '{typed}'
+            exit 0 ;;
+    esac
+    shift
+done
+echo $$ > '{original}'
+{hold}
+stty -icanon icrnl
+printf '%s' "$(< '{limit}')"
+IFS= read -r -n 3 focus || exit 9
+[ "$focus" = $'\033[I' ] || exit 10
+stty icanon icrnl
+: > '{focused}'
+IFS= read -r line || exit 11
+printf '%s' "$line" > '{typed}'
+printf '%s' "$(< '{working}')"
+"#,
+            working = frame_file(&dir, "working", working),
+            starts = starts.display(),
+            typed = typed.display(),
+            original = original.display(),
+            focused = focused.display(),
+            idle = frame_file(&dir, "idle", idle),
+            limit = frame_file(&dir, "limit", limit),
+        ),
+    );
+
+    let account = if codex {
+        codex_account("own", "Own", &login, false)
+    } else {
+        claude_account("own", &login, AccountReadiness::Ready)
+    };
+    let pool = dir.join("pool.json");
+    let store = LocalPoolStore::open(pool.clone()).unwrap();
+    store.upsert_account(account.clone()).unwrap();
+    let meters = Arc::new(Meters {
+        pool,
+        account,
+        focused,
+    });
+    let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+    config.session_id = SessionId("second-look".to_string());
+    config.pace = Pace::default().faster(5);
+    config.pace.idle_recheck = Duration::from_secs(1);
+    config.handoff_dir = dir.join("handoffs");
+    config.primer = false;
+    let spare = switching_off.then(|| {
+        let saved = dir.join(vapor_proto::settings::Saved::FILE);
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        fs::write(saved, r#"{"switch-logins":false}"#).unwrap();
+        let reader = settings::Reader::start(
+            &config,
+            Permissions::default(),
+            false,
+            Some(dir.to_path_buf()),
+            |_| None,
+        )
+        .unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader, initial);
+        let profile = dir.join("spare");
+        fs::create_dir_all(&profile).unwrap();
+        codex_account("spare", "Spare", &profile, false)
+    });
+    let program = script.to_string_lossy().into_owned();
+    let (keys, typed_by_person) = mpsc::channel();
+    let at_limit = Arc::clone(&meters);
+    // The daemon goes on reading the meters for as long as the session waits.
+    let (stop, stopped) = mpsc::channel::<()>();
+    let readings = meters;
+    let reader = std::thread::spawn(move || {
+        while stopped.recv_timeout(Duration::from_millis(700))
+            == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            if readings.focused.exists() {
+                readings.read();
+            }
+        }
+    });
+    let out = BufWriter::default();
+    let outcome = PtySessionRunner::new(config, store)
+        .with_spawn_customizer(move |account, mut spec| {
+            assert_eq!(account.id.0, "own");
+            spec.program = program.clone();
+            spec
+        })
+        .with_event_callback(move |event| {
+            if matches!(event, PoolEvent::LimitHit { .. }) {
+                at_limit.read();
+                if let Some(spare) = &spare {
+                    LocalPoolStore::open(at_limit.pool.clone())
+                        .unwrap()
+                        .upsert_account(spare.clone())
+                        .unwrap();
+                }
+            }
+        })
+        .run_with_writer(Host(out.clone(), Some(keys)), Some(typed_by_person))
+        .expect("runner should succeed");
+    drop(stop);
+    reader.join().unwrap();
+
+    let typed = fs::read_to_string(typed).unwrap_or_default();
+    let starts = fs::read_to_string(starts).unwrap().lines().count();
+    assert_eq!(
+        typed,
+        CONTINUE_PROMPT,
+        "{provider:?}: the session never went on after {starts} starts. Exit {}. Output:\n{}",
+        outcome.exit_code,
+        out.text()
+    );
+    assert_eq!(starts, 1);
+    assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+    assert!(out.text().contains("esc to interrupt"));
+    assert_eq!(outcome.exit_code, 0);
+}
+
+// [limit.wait] The machine slept from just after the refusal until after the reset.
+#[test]
+fn a_wait_whose_login_was_never_read_as_full_still_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let window = |used, resets_at| {
+        Some(vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs: Some(resets_at),
+            window_secs: 18_000,
+        })
+    };
+    let mut before = claude_account("own", dir.path(), AccountReadiness::Ready);
+    let usage = before.usage.as_mut().unwrap();
+    usage.observed_at_secs = 100;
+    usage.five_hour = window(9_600, 1_000);
+    let runner = PtySessionRunner::new(
+        RunnerConfig::new(ProviderKind::Claude, cwd),
+        LocalPoolStore::in_memory(),
+    );
+    runner
+        .own_wait
+        .replace(Some(own_login::OwnWait::new(&before, 101, None, 0)));
+    assert!(!runner.own_login_returned(std::slice::from_ref(&before), 102));
+    let mut after = before.clone();
+    let goes_on = (2_000..2_005).any(|now| {
+        let usage = after.usage.as_mut().unwrap();
+        usage.observed_at_secs = now;
+        usage.five_hour = window(0, 20_000);
+        runner.own_login_returned(std::slice::from_ref(&after), now)
+    });
+    assert!(goes_on, "five readings after the reset show an empty login");
+}
+
+// [limit.wait] A terminal report can arrive after the paste, before Enter.
+#[test]
+fn only_personal_input_or_a_new_question_can_take_the_editor() {
+    use vapor_vt::samples::{ANTIGRAVITY_USAGE_LIMIT, CLAUDE_LIMIT_WAIT, CODEX_USAGE_LIMIT};
+    for (provider, frame) in [
+        (ProviderKind::Claude, CLAUDE_LIMIT_WAIT),
+        (ProviderKind::Codex, CODEX_USAGE_LIMIT),
+        (ProviderKind::Antigravity, ANTIGRAVITY_USAGE_LIMIT),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        client.provider = provider;
+        if provider == ProviderKind::Antigravity {
+            client.screen = VtScreen::new(24, 54, SCREEN_SCROLLBACK);
+        }
+        client.draw(frame.as_bytes());
+        // A background workflow says on that it works.
+        assert!(is_limit_state(ScreenView::read(&client).classification).is_some());
+        client.draw(b"\x1b]7501;state=working:id=workflow\x07");
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let before = router.typing();
+        router.forward(b"\x1b[I\x1b[8;24;80t\x1b[3;2R\x1b]11;rgb:0000/0000/0000\x07");
+        let mut config = RunnerConfig::new(provider, "/work");
+        config.pace.enter_delay = Duration::ZERO;
+        assert!(
+            client
+                .continue_the_turn(&mut io::sink(), before, &config)
+                .unwrap(),
+            "{provider:?}"
+        );
+        assert!(written.text().ends_with(&format!("{CONTINUE_PROMPT}\r")));
+        router.forward(b"mine");
+        assert!(
+            !client
+                .continue_the_turn(&mut io::sink(), before, &config)
+                .unwrap()
+        );
+        assert!(written.text().ends_with("mine"));
+    }
+
+    for frame in [
+        vapor_vt::samples::CLAUDE_LIMIT_MENU.to_owned(),
+        vapor_vt::samples::CLAUDE_FOLDER_QUESTION.to_owned(),
+        CLAUDE_LIMIT_WAIT.replace("❯ ", "❯ my draft"),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        client.draw(frame.as_bytes());
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let config = RunnerConfig::new(client.provider, "/work");
+        assert!(
+            !client
+                .continue_the_turn(&mut io::sink(), router.typing(), &config)
+                .unwrap()
+        );
+        assert!(written.text().is_empty());
+    }
+}
+
+#[test]
+fn a_codex_model_offer_takes_only_escape_until_a_complete_editor_returns() {
+    use vapor_vt::samples::{CODEX_RATE_WARNING, CODEX_USAGE_LIMIT};
+    let offer = CODEX_RATE_WARNING.replace(
+        "• Results available.",
+        "■ You’ve hit your usage limit. Try again at 3:13 PM.",
+    );
+    for frame in [CODEX_RATE_WARNING, offer.as_str()] {
+        let (mut client, _tx, written, _) = idle_handoff_client();
+        client.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut config = RunnerConfig::new(client.provider, "/work");
+        config.pace.enter_delay = Duration::ZERO;
+        let mut reader = FailureReader::new(&client, "/work");
+        client.draw(frame.as_bytes());
+        assert!(!client.can_continue(&ScreenView::read(&client)));
+        assert!(!client.send_keys_if(b"\r", || true).unwrap());
+        assert!(client.queue_continuation(router.typing(), Duration::ZERO));
+        let start = Instant::now();
+        let mut tick = |pty: &mut LivePty, second| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                start + Duration::from_secs(second),
+            )
+            .unwrap()
+        };
+        tick(&mut client, 1);
+        tick(&mut client, 2);
+        assert_eq!(written.text(), "\x1b");
+        client.draw("\x1b[2J\x1b[H› Ask Co".as_bytes());
+        tick(&mut client, 3);
+        assert_eq!(written.text(), "\x1b");
+        client.draw(CODEX_USAGE_LIMIT.as_bytes());
+        assert!(matches!(
+            tick(&mut client, 4),
+            keeper::Update::Enter(keeper::Kind::Own)
+        ));
+        assert_eq!(written.text(), format!("\x1b{CONTINUE_PROMPT}\r"));
+    }
+}
+
+// [limit.wait] No meter has to answer at the time the client named.
+#[test]
+fn a_client_deadline_does_not_authorize_a_second_try() {
+    let (mut client, _reader, _, _) = idle_handoff_client();
+    client.draw(vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT.as_bytes());
+    let at = own_login::reset_time(&client.screen, 100).unwrap();
+    assert_eq!(at, 100 + 21 * 3600 + 4 * 60 + 32);
+    client.draw(
+        vapor_vt::samples::CLAUDE_LIMIT_WAIT
+            .replace("10pm", "10pm (UTC)")
+            .as_bytes(),
+    );
+    assert_eq!(own_login::reset_time(&client.screen, 100), Some(22 * 3600));
+    client.draw(
+        vapor_vt::samples::CODEX_USAGE_LIMIT
+            .replace("3:13 PM", "3:13 PM (UTC)")
+            .as_bytes(),
+    );
+    assert_eq!(
+        own_login::reset_time(&client.screen, 100),
+        Some(15 * 3600 + 13 * 60)
+    );
+    client.draw(
+        vapor_vt::samples::CODEX_USAGE_LIMIT
+            .replace("3:13 PM", "25:01 PM")
+            .as_bytes(),
+    );
+    assert_eq!(own_login::reset_time(&client.screen, 100), None);
+}
+
+// [limit.switch] Claude Code 2.1.357's words when neither the week nor credits are left.
+#[test]
+fn a_refusal_that_names_a_day_a_time_zone_and_spent_credits_is_a_limit_with_its_end() {
+    let refused_at = 1_798_050_000; // 23 December 2026
+    for said in [
+        "resets Dec 28 at 11pm (America/Puerto_Rico) · out of usage credits",
+        "resets Dec 28 at 11pm\r\n     (America/Puerto_Rico) · out of usage credits",
+    ] {
+        let mut screen = VtScreen::new(24, 120, 0);
+        let frame = vapor_vt::samples::CLAUDE_LIMIT_HISTORY.replace("resets 3pm", said);
+        screen.feed(frame.as_bytes());
+        let state = classify(vapor_vt::ProviderKind::ClaudeCode, &screen);
+        assert!(is_limit_state(state).is_some(), "{said}: {state:?}");
+        let left = own_login::reset_time(&screen, refused_at).unwrap() - refused_at;
+        assert!((4 * 86_400..6 * 86_400).contains(&left), "{said}: {left}");
+    }
+}
+
+// [limit.claim] Codex's words when the week is used up, in a wide pane and in a narrow one.
+#[test]
+fn a_refusal_of_codex_names_the_day_on_which_its_limit_ends() {
+    let refused_at = 1_798_050_000; // 23 December 2026
+    let more = "Visit https://chatgpt.com/settings/usage to purchase more credits or";
+    for (said, days) in [
+        ("try again at Dec 27th, 2026 10:24 AM.", Some(3..5)),
+        ("try again at Dec\r\n27th, 2026 10:24 AM.", Some(3..5)),
+        ("try again at Dec 27th, 2025 10:24 AM.", None),
+    ] {
+        let mut screen = VtScreen::new(24, 120, 0);
+        let said = format!("{more}\r\n{said}");
+        let frame = vapor_vt::samples::CODEX_USAGE_LIMIT.replace("Try again at 3:13 PM.", &said);
+        screen.feed(frame.as_bytes());
+        let state = classify(vapor_vt::ProviderKind::Codex, &screen);
+        assert!(is_limit_state(state).is_some(), "{said}: {state:?}");
+        let left = own_login::reset_time(&screen, refused_at).map(|at| (at - refused_at) / 86_400);
+        match days {
+            Some(days) => assert!(
+                left.is_some_and(|left| days.contains(&left)),
+                "{said}: {left:?}"
+            ),
+            None => assert_eq!(left, None, "{said}"),
+        }
+    }
+}
+
+#[test]
+fn repainting_the_same_refusal_after_a_reset_is_not_another_refusal() {
+    let (mut client, _tx, _, pace) = idle_handoff_client();
+    client.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut reader = FailureReader::new(&client, "/work");
+    reader.child_pid = None;
+    let mut tracker = StatusTracker::new(SessionId("redraw".into()), Instant::now(), pace);
+    let mut attempts = own_login::Attempts::default();
+    let refusal = vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes();
+    client.draw(refusal);
+    attempts.submitted(&client, router.typing().generation);
+    for part in [&refusal[..30], &refusal[30..]] {
+        client.draw(part);
+        assert!(matches!(
+            attempts.observe(
+                &client,
+                &ScreenView::read(&client),
+                router.typing(),
+                &mut reader,
+                &mut tracker
+            ),
+            own_login::Response::Waiting
+        ));
+    }
+    assert!(attempts.pending());
+    assert_eq!(attempts.refusals, 0);
+}
+
+// [limit.wait] Submitting the sentence doesn't count as success.
+#[test]
+fn a_fresh_refusal_counts_until_the_client_starts_work() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_LIMIT_WAIT, CLAUDE_WORKING};
+    let (mut client, _reader, _, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut reader = FailureReader::new(&client, "/work");
+    let mut attempts = own_login::Attempts::default();
+    let session = SessionId("test-session".into());
+    let mut tracker = StatusTracker::new(session.clone(), Instant::now(), pace);
+    for n in 1..=3 {
+        client.draw(CLAUDE_IDLE.as_bytes());
+        attempts.submitted(&client, router.typing().generation);
+        client.draw(CLAUDE_LIMIT_WAIT.as_bytes());
+        assert!(matches!(
+            attempts.observe(
+                &client,
+                &ScreenView::read(&client),
+                router.typing(),
+                &mut reader,
+                &mut tracker
+            ),
+            own_login::Response::Refused
+        ));
+        assert_eq!(attempts.refusals, n);
+        assert!(!attempts.pending());
+        let event = tracker.poll(Instant::now(), 100, false);
+        if n == 3 {
+            assert!(matches!(event, Some(PoolEvent::SessionStatus {
+                session_id, attention: Some(attention), ..
+            }) if session_id == session && attention.kind == AttentionKind::Error));
+            assert!(tracker.poll(Instant::now(), 101, false).is_none());
+        } else {
+            assert!(event.is_none());
+        }
+    }
+    attempts.submitted(&client, router.typing().generation);
+    client.draw(CLAUDE_WORKING.as_bytes());
+    assert!(matches!(
+        attempts.observe(
+            &client,
+            &ScreenView::read(&client),
+            router.typing(),
+            &mut reader,
+            &mut tracker
+        ),
+        own_login::Response::Worked
+    ));
+    assert_eq!(attempts.refusals, 0);
+    assert!(tracker.hold_kind().is_none());
+}
+
+/// Vapor can miss the short time in which Antigravity works. Then its log shows the answer. Most
+/// answers have the second of their request, and that second began before Vapor typed the request.
+#[test]
+fn an_answer_in_the_second_of_its_request_shows_that_antigravity_went_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut client, _tx, _, pace) = idle_handoff_client();
+    client.provider = ProviderKind::Antigravity;
+    client.draw(vapor_vt::samples::ANTIGRAVITY_IDLE.as_bytes());
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut tracker = StatusTracker::new(SessionId("second".into()), Instant::now(), pace);
+    let stamp = |second: u64| format!("2026-12-13T01:00:0{second}Z");
+    let sent_ms = antigravity::parse_rfc3339_to_unix_secs(&stamp(2)).unwrap() * 1000 + 400;
+    for (second, worked) in [(1, false), (2, true), (3, true)] {
+        let id = format!("11111111-2222-4333-8444-00000000000{second}");
+        let logs = dir.path().join(&id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+            "step_index":1,"created_at":stamp(second),
+            "content":format!("<USER_REQUEST>\n{CONTINUE_PROMPT}\n</USER_REQUEST>")});
+        let answer = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":2,"created_at":stamp(second),"content":"Both tests pass."});
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            format!("{request}\n{answer}\n"),
+        )
+        .unwrap();
+        let mut reader = FailureReader::new(&client, "/work");
+        reader.child_pid = None;
+        reader.agy_brain = Some(dir.path().to_owned());
+        reader.set_native_id(Some(&id));
+        let mut attempts = own_login::Attempts::default();
+        attempts.submitted(&client, router.typing().generation);
+        attempts.set_sent_at(sent_ms);
+        let response = attempts.observe(
+            &client,
+            &ScreenView::read(&client),
+            router.typing(),
+            &mut reader,
+            &mut tracker,
+        );
+        assert_eq!(
+            matches!(response, own_login::Response::Worked),
+            worked,
+            "an answer from second {second}"
+        );
+    }
+}
+
+// [limit.wait] The reading that precedes a lease can end the wait by itself.
+#[test]
+fn the_running_login_takes_priority_over_a_ready_spare() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RunnerConfig::new(ProviderKind::Codex, "/work");
+    let mut request = asks(&config);
+    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    let mut own = codex_account("codex:a", "A", dir.path(), false);
+    let mut spare = codex_account("codex:b", "B", dir.path(), false);
+    spare.usage.as_mut().unwrap().weekly = Some(window(0, None));
+    let now = now_secs();
+    own.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        five_hour: Some(window(500, Some(now + 18_000))),
+        ..Default::default()
+    });
+    request.exclude_accounts.push(own.id.clone());
+    runner.transport.upsert_account(own.clone()).unwrap();
+    runner.transport.upsert_account(spare.clone()).unwrap();
+    for (refused, expected) in [(now - 1, None), (now, Some(spare.id))] {
+        runner
+            .own_wait
+            .replace(Some(own_login::OwnWait::new(&own, refused, None, 0)));
+        let lease = runner
+            .acquire(
+                request.clone(),
+                Some((&own.id, &mut Default::default(), false)),
+            )
+            .unwrap();
+        assert_eq!(lease.map(|lease| lease.account_id), expected);
+    }
+}
+
+#[test]
+fn a_picture_that_contradicts_the_client_is_doubted() {
+    use vapor_proto::ScreenDoubt::{Control, Dialog, Ended, Limit};
+    use vapor_vt::samples;
+    const DIALOG: &str = "blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=";
+    const LOST: &str = "\x1b[2J\x1b[H  half a question";
+    let moved = format!("{}\x1b[?K{LOST}", samples::CLAUDE_IDLE);
+    let first = format!("\x1b[?K{LOST}");
+    for (says, frame, limit, doubt) in [
+        (DIALOG, LOST, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_IDLE, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_WORKING, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_LIMIT_MENU, None, None),
+        (DIALOG, samples::CLAUDE_ACCOUNT_COPY_CONFIRM, None, None),
+        (DIALOG, samples::CLAUDE_FOLDER_QUESTION, None, None),
+        (
+            "idle:app=claude-code",
+            samples::CLAUDE_WORKING,
+            None,
+            Some(Ended),
+        ),
+        ("idle:app=claude-code", samples::CLAUDE_IDLE, Some(7), None),
+        ("idle:app=claude-code", LOST, Some(7), Some(Limit)),
+        // The person's own words in the editor are no contradiction.
+        ("idle:app=claude-code", LOST, None, None),
+        ("idle:app=claude-code", moved.as_str(), None, Some(Control)),
+        // A new client can begin with such a control.
+        ("idle:app=claude-code", first.as_str(), None, Some(Control)),
+        ("working:app=claude-code", moved.as_str(), Some(7), None),
+        (
+            "working:app=claude-code",
+            samples::CLAUDE_WORKING,
+            None,
+            None,
+        ),
+    ] {
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.absorb(format!("\x1b]7501;state={says}\x07").as_bytes(), false);
+        for piece in frame.split_inclusive(samples::CLAUDE_IDLE) {
+            pty.absorb(piece.as_bytes(), false);
+            let view = ScreenView::read(&pty);
+            let found = pty.doubt(&view, |_| limit, Instant::now());
+            if frame.ends_with(piece) {
+                assert_eq!(found.map(|(why, _)| why), doubt, "{says} {frame:?}");
+            }
+        }
+    }
+}

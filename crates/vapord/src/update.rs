@@ -11,22 +11,22 @@
 //!
 //! Whoever installs a release (this loop, `vapor update`, or the installer), the daemon
 //! notices that its command now leads to another program and reports it as
-//! `updatePending` in `GET /v2/meta`. It restarts into it once no session has been
-//! running for a minute, never while one is.
+//! `updatePending` in `GET /v2/meta`. It restarts into it as soon as no mission's manager
+//! thinks and no landing is being advanced. Sessions don't hold it up: their wrappers keep
+//! them going, and find the next daemon.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Notify, watch};
+use vapor_store::locks::Mutex;
 use vapor_update::version::Version;
 
 use crate::state::DaemonState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(15);
-const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(60);
 /// The exit status that tells launchd (`KeepAlive` on a failed exit) and systemd
 /// (`RestartForceExitStatus`) to start the daemon again: `EX_TEMPFAIL`.
 pub const RESTART_EXIT: u8 = 75;
@@ -64,10 +64,28 @@ pub async fn live_sessions(state: &DaemonState) -> u32 {
     u32::try_from(tasks.max(leases)).unwrap_or(u32::MAX)
 }
 
-/// Work the daemon itself is doing: trigger runs and landings in progress.
+/// Work that a restart would cut short: turns of managers, which take ten minutes at most,
+/// and landings that are being advanced.
 pub fn running_jobs(state: &DaemonState) -> u32 {
-    let jobs = state.triggers().runs.running() + state.landing_notes().in_progress();
+    let jobs = crate::missions::turns(state) + state.landing_notes().in_progress();
     u32::try_from(jobs).unwrap_or(u32::MAX)
+}
+
+/// Decides when the daemon restarts into a release that is installed.
+#[derive(Default)]
+struct Wait {
+    quiet: bool,
+}
+
+impl Wait {
+    /// Asked at every tick. From the first yes to `pending` on, no other manager begins to
+    /// think, or an update could wait forever. One may have begun at that moment, so the
+    /// daemon has to be quiet at two ticks in a row.
+    fn over(&mut self, state: &DaemonState, pending: bool) -> bool {
+        crate::missions::hold(state, pending);
+        let quiet = pending && running_jobs(state) == 0;
+        std::mem::replace(&mut self.quiet, quiet) && quiet
+    }
 }
 
 /// The marker this daemon left in its release folder, so no update removes the folder
@@ -198,18 +216,24 @@ pub fn spawn(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     crate::spawn_background(async move {
-        let ctx = vapor_update::Context::discover(VERSION).ok();
+        let mut ctx = vapor_update::Context::discover(VERSION).ok();
         let installed = remember_start(ctx.as_ref());
         let mut next_check = Instant::now() + Duration::from_secs(120) + jitter(480);
-        let mut idle_since: Option<Instant> = None;
+        let mut wait = Wait::default();
         let mut ticker = tokio::time::interval(TICK);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = shutdown.changed() => return,
             }
-            if let Some(ctx) = ctx.as_ref().filter(|c| c.settings.background_checks())
-                && Instant::now() >= next_check
+            // [update.signed] A service can outlive many changes to config.toml.
+            // Check on a change of channel or mode, including a return from off.
+            if let Some(ctx) = ctx.as_mut()
+                && !ctx.settings.updates_disabled
+                && !ctx.settings.background_disabled
+                && let Ok(changed) = ctx.refresh_settings()
+                && ctx.settings.background_checks()
+                && (changed || Instant::now() >= next_check)
             {
                 next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);
                 let ctx = ctx.clone();
@@ -233,20 +257,8 @@ pub fn spawn(
             if let Ok(mut slot) = PENDING.lock() {
                 *slot = found.clone();
             }
-            if found.is_none() {
-                idle_since = None;
-                continue;
-            }
-            if live_sessions(&state).await > 0 || running_jobs(&state) > 0 {
-                idle_since = None;
-                continue;
-            }
-            let since = *idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= IDLE_BEFORE_RESTART {
-                eprintln!(
-                    "vapord: no session is running; restarting into {}",
-                    found.unwrap_or_default()
-                );
+            if wait.over(&state, found.is_some()) {
+                eprintln!("vapord: restarting into {}", found.unwrap_or_default());
                 restart.notify_one();
                 return;
             }
@@ -377,6 +389,31 @@ mod tests {
         assert_eq!(status(&main, Some(77)), RESTART_EXIT);
         let child = [systemd[0], (SYSTEMD_MAIN_ENV, "77")];
         assert_eq!(status(&child, Some(77)), 0);
+    }
+
+    /// A session doesn't hold up an update. A manager that thinks does, and no other begins.
+    #[tokio::test]
+    async fn an_update_waits_for_managers_and_not_for_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), None, None);
+        let state = state.with_home_dir(home.path().to_path_buf());
+        let works = crate::missions::bench::task("s1");
+        state.hold_tasks().upsert(works);
+        assert_eq!(live_sessions(&state).await, 1);
+        let memory = state.mission_memory();
+        let mut wait = Wait::default();
+
+        assert!(!wait.over(&state, false) && !memory.held());
+        memory.note(true, 1);
+        for _ in 0..3 {
+            assert!(!wait.over(&state, true) && memory.held());
+        }
+        memory.note(true, 0);
+        assert!(!wait.over(&state, true));
+        assert!(wait.over(&state, true));
+        // The release went away again, as after a rollback.
+        assert!(!wait.over(&state, false) && !memory.held());
+        assert!(!wait.over(&state, true));
     }
 
     #[test]

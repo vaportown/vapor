@@ -12,6 +12,7 @@
 //!
 //! The per-provider modules hold the rules.
 
+use crate::claude_screen::ClaudeLimitNotice;
 pub use crate::claude_screen::{LimitMenu, LimitedModel};
 use crate::screen::VtScreen;
 use crate::{antigravity_screen, claude_screen, codex_screen};
@@ -79,10 +80,21 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
     }
     classify_lines(
         provider,
-        &screen.visible_lines(),
+        &client_rows(provider, screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
+}
+
+/// The visible rows as the readers of a client's state take them: without the words that Claude
+/// Code itself puts into an empty editor, such as its suggestion for the next prompt. Rows alone
+/// don't show whose words they are.
+#[must_use]
+pub fn client_rows(provider: ProviderKind, screen: &VtScreen) -> Vec<String> {
+    match provider {
+        ProviderKind::ClaudeCode => claude_screen::rows(screen),
+        ProviderKind::Codex | ProviderKind::Antigravity => screen.visible_lines(),
+    }
 }
 
 /// Classifies already-extracted visible screen lines for `provider`, avoiding repeated
@@ -109,7 +121,7 @@ pub fn classify_lines(
 /// usage, pay-as-you-go, billing, overage, buying or a plan upgrade. Broad on purpose: they
 /// are only looked for in the choices of a menu, where a false match costs an automated
 /// key, and a miss could cost money.
-const PAID_USAGE_STEMS: [&str; 12] = [
+const PAID_USAGE_STEMS: [&str; 13] = [
     "credit",
     "upgrade",
     "extra usage",
@@ -117,6 +129,7 @@ const PAID_USAGE_STEMS: [&str; 12] = [
     "pay-as-you-go",
     "pay as you go",
     "billing",
+    "monthly spend limit",
     "overage",
     "purchase",
     "buy ",
@@ -171,6 +184,12 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     if crate::account_copy::read(lines, None).is_some() {
         return false;
     }
+    // Claude's reset timer says "esc to cancel". Only rows below its live
+    // editor can be choices, even if the conversation contains a numbered list.
+    let lines = match claude_screen::composer_with_status(lines) {
+        Some((editor, status)) if editor.limit_notice.is_some() => status,
+        _ => crate::rows::above_title_rule(lines),
+    };
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
     };
@@ -198,10 +217,10 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
-    if antigravity_screen::pro_menu(&rows) {
+    if antigravity_screen::limit_menu(&rows) {
         return true;
     }
-    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
+    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(numbered));
     if !pointed_number && !rows.iter().any(|row| hint(row)) {
         return false;
     }
@@ -236,7 +255,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
 /// and neither does one without an editor this crate recognises.
 #[must_use]
 pub fn shows_draft(provider: ProviderKind, screen: &VtScreen) -> bool {
-    settled(screen) && shows_draft_lines(provider, &screen.visible_lines())
+    settled(screen) && shows_draft_lines(provider, &client_rows(provider, screen))
 }
 
 /// [`shows_draft`] for screen lines read directly.
@@ -308,7 +327,7 @@ pub fn has_empty_working_composer(provider: ProviderKind, screen: &VtScreen) -> 
     }
     has_empty_working_composer_lines(
         provider,
-        &screen.visible_lines(),
+        &client_rows(provider, screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
@@ -327,7 +346,7 @@ pub fn has_empty_working_composer_lines(
             claude_screen::folder_question(lines, columns).is_none()
                 && claude_screen::composer(lines).is_some_and(|c| {
                     c.working
-                        && !c.limit_notice
+                        && c.limit_notice.is_none()
                         && (c.empty || (cursor.is_some() && c.placeholder == cursor))
                 })
         }
@@ -353,7 +372,7 @@ fn prompt_echo_inner(
     if !settled(screen) {
         return None;
     }
-    let lines = screen.visible_lines();
+    let lines = client_rows(provider, screen);
     let main;
     let (rows, width, marks): (&[String], usize, &[char]) = match provider {
         ProviderKind::Codex => {
@@ -365,12 +384,15 @@ fn prompt_echo_inner(
             (&main.0, main.1, &['›', '»'])
         }
         ProviderKind::ClaudeCode => {
+            let editor = claude_screen::composer(&lines)?;
+            if editor.empty || editor.placeholder.is_some() {
+                return None;
+            }
             let draft_ok = if allow_working {
-                claude_screen::folder_question(&lines, Some(screen.cols())).is_none()
-                    && claude_screen::composer(&lines)
-                        .is_some_and(|c| !c.empty && c.placeholder.is_none() && !c.limit_notice)
+                editor.limit_notice.is_none()
+                    && claude_screen::folder_question(&lines, Some(screen.cols())).is_none()
             } else {
-                shows_draft_lines(provider, &lines)
+                !editor.working && editor.limit_notice != Some(ClaudeLimitNotice::UsageCredits)
             };
             if !draft_ok {
                 return None;
@@ -378,7 +400,7 @@ fn prompt_echo_inner(
             let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
             (
                 &lines[top + 1..bottom],
-                lines[bottom].trim_end().chars().count(),
+                crate::rows::text_width(lines[bottom].trim_end()),
                 &['❯', '>'],
             )
         }
@@ -407,6 +429,29 @@ fn prompt_echo_inner(
     prompt_rows(rows, marks, prompt, width.min(screen.cols()))
 }
 
+/// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
+/// with a paste of more than 800 characters, Codex with one of more than 1,000, and Antigravity has
+/// such a label, too. None shows a word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
+/// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
+fn folded(label: &str, prompt: &str) -> bool {
+    // Half of what a client folds today. A short text is always drawn in its own words.
+    const LONG: usize = 400;
+    let long = prompt.chars().count();
+    let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
+    let number = |text: &str| text.parse::<u32>().is_ok();
+    // Antigravity counts, too. Whether it counts letters or bytes isn't documented.
+    let counted = |text: &str| {
+        text.split_once(' ').is_some_and(|(pasted, count)| {
+            number(pasted) && (count.parse() == Ok(long) || count.parse() == Ok(prompt.len()))
+        })
+    };
+    long > LONG
+        && (between("[Pasted text #", "]").is_some_and(number)
+            || between("[Pasted text #", " chars]").is_some_and(counted)
+            || between("[Pasted Content ", " chars]")
+                .is_some_and(|count| count.parse::<usize>() == Ok(long)))
+}
+
 fn prompt_rows(
     rows: &[String],
     marks: &[char],
@@ -415,6 +460,14 @@ fn prompt_rows(
 ) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
+    let drawn = std::iter::once(first).chain(rest.iter().map(String::as_str));
+    let label: Vec<&str> = drawn.flat_map(str::split_whitespace).collect();
+    if folded(&label.join(" "), prompt) {
+        return Some(PromptProgress {
+            visible: prompt.chars().filter(|c| !c.is_whitespace()).count(),
+            echo: Some(PromptEcho::Complete),
+        });
+    }
     let mut remaining = prompt;
     let mut visible = 0;
     // A wrapped row can break a word. Within a row, spaces separate words
@@ -439,12 +492,7 @@ fn prompt_rows(
     }
     // An arbitrary prefix can be a different message, even when long. For
     // clients that clip a paste, the last draft row must run to the edge.
-    let used: usize = rows
-        .last()?
-        .trim_end()
-        .chars()
-        .map(crate::rows::display_width)
-        .sum();
+    let used = crate::rows::text_width(rows.last()?.trim_end());
     Some(PromptProgress {
         visible,
         echo: (visible >= 24 && used >= width).then_some(PromptEcho::AtEdge),
@@ -454,7 +502,6 @@ fn prompt_rows(
 /// After Enter, Codex can focus a side tab instead of returning to the main
 /// editor. Only the full question in that tab can acknowledge this submission.
 /// This observation never admits input into the side tab.
-// spec[impl session.commands.durable+2]
 #[must_use]
 pub fn codex_btw_received(screen: &VtScreen, prompt: &str) -> bool {
     let Some(question) = prompt.strip_prefix("/btw ") else {
@@ -474,9 +521,9 @@ fn settled(screen: &VtScreen) -> bool {
     screen.frame_complete() && screen.drawn_since_resize()
 }
 
-/// The model a usage limit stopped, when the screen ends in Claude Code's model-limit menu.
-/// Only the heading right above the menu's choices is read, so a reply that quotes a limit
-/// names nothing. A screen between frames names nothing.
+/// The model a usage limit stopped, from Claude Code's menu or
+/// its own inline refusal by the idle editor.
+/// A reply quoting a limit or a screen between frames names nothing.
 #[must_use]
 pub fn claude_limited_model(screen: &VtScreen) -> Option<LimitedModel> {
     if !settled(screen) {
@@ -491,8 +538,8 @@ pub fn claude_limited_model_lines(lines: &[String]) -> Option<LimitedModel> {
     claude_screen::limited_model(lines)
 }
 
-/// Claude Code's limit menu, when the screen ends in it: where the pointer is and where
-/// the choice to wait here is. A screen between frames shows no menu.
+/// Where to move the pointer to wait for Claude Code's automatic continuation.
+/// A limit dialog can lack this choice. It then yields no keyboard action.
 #[must_use]
 pub fn read_claude_limit_menu(screen: &VtScreen) -> Option<LimitMenu> {
     if !settled(screen) {
@@ -511,7 +558,7 @@ pub fn classify_claude_code(screen: &VtScreen) -> ClaudeCodeState {
         return ClaudeCodeState::Unknown;
     }
     claude_code_state(
-        &screen.visible_lines(),
+        &claude_screen::rows(screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
@@ -535,10 +582,10 @@ pub fn classify_claude_code_lines(lines: &[String]) -> ClaudeCodeState {
 ///   progress.
 /// - `Working`: the composer's status rows offer `esc to interrupt`, or a progress row sits
 ///   at the margin right above the composer.
-/// - `EmptyInputBox`: the composer is empty, or holds one of the client's own placeholders
-///   with the cursor on its first letter, where the client keeps it.
+/// - `EmptyInputBox`: the composer is empty, or holds the client's own words with the cursor on
+///   their first letter, where the client keeps it.
 /// - `LimitDialog`: with no composer on screen, the screen ends in the client's limit menu.
-/// - `Unknown`: anything else, a typed draft included.
+/// - `Unknown`: anything else, including a draft or a credit notice without a running turn.
 fn claude_code_state(
     lines: &[String],
     columns: Option<usize>,
@@ -554,10 +601,12 @@ fn claude_code_state(
     match composer {
         Some(composer) if composer.working => ClaudeCodeState::Working,
         // A draft under the notice keeps the screen unknown: a move would discard it.
-        Some(composer) if composer.limit_notice && empty => ClaudeCodeState::ClientResetWait,
-        Some(composer) if composer.limit_notice => ClaudeCodeState::Unknown,
-        Some(_) if empty => ClaudeCodeState::EmptyInputBox,
-        Some(_) => ClaudeCodeState::Unknown,
+        Some(_) if !empty => ClaudeCodeState::Unknown,
+        Some(composer) => match composer.limit_notice {
+            Some(ClaudeLimitNotice::Refusal) => ClaudeCodeState::ClientResetWait,
+            Some(ClaudeLimitNotice::UsageCredits) => ClaudeCodeState::Unknown,
+            None => ClaudeCodeState::EmptyInputBox,
+        },
         None if claude_screen::model_limit_menu(lines)
             || claude_screen::legacy_limit_menu(lines) =>
         {
@@ -622,39 +671,27 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
 /// only marks when the person could have responded, never a reason to switch.
 #[must_use]
 pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {
-    let Some((start, _)) = screen
-        .grid()
+    let lines = screen.visible_lines();
+    let Some((start, _)) = lines
         .iter()
         .enumerate()
         .rev()
-        .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
+        .skip_while(|(_, row)| row.is_empty())
         .take(32)
         .find(|(_, row)| {
-            if row.first() != Some(&'⚠') {
-                return false;
-            }
-            let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
-            [
-                "⚠ Individual quota reached.",
-                "⚠ You've reached your Google AI Pro quota limit.",
-            ]
-            .into_iter()
-            .any(|prefix| {
-                text.iter()
-                    .copied()
-                    .map(crate::rows::norm_char)
-                    .zip(prefix.chars().map(crate::rows::norm_char))
-                    .all(|(cell, expected)| cell == expected)
-            })
+            row.starts_with('⚠')
+                && antigravity_screen::limit_openings().any(|prefix| {
+                    let expected = prefix.chars().map(crate::rows::norm_char);
+                    let mut both = row.chars().map(crate::rows::norm_char).zip(expected);
+                    both.all(|(ch, expected)| ch == expected)
+                })
         })
     else {
         return false;
     };
     // A completed refusal can stay above the next draft or working footer.
     // Its ID precedes a new partial notice, so search only below the marker.
-    previous.is_none_or(|id| {
-        antigravity_screen::quota_id(&screen.visible_lines()[start..]).as_deref() != Some(id)
-    })
+    previous.is_none_or(|id| antigravity_screen::quota_id(&lines[start..]).as_deref() != Some(id))
 }
 
 /// The validated refusal identity survives a redraw or a rewrapped ID.
@@ -671,7 +708,6 @@ pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
 
 /// The refusal ID above a Gemini editor, with or without the pending command.
 /// A hidden model label, working composer, or approval cannot identify it.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn antigravity_gemini_editor(screen: &VtScreen) -> Option<String> {
     settled(screen).then(|| antigravity_screen::gemini_editor(&screen.visible_lines()))?
@@ -719,7 +755,7 @@ pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {
 ///   ([`crate::read_folder_question`]).
 /// - `CommandApprovalPrompt`: the screen ends in the client's own four-choice command menu.
 /// - `Working`: the composer sits above the `esc to cancel` footer.
-/// - `UsageLimitRefusal`: the individual or Google AI Pro quota notice and error ID sit above an empty editor.
+/// - `UsageLimitRefusal`: a complete quota notice and its error ID sit above an empty editor.
 /// - `EmptyInputBox`: the composer is empty, or shows the client's mode hint, above the
 ///   client's footer.
 /// - `Unknown`: anything else, a typed draft included.
@@ -781,12 +817,11 @@ mod tests {
 
     const RULE: &str = "────────────────────────────────────────────────────────────";
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_named_claude_composer_keeps_the_inline_limit_after_a_redraw() {
         let frame = format!(
             "❯ Finish the build\r\n  ⎿  You've hit your Fable limit · resets Dec 21 at\r\n     11pm (America/New_York)\r\n\r\n \
-             Build and verify the last changes in a narrow t… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
+             Build and verify the last changes in a narrow terminal w… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
         );
         let state = |rows: &str| {
             let mut screen = VtScreen::new(14, 60, 0);
@@ -796,7 +831,9 @@ mod tests {
         assert_eq!(state(&frame), ClaudeCodeState::ClientResetWait);
         for other in [
             frame.replace("❯ \r", "❯ draft\r"),
-            frame.replace("… ─", "…"),
+            frame.replace("❯ \r", "> \r"),
+            frame.replace("terminal w…", "t…"),
+            frame.replace("… ─", "… x"),
             frame.replace("You've hit", "A tool printed: You've hit"),
             frame.replace("▶▶ auto mode on", "esc to interrupt"),
             frame.replace("11pm (America/New_York)", "11pm\r\n⏺ Done."),
@@ -805,7 +842,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_limit_warning_owns_the_screen_even_without_a_refused_turn() {
         let menu = "• Build passed.\r\n\r\n  Approaching rate limits\r\n  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n  3. Keep current model (never show again)";
@@ -1094,7 +1130,6 @@ mod tests {
         assert_eq!(classify_antigravity(&draft), AntigravityState::Unknown);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn antigravity_quota_refusal_is_not_an_idle_editor() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1136,7 +1171,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn pro_limit_requires_a_complete_notice_and_an_idle_editor() {
         let frame = crate::samples::ANTIGRAVITY_PRO_LIMIT;
@@ -1190,7 +1224,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn moving_the_pro_selection_blocks_both_a_retry_and_a_switch() {
         let menu = crate::samples::antigravity_pro_picker().replace("> Upgrade", "  Upgrade");
@@ -1203,7 +1236,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_dated_pro_limit_requires_the_same_date_and_an_empty_editor() {
         let frame = crate::samples::ANTIGRAVITY_PRO_LIMIT;
@@ -1250,13 +1282,28 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_matching_pro_picker_confirms_the_refusal_but_never_accepts_input() {
         let frame = crate::samples::antigravity_pro_picker();
         let id = "11111111-2222-4333-8444-555555555555-1234";
-        for text in [&frame, &frame.replace("Claude Opus 5.5", "Gemini 4 Carbon")] {
-            let screen = feed_screen(32, 54, text);
+        for text in [
+            frame.clone(),
+            frame.replace("Claude Opus 5.5", "Gemini 4 Carbon"),
+            frame.replace(
+                "Claude Opus 5.5 · medium",
+                "auto · Claude Opus 5.5 · medium",
+            ),
+            // The rule under the editor can say how full the context is.
+            frame.replace(
+                "──────────\r\nAntigravity CLI",
+                " ctx 3% ──\r\nAntigravity CLI",
+            ),
+            // Another plan, with another offer.
+            frame
+                .replace("Google AI Pro", "Google AI Plus")
+                .replace("AI Ultra", "Google AI Pro"),
+        ] {
+            let screen = feed_screen(32, 54, &text);
             assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
             assert!(antigravity_limit_started(&screen, None));
             assert!(!antigravity_limit_started(&screen, Some(id)));
@@ -1268,6 +1315,8 @@ mod tests {
             frame.replace("resets 9:05", "resets 9:06"),
             frame.replace("9:05 PM.", "9:05 AM."),
             frame.replace("(Google AI Pro)", "(Other)"),
+            frame.replace("(Google AI Pro)", "Google AI Pro"),
+            frame.replace("> Upgrade to AI Ultra", "> Upgrade"),
             frame.replace("Upgrade to AI Ultra:\r\n", ""),
             frame.replace("Error ID:", "Request:"),
             frame.replace("\r\n>\r\n", "\r\n> keep my draft\r\n"),
@@ -1288,7 +1337,89 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
+    /// As recorded with Antigravity CLI 1.6.3 at 120 columns.
+    #[test]
+    fn refusals_about_one_model_are_read_with_their_ids() {
+        let id = "0d370265-b835-4f15-9961-ece82dcae5ca-3";
+        let rule = "─".repeat(120);
+        for notice in [
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ You have exhausted your quota on this model.",
+        ] {
+            let frame = format!(
+                "> Go on with the next one.\r\n\r\n{notice}\r\nError ID: {id}\r\n\r\n\
+                 {rule}\r\n>\r\n{rule}\r\n? for shortcuts   Gemini 3.8 Flash · high"
+            );
+            let screen = feed_screen(40, 120, &frame);
+            assert_eq!(
+                classify_antigravity(&screen),
+                AntigravityState::UsageLimitRefusal,
+                "{notice}"
+            );
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some(id),
+                "{notice}"
+            );
+            assert!(antigravity_limit_started(&screen, None), "{notice}");
+        }
+    }
+
+    #[test]
+    fn input_during_a_partial_antigravity_refusal_keeps_the_editor_a_draft() {
+        let previous = "11111111-2222-4333-8444-555555555555-1";
+        let id = "11111111-2222-4333-8444-555555555555-2";
+        for notice in [
+            "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 1h.",
+            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h.",
+            "⚠ You have exhausted your quota on this model.",
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ Your AI credits balance is too low to continue.",
+            "⚠ You’ve reached your Google AI Ultra quota limit.",
+            "⚠ You’ve reached your Team Premium quota limit.",
+        ] {
+            let (opening, rest) = notice.split_at(notice.char_indices().nth(12).unwrap().0);
+            let mut screen = feed_screen(16, 160, &format!("\x1b[?2026h{opening}"));
+            // The wrapper records the input count here, before the editor echoes the keys.
+            assert!(
+                antigravity_limit_started(&screen, Some(previous)),
+                "{opening}"
+            );
+            assert_eq!(antigravity_limit_id(&screen), None);
+            let draft = format!(
+                "{rest}\r\nError ID: {id}\r\n\r\n{RULE}\r\n> keep this\r\n{RULE}\r\n? for shortcuts"
+            );
+            screen.feed(draft.as_bytes());
+            assert!(
+                antigravity_limit_started(&screen, Some(previous)),
+                "{notice}"
+            );
+            assert_eq!(antigravity_limit_id(&screen), None);
+            screen.feed(b"\x1b[?2026l");
+            assert!(shows_draft(ProviderKind::Antigravity, &screen));
+            assert_eq!(classify_antigravity(&screen), AntigravityState::Unknown);
+            assert_eq!(antigravity_limit_id(&screen), None);
+            assert!(!antigravity_limit_started(&screen, Some(id)));
+
+            screen.feed(b"\x1b[5;2H\x1b[K");
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some(id),
+                "{notice}"
+            );
+        }
+        for other in [
+            "  ⚠ Third-party quota",
+            "> ⚠ You have exhausted",
+            "⚠ Your files changed",
+        ] {
+            assert!(!antigravity_limit_started(
+                &feed_screen(16, 160, other),
+                None
+            ));
+        }
+    }
+
     #[test]
     fn only_a_visible_gemini_footer_can_select_the_other_allowance() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1319,7 +1450,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_new_refusal_stops_a_retry_even_when_the_model_label_changes_or_disappears() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1480,6 +1610,154 @@ mod tests {
     }
 
     #[test]
+    fn a_label_counts_as_the_long_text_that_a_client_folded_into_it() {
+        use crate::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let long = format!("Go on in `/work/{}`.", "a-long-name/".repeat(73));
+        let count = long.chars().count();
+        let echo = |provider, editor: &str, prompt: &str| {
+            let frame = match provider {
+                ProviderKind::ClaudeCode => CLAUDE_IDLE.replace("❯ ", &format!("❯ {editor}")),
+                _ => CODEX_IDLE.replace("Ask Codex to do anything", editor),
+            };
+            prompt_echo(provider, &feed_screen(12, 80, &frame), prompt)
+        };
+        let claude = |editor, prompt| echo(ProviderKind::ClaudeCode, editor, prompt);
+        for label in ["[Pasted text #1]", "[Pasted text #12]"] {
+            assert_eq!(claude(label, &long), Some(PromptEcho::Complete), "{label}");
+            assert_eq!(claude(label, "Go on."), None, "{label}");
+        }
+        for other in [
+            // Vapor pastes one line, so somebody else pasted these.
+            "[Pasted text #1 +2 lines]",
+            "[Pasted text #1] and more",
+            "[Pasted text #1]\r\n  and more",
+            "Look at [Pasted text #1]",
+            "[Pasted text #1][Pasted text #2]",
+            "[Pasted text #1] [Pasted text #2]",
+            "[Pasted text #]",
+            "[Pasted text #1",
+            "[Image #1]",
+        ] {
+            assert_eq!(claude(other, &long), None, "{other}");
+        }
+        let wide = "é".repeat(500);
+        for (label, prompt, ours) in [
+            (format!("[Pasted text #1 {count} chars]"), &long, true),
+            (
+                format!("[Pasted text #1 {} chars]", count + 1),
+                &long,
+                false,
+            ),
+            (format!("[Pasted text #1 +{count} lines]"), &long, false),
+            (format!("[Pasted text #a {count} chars]"), &long, false),
+            ("[Pasted text #1 chars]".into(), &long, false),
+            ("[Pasted text #2 500 chars]".into(), &wide, true),
+            ("[Pasted text #2 1000 chars]".into(), &wide, true),
+        ] {
+            assert_eq!(folded(&label, prompt), ours, "{label}");
+        }
+        let codex = |editor: String| echo(ProviderKind::Codex, &editor, &long);
+        let label = |count: usize| format!("[Pasted Content {count} chars]");
+        assert_eq!(codex(label(count)), Some(PromptEcho::Complete));
+        for other in [
+            label(count - 1),
+            label(count + 1),
+            format!("{} and more", label(count)),
+            format!("{}{}", label(count), label(count)),
+        ] {
+            assert_eq!(codex(other.clone()), None, "{other}");
+        }
+    }
+
+    /// The updates are as Claude Code 2.1.357 drew them in its two renderers, with other words.
+    #[test]
+    fn a_suggestion_for_the_next_prompt_is_an_empty_editor() {
+        use crate::samples::CLAUDE_IDLE;
+        let claude = ProviderKind::ClaudeCode;
+        let screen = |updates: &[&str]| {
+            let mut screen = feed_screen(12, 80, CLAUDE_IDLE);
+            for update in updates {
+                screen.feed(format!("\x1b[?2026h{update}\x1b[?25h\x1b[?2026l").as_bytes());
+            }
+            screen
+        };
+        const SUGGESTS: &str = "\x1b[4;3H\x1b[2mRun the tests again.\x1b[m\x1b[3G";
+        for again in [
+            &[SUGGESTS][..],
+            // One that is cut off at the edge.
+            &["\x1b[4;3H\x1b[2mLook at the made-up configur…\x1b[m\x1b[3G"],
+            // Drawn a second time, over another suggestion, and after a draft was deleted.
+            &[SUGGESTS, SUGGESTS],
+            &[
+                "\x1b[4;3H\x1b[2mAsk for a review of it.\x1b[m\x1b[3G",
+                SUGGESTS,
+                "\x1b[4;23H\x1b[K\x1b[3G",
+            ],
+            &["\x1b[4;3Hrun\x1b[K", "\x1b[4;3H\x1b[K", SUGGESTS],
+        ] {
+            let screen = screen(again);
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::EmptyInputBox
+            );
+            assert!(!shows_draft(claude, &screen), "{again:?}");
+            // Vapor never takes the client's words for its own, even if they are the same.
+            assert_eq!(prompt_echo(claude, &screen, "Run the tests again."), None);
+            // Rows without their ink could as well be a draft.
+            let (rows, cursor) = (screen.visible_lines(), Some(screen.cursor()));
+            let state = classify_lines(claude, &rows, Some(80), cursor);
+            assert_eq!(
+                state,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+            );
+        }
+        let suggested = screen(&[SUGGESTS]);
+        for (what, updates) in [
+            (
+                "a text pasted over it",
+                &["\x1b[4;3HLook at the log.\x1b[K"][..],
+            ),
+            ("its first letter typed", &["\x1b[4;3HR\x1b[K"]),
+            ("taken over with Tab", &["\x1b[4;3HRun the tests again."]),
+            (
+                "taken over, and Home",
+                &["\x1b[4;3HRun the tests again.", "\x1b[4;3H"],
+            ),
+            ("the cursor behind it", &["\x1b[4;23H"]),
+            ("the cursor inside it", &["\x1b[4;4H"]),
+            ("one letter in other ink", &["\x1b[4;7Ht\x1b[3G"]),
+            (
+                "a hint behind a command",
+                &["\x1b[4;3H/model \x1b[2m[model]\x1b[m\x1b[K\x1b[10G"],
+            ),
+            (
+                "a second row",
+                &[
+                    "\x1b[5;1H  of it\x1b[K\x1b[6;1H────────────────────────────────────────\x1b[4;3H",
+                ],
+            ),
+            ("a shell command", &["\x1b[4;1H!\x1b[4;3H"]),
+        ] {
+            let mut screen = suggested.clone();
+            let epoch = screen.screen_epoch();
+            for update in updates {
+                screen.feed(format!("\x1b[?2026h{update}\x1b[?25h\x1b[?2026l").as_bytes());
+            }
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::Unknown,
+                "{what}"
+            );
+            assert!(shows_draft(claude, &screen), "{what}");
+            let moved_only = what.starts_with("the cursor");
+            assert_eq!(screen.screen_epoch() == epoch, moved_only, "{what}");
+        }
+        let pasted = screen(&[SUGGESTS, "\x1b[4;3HLook at the log.\x1b[K"]);
+        let echo = prompt_echo(claude, &pasted, "Look at the log.");
+        assert_eq!(echo, Some(PromptEcho::Complete));
+    }
+
+    #[test]
     fn a_typed_prompt_waiting_for_enter_shows_as_a_draft() {
         use crate::samples::*;
         // The incident of 2026-12-07: the handoff prompt was typed into the replacement
@@ -1606,7 +1884,59 @@ mod tests {
         assert!(offers_paid_usage_lines(&long));
     }
 
-    // spec[verify approval-request.detected]
+    /// Claude's "esc to cancel" stops the wait. It cannot select anything in
+    /// an earlier request, a numbered reply, or a previous offer of credits.
+    #[test]
+    fn words_above_the_editor_of_a_waiting_session_are_no_paid_choices() {
+        for said in [
+            &["❯ Upgrade the dependencies and run the tests."][..],
+            &[
+                "⏺ Next steps:",
+                "  1. Upgrade the parser",
+                "  2. Fix the billing page",
+            ],
+            &[
+                "❯ Go on.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "     /usage-credits to finish what you’re working on.",
+            ],
+            &[
+                "  ❯ 1. Wait for limit to reset",
+                "    2. Adjust monthly spend limit: remove limit",
+            ],
+        ] {
+            let rows: Vec<String> = said
+                .iter()
+                .chain(&[
+                    "",
+                    "∷ Usage limit reached · set to continue automatically at 1:45pm",
+                    "",
+                    RULE,
+                    "❯ ",
+                    RULE,
+                    "  ⚠ Usage limit reached · limit resets 1:45pm",
+                    "    Continuing automatically at 1:45pm · esc to cancel · /usage-credits to continue now",
+                    "",
+                    "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+                ])
+                .map(|row| (*row).to_string())
+                .collect();
+            assert_eq!(
+                classify_claude_code_lines(&rows),
+                ClaudeCodeState::ClientResetWait
+            );
+            assert!(!offers_paid_usage_lines(&rows), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_paid_choice_below_a_waiting_editor_still_blocks_input() {
+        let mut screen = feed_screen(18, 80, crate::samples::CLAUDE_LIMIT_WAIT);
+        assert!(!offers_paid_usage(&screen));
+        screen.feed("\r\n  ❯ 1. Adjust monthly spend\r\n       limit: remove limit".as_bytes());
+        assert!(offers_paid_usage(&screen));
+    }
+
     #[test]
     fn antigravity_tray_stays_visible_above_the_last_readable_draft_row() {
         let provider = ProviderKind::Antigravity;

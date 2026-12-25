@@ -1,0 +1,490 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The repositories a folder belongs to, and what a person said about them to a client.
+//!
+//! In a subfolder and in a worktree, Claude Code and Codex ask about the whole repository and
+//! save the answer for its root. For a worktree that is the main repository's root, which can
+//! lie anywhere. Both clients read Git's own files to find it, and so does this module: it
+//! starts no program, so it has nothing to wait for.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use toml_edit::{Document, Item};
+use vapor_proto::ProviderKind;
+
+/// Folders that a client asked about, and whether the person trusts each.
+type Said = BTreeMap<String, bool>;
+
+/// A client's record keeps every project's history too. More than this is not one.
+const RECORD: u64 = 64 * 1024 * 1024;
+/// Git keeps one path in each of the files read here.
+const POINTER: u64 = 64 * 1024;
+
+/// The roots a client may name for a session in `folder`, the nearest first: the folder with
+/// a `.git` at or above it, and for a linked worktree the root of the main repository.
+pub fn repository_roots(folder: &Path) -> Vec<PathBuf> {
+    let Some(top) = folder.ancestors().find(|dir| dir.join(".git").exists()) else {
+        return Vec::new();
+    };
+    std::iter::once(top.to_path_buf())
+        .chain(main_repository(top))
+        .collect()
+}
+
+/// The folder that stands for a project in Claude Code: the main folder of its repository, so
+/// that all worktrees have the same memory, servers, and answers. Without a repository it is the
+/// folder itself.
+pub(crate) fn project(cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    let main = repository_roots(&cwd).pop();
+    Some(main.unwrap_or(cwd))
+}
+
+/// The root of the repository that the linked worktree `top` belongs to. The two name each
+/// other: a folder that only names a repository would borrow the trust in it.
+fn main_repository(top: &Path) -> Option<PathBuf> {
+    let link = top.join(".git");
+    let own = top.join(path_in(&link)?.strip_prefix("gitdir:")?.trim());
+    // A submodule has no `commondir`. It is a repository of its own.
+    let shared = own.join(path_in(&own.join("commondir"))?);
+    let shared = shared.canonicalize().ok()?;
+    let back = own.join(path_in(&own.join("gitdir"))?);
+    let listed = own.canonicalize().ok()?.parent()? == shared.join("worktrees");
+    // The folders count. A `.git` can be a link to the `.git` of a true worktree.
+    if !listed || back.canonicalize().ok()? != top.canonicalize().ok()?.join(".git") {
+        return None;
+    }
+    if shared.file_name()? == ".git" {
+        shared.parent().map(Path::to_path_buf)
+    } else {
+        // A bare repository has no folder around it. Claude Code names the repository.
+        Some(shared)
+    }
+}
+
+/// Normalizes trailing slashes and redundant `.` segments while preserving `/` and leaving
+/// `..` untouched so symlinks are never resolved lexically.
+fn normalize_folder(path: &str) -> String {
+    Path::new(path)
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Those of `roots` that the person trusts on one of these logins, as the client itself keeps
+/// it. `None` if they said no on any of them, to one of `roots` or to the session's `own`
+/// folder, or if nobody can tell. A login is given as its folder. Without one the client keeps
+/// its record in `home`.
+pub fn trusted(
+    provider: ProviderKind,
+    logins: &[Option<PathBuf>],
+    home: Option<&Path>,
+    own: &[String],
+    roots: &[String],
+) -> Option<Vec<String>> {
+    let mut trusted = Vec::new();
+    for login in logins {
+        let said = match provider {
+            ProviderKind::Claude => claude_said(login.as_deref(), home),
+            ProviderKind::Codex => codex_said(login.as_deref(), home)?,
+            ProviderKind::Antigravity => Said::new(),
+        };
+        let mut places = own.iter().chain(roots);
+        if places.any(|place| said.get(&normalize_folder(place)) == Some(&false)) {
+            return None;
+        }
+        let trusts = |root: &&String| said.get(&normalize_folder(root)) == Some(&true);
+        trusted.extend(roots.iter().filter(trusts).cloned());
+    }
+    Some(trusted)
+}
+
+/// What the person said on the login in `folder` when Claude Code asked whether the project of
+/// `cwd` may import files from another folder. `None` if it never asked there.
+pub fn imports(folder: &Path, cwd: &Path) -> Option<bool> {
+    let mut projects = claude_projects(&crate::claude_auth::settings_file(folder));
+    let said = projects.remove(project(cwd)?.to_str()?)?;
+    let is_set = |answer: &str| said[answer].as_bool() == Some(true);
+    let allowed = is_set("hasClaudeMdExternalIncludesApproved");
+    let asked = is_set("hasClaudeMdExternalIncludesWarningShown");
+    (allowed || asked).then_some(allowed)
+}
+
+/// Claude Code sets `projects[root].hasTrustDialogAccepted` in its settings file. It keeps no
+/// no: `false` can also mean that nobody was asked.
+fn claude_said(login: Option<&Path>, home: Option<&Path>) -> Said {
+    let file = match login {
+        Some(folder) => Some(crate::claude_auth::settings_file(folder)),
+        None => home.map(|home| home.join(".claude.json")),
+    };
+    let projects = file.map(|file| claude_projects(&file)).unwrap_or_default();
+    projects
+        .into_iter()
+        .filter(|(_, project)| project["hasTrustDialogAccepted"].as_bool() == Some(true))
+        .map(|(root, _)| (normalize_folder(&root), true))
+        .collect()
+}
+
+/// What Claude Code keeps about each project, by its root.
+fn claude_projects(file: &Path) -> BTreeMap<String, serde_json::Value> {
+    #[derive(Default, serde::Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        projects: BTreeMap<String, serde_json::Value>,
+    }
+    let text = text_of(file, RECORD).unwrap_or_default();
+    let settings: Settings = serde_json::from_str(&text).unwrap_or_default();
+    settings.projects
+}
+
+/// Codex keeps yes and no, and only where the person said it: another login asks again.
+/// `None` if its settings can't be read, because they can hold a no.
+fn codex_said(login: Option<&Path>, home: Option<&Path>) -> Option<Said> {
+    let folder = match login {
+        Some(folder) => folder.to_path_buf(),
+        None => home?.join(".codex"),
+    };
+    let mut said = codex_settings(&folder.join("config.toml"))?;
+    // A login that shares the settings of another one has its own ones put aside. Codex doesn't
+    // read them there, but the no in them is the person's.
+    let before = crate::sharing::before(&folder, Path::new("config.toml"));
+    let before = codex_settings(&before)?;
+    said.extend(before.into_iter().filter(|(_, trusted)| !trusted));
+    Some(said)
+}
+
+/// Codex writes a table for each project: `[projects."/src/app"]`, and in it
+/// `trust_level = "trusted"`. Every other level is a no.
+fn codex_settings(file: &Path) -> Option<Said> {
+    let text = match text_of(file, RECORD) {
+        Ok(text) => text,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(Said::new());
+        }
+        Err(_) => return None,
+    };
+    let settings = Document::parse(text).ok()?;
+    let projects = settings.get("projects").and_then(Item::as_table_like);
+    let projects = projects.into_iter().flat_map(|projects| projects.iter());
+    let mut said = Said::new();
+    for (folder, project) in projects {
+        let Some(level) = project
+            .as_table_like()
+            .and_then(|table| table.get("trust_level"))
+        else {
+            continue;
+        };
+        let key = normalize_folder(folder);
+        let trusted = level.as_str() == Some("trusted");
+        said.entry(key)
+            .and_modify(|prev| *prev &= trusted)
+            .or_insert(trusted);
+    }
+    Some(said)
+}
+
+/// The path a small file of Git's names in its first row.
+fn path_in(file: &Path) -> Option<String> {
+    let text = text_of(file, POINTER).ok()?;
+    let row = text.lines().next()?.trim();
+    (!row.is_empty()).then(|| row.to_owned())
+}
+
+/// A regular file's text, unless it has more than `most` bytes.
+fn text_of(file: &Path, most: u64) -> io::Result<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(file)?;
+    if !meta.is_file() || meta.len() > most {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    let opened = std::fs::File::open(file)?;
+    opened.take(most).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, slice::from_ref};
+
+    /// A folder of the test's own, and its real path: a client prints that one.
+    fn place(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("vapor-trust-{name}-"))
+            .tempdir()
+            .unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        (dir, real)
+    }
+
+    /// Links `tree` to the repository whose shared folder is `shared`, as `git worktree add`
+    /// does.
+    fn link(shared: &Path, tree: &Path) {
+        let entry = shared.join("worktrees/tree");
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(tree).unwrap();
+        fs::write(entry.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            entry.join("gitdir"),
+            format!("{}\n", tree.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_belongs_to_its_own_root_and_to_the_main_repositorys() {
+        let (_dir, at) = place("worktree");
+        let (repo, tree) = (at.join("repo"), at.join("tree"));
+        fs::create_dir_all(repo.join("sub/folder")).unwrap();
+        assert_eq!(repository_roots(&repo.join("sub")), Vec::<PathBuf>::new());
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(repository_roots(&repo), from_ref(&repo));
+        assert_eq!(repository_roots(&repo.join("sub/folder")), from_ref(&repo));
+
+        link(&repo.join(".git"), &tree);
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        for inside in [tree.clone(), tree.join("sub")] {
+            assert_eq!(repository_roots(&inside), [tree.clone(), repo.clone()]);
+        }
+        // A bare repository is its own root.
+        let (bare, other) = (at.join("bare.git"), at.join("other"));
+        link(&bare, &other);
+        assert_eq!(repository_roots(&other), [other.clone(), bare]);
+    }
+
+    #[test]
+    fn a_folder_that_only_names_a_repository_gets_nothing_from_it() {
+        let (_dir, at) = place("borrowed");
+        let (repo, tree) = (at.join("repo"), at.join("tree"));
+        link(&repo.join(".git"), &tree);
+        // Unpacked from an archive: its file names an entry that belongs to another worktree.
+        let borrowed = at.join("borrowed");
+        fs::create_dir_all(&borrowed).unwrap();
+        let link = fs::read(tree.join(".git")).unwrap();
+        fs::write(borrowed.join(".git"), link).unwrap();
+        assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
+        // An entry of its own that points at the repository.
+        let entry = borrowed.join("entry");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(
+            entry.join("commondir"),
+            repo.join(".git").display().to_string(),
+        )
+        .unwrap();
+        fs::write(
+            entry.join("gitdir"),
+            borrowed.join(".git").display().to_string(),
+        )
+        .unwrap();
+        fs::write(borrowed.join(".git"), "gitdir: entry\n").unwrap();
+        assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
+        // A submodule, and a file that names nothing.
+        let module = at.join("repo/.git/modules/one");
+        fs::create_dir_all(&module).unwrap();
+        for text in [
+            format!("gitdir: {}\n", module.display()),
+            String::new(),
+            "gitdir:\n".into(),
+        ] {
+            fs::write(borrowed.join(".git"), text).unwrap();
+            assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_git_file_of_a_worktree_borrows_nothing() {
+        let (_dir, at) = place("linked");
+        let (repo, tree) = (at.join("repo"), at.join("tree"));
+        link(&repo.join(".git"), &tree);
+        let borrowed = at.join("borrowed");
+        fs::create_dir_all(&borrowed).unwrap();
+        std::os::unix::fs::symlink(tree.join(".git"), borrowed.join(".git")).unwrap();
+        assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
+        // The worktree itself, reached through a link to its folder, keeps its repository.
+        let door = at.join("door");
+        std::os::unix::fs::symlink(&tree, &door).unwrap();
+        assert_eq!(repository_roots(&door), [door.clone(), repo]);
+    }
+
+    #[test]
+    fn trust_is_read_from_the_record_of_each_client() {
+        let (_dir, at) = place("record");
+        let roots = ["/src/app".to_owned(), "/src/app/sub".into(), "/src".into()];
+        fs::write(
+            at.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "user@example.com"}, "projects": {
+                "/src/app": {"history": [1], "hasTrustDialogAccepted": true},
+                "/src/app/sub": {"hasTrustDialogAccepted": false},
+                "/src": {"hasTrustDialogAccepted": "true"}, "/": 1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            at.join("config.toml"),
+            "[projects.\"/src/app\"]\ntrust_level = \"trusted\"\n\n\
+             [projects.\"/src\"]\n[other]\ntrust_level = \"trusted\"\n",
+        )
+        .unwrap();
+        let read = |provider, login: Option<&Path>, home| {
+            trusted(provider, &[login.map(Path::to_owned)], home, &[], &roots)
+        };
+        let app = Some(vec!["/src/app".to_owned()]);
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            assert_eq!(read(provider, Some(&at), None), app, "{provider:?}");
+        }
+        assert_eq!(read(ProviderKind::Claude, None, Some(&at)), app);
+        // No record, one that is damaged, and a client that has none.
+        let nothing = Some(Vec::new());
+        for (provider, folder) in [
+            (ProviderKind::Claude, at.join("none")),
+            (ProviderKind::Codex, at.join("none")),
+            (ProviderKind::Antigravity, at.clone()),
+        ] {
+            assert_eq!(read(provider, Some(&folder), None), nothing, "{provider:?}");
+        }
+        fs::write(at.join(".claude.json"), "{\"projects\": {\"/src/app\": {").unwrap();
+        assert_eq!(read(ProviderKind::Claude, Some(&at), None), nothing);
+    }
+
+    /// The login that a session moves to knows nothing of what the person said on another.
+    // [approvals.judge]
+    #[test]
+    fn a_no_on_one_codex_login_counts_on_all() {
+        let (_dir, at) = place("no");
+        let (app, sub) = ("/src/app".to_owned(), "/src/app/sub".to_owned());
+        let logins = [Some(at.join("own")), None, Some(at.join("missing"))];
+        let (own, usual) = ("own/config.toml", ".codex/config.toml");
+        let write = |file: &str, text: &str| {
+            let file = at.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let level = |folder: &str, level: &str| {
+            format!("[projects.\"{folder}\"]\ntrust_level = \"{level}\"\n")
+        };
+        let ask = || {
+            let (codex, home) = (ProviderKind::Codex, Some(at.as_path()));
+            trusted(codex, &logins, home, from_ref(&sub), from_ref(&app))
+        };
+        let yes = level(&app, "trusted");
+        for no in [
+            level(&app, "untrusted"),
+            // Trailing slash or `/.` in Codex settings still matches, and `untrusted` wins
+            // over `trusted` when both spellings appear in the same file.
+            level(&format!("{app}/"), "untrusted"),
+            format!(
+                "{}\n{}",
+                level(&app, "trusted"),
+                level(&format!("{app}/"), "untrusted")
+            ),
+            format!(
+                "{}\n{}",
+                level(&format!("{app}/."), "untrusted"),
+                level(&app, "trusted")
+            ),
+            // To the session's own folder.
+            level(&sub, "untrusted"),
+            level(&format!("{sub}/"), "untrusted"),
+            // The other ways to write it.
+            format!("projects.'{app}'.trust_level = 'untrusted'"),
+            format!("[projects]\n\"{app}\" = {{ trust_level = \"untrusted\" }}"),
+            // A level that Codex doesn't have today.
+            level(&app, "later"),
+            // Whoever can't read the settings can't say that there is no no.
+            format!("[projects.\"{app}\"\n"),
+        ] {
+            for (one, other) in [(own, usual), (usual, own)] {
+                write(one, &no);
+                write(other, &yes);
+                assert_eq!(ask(), None, "{one}: {no}");
+            }
+        }
+        let trusts = Some(vec![app.clone()]);
+        for other in [
+            String::new(),
+            level("/src", "untrusted"),
+            level("/src/app/sub2", "untrusted"),
+            format!("[other.\"{app}\"]\ntrust_level = \"untrusted\"\n"),
+            format!(
+                "notes = \"\"\"\n{}\"\"\"\n",
+                level(&app, "untrusted").replace('"', "'")
+            ),
+        ] {
+            write(own, &yes);
+            write(usual, &other);
+            assert_eq!(ask(), trusts, "{other}");
+        }
+        // The login shares another one's settings since. Codex no longer reads its own yes.
+        write(own, "");
+        write("own/before-sharing/config.toml", &yes);
+        assert_eq!(ask(), Some(Vec::new()));
+        write("own/before-sharing/config.toml", &level(&app, "untrusted"));
+        assert_eq!(ask(), None);
+        // A relative link leads nowhere from the folder where it waits.
+        let aside = at.join("own/before-sharing/config.toml");
+        fs::rename(&aside, at.join("own/mine.toml")).unwrap();
+        vapor_os::private_file::link(Path::new("mine.toml"), &aside).unwrap();
+        assert_eq!(ask(), None);
+        // A folder in the place of the settings.
+        fs::remove_dir_all(at.join("own")).unwrap();
+        assert_eq!(ask(), Some(Vec::new()));
+        fs::create_dir_all(at.join(own)).unwrap();
+        assert_eq!(ask(), None);
+
+        // Trailing slashes on query paths still match normalized `untrusted` keys.
+        let _ = fs::remove_dir_all(at.join("own"));
+        write(own, &level(&app, "untrusted"));
+        write(usual, "");
+        let slashed_app = format!("{app}/");
+        let slashed_sub = format!("{sub}/");
+        let logins = [Some(at.join("own")), None];
+        assert_eq!(
+            trusted(
+                ProviderKind::Codex,
+                &logins,
+                Some(at.as_path()),
+                from_ref(&slashed_sub),
+                from_ref(&slashed_app),
+            ),
+            None
+        );
+    }
+
+    /// Claude Code asks once on each login, and all worktrees of a repository have one answer.
+    #[test]
+    fn the_answer_about_imports_is_read_for_the_whole_project() {
+        let (_dir, at) = place("imports");
+        let (repo, tree, login) = (at.join("repo"), at.join("tree"), at.join("login"));
+        link(&repo.join(".git"), &tree);
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::create_dir(&login).unwrap();
+        let root = repo.to_str().unwrap();
+        let (yes, shown) = (
+            "hasClaudeMdExternalIncludesApproved",
+            "hasClaudeMdExternalIncludesWarningShown",
+        );
+        for (said, answer) in [
+            (serde_json::json!({yes: true, shown: true}), Some(true)),
+            (serde_json::json!({yes: false, shown: true}), Some(false)),
+            (serde_json::json!({yes: false, shown: false}), None),
+            (serde_json::json!({}), None),
+        ] {
+            let record = serde_json::json!({"projects": {root: said}});
+            fs::write(login.join(".claude.json"), record.to_string()).unwrap();
+            for cwd in [repo.clone(), tree.join("sub")] {
+                assert_eq!(imports(&login, &cwd), answer, "{record}");
+            }
+            assert_eq!(imports(&login, &at), None);
+        }
+        assert_eq!(imports(&at.join("none"), &repo), None);
+    }
+}

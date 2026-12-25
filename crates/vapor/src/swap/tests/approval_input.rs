@@ -23,7 +23,6 @@ fn reviewing_second_choice(pty: &mut LivePty, start: Instant) -> Approver {
 
 #[test]
 fn approval_arrow_withheld_for_output_does_not_spend_a_move() {
-    // spec[verify approval-request.reread]
     let (mut pty, reader, written, _) = idle_handoff_client();
     let start = Instant::now() + Duration::from_secs(60);
     let mut approver = reviewing_second_choice(&mut pty, start);
@@ -59,7 +58,6 @@ fn approval_arrow_withheld_for_output_does_not_spend_a_move() {
 
 #[test]
 fn approval_arrow_failed_flush_cannot_lead_to_enter() {
-    // spec[verify approval-request.reread]
     let (mut pty, _, written, _) = idle_handoff_client();
     pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
     let start = Instant::now() + Duration::from_secs(60);
@@ -92,7 +90,6 @@ impl Write for FlushFails {
 
 #[test]
 fn failed_approval_write_before_and_at_the_answer_deadline() {
-    // spec[verify approval-request.reread]
     for still_open in [false, true] {
         let (mut pty, _reader, attempts, pace) = idle_handoff_client();
         // Fail inside the writer, after checking the screen under the lock.
@@ -130,10 +127,9 @@ fn failed_approval_write_before_and_at_the_answer_deadline() {
             assert_eq!(record.state, ApprovalState::Escalated);
         }
         let id = &approver.current_record().unwrap().approval_id;
-        assert_eq!(approver.answer_expired(id), still_open);
         assert_eq!(
             approver.review_cause(id),
-            still_open.then_some(vapor_store::local_health::ReviewCause::DeliveryFailed)
+            still_open.then_some(crate::approvals::ReviewCause::DeliveryFailed)
         );
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
         let clear = sample_step(
@@ -151,7 +147,6 @@ fn failed_approval_write_before_and_at_the_answer_deadline() {
 
 #[test]
 fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
-    // spec[verify approval-request.reread]
     use crate::approvals::ApprovalMode;
     let (mut pty, _reader, written, _) = idle_handoff_client();
     pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
@@ -194,7 +189,6 @@ fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
 
 #[test]
 fn only_unread_output_can_defer_an_approval_key_before_the_write() {
-    // spec[verify approval-request.reread]
     let (mut pty, reader, written, _) = idle_handoff_client();
     pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
     let do_not_retry = || panic!("only a read before any write can defer the key");
@@ -224,11 +218,11 @@ fn only_unread_output_can_defer_an_approval_key_before_the_write() {
 }
 
 #[test]
-fn a_delayed_writer_rechecks_the_reminder_before_both_paste_and_enter() {
+fn a_delayed_writer_checks_again_before_both_paste_and_enter() {
     let (pty, _reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let input = router.input_generation();
-    for bytes in [crate::checkpoint_reminder::MESSAGE.as_bytes(), b"\r"] {
+    for bytes in [b"Go on".as_slice(), b"\r"] {
         let checked = std::cell::Cell::new(false);
         let sent = pty
             .send_turn_while(bytes, &router, input, || {
@@ -252,23 +246,23 @@ fn a_delayed_writer_rechecks_the_reminder_before_both_paste_and_enter() {
 
 #[test]
 fn snapshots_during_queued_input_stay_stale_after_the_writer_catches_up() {
-    // spec[verify approval-request.reread]
     let out = BufWriter::default();
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(out.clone()))));
     router.forward(b"");
     let before = router.selection();
-    let report = router.input.observe(b"\x1b[15;6R".as_slice());
+    let report = router.input.observe(b"\x1b[15;6R");
     assert!(before.current());
-    assert!(!router.input_current(router.input_generation()));
-    let arrow = router.input.observe(b"\x1b[B".as_slice());
-    let click = router.input.observe(b"\x1b[<0;9;8M".as_slice());
+    assert!(router.input_current(router.input_generation()));
+    let arrow = router.input.observe(b"\x1b[B");
+    let click = router.input.observe(b"\x1b[<0;9;8M");
     let during = router.selection();
     let input = router.input_generation();
     assert!(!before.current() && !during.current());
     router.forward_observed(report);
-    router.forward_observed(arrow);
     assert!(!router.input_current(router.input_generation()));
-    assert!(!router.selection().current());
+    router.forward_observed(arrow);
+    assert!(router.input_current(router.input_generation()));
+    assert!(!router.selection().current(), "the click is on its way");
     router.forward_observed(click);
     assert!(!router.input_current(input));
     assert!(!before.current() && !during.current());
@@ -280,7 +274,6 @@ fn snapshots_during_queued_input_stay_stale_after_the_writer_catches_up() {
 
 #[test]
 fn failed_input_flush_cannot_confirm_a_choice_or_release_an_automated_enter() {
-    // spec[verify approval-request.reread]
     let (mut pty, _reader, out, _) = idle_handoff_client();
     pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(out.clone()))));
     let router = InputRouter::new(Arc::clone(&pty.writer));
@@ -298,7 +291,7 @@ fn failed_input_flush_cannot_confirm_a_choice_or_release_an_automated_enter() {
 fn a_checkpoint_cannot_exit_over_buffered_input() {
     let (pty, _reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
-    let queued = router.input.observe(b"draft".as_slice());
+    let queued = router.input.observe(b"draft");
     assert!(
         !pty.send_turn(b"\x04", &router, router.input_generation())
             .unwrap()
@@ -313,7 +306,6 @@ fn a_checkpoint_cannot_exit_over_buffered_input() {
 
 #[test]
 fn a_selection_change_during_lookup_withholds_the_judge() {
-    // spec[verify approval-request.reread]
     use crate::approvals::ApprovalMode;
     let (mut pty, _reader, _, pace) = idle_handoff_client();
     pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
@@ -331,7 +323,7 @@ fn a_selection_change_during_lookup_withholds_the_judge() {
         gate.current(),
         selection.while_current(pending),
         || {
-            queued = Some(router.input.observe(b"\x1b[B".as_slice()));
+            queued = Some(router.input.observe(b"\x1b[B"));
             Ok(Vec::new())
         },
         |_, _| panic!("a key arrived before judging"),
@@ -343,7 +335,6 @@ fn a_selection_change_during_lookup_withholds_the_judge() {
 
 #[test]
 fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
-    // spec[verify session.rotation.at-limit]
     let (mut pty, reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let wait = vapor_vt::samples::CLAUDE_LIMIT_MENU
@@ -357,17 +348,12 @@ fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
         vapor_vt::FolderStep::Confirm
     );
     reader.reads.fetch_add(1, Ordering::Release);
-    assert_eq!(
-        pty.step_to_limit_wait(&router, router.input_generation())
-            .unwrap(),
-        None
-    );
+    assert_eq!(pty.step_to_limit_wait(router.selection()).unwrap(), None);
     assert!(written.text().is_empty());
 }
 
 #[test]
 fn menu_input_between_quiet_ticks_leaves_the_choice_with_the_person() {
-    // spec[verify approval-request.reread]
     let mut screen = VtScreen::new(24, 80, 0);
     screen.feed(vapor_vt::samples::CODEX_FOLDER_QUESTION.as_bytes());
     let question = vapor_vt::read_folder_question(vapor_vt::ProviderKind::Codex, &screen).unwrap();
@@ -407,7 +393,7 @@ fn menu_input_between_quiet_ticks_leaves_the_choice_with_the_person() {
             now + quiet,
             Some(&question),
             quiet,
-            router.since_last_typed().is_some(),
+            router.selection().since_last().is_some(),
             &modes,
         );
         let expected = if person { None } else { Some(&b"\r"[..]) };
@@ -426,10 +412,12 @@ fn menu_input_does_not_create_a_draft() {
         for split in 0..=input.len() {
             let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
             let router = InputRouter::new(sink);
-            router.forward(&input[..split]);
-            router.forward(&input[split..]);
+            for part in [&input[..split], &input[split..]] {
+                router.forward_observed(router.input.observe(part));
+            }
             assert!(!router.has_draft(), "split {split} of {input:?}");
-            assert!(router.since_last_typed().is_some());
+            assert!(router.selection().since_last().is_some());
+            assert!(router.since_last_typed().is_none());
             router.forward(b"\r");
             assert_eq!(router.enters(), 0);
         }
@@ -438,7 +426,6 @@ fn menu_input_does_not_create_a_draft() {
 
 #[test]
 fn an_expired_confirmation_never_reaches_the_writer() {
-    // spec[verify approval-request.reread]
     for deferred in [false, true] {
         let (mut pty, _reader, written, _) = idle_handoff_client();
         let start = Instant::now() - Duration::from_secs(10);
@@ -462,7 +449,6 @@ fn an_expired_confirmation_never_reaches_the_writer() {
     }
 }
 
-// spec[verify approval-request.left-needs-you]
 #[test]
 fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
     use crate::approvals::ApprovalMode;
@@ -498,8 +484,6 @@ fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify approval-request.review-not-needs-you]
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_tracks_the_terminal_across_a_replacement() {
     approval_redraw(true);
@@ -584,7 +568,6 @@ fn approval_redraw(replace: bool) {
     assert!(written.text().is_empty());
 }
 
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     let (mut pty, _reader, written, _) = idle_handoff_client();
@@ -608,7 +591,7 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     tracker.set_hold(None);
     pty.sync_permission(
         &mut tracker,
-        Some(ScreenQuestion::Permission("Folder")),
+        Some(ScreenQuestion::Permission("Folder".into())),
         None,
         &mut output,
         &mut last,
@@ -637,17 +620,214 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify approval-request.review-not-needs-you]
-// spec[verify notification.needs-you.withdrawn]
+const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission(
+    std::borrow::Cow::Borrowed("Waiting for your answer"),
+));
+
+/// A recording of Claude Code 2.1.357. The person opens the pane in two other sizes while
+/// its request waits, and allows it from Vapor's screen, once too early and once in time.
 #[test]
-fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
+fn an_answer_is_pressed_once_after_the_pane_changed_its_size_twice() {
+    use crate::approvals::{ApprovalMode, answers::Answers};
+    use vapor_notify::menu::Answer;
+    let recording =
+        include_bytes!("../../../../vapor-vt/tests/fixtures/claude-tall-request-80x24.raw");
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    let answers = Answers::default();
+    let reports = answers.subscribe();
+    let mut approver =
+        Approver::new(ApprovalMode::Off, SessionId("s".into()), pace).with_answers(answers.clone());
+    let start = Instant::now();
+    let mut now = 0;
+    // The session loop reads each write of the client by itself, and looks twice.
+    let mut show = |pty: &mut LivePty, approver: &mut Approver, bytes: &[u8]| {
+        pty.reads.fetch_add(1, Ordering::Release);
+        LimitTurns::default().absorb_output(pty, bytes, false, approver);
+        for _ in 0..2 {
+            now += 20;
+            let at = start + Duration::from_millis(now);
+            terminal_step(approver, pty, at);
+            let view = ScreenView::read(pty);
+            let frame = pty.approval_frame(&view, at);
+            if let Some(key) = approver.person_key(|| Some(now), frame, true, &pty.modes) {
+                let sent = pty.send_keys_if(key, || approver.person_key_current(|| Some(now)));
+                approver.person_key_written(sent);
+            }
+        }
+        now
+    };
+    let offered = || reports.borrow().menu.as_ref().map(|menu| menu.id);
+    let took = || reports.borrow().took.map(|took| (took.id, took.pressed));
+
+    let mut drawn = 4625;
+    pty.resize(TermSize { rows: 24, cols: 80 });
+    show(&mut pty, &mut approver, &recording[..drawn]);
+    assert_eq!(offered(), None, "only the end of the request can be seen");
+    let mut early = None;
+    for (cols, rows, until) in [(80, 60, 9127), (120, 60, 14606)] {
+        approver.withdraw_offer();
+        pty.resize(TermSize { rows, cols });
+        let half = drawn + (until - drawn) / 2;
+        show(&mut pty, &mut approver, &recording[drawn..half]);
+        assert_eq!((offered(), written.text().as_str()), (None, ""));
+        assert_eq!(took(), early.map(|id| (id, false)));
+        let now = show(&mut pty, &mut approver, &recording[half..until]);
+        drawn = until;
+        // The next size comes before the loop can press this one.
+        let id = offered().expect("the whole request has answers");
+        answers.give(Answer::new(id, true, now));
+        early = Some(id);
+    }
+    assert_eq!(written.text(), "");
+    for _ in 0..3 {
+        show(&mut pty, &mut approver, b"");
+        assert_eq!(written.text(), "\r");
+    }
+    assert_eq!((offered(), took()), (None, early.map(|id| (id, true))));
+}
+
+/// `menu` in a pane that has room only for its rows from `from` on.
+fn cut(menu: &str, from: &str) -> String {
+    let (_, end) = menu.split_once(from).unwrap();
+    format!("\x1b[2J\x1b[H{from}{end}")
+}
+
+// [queue.unsure]
+#[test]
+fn a_menu_that_no_reader_can_name_waits_for_the_person() {
+    use vapor_vt::samples;
+    let plan = "\x1b[2J\x1b[H   Step 39: count the parts.\r\n\r\n   Would you like to proceed?\r\n\r\n   ❯ 1. Yes, and use auto mode\r\n     2. Yes, manually approve edits\r\n     3. No, keep planning\r\n\r\n   ctrl-g to edit in Vim · ~/plans/parts.md";
+    let hooks = "\x1b[2J\x1b[H  Hooks need review\r\n\r\n› 1. Review hooks\r\n  2. Continue without trusting them\r\n\r\n  Press enter to confirm or esc to go back";
+    for (provider, menu) in [
+        (ProviderKind::Claude, plan.to_owned()),
+        (
+            ProviderKind::Claude,
+            cut(samples::CLAUDE_FOLDER_QUESTION, " ❯ No, exit"),
+        ),
+        (
+            ProviderKind::Claude,
+            cut(samples::CLAUDE_ACCOUNT_COPY_QUESTION, "  ❯ Exit"),
+        ),
+        (ProviderKind::Codex, hooks.to_owned()),
+        (
+            ProviderKind::Codex,
+            cut(samples::CODEX_FOLDER_QUESTION, "› 1. Trust"),
+        ),
+        (
+            ProviderKind::Antigravity,
+            cut(samples::ANTIGRAVITY_FOLDER_QUESTION, "> Yes, I trust"),
+        ),
+    ] {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = provider;
+        pty.draw(menu.as_bytes());
+        // Only a report that names the wait makes these words superfluous.
+        for (report, expected) in [
+            ("", UNNAMED),
+            ("\x1b]7501;state=working:app=tool\x07", UNNAMED),
+            // "dialog open"
+            (
+                "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07",
+                UNNAMED,
+            ),
+            ("\x1b]7501;state=blocked:app=tool:kind=permission\x07", None),
+        ] {
+            pty.draw(report.as_bytes());
+            let view = ScreenView::read(&pty);
+            assert!(view.menu && view.asks(), "{provider:?}\n{menu}");
+            let question = pty.pending_question(&view, false);
+            assert_eq!(question, expected, "{report:?}\n{menu}");
+            assert_eq!(pty.pending_question(&view, true), None, "Vapor answers");
+        }
+        assert!(written.text().is_empty());
+    }
+}
+
+#[test]
+fn a_screen_that_a_reader_can_name_is_no_unknown_menu() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    use vapor_vt::samples::*;
+    for (provider, screen) in [
+        (Claude, CLAUDE_IDLE),
+        (Claude, CLAUDE_WORKING),
+        (Claude, CLAUDE_LIMIT_WAIT),
+        (Claude, CLAUDE_LIMIT_MENU),
+        (Claude, CLAUDE_FOLDER_QUESTION),
+        (Claude, CLAUDE_COMMAND_APPROVAL),
+        (Claude, CLAUDE_ACCOUNT_COPY_QUESTION),
+        (Claude, CLAUDE_ACCOUNT_COPY_CONFIRM),
+        (Codex, CODEX_IDLE),
+        (Codex, CODEX_WORKING),
+        (Codex, CODEX_RATE_WARNING),
+        (Codex, CODEX_USAGE_LIMIT),
+        (Codex, CODEX_FOLDER_QUESTION),
+        (Antigravity, ANTIGRAVITY_IDLE),
+        (Antigravity, ANTIGRAVITY_WORKING),
+        (Antigravity, ANTIGRAVITY_USAGE_LIMIT),
+        (Antigravity, ANTIGRAVITY_PRO_LIMIT),
+        (Antigravity, ANTIGRAVITY_FOLDER_QUESTION),
+        (Antigravity, ANTIGRAVITY_COMMAND_APPROVAL),
+    ] {
+        let (mut pty, _reader, _, _) = idle_handoff_client();
+        pty.provider = provider;
+        pty.draw(screen.as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(!view.menu, "{screen}");
+        assert_ne!(pty.pending_question(&view, false), UNNAMED, "{screen}");
+    }
+}
+
+/// The pane grows until the question shows its top, and gets smaller again. The daemon
+/// keeps one item for one kind of wait.
+// [queue.unsure]
+#[test]
+fn a_menu_that_gets_a_name_stays_one_wait() {
+    let whole = vapor_vt::samples::CLAUDE_FOLDER_QUESTION.to_owned();
+    let end = cut(&whole, " ❯ No, exit");
+    let (mut pty, _reader, _, _) = idle_handoff_client();
+    let start = Instant::now();
+    let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+    let mut last = None;
+    let mut output = Vec::new();
+    let mut said = Vec::new();
+    for (second, frame) in (0..).zip([&end, &end, &whole, &whole, &end, &end]) {
+        pty.draw(frame.as_bytes());
+        let view = ScreenView::read(&pty);
+        if let Some(base) = pty.supervision_status(&view) {
+            tracker.set_base(base);
+        }
+        let question = pty.pending_question(&view, false);
+        pty.sync_permission(&mut tracker, question, None, &mut output, &mut last)
+            .unwrap();
+        match tracker.poll(start + Duration::from_secs(second), second, false) {
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                attention: Some(why),
+                ..
+            }) => {
+                assert_eq!(why.kind, AttentionKind::Permission);
+                said.push(why.message);
+            }
+            other => assert_eq!(other, None),
+        }
+    }
+    assert_eq!(
+        said,
+        [
+            "Waiting for your answer",
+            "Trust the folder /tmp/vapor-fixture/project? Files here can run code without asking.",
+            "Waiting for your answer"
+        ]
+    );
+}
+
+#[test]
+fn approval_notice_for_an_unknown_menu_ends_with_the_menu() {
     use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
     let (mut pty, _reader, written, _) = idle_handoff_client();
     pty.provider = ProviderKind::Antigravity;
-    let incomplete = MENU.replace(
-        "Requesting permission for:",
-        "────────────────────────────────────────\r\nRequesting permission for:",
-    );
+    // Only its end says that the client waits. No approval has this first choice.
+    let unknown = MENU.replace("Yes, run command", "Run it");
     for replace in [false, true] {
         let start = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
@@ -677,8 +857,9 @@ fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
                     _ => panic!("expected session status"),
                 })
         };
-        pty.draw(incomplete.as_bytes());
-        assert!(ScreenView::read(&pty).approval.is_none());
+        pty.draw(unknown.as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_none() && view.menu);
         assert_eq!(poll(&mut pty, 0, &mut output), None);
         assert_eq!(
             poll(&mut pty, 1, &mut output),
@@ -712,7 +893,6 @@ fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
     assert!(written.text().is_empty());
 }
 
-// spec[verify notification.needs-you.withdrawn]
 #[test]
 fn approval_notice_cannot_replace_an_unresolved_handoff() {
     let (mut pty, _reader, written, _) = idle_handoff_client();

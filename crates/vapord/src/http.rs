@@ -9,32 +9,35 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, RawQuery, Request, State};
 use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
-use vapor_core::RemoveAccountError;
+use vapor_core::{RemoveAccountError, Renewal};
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
-    FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
-    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse,
-    TaskRecord, TaskState,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
+    ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
+    HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken, PoolEvent,
+    PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord, TaskState,
+    dispatch::Attachment,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
+use vapor_providers::session_options::WithOptions;
 
-use crate::events_v2::HostRule;
-pub use crate::state::RoutingStatus;
+use crate::events_v2::{Guard, HostRule, record_harness_changed};
+use crate::logins::{By, ByThePerson, read_new};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
+use crate::tokens::Writer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_HOLD_REASON: &str = "held by operator";
+pub(crate) const DEFAULT_HOLD_REASON: &str = "held by operator";
 
 /// Share the typed slice decoder with the CLI. Keep duplicate fields for
 /// Serde to reject and keep private payload fragments out of error replies.
@@ -53,6 +56,23 @@ impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<DaemonState> for
     }
 }
 
+/// Request payload for `POST /v1/leases/acquire`.
+#[derive(Debug, Deserialize)]
+struct AcquireLease {
+    #[serde(flatten)]
+    lease: AcquireLeaseRequest,
+    /// The person lets this session use what is left for mission managers.
+    #[serde(default)]
+    use_reserve: bool,
+    /// The session opens again while no login has room.
+    #[serde(default)]
+    at_limit: bool,
+    /// The session moves to the one login with room that it leaves in, and saw so many at work
+    /// there. Another computer doesn't hear how many there are.
+    #[serde(default)]
+    at_work: Option<u32>,
+}
+
 /// Request payload for `POST /v1/leases/renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseRequest {
@@ -64,6 +84,9 @@ pub struct RenewLeaseRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseResponse {
     pub renewed: bool,
+    /// Only a mission manager's reserve is left. The session finishes its turn, then waits.
+    #[serde(default)]
+    pub leave: bool,
 }
 
 /// Request payload for `POST /v1/leases/release`.
@@ -94,16 +117,16 @@ fn parse_force_query(raw: Option<&str>) -> bool {
 /// Requires the local person and refuses requests originating in a wrapped session.
 pub(crate) fn local_person_refusal(
     state: &DaemonState,
-    guard: &crate::events_v2::Guard,
-    headers: &axum::http::HeaderMap,
+    guard: &Guard,
+    headers: &HeaderMap,
     peer: Option<Peer>,
-) -> Option<axum::response::Response> {
-    use axum::response::IntoResponse;
-    match guard.authenticated_writer(headers) {
-        Ok(crate::tokens::Writer::Person) => {}
+) -> Option<Response> {
+    match guard.authenticated_writer(headers, peer) {
+        Ok(Writer::Person) => {}
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
     }
+    let peer = peer.map(|peer| peer.named_by(headers));
     crate::connections::not_from_a_session(state, peer)
         .err()
         .map(IntoResponse::into_response)
@@ -112,10 +135,6 @@ pub(crate) fn local_person_refusal(
 /// Builds the v1 HTTP and WebSocket router without a configured server bearer token.
 pub fn router(state: DaemonState) -> Router {
     router_with_auth(state, None)
-}
-
-pub(crate) fn relay_router(state: DaemonState) -> Router {
-    scoped_router(state, None, false, HostRule::Relay)
 }
 
 /// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints,
@@ -150,32 +169,42 @@ fn scoped_router(
     } else {
         get(snapshot)
     };
-    let forum_posts = if rule == HostRule::Remote {
+    let person_actions = if rule == HostRule::Remote {
         Router::new()
     } else {
-        crate::workspace_http::person_dispatch_actions(state.clone(), rule, auth_token.clone())
-            .merge(crate::events_v2::guarded_read(
-                crate::workspace_http::forum_post_reader(),
-                state.clone(),
-                rule,
-                auth_token.clone(),
-            ))
+        crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
     };
-    let mut protected = Router::new()
-        .route("/v1/snapshot", snapshot_route.clone())
-        .route("/v1/pool/snapshot", snapshot_route)
-        .route("/v1/pool/horizon", get(pool_horizon))
+    let mut login_changes = Router::new()
         .route("/v1/accounts", post(upsert_account))
         .route("/v1/accounts/new", post(add_harness))
+        .route("/v1/accounts/add", post(add_from_command))
+        .route("/v1/accounts/import", post(import_accounts))
+        .route("/v1/accounts/{id}", delete(remove_account))
+        .route("/v1/accounts/{id}/hold", post(hold_account))
+        .route("/v1/accounts/{id}/unhold", post(unhold_account));
+    if local {
+        login_changes = login_changes
+            .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
+            .route("/v1/accounts/{id}/activate", post(activate_account_slot));
+    }
+    let guard = Guard::new(state.clone(), rule, auth_token.clone());
+    let callers = Extension(guard.clone());
+    let mut protected = Router::new()
+        .merge(crate::events_v2::guarded(
+            login_changes,
+            state.clone(),
+            rule,
+            auth_token.clone(),
+        ))
+        .route("/v1/snapshot", snapshot_route.clone())
+        .route("/v1/pool/snapshot", snapshot_route)
         .route("/v1/accounts/health", get(account_health_report))
         .route("/v1/harnesses/health", get(account_health_report))
         .route("/v1/harnesses/resets", get(harness_quota_history))
-        .route("/v1/accounts/import", post(import_accounts))
-        .route("/v1/accounts/{id}", delete(remove_account))
-        .route("/v1/accounts/{id}/health", post(record_account_health))
-        .route("/v1/accounts/{id}/hold", post(hold_account))
-        .route("/v1/accounts/{id}/unhold", post(unhold_account))
-        .route("/v1/accounts/{id}/claim-reset", post(claim_reset))
+        .route(
+            "/v1/accounts/{id}/claim-reset",
+            post(claim_reset).layer(Extension(guard)),
+        )
         .route(
             "/v1/leases/acquire",
             post(acquire_lease).layer(axum::Extension(LeaseCaller(local))),
@@ -191,49 +220,31 @@ fn scoped_router(
                 post(probe_usage)
             },
         )
-        .route("/v1/plugins", get(list_plugins))
-        .route("/v1/plugins/reload", post(reload_plugins))
-        .route("/v1/plugins/{name}/test", post(test_plugin))
-        .route("/v1/routing", get(routing_status))
         .route(
             "/v1/dispatch",
-            post(dispatch_http)
-                .layer::<_, std::convert::Infallible>(axum::Extension((
-                    rule,
-                    crate::events_v2::Guard::new(state.clone(), rule, auth_token.clone()),
-                )))
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    // Each decoded ASCII byte can be written as a six-byte JSON
-                    // escape. Allow space for the other DispatchRequest fields.
-                    6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
-                )),
+            post(dispatch_task).layer(axum::extract::DefaultBodyLimit::max(
+                // Each decoded ASCII byte can be written as a six-byte JSON
+                // escape. Allow space for the other DispatchRequest fields.
+                6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
+            )),
         )
-        .merge(crate::routing_preview::routes())
-        .merge(crate::missions::routes(local))
-        .merge(crate::workspace_http::routes())
-        .merge(forum_posts)
-        .merge(crate::registry::routes())
-        .route("/v1/tasks", get(list_tasks))
-        .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
+        .merge(person_actions)
+        .route("/v1/tasks", get(list_tasks).layer(callers.clone()))
+        .route("/v1/tasks/{id}", get(get_task).layer(callers.clone()))
         .route(
             "/v1/tasks/{id}/attach",
             post(attach_task).layer(axum::Extension(rule)),
         )
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
-        .route("/v1/sessions/adopt", post(adopt_session))
-        .route("/v1/tasks/{id}/focus", post(focus_task))
         .route(
-            "/v1/tasks/{id}/focus-confirmed",
-            post(focus_confirmed).layer(axum::extract::DefaultBodyLimit::max(8192)),
+            "/v1/sessions/adopt",
+            post(adopt_session).layer(axum::Extension(rule)),
         )
-        .route("/v1/tasks/{id}/close", post(close_task))
-        .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
-        .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
-        .route("/v1/events", get(events_ws))
+        .route("/v1/events", get(events_ws).layer(callers))
         .nest(
             "/v2",
             crate::events_v2::routes(state.clone(), rule, auth_token.clone()),
@@ -243,36 +254,27 @@ fn scoped_router(
         protected = protected
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
-                    .merge(crate::routing_preview::review_routes())
-                    .merge(crate::state::rex_panes::routes())
-                    .merge(crate::panel::routes())
-                    .merge(crate::forum_quotes::routes(state.clone()))
-                    .merge(crate::forum_claims::routes(state.clone())),
+                    .merge(crate::home::routes())
+                    .merge(crate::home::missions::routes())
+                    .route("/v1/tasks/{id}/archive", post(archive_selected)),
                 state.clone(),
                 rule,
                 auth_token.clone(),
             ))
-            .route(
-                "/v1/routing/launch/{id}",
-                get(crate::routing_preview::launch_orders),
-            )
             // Older hosts must reject a pane-only request, not treat it as
             // a request to select any surviving tab.
             .route("/v1/tasks/{id}/focus-pane", post(focus_pane))
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route("/v1/sessions/recover-rex", post(recover_rex))
-            .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
-            .route("/v1/accounts/{id}/activate", post(activate_account_slot))
+            // Remove this route once no mission pass started by 0.7.85 can still be running.
+            .route("/v1/missions/runs/{id}/capacity", post(old_pass_capacity))
+            .route("/v1/search", get(crate::prompt_history::search))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
-            .route(
-                "/v1/sessions/{id}/inbox",
-                get(crate::inbox::claim).delete(crate::inbox::reset),
-            )
-            .route(
-                "/v1/sessions/{id}/inbox/{message}",
-                post(crate::inbox::settle),
-            )
+            .merge(crate::inbox::routes(
+                state.clone(),
+                Guard::new(state.clone(), rule, auth_token.clone()),
+            ))
             // Native approval hooks, courteous session messaging, PR shepherding,
             // and landings sit behind the local page guard.
             .merge(crate::events_v2::guarded(
@@ -300,16 +302,8 @@ fn scoped_router(
                 auth_token.clone(),
             ));
     }
-    // These two exact local routes authenticate a restricted view reader themselves.
-    // Never put the broad configured host bearer onto a restricted client.
-    let public = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        public.merge(crate::session_views::readers(rule).with_state(state.clone()))
-    } else {
-        public
-    };
     let mut protected = protected
         .with_state(state)
-        .layer(middleware::from_fn(refuse_view_reader))
         .layer(middleware::from_fn_with_state(rule, refuse_pages));
 
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
@@ -349,23 +343,6 @@ async fn refuse_pages(State(rule): State<HostRule>, req: Request, next: Next) ->
             (status, Json(serde_json::json!({ "error": error }))).into_response()
         }
     }
-}
-
-/// A token issued for the Sessions view is accepted only on its exact query transports.
-/// Other local clients retain the existing authentication policy of each legacy route.
-async fn refuse_view_reader(req: Request, next: Next) -> Response {
-    if req.headers().get_all(AUTHORIZATION).iter().any(|v| {
-        v.to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .is_some_and(|v| {
-                vapor_proto::session_views::reader_credential(v)
-                    || vapor_proto::fuel_views::fuel_credential(v)
-            })
-    }) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    next.run(req).await
 }
 
 async fn require_bearer_auth(
@@ -422,10 +399,35 @@ pub(crate) enum Peer {
         server: std::net::SocketAddr,
         client: std::net::SocketAddr,
     },
-    /// The process on the other end of a Unix socket.
+    /// The process on the other end of a Unix socket, or one that a request named and that
+    /// holds its connection.
     Process(u32),
     /// Not known.
     Unknown,
+}
+
+impl Peer {
+    /// Looks first at the process that a request names. Without a name, the daemon has to
+    /// search every process for the one behind a TCP connection, which takes long on a busy
+    /// computer. Anyone can write a name, so it counts only for the holder of this connection.
+    pub(crate) fn named_by(self, headers: &HeaderMap) -> Self {
+        headers
+            .get(vapor_proto::home::PROCESS)
+            .and_then(|id| id.to_str().ok()?.parse().ok())
+            .filter(|id| self.is(*id))
+            .map_or(self, Self::Process)
+    }
+
+    /// Whether the process `id` holds this connection.
+    pub(crate) fn is(self, id: u32) -> bool {
+        match self {
+            Self::Tcp { server, client } => {
+                vapor_os::peer::owns_loopback_connection(id, client, server)
+            }
+            Self::Process(peer) => peer == id,
+            Self::Unknown => false,
+        }
+    }
 }
 
 // Where the API listener is a plain TCP listener, the accepted stream gives both
@@ -521,19 +523,6 @@ pub async fn serve_unix(listener: tokio::net::UnixListener, state: DaemonState) 
     .await
 }
 
-/// Serves `vapord` over a bound Unix domain socket listener with graceful shutdown.
-#[cfg(unix)]
-pub async fn serve_unix_with_shutdown<F>(
-    listener: tokio::net::UnixListener,
-    state: DaemonState,
-    shutdown: F,
-) -> io::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    serve_unix_with_auth_and_shutdown(listener, state, None, shutdown).await
-}
-
 /// Serves `vapord` over a bound Unix domain socket listener with optional Bearer auth and graceful shutdown.
 #[cfg(unix)]
 pub async fn serve_unix_with_auth_and_shutdown<F>(
@@ -609,36 +598,92 @@ async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> 
 }
 
 async fn upsert_account(
-    State(state): State<DaemonState>,
+    state: State<DaemonState>,
+    by: By,
     Json(account): Json<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    state
-        .upsert_account(account)
+    save_login(state, by, account, false, true)
         .await
-        .map(Json)
-        .map_err(internal_error)
+        .map(|(_, row)| row)
+}
+
+#[derive(Deserialize)]
+struct AddOptions {
+    allocate: bool,
+    relabel: bool,
+}
+
+async fn add_from_command(
+    state: State<DaemonState>,
+    by: By,
+    axum::extract::Query(options): axum::extract::Query<AddOptions>,
+    PrivateJson(account): PrivateJson<AccountRecord>,
+) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
+    save_login(state, by, account, options.allocate, options.relabel).await
+}
+
+async fn save_login(
+    State(state): State<DaemonState>,
+    By(by): By,
+    account: AccountRecord,
+    allocate: bool,
+    relabel: bool,
+) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
+    let before = if allocate {
+        None
+    } else {
+        state.account(&account.id).await.map(|row| row.readiness)
+    };
+    let (saved, added) = state
+        .save_login(account, allocate, relabel)
+        .await
+        .map_err(internal_error)?;
+    let signed_out = |readiness: &AccountReadiness| {
+        let codex = vapor_providers::onboarding::signed_out_of_codex();
+        *readiness == AccountReadiness::SignedOut || *readiness == codex
+    };
+    let change = match before {
+        _ if added => Some("harness.added"),
+        Some(before) if signed_out(&before) && !signed_out(&saved.readiness) => {
+            Some("harness.signed_in")
+        }
+        _ => None,
+    };
+    if let Some(change) = change {
+        record_harness_changed(&state, change, &saved.id, &by);
+        read_new(&state, &saved).await;
+    }
+    Ok((
+        if added {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(saved),
+    ))
 }
 
 // Older hosts must reject this operation rather than update the original ID.
 async fn add_harness(
-    State(state): State<DaemonState>,
+    state: State<DaemonState>,
+    by: By,
     PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    state
-        .save_account(account, true)
+    save_login(state, by, account, true, false)
         .await
-        .map(Json)
-        .map_err(internal_error)
+        .map(|(_, row)| row)
 }
 
 async fn import_accounts(
     State(state): State<DaemonState>,
+    By(by): By,
 ) -> Result<Json<ImportAccountsResponse>, (StatusCode, String)> {
-    state
-        .import_local_accounts()
-        .await
-        .map(Json)
-        .map_err(internal_error)
+    let found = state.import_local_accounts().await;
+    let found = found.map_err(internal_error)?;
+    for added in &found.imported {
+        record_harness_changed(&state, "harness.added", &added.id, &by);
+    }
+    Ok(Json(found))
 }
 
 /// Direct clients and relays may name the installation in the query or
@@ -667,7 +712,6 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
 
     async fn from_request(req: Request, state: &DaemonState) -> Result<Self, StatusCode> {
         let remove = req.method() == axum::http::Method::DELETE;
-        let claim = !remove && req.uri().path().ends_with("/claim-reset");
         let hold = !remove && req.uri().path().ends_with("/hold");
         // A vector preserves repeated keys, including percent-encoded aliases.
         let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(req.uri())
@@ -687,9 +731,8 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
         for (key, value) in pairs.0 {
             match key.as_str() {
                 "host_id" | "hostId" if command.host_id.is_none() => command.host_id = Some(value),
-                // Keep force parsing and requester identity in their respective handlers.
+                // Its handler reads the value.
                 "force" if remove && !saw_force => saw_force = true,
-                "by" | "session" if claim => {}
                 _ => return Err(StatusCode::BAD_REQUEST),
             }
         }
@@ -708,6 +751,7 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
 async fn hold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    By(by): By,
     command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     let reason = command
@@ -723,7 +767,10 @@ async fn hold_account(
         .await
         .map_err(internal_error)?
     {
-        Some(acc) => Ok(Json(acc)),
+        Some(acc) => {
+            record_harness_changed(&state, "harness.held", &acc.id, &by);
+            Ok(Json(acc))
+        }
         None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
@@ -731,6 +778,7 @@ async fn hold_account(
 async fn unhold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    By(by): By,
     _command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     match state
@@ -738,7 +786,10 @@ async fn unhold_account(
         .await
         .map_err(internal_error)?
     {
-        Some(acc) => Ok(Json(acc)),
+        Some(acc) => {
+            record_harness_changed(&state, "harness.released", &acc.id, &by);
+            Ok(Json(acc))
+        }
         None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
@@ -747,6 +798,7 @@ async fn remove_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     RawQuery(raw_query): RawQuery,
+    _: ByThePerson,
     _command: AccountCommand,
 ) -> Response {
     let force = parse_force_query(raw_query.as_deref());
@@ -780,24 +832,91 @@ struct LeaseCaller(bool);
 async fn acquire_lease(
     State(state): State<DaemonState>,
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
-    Json(req): Json<AcquireLeaseRequest>,
+    Json(ask): Json<AcquireLease>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
-    state
-        .acquire_from(req, local)
-        .await
-        .map(Json)
-        .map_err(internal_error)
+    let lease = if ask.at_limit {
+        state.acquire_at_limit(ask.lease, local).await
+    } else {
+        let at_work = ask.at_work.filter(|_| local);
+        state
+            .acquire_next(ask.lease, local, ask.use_reserve, at_work)
+            .await
+    };
+    lease.map(Json).map_err(internal_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldPassCheck {
+    capability: String,
+    lease: LeaseToken,
+    model: String,
+}
+
+async fn old_pass_capacity(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    PrivateJson(check): PrivateJson<OldPassCheck>,
+) -> Json<bool> {
+    if check.model.is_empty()
+        || !id
+            .strip_prefix("mission-")
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Json(false);
+    }
+    let root = state
+        .effective_home_dir()
+        .join(".local/state/vapor/mission-runs");
+    let relative = std::path::Path::new(&id).join("capability");
+    let authorized = crate::blocking::run(move || -> io::Result<bool> {
+        use std::io::Read;
+        use vapor_os::private_file;
+        let mut file = private_file::open_regular_below(&root, &relative)?;
+        let mut saved = [0; 64];
+        if !private_file::owned_private_regular(&file)? || file.metadata()?.len() != 64 {
+            return Ok(false);
+        }
+        file.read_exact(&mut saved)?;
+        Ok(constant_time_eq(&saved, check.capability.as_bytes()))
+    })
+    .await;
+    if !matches!(authorized, Ok(Ok(true))) {
+        return Json(false);
+    }
+    let pool = state.ledger().read().await;
+    let now = DaemonState::now_secs();
+    let Some(lease) = pool.get_lease(check.lease) else {
+        return Json(false);
+    };
+    if lease.session_id.0 != id
+        || lease.expires_at_secs <= now
+        || !state.local_leases().includes(lease)
+    {
+        return Json(false);
+    }
+    let reserve = crate::home::usage::reserve(&state, pool.accounts(), now);
+    Json(pool.get_account(&lease.account_id).is_some_and(|login| {
+        login.provider == lease.provider
+            && crate::trail::local_ready(login, state.host_id(), now)
+            && reserve
+                .as_ref()
+                .is_none_or(|holders| vapor_core::ranking::leaves_reserve(login, holders, now))
+    }))
 }
 
 async fn renew_lease(
     State(state): State<DaemonState>,
     Json(req): Json<RenewLeaseRequest>,
 ) -> Result<Json<RenewLeaseResponse>, (StatusCode, String)> {
-    let renewed = state
+    let renewal = state
         .renew_lease(req.token, req.ttl_secs)
         .await
         .map_err(internal_error)?;
-    Ok(Json(RenewLeaseResponse { renewed }))
+    Ok(Json(RenewLeaseResponse {
+        renewed: renewal != Renewal::Lost,
+        leave: renewal == Renewal::Leave,
+    }))
 }
 
 async fn release_lease(
@@ -822,7 +941,7 @@ async fn commit_handoff(
 async fn probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
@@ -833,7 +952,7 @@ async fn probe_usage(
 async fn local_probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
@@ -841,57 +960,16 @@ async fn local_probe_usage(
     Ok(Json(state.local_snapshot().await))
 }
 
-/// Who asked for a claim. A person's own command says so (`?by=person`); any other
-/// request, an older client's included, is unattended, which redeems at most one credit
-/// per limit window.
-#[derive(Debug, Default, serde::Deserialize)]
-struct ClaimResetQuery {
-    by: Option<String>,
-    /// The session a claim was asked from, if any.
-    session: Option<String>,
-}
-
-/// Who a claim is from, read the stricter way: a person's only when the request says
-/// `by=person` and nothing in it names a session (a `session` in the query, or a wrapper
-/// or session token this daemon issued). Anything else is unattended.
-///
-/// This guards against a faulty or repeated automatic claim. It does not authenticate a
-/// person: any program running as the user can ask for a claim, as it always could.
-fn claim_requester(by: Option<&str>, names_a_session: bool) -> ClaimRequester {
-    if by == Some("person") && !names_a_session {
-        ClaimRequester::Person
-    } else {
-        ClaimRequester::Unattended
-    }
-}
-
-/// Whether a request names a session: a `session` in its query, or a wrapper or session
-/// token this daemon issued.
-fn names_a_session(
-    state: &DaemonState,
-    query: &ClaimResetQuery,
-    headers: &axum::http::HeaderMap,
-) -> bool {
-    query.session.is_some()
-        || headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(|token| state.tokens().resolve(token.trim()))
-            .is_some_and(|writer| writer != crate::tokens::Writer::Person)
-}
-
 async fn claim_reset(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<ClaimResetQuery>,
-    headers: axum::http::HeaderMap,
+    Extension(guard): Extension<Arc<Guard>>,
+    headers: HeaderMap,
+    peer: crate::prompt_history::Origin,
     _command: AccountCommand,
 ) -> Result<Json<ClaimResetResponse>, (StatusCode, String)> {
-    let requester = claim_requester(
-        query.by.as_deref(),
-        names_a_session(&state, &query, &headers),
-    );
+    let peer = peer.map(|peer| peer.0.0);
+    let requester = crate::logins::claimer(&state, guard, headers, peer).await?;
     let response = state
         .claim_reset(&AccountId(id), requester)
         .await
@@ -907,8 +985,16 @@ async fn claim_reset(
 async fn renew_sign_in(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    By(by): By,
 ) -> Result<Json<vapor_proto::RenewSignInResponse>, (StatusCode, String)> {
-    crate::spawn_background(async move { state.renew_claude_sign_in(&AccountId(id)).await })
+    let renewal = crate::spawn_background(async move {
+        let renewal = state.renew_claude_sign_in(&AccountId(id)).await?;
+        if renewal.renewed {
+            record_harness_changed(&state, "harness.signed_in", &renewal.account_id, &by);
+        }
+        Ok::<_, io::Error>(renewal)
+    });
+    renewal
         .await
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)
@@ -950,31 +1036,10 @@ async fn harness_quota_history(
         .map_err(internal_error)
 }
 
-async fn pool_horizon(
-    State(state): State<DaemonState>,
-    axum::extract::Query(query): axum::extract::Query<ProviderFilterQuery>,
-) -> Json<vapor_proto::PoolFuelHorizon> {
-    Json(state.pool_fuel_horizon(query.provider).await)
-}
-
-async fn record_account_health(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(req): Json<vapor_proto::RecordHealthSignalRequest>,
-) -> Result<Json<vapor_proto::HarnessHealthSummary>, (StatusCode, String)> {
-    match state
-        .record_harness_health_signal(&AccountId(id), req)
-        .await
-        .map_err(internal_error)?
-    {
-        Some(summary) => Ok(Json(summary)),
-        None => Err((StatusCode::NOT_FOUND, "harness not found".into())),
-    }
-}
-
 async fn activate_account_slot(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    _: ByThePerson,
 ) -> Result<Json<vapor_proto::SwitchSlotResponse>, (StatusCode, String)> {
     crate::spawn_background(async move { state.switch_exclusive_slot(&AccountId(id), true).await })
         .await
@@ -983,46 +1048,20 @@ async fn activate_account_slot(
         .map_err(internal_error)
 }
 
-async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
-    Json(state.list_plugins())
-}
-
-async fn reload_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
-    let plugins = crate::blocking::run(move || state.reload_plugins())
-        .await
-        .unwrap_or_default();
-    Json(plugins)
-}
-
-async fn routing_status(State(state): State<DaemonState>) -> Json<RoutingStatus> {
-    Json(state.routing_status())
-}
-
-async fn test_plugin(
-    State(state): State<DaemonState>,
-    Path(name): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    state
-        .test_plugin(&name)
-        .await
-        .map(|output| Json(serde_json::json!({ "output": output })))
-        .map_err(|err| {
-            let status = if err.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, err)
-        })
-}
-
 async fn emit_event(
     State(state): State<DaemonState>,
     Json(req): Json<EmitEventRequest>,
 ) -> StatusCode {
+    // The daemon keeps the list of sessions. A session reports what happens in it, and the
+    // daemon announces what changed in the list.
+    if matches!(
+        req.event,
+        PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+    ) {
+        return StatusCode::FORBIDDEN;
+    }
     // Any local program can call this released route, so the log marks what arrives
     // here as legacy, and the session record change it causes directly keeps that mark.
-    // spec[impl event.trust.legacy]
     state.emit_event_as(
         req.event,
         vapor_events::Origin {
@@ -1034,50 +1073,9 @@ async fn emit_event(
     StatusCode::NO_CONTENT
 }
 
-async fn dispatch_http(
-    state: State<DaemonState>,
-    axum::Extension((rule, guard)): axum::Extension<(HostRule, Arc<crate::events_v2::Guard>)>,
-    peer: Option<axum::Extension<axum::extract::ConnectInfo<Peer>>>,
-    headers: axum::http::HeaderMap,
-    query: RawQuery,
-    PrivateJson(req): PrivateJson<DispatchRequest>,
-) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
-    // Legacy dispatch is also used by automation. A marker alone is never authority.
-    let mut person = false;
-    if crate::writing_links::attributed(
-        &state.0,
-        req.host_id.as_ref(),
-        query.0.as_deref(),
-        &headers,
-    ) && crate::events_v2::check_page_headers(rule, &axum::http::Method::POST, &headers).is_ok()
-    {
-        person = match rule {
-            HostRule::Relay => true,
-            HostRule::Socket | HostRule::Loopback(_) => {
-                let caller = state.0.clone();
-                matches!(
-                    crate::blocking::run(move || local_person_refusal(
-                        &caller,
-                        &guard,
-                        &headers,
-                        peer.map(|p| p.0.0)
-                    )
-                    .is_none())
-                    .await,
-                    Ok(true)
-                )
-            }
-            HostRule::Remote => false,
-        }
-    }
-    dispatch_task(state, query, req, person).await
-}
-
 async fn dispatch_task(
     State(state): State<DaemonState>,
-    RawQuery(query): RawQuery,
-    req: DispatchRequest,
-    person: bool,
+    PrivateJson(req): PrivateJson<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
     if req.prompt.len() > vapor_core::dispatch::MAX_WRITING_BYTES {
         return Err((
@@ -1087,50 +1085,87 @@ async fn dispatch_task(
     }
     vapor_core::dispatch::check_direct_prompt(&req.prompt)
         .map_err(|msg| (StatusCode::UNPROCESSABLE_ENTITY, msg))?;
-    // The launch belongs to the daemon, not the request. Run inside the request, it ends
-    // where it stands when a client stops waiting part way (the apps give a dispatch 60
-    // seconds): after the session record was written and before its pane opened, or the
-    // other way round.
-    crate::spawn_background(async move {
-        let writing = crate::writing_links::prompt(&state, &req.prompt, person).await;
-        let result = if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside=")) {
-            let panel = panel.strip_suffix("&prompt_author=person").unwrap_or(panel);
-            if !vapor_core::dispatch::panel::valid_block(panel) {
-                return Err(DispatchError::BadRequest("Invalid Rex pane ID.".into()));
-            }
-            state.dispatch_beside(req, panel).await
-        } else {
-            state.dispatch_task(req).await
-        };
-        let response = result?;
-        if let Some(writing) = writing {
-            writing.confirm(&state, &response.task).await;
-        }
-        Ok(state.presented_dispatch(response))
-    })
-    .await
-    .map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the dispatch stopped before it finished: {err}"),
-        )
-    })?
-    .map(Json)
-    .map_err(|err| match err {
+    let started = state.dispatch_task(req).await;
+    let response = started.map_err(|err| match err {
         DispatchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
         DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
-    })
+    })?;
+    Ok(Json(state.presented_dispatch(response)))
 }
 
-async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {
-    Json(state.presented_tasks())
+/// Who sent the person's token, or a session's from inside that session. What the person asked
+/// for and what a client asks the person can hold a password. Only the person and the session
+/// itself read them in its record. Other programs read the record without them.
+struct Known(Option<Writer>);
+
+impl FromRequestParts<DaemonState> for Known {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _: &DaemonState,
+    ) -> Result<Self, Self::Rejection> {
+        let guard = parts.extensions.get::<Arc<Guard>>().cloned();
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<Peer>>()
+            .map(|peer| peer.0);
+        let headers = parts.headers.clone();
+        // Finding the program behind a session's token can take long on a busy computer.
+        let known = crate::blocking::run(move || {
+            let peer = peer.map(|peer| peer.named_by(&headers));
+            guard?.authenticated_writer(&headers, peer).ok()
+        });
+        Ok(Self(known.await.ok().flatten()))
+    }
+}
+
+impl Known {
+    /// Takes out of `task` what this caller doesn't read.
+    fn limit(&self, task: &mut TaskRecord) {
+        let session = task.session_id.as_ref();
+        match &self.0 {
+            Some(Writer::Person) => return,
+            Some(Writer::Session { session: by } | Writer::Wrapper { session: by })
+                if session.is_some_and(|session| session.0 == *by) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        task.prompt.clear();
+        if let Some(asks) = &mut task.attention {
+            asks.message.clear();
+        }
+        // It repeats the question, also after the person has answered.
+        task.headline = vapor_core::activity::shorten_message(&task.headline);
+        let resume = task.facets.get_mut(vapor_proto::RESUME_FACET);
+        if let Some(resume) = resume.and_then(serde_json::Value::as_object_mut) {
+            resume.remove("prompt");
+        }
+    }
+}
+
+async fn list_tasks(State(state): State<DaemonState>, caller: Known) -> Json<Vec<TaskRecord>> {
+    let mut tasks = state.list_tasks();
+    for task in &mut tasks {
+        caller.limit(task);
+        state.present_browser(task);
+    }
+    Json(tasks)
 }
 
 async fn get_task(
     State(state): State<DaemonState>,
+    caller: Known,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    task_reply(&state, &id, state.get_task(&id))
+    let mut task = state.get_task(&id);
+    // A new pane's wrapper has no token yet. It reads here what to send to its client.
+    if let Some(task) = task.as_mut().filter(|task| task.session_id.is_some()) {
+        caller.limit(task);
+    }
+    task_reply(&state, &id, task)
 }
 
 // Clients apply a control reply like a task event. A command such as Stop
@@ -1158,10 +1193,10 @@ async fn task_approvals(
 }
 
 fn registration_error(err: io::Error) -> (StatusCode, String) {
-    if err.kind() == io::ErrorKind::WouldBlock {
-        (StatusCode::CONFLICT, err.to_string())
-    } else {
-        internal_error(err)
+    match err.kind() {
+        io::ErrorKind::WouldBlock => (StatusCode::CONFLICT, err.to_string()),
+        io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, err.to_string()),
+        _ => internal_error(err),
     }
 }
 
@@ -1170,18 +1205,20 @@ async fn attach_task(
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(req): PrivateJson<AttachTaskRequest>,
+    PrivateJson(WithOptions {
+        request: Attachment {
+            mut request,
+            launch,
+        },
+        choices,
+    }): PrivateJson<WithOptions<Attachment>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    if matches!(rule, HostRule::Remote | HostRule::Relay)
-        && req.host_id.as_ref() == Some(state.host_id())
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Register the wrapper on its own host.".into(),
-        ));
-    }
+    let sender = peer.as_ref().map(|peer| peer.0.0);
+    let wrapper = (&request.session_id, request.pid);
+    request.host_id =
+        crate::connections::registering_host(&state, rule, sender, wrapper, request.host_id)?;
     let task = state
-        .attach_task(&id, req)
+        .attach_launch(&id, request, launch, choices)
         .await
         .map_err(registration_error)?;
     if let Some(task) = &task {
@@ -1225,10 +1262,20 @@ async fn recover_rex(
 
 async fn adopt_session(
     State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(req): PrivateJson<AdoptSessionRequest>,
+    PrivateJson(WithOptions {
+        request: mut req,
+        choices,
+    }): PrivateJson<WithOptions<AdoptSessionRequest>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    let mut task = state.adopt_session(req).await.map_err(registration_error)?;
+    let sender = peer.as_ref().map(|peer| peer.0.0);
+    let wrapper = (&req.session_id, req.pid);
+    req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
+    let mut task = state
+        .adopt_with_options(req, choices)
+        .await
+        .map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
     state.present_browser(&mut task);
     Ok(Json(task))
@@ -1246,44 +1293,8 @@ async fn focus_pane(
     Path(id): Path<String>,
     axum::extract::Query(target): axum::extract::Query<FocusTarget>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    focus_selected(state, id, Some((&target.block, target.wrapper.as_deref()))).await
-}
-
-async fn focus_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    focus_selected(state, id, None).await
-}
-
-// A distinct path makes older hosts fail closed. The ordinary focus
-// action intentionally allows selecting a tab when a pane is gone.
-async fn focus_confirmed(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(receipt): Json<crate::state::ConfirmedFocus>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, &'static str)> {
-    match state.focus_confirmed(&id, receipt).await {
-        Ok(response) => Ok(Json(response)),
-        Err(FocusError::Superseded) => {
-            Err((StatusCode::CONFLICT, "A later focus request took priority."))
-        }
-        Err(FocusError::Changed) => Err((
-            StatusCode::PRECONDITION_FAILED,
-            "The selected chat changed.",
-        )),
-        Err(FocusError::Failed(_)) => {
-            Err((StatusCode::BAD_GATEWAY, "Could not show this chat in Rex."))
-        }
-    }
-}
-
-async fn focus_selected(
-    state: DaemonState,
-    id: String,
-    expected: Option<(&str, Option<&str>)>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    match state.focus_selected(&id, expected).await {
+    let expected = (&*target.block, target.wrapper.as_deref());
+    match state.focus_selected(&id, Some(expected)).await {
         Ok(Some(resp)) => Ok(Json(resp)),
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
         // Nothing failed: Rex shows the session a later request asked for.
@@ -1332,57 +1343,22 @@ fn task_control_error(err: crate::state::TaskControlError) -> (StatusCode, Strin
     }
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-struct CloseTaskQuery {
-    /// When the task last changed as the client saw it; a changed task is refused.
-    #[serde(default)]
-    updated_at: Option<u64>,
-}
-
-async fn close_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<CloseTaskQuery>,
-) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    let task = state
-        .close_task(&id, query.updated_at)
-        .await
-        .map_err(task_control_error)?;
-    task_reply(&state, &id, task)
-}
-
 async fn archive_selected(
     State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: crate::prompt_history::Origin,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(selected): Json<crate::state::archive::Selection>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    match state
-        .archive_selected(&id, selected)
-        .await
-        .map_err(task_control_error)?
-    {
-        Some(outcome) => Ok(Json(serde_json::json!({"outcome":outcome}))),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
+) -> Response {
+    let peer = peer.map(|peer| peer.0.0);
+    if let Some(refused) = local_person_refusal(&state, &guard, &headers, peer) {
+        return refused;
     }
-}
-
-async fn stop_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    let task = state.stop_task(&id).await.map_err(task_control_error)?;
-    task_reply(&state, &id, task)
-}
-
-async fn dismiss_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-) -> Result<Json<DismissTaskResponse>, (StatusCode, String)> {
-    let dismissed = state.dismiss_task(&id).await.map_err(internal_error)?;
-    if dismissed {
-        Ok(Json(DismissTaskResponse { dismissed: true }))
-    } else {
-        Err((StatusCode::NOT_FOUND, format!("session '{id}' not found")))
+    match state.archive_selected(&id, selected).await {
+        Ok(Some(outcome)) => Json(serde_json::json!({"outcome":outcome})).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, format!("session '{id}' not found")).into_response(),
+        Err(err) => task_control_error(err).into_response(),
     }
 }
 
@@ -1390,12 +1366,16 @@ async fn list_projects(State(state): State<DaemonState>) -> Json<Vec<ProjectInfo
     Json(state.list_projects().await)
 }
 
-async fn events_ws(ws: WebSocketUpgrade, State(state): State<DaemonState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+async fn events_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<DaemonState>,
+    caller: Known,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state, caller))
         .into_response()
 }
 
-async fn handle_ws(mut socket: WebSocket, state: DaemonState) {
+async fn handle_ws(mut socket: WebSocket, state: DaemonState, caller: Known) {
     // Subscribe before taking the snapshot so no event between snapshot and stream is dropped.
     let mut rx = state.subscribe();
 
@@ -1409,7 +1389,10 @@ async fn handle_ws(mut socket: WebSocket, state: DaemonState) {
             recv = rx.recv() => {
                 match recv {
                     Ok(mut event) => {
-                        state.populate_event_facets(&mut event).await;
+                        if let PoolEvent::TaskUpdated(task) = &mut event {
+                            caller.limit(task);
+                        }
+                        state.present_event(&mut event);
                         if send_event(&mut socket, &event).await.is_err() {
                             break;
                         }
@@ -1453,6 +1436,7 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_proto::ProviderKind;
 
     // Regression: only the newer routes turned pages away.
     #[tokio::test]
@@ -1468,7 +1452,7 @@ mod tests {
                 request = request.header(*name, *value);
             }
             let request = request.body(Body::empty()).unwrap();
-            let app = scoped_router(state, None, rule != HostRule::Relay, rule);
+            let app = scoped_router(state, None, true, rule);
             app.oneshot(request).await.unwrap().status()
         }
 
@@ -1491,11 +1475,11 @@ mod tests {
             "GET /v1/snapshot",
             "GET /v1/events",
             "GET /v1/tasks",
-            "POST /v1/tasks/none/stop",
-            "POST /v1/tasks/none/close",
+            "GET /v1/accounts",
             "POST /v1/accounts/none/hold",
             "DELETE /v1/accounts/none",
-            "POST /v1/dispatch",
+            "POST /v1/tasks/none/resume",
+            "POST /v1/leases/release",
         ] {
             for headers in page {
                 let got = status(here, line, headers).await;
@@ -1503,8 +1487,7 @@ mod tests {
             }
         }
 
-        // Programs still get an answer: directly, through a tunnel, over the socket, and
-        // from the relay agent in this process.
+        // Programs still get an answer: directly, through a tunnel, and over the socket.
         for host in [
             "127.0.0.1:7845",
             "localhost:7845",
@@ -1515,12 +1498,10 @@ mod tests {
             let got = status(here, "GET /v1/snapshot", &[("host", host)]).await;
             assert_eq!(got, StatusCode::OK, "{host}");
         }
-        for rule in [HostRule::Socket, HostRule::Relay] {
-            assert_eq!(status(rule, "GET /v1/snapshot", &[]).await, StatusCode::OK);
-        }
+        let got = status(HostRule::Socket, "GET /v1/snapshot", &[]).await;
+        assert_eq!(got, StatusCode::OK);
     }
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     async fn concurrent_adds_with_the_same_slug_preserve_both_harnesses() {
         use axum::body::Body;
@@ -1554,7 +1535,206 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_listener_does_not_offer_forum_post_reads_or_starts() {
+    async fn harness_add_renames_the_saved_login_without_lifting_its_hold() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone());
+        let mut login = nearly_full_login();
+        login.config_dir = Some("synthetic-profile".into());
+        let original = state.upsert_account(login.clone()).await.unwrap();
+        let mut held = state
+            .hold_account(&original.id, "Review".into())
+            .await
+            .unwrap()
+            .unwrap();
+        login.id = AccountId("codex:other".into());
+        login.label = "Work".into();
+        let request = Request::post("/v1/accounts/add?allocate=true&relabel=true")
+            .header("authorization", "Bearer person")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&login).unwrap()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.label = "Work".into();
+        assert_eq!(state.snapshot().await.accounts, [held]);
+    }
+
+    #[tokio::test]
+    async fn a_new_login_is_read_at_once() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone());
+        let add = async |mut login: serde_json::Value| {
+            login["readiness"] = "ready".into();
+            login["supports_images"] = true.into();
+            login["active_sessions"] = 0.into();
+            login["active_frontier_sessions"] = 0.into();
+            let request = Request::post("/v1/accounts/new")
+                .header("authorization", "Bearer person")
+                .header("content-type", "application/json")
+                .body(Body::from(login.to_string()));
+            let answer = app.clone().oneshot(request.unwrap()).await;
+            assert_eq!(answer.unwrap().status(), StatusCode::OK);
+        };
+        add(serde_json::json!({
+            "id": "codex:a", "label": "a@example.test", "provider": "codex",
+            "host_id": "elsewhere", "config_dir": std::env::temp_dir(),
+        }))
+        .await;
+        assert!(!state.has_read_logins(), "it's on another machine");
+        // Parked, so that no client starts here.
+        add(serde_json::json!({
+            "id": "antigravity:a", "label": "a@example.test", "provider": "antigravity",
+            "facets": { vapor_proto::EXCLUSIVE_SLOT_FACET: { "state": "parked" } },
+        }))
+        .await;
+        assert!(state.has_read_logins());
+    }
+
+    fn nearly_full_login() -> AccountRecord {
+        let now = DaemonState::now_secs();
+        let login = serde_json::json!({
+            "id": "codex:a", "label": "a", "provider": "codex", "readiness": "ready",
+            "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+            "usage": {
+                "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                "weekly": {
+                    "used": 9_500, "resets_at_secs": now + 90_000, "window_secs": 604_800,
+                },
+            },
+        });
+        serde_json::from_value(login).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_old_mission_wrapper_can_switch_only_to_its_own_lease_with_room_for_work() {
+        use axum::body::{Body, to_bytes};
+        use serde_json::json;
+        use std::io::Write;
+        use tower::ServiceExt;
+        use vapor_os::private_file;
+
+        let home = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+        let run = format!("mission-{:032x}", 1);
+        let dir = home
+            .path()
+            .join(".local/state/vapor/mission-runs")
+            .join(&run);
+        private_file::create_dir(&dir, true).unwrap();
+        let capability = "a".repeat(64);
+        private_file::open(&dir.join("capability"), private_file::Create::New)
+            .unwrap()
+            .write_all(capability.as_bytes())
+            .unwrap();
+        state.upsert_account(nearly_full_login()).await.unwrap();
+        let acquire = async |id: &str| {
+            let ask = json!({
+                "session_id": id, "host_id": "here", "provider": "codex", "tier": "standard",
+                "exclude_accounts": [], "allow_model_fallback": false,
+                "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 60,
+            });
+            state
+                .acquire_lease(serde_json::from_value(ask).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let lease = acquire(&run).await;
+        let other = acquire("other").await;
+        let check = async |token: LeaseToken, proof: &str| {
+            let body = json!({"capability": proof, "lease": token, "model": "gpt-5"});
+            let request = Request::post(format!("/v1/missions/runs/{run}/capacity"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 32).await.unwrap();
+            serde_json::from_slice::<bool>(&bytes).unwrap()
+        };
+        assert!(check(lease.token, &capability).await);
+        assert!(!check(other.token, &capability).await);
+        assert!(!check(lease.token, &"b".repeat(64)).await);
+        state.mission_memory().note(true, 0);
+        assert!(!check(lease.token, &capability).await);
+        let mut second = nearly_full_login();
+        second.id = AccountId("codex:b".into());
+        second.label = "b".into();
+        second.usage.as_mut().unwrap().weekly.as_mut().unwrap().used =
+            vapor_proto::BasisPoints::ZERO;
+        state.upsert_account(second).await.unwrap();
+        assert!(check(lease.token, &capability).await);
+        assert!(state.snapshot().await.leases.contains(&lease));
+        state.release_lease(lease.token).await.unwrap();
+        assert!(!check(lease.token, &capability).await);
+        let next = acquire(&run).await;
+        state
+            .hold_account(&next.account_id, "held".into())
+            .await
+            .unwrap();
+        assert!(!check(next.token, &capability).await);
+    }
+
+    /// The person can let a session use what is left for managers, and one that opens again
+    /// can wait on a full login. The wrapper of a session that began under an earlier version
+    /// sends and reads less.
+    #[tokio::test]
+    async fn a_login_with_little_or_no_room_goes_only_to_a_session_that_asks_for_it() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.upsert_account(nearly_full_login()).await.unwrap();
+        state.mission_memory().note(true, 0);
+        let post = |path: &str, body: &Value| {
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = router(state.clone()).oneshot(request);
+            async {
+                let bytes = to_bytes(answer.await.unwrap().into_body(), 4096)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let mut ask = json!({
+            "session_id": "one", "host_id": "here", "provider": "codex", "tier": "standard",
+            "exclude_accounts": [], "allow_model_fallback": false,
+            "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 60,
+        });
+        assert_eq!(post("/v1/leases/acquire", &ask).await, Value::Null);
+        ask["use_reserve"] = true.into();
+        let lease = post("/v1/leases/acquire", &ask).await;
+        assert_eq!(lease["account_id"], "codex:a");
+        let renew = json!({"token": lease["token"], "ttl_secs": 60});
+        for on in [true, false] {
+            state.mission_memory().note(on, 0);
+            let answer = post("/v1/leases/renew", &renew).await;
+            assert_eq!(answer, json!({"renewed": true, "leave": on}));
+        }
+        let mut full = nearly_full_login();
+        full.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = vapor_proto::BasisPoints::FULL;
+        state.upsert_account(full).await.unwrap();
+        assert_eq!(post("/v1/leases/acquire", &ask).await, Value::Null);
+        ask["at_limit"] = true.into();
+        let lease = post("/v1/leases/acquire", &ask).await;
+        assert_eq!(lease["account_id"], "codex:a");
+    }
+
+    #[tokio::test]
+    async fn a_remote_listener_serves_neither_model_starts_nor_mission_capacity_checks() {
         use tower::ServiceExt;
         let app = scoped_router(
             DaemonState::new(Default::default(), None, None),
@@ -1562,158 +1742,15 @@ mod tests {
             false,
             HostRule::Remote,
         );
-        for (method, path) in [
-            ("GET", "/v1/forum/posts/old"),
-            ("POST", "/v1/forum/posts/old/dispatch"),
-            ("POST", "/v1/panel/forum"),
-        ] {
-            let req = axum::http::Request::builder()
-                .uri(path)
-                .method(method)
+        for path in ["/v2/dispatch", "/v1/missions/runs/one/capacity"] {
+            let req = axum::http::Request::post(path)
                 .header("authorization", "Bearer fixture")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from("{}"))
                 .unwrap();
-            assert_eq!(
-                app.clone().oneshot(req).await.unwrap().status(),
-                StatusCode::NOT_FOUND
-            );
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::NOT_FOUND);
         }
-    }
-
-    #[test]
-    fn only_a_claim_that_says_a_person_asked_and_names_no_session_is_a_persons() {
-        // An older client sends no `by`: its claims count as unattended.
-        assert_eq!(claim_requester(None, false), ClaimRequester::Unattended);
-        assert_eq!(claim_requester(Some(""), false), ClaimRequester::Unattended);
-        assert_eq!(
-            claim_requester(Some("session"), false),
-            ClaimRequester::Unattended
-        );
-        assert_eq!(
-            claim_requester(Some("Person"), false),
-            ClaimRequester::Unattended
-        );
-        assert_eq!(
-            claim_requester(Some("person"), false),
-            ClaimRequester::Person
-        );
-        // Anything that names a session wins over the mark.
-        assert_eq!(
-            claim_requester(Some("person"), true),
-            ClaimRequester::Unattended
-        );
-    }
-    use crate::rex_client::{RexClient, RexSpawnResult};
-    use std::sync::Mutex;
-    use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::time::Duration;
-    use vapor_core::{RexSessionInfo, RoutingPolicy, SplitDirection};
-    use vapor_proto::ProviderKind;
-
-    /// A Rex that lists its sessions only once the test lets it, and says what it opened.
-    struct GatedRex {
-        listing: Mutex<Sender<()>>,
-        answer: Mutex<Receiver<()>>,
-        opened: Mutex<Sender<String>>,
-        block: Result<Option<&'static str>, &'static str>,
-        list_error: Option<&'static str>,
-    }
-
-    impl RexClient for GatedRex {
-        fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-            let _ = self.listing.lock().unwrap().send(());
-            let _ = self.answer.lock().unwrap().recv();
-            match self.list_error {
-                Some(e) => Err(e.to_owned()),
-                None => Ok(Vec::new()),
-            }
-        }
-        fn create_session(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            task_id: &str,
-            _: ProviderKind,
-        ) -> Result<RexSpawnResult, String> {
-            let _ = self.opened.lock().unwrap().send(task_id.to_string());
-            Ok(RexSpawnResult {
-                session_id: "session:1".into(),
-                window_id: Some("window:1".into()),
-                block_id: self.block?.map(String::from),
-            })
-        }
-        fn create_window(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: ProviderKind,
-        ) -> Result<RexSpawnResult, String> {
-            Err("this test opens one session".into())
-        }
-        fn split_block(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: SplitDirection,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: ProviderKind,
-        ) -> Result<RexSpawnResult, String> {
-            Err("this test opens one session".into())
-        }
-        fn focus_block(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> Result<FocusTaskResponse, String> {
-            Err("this test focuses nothing".into())
-        }
-
-        fn send_key(&self, _: &str, block: &str, key: &str) -> Result<(), String> {
-            assert_eq!((block, key), ("block:1", "escape"));
-            Ok(())
-        }
-    }
-
-    // spec[verify notification.count.same-everywhere+3]
-    #[tokio::test]
-    async fn stopping_a_turn_preserves_the_browser_request_on_the_open_session() {
-        let state =
-            DaemonState::new(Default::default(), None, None).with_rex_client(Arc::new(GatedRex {
-                listing: Mutex::new(channel().0),
-                answer: Mutex::new(channel().1),
-                opened: Mutex::new(channel().0),
-                block: Ok(Some("block:1")),
-                list_error: None,
-            }));
-        state.browser_fixture(true).await;
-        let id = "session-wrapper";
-        let mut task = state.get_task(id).unwrap();
-        task.rex_block = Some("block:1".into());
-        task.state = TaskState::Working;
-        state.hold_tasks().upsert(task.clone());
-
-        let app = relay_router(state.clone());
-        let (status, list) = crate::relay::execute_rpc(&app, "GET", "/v1/tasks", None).await;
-        assert_eq!(status, 200);
-        assert_eq!(list[0]["facets"]["vapor.browser"]["kind"], "handoff");
-        // Stop sends Escape. The page is waiting on the same person, so the
-        // next poll has no change to publish to a client applying this reply.
-        let (status, reply) =
-            crate::relay::execute_rpc(&app, "POST", &format!("/v1/tasks/{id}/stop"), None).await;
-        assert_eq!(status, 200);
-        assert_eq!(reply, list[0]);
-        assert_eq!(state.get_task(id), Some(task));
-        assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1732,25 +1769,11 @@ mod tests {
             "/v1/sessions/adopt",
             "/v1/sessions/recover-rex",
             "/v1/history/session-summaries",
-            "/v1/history/plan",
-            "/v1/history/apply",
             "/v1/history/forget",
-            "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
-            "/v1/routing/review",
-            "/v1/missions/commands",
-            "/v1/missions/runs/a/checkpoint",
-            "/v1/missions/runs/a/context",
-            "/v1/missions/runs/a/question",
-            "/v1/missions/runs/a/capacity",
-            "/v1/missions/runs/a/forum-claim",
-            "/v1/missions/runs/a/forum-claim-show",
-            "/v1/forum/claims",
-            "/v1/forum/claims/read",
-            "/v1/fuel-pools/commands",
-            "/v2/missions",
-            "/v2/missions/a/commands",
+            "/v1/mission",
+            "/v1/missions/runs/one/capacity",
         ] {
             let request = Request::post(path)
                 .header("authorization", "Bearer person")
@@ -1809,37 +1832,6 @@ mod tests {
         }
     }
 
-    async fn send_routed(
-        app: Router,
-        body: &serde_json::Value,
-        token: &str,
-    ) -> (u16, serde_json::Value) {
-        send_dispatch(app, "/v2/dispatch", body, token).await
-    }
-
-    async fn send_dispatch(
-        app: Router,
-        path: &str,
-        body: &serde_json::Value,
-        token: &str,
-    ) -> (u16, serde_json::Value) {
-        use axum::body::{Body, to_bytes};
-        use tower::ServiceExt;
-        let response = app
-            .oneshot(
-                axum::http::Request::post(path)
-                    .header("content-type", "application/json")
-                    .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        let body = to_bytes(response.into_body(), 32_768).await.unwrap();
-        (status, serde_json::from_slice(&body).unwrap_or_default())
-    }
-
     proptest::proptest! {
         #[test]
         fn a_named_launch_never_decodes_as_an_unpinned_request(
@@ -1888,50 +1880,6 @@ mod tests {
         }
     }
 
-    mod writing;
-
-    async fn observe_legacy_dispatch(
-        block: Result<Option<&'static str>, &'static str>,
-    ) -> (
-        tempfile::TempDir,
-        DaemonState,
-        vapor_store::local_health::Development,
-        String,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let (listing, _) = channel();
-        let (_, answer) = channel();
-        let (opened, openings) = channel();
-        let state = DaemonState::new(
-            Default::default(),
-            Some(dir.path().join("state.json")),
-            None,
-        )
-        .with_home_dir(dir.path().to_owned())
-        .with_rex_client(Arc::new(GatedRex {
-            listing: Mutex::new(listing),
-            answer: Mutex::new(answer),
-            opened: Mutex::new(opened),
-            block,
-            list_error: None,
-        }));
-        state.skip_auto_name_for_test();
-        let local = vapor_store::local_health::Development::in_state(dir.path());
-        local.configure(true).unwrap();
-        state.local_health(Some(local.clone()));
-        let (status, _) = send_dispatch(
-            router_with_auth(state.clone(), Some("fixture".into())),
-            "/v1/dispatch",
-            &serde_json::json!({"prompt":"test launch","provider":"codex"}),
-            "fixture",
-        )
-        .await;
-        assert_eq!(status, if block.is_err() { 502 } else { 200 });
-        let id = openings.try_recv().unwrap();
-        assert!(openings.try_recv().is_err());
-        (dir, state, local, id)
-    }
-
     fn local_wrapper(state: &DaemonState) -> vapor_proto::AttachTaskRequest {
         vapor_proto::AttachTaskRequest {
             native_session_id: None,
@@ -1943,610 +1891,151 @@ mod tests {
         }
     }
 
-    // spec[verify notification.count.same-everywhere+3]
     #[tokio::test]
-    async fn registering_the_same_wrapper_and_repeating_dispatch_leave_the_browser_request_visible()
-    {
+    async fn only_a_known_caller_reads_the_texts_of_a_session() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        use vapor_proto::{
+            AttachTaskRequest, AttentionKind, SessionActivity, SessionId, TaskAttention,
+        };
+
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let read = async |path: &str, token: &str, program: u32| {
+            let request = Request::get(format!("/v1/{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .extension(ConnectInfo(Peer::Process(program)))
+                .body(Body::empty())
+                .unwrap();
+            let reply = router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let (here, elsewhere) = (std::process::id(), 1);
+        let texts = ["the first request", "the next request", "hunter2"];
+        let held = |body: &str| texts.map(|text| body.contains(text));
+
+        // The wrapper of a new pane has no token, and needs what it sends to its client.
+        let mut task = crate::missions::bench::task("one");
+        task.title = "Move the database".into();
+        task.prompt = texts[0].into();
+        let resume = serde_json::json!({"id": "c", "prompt": texts[1]});
+        task.facets.insert(vapor_proto::RESUME_FACET.into(), resume);
+        state.hold_tasks().upsert(task);
+        assert_eq!(
+            held(&read("tasks/one", "", here).await),
+            [true, true, false]
+        );
+        assert_eq!(held(&read("tasks", "", here).await), [false; 3]);
+
+        let attach = local_wrapper(&state);
+        let session = attach.session_id.clone();
+        state.attach_task("one", attach).await.unwrap().unwrap();
+        // The token of another session opens only that session's texts.
+        state
+            .hold_tasks()
+            .upsert(crate::missions::bench::task("two"));
+        let next = AttachTaskRequest {
+            session_id: SessionId("another".into()),
+            rex_block: Some("block:2".into()),
+            ..local_wrapper(&state)
+        };
+        state.attach_task("two", next).await.unwrap().unwrap();
+        let issue = |session: &str| state.tokens().issue(session, "report").unwrap().unwrap();
+        let ((wrapper, own), (_, other)) = (issue(&session.0), issue("another"));
+        let asks = TaskAttention {
+            kind: AttentionKind::Permission,
+            message: "Allow Bash: mysql --password=hunter2".into(),
+            since_secs: 1,
+        };
+        for (activity, attention) in [
+            (SessionActivity::NeedsYou, Some(asks)),
+            // The status line keeps the question.
+            (SessionActivity::Working, None),
+        ] {
+            state.emit_event(PoolEvent::SessionStatus {
+                session_id: session.clone(),
+                activity,
+                attention,
+                detail: None,
+            });
+            for path in ["tasks", "tasks/one"] {
+                for (token, program) in [
+                    ("", here),
+                    ("guess", here),
+                    (&*wrapper, elsewhere),
+                    (&*other, here),
+                ] {
+                    let body = read(path, token, program).await;
+                    assert_eq!(held(&body), [false; 3], "{body}");
+                    assert!(body.contains("Allow Bash: mysql"), "{body}");
+                }
+                for (token, program) in [("person", elsewhere), (&*wrapper, here), (&*own, here)] {
+                    let body = read(path, token, program).await;
+                    assert_eq!(held(&body), [true; 3], "{body}");
+                }
+            }
+            // A search asks for no token.
+            let found = read("search?q=database", "", here).await;
+            assert_eq!(held(&found), [false; 3], "{found}");
+            assert!(found.contains("Allow Bash: mysql"), "{found}");
+        }
+    }
+
+    #[tokio::test]
+    async fn registering_the_same_wrapper_leaves_the_browser_request_visible() {
         let state = DaemonState::new(Default::default(), None, None);
         state.browser_fixture(true).await;
         let id = "session-wrapper";
         let mut wrapper = local_wrapper(&state);
         wrapper.session_id = vapor_proto::SessionId("wrapper".into());
+        let mut body = serde_json::to_value(&wrapper).unwrap();
+        body["options"] = serde_json::json!(vapor_providers::rex_recovery::Options {
+            permissions: "off".into(),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
         let Json(attached) = attach_task(
             State(state.clone()),
             Path(id.into()),
             axum::Extension(HostRule::Socket),
             None,
-            PrivateJson(wrapper.clone()),
+            PrivateJson(serde_json::from_value(body).unwrap()),
         )
         .await
         .unwrap();
         let Json(adopted) = adopt_session(
             State(state.clone()),
+            axum::Extension(HostRule::Socket),
             None,
-            PrivateJson(AdoptSessionRequest {
-                pid: wrapper.pid,
-                host_id: wrapper.host_id,
-                session_id: wrapper.session_id,
-                account_id: wrapper.account_id,
-                provider: ProviderKind::Codex,
-                cwd: "/w".into(),
-                rex_block: wrapper.rex_block,
-                rex_session: None,
-                native_session_id: None,
+            PrivateJson(WithOptions {
+                choices: Default::default(),
+                request: AdoptSessionRequest {
+                    pid: wrapper.pid,
+                    host_id: wrapper.host_id,
+                    session_id: wrapper.session_id,
+                    account_id: wrapper.account_id,
+                    provider: ProviderKind::Codex,
+                    cwd: "/w".into(),
+                    rex_block: wrapper.rex_block,
+                    rex_session: None,
+                    native_session_id: None,
+                },
             }),
         )
         .await
         .unwrap();
         let task = state.get_task(id).unwrap();
         assert!(!task.facets.contains_key("vapor.browser"));
-        let repeated = state.presented_dispatch(DispatchResponse { task });
-        for reply in [attached, adopted, repeated.task] {
+        let started = state.presented_dispatch(DispatchResponse { task });
+        for reply in [attached, adopted, started.task] {
+            let options = &reply.facets[vapor_providers::session_options::FACET];
+            assert_eq!(options["permissions"], "off");
+            assert_eq!(options["effort"], "high");
             assert_eq!(reply.facets["vapor.browser"]["kind"], "handoff");
             assert!(reply.attention.is_some());
         }
         assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
-    }
-
-    // spec[verify health.delivery.outcomes]
-    #[tokio::test]
-    async fn legacy_dispatch_health_needs_a_local_wrapper_for_attachment() {
-        let (_dir, state, local, id) = observe_legacy_dispatch(Ok(Some("block:1"))).await;
-        let attach = local_wrapper(&state);
-        for (host, pid, session) in [
-            (
-                Some(vapor_proto::HostId("other".into())),
-                attach.pid,
-                "peer",
-            ),
-            (None, attach.pid, "unknown"),
-            (attach.host_id.clone(), 0, "missing-pid"),
-            (attach.host_id.clone(), attach.pid, ""),
-        ] {
-            let mut unverified = attach.clone();
-            unverified.host_id = host;
-            unverified.pid = pid;
-            unverified.session_id = vapor_proto::SessionId(session.into());
-            // Legacy registration remains available. It cannot prove local delivery.
-            state.attach_task(&id, unverified).await.unwrap().unwrap();
-            let d = local.report(Default::default()).unwrap().current.dispatches;
-            assert_eq!((d.unconfirmed, d.attached), (1, 0), "{session:?}");
-        }
-        state.attach_task(&id, attach).await.unwrap().unwrap();
-        let d = local.report(Default::default()).unwrap().current.dispatches;
-        assert_eq!((d.unconfirmed, d.attached, d.pane_ms.count), (0, 1, 1));
-    }
-
-    // spec[verify health.delivery.outcomes]
-    #[tokio::test]
-    async fn legacy_dispatch_health_distinguishes_missing_ack_from_launch_failure() {
-        let (_dir, state, local, id) =
-            observe_legacy_dispatch(Err("Rex did not answer in time")).await;
-        let d = local.report(Default::default()).unwrap().current.dispatches;
-        assert_eq!((d.unconfirmed, d.failed), (1, 0));
-        state
-            .attach_task(&id, local_wrapper(&state))
-            .await
-            .unwrap()
-            .unwrap();
-        let d = local.report(Default::default()).unwrap().current.dispatches;
-        assert_eq!((d.unconfirmed, d.failed, d.attached), (0, 0, 1));
-        let (_dir, _, local, _) = observe_legacy_dispatch(Err("failed to run rex")).await;
-        let d = local.report(Default::default()).unwrap().current.dispatches;
-        assert_eq!((d.unconfirmed, d.failed), (0, 1));
-    }
-
-    // spec[verify health.sample.evidence]
-    #[tokio::test]
-    async fn legacy_dispatch_health_omits_pane_time_without_a_confirmed_block() {
-        let (_dir, state, local, id) = observe_legacy_dispatch(Ok(None)).await;
-        state
-            .attach_task(&id, local_wrapper(&state))
-            .await
-            .unwrap()
-            .unwrap();
-        let d = local.report(Default::default()).unwrap().current.dispatches;
-        assert_eq!((d.attached, d.pane_ms.count), (1, 0));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn local_dispatch_receipts_never_repeat_a_rex_launch() {
-        use serde_json::json;
-        for (lose_ack, list_error, provider) in [
-            (false, None, Some("antigravity")),
-            (true, None, Some("codex")),
-            (false, None, Some("claude")),
-            (false, None, None),
-            (true, None, None),
-            (false, Some("no Rex server is running"), None),
-            (false, Some("Rex did not answer in time"), None),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let (listing, listings) = channel();
-            let (_, answer) = channel();
-            let (opened, openings) = channel();
-            let state = DaemonState::new(
-                Default::default(),
-                Some(dir.path().join("state.json")),
-                None,
-            )
-            .with_home_dir(dir.path().to_owned())
-            .with_rex_client(Arc::new(GatedRex {
-                listing: Mutex::new(listing),
-                answer: Mutex::new(answer),
-                opened: Mutex::new(opened),
-                block: if lose_ack {
-                    Err("Rex did not return a receipt")
-                } else {
-                    Ok(Some("block:1"))
-                },
-                list_error,
-            }));
-            state.skip_auto_name_for_test();
-            let app = router_with_auth(state.clone(), Some("fixture".into()));
-            let mut body = json!({
-                "prompt":"a private test prompt",
-                "host_id":state.host_id(),
-                "route":{"choice":"auto","ultra":false},
-                "receipt":{"id":"0123456789abcdef0123456789abcdef","action":"start"}
-            });
-            if let Some(provider) = provider {
-                body["provider"] = json!(provider);
-                let mut unkeyed = body.clone();
-                unkeyed.as_object_mut().unwrap().remove("receipt");
-                assert_eq!(send_routed(app.clone(), &unkeyed, "fixture").await.0, 422);
-                let positional = json!([
-                    body["prompt"],
-                    null,
-                    null,
-                    body["host_id"],
-                    body["route"],
-                    body["receipt"],
-                    provider
-                ]);
-                assert_eq!(
-                    send_routed(app.clone(), &positional, "fixture").await.0,
-                    422
-                );
-                for (field, value) in [
-                    ("provider", json!(null)),
-                    ("provider", json!({"codex":null})),
-                    ("receipt", json!([body["receipt"]["id"], "start"])),
-                    (
-                        "receipt",
-                        json!({"id":body["receipt"]["id"],"action":{"start":null}}),
-                    ),
-                    ("route", json!(["auto", false])),
-                    ("route", json!({"choice":{"auto":null},"ultra":false})),
-                    ("provider", json!("other")),
-                    ("route", json!({"choice":"astra","ultra":false})),
-                    ("route", json!({"choice":"auto","ultra":true})),
-                ] {
-                    let mut bad = body.clone();
-                    bad[field] = value;
-                    assert_eq!(send_routed(app.clone(), &bad, "fixture").await.0, 422);
-                }
-            }
-            let mut check = body.clone();
-            check["receipt"]["action"] = json!("check");
-            assert_eq!(send_routed(app.clone(), &body, "wrong").await.0, 401);
-            let mut untargeted = body.clone();
-            untargeted.as_object_mut().unwrap().remove("host_id");
-            assert_eq!(
-                send_routed(app.clone(), &untargeted, "fixture").await.0,
-                422
-            );
-            // A receipt check aimed at the old route must not become a new
-            // unkeyed launch. Reject even a partial or null envelope before Rex.
-            for legacy in [
-                check.clone(),
-                body.clone(),
-                json!({"prompt":"Review the guide", "receipt":check["receipt"]}),
-                json!({"prompt":"Review the guide", "receipt":null}),
-                json!({"prompt":"Review the guide", "route":body["route"]}),
-                json!({"prompt":"Review the guide", "capture":{"kind":"text","data":"YWJj"}}),
-            ] {
-                let (status, _) =
-                    send_dispatch(app.clone(), "/v1/dispatch", &legacy, "fixture").await;
-                assert!(
-                    listings.try_recv().is_err(),
-                    "listed Rex for a routed request ({status})"
-                );
-                assert!(openings.try_recv().is_err());
-                assert!(state.list_tasks().is_empty());
-                assert_eq!(status, 422);
-            }
-            let relay = relay_router(state.clone());
-            for message in [&body, &check] {
-                assert_eq!(send_routed(relay.clone(), message, "fixture").await.0, 422);
-                // A receipt cannot silently become a fresh paired dispatch.
-                // Even with no upload slots, reject it before file import.
-                let slots = state.file_upload_slots();
-                let _all = slots
-                    .try_acquire_many(slots.available_permits() as u32)
-                    .unwrap();
-                let mut mixed = message.clone();
-                mixed["capture"] = json!({"kind":"text","data":"YWJj"});
-                for route in [&app, &relay] {
-                    assert_eq!(send_routed(route.clone(), &mixed, "fixture").await.0, 422);
-                }
-            }
-            assert!(state.list_tasks().is_empty());
-            assert!(listings.try_recv().is_err());
-            assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
-            assert!(openings.try_recv().is_err());
-            if list_error == Some("Rex did not answer in time") {
-                assert_eq!(send_routed(app.clone(), &body, "fixture").await.0, 422);
-                assert!(openings.try_recv().is_err());
-                assert!(state.list_tasks().is_empty());
-                continue;
-            }
-            // spec[verify health.sample.evidence]
-            let local = vapor_store::local_health::Development::in_state(dir.path());
-            if lose_ack {
-                local.configure(true).unwrap();
-                state.local_health(Some(local.clone()));
-            }
-            let (first, second) = tokio::join!(
-                send_routed(app.clone(), &body, "fixture"),
-                send_routed(app.clone(), &body, "fixture"),
-            );
-            if lose_ack {
-                let window = local.report(Default::default()).unwrap().current;
-                assert_eq!(
-                    window.dispatches.unconfirmed,
-                    1,
-                    "provider={provider:?} statuses=({},{}) observations={} failed={} attached={} rejected={}",
-                    first.0,
-                    second.0,
-                    window.observations,
-                    window.dispatches.failed,
-                    window.dispatches.attached,
-                    window.dispatches.rejected,
-                );
-                assert_eq!(window.observations, 1, "replay counted as a new attempt");
-            }
-            let id = openings.try_recv().expect("Rex opened one pane");
-            if let Some(provider) = provider {
-                let tasks = state.list_tasks();
-                assert_eq!(tasks.len(), 1);
-                assert_eq!(tasks[0].provider.as_str(), provider);
-                assert_eq!(tasks[0].facets["vapor.initial_provider"], true);
-            }
-            // spec[ref writing.send.once-per-request]
-            for original in [&body, &check] {
-                let mut different = original.clone();
-                if provider.is_some() {
-                    different.as_object_mut().unwrap().remove("provider");
-                } else {
-                    different["provider"] = json!("codex");
-                }
-                assert_eq!(send_routed(app.clone(), &different, "fixture").await.0, 422);
-            }
-            for (request, reply) in [
-                (&body, first),
-                (&body, second),
-                (&check, send_routed(app.clone(), &check, "fixture").await),
-            ] {
-                if lose_ack {
-                    assert_eq!(reply.0, 502);
-                    assert!(!reply.1.to_string().contains("private test"));
-                } else {
-                    assert_eq!(reply.0, 200, "{reply:?}");
-                    assert_eq!(reply.1["receipt"], request["receipt"]);
-                    assert_eq!(reply.1["task"]["id"], id);
-                    assert_eq!(reply.1["task"]["rex_block"], "block:1");
-                }
-            }
-            for (field, changed) in [
-                ("host_id", json!("other")),
-                ("prompt", json!("another")),
-                ("project", json!("other")),
-                ("cwd", json!("/")),
-                ("route", json!({"choice":"terra","ultra":false})),
-            ] {
-                let mut altered = body.clone();
-                altered[field] = changed;
-                let reply = send_routed(app.clone(), &altered, "fixture").await;
-                assert_eq!(reply.0, 422, "{field}: {reply:?}");
-                assert!(!reply.1.to_string().contains("private test"));
-            }
-            if lose_ack {
-                let attach = vapor_proto::AttachTaskRequest {
-                    native_session_id: None,
-                    pid: std::process::id(),
-                    host_id: Some(state.host_id().clone()),
-                    session_id: vapor_proto::SessionId("late".into()),
-                    account_id: vapor_proto::AccountId("codex:fixture".into()),
-                    rex_block: Some("block:late".into()),
-                };
-                for (host_id, pid) in [
-                    (Some(vapor_proto::HostId("other".into())), attach.pid),
-                    (None, attach.pid),
-                    (attach.host_id.clone(), 0),
-                ] {
-                    let mut foreign = attach.clone();
-                    foreign.host_id = host_id;
-                    foreign.pid = pid;
-                    assert!(state.attach_task(&id, foreign).await.unwrap().is_none());
-                    assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
-                }
-                let remote = scoped_router(state.clone(), None, false, HostRule::Remote);
-                let (status, _) = send_dispatch(
-                    remote,
-                    &format!("/v1/tasks/{id}/attach"),
-                    &serde_json::to_value(&attach).unwrap(),
-                    "fixture",
-                )
-                .await;
-                assert_eq!(status, 403);
-                assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
-                state.attach_task(&id, attach).await.unwrap().unwrap();
-                let (status, reply) = send_routed(app.clone(), &check, "fixture").await;
-                assert_eq!(status, 200);
-                assert_eq!(reply["task"]["id"], id);
-                assert_eq!(reply["receipt"], check["receipt"]);
-                assert_eq!(reply["task"]["rex_block"], "block:late");
-            }
-            assert_eq!(send_routed(app, &check, "wrong").await.0, 401);
-            assert_eq!(listings.try_iter().count(), 1);
-            assert!(openings.try_recv().is_err());
-            assert_eq!(state.list_tasks().len(), 1);
-        }
-    }
-
-    /// The apps give a dispatch 60 seconds. On a busy machine Rex can take longer to
-    /// answer, the client hangs up, and the server drops the request's future where it
-    /// stands. A launch run inside the request stops there. It belongs to the daemon and
-    /// goes on.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dispatch_finishes_after_its_client_stops_waiting() {
-        let home = std::env::temp_dir().join(format!(
-            "vapord-http-test-dispatch-detached-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let (listing, listing_started) = channel();
-        let (let_rex_answer, answer) = channel();
-        let (opened, opened_task) = channel();
-        let state = DaemonState::new(RoutingPolicy::default(), None, None)
-            .with_home_dir(home.clone())
-            .with_rex_client(Arc::new(GatedRex {
-                listing: Mutex::new(listing),
-                answer: Mutex::new(answer),
-                opened: Mutex::new(opened),
-                block: Ok(Some("block:1")),
-                list_error: None,
-            }));
-        let mut events = state.subscribe();
-
-        let request = DispatchRequest {
-            prompt: "fix the flaky upload test".into(),
-            project: None,
-            cwd: None,
-            provider: Some(ProviderKind::Claude),
-            host_id: None,
-        };
-        let mut waiting = Box::pin(dispatch_task(
-            State(state.clone()),
-            RawQuery(None),
-            request,
-            false,
-        ));
-        let listing_started = tokio::task::spawn_blocking(move || {
-            listing_started.recv_timeout(Duration::from_secs(10))
-        });
-        tokio::select! {
-            _ = &mut waiting => panic!("the dispatch answered before Rex did"),
-            started = listing_started => started.unwrap().expect("the dispatch asks Rex for its sessions"),
-        }
-
-        // The client hangs up before Rex has answered. Then Rex answers.
-        drop(waiting);
-        let_rex_answer.send(()).unwrap();
-        drop(let_rex_answer);
-
-        let task_id =
-            tokio::task::spawn_blocking(move || opened_task.recv_timeout(Duration::from_secs(5)))
-                .await
-                .unwrap()
-                .expect("the launch goes on without its client");
-        let recorded = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match events.recv().await {
-                    Ok(PoolEvent::TaskUpdated(task)) if task.rex_block.is_some() => break task,
-                    Ok(_) => {}
-                    Err(err) => panic!("event stream ended: {err}"),
-                }
-            }
-        })
-        .await
-        .expect("the session record gets its pane");
-        assert_eq!(recorded.id, task_id);
-        assert_eq!(recorded.rex_session, "session:1");
-        assert_eq!(recorded.rex_block.as_deref(), Some("block:1"));
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// The apps ask for the project list and the host summary often, and both at once.
-    /// A listing per read is a `rex` process per session, per request. Reads within a
-    /// moment of each other share one listing.
-    #[tokio::test(start_paused = true)]
-    async fn project_and_host_reads_share_one_rex_listing() {
-        let home = std::env::temp_dir().join(format!(
-            "vapord-http-test-shared-listing-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let (listing, listings) = channel();
-        // With the sender gone, a listing answers at once.
-        let (_, answer) = channel();
-        let (opened, _opened) = channel();
-        let state = DaemonState::new(RoutingPolicy::default(), None, None)
-            .with_home_dir(home.clone())
-            .with_rex_client(Arc::new(GatedRex {
-                listing: Mutex::new(listing),
-                answer: Mutex::new(answer),
-                opened: Mutex::new(opened),
-                block: Ok(Some("block:1")),
-                list_error: None,
-            }));
-
-        let (projects, hosts, again) = tokio::join!(
-            list_projects(State(state.clone())),
-            list_hosts(State(state.clone())),
-            list_projects(State(state.clone())),
-        );
-        assert_eq!(hosts.0.len(), 1);
-        assert_eq!(projects.0, again.0);
-        assert_eq!(listings.try_iter().count(), 1);
-
-        // Once the listing is a second old, the next read asks Rex again.
-        tokio::time::advance(crate::state::REX_SESSIONS_FRESH).await;
-        let _ = list_hosts(State(state.clone())).await;
-        assert_eq!(listings.try_iter().count(), 1);
-
-        // So does the next read after vapord opened a pane, however recent the listing.
-        state.forget_recent_rex_sessions();
-        let _ = list_hosts(State(state.clone())).await;
-        assert_eq!(listings.try_iter().count(), 1);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A launch marks the listing old between opening its pane and recording it. It must
-    /// not wait for a listing in flight, which on a busy machine takes seconds, and that
-    /// listing must not be served afterwards as recent.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_launch_does_not_wait_for_a_listing_in_flight() {
-        let home = std::env::temp_dir().join(format!(
-            "vapord-http-test-listing-in-flight-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let (listing, listings) = channel();
-        let (let_rex_answer, answer) = channel();
-        let (opened, _opened) = channel();
-        let state = DaemonState::new(RoutingPolicy::default(), None, None)
-            .with_home_dir(home.clone())
-            .with_rex_client(Arc::new(GatedRex {
-                listing: Mutex::new(listing),
-                answer: Mutex::new(answer),
-                opened: Mutex::new(opened),
-                block: Ok(Some("block:1")),
-                list_error: None,
-            }));
-
-        let reading = tokio::spawn(list_projects(State(state.clone())));
-        let listings = tokio::task::spawn_blocking(move || {
-            listings
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the read asks Rex for its sessions");
-            listings
-        })
-        .await
-        .unwrap();
-
-        // Rex has not answered. A plain call returns at once; it has no lock to wait on.
-        state.forget_recent_rex_sessions();
-        let_rex_answer.send(()).unwrap();
-        drop(let_rex_answer);
-        let _ = reading.await.unwrap();
-
-        let _ = list_projects(State(state.clone())).await;
-        assert_eq!(listings.try_iter().count(), 1);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A Rex whose `rex` never answers a listing in time, and says what it opened.
-    struct SilentRex {
-        opened: Mutex<Sender<String>>,
-    }
-
-    impl RexClient for SilentRex {
-        fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-            Err(r#"rex "session" did not answer in time"#.into())
-        }
-        fn create_session(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            task_id: &str,
-            _: ProviderKind,
-        ) -> Result<RexSpawnResult, String> {
-            let _ = self.opened.lock().unwrap().send(task_id.to_string());
-            Err("this test opens nothing".into())
-        }
-        fn create_window(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: ProviderKind,
-        ) -> Result<RexSpawnResult, String> {
-            Err("this test opens nothing".into())
-        }
-        fn split_block(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: SplitDirection,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: ProviderKind,
-        ) -> Result<RexSpawnResult, String> {
-            Err("this test opens nothing".into())
-        }
-        fn focus_block(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> Result<FocusTaskResponse, String> {
-            Err("this test focuses nothing".into())
-        }
-    }
-
-    /// When `rex` runs out of time listing its sessions, vapord cannot tell whether the
-    /// project has one. Taking the silence for "none" would open a second session for
-    /// it, so the dispatch fails with nothing opened and nothing recorded.
-    #[tokio::test]
-    async fn a_dispatch_opens_nothing_when_rex_does_not_list_its_sessions() {
-        let home = std::env::temp_dir().join(format!(
-            "vapord-http-test-dispatch-no-listing-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let (opened, opened_task) = channel();
-        let state = DaemonState::new(RoutingPolicy::default(), None, None)
-            .with_home_dir(home.clone())
-            .with_rex_client(Arc::new(SilentRex {
-                opened: Mutex::new(opened),
-            }));
-
-        let request = DispatchRequest {
-            prompt: "fix the flaky upload test".into(),
-            project: None,
-            cwd: None,
-            provider: Some(ProviderKind::Claude),
-            host_id: None,
-        };
-        let (status, why) = dispatch_task(State(state.clone()), RawQuery(None), request, false)
-            .await
-            .expect_err("the dispatch fails");
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert!(why.contains("nothing was opened"), "{why}");
-        assert!(opened_task.try_recv().is_err());
-        assert!(state.list_tasks().is_empty());
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -10,8 +10,8 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    eq_norm_words, eq_norm_words_iter, hint_eq_clauses, hint_starts_with_clauses,
-    rsplit_once_hint_sep, starts_with_ci, strip_prefix_norm_words,
+    contains_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
+    hint_starts_with_clauses, is_hint_separator, reach, starts_with_ci, strip_prefix_norm_words,
 };
 
 /// Rows of the screen's tail a control is read from.
@@ -25,10 +25,6 @@ const TRUST: &str = "Do you trust the contents of this project?";
 const LOCATION: &str = "Accessing workspace:";
 const RUN: &str = "Yes, run command";
 const CANCEL: &str = "No, cancel";
-
-const EFFORTS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
 
 /// The last `N` rows with text, trimmed, top to bottom, and where they start in the array: a
 /// screen with fewer rows leaves the front unused.
@@ -53,61 +49,78 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
     tail_n::<TAIL_ROWS>(lines)
 }
 
-/// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
-/// the footer row.
+/// Whether `row` names the client's model, as its last row does.
 pub(crate) fn model_footer(row: &str) -> bool {
     footer_model(row).is_some()
 }
 
-fn footer_model(row: &str) -> Option<(&str, bool)> {
-    let (prefix, last) = rsplit_once_hint_sep(row)?;
-    let (prefix, last) = (prefix.trim(), last.trim());
-    let (mode, model) = if EFFORTS
-        .iter()
-        .any(|effort| last.eq_ignore_ascii_case(effort))
-    {
-        let (mode, model) = rsplit_once_hint_sep(prefix)?;
-        (mode.trim(), model.trim())
-    } else {
-        (prefix, last)
-    };
-    let native_mode = mode.split_whitespace().next_back().is_some_and(|word| {
-        word.eq_ignore_ascii_case("auto")
-            || word.eq_ignore_ascii_case("plan")
-            || word.eq_ignore_ascii_case("accept-edits")
-    });
-    (!model.is_empty()
-        && (native_mode
-            || starts_with_ci(model, "Gemini ")
-            || starts_with_ci(model, "Claude ")
-            || starts_with_ci(model, "GPT ")))
-    .then_some((model, native_mode))
+/// Whether `row` is the client's last row with something before the model. A choice of models
+/// has rows that start with one.
+pub(crate) fn mode_footer(row: &str) -> bool {
+    footer_model(row).is_some_and(|(before, _)| !before.is_empty())
+}
+
+/// What stands before the model in the client's last row, and the model:
+/// `auto · Gemini 4 Carbon · medium`. The mode can be missing. The level, the quota, and other
+/// agents can follow.
+fn footer_model(row: &str) -> Option<(&str, &str)> {
+    let mut before = "";
+    row.split(is_hint_separator)
+        .map(str::trim)
+        .find_map(|part| {
+            let named = ends_in_mode(before)
+                || ["Gemini ", "Claude ", "GPT ", "GPT-OSS "]
+                    .iter()
+                    .any(|name| starts_with_ci(part, name));
+            let found = (named && !part.is_empty()).then_some((before, part));
+            before = part;
+            found
+        })
+}
+
+/// Whether the client's last row names the key that stops a turn. With a message in its queue
+/// it names the key that edits the message instead, while the turn goes on.
+fn works(footer: &str) -> bool {
+    strip_prefix_norm_words(footer, "esc to cancel").is_some()
+        || strip_prefix_norm_words(footer, "press")
+            .is_some_and(|rest| contains_ci(rest, "to edit queued"))
+}
+
+/// The client's keys can stand to the left of the mode.
+fn ends_in_mode(text: &str) -> bool {
+    text.split_whitespace().next_back().is_some_and(|word| {
+        ["auto", "plan", "accept-edits"]
+            .iter()
+            .any(|mode| word.eq_ignore_ascii_case(mode))
+    })
 }
 
 /// Bind a retry to the complete notice above its editor, even as the draft
 /// replaces the empty prompt. Text in the draft cannot supply the error ID.
 pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
     let footer = lines.iter().rev().find(|line| !line.trim().is_empty())?;
-    let (model, native) = footer_model(footer)?;
-    if !native
+    let (before, model) = footer_model(footer)?;
+    if !ends_in_mode(before)
         || !starts_with_ci(model, "Gemini ")
         || command_approval(lines)
         || subagent_approval_cue(lines).is_some()
     {
         return None;
     }
-    editor_refusal(lines)
+    let rows = read_composer_rows(lines, false)?;
+    // A changed footer cannot restore the third-party allowance or pay a bill.
+    if matches!(rows.limit?.scope, Scope::ThirdParty | Scope::Billing) {
+        return None;
+    }
+    quota_id(rows.before)
 }
 
 /// A changed refusal can cancel a pending retry before the footer is drawn.
 /// Only a visible Gemini footer can authorize typing or submitting a retry.
 pub(crate) fn editor_refusal(lines: &[String]) -> Option<String> {
     let rows = read_composer_rows(lines, false)?;
-    match rows.state {
-        Composer::UsageLimit => quota_id(rows.before),
-        Composer::Draft if quota_refusal(rows.before) => quota_id(rows.before),
-        _ => None,
-    }
+    rows.limit?;
+    quota_id(rows.before)
 }
 
 /// The folder question as `agy` draws it.
@@ -234,12 +247,11 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
 /// composer or in the active tray row immediately above the composer, paired with its
 /// `ctrl+k` shortcut). Never matches typed drafts inside the composer or prose in
 /// scrollback.
-// spec[impl approval-request.detected]
 pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     let (tail, from) = tail_n::<COMPOSER_TAIL_ROWS>(lines);
     let rows = &tail[from..];
     let footer = *rows.last()?;
-    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
+    let working = works(footer);
     let has_client_footer = strip_prefix_norm_words(footer, "? for shortcuts").is_some()
         || working
         || model_footer(footer);
@@ -248,7 +260,7 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     }
     // Require a composer bottom rule so ordinary terminal scrollback cannot pose as the
     // Antigravity status chrome.
-    let bottom_rule = rows.iter().rposition(|row| rule(row))?;
+    let bottom_rule = rows.iter().rposition(|row| lower_rule(row))?;
     // 1. Check rows below the bottom composer rule (footer / status bar).
     let footer_region = &rows[bottom_rule + 1..];
     if footer_region.iter().any(|row| contains_ctrl_k(row))
@@ -272,11 +284,10 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
 }
 
 fn contains_ctrl_k(row: &str) -> bool {
-    crate::rows::contains_ci(row, "ctrl+k") || crate::rows::contains_ci(row, "ctrl-k")
+    contains_ci(row, "ctrl+k") || contains_ci(row, "ctrl-k")
 }
 
 fn has_inline_ctrl_k_cue(row: &str) -> bool {
-    use crate::rows::contains_ci;
     contains_ci(row, "· ctrl+k")
         || contains_ci(row, "· ctrl-k")
         || contains_ci(row, "ctrl+k approve")
@@ -288,7 +299,6 @@ fn has_inline_ctrl_k_cue(row: &str) -> bool {
 }
 
 fn is_subagent_approval_text(row: &str) -> bool {
-    use crate::rows::contains_ci;
     contains_ci(row, "needs approval")
         || contains_ci(row, "waiting for approval")
         || contains_ci(row, "pending approval")
@@ -309,63 +319,211 @@ fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
 }
 
+/// The rule under the editor. In Antigravity's settings the person can let it say how full the
+/// context is: `──────────────────── ctx 42% ──`.
+fn lower_rule(row: &str) -> bool {
+    rule(row)
+        || row
+            .split_once(" ctx ")
+            .is_some_and(|(left, right)| rule(left) && right.ends_with('─'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Individual,
+    ThirdParty,
+    Model,
+    Billing,
+}
+
+/// What Antigravity refused and how long it says to wait from the first sight of this ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AntigravityLimit {
+    scope: Scope,
+    pub reset_after_secs: Option<u64>,
+}
+
+impl AntigravityLimit {
+    #[must_use]
+    pub fn third_party_only(self) -> bool {
+        self.scope == Scope::ThirdParty
+    }
+
+    #[must_use]
+    pub fn model_only(self) -> bool {
+        self.scope == Scope::Model
+    }
+}
+
+const INDIVIDUAL_LIMIT: AntigravityLimit = AntigravityLimit {
+    scope: Scope::Individual,
+    reset_after_secs: None,
+};
+
+impl crate::VtScreen {
+    /// Read the current refusal. A draft, a working turn, or a partial redraw hides it.
+    #[must_use]
+    pub fn antigravity_limit(&self) -> Option<AntigravityLimit> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = self.visible_lines();
+        match composer_rows(&lines) {
+            Some(rows) => rows.limit,
+            None => menu_confirms_limit(&lines).then_some(INDIVIDUAL_LIMIT),
+        }
+    }
+}
+
 /// The CLI writes the refusal at the left margin, then its error ID and one blank
 /// row above the editor. An answer quoting the warning is indented. The service
 /// can leave the transcript at the last successful tool call.
-// spec[impl session.rotation.at-limit]
-fn quota_refusal(before: &[String]) -> bool {
-    matches_quota(before, None)
-}
-
-fn matches_quota(before: &[String], picker_reset: Option<&str>) -> bool {
+fn quota_refusal(before: &[String], menu: Option<(&str, &str)>) -> Option<AntigravityLimit> {
     let [body @ .., gap] = before else {
-        return false;
+        return None;
     };
     if !gap.trim().is_empty() {
-        return false;
+        return None;
     }
     // Allow word wrapping in the notice and a split ID in a narrow pane.
     let rows = &body[body.len().saturating_sub(12)..];
-    let Some(start) = rows.iter().rposition(|row| row.starts_with("⚠ ")) else {
-        return false;
-    };
+    let start = rows.iter().rposition(|row| row.starts_with("⚠ "))?;
     let block = &rows[start..];
     if block
         .iter()
         .any(|row| row.is_empty() || row.starts_with(char::is_whitespace))
     {
-        return false;
+        return None;
     }
-    let Some(id) = block.iter().position(|row| row.starts_with(ID_LABEL)) else {
-        return false;
-    };
-    error_id(&block[id..])
-        && ((picker_reset.is_none() && individual_quota(&block[..id]))
-            || pro_quota(&block[..id], picker_reset))
+    let id = block.iter().position(|row| row.starts_with(ID_LABEL))?;
+    if !error_id(&block[id..]) {
+        return None;
+    }
+    let notice = &block[..id];
+    if quota_with_clock(notice, menu) {
+        return Some(INDIVIDUAL_LIMIT);
+    }
+    menu.is_none().then(|| usage_limit(notice))?
 }
 
-fn individual_quota(rows: &[String]) -> bool {
+/// The client sets the name of the person's plan before "quota limit.".
+const REACHED_QUOTA: &str = "⚠ You've reached your";
+
+const SHORT_LIMITS: &[(Scope, &str)] = &[
+    (
+        Scope::Model,
+        "⚠ You have exhausted your quota on this model.",
+    ),
+    (Scope::Individual, "⚠ 5-hour usage limit reached"),
+    (
+        Scope::Billing,
+        "⚠ Your AI credits balance is too low to continue.",
+    ),
+    (
+        Scope::Billing,
+        "⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+    ),
+    (
+        Scope::Billing,
+        "⚠ your organization's AI spending limit was reached; ask your admin to raise it",
+    ),
+];
+
+const TIMED_LIMITS: &[(Scope, &str)] = &[
+    (
+        Scope::Individual,
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
+    ),
+    (
+        Scope::ThirdParty,
+        "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in",
+    ),
+    (
+        Scope::ThirdParty,
+        "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in",
+    ),
+    (
+        Scope::Model,
+        "⚠ You have exhausted your capacity on this model. Your quota will reset after",
+    ),
+];
+
+/// The first sentence can appear before the reset time or error ID.
+pub(crate) fn limit_openings() -> impl Iterator<Item = &'static str> {
+    SHORT_LIMITS
+        .iter()
+        .chain(TIMED_LIMITS)
+        .map(|&(_, text)| text.split_inclusive('.').next().unwrap_or(text))
+        .chain([REACHED_QUOTA])
+}
+
+/// Whether `words` can name a plan, such as "Google AI Pro". A new plan can have any name.
+fn names_plan<'a>(words: impl Iterator<Item = &'a str> + Clone) -> bool {
+    words.clone().count() <= 4
+        && words
+            .flat_map(str::chars)
+            .all(|c| c.is_ascii_alphanumeric())
+}
+
+/// The words of the plan in "⚠ You've reached your Google AI Pro quota limit.". Some logins
+/// get the sentence without one.
+fn reached_quota<'a, I>(mut words: I) -> Option<I>
+where
+    I: DoubleEndedIterator<Item = &'a str> + Clone,
+{
+    let ends = words.next_back() == Some("limit.") && words.next_back() == Some("quota");
+    let starts = REACHED_QUOTA
+        .split(' ')
+        .all(|want| words.next().is_some_and(|word| eq_norm_str(word, want)));
+    (ends && starts && names_plan(words.clone())).then_some(words)
+}
+
+/// Whether `row` offers another plan, as in "Upgrade to AI Ultra".
+fn offers_plan(row: &str) -> bool {
+    row.strip_prefix("Upgrade to ")
+        .is_some_and(|plan| names_plan(plan.split_whitespace()))
+}
+
+fn usage_limit(rows: &[String]) -> Option<AntigravityLimit> {
     let mut words = rows.iter().flat_map(|line| line.split_whitespace());
-    let Some(mut time) = words.next_back().and_then(|word| word.strip_suffix('.')) else {
-        return false;
-    };
-    if time.is_empty()
-        || !eq_norm_words_iter(
-            words,
-            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
-        )
-    {
-        return false;
+    if reached_quota(words.clone()).is_some() {
+        return Some(INDIVIDUAL_LIMIT);
     }
-    for unit in ['h', 'm', 's'] {
+    if let Some(&(scope, _)) = SHORT_LIMITS
+        .iter()
+        .find(|(_, text)| eq_norm_words_iter(words.clone(), text))
+    {
+        return Some(AntigravityLimit {
+            scope,
+            reset_after_secs: None,
+        });
+    }
+    let time = words.next_back()?.strip_suffix('.')?;
+    let seconds = reset_seconds(time)?;
+    let &(scope, _) = TIMED_LIMITS
+        .iter()
+        .find(|(_, text)| eq_norm_words_iter(words.clone(), text))?;
+    Some(AntigravityLimit {
+        scope,
+        reset_after_secs: Some(seconds),
+    })
+}
+
+fn reset_seconds(mut time: &str) -> Option<u64> {
+    if time.is_empty() {
+        return None;
+    }
+    let mut seconds = 0u64;
+    for (unit, factor) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
         if let Some((digits, rest)) = time.split_once(unit) {
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
+            seconds = seconds.checked_add(digits.parse::<u64>().ok()?.checked_mul(factor)?)?;
             time = rest;
         }
     }
-    time.is_empty()
+    time.is_empty().then_some(seconds)
 }
 
 /// The notice omits the year, so February can have 29 days. The date
@@ -382,16 +540,13 @@ fn pro_reset_date(month: &str, day: &str) -> bool {
         && day.parse::<u8>().is_ok_and(|d| (1..=last).contains(&d))
 }
 
-/// The Pro client gives a local clock time, sometimes with a date, and a
-/// wrapped upgrade link. The picker must repeat the complete reset.
-fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
-    let Some(offer) = rows
+/// The client gives a local clock time, sometimes with a date, and can offer another plan
+/// with a wrapped link. A `menu` must repeat the plan and the complete reset.
+fn quota_with_clock(rows: &[String], menu: Option<(&str, &str)>) -> bool {
+    let offer = rows
         .iter()
-        .position(|row| row.trim_end() == "Upgrade to AI Ultra:")
-    else {
-        return false;
-    };
-    let mut words = rows[..offer]
+        .position(|row| row.trim_end().strip_suffix(':').is_some_and(offers_plan));
+    let mut words = rows[..offer.unwrap_or(rows.len())]
         .iter()
         .flat_map(|line| line.split_whitespace());
     let Some(period @ ("AM" | "PM")) = words.next_back().and_then(|w| w.strip_suffix('.')) else {
@@ -403,63 +558,69 @@ fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
     let Some((hours, minutes)) = clock.split_once(':') else {
         return false;
     };
-    let matches_picker = if words.clone().next_back() == Some("at") {
+    let menu_reset = menu.map(|(_, reset)| reset);
+    let matches_menu = if words.clone().next_back() == Some("at") {
         words.next_back();
         let (Some(day), Some(month)) = (words.next_back(), words.next_back()) else {
             return false;
         };
         pro_reset_date(month, day)
-            && picker_reset.is_none_or(|reset| {
+            && menu_reset.is_none_or(|reset| {
                 reset
                     .split_whitespace()
                     .eq([month, day, "at", clock, period])
             })
     } else {
-        picker_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
+        menu_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
     };
-    matches_picker
-        && hours.len() <= 2
-        && hours.bytes().all(|b| b.is_ascii_digit())
-        && matches!(hours.parse::<u8>(), Ok(1..=12))
-        && matches!(minutes.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
-        && eq_norm_words_iter(
-            words,
-            "⚠ You've reached your Google AI Pro quota limit. Resets",
-        )
-        && rows[offer + 1..]
-            .iter()
-            .flat_map(|row| row.trim_end().bytes())
-            .eq(
-                b"https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit"
-                    .iter()
-                    .copied(),
-            )
+    if !matches_menu
+        || hours.len() > 2
+        || !hours.bytes().all(|b| b.is_ascii_digit())
+        || !matches!(hours.parse::<u8>(), Ok(1..=12))
+        || !matches!(minutes.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
+    {
+        return false;
+    }
+    if words.next_back() != Some("Resets") {
+        return false;
+    }
+    let Some(plan) = reached_quota(words) else {
+        return false;
+    };
+    let Some(offer) = offer else {
+        return menu.is_none();
+    };
+    let link: String = rows[offer + 1..].iter().map(|row| row.trim_end()).collect();
+    menu.is_none_or(|(named, _)| named.split_whitespace().eq(plan))
+        && link.starts_with("https://antigravity.google/")
+        && link.ends_with("utm_campaign=argon_cli_limit")
+        && !link.contains(char::is_whitespace)
 }
 
-const PRO_HEADING: &str = "Quota limit reached (Google AI Pro)";
-const PRO_KEYS: &str = "Keyboard: ↑/↓ Navigate enter Select esc Close";
+const MENU_KEYS: &str = "Keyboard: ↑/↓ Navigate enter Select esc Close";
+
+/// The plan in the menu's heading, such as "Quota limit reached (Google AI Pro)".
+fn menu_plan(row: &str) -> Option<&str> {
+    let plan = strip_prefix_norm_words(row.trim(), "Quota limit reached")?;
+    plan.trim().strip_prefix('(')?.strip_suffix(')')
+}
 
 /// The cursor can move below both paid options. Keep the menu off limits
 /// even when its selection or the refusal above it has changed.
-pub(crate) fn pro_menu(rows: &[&str]) -> bool {
+pub(crate) fn limit_menu(rows: &[&str]) -> bool {
     let [body @ .., keys, "", _] = rows else {
         return false;
     };
-    eq_norm_words(keys, PRO_KEYS) && body.iter().any(|row| eq_norm_words(row, PRO_HEADING))
+    eq_norm_words(keys, MENU_KEYS) && body.iter().any(|row| menu_plan(row).is_some())
 }
 
-/// The Pro picker replaces the shortcuts below an empty editor. It can
-/// confirm a refusal but cannot accept a retry, even with a Gemini footer.
-// spec[impl session.rotation.at-limit]
-fn pro_picker(lines: &[String]) -> bool {
+/// The menu replaces the shortcuts below an empty editor. It can confirm
+/// a refusal but cannot accept a retry, even with a Gemini footer.
+fn menu_confirms_limit(lines: &[String]) -> bool {
     let Some(end) = lines.iter().rposition(|row| !row.trim().is_empty()) else {
         return false;
     };
-    const OPTIONS: [&str; 10] = [
-        "Antigravity CLI quota limit reached",
-        PRO_HEADING,
-        "",
-        "> Upgrade to AI Ultra",
+    const OPTIONS: [&str; 6] = [
         "Higher rate limits and faster quota refreshes",
         "Add AI credits",
         "Purchase top-up credits in your browser",
@@ -470,13 +631,27 @@ fn pro_picker(lines: &[String]) -> bool {
     let [body @ .., wait, gap, keys, space, footer] = &lines[..=end] else {
         return false;
     };
-    let (editor, options) = body.split_at(body.len().saturating_sub(OPTIONS.len()));
-    let [before @ .., top, input, bottom] = editor else {
+    let (body, options) = body.split_at(body.len().saturating_sub(OPTIONS.len()));
+    let [
+        before @ ..,
+        top,
+        input,
+        bottom,
+        title,
+        heading,
+        blank,
+        choice,
+    ] = body
+    else {
         return false;
     };
-    if !gap.trim().is_empty()
-        || !space.trim().is_empty()
-        || !eq_norm_words(keys, PRO_KEYS)
+    let Some(plan) = menu_plan(heading) else {
+        return false;
+    };
+    if [blank, gap, space].iter().any(|row| !row.trim().is_empty())
+        || !eq_norm_words(title, "Antigravity CLI quota limit reached")
+        || !choice.trim().strip_prefix("> ").is_some_and(offers_plan)
+        || !eq_norm_words(keys, MENU_KEYS)
         || !options
             .iter()
             .zip(OPTIONS)
@@ -487,17 +662,12 @@ fn pro_picker(lines: &[String]) -> bool {
     let Some(reset) = wait.trim().strip_prefix("Wait until quota resets ") else {
         return false;
     };
-    let Some((model, effort)) = rsplit_once_hint_sep(footer.trim()) else {
-        return false;
-    };
-    ["Claude ", "Gemini ", "GPT "]
-        .iter()
-        .any(|name| model.starts_with(name))
-        && EFFORTS.contains(&effort.trim())
+    model_footer(footer)
         && rule(top.trim())
         && input.trim() == ">"
-        && top.trim() == bottom.trim()
-        && matches_quota(before, Some(reset))
+        && lower_rule(bottom.trim())
+        && reach(top.trim()) == reach(bottom.trim())
+        && quota_refusal(before, Some((plan, reset))).is_some()
 }
 
 const ID_LABEL: &str = "Error ID:";
@@ -540,6 +710,7 @@ fn error_id(rows: &[String]) -> bool {
 
 pub(crate) struct ComposerRows<'a> {
     pub state: Composer,
+    limit: Option<AntigravityLimit>,
     pub input: &'a [String],
     pub width: usize,
     before: &'a [String],
@@ -553,18 +724,32 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
     read_composer_rows(lines, true)
 }
 
+/// Whether `lines`, a screen without the footer, end in the editor.
+pub(crate) fn ends_in_editor(lines: &[String]) -> bool {
+    read_composer_rows(lines, false).is_some()
+}
+
+/// Whether the last row stands right under the editor and ends where the editor's rule ends.
+/// The client aligns its model to that edge. Beside a draft the keys are gone, and the mode
+/// can be missing, too.
+fn ends_with_the_rule(rows: &[String]) -> bool {
+    matches!(rows, [.., end, last]
+        if lower_rule(end.trim()) && reach(end.trim_end()) == reach(last.trim_end()))
+}
+
 fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let start = end.saturating_sub(COMPOSER_TAIL_ROWS);
     let rows = &lines[start..end];
     let footer = rows.last()?.trim();
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
-    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
-    let shown_footer = shortcuts || working || model_footer(footer);
+    let working = works(footer);
+    let known_footer = shortcuts || working || mode_footer(footer);
+    let shown_footer = known_footer || ends_with_the_rule(rows);
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;
     };
-    if !rule(end.trim()) {
+    if !lower_rule(end.trim()) {
         return None;
     }
     let top = body.iter().rposition(|row| rule(row.trim()))?;
@@ -572,6 +757,7 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let top = start + top;
     let with_rows = |state| ComposerRows {
         state,
+        limit: None,
         input,
         width: end.trim_end().chars().count(),
         before: &lines[..top],
@@ -599,22 +785,29 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
             Composer::WorkingDraft
         }));
     }
-    if !is_empty {
-        return Some(with_rows(Composer::Draft));
+    // The client draws the model first and the mode a frame later.
+    if is_empty && !known_footer && require_idle_footer {
+        return None;
     }
-    (shown_footer || !require_idle_footer).then(|| {
-        with_rows(if quota_refusal(&lines[..top]) {
-            Composer::UsageLimit
-        } else {
-            Composer::Empty
-        })
-    })
+    let mut rows = with_rows(if is_empty {
+        Composer::Empty
+    } else {
+        Composer::Draft
+    });
+    // Only a retry already in progress can consult the notice above a draft.
+    if is_empty || !require_idle_footer {
+        rows.limit = quota_refusal(rows.before, None);
+        if is_empty && rows.limit.is_some() {
+            rows.state = Composer::UsageLimit;
+        }
+    }
+    Some(rows)
 }
 
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_rows(lines)
         .map(|rows| rows.state)
-        .or_else(|| pro_picker(lines).then_some(Composer::UsageLimit))
+        .or_else(|| menu_confirms_limit(lines).then_some(Composer::UsageLimit))
 }
 
 #[cfg(test)]
@@ -627,6 +820,139 @@ mod tests {
 
     fn screen(rows: &[&str]) -> Vec<String> {
         rows.iter().map(|row| (*row).to_string()).collect()
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn reset_delays_keep_every_unit(days in 0u64..7, hours in 0u64..24, minutes in 0u64..60, seconds in 0u64..60) {
+            let time = format!("{days}d{hours}h{minutes}m{seconds}s");
+            let total = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+            proptest::prop_assert_eq!(reset_seconds(&time), Some(total));
+        }
+    }
+
+    #[test]
+    fn short_quota_and_billing_refusals_need_an_error_id() {
+        for (notice, scope) in [
+            ("⚠ You've reached your quota limit.", Scope::Individual),
+            (
+                "⚠ You've reached your Google AI Pro quota limit.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Google AI Ultra quota limit.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Google AI Plus quota limit.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your quota limit. Resets 1:25 PM.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Team Standard quota limit. Resets Jan 8 at 1:25 PM.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Google AI Ultra quota limit. Resets 9:05 AM.",
+                Scope::Individual,
+            ),
+            ("⚠ 5-hour usage limit reached", Scope::Individual),
+            (
+                "⚠ Your AI credits balance is too low to continue.",
+                Scope::Billing,
+            ),
+            (
+                "⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+                Scope::Billing,
+            ),
+            (
+                "⚠ your organization's AI spending limit was reached; ask your admin to raise it",
+                Scope::Billing,
+            ),
+        ] {
+            let mut rows = screen(&[
+                notice,
+                "Error ID: 11111111-2222-4333-8444-555555555555-1234",
+                "",
+                RULE,
+                ">",
+                RULE,
+                FOOTER,
+            ]);
+            let limit = composer_rows(&rows).unwrap().limit.unwrap();
+            assert_eq!(limit.scope, scope, "{notice}");
+            assert_eq!(limit.reset_after_secs, None);
+            if scope == Scope::Billing {
+                assert_eq!(gemini_editor(&rows), None);
+            }
+            rows.remove(1);
+            assert_eq!(composer(&rows), Some(Composer::Empty), "{notice}");
+        }
+        for other in [
+            "⚠ You've reached your goal. Check your quota limit.",
+            "⚠ You've reached your first milestone of the day: the quota limit.",
+            "⚠ You've reached your Google AI Plus quota limit",
+            "⚠ You've reached your Google AI Plus quota.",
+            "⚠ You've reached your Google AI Plus quota limit. Resets later.",
+            "⚠ You've reached the Google AI Plus quota limit.",
+        ] {
+            let rows = screen(&[
+                other,
+                "Error ID: 11111111-2222-4333-8444-555555555555-1234",
+                "",
+                RULE,
+                ">",
+                RULE,
+                FOOTER,
+            ]);
+            assert_eq!(composer(&rows), Some(Composer::Empty), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_third_party_limit_survives_wrapping_but_cannot_authorize_an_opus_retry() {
+        let rows = screen(&[
+            "⚠ 5-hour third-party usage limit reached.",
+            "Switch to Gemini models or wait for your",
+            "limit to reset. Resets in 1h3s.",
+            "Error ID: 11111111-2222-4333-8444-",
+            "555555555555-1234",
+            "",
+            RULE,
+            ">",
+            RULE,
+            FOOTER,
+        ]);
+        assert_eq!(composer(&rows), Some(Composer::UsageLimit));
+        assert_eq!(gemini_editor(&rows), None);
+        assert_eq!(
+            composer_rows(&rows)
+                .unwrap()
+                .limit
+                .unwrap()
+                .reset_after_secs,
+            Some(3603)
+        );
+        for (index, replacement) in [
+            (2, "limit to reset. Resets in 3s1h."),
+            (2, "limit to reset. Resets in 18446744073709551615h."),
+            (4, "555555555555-"),
+            (5, "Another turn"),
+            (7, "> unfinished"),
+            (9, WORKING),
+        ] {
+            let mut changed = rows.clone();
+            changed[index] = replacement.into();
+            assert_ne!(
+                composer(&changed),
+                Some(Composer::UsageLimit),
+                "{replacement}"
+            );
+            assert!(composer_rows(&changed).unwrap().limit.is_none());
+        }
     }
 
     fn question() -> Vec<&'static str> {
@@ -658,10 +984,16 @@ mod tests {
             folder(&live),
             Some(("/tmp/vapor-fixture/project".to_string(), 0))
         );
-        // The model footer can be drawn under it.
-        let mut footed = live.clone();
-        footed.push("                          auto · Gemini 4 Carbon · medium");
-        assert!(folder(&footed).is_some());
+        // The client's last row can be drawn under it, with or without a mode.
+        for footer in [
+            "                          auto · Gemini 4 Carbon · medium",
+            "                                 Gemini 4 Carbon · medium",
+            "                                   Claude Opus 5.5 (High)",
+        ] {
+            let mut footed = live.clone();
+            footed.push(footer);
+            assert!(folder(&footed).is_some(), "{footer}");
+        }
         let mut moved = live.clone();
         moved[8] = "  Yes, I trust this folder";
         moved[9] = "> No, exit";
@@ -895,6 +1227,20 @@ mod tests {
             read(&["⣷  Generating...", RULE, "> /btw Vapor: hi", RULE, WORKING]),
             Some(Composer::WorkingDraft)
         );
+        // A narrow terminal has room for the keys only, or for the start of them.
+        for queued in [
+            "  Press up to edit queued messages     auto · Gemini 4 Carbon · medium",
+            "  Press up to edit queued messages            Gemini 4 Carbon · medium",
+            "  Press ctrl+e to edit queued messages",
+            "  Press up to edit queued mess",
+        ] {
+            for (draft, state) in [
+                (">", Composer::WorkingEmpty),
+                ("> And one more.", Composer::WorkingDraft),
+            ] {
+                assert_eq!(read(&[RULE, draft, RULE, queued]), Some(state), "{queued}");
+            }
+        }
         for draft in [
             &[RULE, "> fix the build", RULE, FOOTER][..],
             &[RULE, ">", "", RULE, FOOTER],
@@ -922,21 +1268,144 @@ mod tests {
         }
     }
 
+    /// The refusals Antigravity CLI 1.6.3 drew at a used-up quota. The first two are the
+    /// service's words, the last the client's own.
     #[test]
-    fn the_footer_names_the_mode_or_a_known_model() {
-        for row in [
-            "auto · Gemini 4 Carbon · medium",
-            "plan · Gemini 4 Hydrogen",
-            "esc to cancel     accept-edits · Claude Opus · high",
+    fn every_recorded_quota_refusal_is_a_usage_limit() {
+        for notice in [
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 40s.",
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ You have exhausted your quota on this model.",
         ] {
-            assert!(model_footer(row), "{row}");
+            let rows = screen(&[
+                "> Go on with the next one.",
+                "",
+                notice,
+                "Error ID: 0d370265-b835-4f15-9961-ece82dcae5ca-3",
+                "",
+                RULE,
+                ">",
+                RULE,
+                "? for shortcuts                             Gemini 3.8 Flash · high",
+            ]);
+            assert_eq!(composer(&rows), Some(Composer::UsageLimit), "{notice}");
         }
-        // The client draws the model first and the mode a frame later.
+    }
+
+    /// The client's last row: `keys` at the left, `model` at the edge where the rule ends.
+    fn last_row(keys: &str, model: &str) -> String {
+        let gap = reach(RULE) - reach(keys);
+        format!("{keys}{model:>gap$}")
+    }
+
+    /// No mode stands there on an account without auto mode, or when the person wants to be
+    /// asked. The keys leave with the first letter, so only the model stays.
+    #[test]
+    fn a_draft_needs_no_mode_and_no_known_model_under_it() {
+        for (keys, model) in [
+            ("", "Gemini 4 Carbon · high"),
+            ("", "Claude Opus 5.5 (High)"),
+            ("", "Another model · high"),
+            ("", "Gemini 4 Carbon · high · ▅ 60%(4d)"),
+            ("", "plan · Claude Opus 5.5 (High) · ▅ 60%(4d)"),
+            ("", "Claude Opus 5.5 (High) · ⚑ 1 needs you · alt+[ agents"),
+            ("press ctrl+c again to exit", "Gemini 4 Carbon · high"),
+        ] {
+            let last = last_row(keys, model);
+            for draft in [
+                &[RULE, "> Do the small task.", RULE, &last][..],
+                &[RULE, "> One line", "  and another", RULE, &last],
+            ] {
+                assert_eq!(composer(&screen(draft)), Some(Composer::Draft), "{draft:?}");
+            }
+        }
+        // A row that ends somewhere else belongs to a list under the editor.
+        for other in ["/model  Set a model", "Gemini 4 Carbon · high"] {
+            let rows = screen(&[RULE, "> /mod", RULE, other]);
+            assert_eq!(composer(&rows), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_rule_under_the_editor_can_say_how_full_the_context_is() {
+        for context in ["ctx 0%", "ctx 100%", "ctx 420k/1M"] {
+            let left = "─".repeat(reach(RULE) - reach(context) - 4);
+            let under = format!("{left} {context} ──");
+            let model = last_row("", "A model · high");
+            for (draft, last, state) in [
+                (">", FOOTER, Composer::Empty),
+                (">", WORKING, Composer::WorkingEmpty),
+                ("> fix the build", FOOTER, Composer::Draft),
+                ("> fix the build", &model, Composer::Draft),
+            ] {
+                let rows = screen(&[RULE, draft, &under, last]);
+                assert_eq!(composer(&rows), Some(state), "{rows:?}");
+            }
+            // The upper rule says nothing.
+            assert_eq!(composer(&screen(&[&under, ">", RULE, FOOTER])), None);
+        }
+        // A draft that names the key is no request.
+        let cue = "Subagent needs approval · ctrl+k approve";
+        let under = format!("{} ctx 3% ──", "─".repeat(40));
+        let draft = format!("> {cue}");
+        let rows = screen(&[RULE, &draft, &under, WORKING]);
+        assert_eq!(subagent_approval_cue(&rows), None);
+        let rows = screen(&[RULE, ">", &under, cue, WORKING]);
+        assert_eq!(subagent_approval_cue(&rows), Some(cue));
+    }
+
+    /// The client draws the model first and the mode a frame later.
+    #[test]
+    fn an_empty_editor_needs_the_keys_or_a_mode_under_it() {
+        for model in ["Gemini 4 Carbon · high", "Claude Opus 5.5 (High)"] {
+            let empty = |last: String| composer(&screen(&[RULE, ">", RULE, &last]));
+            assert_eq!(empty(last_row("", model)), None);
+            assert_eq!(empty(last_row("press ctrl+c again to exit", model)), None);
+            assert_eq!(
+                empty(last_row("? for shortcuts", model)),
+                Some(Composer::Empty)
+            );
+            assert_eq!(
+                empty(last_row("", &format!("accept-edits · {model}"))),
+                Some(Composer::Empty)
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_row_names_a_model_after_a_mode_or_a_known_one() {
+        for (row, before, model) in [
+            ("auto · Gemini 4 Carbon · medium", "auto", "Gemini 4 Carbon"),
+            ("plan · Another model", "plan", "Another model"),
+            (
+                "esc to cancel     accept-edits · Claude Opus · high",
+                "esc to cancel     accept-edits",
+                "Claude Opus",
+            ),
+            (
+                "auto · Another model · high · ▅ 60%(4d)",
+                "auto",
+                "Another model",
+            ),
+            ("Gemini 4 Hydrogen · low", "", "Gemini 4 Hydrogen"),
+            ("Claude Opus 5.5 (High)", "", "Claude Opus 5.5 (High)"),
+            ("GPT-OSS 120B (Medium)", "", "GPT-OSS 120B (Medium)"),
+            (
+                "Gemini 4 Carbon · high · ⚑ 1 needs you · alt+[ agents",
+                "",
+                "Gemini 4 Carbon",
+            ),
+        ] {
+            assert_eq!(footer_model(row), Some((before, model)), "{row}");
+            assert_eq!(mode_footer(row), !before.is_empty(), "{row}");
+        }
         for row in [
-            "Gemini 4 Hydrogen · low",
             "one · two",
             "medium",
             "auto ·  · medium",
+            "The Gemini models",
+            // Codex's last row.
+            "GPT-6.2-Astra high · ~/work",
             "",
         ] {
             assert!(!model_footer(row), "{row}");

@@ -1,0 +1,275 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A permission request can be longer than its pane. Vapor stands between the client and the
+//! terminal, so it can give the client alone a terminal that is large enough, for a moment.
+//! The client draws the whole request there, and the person's terminal keeps its picture.
+//!
+//! - One look reads the request. From then on, its text stands for the menu in the pane, for
+//!   the rules, the judge, and the person.
+//! - It never stands for the menu when Vapor presses a key. That takes a second look, and the
+//!   key goes out only while the whole menu is on the client's screen.
+
+use super::*;
+use vapor_vt::Undrawn;
+
+/// No client wraps an ordinary line of a command here, and few requests are longer.
+const SIZE: TermSize = TermSize {
+    rows: 500,
+    cols: 240,
+};
+/// How long a client has to draw the request, and later its own screen again.
+const LIMIT: Duration = Duration::from_secs(2);
+/// How long a screen has to stand that still shows only a part, or nothing.
+const STANDS: Duration = Duration::from_millis(200);
+/// The least time between the starts of two looks. It doubles while the same menu waits.
+pub(super) const APART: Duration = Duration::from_secs(1);
+/// More than any client draws for one screen.
+const MOST_HELD: usize = 1 << 20;
+
+#[derive(Default)]
+pub(super) struct Looks {
+    on: Option<Look>,
+    /// The menu in the pane that the look is for, until an answer was pressed.
+    of: Option<ApprovalRequest>,
+    /// The approver waits for a look, so that nobody hears of half a request.
+    awaited: bool,
+    /// The menu in the pane that had its look, and all of it if the look showed that.
+    read: Option<(ApprovalRequest, Option<ApprovalRequest>)>,
+    /// The person's keys when that was read.
+    keys: u64,
+    last: Option<(Instant, Duration)>,
+    /// Since when the menu in the pane has needed a look, until one starts.
+    needed: Option<Instant>,
+}
+
+enum Look {
+    /// The client draws for [`SIZE`].
+    Large { until: Instant, undrawn: Undrawn },
+    /// The client has the size of the pane again. Its first whole screen goes out in one piece.
+    Back { until: Instant, held: Vec<u8> },
+}
+
+impl Looks {
+    pub(super) const fn on(&self) -> bool {
+        self.on.is_some()
+    }
+
+    /// Whether the approver has to wait for a better view of the request.
+    pub(super) const fn awaited(&self) -> bool {
+        self.awaited
+    }
+
+    /// All of the request whose `menu` the pane shows only in part.
+    pub(super) fn whole(&self, menu: &ApprovalRequest) -> Option<ApprovalRequest> {
+        let (part, whole) = self.read.as_ref()?;
+        if matches!(self.on, Some(Look::Large { .. })) || !part.same_menu(menu) {
+            return None;
+        }
+        let mut whole = whole.clone()?;
+        if whole.choice_count == menu.choice_count {
+            whole.selected = menu.selected;
+        }
+        Some(whole)
+    }
+
+    /// The client took an answer. The next menu gets a look of its own at once, also when it
+    /// ends in the same rows.
+    pub(super) fn answered(&mut self) {
+        self.read = None;
+        self.of = None;
+        self.last = None;
+    }
+
+    fn wants(&self, view: &ScreenView, answering: bool) -> bool {
+        let Some(menu) = &view.approval else {
+            return false;
+        };
+        if view.remembered {
+            return answering;
+        }
+        let tried = |(part, _): &(ApprovalRequest, _)| part.same_menu(menu);
+        menu.unclear.is_some() && !self.read.as_ref().is_some_and(tried)
+    }
+
+    /// How long until the next look may start.
+    fn wait(&self, now: Instant) -> Duration {
+        self.last.map_or(Duration::ZERO, |(at, apart)| {
+            apart.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+
+    /// The menu is gone, or the person uses it.
+    fn forget(&mut self) {
+        self.read = None;
+        if let Some((_, apart)) = &mut self.last {
+            *apart = APART;
+        }
+    }
+}
+
+/// What the session loop knows when it asks for a look.
+#[derive(Clone, Copy)]
+pub(super) struct Occasion<'a> {
+    pub(super) at: Instant,
+    /// The size of the person's terminal.
+    pub(super) size: TermSize,
+    /// An answer waits for the whole menu.
+    pub(super) answering: bool,
+    /// Counts the person's keys. Someone who types needs no look. A pointer that crosses the
+    /// pane must not take away what the person can answer.
+    pub(super) keys: u64,
+    /// Counts the keys and what the pointer did.
+    pub(super) input: u64,
+    /// Whether they used the keys a moment ago.
+    pub(super) typing: bool,
+    /// The same for the keys and the pointer.
+    pub(super) pointing: bool,
+    pub(super) person: &'a InputProgress,
+}
+
+impl LivePty {
+    /// Passes the client's output on to the person's terminal, or keeps it during a look.
+    pub(super) fn show<W: Write>(&mut self, host: &mut W, chunk: &[u8]) -> io::Result<()> {
+        match &mut self.looks.on {
+            None => host.write_all(chunk)?,
+            Some(Look::Large { undrawn, .. }) => host.write_all(&undrawn.pass(chunk))?,
+            Some(Look::Back { held, .. }) => held.extend_from_slice(chunk),
+        }
+        host.flush()
+    }
+
+    /// One pass of the session loop, after the view of the client's screen was read. Returns
+    /// whether the view has to be read again.
+    pub(super) fn look<W: Write>(
+        &mut self,
+        host: &mut W,
+        view: &ScreenView,
+        now: Occasion<'_>,
+    ) -> io::Result<bool> {
+        let at = now.at;
+        let whole_frame = self.screen.frame_complete() && self.output_current();
+        let stood = at.saturating_duration_since(self.last_change);
+        match &mut self.looks.on {
+            None => {
+                // Also when the client of the last look is gone.
+                now.person.pass_pointer();
+                let settled = whole_frame && stood >= APPROVAL_REDRAW_SETTLE;
+                let went_on = view.at_empty_prompt || at_work(view.classification);
+                let gone = settled && view.approval.is_none() && (went_on || stood >= STANDS);
+                if gone || self.looks.keys != now.keys {
+                    self.looks.forget();
+                }
+                self.looks.keys = now.keys;
+                let wait = self.looks.wait(at);
+                let needed = !now.typing
+                    && wait <= APART
+                    && self.screen.alternate()
+                    && self.redraw_restore.is_none()
+                    && self.looks.wants(view, now.answering);
+                // The look starts once the pointer and the client rest. The approver waits for
+                // that only so long, because the person has to hear of the request.
+                let since = self.looks.needed.unwrap_or(at);
+                self.looks.needed = needed.then_some(since);
+                self.looks.awaited = needed && at.saturating_duration_since(since) < APART * 2;
+                if !needed || now.pointing || !settled || !wait.is_zero() {
+                    return Ok(false);
+                }
+                // The person clicks on the picture of their pane, not on what the client draws.
+                if !now.person.hold_pointer(now.input) {
+                    return Ok(false);
+                }
+                let again = self.looks.last.map_or(APART, |(_, apart)| apart * 2);
+                self.looks.last = Some((at, again));
+                self.looks.needed = None;
+                self.looks.of.clone_from(&view.approval);
+                self.looks.on = Some(Look::Large {
+                    until: at + LIMIT,
+                    undrawn: Undrawn::default(),
+                });
+                self.resize(TermSize {
+                    rows: now.size.rows.max(SIZE.rows),
+                    cols: now.size.cols.max(SIZE.cols),
+                });
+            }
+            Some(Look::Large { until, .. }) => {
+                let drawn = whole_frame && self.screen.redrawn();
+                let shown = view.approval.as_ref().filter(|_| drawn);
+                let whole = shown.filter(|menu| menu.unclear.is_none());
+                self.looks.awaited = whole.is_none();
+                let enough = match whole {
+                    Some(_) => !now.answering && stood >= APPROVAL_REDRAW_SETTLE,
+                    // The client went on with the answer that it got.
+                    None if self.looks.of.is_none() => drawn,
+                    None => drawn && stood >= STANDS,
+                };
+                let enough = enough || at >= *until;
+                if !enough && !now.typing && self.screen.alternate() {
+                    return Ok(false);
+                }
+                // A look that was broken off showed nothing.
+                let whole = whole.cloned();
+                let of = self.looks.of.take().filter(|_| enough);
+                self.looks.read = of.map(|part| (part, whole));
+                self.look_ends(at);
+                self.resize(now.size);
+            }
+            Some(Look::Back { until, held }) => {
+                // Antigravity draws the rows of the last size once more, and only then its own.
+                let same = match (&self.looks.read, &view.approval) {
+                    (Some((part, _)), Some(menu)) => view.remembered || part.same_menu(menu),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                let whole = whole_frame && self.screen.redrawn();
+                let drawn = whole && (same || stood >= STANDS);
+                let left = !self.screen.alternate() || held.len() >= MOST_HELD;
+                if !drawn && !left && at < *until {
+                    // Codex asks where the cursor is, and draws nothing until it knows. So a
+                    // client that goes quiet too early gets its question to the terminal.
+                    if !whole && stood >= APPROVAL_REDRAW_SETTLE {
+                        let quiet = std::mem::take(held);
+                        host.write_all(&quiet).and_then(|()| host.flush())?;
+                    }
+                    return Ok(false);
+                }
+                host.write_all(held).and_then(|()| host.flush())?;
+                now.person.pass_pointer();
+                self.looks.on = None;
+                self.looks.awaited = false;
+                // The client can draw the menu's rows in another way than before.
+                let provider = to_vt_provider(self.provider);
+                if let Some(menu) = vapor_vt::read_approval_request(provider, &self.screen)
+                    && let Some((part, whole)) = &mut self.looks.read
+                    && whole.as_ref().unwrap_or(part).could_be(&menu)
+                {
+                    *part = menu;
+                }
+                // A client that hadn't read the large size yet finds the one it had, and draws
+                // nothing. Vapor goes by a row only when the client drew it for its size.
+                if !left && !self.screen.redrawn() {
+                    self.force_redraw(now.size);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The caller gives the client the size of the pane.
+    pub(super) fn look_ends(&mut self, now: Instant) {
+        if let Some(Look::Large { undrawn, .. }) = &self.looks.on {
+            self.looks.on = Some(Look::Back {
+                until: now + LIMIT,
+                held: undrawn.begun(),
+            });
+            self.looks.awaited = true;
+        }
+    }
+
+    /// The client is gone. What it drew last belongs on the person's terminal.
+    pub(super) fn look_over<W: Write>(&mut self, host: &mut W) {
+        if let Some(Look::Back { held, .. }) = self.looks.on.take() {
+            let _ = host.write_all(&held).and_then(|()| host.flush());
+        }
+    }
+}

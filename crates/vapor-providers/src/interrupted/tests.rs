@@ -25,7 +25,140 @@ fn stamp(at_ms: u64) -> String {
 }
 
 fn lines(rows: &[Value]) -> String {
-    rows.iter().map(|row| format!("{row}\n")).collect()
+    use crate::completed_turn::antigravity_rows::framed;
+    (rows.iter())
+        .map(|row| format!("{}\n", framed(row)))
+        .collect()
+}
+
+/// Codex 0.180 passes on this answer in two forms, over HTTP and over its socket, for a turn and
+/// for the request before it that shortens a long conversation.
+#[test]
+fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error() {
+    let answer = |code: &str| {
+        json!({"message":"The encrypted content could not be verified. Reason: Encrypted content \
+                          could not be decrypted or parsed.",
+               "type":"invalid_request_error","param":null,"code":code})
+    };
+    let row = |message: String| {
+        let mut row = failed(1_000, json!("other"));
+        row["payload"]["error"]["message"] = json!(message);
+        row
+    };
+    let read = |rows: &[Value]| codex_turn_failure(&lines(rows));
+    let code = "invalid_encrypted_content";
+    for body in [
+        json!({"error":answer(code)}),
+        json!({"type":"error","status":400,"error":answer(code)}),
+    ] {
+        let pretty = serde_json::to_string_pretty(&body).unwrap();
+        for message in [
+            body.to_string(),
+            format!("Error running remote compact task: {pretty}"),
+            pretty,
+        ] {
+            let row = row(message);
+            let failure = read(std::slice::from_ref(&row)).unwrap();
+            well_formed(&failure);
+            assert_eq!(failure.kind, FailureKind::ConversationRefused);
+            assert!(failure.kind.can_move() && !failure.kind.login_blocked());
+            assert!(matches!(
+                decide(&failure, &[], None, NOW_MS),
+                LeaveToPerson(_)
+            ));
+            assert_eq!(read(&[row, started(0)]), None);
+        }
+    }
+    for message in [
+        json!({"error":answer("unsupported_value")}).to_string(),
+        format!("The tool said {code}"),
+        format!("{{\"note\":\"{code}\"}}"),
+    ] {
+        assert_eq!(read(&[row(message)]), None);
+    }
+}
+
+#[test]
+fn a_failure_while_codex_shortens_a_conversation_is_read_like_any_other() {
+    let signed_out = "Your access token could not be refreshed. Please log out and sign in again.";
+    for (why, kind) in [
+        (
+            "stream disconnected before completion: reset",
+            FailureKind::Transient,
+        ),
+        ("Your account has been suspended.", FailureKind::AccountHeld),
+        (signed_out, FailureKind::SignInExpired),
+    ] {
+        let mut row = failed(1_000, json!("other"));
+        let words = format!("Error running remote compact task: {why}");
+        row["payload"]["error"]["message"] = json!(words);
+        let failure = codex_turn_failure(&lines(&[row]));
+        assert_eq!(failure.map(|failure| failure.kind), Some(kind), "{why}");
+    }
+}
+
+#[test]
+fn unfamiliar_failures_only_report_the_clients_redacted_words_until_work_resumes() {
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+
+    let words = format!(
+        "Request\n refused\tpassword=sample-value \u{1b}{}",
+        "界".repeat(150)
+    );
+    let error = worded(
+        api_error(1_000, "invalid_request", Value::Null, json!(400)),
+        &words,
+    );
+    let mut end = failed(1_000, json!("other"));
+    end["payload"]["error"]["message"] = json!(words);
+    let step_error = agy_failed(1, T, &words);
+    for (provider, row, next) in [
+        (Claude, error.clone(), prompt(0)),
+        (Codex, end, started(0)),
+        (
+            Antigravity,
+            step_error,
+            step(2, T + 1, "PLANNER_RESPONSE", "MODEL"),
+        ),
+    ] {
+        let read = |tail: &str| session_failure(provider, tail, Some(SESSION));
+        let tail = lines(std::slice::from_ref(&row));
+        let failure = read(&tail).unwrap();
+        assert_eq!(failure.kind, FailureKind::Unrecognized);
+        assert!(!failure.kind.can_move());
+        assert!(matches!(
+            decide(&failure, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+        assert!(
+            failure
+                .summary
+                .starts_with("Request refused password=[redacted] ")
+        );
+        assert_eq!(failure.summary.chars().count(), 120);
+        assert!(!failure.summary.chars().any(char::is_control));
+        assert_eq!(read(tail.trim_end()), None);
+        assert_eq!(read(&lines(&[row, next])), None);
+    }
+    assert_eq!(
+        session_failure(Claude, &lines(std::slice::from_ref(&error)), Some("other")),
+        None
+    );
+    let mut tool = error;
+    tool["message"]["content"][0]["type"] = json!("tool_result");
+    assert_eq!(
+        session_failure(Claude, &lines(&[tool]), Some(SESSION)),
+        None
+    );
+    let canceled = agy_failed(1, T, "Canceled by user");
+    assert_eq!(
+        session_failure(Antigravity, &lines(&[canceled]), None),
+        None
+    );
+    // A cut before redaction would lose the host and expose the password.
+    let prefix = format!("{} https://", "界".repeat(101));
+    let url = format!("{prefix}a:example-value@example.invalid/");
+    assert_eq!(unrecognized(&url).unwrap(), format!("{prefix}[redacted]"));
 }
 
 #[test]
@@ -70,7 +203,6 @@ fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_records_from_a_closed_turn_cannot_erase_an_active_refusal() {
     let event =
@@ -118,7 +250,6 @@ fn late_records_from_a_closed_turn_cannot_erase_an_active_refusal() {
     assert!(codex_turn_failure(&(raw + &lines(&[work, echo]))).is_none());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
     let event =
@@ -279,7 +410,6 @@ fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_late_error_stays_rejected_through_empty_completions_and_request_echoes() {
     let context = json!({"type":"turn_context","payload":{"turn_id":"current"}});
@@ -354,7 +484,6 @@ fn a_late_error_stays_rejected_through_empty_completions_and_request_echoes() {
     check(&[start, user, abort, next, echo, unnamed], true);
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn the_native_abort_message_and_conflicting_error_ids_block_refusal_replay() {
     let request = codex(
@@ -393,7 +522,6 @@ fn the_native_abort_message_and_conflicting_error_ids_block_refusal_replay() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn a_disputed_answer_allows_a_visible_limit_to_recap_without_resuming() {
     let end = |message| {
@@ -497,7 +625,6 @@ fn prior_command_exit(ago_ms: u64, process: u32) -> Value {
     )
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
     let mut rows = vec![
@@ -521,7 +648,6 @@ fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
     }
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
     let mut skewed = prior_command_exit(500, 7);
@@ -550,7 +676,6 @@ fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
     assert!(codex_turn_failure(&bad_tail).is_none());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn late_codex_command_exits_require_a_matching_complete_refusal_and_prior_start() {
     let end = codex_quota_end();
@@ -679,6 +804,195 @@ fn a_picker_can_recap_new_work_only_if_its_completion_is_still_current() {
 }
 
 #[test]
+fn a_codex_turn_that_lost_its_sign_in_needs_another_login() {
+    for info in [
+        json!("unauthorized"),
+        json!({"http_connection_failed":{"http_status_code":401}}),
+        json!({"response_stream_connection_failed":{"http_status_code":401}}),
+        json!({"response_stream_disconnected":{"http_status_code":401}}),
+        json!({"response_too_many_failed_attempts":{"http_status_code":401}}),
+    ] {
+        let end = failed(5_000, info.clone());
+        let bare = codex(5_000, json!({"type":"error","codex_error_info":info}));
+        for tail in [
+            lines(std::slice::from_ref(&end)),
+            lines(std::slice::from_ref(&bare)),
+            lines(&[bare, codex(4_000, json!({"type":"task_complete"}))]),
+        ] {
+            let failure = codex_turn_failure(&tail).unwrap();
+            assert_eq!(failure.kind, FailureKind::SignInExpired);
+            assert_eq!(failure.summary, CODEX_SIGN_IN_EXPIRED);
+            assert_eq!(
+                decide(&failure, &[], None, NOW_MS),
+                LeaveToPerson(SIGN_IN_EXPIRED)
+            );
+            assert_eq!(codex_turn_failure(tail.trim_end()), None);
+        }
+        assert_eq!(codex_turn_failure(&lines(&[end, started(1_000)])), None);
+    }
+    let mut end = failed(2_000, json!("unauthorized"));
+    end["payload"]["turn_id"] = json!("build");
+    let start = codex(5_000, json!({"type":"task_started","turn_id":"build"}));
+    let failure =
+        codex_turn_failure(&lines(&[start.clone(), end, prior_command_exit(500, 1)])).unwrap();
+    assert_eq!(failure.kind, FailureKind::SignInExpired);
+    assert_ne!(
+        failure.id,
+        codex_turn_failure(&lines(&[start, codex_quota_end()]))
+            .unwrap()
+            .id
+    );
+}
+
+#[test]
+fn codex_account_holds_take_precedence_over_refreshing_the_login() {
+    let message = "Your account has been deactivated.";
+    let response = json!({"error":{
+        "code":"account_deactivated",
+        "message":format!("{message} Contact https://help.openai.com/ for assistance. Reference: private")
+    }});
+    let http = format!("unexpected status 401 Unauthorized: {response}, url: private");
+    let notice = format!("{message} https://help.openai.com/");
+    let error = |info: Value, message: &str| {
+        codex(
+            5_000,
+            json!({"type":"error","codex_error_info":info,"message":message}),
+        )
+    };
+    for (row, expected) in [
+        (error(json!("unauthorized"), &http), notice.as_str()),
+        (
+            error(
+                json!({"http_connection_failed":{"http_status_code":403}}),
+                CODEX_WORKSPACE_ACCESS,
+            ),
+            CODEX_WORKSPACE_ACCESS,
+        ),
+        (
+            error(json!("account_deactivated"), "private"),
+            "account_deactivated",
+        ),
+        (
+            error(
+                json!("other"),
+                r#"unexpected status 403 Forbidden: {"detail":{"code":"workspace_deactivated"}}"#,
+            ),
+            "workspace_deactivated",
+        ),
+        (
+            codex(
+                5_000,
+                json!({"type":"task_complete", "error":{
+                    "codex_error_info":"other","message":"Your account has been suspended."
+                }}),
+            ),
+            "Your account has been suspended.",
+        ),
+    ] {
+        let text = lines(std::slice::from_ref(&row));
+        let failure = codex_turn_failure(&text).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, expected);
+        assert!(provider_hold(vapor_proto::ProviderKind::Codex, expected));
+        assert!(!provider_hold(vapor_proto::ProviderKind::Claude, expected));
+        assert!(matches!(
+            decide(&failure, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+        assert_ne!(
+            failure.id,
+            codex_turn_failure(&lines(&[failed(5_000, json!("unauthorized"))]))
+                .unwrap()
+                .id
+        );
+        assert_eq!(codex_turn_failure(text.trim_end()), None);
+        assert_eq!(codex_turn_failure(&lines(&[row, started(1_000)])), None);
+    }
+    for event in [
+        "user_message",
+        "agent_message",
+        "exec_command_end",
+        "stream_error",
+    ] {
+        let row = codex(5_000, json!({"type":event, "message":http}));
+        assert_eq!(codex_turn_failure(&lines(&[row])), None);
+    }
+    for words in [
+        "Forbidden",
+        "Tool reported: Your account has been deactivated.",
+        "unexpected status 403 Forbidden: {",
+        "Your account has been deactivated.example",
+    ] {
+        let row = error(
+            json!({"http_connection_failed":{"http_status_code":403}}),
+            words,
+        );
+        assert_eq!(codex_turn_failure(&lines(&[row])), None);
+    }
+    let row = error(
+        json!("other"),
+        &format!("{message} https://help.openai.com.example.test/"),
+    );
+    assert_eq!(codex_turn_failure(&lines(&[row])).unwrap().summary, message);
+}
+
+#[test]
+fn only_a_terminal_codex_error_can_report_a_failed_refresh() {
+    let changed = codex(
+        5_000,
+        json!({"type":"task_complete","error":{
+            "message":"Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
+        }}),
+    );
+    assert_eq!(
+        kind(codex_turn_failure(&lines(&[changed]))),
+        Some(FailureKind::SignInExpired)
+    );
+    for why in [
+        "",
+        " because your refresh token has expired",
+        " because your refresh token was already used",
+        " because your refresh token was revoked",
+    ] {
+        let message = format!(
+            "Your access token could not be refreshed{why}. Please log out and sign in again."
+        );
+        let row = |kind: &str, text: &str| {
+            codex(
+                5_000,
+                json!({"type":kind, "message":text, "codex_error_info":"other"}),
+            )
+        };
+        assert_eq!(
+            kind(codex_turn_failure(&lines(&[row("error", &message)]))),
+            Some(FailureKind::SignInExpired)
+        );
+        for event in [
+            "stream_error",
+            "agent_message",
+            "user_message",
+            "exec_command_end",
+        ] {
+            assert_eq!(codex_turn_failure(&lines(&[row(event, &message)])), None);
+        }
+        assert_eq!(
+            codex_turn_failure(&lines(&[row(
+                "error",
+                &format!("Tool reported: {message}")
+            )])),
+            None
+        );
+    }
+    for info in [
+        json!({"unknown":{"http_status_code":401}}),
+        json!({"http_connection_failed":{"http_status_code":401}, "other":{}}),
+    ] {
+        assert_eq!(codex_turn_failure(&lines(&[failed(5_000, info)])), None);
+    }
+}
+
+#[test]
 fn codex_failures_that_asking_again_can_get_past() {
     for info in [
         json!("server_overloaded"),
@@ -698,9 +1012,8 @@ fn codex_failures_that_asking_again_can_get_past() {
     }
     for info in [
         json!("context_window_exceeded"),
-        json!("unauthorized"),
         json!("bad_request"),
-        json!({"http_connection_failed":{"http_status_code":401}}),
+        json!({"http_connection_failed":{"http_status_code":403}}),
         json!({"response_stream_connection_failed":{"http_status_code":429}}),
         json!({"unknown_kind":{"http_status_code":null}}),
         json!({"http_connection_failed":{},"response_stream_disconnected":{}}),
@@ -729,6 +1042,64 @@ fn codex_failures_that_asking_again_can_get_past() {
     );
 }
 
+// [limit.switch] Codex 0.179 retries brief refusals itself before ending the turn.
+#[test]
+fn codex_spend_limits_and_short_refusals_are_told_apart() {
+    for info in [
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "gateway_spend_limit_exceeded",
+    ] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(
+            kind(codex_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{info}"
+        );
+        let bare = codex(5_000, json!({"type":"error","codex_error_info":info}));
+        let tail = lines(&[started(9_000), bare]);
+        assert_eq!(
+            kind(codex_turn_failure(&tail)),
+            Some(FailureKind::UsageLimit)
+        );
+        assert!(codex_limit_still_current(&tail, NOW_MS - 10_000, None));
+        assert_eq!(codex_turn_failure(tail.trim_end()), None);
+        assert_eq!(
+            codex_turn_failure(&format!("{tail}{}\n", started(1_000))),
+            None
+        );
+    }
+    for info in ["rate_limit_exceeded", "policy_capacity_unavailable"] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(codex_recent(&rows), Some(1), "{info}");
+        for event in ["stream_error", "error"] {
+            let warning = codex(5_000, json!({"type":event,"codex_error_info":info}));
+            assert_eq!(codex_turn_failure(&lines(&[started(9_000), warning])), None);
+        }
+    }
+}
+
+#[test]
+fn codex_spend_limits_require_the_clients_error_code() {
+    let text = failed(5_000, json!("project_spend_limit_exceeded")).to_string();
+    for payload in [
+        json!({"type":"agent_message","message":text}),
+        json!({"type":"user_message","message":text}),
+        json!({"type":"exec_command_end","aggregated_output":text}),
+        json!({"type":"error","message":text}),
+    ] {
+        let quote = codex(5_000, payload);
+        assert_eq!(codex_turn_failure(&lines(&[started(9_000), quote])), None);
+    }
+    for info in ["session_budget_exceeded", "unknown_spend_limit_exceeded"] {
+        assert_eq!(
+            codex_turn_failure(&lines(&[failed(5_000, json!(info))])),
+            None
+        );
+    }
+}
+
 #[test]
 fn codex_summaries_name_the_cause_and_its_status() {
     let summary = |info: Value| {
@@ -739,6 +1110,14 @@ fn codex_summaries_name_the_cause_and_its_status() {
     assert_eq!(
         summary(json!("server_overloaded")),
         "Codex server overloaded"
+    );
+    assert_eq!(
+        summary(json!("rate_limit_exceeded")),
+        "Codex rate limit reached"
+    );
+    assert_eq!(
+        summary(json!("policy_capacity_unavailable")),
+        "Codex policy capacity unavailable"
     );
     assert_eq!(
         summary(json!({"http_connection_failed":{"http_status_code":503}})),
@@ -801,7 +1180,6 @@ fn codex_response_items_can_supersede_a_refusal_without_a_user_event() {
     );
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn activity_after_a_completion_invalidates_both_failure_and_followup() {
     let completed = codex(
@@ -841,7 +1219,6 @@ fn a_codex_failure_waits_for_its_record_terminator() {
     assert!(codex_turn_failure(&format!("{row}\n")).is_some());
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
     let prompt = "You are continuing an active coding session in demo after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question. Stop after the recap.";
@@ -852,6 +1229,8 @@ fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
     let rows = [request.clone(), progress.clone(), limit.clone()];
     let log = lines(&rows);
     assert!(codex_interrupted_recap(&log, prompt, start));
+    let expired = log.replace("usage_limit_exceeded", "unauthorized");
+    assert!(codex_interrupted_recap(&expired, prompt, start));
     assert!(!codex_interrupted_recap(log.trim_end(), prompt, start));
     assert!(!codex_interrupted_recap(&log, prompt, NOW_MS - 7_000));
     assert!(!codex_interrupted_recap(
@@ -976,11 +1355,47 @@ fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
 }
 
 #[test]
+fn claude_can_describe_its_surroundings_behind_the_handoff_before_a_refusal() {
+    use HandoffProgress::{Advanced, PromptOnly};
+    let prompt = "Read the handoff.";
+    let beside =
+        |attachment: Value| claude(7_000, json!({"type":"attachment","attachment":attachment}));
+    let typed = json!({"type":"queued_command","commandMode":"prompt",
+        "origin":{"kind":"human"},"prompt":"Fix the lint."});
+    for (attachment, seen) in [
+        (
+            json!({"type":"environment","content":"A folder"}),
+            PromptOnly,
+        ),
+        (json!({"type":"date","date":"2026-12-23"}), PromptOnly),
+        (typed, Advanced),
+    ] {
+        let rows = [
+            claude(
+                8_000,
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+            ),
+            beside(attachment.clone()),
+            usage_limit(),
+        ];
+        // The refusal can be on the screen before the client writes it down.
+        for rows in [&rows[..], &rows[..2]] {
+            let claude = vapor_proto::ProviderKind::Claude;
+            assert_eq!(
+                handoff_progress(claude, &lines(rows), prompt, NOW_MS - 10_000),
+                seen,
+                "{attachment}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_later_refusal_does_not_replay_over_work_or_another_request() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind;
     let prompt = "Read the handoff.";
-    for (provider, request, action, refusal) in [
+    let claude_refuses = |refusal: Value| {
         (
             ProviderKind::Claude,
             claude(
@@ -991,8 +1406,27 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
                 7_000,
                 json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
             ),
-            usage_limit(),
-        ),
+            refusal,
+        )
+    };
+    for (provider, request, action, refusal) in [
+        claude_refuses(usage_limit()),
+        claude_refuses(api_error(
+            5_000,
+            "authentication_failed",
+            Value::Null,
+            json!(401),
+        )),
+        claude_refuses(worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            CLAUDE_ACCOUNT_HELD,
+        )),
+        claude_refuses(api_error(
+            5_000,
+            "oauth_org_not_allowed",
+            Value::Null,
+            json!(403),
+        )),
         (
             ProviderKind::Codex,
             codex(8_000, json!({"type":"user_message","message":prompt})),
@@ -1018,6 +1452,13 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
         let read =
             |tail: &str, prompt: &str| handoff_progress(provider, tail, prompt, NOW_MS - 10_000);
         assert_eq!(read(&tail, prompt), PromptOnly);
+        if provider == ProviderKind::Antigravity {
+            // The answer that the refusal cut off is a step of its own.
+            let mut cut_off = step(2, NOW_MS / 1000 - 5, "PLANNER_RESPONSE", "MODEL");
+            cut_off["status"] = json!("ERROR");
+            let tail = lines(&[request.clone(), cut_off, refusal.clone()]);
+            assert_eq!(read(&tail, prompt), PromptOnly);
+        }
         assert_eq!(read(&tail, "Other handoff."), Advanced);
         assert_eq!(read(tail.trim_end(), prompt), Unknown);
         let mirrored = lines(&[request.clone(), request.clone(), refusal.clone()]);
@@ -1035,6 +1476,142 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
             handoff_progress(provider, &acted, prompt, NOW_MS - 6_000),
             Unknown
         );
+    }
+}
+
+#[test]
+fn what_vapor_types_behind_a_server_error_leaves_the_request_open() {
+    use crate::completed_turn::{
+        antigravity_completed_turn, claude_completed_turn, codex_completed_turn,
+    };
+    let claude_turn = |n: u32, request: &str, done: bool| {
+        let ago = 100_000 - u64::from(n) * 2_000;
+        let end = if done {
+            claude(
+                ago - 1_000,
+                json!({"type":"assistant","message":{"id":"done","role":"assistant",
+                    "stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}),
+            )
+        } else {
+            api_error(ago - 1_000, "server_error", Value::Null, json!(503))
+        };
+        let request = json!({"type":"user","message":{"role":"user","content":request}});
+        vec![claude(ago, request), end]
+    };
+    let codex_turn = |n: u32, request: &str, done: bool| {
+        let ago = 100_000 - u64::from(n) * 2_000;
+        let mut end = failed(ago - 1_000, json!("server_overloaded"));
+        if done {
+            end["payload"]["error"] = Value::Null;
+            end["payload"]["last_agent_message"] = json!("Done.");
+        }
+        let request = codex(ago, json!({"type":"user_message","message":request}));
+        let mut rows = vec![started(ago), request, end];
+        for at in [0, 2] {
+            rows[at]["payload"]["turn_id"] = json!(n.to_string());
+        }
+        rows
+    };
+    let agy_turn = |n: u32, request: &str, done: bool| {
+        let at = NOW_MS / 1000 - 100 + u64::from(n) * 2;
+        let end = if done {
+            let answer = step(n * 2 + 1, at + 1, "PLANNER_RESPONSE", "MODEL");
+            with(answer, "content", json!("Done."))
+        } else {
+            agy_failed(n * 2 + 1, at + 1, "UNAVAILABLE (code 503)")
+        };
+        let row = step(n * 2, at, "USER_INPUT", "USER_EXPLICIT");
+        vec![with(row, "content", json!(request)), end]
+    };
+
+    let build = "Build it.";
+    let news = "Vapor: Pull request example/repo#7 merged.";
+    let retried = [vec![(build, false)], vec![(CONTINUE_PROMPT, false); 9]].concat();
+    for (turns, open) in [
+        (vec![(build, false), (news, true)], Some(build)),
+        (vec![(build, false), (CONTINUE_PROMPT, true)], Some(build)),
+        // It had only answered that it waits for its agents.
+        (vec![(build, true), (CONTINUE_PROMPT, true)], Some(build)),
+        ([&retried[..], &[(news, true)]].concat(), Some(build)),
+        // Nothing was left of it, or the person went on to something else.
+        (vec![(build, true), (news, true)], None),
+        (vec![(build, false), ("Write the docs.", true)], None),
+    ] {
+        let text = |turn: &dyn Fn(u32, &str, bool) -> Vec<Value>| {
+            let rows = (0..).zip(&turns);
+            lines(
+                &(rows.flat_map(|(n, (request, done))| turn(n, request, *done)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let steps = text(&agy_turn);
+        for (client, turn) in [
+            ("claude", claude_completed_turn(&text(&claude_turn))),
+            ("codex", codex_completed_turn(&text(&codex_turn))),
+            ("agy", antigravity_completed_turn(&steps, None)),
+            (
+                "agy with both files",
+                antigravity_completed_turn(&steps, Some(&steps)),
+            ),
+        ] {
+            let turn = turn.expect(client);
+            let newest = turns.last().map(|(request, _)| *request);
+            assert_eq!(turn.user_prompt.as_deref(), newest, "{client}");
+            let first = turn.earlier_requests.first().map(String::as_str);
+            assert_eq!(first, open, "{client}: {turns:?}");
+        }
+    }
+}
+
+#[test]
+fn work_shows_behind_a_row_that_says_nothing() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+    let prompt = "Read the handoff.";
+    let now = NOW_MS / 1000;
+    let said = |row: Value, text: &str| with(row, "content", json!(text));
+    for (provider, handoff, work, refusal, nothing) in [
+        (
+            Claude,
+            claude(
+                7_000,
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+            ),
+            claude(
+                8_000,
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
+            ),
+            usage_limit(),
+            claude(
+                4_000,
+                json!({"type":"user","isMeta":true,"message":{"role":"user","content":"A note."}}),
+            ),
+        ),
+        (
+            Codex,
+            codex(7_000, json!({"type":"user_message","message":prompt})),
+            codex(8_000, json!({"type":"exec_command_end"})),
+            failed(5_000, json!("usage_limit_exceeded")),
+            codex(4_000, json!({"type":"thread_name_updated"})),
+        ),
+        (
+            Antigravity,
+            said(step(2, now - 7, "USER_INPUT", "USER_EXPLICIT"), prompt),
+            said(step(1, now - 8, "GENERIC", "MODEL"), "Edited parser.rs"),
+            agy_failed(3, now - 5, "Individual quota reached."),
+            said(step(4, now - 4, "EPHEMERAL_MESSAGE", "SYSTEM"), "A note."),
+        ),
+    ] {
+        let read = |rows: &[&Value]| {
+            let rows: Vec<Value> = rows.iter().map(|row| (*row).clone()).collect();
+            handoff_progress(provider, &lines(&rows), prompt, NOW_MS - 10_000)
+        };
+        // The handoff itself can be too far back to be read.
+        assert_eq!(read(&[&work, &refusal, &nothing]), Advanced, "{provider:?}");
+        assert_eq!(read(&[&refusal, &nothing]), Unknown, "{provider:?}");
+        // What was done before the handoff says nothing about it.
+        assert_eq!(read(&[&work, &handoff, &refusal]), PromptOnly);
+        assert_eq!(read(&[&work, &handoff, &refusal, &nothing]), Unknown);
     }
 }
 
@@ -1324,7 +1901,6 @@ fn claude_recent(rows: &[Value]) -> Option<u32> {
     transient(claude_turn_failure(&lines(rows)))
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
     let dir = temp_dir("question");
@@ -1335,32 +1911,28 @@ fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
             {"type":"tool_use","name":"AskUserQuestion","id":"open"}
         ]}}),
     );
-    let result = claude(
-        1300,
-        json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"other","content":"x".repeat(DEFAULT_TAIL_BYTES)},
-            {"type":"text","text":"Extra tool context"}
-        ]}}),
-    );
     let failure = api_error(1000, "server_error", Value::Null, json!(503));
-    fs::write(&path, lines(&[prompt(1800), ask, result, failure])).unwrap();
-    let short = read_tail(&path, DEFAULT_TAIL_BYTES).unwrap();
-    assert!(claude_session_failure(&short, SESSION).is_some());
-    let seen =
-        crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
-    assert!(claude_session_failure(seen.for_automation().unwrap(), SESSION).is_none());
-    let wider = fs::read_to_string(&path)
-        .unwrap()
-        .replace(&"x".repeat(DEFAULT_TAIL_BYTES), &"x".repeat(2_100_000));
-    fs::write(&path, wider).unwrap();
-    let clipped =
-        crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
-    assert!(claude_session_failure(clipped.records(), SESSION).is_some());
-    assert!(clipped.for_automation().is_none());
+    for size in [DEFAULT_TAIL_BYTES, 2_100_000] {
+        let result = claude(
+            1300,
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"other","content":"x".repeat(size)},
+                {"type":"text","text":"Extra tool context"}
+            ]}}),
+        );
+        let rows = [prompt(1800), ask.clone(), result, failure.clone()];
+        fs::write(&path, lines(&rows)).unwrap();
+        let short = read_tail(&path, DEFAULT_TAIL_BYTES).unwrap();
+        assert!(claude_session_failure(&short, SESSION).is_some());
+        // The first look at a long file only starts the read. This one waits for its end.
+        let provider = vapor_proto::ProviderKind::Claude;
+        assert!(crate::completed_turn::read_completed_turn(provider, &path).is_none());
+        let seen = crate::completed_turn::read_turn_tail(provider, &path).unwrap();
+        assert!(claude_session_failure(seen.for_automation().unwrap(), SESSION).is_none());
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
-// spec[verify session.rotation.at-limit]
 #[test]
 fn transient_failure_does_not_answer_an_open_claude_form() {
     let failure = api_error(1000, "server_error", Value::Null, json!(503));
@@ -1370,6 +1942,139 @@ fn transient_failure_does_not_answer_an_open_claude_form() {
     );
     assert!(claude_turn_failure(&lines(&[ask.clone(), failure.clone()])).is_none());
     assert!(claude_turn_failure(&lines(&[ask, prompt(1200), failure])).is_some());
+}
+
+#[test]
+fn a_claude_hold_is_neither_a_sign_in_nor_a_quota_reset() {
+    let error = api_error(5_000, "authentication_failed", Value::Null, json!(401));
+    let row = worded(
+        error.clone(),
+        &format!("{CLAUDE_ACCOUNT_HELD} (Reference: TS-example)"),
+    );
+    for refusal in [
+        row.clone(),
+        worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            "Your account is on hold and can't use Claude Code.",
+        ),
+    ] {
+        let text = lines(&[refusal]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, CLAUDE_ACCOUNT_HELD);
+        assert_ne!(
+            failure.id,
+            claude_session_failure(&lines(std::slice::from_ref(&error)), SESSION)
+                .unwrap()
+                .id
+        );
+        assert_eq!(claude_session_failure(&text, "other"), None);
+        assert_eq!(claude_session_failure(text.trim_end(), SESSION), None);
+        assert!(matches!(
+            ContinuationPolicy::default().decide(&failure, 0, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+    }
+    let mut tool = worded(
+        api_error(5_000, "unknown", Value::Null, json!(403)),
+        CLAUDE_ACCOUNT_HELD,
+    );
+    tool["message"]["content"][0]["type"] = json!("tool_result");
+    for rows in [
+        vec![with(row.clone(), "isApiErrorMessage", json!(false))],
+        vec![tool],
+        vec![row, prompt(1_000)],
+        vec![worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            "Forbidden",
+        )],
+    ] {
+        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+    }
+}
+
+/// The kind and the words are those of Claude Code 2.1.357, for a person's own plan and for a
+/// seat in an organization.
+#[test]
+fn a_claude_login_without_access_leaves_the_turn_to_another_login() {
+    for words in [
+        "Claude Code can't use your Claude subscription, usually because your plan has ended or \
+         a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just \
+         paid, try again shortly)",
+        "Claude Code can't use your Claude subscription, usually because your organization's \
+         payment is past due, its plan has ended, or you don't have a seat that includes Claude \
+         Code · Ask an owner of your organization to check the plan at \
+         https://claude.ai/admin-settings/billing and your seat at \
+         https://claude.ai/admin-settings/members",
+    ] {
+        let row = worded(
+            api_error(5_000, "oauth_org_not_allowed", Value::Null, json!(403)),
+            words,
+        );
+        let text = lines(&[prompt(20_000), row.clone()]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert!(failure.kind.can_move());
+        assert_eq!(failure.summary, CLAUDE_NO_ACCESS);
+        assert!(provider_hold(
+            vapor_proto::ProviderKind::Claude,
+            &failure.summary
+        ));
+        // Only the row of a failed request says so, and an answer after it ends it.
+        for rows in [
+            vec![with(row.clone(), "isApiErrorMessage", json!(false))],
+            vec![row, prompt(1_000)],
+        ] {
+            assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+        }
+    }
+}
+
+#[test]
+fn a_lost_claude_sign_in_belongs_only_to_the_failed_turn() {
+    let lost = api_error(5_000, "authentication_failed", Value::Null, json!(401));
+    for row in [
+        worded(lost.clone(), "Login expired · Please run /login"),
+        worded(lost.clone(), "limit reached · resets 6pm"),
+        with(lost.clone(), "apiErrorStatus", Value::Null),
+    ] {
+        let text = lines(&[prompt(20_000), row]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::SignInExpired);
+        assert_eq!(failure.summary, CLAUDE_SIGN_IN_EXPIRED);
+        let limit = api_error(
+            5_000,
+            "rate_limit",
+            json!("usage_limit_reached"),
+            json!(429),
+        );
+        assert_ne!(
+            failure.id,
+            claude_session_failure(&lines(&[limit]), SESSION)
+                .unwrap()
+                .id
+        );
+        assert_eq!(claude_session_failure(&text, "other"), None);
+        assert_eq!(claude_session_failure(text.trim_end(), SESSION), None);
+        assert_eq!(
+            ContinuationPolicy::default().decide(&failure, 0, &[], None, NOW_MS),
+            LeaveToPerson(SIGN_IN_EXPIRED)
+        );
+    }
+    for rows in [
+        vec![lost.clone(), prompt(1_000)],
+        vec![with(lost.clone(), "isSidechain", json!(true))],
+        vec![with(lost, "isApiErrorMessage", json!(false))],
+        vec![worded(
+            api_error(5_000, "unknown", Value::Null, json!(401)),
+            "Login expired · Please run /login",
+        )],
+    ] {
+        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+    }
 }
 
 #[test]
@@ -1412,8 +2117,7 @@ fn claude_failures_that_asking_again_can_get_past() {
             json!("model_requires_usage_credits"),
             json!(429),
         ),
-        ("authentication_failed", Value::Null, json!(401)),
-        ("authentication_failed", Value::Null, Value::Null),
+        ("authentication_failed", Value::Null, json!(403)),
         ("invalid_request", Value::Null, json!(400)),
         ("invalid_request", Value::Null, json!(413)),
         ("invalid_request", json!("network_edge_blocked"), json!(403)),
@@ -1509,6 +2213,38 @@ fn a_claude_limit_or_a_coded_failure_is_never_transient() {
             worded(hold(), "You've hit your limit \u{b7} resets 6pm"),
             limit,
         ),
+        (
+            "a monthly limit without a reset time",
+            worded(
+                hold(),
+                "You've hit your org's monthly spend limit \u{b7} contact your admin to increase it",
+            ),
+            limit,
+        ),
+        (
+            "used-up credits",
+            worded(
+                hold(),
+                "You\u{2019}re out of usage credits \u{b7} /usage-credits to buy more",
+            ),
+            limit,
+        ),
+        (
+            "an organization's used-up credits",
+            worded(
+                api_error(5_000, "billing_error", Value::Null, json!(403)),
+                "Your organization is out of usage credits. Contact your admin to add more.",
+            ),
+            limit,
+        ),
+        (
+            "an API key's balance",
+            worded(
+                api_error(5_000, "billing_error", Value::Null, json!(400)),
+                "Credit balance is too low",
+            ),
+            None,
+        ),
         ("the usage limit as recorded", usage_limit(), limit),
         (
             "the usage limit's kind alone",
@@ -1549,15 +2285,6 @@ fn a_claude_limit_or_a_coded_failure_is_never_transient() {
                 ),
                 "apiErrorCode",
                 json!("internal_policy_refused"),
-            ),
-            None,
-        ),
-        // Limit words on a failure of another kind do not make it a usage limit.
-        (
-            "limit words on a sign-in failure",
-            worded(
-                api_error(5_000, "authentication_failed", Value::Null, json!(401)),
-                "limit reached \u{b7} resets 6pm",
             ),
             None,
         ),
@@ -1702,7 +2429,7 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
         json!({"type":"user","sessionId":"6e2f3f43-1f8e-4e47-8f3c-4b6f9df29b11",
                "timestamp":stamp(NOW_MS - 2_000)}),
         // A later failure that asking again can't get past.
-        api_error(1_000, "authentication_failed", Value::Null, json!(401)),
+        api_error(1_000, "invalid_request", Value::Null, json!(400)),
     ] {
         let rows = [prompt(20_000), failure.clone(), next.clone()];
         assert_eq!(claude_turn_failure(&lines(&rows)), None, "{next}");
@@ -1732,14 +2459,55 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
     assert_eq!(claude_turn_failure(&unfinished), None);
     let whole = lines(&quiet);
     assert_eq!(claude_turn_failure(whole.trim_end()), None);
-    // A blank or unreadable line ends the reading.
-    assert_eq!(claude_turn_failure(&format!("{whole}\n")), None);
+    // An unreadable line may have answered it, and a blank one can't.
     assert_eq!(claude_turn_failure(&format!("{whole}not json\n")), None);
+    let blank = claude_turn_failure(&format!("{whole}\n"));
+    assert_eq!(blank.unwrap().id, reported.id);
     assert_eq!(claude_turn_failure(""), None);
     assert_eq!(claude_turn_failure("\n"), None);
     // A tail that begins after the turn's first message still holds the failure.
     let cut = format!("d\":true}}\n{}", lines(&quiet[1..]));
     assert_eq!(claude_turn_failure(&cut).unwrap().id, reported.id);
+}
+
+/// While a limit stands, the client writes rows of its own: the notice of its wait, results
+/// of background work that it holds in its queue, and the entry of its limit menu. None of
+/// them says that the login has room again.
+#[test]
+fn a_claude_usage_limit_stands_while_only_the_client_writes() {
+    for (what, after) in [
+        (
+            "the notice of the client's own wait",
+            vec![claude(
+                4_900,
+                json!({"type":"system","subtype":"informational","content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
+            )],
+        ),
+        (
+            "a background result held in the queue",
+            vec![
+                turn_note(4_000, "turn_duration"),
+                claude(
+                    3_000,
+                    json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
+                ),
+            ],
+        ),
+        (
+            "the entry of the limit menu",
+            vec![claude(
+                3_000,
+                json!({"type":"system","subtype":"local_command","content":"<command-name>/rate-limit-options</command-name>"}),
+            )],
+        ),
+    ] {
+        let rows = [vec![prompt(20_000), usage_limit()], after].concat();
+        assert_eq!(
+            kind(claude_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{what}"
+        );
+    }
 }
 
 #[test]
@@ -1820,26 +2588,36 @@ fn an_antigravity_writer_can_reopen_only_for_older_work() {
 }
 
 #[test]
-fn a_late_antigravity_step_must_finish_before_the_notice_at_its_recorded_precision() {
-    let step = with(
+fn a_late_antigravity_step_from_the_second_of_the_notice_came_before_it() {
+    let edit = with(
         step(8, NOW_MS / 1000, "GENERIC", "MODEL"),
         "content",
         json!("Edited parser.rs"),
     );
-    let current =
-        |row: Value, offset| antigravity_limit_still_current(&lines(&[row]), NOW_MS + offset);
-    assert!(!current(step.clone(), 250));
-    assert!(current(step.clone(), 1000));
-    assert!(!current(
-        with(step.clone(), "status", json!("RUNNING")),
-        1000
-    ));
-    assert!(!current(with(step.clone(), "error", json!("failed")), 1000));
-    for (fraction, end) in [("2", 300), ("24", 250), ("249", 250), ("249999", 250)] {
+    // The refusal leaves the answer that it cut off, and a step of its own.
+    let mut cut_off = step(9, NOW_MS / 1000 + 1, "PLANNER_RESPONSE", "MODEL");
+    cut_off["status"] = json!("ERROR");
+    cut_off["error"] = json!("Individual quota reached");
+    let refusal = agy_failed(10, NOW_MS / 1000 + 1, "Individual quota reached");
+    let current = |rows: &[&Value], at| {
+        let rows: Vec<Value> = rows.iter().map(|row| (*row).clone()).collect();
+        antigravity_limit_still_current(&lines(&rows), at)
+    };
+    for last in [
+        edit.clone(),
+        // A task that goes on beside the agent, and a tool that failed.
+        with(edit.clone(), "status", json!("RUNNING")),
+        with(edit.clone(), "error", json!("failed")),
+    ] {
+        assert!(!current(&[&last], NOW_MS - 1), "{last}");
+        assert!(current(&[&last], NOW_MS + 250), "{last}");
+        assert!(current(&[&last, &cut_off, &refusal], NOW_MS + 250));
+    }
+    for (fraction, start) in [("2", 200), ("24", 240), ("249", 249), ("249999", 249)] {
         let timestamp = format!("2027-01-15T12:00:00.{fraction}Z");
-        let precise = with(step.clone(), "created_at", json!(timestamp));
-        assert!(!current(precise.clone(), end - 1));
-        assert!(current(precise, end));
+        let precise = with(edit.clone(), "created_at", json!(timestamp));
+        assert!(!current(&[&precise], NOW_MS + start - 1), "{precise}");
+        assert!(current(&[&precise], NOW_MS + start), "{precise}");
     }
 }
 
@@ -1878,6 +2656,24 @@ fn antigravity_progress_requires_a_dated_step_from_the_client_or_model() {
 }
 
 #[test]
+fn what_antigravity_did_in_the_second_of_its_start_came_after_it() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    let request = step(0, T, "USER_INPUT", "USER_EXPLICIT");
+    let request = with(request, "content", json!("Handoff."));
+    let tool = with(step(1, T, "GENERIC", "MODEL"), "content", json!("Edited."));
+    let rows = [request, tool];
+    let progress = |rows: &[Value], start| {
+        let antigravity = vapor_proto::ProviderKind::Antigravity;
+        handoff_progress(antigravity, &lines(rows), "Handoff.", start)
+    };
+    for start in [T * 1000, T * 1000 + 999] {
+        assert_eq!(progress(&rows[..1], start), PromptOnly);
+        assert_eq!(progress(&rows, start), Advanced);
+    }
+    assert_eq!(progress(&rows, (T + 1) * 1000), Unknown);
+}
+
+#[test]
 fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
     let exhausted = "Model error: RESOURCE_EXHAUSTED (code 429): quota exceeded";
     let a = agy_failed(4, T + 100, exhausted);
@@ -1903,6 +2699,11 @@ fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
         "Antigravity usage limit",
         "Your quota has been exhausted",
         "Your quota will reset in 2 hours",
+        "Third-party quota reached. Please switch to Gemini models or upgrade your subscription.",
+        "You've reached your Google AI Plus quota limit.",
+        "Your AI credits balance is too low to continue.",
+        "Your organization's prepaid balance is insufficient.",
+        "your organization's AI spending limit was reached; ask your admin to raise it",
     ] {
         assert_eq!(
             kind(reported(&[agy_failed(1, T + 50, words)])),
@@ -1914,6 +2715,117 @@ fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
         ContinuationPolicy::default().decide(&repeat, 0, &[], None, (T + 600) * 1000),
         ContinuationDecision::LeaveToPerson(USAGE_LIMIT)
     );
+}
+
+#[test]
+fn only_an_explicit_antigravity_block_carries_an_appeal() {
+    const LINK: &str = "https://forms.gle/ExampleAppeal";
+    let details = json!({"error":{"code":403,"status":"PERMISSION_DENIED",
+        "details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":LINK}}]}});
+    let prefix = "Service error: PERMISSION_DENIED (code 403): ";
+    let direct = agy_failed(
+        1,
+        T,
+        &format!("{prefix}{AGY_BLOCKED} Submit an appeal: {LINK}"),
+    );
+    let notice = format!("{AGY_BLOCKED} {LINK}");
+    for row in [
+        direct.clone(),
+        agy_failed(1, T, &format!("{prefix}{details}")),
+        with(
+            agy_failed(1, T, "TOS_VIOLATION_CONTACT_SUPPORT"),
+            "appeal_url",
+            json!(LINK),
+        ),
+        with(agy_failed(1, T, ""), "error", details["error"].clone()),
+    ] {
+        let failure = reported(&[row, step(2, T, "CHECKPOINT", "SYSTEM")]).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, notice);
+        assert!(provider_hold(
+            vapor_proto::ProviderKind::Antigravity,
+            &failure.summary
+        ));
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "Quota exceeded")]).unwrap().id
+        );
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "UNAUTHENTICATED (code 401)")])
+                .unwrap()
+                .id
+        );
+    }
+    let form = "https://docs.google.com/forms/d/e/ExamplePublicAppealFormIdentifier/viewform";
+    let row = with(agy_failed(1, T, "TOS_VIOLATION"), "appealUrl", json!(form));
+    let failure = reported(&[row]).unwrap();
+    well_formed(&failure);
+    assert_eq!(failure.summary, format!("Submit an appeal {form}"));
+    assert!(provider_hold(
+        vapor_proto::ProviderKind::Antigravity,
+        &failure.summary
+    ));
+    for link in [
+        "https://forms.gle.example.test/fake",
+        "https://forms.gle/id?private=1",
+        "http://forms.gle/id",
+    ] {
+        let error = with(
+            agy_failed(1, T, "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"),
+            "appeal_url",
+            json!(link),
+        );
+        assert_eq!(reported(&[error]).unwrap().summary, AGY_BLOCKED);
+        assert!(!provider_hold(
+            vapor_proto::ProviderKind::Antigravity,
+            &format!("{AGY_BLOCKED} {link}")
+        ));
+    }
+    for later in [
+        with(direct.clone(), "status", json!("RUNNING")),
+        with(direct.clone(), "source", json!("MODEL")),
+        with(direct.clone(), "type", json!("TOOL_RESULT")),
+        agy_failed(2, T, &format!("The tool reported: {AGY_BLOCKED}")),
+        agy_failed(2, T, &format!("{prefix}Update billing. {LINK}")),
+        agy_failed(2, T, &format!("{prefix}Verify your account to continue.")),
+        step(2, T, "USER_INPUT", "USER_EXPLICIT"),
+    ] {
+        assert_eq!(reported(&[direct.clone(), later]), None);
+    }
+}
+
+#[test]
+fn only_a_finished_antigravity_service_error_can_expire_the_sign_in() {
+    let expired = "authentication expired; please sign in again";
+    for words in [
+        expired,
+        "saved credentials are expired or revoked",
+        "stored CLI credentials are expired or revoked; run `agy login` to sign in again",
+        "Service error: UNAUTHENTICATED (code 401): authentication expired",
+    ] {
+        let failure =
+            reported(&[agy_failed(1, T, words), step(2, T, "CHECKPOINT", "SYSTEM")]).unwrap();
+        assert_eq!(failure.kind, FailureKind::SignInExpired);
+        assert_eq!(failure.summary, ANTIGRAVITY_SIGN_IN_EXPIRED);
+        assert_ne!(
+            failure.id,
+            reported(&[agy_failed(1, T, "Quota exceeded")]).unwrap().id
+        );
+    }
+    let row = agy_failed(1, T, expired);
+    for other in [
+        with(row.clone(), "status", json!("RUNNING")),
+        with(row.clone(), "source", json!("MODEL")),
+        with(row.clone(), "type", json!("TOOL_RESULT")),
+        agy_failed(2, T, &format!("The tool reported: {expired}")),
+        agy_failed(2, T, "HTTP 401"),
+        step(2, T, "USER_INPUT", "USER_EXPLICIT"),
+    ] {
+        assert_eq!(reported(&[row.clone(), other]), None);
+    }
+    assert_eq!(antigravity_turn_failure(&format!("{row}\n{{")), None);
 }
 
 #[test]
@@ -2003,19 +2915,6 @@ fn antigravity_transient_failures_are_counted_and_ordinary_failures_wait() {
     let failure = reported(&[untimed]).unwrap();
     assert_eq!(failure.at_ms, 0);
     well_formed(&failure);
-}
-
-#[test]
-fn antigravity_causes_match_the_adapters_patterns() {
-    let mut here: Vec<&str> = AGY_TRANSIENT_CAUSES
-        .iter()
-        .map(|(words, _)| *words)
-        .collect();
-    here.push(AGY_STREAM_INTERRUPTED);
-    here.sort_unstable();
-    let mut there = crate::antigravity::TRANSIENT_ERROR_PATTERNS.to_vec();
-    there.sort_unstable();
-    assert_eq!(here, there);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2538,7 +3437,7 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
     };
     well_formed(&failure);
     let decision = ContinuationPolicy::default().decide(&failure, 0, &[], None, now_ms);
-    if failure.kind == FailureKind::UsageLimit {
+    if failure.kind != FailureKind::Transient {
         assert!(matches!(decision, LeaveToPerson(_)));
     }
 }
@@ -2546,7 +3445,6 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn only_an_ordered_suffix_of_prior_command_exits_preserves_a_refusal(
         times in prop::collection::vec((1_950u64..4_000, 10u64..2_100), 1..6),
@@ -2622,7 +3520,7 @@ proptest! {
         };
         let mut next = step(5, T + 10, "USER_INPUT", "USER_EXPLICIT");
         next["content"] = json!(typed);
-        let updated = format!("{agy_text}\n{next}\n");
+        let updated = format!("{agy_text}\n{}", lines(std::slice::from_ref(&next)));
         prop_assert_eq!(antigravity_turn_failure(&updated), None);
         let progress = |tail: &str| {
             handoff_progress(vapor_proto::ProviderKind::Antigravity, tail, typed.trim(), T * 1000)
@@ -2630,8 +3528,10 @@ proptest! {
         if !typed.trim().is_empty() {
             prop_assert_eq!(progress(&updated), HandoffProgress::PromptOnly);
         }
+        // A handoff is never so long that the client shortens it.
+        next["content"] = json!(format!("{typed}\n<truncated 9 bytes>\n"));
         next["truncated_fields"] = json!(["content"]);
-        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Unknown);
+        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Advanced);
     }
 
     #[test]
@@ -2720,4 +3620,72 @@ fn around() -> impl Strategy<Value = u64> {
 /// A time within the eight hours after the fixture failure.
 fn after() -> impl Strategy<Value = u64> {
     (0u64..8 * 3_600_000).prop_map(|ms| NOW_MS + ms)
+}
+
+#[test]
+fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
+    use vapor_proto::ProviderKind::*;
+    let said = |at| {
+        json!({"type":"assistant", "timestamp":stamp(at),
+        "message":{"content":[{"type":"text","text":"ok"}]}})
+    };
+    let mut failure = said(NOW_MS);
+    failure["isApiErrorMessage"] = json!(true);
+    let mut helper = said(NOW_MS);
+    helper["isSidechain"] = json!(true);
+    let before = lines(&[said(NOW_MS - 1), failure, helper]);
+    assert_eq!(first_answer_ms(Claude, &before, NOW_MS), None);
+    let after = before + &lines(&[said(NOW_MS + 1), said(NOW_MS + 2)]);
+    assert_eq!(first_answer_ms(Claude, &after, NOW_MS), Some(NOW_MS + 1));
+    let prompt = codex(0, json!({"type":"user_message","message":"go"}));
+    let answer = codex(0, json!({"type":"agent_message","message":"ok"}));
+    assert_eq!(first_answer_ms(Codex, &lines(&[prompt]), NOW_MS), None);
+    assert_eq!(
+        first_answer_ms(Codex, &lines(&[answer]), NOW_MS),
+        Some(NOW_MS)
+    );
+    let response = json!({"created_at":stamp(NOW_MS), "source":"MODEL", "type":"PLANNER_RESPONSE","status":"DONE","content":"ok"});
+    assert_eq!(
+        first_answer_ms(Antigravity, &lines(&[response]), NOW_MS),
+        Some(NOW_MS)
+    );
+}
+
+/// Many a turn calls tools for an hour before its first words.
+#[test]
+fn a_tool_call_answers_but_a_late_result_of_the_cut_turn_does_not() {
+    use vapor_proto::ProviderKind::*;
+    let (late, called) = (stamp(NOW_MS), stamp(NOW_MS + 1));
+    let item = |at: &str, kind: &str| json!({"type":"response_item", "timestamp":at, "payload":{"type":kind, "call_id":"c1"}});
+    for (provider, result, call) in [
+        (
+            Claude,
+            json!({"type":"user", "timestamp":late,
+                "message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+            json!({"type":"assistant", "timestamp":called,
+                "message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]}}),
+        ),
+        (
+            Codex,
+            item(&late, "function_call_output"),
+            item(&called, "function_call"),
+        ),
+        (
+            Codex,
+            item(&late, "custom_tool_call_output"),
+            item(&called, "custom_tool_call"),
+        ),
+        (
+            Antigravity,
+            json!({"created_at":late, "source":"MODEL", "type":"GENERIC", "status":"DONE",
+                "content":"ok"}),
+            json!({"created_at":called, "source":"MODEL", "type":"PLANNER_RESPONSE",
+                "status":"DONE", "tool_calls":[{"name":"edit"}]}),
+        ),
+    ] {
+        let before = lines(&[result]);
+        assert_eq!(first_answer_ms(provider, &before, NOW_MS), None);
+        let after = before + &lines(&[call]);
+        assert_eq!(first_answer_ms(provider, &after, NOW_MS), Some(NOW_MS + 1));
+    }
 }

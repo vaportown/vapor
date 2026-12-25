@@ -1,30 +1,31 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Host-only receipts. The body lives in the queue only until withdrawal or the
-//! irreversible claim. No prompt enters task metadata, sync, or a receipt.
+//! What a person sends to a session, until its wrapper has typed it. The text is here only
+//! until then. A receipt never has it.
 
-use crate::{SqliteConn, VaporStore, forum_quotes::TextCheck, selection_effects::Refusal};
+use crate::{SqliteConn, VaporStore, normalize_device_hex16};
 use sha2::{Digest, Sha256};
 use vapor_proto::{
     selection_effects::{SelectionBinding, WrapperObservation, request_id},
     session_input::*,
 };
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Refusal {
+    Unavailable,
+    Conflict,
+    Storage,
+}
+
+impl From<String> for Refusal {
+    fn from(_: String) -> Self {
+        Self::Storage
+    }
+}
+
 type Result<T> = std::result::Result<T, Refusal>;
 const MAX_QUEUED: u64 = 8;
-
-pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
-    conn.exec_batch(
-        "CREATE TABLE IF NOT EXISTS _vapor_session_input(
-        host TEXT NOT NULL, request TEXT NOT NULL, subject TEXT NOT NULL,
-        target TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL,
-        phase TEXT NOT NULL, body TEXT, UNIQUE(host,request),
-        CHECK ((phase='queued')=(body IS NOT NULL)));
-        CREATE INDEX IF NOT EXISTS input_waiting ON _vapor_session_input(subject)
-        WHERE phase='queued';",
-    )
-}
 
 fn encoded(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| Refusal::Storage)
@@ -72,34 +73,41 @@ fn refuse_replaced(tx: &SqliteConn, subject: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
-// spec[ref session.commands.durable+2]
 impl VaporStore {
+    /// What a refusal has written, such as a receipt, is kept. An error of the database takes
+    /// everything back. A daemon whose database file was replaced takes nothing, because the
+    /// new file doesn't know what this one has typed already.
+    fn input_tx<T>(&self, host: &str, work: impl FnOnce(&SqliteConn) -> Result<T>) -> Result<T> {
+        let db = self.lock();
+        if normalize_device_hex16(host) != db.clock.device_hex16() {
+            return Err(Refusal::Unavailable);
+        }
+        db.conn.with_tx(|tx| {
+            if !tx.file_current()? {
+                return Ok(Err(Refusal::Unavailable));
+            }
+            match work(tx) {
+                Err(Refusal::Storage) => Err("the database refused a session's input".to_owned()),
+                result => Ok(result),
+            }
+        })?
+    }
+
     /// Retire undeliverable turns when a replacement first registers, even
     /// when it is busy or no one sends it another message.
     pub fn register_input_target(&self, target: &Target, now: u64) -> Result<()> {
-        self.selection_tx(target.subject.host_id.as_str(), |tx, _| {
+        self.input_tx(target.subject.host_id.as_str(), |tx| {
             expire(tx, now)?;
             refuse_replaced(tx, &encoded(&target.subject)?, &encoded(target)?)
         })
     }
 
     pub fn queue_input(&self, send: &SendInput, now: u64) -> Result<Receipt> {
-        self.queue_input_with_predecessors(send, now)
-            .map(|(receipt, _)| receipt)
-    }
-
-    /// Return earlier pending IDs only on a fresh enqueue. The active
-    /// wrapper can retain consent for this bounded queue without keeping
-    /// any prompt text or changing consent when a caller replays a send.
-    pub fn queue_input_with_predecessors(
-        &self,
-        send: &SendInput,
-        now: u64,
-    ) -> Result<(Receipt, Option<Vec<String>>)> {
         if send.timing == Timing::Steer || send.steer_turn.is_some() {
             return Err(Refusal::Unavailable);
         }
-        self.record_input(send, now, false, None)
+        self.record_input(send, now, false)
+            .map(|(receipt, _)| receipt)
     }
 
     /// Reserve exactly one delivery attempt. Only the digest and receipt
@@ -113,39 +121,16 @@ impl VaporStore {
         if send.timing != Timing::Steer || !send.steer_turn.as_deref().is_some_and(request_id) {
             return Err(Refusal::Unavailable);
         }
-        self.record_input(send, now, allowed, None)
-            .map(|(receipt, fresh)| (receipt, fresh.is_some()))
+        self.record_input(send, now, allowed)
     }
 
-    /// A phone's queued text stays in the enrolled wrapper's grant, never in
-    /// the database. Older or local-only readers reject the empty placeholder.
-    /// Binding the digest to this grant prevents a known local ID from becoming
-    /// a phone receipt (or the reverse).
-    pub fn reserve_paired_input(
-        &self,
-        send: &SendInput,
-        grant: &str,
-        now: u64,
-        allow_steer: bool,
-    ) -> Result<(Receipt, Option<Vec<String>>)> {
-        if !vapor_proto::session_views::opaque_id(grant, "i-")
-            || match send.timing {
-                Timing::Steer => !send.steer_turn.as_deref().is_some_and(request_id),
-                _ => send.steer_turn.is_some(),
-            }
-        {
-            return Err(Refusal::Unavailable);
-        }
-        self.record_input(send, now, allow_steer, Some(grant))
-    }
-
+    /// Returns the receipt, and whether this call took a correction for delivery.
     fn record_input(
         &self,
         send: &SendInput,
         now: u64,
         allow_steer: bool,
-        grant: Option<&str>,
-    ) -> Result<(Receipt, Option<Vec<String>>)> {
+    ) -> Result<(Receipt, bool)> {
         let subject = &send.target.subject;
         let host = subject.host_id.as_str();
         let id = send.request_id.as_str();
@@ -158,18 +143,14 @@ impl VaporStore {
         {
             return Err(Refusal::Unavailable);
         }
-        let (body, material) = match grant {
-            Some(grant) => ("", encoded(&("paired-session-input-v1", grant, send))?),
-            None => (send.text.as_str(), encoded(send)?),
-        };
-        let digest = format!("{:x}", Sha256::digest(material));
-        self.selection_tx(host, |tx, _| {
+        let digest = format!("{:x}", Sha256::digest(encoded(send)?));
+        self.input_tx(host, |tx| {
             expire(tx, now)?;
             let rows = tx.query_cached(
                 "SELECT digest,phase FROM _vapor_session_input WHERE host=?1 AND request=?2",
                 &[host.into(), id.into()],
             )?;
-            let mut previous = None;
+            let mut taken = false;
             let phase = if let Some(row) = rows.first() {
                 if row.get_string(0) != digest {
                     return Err(Refusal::Conflict);
@@ -183,7 +164,7 @@ impl VaporStore {
                     &[host.into(), id.into(), encoded(subject)?.as_str().into(), encoded(&send.target)?.as_str().into(),
                       digest.as_str().into(), now.into(), phase.into()],
                 )?;
-                previous = allow_steer.then(Vec::new);
+                taken = allow_steer;
                 phase_of(phase)?
             } else {
                 let key = encoded(subject)?;
@@ -203,18 +184,17 @@ impl VaporStore {
                 {
                     return Err(Refusal::Conflict);
                 }
-                previous = Some(waiting.iter().map(|row| row.get_string(0)).collect());
                 tx.execute_cached(
                     "INSERT INTO _vapor_session_input(host,request,subject,target,digest,expires,phase,body)
                     VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
                     &[
                         host.into(), id.into(), key.as_str().into(), target.as_str().into(),
-                        digest.as_str().into(), (now + ttl).into(), body.into(),
+                        digest.as_str().into(), (now + ttl).into(), send.text.as_str().into(),
                     ],
                 )?;
                 Phase::Queued
             };
-            Ok((Receipt { request_id: id.into(), phase }, previous))
+            Ok((Receipt { request_id: id.into(), phase }, taken))
         })
     }
 
@@ -222,7 +202,7 @@ impl VaporStore {
     /// and a committed claim keep their own outcome.
     pub fn refuse_interrupted_reply(&self, target: &Target, id: &str, now: u64) -> Result<()> {
         let host = target.subject.host_id.as_str();
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             expire(tx, now)?;
             tx.execute_cached(
                 "UPDATE _vapor_session_input SET phase='refused',body=NULL
@@ -236,7 +216,7 @@ impl VaporStore {
     pub fn input_status(&self, key: &InputKey, now: u64, cancel: bool) -> Result<Receipt> {
         let host = key.subject.host_id.as_str();
         let id = key.request_id.as_str();
-        self.selection_tx(host,|tx,_|{
+        self.input_tx(host,|tx|{
             expire(tx,now)?;
             let rows=tx.query_cached("SELECT phase FROM _vapor_session_input WHERE host=?1 AND request=?2 AND subject=?3",
                 &[host.into(),id.into(),encoded(&key.subject)?.as_str().into()])?;
@@ -256,23 +236,9 @@ impl VaporStore {
         target: &Target,
         binding: &SelectionBinding,
         now: u64,
-        check: &TextCheck<'_>,
-    ) -> Result<Option<ClaimedInput>> {
-        self.claim_input_with_paired(target, binding, now, check, &|_| None)
-    }
-
-    /// The wrapper must reauthorize each private draft directly before this
-    /// handoff. A lost or revoked grant cannot be reconstructed from a receipt.
-    pub fn claim_input_with_paired(
-        &self,
-        target: &Target,
-        binding: &SelectionBinding,
-        now: u64,
-        check: &TextCheck<'_>,
-        resolve: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Option<ClaimedInput>> {
         let host = target.subject.host_id.as_str();
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             expire(tx, now)?;
             let subject = encoded(&target.subject)?;
             refuse_replaced(tx, &subject, &encoded(target)?)?;
@@ -281,17 +247,12 @@ impl VaporStore {
                  WHERE subject=?1 AND phase='queued' ORDER BY rowid LIMIT ?2",
                 &[subject.as_str().into(), MAX_QUEUED.into()],
             )?;
-            // Reject inaccessible quotes without losing the next eligible turn.
+            // A turn that can't be delivered must not hold up the next one.
             for row in rows {
                 let id = row.get_string(0);
-                let mut text = row.get_string(1);
-                if text.is_empty() {
-                    text = resolve(&id).unwrap_or_default();
-                }
-                if !valid_text(&text)
-                    || !request_id(&id)
-                    || !check(&text)?
-                    || crate::scrub_text_secrets(&text).1 != 0
+                // A turn that an older Vapor queued for a phone has no text here.
+                let text = row.get_string(1);
+                if !valid_text(&text) || !request_id(&id) || crate::scrub_text_secrets(&text).1 != 0
                 {
                     finish(tx, host, &id, "refused")?;
                     continue;
@@ -312,7 +273,7 @@ impl VaporStore {
     pub fn settle_input(&self, target: &Target, done: &SettleInput) -> Result<Receipt> {
         let host = target.subject.host_id.as_str();
         let id = done.request_id.as_str();
-        self.selection_tx(host, |tx, _| {
+        self.input_tx(host, |tx| {
             let rows = tx.query_cached(
                 "SELECT phase FROM _vapor_session_input WHERE host=?1 AND request=?2 AND target=?3",
                 &[host.into(), id.into(), encoded(target)?.as_str().into()],
@@ -341,7 +302,8 @@ impl VaporStore {
 
 #[cfg(test)]
 mod tests {
-    use crate::{VaporStore, selection_effects::Refusal};
+    use super::Refusal;
+    use crate::VaporStore;
     use vapor_proto::{
         ProviderKind,
         selection_effects::{SelectionBinding, WrapperObservation},
@@ -377,7 +339,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.live.steer]
     #[test]
     fn steering_never_enters_the_queue_and_cannot_replay() {
         let db = VaporStore::open_in_memory("host").unwrap();
@@ -390,7 +351,7 @@ mod tests {
         assert_eq!(receipt.phase, Phase::OutcomeUnknown);
         assert_eq!(db.reserve_steer(&send, true, 11).unwrap(), (receipt, false));
         assert!(
-            db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
+            db.claim_input(&send.target, &receiver(), 12)
                 .unwrap()
                 .is_none()
         );
@@ -414,52 +375,20 @@ mod tests {
     }
 
     #[test]
-    fn a_private_placeholder_neither_discloses_the_draft_nor_grants_a_local_replay() {
-        let db = VaporStore::open_in_memory("host").unwrap();
-        let send = input();
-        let grant = format!("i-{}", "1".repeat(32));
-        let other = format!("i-{}", "2".repeat(32));
-        let (queued, first) = db.reserve_paired_input(&send, &grant, 10, false).unwrap();
-        assert_eq!(queued.phase, Phase::Queued);
-        assert!(first.is_some());
-        assert!(
-            db.reserve_paired_input(&send, &grant, 11, false)
-                .unwrap()
-                .1
-                .is_none()
-        );
-        assert!(db.reserve_paired_input(&send, &other, 11, false).is_err());
-        assert!(db.queue_input(&send, 11).is_err());
-        {
-            let guard = db.inner.lock().unwrap();
-            let rows = guard
-                .conn
-                .query("SELECT body FROM _vapor_session_input", &[])
-                .unwrap();
-            assert_eq!(rows[0].get_string(0), "");
-        }
-        assert!(
-            db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            db.input_status(
-                &InputKey {
-                    subject: send.target.subject,
-                    request_id: send.request_id
-                },
-                12,
-                false
-            )
-            .unwrap()
-            .phase,
-            Phase::Refused
-        );
+    fn a_daemon_whose_database_file_was_replaced_takes_no_input() {
+        let dir = crate::TestDir::new("vapor-input-replaced");
+        let path = dir.join("vapor.db");
+        let db = VaporStore::open(&path, "host").unwrap();
+        db.queue_input(&input(), 5).unwrap();
+        std::fs::rename(&path, dir.join("before.db")).unwrap();
+        drop(VaporStore::open(&path, "host").unwrap());
+        let claim = db.claim_input(&input().target, &receiver(), 6);
+        assert!(matches!(claim, Err(Refusal::Unavailable)));
     }
 
+    // An older Vapor queued turns for a phone without their text.
     #[test]
-    fn withdrawn_quote_does_not_strand_the_next_queued_turn() {
+    fn a_turn_without_text_is_refused_and_does_not_hold_up_the_next() {
         let db = VaporStore::open_in_memory("host").unwrap();
         let first = input();
         let next = SendInput {
@@ -468,15 +397,24 @@ mod tests {
             ..first.clone()
         };
         db.queue_input(&first, 5).unwrap();
+        {
+            let guard = db.inner.lock().unwrap();
+            guard
+                .conn
+                .exec_batch("UPDATE _vapor_session_input SET body=''")
+                .unwrap();
+        }
         db.queue_input(&next, 5).unwrap();
-        let claim = db
-            .claim_input(&first.target, &receiver(), 6, &|s| Ok(s != first.text))
-            .unwrap();
+        let claim = db.claim_input(&first.target, &receiver(), 6).unwrap();
+        assert_eq!(claim.map(|c| c.request_id), Some(next.request_id.clone()));
+        let key = InputKey {
+            subject: first.target.subject,
+            request_id: first.request_id,
+        };
         assert_eq!(
-            claim.as_ref().map(|c| &c.request_id),
-            Some(&next.request_id)
+            db.input_status(&key, 7, false).unwrap().phase,
+            Phase::Refused
         );
-        assert_eq!(db.queue_input(&first, 7).unwrap().phase, Phase::Refused);
         assert_eq!(
             db.queue_input(&next, 7).unwrap().phase,
             Phase::OutcomeUnknown
@@ -503,7 +441,7 @@ mod tests {
             assert_eq!(db.queue_input(&fresh, 6).unwrap().phase, Phase::Queued);
             assert_eq!(db.queue_input(&previous, 6).unwrap().phase, Phase::Refused);
             let claim = db
-                .claim_input(&fresh.target, &receiver(), 7, &|_| Ok(true))
+                .claim_input(&fresh.target, &receiver(), 7)
                 .unwrap()
                 .unwrap();
             assert_eq!(claim.request_id, fresh.request_id);
@@ -524,28 +462,17 @@ mod tests {
         let mut other = send.clone();
         other.target.subject.session_id = "first".into();
         assert_eq!(db.queue_input(&other, 6), Err(Refusal::Conflict));
-        assert!(
-            db.claim_input(&other.target, &b, 6, &|_| Ok(true))
-                .unwrap()
-                .is_none()
-        );
+        assert!(db.claim_input(&other.target, &b, 6).unwrap().is_none());
         other = send.clone();
         other.text.push('s');
         assert_eq!(db.queue_input(&other, 6), Err(Refusal::Conflict));
-        let line = db
-            .claim_input(&send.target, &b, 7, &|_| Ok(true))
-            .unwrap()
-            .unwrap();
+        let line = db.claim_input(&send.target, &b, 7).unwrap().unwrap();
         assert_eq!(line.text, send.text);
         assert_eq!(
             db.queue_input(&send, 8).unwrap().phase,
             Phase::OutcomeUnknown
         );
-        assert!(
-            db.claim_input(&send.target, &b, 8, &|_| Ok(true))
-                .unwrap()
-                .is_none()
-        );
+        assert!(db.claim_input(&send.target, &b, 8).unwrap().is_none());
         assert_eq!(
             db.input_status(&key, 8, true).unwrap().phase,
             Phase::OutcomeUnknown
@@ -588,16 +515,8 @@ mod tests {
             }
             let mut changed = send.target.clone();
             changed.generation = "f".repeat(32);
-            assert!(
-                db.claim_input(&changed, &b, now, &|_| Ok(true))
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                db.claim_input(&send.target, &b, now, &|_| Ok(true))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(db.claim_input(&changed, &b, now).unwrap().is_none());
+            assert!(db.claim_input(&send.target, &b, now).unwrap().is_none());
             assert_eq!(db.input_status(&key, now, false).unwrap().phase, phase);
         }
     }

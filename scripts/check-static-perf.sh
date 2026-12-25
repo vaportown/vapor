@@ -2,14 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-# Check a static (musl) build's SQLite allocator and speed:
-# 1. tests/sqlite_alloc.rs as shipped and with `test-template` (SQLite allocates through
-#    mimalloc; the one-time configuration runs whole in test builds too);
-# 2. on x86-64, the workload's wall time, held to `static_perf_budgets_ms`;
-# 3. the performance-budget workload's mmap plus munmap calls under strace, held to the
-#    budget `static_perf_mmap_calls` (it does not depend on the runner's CPU).
-# Both budgets are marked `"runner": "linux-static"`.
-# Usage: scripts/check-static-perf.sh <musl target>
+# Time session search and terminal frames, and check SQLite allocation on both musl targets.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -21,8 +14,21 @@ command -v strace >/dev/null || { echo "strace is required" >&2; exit 2; }
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --test sqlite_alloc --quiet
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --features test-template --test sqlite_alloc --quiet
+# A failure doesn't stop the rest, so one run shows them all.
+failed=0
+# The two tests that draw thousands of days at random are for CI, where a new find is a bug to fix. In a
+# tag's build it would only stop a release whose commit passed them before.
+walks=()
+if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then walks=(--skip thousands_of); fi
+# With one thread nothing runs beside a measurement. All threads share the lock of musl's allocator.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
+  -p vapor-home --no-fail-fast -- --ignored --nocapture --test-threads=1 ${walks[@]+"${walks[@]}"} |
+  python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95 || failed=1
+
+for features in "" test-template; do
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store \
+    --features "$features" --test sqlite_alloc --quiet || failed=1
+done
 
 PERF_BIN="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-sim --test perf_budgets --no-run --message-format=json \
   | python3 -c 'import json, sys
@@ -33,7 +39,7 @@ for line in sys.stdin:
             print(m["executable"])')"
 test -x "$PERF_BIN"
 
-python3 - "$ROOT_DIR/budgets.json" "$PERF_BIN" "$TARGET" <<'PY'
+python3 - "$ROOT_DIR/budgets.json" "$PERF_BIN" "$TARGET" <<'PY' || failed=1
 import json, os, re, resource, subprocess, sys, tempfile, time
 
 cfg_path, perf_bin, target = sys.argv[1:4]
@@ -44,8 +50,10 @@ lines, failures = [], []
 if target.startswith("x86_64-"):
     spec = budgets["static_perf_budgets_ms"]
     assert spec.get("runner") == "linux-static", spec
+    # The workload's files are in memory. Disks differ more between runners than any slowdown that this
+    # should catch, and the glibc build times the writes to a disk.
     start = time.monotonic()
-    subprocess.run([perf_bin, "--nocapture"], check=True)
+    subprocess.run([perf_bin, "--nocapture"], check=True, env={**os.environ, "TMPDIR": "/dev/shm"})
     wall_ms = round((time.monotonic() - start) * 1000)
     peak_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
     lines.append(f"Static performance workload: {wall_ms} ms (budget {spec['max']} ms), peak resident memory {peak_mib:.1f} MiB")
@@ -75,3 +83,4 @@ if failures:
     print("BUDGET CHECK FAILED:", "; ".join(failures), file=sys.stderr)
     sys.exit(1)
 PY
+exit "$failed"

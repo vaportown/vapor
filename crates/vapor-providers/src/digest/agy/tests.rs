@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{Input, ModelRoute, exchange::Helper, reply};
+use super::{Input, ModelRoute, exchange::Helper, forget, reply};
 use crate::claude_usage::PrivateTempDir;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -22,8 +22,10 @@ const INPUT: Input<'static> = Input {
 };
 
 fn kickoff(work: &Path, name: &str) -> Value {
-    json!({"event":"init","conversation_id":ID,"init":{"cwd":work,"agent":name,
-        "model":MODEL,"permission_mode":"strict","tools":[]}})
+    let mut frame: Value = serde_json::from_str(include_str!("init.jsonl")).unwrap();
+    frame["init"]["cwd"] = json!(work);
+    frame["init"]["agent"] = json!(name);
+    frame
 }
 
 fn sample() -> String {
@@ -44,7 +46,6 @@ fn encode(frames: &[Value]) -> String {
     frames.iter().map(|f| format!("{f}\n")).collect()
 }
 
-// spec[verify helper.metered] spec[verify helper.tiers]
 #[test]
 fn one_matching_turn_keeps_usage_even_when_its_digest_is_unusable() {
     for (answer, valid) in [(sample(), true), ("{}".into(), false)] {
@@ -59,7 +60,6 @@ fn one_matching_turn_keeps_usage_even_when_its_digest_is_unusable() {
             ),
             (90, 10, 50)
         );
-        assert!(result.api_ms.is_none());
     }
     let mut split = frames(&sample());
     let mut active = split[1].clone();
@@ -127,11 +127,15 @@ fn fixture(home: &Path, change: impl FnOnce(&mut Value), before: &str, after: &s
     let helper = Helper::new(home, &path, MODEL).unwrap();
     let mut init = kickoff(&helper.work, &helper.name);
     change(&mut init);
-    let output = encode(&frames(&sample()));
+    fs::write(home.join("reply"), encode(&frames(&sample()))).unwrap();
     let script = format!(
         r#"#!/bin/sh
 set -eu
 test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+if [ "$1" = conversations ]; then
+    printf '%s\n' "$*" >> "$HOME/removed"
+    exit 0
+fi
 test "$5" = '{}'
 test "$7" = '{}'
 test -f ".agents/agents/$5.md"
@@ -141,7 +145,7 @@ printf '%s\n' '{init}'
 IFS= read -r packet || exit 0
 printf '%s\n' "$packet" >> "$HOME/dispatched"
 if IFS= read -r second; then exit 13; fi
-printf '%s' '{output}'
+cat "$HOME/reply"
 {after}
 "#,
         helper.name, MODEL
@@ -150,7 +154,191 @@ printf '%s' '{output}'
     helper
 }
 
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
+#[test]
+fn antigravity_1_6_3_lists_the_programs_tools_even_for_an_agent_without_tools() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let helper = fixture(home, |_| {}, "", "");
+    fs::write(home.join("reply"), include_str!("turn.jsonl")).unwrap();
+    let attempt = helper.execute(Some(&INPUT), || true).unwrap().unwrap();
+    // The recorded probe answered a question about tools, so only its usage counts.
+    assert!(attempt.digest.is_none());
+    let usage = attempt.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (576, 140));
+}
+
+#[test]
+fn a_tool_step_stops_the_group_before_the_last_line_and_discards_the_answer() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let mut messages = frames(&sample());
+    let result = messages.pop().unwrap();
+    messages.push(
+        json!({"event":"step_update","step_update":{"conversation_id":ID,
+        "step_index":4,"state":"ACTIVE","step_type":"run_command"}}),
+    );
+    // Fill the pipe before the last line, within the reply limit. A reader
+    // that waits for EOF lets the stand-in reach the marker.
+    let last = format!(
+        r#"touch "$HOME/finished"
+printf '%s\n' '{result}'"#
+    );
+    let helper = fixture(home, |_| {}, "", &last);
+    let prefix = encode(&messages);
+    let padding = " ".repeat(192 * 1024);
+    fs::write(home.join("reply"), format!("{prefix}{padding}")).unwrap();
+    assert!(helper.execute(Some(&INPUT), || true).is_none());
+    assert!(home.join("dispatched").exists());
+    assert!(!home.join("finished").exists());
+
+    let reply = format!("{prefix}{result}\n");
+    let mut rest = reply.as_bytes();
+    assert!(reply::parse(&mut rest, ID, &INPUT).is_none());
+    assert_eq!(rest, &reply.as_bytes()[prefix.len()..]);
+}
+
+const OWN: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+fn saved_turn(home: &Path, after: &str, reply_id: &str) -> Helper {
+    let helper = fixture(
+        home,
+        |init| init["conversation_id"] = json!(OWN),
+        &format!(
+            r#"mkdir -p "$HOME/.gemini/antigravity-cli/brain/{OWN}" "$HOME/.gemini/antigravity-cli/brain/{OTHER}""#
+        ),
+        after,
+    );
+    fs::write(
+        home.join("reply"),
+        encode(&frames(&sample())).replace(ID, reply_id),
+    )
+    .unwrap();
+    helper
+}
+
+#[test]
+fn successful_and_failed_summaries_return_while_cleanup_waits_in_one_queue() {
+    let drain = forget::hold();
+    let turn = |home, after, id| saved_turn(home, after, id).execute(Some(&INPUT), || true);
+    let homes = [(); 3].map(|_| PrivateTempDir::create().unwrap());
+    let [success, failure, mismatched] = homes.each_ref().map(PrivateTempDir::path);
+    let good = turn(success, "", OWN).unwrap().unwrap();
+    assert!(good.digest.is_some());
+    assert!(turn(failure, "exit 12", OWN).is_none());
+    assert!(turn(mismatched, "", OTHER).is_none());
+
+    let replaced = PrivateTempDir::create().unwrap();
+    assert!(turn(replaced.path(), "", OWN).is_some());
+    let brain = |home: &Path| home.join(".gemini/antigravity-cli/brain");
+    let original = brain(replaced.path()).join(OWN);
+    fs::rename(&original, replaced.path().join("moved")).unwrap();
+    fs::create_dir(&original).unwrap();
+
+    let changed = PrivateTempDir::create().unwrap();
+    let path = changed.path();
+    assert!(turn(path, "", OWN).is_some());
+    fs::rename(path.join("agy"), path.join("old")).unwrap();
+    vapor_test_support::copy_executable(path.join("old"), path.join("agy"));
+    let homes = [success, failure, mismatched];
+    for home in homes {
+        assert!(!home.join("removed").exists());
+        assert!(brain(home).join(OWN).is_dir());
+    }
+    drain();
+    assert!(brain(path).join(OWN).is_dir());
+    assert!(!path.join("removed").exists());
+    assert!(original.is_dir());
+    assert!(!replaced.path().join("removed").exists());
+    for home in homes {
+        let brain = brain(home);
+        assert!(!brain.join(OWN).exists());
+        assert!(brain.join(OTHER).is_dir());
+        assert_eq!(
+            fs::read_to_string(home.join("removed")).unwrap(),
+            format!("conversations clean --yes {OWN}\n")
+        );
+    }
+}
+
+#[test]
+fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let helper = saved_turn(home, "", OWN);
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let old = brain.join(OWN);
+    fs::create_dir_all(&old).unwrap();
+    // Even a conversation from just one second earlier belongs to somebody else.
+    let at = old.metadata().unwrap();
+    let made = at.created().or_else(|_| at.modified()).unwrap();
+    let began = made + std::time::Duration::from_secs(1);
+    let (version, _) = forget::started(&helper.command, &helper.name).unwrap();
+    let drain = forget::hold();
+    forget::later(
+        super::exchange::command(home, &home.join("agy")),
+        brain,
+        OWN.into(),
+        (version, began),
+    );
+    drain();
+    assert!(old.is_dir());
+    assert!(!home.join("removed").exists());
+}
+
+// The client saves a conversation as soon as it starts, before any request.
+#[test]
+fn trials_and_withdrawn_summaries_leave_no_conversation() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    for input in [None, Some(&INPUT)] {
+        let result = saved_turn(home, "", OWN).execute(input, || false);
+        assert_eq!(result.is_some(), input.is_none());
+        assert!(!home.join("dispatched").exists());
+        forget::hold()();
+        assert!(!brain.join(OWN).exists(), "withdrawn: {}", input.is_some());
+        assert!(brain.join(OTHER).is_dir());
+    }
+    let removed = fs::read_to_string(home.join("removed")).unwrap();
+    assert_eq!(
+        removed,
+        format!("conversations clean --yes {OWN}\n").repeat(2)
+    );
+}
+
+#[test]
+fn a_startup_warning_allows_cleanup_only_for_a_verified_agent() {
+    for verified in [false, true] {
+        let dir = PrivateTempDir::create().unwrap();
+        let home = dir.path();
+        let helper = fixture(
+            home,
+            |init| {
+                init["conversation_id"] = json!(OWN);
+                if !verified {
+                    init["init"]["agent"] = json!("default");
+                }
+            },
+            &format!(
+                r#"mkdir -p "$HOME/.gemini/antigravity-cli/brain/{OWN}"
+echo warning >&2"#
+            ),
+            "",
+        );
+        assert!(helper.execute(Some(&INPUT), || true).is_none());
+        forget::hold()();
+        assert!(!home.join("dispatched").exists());
+        assert_eq!(home.join("removed").exists(), verified);
+        assert_eq!(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(OWN)
+                .exists(),
+            !verified
+        );
+    }
+}
+
 #[test]
 fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     let dir = PrivateTempDir::create().unwrap();
@@ -166,16 +354,8 @@ fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     assert!(asked && result.is_none());
     assert_eq!(fs::read_to_string(marker).unwrap(), "revoked");
     assert!(!home.join("dispatched").exists());
-    let bad = fixture(home, |init| init["init"]["tools"] = json!(["read"]), "", "");
-    assert!(
-        bad.execute(Some(&INPUT), || {
-            panic!("an agent with tools cannot request a reservation")
-        })
-        .is_none()
-    );
 }
 
-// spec[verify helper.one-per-turn] spec[verify summary.final.harness-model+2]
 #[test]
 fn trial_and_real_process_check_independent_workspaces_before_input() {
     let dir = PrivateTempDir::create().unwrap();
@@ -230,7 +410,6 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
     let dir = PrivateTempDir::create().unwrap();
     let home = dir.path();
     for (key, value) in [
-        ("tools", json!(["read_file"])),
         ("tools", Value::Null),
         ("model", json!("gemini-4-hydrogen-high")),
         ("cwd", json!("/somewhere")),
@@ -238,7 +417,12 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
         ("permission_mode", json!("always-proceed")),
     ] {
         let bad = fixture(home, |init| init["init"][key] = value, "", "");
-        assert!(bad.execute(Some(&INPUT), || true).is_none());
+        assert!(
+            bad.execute(Some(&INPUT), || panic!(
+                "invalid {key} reached authorization"
+            ))
+            .is_none()
+        );
     }
     let warning = fixture(home, |_| {}, "echo 'warning' >&2", "");
     assert!(warning.execute(Some(&INPUT), || true).is_none());
@@ -300,7 +484,6 @@ fn account(profile: &Path) -> AccountRecord {
     }
 }
 
-// spec[verify helper.headroom] spec[verify helper.small-tier+2] spec[verify helper.no-step-up]
 #[test]
 fn only_the_bound_low_hydrogen_route_and_live_gemini_headroom_can_qualify() {
     let dir = PrivateTempDir::create().unwrap();
@@ -336,7 +519,7 @@ fn fake_agy(home: &Path) -> std::path::PathBuf {
     let script = r#"#!/bin/sh
 set -eu
 test "$1 $2 $3 $4 $6 $8 $9" = "--no-server --sandbox --disable-slash-commands --agent --model --effort low"
-test "$7" = gemini-4-hydrogen-low
+case "$7" in gemini-4-hydrogen-low|gemini-helium-low) ;; *) exit 1 ;; esac
 test "${10}" = --settings
 printf '%s\n' "${11}" >> "$HOME/settings-sent"
 test "$PWD" != "$HOME"
@@ -351,8 +534,9 @@ IFS= read -r kind < "$HOME/mode"
 model="$7"
 tools='[]'
 case "$kind" in
-    tool) tools='["command"]' ;;
+    malformed) tools=null ;;
     model) model=gemini-4-hydrogen-high ;;
+    hydrogen) model=gemini-4-hydrogen-low ;;
 esac
 printf '{"event":"init","conversation_id":"conversation-one","init":{"cwd":"%s","agent":"%s","model":"%s","permission_mode":"strict","tools":%s}}\n' "$PWD" "$5" "$model" "$tools"
 IFS= read -r request || exit 0
@@ -413,7 +597,7 @@ fn shared_dispatch_is_bound_to_one_fresh_tool_free_call() {
 }
 
 fn check_dispatch(home: &Path) {
-    use crate::digest::{eligible, run};
+    use crate::digest::{eligible, run_authorized};
     let profile = home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&profile).unwrap();
     let program = fake_agy(home);
@@ -447,16 +631,34 @@ fn check_dispatch(home: &Path) {
     assert!(!eligible(&a, &route, 100));
     fs::remove_dir(plugins).unwrap();
     assert!(!starts.exists());
-    for kind in ["tool", "model"] {
+    for kind in ["malformed", "model"] {
         mode(kind);
         assert!(!eligible(&a, &route, 100));
         mode("valid");
         assert!(eligible(&a, &route, 100));
         mode(kind);
-        assert!(run(&a, &route, 100, &INPUT).is_err());
+        assert!(run_authorized(&a, &route, 100, "", &INPUT, || true).is_err());
         assert!(!sent.exists());
     }
+    let helium = ModelRoute::test_bound_route(
+        &a,
+        ModelFamily::Helium,
+        "gemini-helium-low",
+        program.clone(),
+    );
+    mode("hydrogen");
+    assert!(run_authorized(&a, &helium, 100, "", &INPUT, || true).is_err());
+    assert!(!sent.exists());
     exercise_replies(home, &a, &route);
+    mode("valid");
+    fs::write(home.join("reply"), encode(&frames(&sample()))).unwrap();
+    assert!(eligible(&a, &helium, 100));
+    assert!(
+        run_authorized(&a, &helium, 100, "", &INPUT, || true)
+            .unwrap()
+            .digest
+            .is_some()
+    );
     let launched = fs::read_to_string(&starts).unwrap();
     let settings = fs::read_to_string(home.join("settings-sent")).unwrap();
     assert_eq!(settings.lines().count(), launched.lines().count());
@@ -495,7 +697,7 @@ fn exercise_replies(home: &Path, a: &AccountRecord, route: &ModelRoute) {
         }
         fs::write(home.join("reply"), encode(&answer)).unwrap();
         assert!(crate::digest::eligible(a, route, 100));
-        let attempt = crate::digest::run(a, route, 100, &INPUT);
+        let attempt = crate::digest::run_authorized(a, route, 100, "", &INPUT, || true);
         if matches!(kind, "valid" | "invalid") {
             let attempt = attempt.unwrap();
             assert_eq!(attempt.digest.is_some(), kind == "valid");

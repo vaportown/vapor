@@ -2,30 +2,27 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Vapor's notification records, without I/O: what a record says and the checks it
-//! passes, its lifecycle as one state machine, the answer rules, the reminder
-//! schedule, and the built-in triggers that deliver records. `vapor-store` keeps the
-//! rows and `vapord` serves them under `/v2/notifications`.
+//! passes, its lifecycle as one state machine, and the answer rules. `vapor-store` keeps
+//! the rows and `vapord` serves them under `/v2/notifications`.
 //!
-//! A notification is one record with a key, a kind, and a lifecycle. While a record
+//! A notification is one record with a key, a need, and a lifecycle. While a record
 //! is unresolved, its key names no other unresolved record, so a need reported
 //! again updates the record it opened.
 
-pub mod form;
 pub mod machine;
+pub mod menu;
 pub mod record;
 
 pub use machine::{Command, Effect, Lifecycle, Refusal, Resolution};
 pub use record::{
-    Answer, AnswerKind, AnswerPath, BrowserTab, Content, Given, How, Kind, Need, Origin, Purpose,
-    QuoteRef, Reason, Refs, Request, RequestAction, State, Urgency,
+    Answer, AnswerKind, AnswerPath, Content, Given, How, Need, Origin, Reason, Refs, Request,
+    RequestAction, State, Urgency,
 };
-
-use serde_json::Value;
 
 /// The feature a daemon that serves notification records lists at `GET /v2/meta`.
 pub const NOTIFICATIONS_FEATURE: &str = "notifications";
-/// A local person can submit a mailbox answer bound to the displayed host and version.
-pub const LOCAL_ANSWER_FEATURE: &str = "local-notification-answer-v1";
+/// The feature a daemon lists that keeps the answer to a request for one permission.
+pub const DECISIONS_FEATURE: &str = "paired-session-decisions-v1";
 
 /// The key of the record a session's reported need opens: one per session and need,
 /// so the need reported again updates it.
@@ -49,39 +46,12 @@ pub fn detected_title(need: Need) -> &'static str {
     }
 }
 
-/// The built-in triggers that deliver records, as definitions the trigger store
-/// keeps with owner `core`, in one JSON array. A person can list, disable, and copy
-/// each one. Each fires only on a declared record: a detected or extracted record is
-/// listed and counted, and never interrupts by itself.
-// spec[impl notification.interrupt.built-in-trigger]
-// spec[impl notification.needs-you.reminds+2]
-pub const BUILT_IN_TRIGGERS: &str = r#"[
-{"name": "core.needs-you-here",
- "on": [{"id": "opened", "event": "notification.opened",
-         "match": {"data": {"kind": ["needs_you"], "origin": ["declared"]}}},
-        {"id": "louder", "event": "notification.updated",
-         "match": {"data": {"kind": ["needs_you"], "origin": ["declared"], "urgency_rose": [true]}}}],
- "overlap": "parallel", "parallel": 64,
- "do": [{"deliver": ["present"]}]},
-{"name": "core.needs-you-remind",
- "on": [{"id": "reminded", "event": "notification.reminded",
-         "match": {"data": {"kind": ["needs_you"], "origin": ["declared"]}}}],
- "overlap": "parallel", "parallel": 64,
- "do": [{"deliver": ["present"]}]},
-{"name": "core.problem",
- "on": [{"id": "opened", "event": "notification.opened",
-         "match": {"data": {"kind": ["problem"], "origin": ["declared"]}}}],
- "overlap": "parallel", "parallel": 64,
- "do": [{"deliver": ["mac"]}]}
-]"#;
+/// Where an answer came from: Vapor's own screen.
+pub const TERMINAL: &str = "terminal";
 
-/// [`BUILT_IN_TRIGGERS`], parsed.
-pub fn built_in_triggers() -> Vec<Value> {
-    serde_json::from_str(BUILT_IN_TRIGGERS).unwrap_or_default()
-}
-
-/// The name every built-in trigger starts with. A person's trigger cannot take it.
-pub const BUILT_IN_PREFIX: &str = "core.";
+/// What an agent hears that runs the removed `vapor report`, from the command and, for a session
+/// that Vapor 0.7.84 started, from the daemon.
+pub const REPORT_GONE: &str = "`vapor report` is gone. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
 
 #[cfg(test)]
 mod tests {
@@ -94,23 +64,6 @@ mod tests {
             let key = pause_key("7c1e", *need);
             record::check_key(&key).unwrap();
             assert!(key.ends_with(need.as_str()));
-        }
-    }
-
-    #[test]
-    fn built_in_triggers_are_named_as_built_in_and_fire_on_declared_records_only() {
-        use serde_json::json;
-        assert_eq!(built_in_triggers().len(), 3);
-        for definition in built_in_triggers() {
-            assert!(
-                definition["name"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with(BUILT_IN_PREFIX)
-            );
-            for source in definition["on"].as_array().unwrap() {
-                assert_eq!(source["match"]["data"]["origin"], json!(["declared"]));
-            }
         }
     }
 }

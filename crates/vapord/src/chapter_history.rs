@@ -7,8 +7,6 @@
 mod completion;
 #[path = "chapter_excerpt.rs"]
 mod excerpt;
-#[path = "chapter_media.rs"]
-pub(super) mod media;
 #[path = "chapter_timeline.rs"]
 mod timeline;
 
@@ -75,34 +73,8 @@ struct Report {
     earlier: Option<Vec<timeline::Earlier>>,
 }
 
-fn track(home: &Path, binding: &ChapterBinding) -> Option<String> {
-    let native = binding.native.as_deref();
-    let mut bound: Option<(String, String)> =
-        native.map(|id| (binding.provider.clone(), id.to_owned()));
-    if let Some(wrapper) = binding
-        .wrapper
-        .as_deref()
-        .filter(|s| s.starts_with("mission-"))
-    {
-        let sources = vapor_providers::mission_receipts::sources(home, wrapper).ok()??;
-        if sources.is_empty() {
-            return None;
-        }
-        for (_, source) in sources {
-            if source.harness != binding.provider {
-                return None;
-            }
-            if bound
-                .as_ref()
-                .is_some_and(|(p, id)| p != &source.harness || id != &source.id)
-            {
-                return None;
-            }
-            bound = Some((source.harness, source.id));
-        }
-    }
-    let (provider, native) = bound?;
-    vapor_app_core::presenter::trail_session_id(&provider, &native)
+fn track(binding: &ChapterBinding) -> Option<String> {
+    crate::trail::trail_session_id(&binding.provider, binding.native.as_deref()?)
 }
 
 #[derive(Serialize)]
@@ -295,170 +267,16 @@ pub(super) async fn binding(
     let host = state.host_id().0.clone();
     let db = state.vapor_store().map_err(|_| ())?;
     let task_id = query.task_id.clone();
-    let home = state.effective_home_dir();
     crate::blocking::run(move || {
         let Some(row) = db.task_chapter_binding(&host, &task_id).map_err(|_| ())? else {
             return Ok(None);
         };
-        Ok(track(&home, &row).map(|sid| (row, sid)))
+        Ok(track(&row).map(|sid| (row, sid)))
     })
     .await
     .map_err(|_| ())?
 }
 
-#[derive(Clone, PartialEq)]
-struct SourceFile {
-    path: PathBuf,
-    identity: vapor_os::import_file::FileVersion,
-}
-
-impl SourceFile {
-    fn observe(path: &Path) -> Option<Self> {
-        if path.canonicalize().ok()?.as_path() != path {
-            return None;
-        }
-        Some(Self {
-            path: path.to_owned(),
-            identity: vapor_os::import_file::file_version(path, 128 * 1024 * 1024).ok()?,
-        })
-    }
-
-    fn for_run(home: &Path, run: &str) -> Option<Self> {
-        let sources = vapor_providers::mission_receipts::sources(home, run).ok()??;
-        let (_, first) = sources.first()?;
-        if !sources.iter().all(|(_, source)| {
-            source.path == first.path && source.harness == first.harness && source.id == first.id
-        }) {
-            return None;
-        }
-        Self::observe(&first.path)
-    }
-}
-
-#[derive(PartialEq)]
-pub(crate) struct MissionCompletion {
-    selected: (ChapterBinding, String),
-    file: SourceFile,
-    path: PathBuf,
-    pub(crate) exchange_id: String,
-    pub(crate) ended_at_ms: u64,
-    pub(crate) revision: String,
-}
-
-impl MissionCompletion {
-    pub(crate) fn still_current(
-        &self,
-        row: Option<ChapterBinding>,
-        home: &Path,
-        host: &str,
-    ) -> bool {
-        self.selected
-            .0
-            .wrapper
-            .as_ref()
-            .is_some_and(|run| SourceFile::for_run(home, run).as_ref() == Some(&self.file))
-            && matches!(row, Some(row) if row == self.selected.0 && track(home, &row).as_ref() == Some(&self.selected.1))
-            && completion::permitted_on_disk(&self.path, host, &self.selected.1) == Ok(true)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CurrentTurn {
-    exchange_id: String,
-    ended_at_ms: u64,
-    source_revision: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CurrentResult {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    current_completed: Option<CurrentTurn>,
-}
-
-/// Fixed, content-free witness for the checkpoint required by one enrolled Mission pass.
-pub(crate) async fn mission_completion(
-    state: &DaemonState,
-    run: &str,
-) -> Result<Option<MissionCompletion>, ()> {
-    let _slot = state.chapter_reads().admit().ok_or(())?;
-    let query = ChapterQuery {
-        host_id: state.host_id().0.clone(),
-        task_id: run.to_owned(),
-        session_id: Some(run.to_owned()),
-        expand: None,
-        completion_only: true,
-        timeline: None,
-        earlier: None,
-    };
-    // The wrapper samples its still-open transcript on a 15-second heartbeat.
-    // A short first turn can finish before its first sample is persisted.
-    let Some(selected) = binding(state, &query).await? else {
-        return Ok(None);
-    };
-    if selected.0.wrapper.as_deref() != Some(run) {
-        return Err(());
-    }
-    let home = state.effective_home_dir();
-    let owned_run = run.to_owned();
-    let Some(file) = crate::blocking::run(move || SourceFile::for_run(&home, &owned_run))
-        .await
-        .map_err(|_| ())?
-    else {
-        return Ok(None);
-    };
-    let path = history::path(&state.database_path().ok_or(())?);
-    let source_path = file.path.to_str().ok_or(())?;
-    let source_hash = format!(
-        "{:x}",
-        Sha256::digest(format!("{}:{}", selected.0.provider, source_path).as_bytes())
-    );
-    let bytes = match completion::verified_bytes(
-        state,
-        &query,
-        &selected,
-        &path,
-        &["--current-completion", "--source-key", &source_hash[..24]],
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err("source_unavailable") => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    let current: CurrentResult = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    let Some(r) = current.current_completed else {
-        return Ok(None);
-    };
-    if !r.exchange_id.strip_prefix("e_").is_some_and(|id| {
-        id.len() == 24
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) || r.ended_at_ms == 0
-        || !vapor_proto::session_approval::valid_checkpoint_witness(&r.source_revision)
-    {
-        return Err(());
-    }
-    let before = file.clone();
-    if !crate::blocking::run(move || SourceFile::observe(&before.path).as_ref() == Some(&before))
-        .await
-        .map_err(|_| ())?
-    {
-        return Err(());
-    }
-    Ok(Some(MissionCompletion {
-        selected,
-        file,
-        path,
-        exchange_id: r.exchange_id,
-        ended_at_ms: r.ended_at_ms,
-        revision: r.source_revision,
-    }))
-}
-
-// spec[impl session.timeline.not-stored]
 pub(super) async fn read(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
@@ -541,7 +359,7 @@ impl BatchReceipt {
         let Ok(Some(now)) = db.task_chapter_binding(host, task) else {
             return false;
         };
-        &now == bound && track(&state.effective_home_dir(), &now).as_ref() == Some(sid)
+        &now == bound && track(&now).as_ref() == Some(sid)
     }
 
     /// A slower neighbor can leave a finished row waiting for several seconds.
@@ -624,7 +442,6 @@ impl BatchReceipt {
     }
 }
 
-// spec[impl session.title.not-redundant]
 fn display_title(
     candidate: Option<String>,
     summary: &str,
@@ -1088,7 +905,7 @@ async fn display_pending(
 
 async fn redact(state: &DaemonState, text: &mut String) -> bool {
     match state
-        .checked_name_text(history::scrub(&std::mem::take(text)))
+        .checked_name_text(history::scrub(&vapor_core::secrets::redact_secrets(text)))
         .await
     {
         Ok(clean) => {
@@ -1108,8 +925,6 @@ mod tests {
     };
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
-    use vapor_proto::LeaseToken;
-    use vapor_providers::mission_receipts::{self, Source};
 
     #[test]
     fn only_an_append_to_the_verified_prefix_can_replace_an_in_flight_chapter() {
@@ -1194,57 +1009,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn preview_rechecks_registered_values_before_shortening_both_fields() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        state.set_local_token("fixture".into());
-        state.set_connections(true);
-        let record = history::DigestSource {
-            session_id: "chosen".into(),
-            exchange_id: "exchange".into(),
-            source_revision: "revision".into(),
-            turn: 1,
-            previous_exchange_id: None,
-            member_exchange_ids: vec![],
-            local_status: None,
-            started_at_secs: 0,
-            project: None,
-        };
-        let value = "fixture-value";
-        let request = format!("{}{value}", "字 ".repeat(1021));
-        let response = format!("{}{value}", "字 ".repeat(1017));
-        let _guard = state.chapter_reads().begin(&record, 0, &request, &response);
-        let registration = json!({
-            "name": "forge", "kind": "bearer", "hosts": ["api.example.com"],
-            "about": "Synthetic fixture", "value_b64": STANDARD.encode(value)
-        });
-        let status = crate::http::router(state.clone())
-            .oneshot(
-                Request::post("/v2/connections/add")
-                    .header("authorization", "Bearer fixture")
-                    .header("content-type", "application/json")
-                    .body(Body::from(registration.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status();
-        assert!(status.is_success(), "{status}");
-        let pending = state.chapter_reads().pending("chosen").unwrap();
-        let row = display_pending(&state, &pending.turn).await.unwrap();
-        assert!(!row.request.contains("fixt"));
-        assert!(row.request.ends_with("[conne"));
-        assert_eq!(row.response.chars().count(), 2048);
-        let excerpt = excerpt::shorten(&state, format!("Published {value} in the build."))
-            .await
-            .unwrap();
-        assert!(excerpt.starts_with("Published "));
-        assert!(excerpt.ends_with(" in the build."));
-        assert!(!excerpt.contains(value));
-    }
-
-    // spec[verify session.title.not-redundant]
     #[test]
     fn a_late_session_binding_does_not_repeat_the_project_or_turn_as_its_title() {
         let choose = |candidate: &str, summary: &str| {
@@ -1372,40 +1136,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_mission_resolves_only_when_all_segments_agree_with_its_current_task() {
-        let tmp = tempfile::tempdir().unwrap();
-        let id = "00000000-0000-4000-8000-000000000001".to_owned();
-        let run = format!("mission-{}", "1".repeat(32));
-        let mut binding = ChapterBinding {
-            provider: "claude".into(),
-            wrapper: Some(run.clone()),
-            native: None,
-            project: "Guide".into(),
-        };
-        let mut source = Source {
-            harness: "codex".into(),
-            id: id.clone(),
-            path: tmp.path().join("synthetic.jsonl"),
-        };
-        assert!(track(tmp.path(), &binding).is_none());
-        mission_receipts::prepare(tmp.path(), &run).unwrap();
-        mission_receipts::start_segment(tmp.path(), &run, LeaseToken(1)).unwrap();
-        mission_receipts::observe(tmp.path(), &run, LeaseToken(1), &source).unwrap();
-        assert!(track(tmp.path(), &binding).is_none());
-        binding.provider = "codex".into();
-        let expected = track(tmp.path(), &binding).unwrap();
-        binding.native = Some(id);
-        assert_eq!(
-            track(tmp.path(), &binding).as_deref(),
-            Some(expected.as_str())
-        );
-        source.id = "00000000-0000-4000-8000-000000000002".into();
-        mission_receipts::start_segment(tmp.path(), &run, LeaseToken(2)).unwrap();
-        mission_receipts::observe(tmp.path(), &run, LeaseToken(2), &source).unwrap();
-        assert!(track(tmp.path(), &binding).is_none());
-    }
-
     #[tokio::test]
     async fn host_change_and_withdrawal_close_the_chapter_reader_before_trail_runs() {
         let root = tempfile::tempdir().unwrap();
@@ -1427,7 +1157,7 @@ mod tests {
             .task_chapter_binding(&host, "focus")
             .unwrap()
             .unwrap();
-        let sid = track(root.path(), &bound).unwrap();
+        let sid = track(&bound).unwrap();
         assert_eq!(bound.project, "Guide");
         let file = history::path(&state.database_path().unwrap());
         let index = SearchIndex::open_history(&file, true).unwrap();
@@ -1558,7 +1288,6 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        // spec[verify session.timeline.one-across-harnesses]
         let prior = "claude:82ad9c90e8efc1122ff0194a";
         let timeline = |token: &str, fields: &str| {
             app.clone().oneshot(
@@ -1598,42 +1327,6 @@ mod tests {
                 body,
                 json!({"state":"unavailable","reason":"scope_changed"})
             );
-        }
-        for endpoint in ["turn", "attachment"] {
-            let extra = if endpoint == "attachment" {
-                format!(
-                    "&expected_revision={}&attachment_id={}",
-                    "a".repeat(64),
-                    "f".repeat(64)
-                )
-            } else {
-                String::new()
-            };
-            let original = |token: &str, wrapper: &str| {
-                let uri = format!(
-                    "/v1/history/{endpoint}?host_id={host}&task_id=focus&session_id={wrapper}&trail_session_id={sid}&turn=1&exchange_id=e_22635b11502532f4bbc60355{extra}"
-                );
-                app.clone().oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .header("authorization", format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-            };
-            assert_eq!(
-                original(&session_token, "pane").await.unwrap().status(),
-                StatusCode::FORBIDDEN
-            );
-            for (wrapper, reason) in [("old", "scope_changed"), ("pane", "withheld")] {
-                let res = original("fixture-person", wrapper).await.unwrap();
-                assert_eq!(res.status(), StatusCode::OK);
-                assert_eq!(res.headers()["cache-control"], "no-store");
-                let body: serde_json::Value =
-                    serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap())
-                        .unwrap();
-                assert_eq!(body, json!({"state":"unavailable","reason":reason}));
-            }
         }
         let batch = |token: &str, rows: Vec<serde_json::Value>| {
             app.clone().oneshot(

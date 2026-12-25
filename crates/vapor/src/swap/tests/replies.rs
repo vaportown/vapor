@@ -3,7 +3,6 @@
 
 use super::*;
 
-// spec[verify session.commands.durable+2]
 #[test]
 fn person_reply_cannot_cross_a_busy_frame_in_the_pty_channel() {
     let watch = Arc::new(InboxWatch::default());

@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
-use vapor_proto::PoolEvent;
+use vapor_proto::{PoolEvent, SwitchMissedWhy};
 
 use crate::state::DaemonState;
 use crate::tokens::Writer;
@@ -43,7 +43,7 @@ pub(crate) const MAX_SESSION_ID: usize = 128;
 const MAX_NATIVE_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
-pub(crate) const REPORTED: [&str; 9] = [
+pub(crate) const REPORTED: [&str; 12] = [
     "session.started",
     "session.activity.changed",
     "session.titled",
@@ -52,6 +52,9 @@ pub(crate) const REPORTED: [&str; 9] = [
     "approval.decided",
     "harness.limit.reached",
     "session.switch.committed",
+    "session.switch.failed",
+    "session.switch.cancelled",
+    "session.screen.redrawn",
     "session.ended",
 ];
 
@@ -76,8 +79,10 @@ fn bad(message: impl Into<String>) -> Refusal {
 async fn report(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
+    peer: crate::prompt_history::Origin,
     body: Bytes,
 ) -> Response {
+    let peer = peer.map(|peer| peer.0.0);
     // Applying a report belongs to the daemon. If the HTTP client leaves before
     // the response, the accepted event and its routing effect must still finish.
     let done = crate::spawn_background(async move {
@@ -85,14 +90,7 @@ async fn report(
         let applying = state.clone();
         let (answer, limit) = crate::blocking::run(move || {
             let mut limit = None;
-            let response = accept_once(
-                &applying,
-                &writer,
-                &body,
-                &mut limit,
-                #[cfg(test)]
-                None,
-            );
+            let response = accept_once(&applying, (&writer, peer), &body, &mut limit);
             (response, limit)
         })
         .await
@@ -101,14 +99,14 @@ async fn report(
             session_id,
             account_id,
             provider,
+            reason,
             ..
         }) = limit
         {
             state
-                .note_limit_seen(&session_id, &account_id, provider)
+                .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-            state.record_limit_reached(&account_id, provider).await;
         }
         state.persist_reported_limits().await.map_err(|e| {
             eprintln!("vapord: could not persist a reported limit: {e}");
@@ -130,6 +128,7 @@ async fn report(
 
 /// A report as the route reads it.
 struct Report {
+    progress: Option<vapor_proto::LimitProgress>,
     id: String,
     session: String,
     event: PoolEvent,
@@ -186,6 +185,8 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
+            | PoolEvent::SwitchMissed(_)
+            | PoolEvent::ScreenRedrawn(_)
     );
     // Native session ids go into the log as they are: hold them to what an id can be.
     if let PoolEvent::NativeSessionCopied(copy) = &event
@@ -227,7 +228,78 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             "an approval id names this wrapper and its sequence number",
         ));
     }
-    Ok(Report { id, session, event })
+    let progress = map["event"]
+        .get("limit_progress")
+        .and_then(|p| serde_json::from_value(p.clone()).ok());
+    Ok(Report {
+        id,
+        session,
+        event,
+        progress,
+    })
+}
+
+// Called once for a new authenticated report, before acknowledging it.
+// Missing history must never prevent the wrapper from carrying on.
+fn record_limit(state: &DaemonState, report: &Report) {
+    match &report.event {
+        // A failed launch alone does not mean the session waited. Only the
+        // report that no login had room establishes that.
+        PoolEvent::SwitchMissed(miss) if miss.why == SwitchMissedWhy::NoRoom => {
+            if let Ok(db) = state.vapor_store() {
+                let _ = db.session_waiting_for_room(&report.session, &miss.account_id);
+                crate::home::touch(state);
+            }
+            return;
+        }
+        PoolEvent::LimitHit {
+            provider, reason, ..
+        } if !crate::state::is_usage_limit(*provider, reason) => return,
+        PoolEvent::LimitHit { .. }
+        | PoolEvent::HandoffCommitted(_)
+        | PoolEvent::SessionEnded { .. } => {}
+        PoolEvent::SessionStatus { .. } if report.progress.is_some() => {}
+        _ => return,
+    }
+    if let Ok(db) = state.vapor_store() {
+        if let Err(error) = db.observe_session_limit(
+            &report.event,
+            report.progress.as_ref(),
+            DaemonState::now_secs(),
+        ) {
+            eprintln!("vapord: could not record a session limit: {error}");
+        }
+        crate::home::touch(state);
+    }
+}
+
+pub(crate) async fn expire_limits(state: &DaemonState) {
+    let check = state.clone();
+    let expired = crate::blocking::run(move || {
+        check
+            .vapor_store()
+            .ok()?
+            .expire_session_limits(DaemonState::now_secs())
+            .ok()
+    })
+    .await;
+    if matches!(expired, Ok(Some(1..))) {
+        crate::home::touch(state);
+    }
+}
+
+/// For sessions whose program is gone. They can't report their end any more.
+pub(crate) async fn end_limits(state: &DaemonState, sessions: Vec<String>, now: u64) {
+    let check = state.clone();
+    let ended = crate::blocking::run(move || {
+        let db = check.vapor_store().ok()?;
+        let ended = (sessions.iter()).map(|session| db.end_session_limits(session, now));
+        ended.sum::<Result<usize, String>>().ok()
+    })
+    .await;
+    if matches!(ended, Ok(Some(1..))) {
+        crate::home::touch(state);
+    }
 }
 
 fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String> {
@@ -238,15 +310,13 @@ fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String>
     db.has_approval_answer(&state.host_id().0, &report.session, &receipt.approval_id)
 }
 
-/// Applies a report once and answers. A report sent with the person's token is
-/// answered with the session's wrapper and session tokens.
-// spec[impl event.envelope.identity]
+/// Applies a report once and answers. A report that the session's wrapper sends with the
+/// person's token is answered with the session's wrapper and session tokens.
 fn accept_once(
     state: &DaemonState,
-    writer: &Writer,
+    (writer, peer): (&Writer, Option<crate::http::Peer>),
     body: &[u8],
     new_limit: &mut Option<PoolEvent>,
-    #[cfg(test)] wrapper_append: Option<&mut Option<u64>>,
 ) -> Result<Value, Refusal> {
     let report = parse(body)?;
     match writer {
@@ -270,12 +340,14 @@ fn accept_once(
     // repeat of a report the daemon applied is answered with the same pair. Only the
     // first report of a session, or its repeat, receives one.
     let pair = match writer {
-        Writer::Person => tokens.issue(&report.session, &report.id).map_err(|e| {
-            Refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("could not make a token: {e}"),
-            )
-        })?,
+        Writer::Person if crate::connections::from_wrapper(state, peer, &report.session) => {
+            tokens.issue(&report.session, &report.id).map_err(|e| {
+                Refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("could not make a token: {e}"),
+                )
+            })?
+        }
         _ => None,
     };
     // One report at a time, so two copies of one report cannot both be applied.
@@ -299,7 +371,7 @@ fn accept_once(
                 .vapor_store()
                 .map_err(|e| e.to_string())
                 .and_then(|db| db.event_id_known(vapor_events::DAEMON_SOURCE, &id))
-                .map_err(&unreadable)?;
+                .map_err(unreadable)?;
         if !known {
             // A report whose event the log did not take counts in `log.lost` once,
             // from its first failed write until a repeat records it.
@@ -320,6 +392,7 @@ fn accept_once(
                 None if retained_answer(state, &report).map_err(unreadable)? => Ok(0),
                 None => {
                     let event = report.event.clone();
+                    record_limit(state, &report);
                     // Only the original authenticated wrapper report can request a
                     // cooldown. Accepted repeats and retries of lost log writes do
                     // not have this side effect.
@@ -334,21 +407,12 @@ fn accept_once(
                     {
                         new_limit.replace(event.clone());
                     }
-                    let applied = state.emit_report(report.event, &id);
-                    // Observe only a new authenticated append, while holding the
-                    // report lock. A retry above may finish another writer's event.
-                    #[cfg(test)]
-                    if let (Some(out), Writer::Wrapper { .. }, Ok((Some(seq), _))) =
-                        (wrapper_append, writer, &applied)
-                    {
-                        *out = Some(*seq);
-                    }
-                    match applied {
+                    match state.emit_report(report.event, &id) {
                         Err(crate::state::ApprovalReplay) | Ok((Some(_), _)) => Ok(0),
                         Ok((None, record)) => {
                             state
                                 .event_log()
-                                .note_lost(lost(&event), crate::triggers_v2::now());
+                                .note_lost(lost(&event), crate::events_v2::now());
                             Err(crate::tokens::Unlogged { event, record })
                         }
                     }
@@ -374,8 +438,6 @@ fn accept_once(
 
 #[cfg(test)]
 mod tests {
-    mod wrapper_receipts;
-
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -385,7 +447,6 @@ mod tests {
 
     const EVENT_GUIDE: &str = include_str!("../../../docs/events.md");
 
-    // spec[verify event.envelope.identity]
     #[test]
     fn documented_report_produces_the_documented_log_entry() {
         let guide = EVENT_GUIDE.replace("\r\n", "\n");
@@ -457,8 +518,7 @@ mod tests {
         }
     }
 
-    async fn adopted() -> DaemonState {
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    async fn adopt(state: &DaemonState) -> String {
         state
             .adopt_session(AdoptSessionRequest {
                 native_session_id: None,
@@ -472,8 +532,63 @@ mod tests {
                 rex_block: None,
             })
             .await
-            .unwrap();
+            .unwrap()
+            .id
+    }
+
+    async fn adopted() -> DaemonState {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        adopt(&state).await;
         state
+    }
+
+    #[tokio::test]
+    async fn an_unrecognized_error_opens_one_session_item_until_work_resumes() {
+        use vapor_proto::{AttentionKind, SessionActivity, TaskAttention};
+        use vapor_store::notifications::ListQuery;
+
+        let state = adopted().await;
+        let db = state.vapor_store().unwrap();
+        let report = |id, activity, attention| {
+            let event = PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity,
+                attention,
+                detail: None,
+            };
+            accepted(
+                &state,
+                &Writer::Person,
+                &body(id, "session.activity.changed", &event),
+            );
+        };
+        let message = "Request rejected by workspace";
+        for id in ["error-1", "error-2"] {
+            report(
+                id,
+                SessionActivity::NeedsYou,
+                Some(TaskAttention {
+                    kind: AttentionKind::Error,
+                    message: message.into(),
+                    since_secs: 1,
+                }),
+            );
+        }
+        let items = db
+            .notifications(&ListQuery {
+                limit: 10,
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content.need, vapor_notify::Need::Error);
+        assert_eq!(items[0].content.body.as_deref(), Some(message));
+        assert_eq!(items[0].life.count, 1);
+        let actions = &items[0].content.request.as_ref().unwrap().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "open");
+        report("recovered", SessionActivity::Working, None);
+        assert_eq!(db.needs_you_count().unwrap(), 0);
     }
 
     fn broadcasts(rx: &mut tokio::sync::broadcast::Receiver<PoolEvent>) -> usize {
@@ -550,7 +665,6 @@ mod tests {
         serde_json::from_value(record).unwrap()
     }
 
-    // spec[verify timeline.approval.shown]
     #[test]
     fn an_exit_before_the_first_report_cannot_leave_an_approval_waiting() {
         use vapor_proto::ApprovalState;
@@ -597,8 +711,6 @@ mod tests {
         );
     }
 
-    // spec[verify timeline.approval.shown]
-    // spec[verify event.envelope.identity]
     #[test]
     fn only_an_internal_request_and_exit_produce_an_internal_withdrawal() {
         use vapor_events::Origin;
@@ -818,7 +930,7 @@ mod tests {
         report: &[u8],
         new_limit: &mut Option<PoolEvent>,
     ) -> Result<Value, Refusal> {
-        super::accept_once(state, writer, report, new_limit, None)
+        super::accept_once(state, (writer, None), report, new_limit)
     }
 
     fn accept(state: &DaemonState, writer: &Writer, report: &[u8]) -> Result<Value, Refusal> {
@@ -899,11 +1011,12 @@ mod tests {
             session_id,
             account_id,
             provider,
+            reason,
             ..
         }) = effect.take()
         {
             state
-                .note_limit_seen(&session_id, &account_id, provider)
+                .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .unwrap();
         }
@@ -918,11 +1031,12 @@ mod tests {
             session_id,
             account_id,
             provider,
+            reason,
             ..
         }) = effect.take()
         {
             state
-                .note_limit_seen(&session_id, &account_id, provider)
+                .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .unwrap();
         } else {
@@ -961,6 +1075,69 @@ mod tests {
         // The same ID cannot create an effect from a different request body.
         assert!(accept_once(&state, &writer, &limit(&leased, "other"), &mut effect).is_ok());
         assert!(effect.is_none());
+
+        // Losing the sign-in is a refusal by this login, with no quota cooldown.
+        let reason = vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED;
+        state
+            .note_limit_seen(&owner, &unrelated, provider, reason)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.account(&unrelated).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::Ready
+        );
+        state
+            .note_limit_seen(&owner, &leased, provider, reason)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.account(&leased).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::SignedOut
+        );
+        let key = format!("{}{}", crate::claude_login::KEY_PREFIX, leased.0);
+        let db = state.vapor_store().unwrap();
+        let item = db.unresolved_notification(&key).unwrap().unwrap();
+        assert_eq!(item.content.need, vapor_notify::Need::Auth);
+        state.note_claude_logins(vec![(leased.clone(), None)]).await;
+        assert!(db.unresolved_notification(&key).unwrap().is_some());
+        let mut back = state.account(&leased).await.unwrap();
+        back.readiness = vapor_proto::AccountReadiness::Ready;
+        state.upsert_account(back).await.unwrap();
+        state.note_claude_logins(vec![(leased.clone(), None)]).await;
+        assert!(db.unresolved_notification(&key).unwrap().is_none());
+
+        // A provider hold outlasts a stale renewal or sign-out report.
+        let hold = vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
+        let appeal = format!("usage-provider-hold:{}", leased.0);
+        let prior = state.account(&leased).await.unwrap();
+        let history = state.quota_history(Some(&leased), 0).unwrap().marks;
+        for message in [hold, hold, reason] {
+            state
+                .note_limit_seen(&owner, &leased, provider, message)
+                .await
+                .unwrap();
+            state
+                .note_claude_logins(vec![(leased.clone(), Some(DaemonState::now_secs().into()))])
+                .await;
+            let row = state.account(&leased).await.unwrap();
+            assert!(vapor_providers::interrupted::account_held(&row));
+            assert!(!crate::auto_claim::unattended_allowed(&row));
+            assert_eq!(row.usage, prior.usage);
+            assert_eq!(
+                state.quota_history(Some(&leased), 0).unwrap().marks,
+                history
+            );
+            assert!(db.unresolved_notification(&key).unwrap().is_none());
+            let item = db.unresolved_notification(&appeal).unwrap().unwrap();
+            assert_eq!(item.content.need, vapor_notify::Need::Error);
+            assert_eq!(item.content.body.as_deref(), Some(hold));
+            let actions = item.content.request.unwrap().actions;
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].label, "Dismiss");
+        }
+        state.upsert_account(prior).await.unwrap();
+        let row = state.unhold_account(&leased).await.unwrap().unwrap();
+        assert!(vapor_providers::interrupted::account_held(&row));
     }
 
     fn accepted(state: &DaemonState, writer: &Writer, report: &[u8]) -> Value {
@@ -970,6 +1147,184 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blocked_logins_do_not_count_as_session_limits() {
+        use vapor_providers::interrupted::{
+            ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_ACCOUNT_HELD, CLAUDE_NO_ACCESS,
+            CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED,
+        };
+        let (_dir, state) = file_state("blocked-login-history");
+        for (i, (provider, reason)) in [
+            (ProviderKind::Claude, CLAUDE_SIGN_IN_EXPIRED),
+            (ProviderKind::Codex, CODEX_SIGN_IN_EXPIRED),
+            (ProviderKind::Antigravity, ANTIGRAVITY_SIGN_IN_EXPIRED),
+            (ProviderKind::Claude, CLAUDE_ACCOUNT_HELD),
+            (ProviderKind::Claude, CLAUDE_NO_ACCESS),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = PoolEvent::LimitHit {
+                session_id: SessionId(format!("s{i}")),
+                account_id: AccountId(format!("{}:a", provider.as_str())),
+                provider,
+                reason: reason.into(),
+                resolved_by_reset: false,
+            };
+            let wire = body(&format!("blocked-{i}"), "harness.limit.reached", &event);
+            accepted(&state, &Writer::Person, &wire);
+        }
+        let history = state.quota_history(None, 0).unwrap();
+        assert_eq!(history.session_limits.unwrap().total, 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_limit_reports_and_a_later_answer_reach_one_history_row() {
+        let (dir, state) = file_state("limit-history");
+        let task = adopt(&state).await;
+        let session = SessionId("s1".into());
+        let now = DaemonState::now_secs();
+        let mut progress = vapor_proto::LimitProgress {
+            seen_at_secs: now - 30,
+            ..Default::default()
+        };
+        let send = |id: &str, event: PoolEvent, progress: &vapor_proto::LimitProgress| {
+            let kind = vapor_events::map::from_pool_event(&event, None)[0].event_type;
+            let mut wire = json!({"id":id, "type":kind, "event":event});
+            wire["event"]["limit_progress"] = json!(progress);
+            accepted(&state, &Writer::Person, wire.to_string().as_bytes());
+        };
+        for id in ["first", "first", "repeat"] {
+            send(
+                id,
+                PoolEvent::LimitHit {
+                    session_id: session.clone(),
+                    account_id: AccountId("claude:a".into()),
+                    provider: ProviderKind::Claude,
+                    reason: "limit".into(),
+                    resolved_by_reset: false,
+                },
+                &progress,
+            );
+        }
+        let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+        let count = |condition: &str| {
+            db.query_row(
+                &format!("SELECT count(*) FROM session_limit_history WHERE {condition}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        // A client that did not start is no wait. Nobody with room is one.
+        for (why, waited) in [
+            (SwitchMissedWhy::NotStarted, 0),
+            (SwitchMissedWhy::NoRoom, 1),
+        ] {
+            send(
+                &format!("missed-{waited}"),
+                PoolEvent::SwitchMissed(vapor_proto::SwitchMissed {
+                    session_id: session.clone(),
+                    account_id: AccountId("claude:a".into()),
+                    provider: ProviderKind::Claude,
+                    to_account: None,
+                    why,
+                    at_secs: now - 25,
+                }),
+                &progress,
+            );
+            assert_eq!(count("action = 'waited'"), waited);
+        }
+        send(
+            "move",
+            PoolEvent::HandoffCommitted(vapor_proto::HandoffReceipt {
+                session_id: session.clone(),
+                swap_epoch: vapor_proto::SwapEpoch(1),
+                from_account: AccountId("claude:a".into()),
+                to_account: AccountId("claude:b".into()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: now - 20,
+                reason: None,
+            }),
+            &progress,
+        );
+        assert_eq!(count("action = 'moved' AND outcome IS NULL"), 1);
+        let limits = || {
+            state
+                .quota_history(None, now - 30)
+                .unwrap()
+                .session_limits
+                .unwrap()
+        };
+        let pending = limits();
+        assert_eq!(pending.went_on_without_you, 0);
+        assert_eq!(pending.exceptions[0].task_id, Some(task));
+        progress.first_answer_at_secs = Some(now - 10);
+        send(
+            "answer",
+            PoolEvent::SessionStatus {
+                session_id: session,
+                activity: vapor_proto::SessionActivity::Working,
+                attention: None,
+                detail: None,
+            },
+            &progress,
+        );
+        assert_eq!(count("outcome = 'went_on'"), 1);
+        assert_eq!(count("1"), 1);
+        let settled = limits();
+        assert_eq!((settled.total, settled.went_on_without_you), (1, 1));
+        assert!(settled.exceptions.is_empty());
+    }
+
+    /// A closed pane takes the wrapper away before it can report its end.
+    #[tokio::test]
+    async fn a_limit_ends_with_a_session_whose_program_is_gone() {
+        use vapor_proto::pool_governor::LimitOutcome;
+        let (_dir, state) = file_state("limit-of-a-closed-pane");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        for (session, pid) in [("s1", gone.id()), ("s2", std::process::id())] {
+            let request = AdoptSessionRequest {
+                native_session_id: None,
+                pid,
+                // The daemon only watches the programs of its own Mac.
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                rex_session: None,
+                rex_block: None,
+            };
+            state.adopt_session(request).await.unwrap();
+            let event = PoolEvent::LimitHit {
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                reason: "limit".into(),
+                resolved_by_reset: false,
+            };
+            let id = format!("limit-{session}");
+            let wire = body(&id, "harness.limit.reached", &event);
+            accepted(&state, &Writer::Person, &wire);
+        }
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        let limits = state
+            .quota_history(None, 0)
+            .unwrap()
+            .session_limits
+            .unwrap();
+        let mut ends: Vec<_> = (limits.exceptions.iter())
+            .map(|limit| (limit.session_id.as_str(), limit.outcome))
+            .collect();
+        ends.sort_by_key(|(session, _)| *session);
+        assert_eq!(
+            ends,
+            [("s1", LimitOutcome::Closed), ("s2", LimitOutcome::Pending)]
+        );
+    }
+
     // Each of the seven kinds: when the store does not take the log append, the report
     // is answered 503 and not marked applied; its repeat records the log event once,
     // under the session record it was applied to, and changes and broadcasts nothing
@@ -977,20 +1332,7 @@ mod tests {
     #[tokio::test]
     async fn a_report_the_log_did_not_take_is_refused_and_its_repeat_only_records_it() {
         let (dir, state) = file_state("unlogged");
-        state
-            .adopt_session(AdoptSessionRequest {
-                native_session_id: None,
-                pid: std::process::id(),
-                host_id: None,
-                session_id: SessionId("s1".into()),
-                account_id: AccountId("claude:a".into()),
-                provider: ProviderKind::Claude,
-                cwd: "/w".into(),
-                rex_session: None,
-                rex_block: None,
-            })
-            .await
-            .unwrap();
+        adopt(&state).await;
         let session = SessionId("s1".into());
         let account = AccountId("claude:a".into());
         let kinds = [

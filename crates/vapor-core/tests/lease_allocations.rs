@@ -5,10 +5,10 @@
 mod allocations;
 
 use allocations::allocations;
-use vapor_core::{PoolLedger, RoutingPolicy, lease::LeaseSelection};
+use vapor_core::{PoolLedger, RoutingPolicy};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, DrainStrategy, HostId,
-    ModelTier, ProviderKind, SessionId,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, HostId, ModelTier,
+    ProviderKind, SessionId,
 };
 
 fn harness(name: &str, readiness: AccountReadiness) -> AccountRecord {
@@ -42,60 +42,36 @@ fn request() -> AcquireLeaseRequest {
     }
 }
 
-fn measure(mut pool: PoolLedger, strategy: DrainStrategy, expected: Option<&str>) -> usize {
+fn measure(mut pool: PoolLedger, expected: Option<&str>) -> usize {
     let request = request();
     let policy = RoutingPolicy::default();
-    let selection = LeaseSelection {
-        strategy,
-        ..Default::default()
-    };
     let mut lease = None;
     let calls = allocations(|| {
-        lease = pool.acquire_with_selection(&request, 100, &policy, selection);
+        lease = pool.acquire(&request, 100, &policy);
     });
     assert_eq!(lease.as_ref().map(|l| l.account_id.0.as_str()), expected);
     pool.verify_invariants().unwrap();
     calls
 }
 
-// spec[verify routing.router.single]
 #[test]
-fn ready_harnesses_without_an_allowed_tier_need_no_ranking_allocations() {
+fn a_request_that_no_harness_can_serve_allocates_nothing() {
     let mut pool = PoolLedger::new();
-    pool.upsert_account(harness("capped", AccountReadiness::Ready));
     let mut other = harness("other", AccountReadiness::Ready);
     other.provider = ProviderKind::Codex;
-    let preferred = other.id.clone();
     pool.upsert_account(other);
     let request = AcquireLeaseRequest {
-        tier: ModelTier::Frontier,
-        allow_model_fallback: false,
+        allow_cross_provider: false,
         ..request()
     };
-    let policy = RoutingPolicy {
-        allow_cross_provider: false,
-        frontier_sessions_per_account: 0,
-        preferred_host: Some(HostId("local".into())),
-        ..Default::default()
-    };
-    for strategy in [DrainStrategy::Spread, DrainStrategy::SequentialDrain] {
-        let selection = LeaseSelection {
-            preferred_account: Some(&preferred),
-            strategy,
-            ..Default::default()
-        };
-        let calls = allocations(|| {
-            assert!(
-                pool.acquire_with_selection(&request, 100, &policy, selection)
-                    .is_none()
-            );
-        });
-        assert_eq!(calls, 0);
-        pool.verify_invariants().unwrap();
-    }
+    let policy = RoutingPolicy::default();
+    let calls = allocations(|| {
+        assert!(pool.acquire(&request, 100, &policy).is_none());
+    });
+    assert_eq!(calls, 0);
+    pool.verify_invariants().unwrap();
 }
 
-// spec[verify routing.router.single]
 #[test]
 fn held_harnesses_add_no_allocations_to_lease_selection() {
     let mut held = PoolLedger::new();
@@ -112,16 +88,10 @@ fn held_harnesses_add_no_allocations_to_lease_selection() {
     alone.upsert_account(ready.clone());
     let mut mixed = held.clone();
     mixed.upsert_account(ready);
-    for strategy in [DrainStrategy::Spread, DrainStrategy::SequentialDrain] {
-        assert_eq!(measure(held.clone(), strategy, None), 0);
-        assert_eq!(
-            measure(mixed.clone(), strategy, Some("ready")),
-            measure(alone.clone(), strategy, Some("ready"))
-        );
-    }
+    assert_eq!(measure(held, None), 0);
+    assert_eq!(measure(mixed, Some("ready")), measure(alone, Some("ready")));
 }
 
-// spec[verify routing.router.single]
 #[test]
 fn lease_selection_does_not_copy_ready_harness_metadata() {
     let mut bare = PoolLedger::new();
@@ -133,10 +103,8 @@ fn lease_selection_does_not_copy_ready_harness_metadata() {
         row.facets.insert("example".into(), "details".into());
         detailed.upsert_account(row);
     }
-    for strategy in [DrainStrategy::Spread, DrainStrategy::SequentialDrain] {
-        assert_eq!(
-            measure(detailed.clone(), strategy, Some("ready-0")),
-            measure(bare.clone(), strategy, Some("ready-0"))
-        );
-    }
+    assert_eq!(
+        measure(detailed, Some("ready-0")),
+        measure(bare, Some("ready-0"))
+    );
 }

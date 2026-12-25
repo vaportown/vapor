@@ -17,7 +17,7 @@ use axum::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -25,8 +25,8 @@ use vapor_proto::{
     TaskRecord, TaskState,
     session_approval::{Change, Limits, Status, Subject, Synchronize, valid_instance},
 };
+use vapor_store::locks::Mutex;
 
-mod checkpoint;
 mod enrollment;
 pub(crate) mod input;
 
@@ -36,7 +36,7 @@ const MAX_LIVE: usize = 512;
 type Error = StatusCode;
 
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
+pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>, tokio::sync::Notify);
 
 /// A launch can request a decision before it starts polling the host.
 /// The process identity must survive the review even in that interval.
@@ -56,6 +56,35 @@ impl Sessions {
             && live.subject.task_id == task
         {
             live.wake.send_replace(());
+        }
+    }
+
+    /// After a restart Claude can reach the daemon just before its wrapper's
+    /// first poll. Wait for that poll before spending a judgment. Older wrappers
+    /// that never poll keep the original checks after a short wait.
+    pub(crate) async fn begin_hook(
+        &self,
+        db: &vapor_store::VaporStore,
+        subject: &Subject,
+        pid: Option<u32>,
+        provider: vapor_proto::ProviderKind,
+    ) -> Result<HookPolicy, Error> {
+        let mut joined = self.1.notified();
+        let first = self.hook_policy(db, subject, pid)?;
+        if first.instance.is_some() || provider != vapor_proto::ProviderKind::Claude {
+            return Ok(first);
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let expired = tokio::time::timeout_at(until, joined).await.is_err();
+            joined = self.1.notified();
+            let current = self.hook_policy(db, subject, pid)?;
+            if current.birth != first.birth || current.revision != first.revision {
+                return Err(Error::CONFLICT);
+            }
+            if expired || current.instance.is_some() {
+                return Ok(current);
+            }
         }
     }
 
@@ -135,10 +164,6 @@ pub(crate) fn routes(allow_enrollment: bool) -> Router<DaemonState> {
             "/session-approval/launch-choice",
             post(launch_choice::record),
         )
-        .route(
-            "/session-approval/mission-checkpoint",
-            post(checkpoint::claim),
-        )
         .layer(DefaultBodyLimit::max(4096))
 }
 
@@ -162,24 +187,6 @@ fn binding(state: &DaemonState, task: &TaskRecord) -> Result<(Subject, u32), Err
         },
         pid,
     ))
-}
-
-/// The task read lock must cover both this check and the requested operation.
-pub(crate) fn live_wrapper_pid(
-    state: &DaemonState,
-    task: &TaskRecord,
-    subject: &Subject,
-) -> Option<u32> {
-    let (bound, pid) = binding(state, task).ok()?;
-    if bound != *subject || task.facets.contains_key("vapor.mission") {
-        return None;
-    }
-    let birth = vapor_os::peer::process_birth(pid)?;
-    let sessions = state.approval_controls().0.lock().ok()?;
-    sessions
-        .get(&subject.session_id)?
-        .matches(subject, pid, &birth)
-        .then_some(pid)
 }
 
 impl Presence {
@@ -298,7 +305,7 @@ fn person_setting(
         .ok_or(Error::NOT_FOUND)?
 }
 
-fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
+pub(crate) fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
     Ok(match peer {
         Some(Peer::Process(pid)) => pid,
         Some(Peer::Tcp { server, client }) => {
@@ -342,7 +349,12 @@ fn synchronize(
                 .lock()
                 .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
             let now = Instant::now();
-            sessions.retain(|_, p| now.duration_since(p.seen) < FRESH);
+            // A wrapper that moves to a new release stays the same process. The program that
+            // reported before is gone, so the new one doesn't wait until its report is old.
+            let moved = |p: &Presence| {
+                new_request && p.instance != req.instance && p.matches(&subject, pid, &birth)
+            };
+            sessions.retain(|_, p| now.duration_since(p.seen) < FRESH && !moved(p));
             if sessions.len() >= MAX_LIVE && !sessions.contains_key(&subject.session_id) {
                 return Err(Error::TOO_MANY_REQUESTS);
             }
@@ -353,6 +365,9 @@ fn synchronize(
                 return Err(Error::NOT_FOUND);
             }
             let slot = sessions.entry(subject.session_id.clone());
+            if matches!(&slot, std::collections::hash_map::Entry::Vacant(_)) {
+                state.approval_controls().1.notify_waiters();
+            }
             let live = slot.or_insert_with(|| Presence {
                 subject: subject.clone(),
                 instance: req.instance.clone(),
@@ -396,8 +411,12 @@ fn synchronize(
         .ok_or(Error::NOT_FOUND)?
 }
 
-fn sync_principal(guard: &Guard, headers: &HeaderMap) -> Result<Option<String>, Error> {
-    match guard.authenticated_writer(headers) {
+fn sync_principal(
+    guard: &Guard,
+    headers: &HeaderMap,
+    peer: Option<Peer>,
+) -> Result<Option<String>, Error> {
+    match guard.authenticated_writer(headers, peer) {
         Ok(Writer::Wrapper { session }) => Ok(Some(session)),
         // A restarted managed host may have rotated its wrapper credentials.
         // The exact registered OS process must still own this connection.
@@ -414,7 +433,8 @@ async fn sync(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let principal = match sync_principal(&guard, &headers) {
+    let peer = peer.map(|p| p.0.0);
+    let principal = match sync_principal(&guard, &headers, peer) {
         Ok(principal) => principal,
         Err(code) => return response(Err(code)),
     };
@@ -428,7 +448,6 @@ async fn sync(
     {
         return Error::FORBIDDEN.into_response();
     }
-    let peer = peer.map(|p| p.0.0);
     let poll = |wait| {
         let state = state.clone();
         let req = req.clone();
@@ -452,7 +471,7 @@ async fn sync(
         if state.event_log().is_closing() {
             return Err(Error::SERVICE_UNAVAILABLE);
         }
-        if sync_principal(&guard, &headers)? == principal {
+        if sync_principal(&guard, &headers, peer)? == principal {
             Ok(status)
         } else {
             Err(Error::FORBIDDEN)
@@ -500,15 +519,12 @@ mod tests {
         AccountId, AdoptSessionRequest, ProviderKind, SessionId, session_approval::PermissionMode,
     };
 
-    #[tokio::test]
-    async fn only_the_serving_wrapper_can_ack_the_actual_revision_and_binding() {
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        let pid = std::process::id();
-        let task = state
+    async fn adopted(state: &DaemonState, session: &str) -> vapor_proto::TaskRecord {
+        state
             .adopt_session(AdoptSessionRequest {
-                pid,
+                pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
-                session_id: SessionId("fixture-wrapper".into()),
+                session_id: SessionId(session.into()),
                 account_id: AccountId("claude:fixture".into()),
                 provider: ProviderKind::Claude,
                 cwd: "/fixture".into(),
@@ -517,7 +533,115 @@ mod tests {
                 native_session_id: None,
             })
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    // A new daemon can issue the hook's credential before the wrapper reports
+    // its launch settings. Bind the review to that first report.
+    #[tokio::test(start_paused = true)]
+    async fn a_claude_hook_waits_for_its_wrapper_after_a_restart() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task = adopted(&state, "hook").await;
+        let (subject, pid) = binding(&state, &task).unwrap();
+        let store = state.vapor_store().unwrap();
+        let controls = state.approval_controls();
+        let review = controls.begin_hook(&store, &subject, task.pid, ProviderKind::Claude);
+        tokio::pin!(review);
+        assert!(futures_util::poll!(&mut review).is_pending());
+
+        let req = Synchronize {
+            sequence: 1,
+            session_id: subject.session_id.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        synchronize(&state, Some(Peer::Process(pid)), &req, true).unwrap();
+        let std::task::Poll::Ready(Ok(policy)) = futures_util::poll!(&mut review) else {
+            panic!("the first poll should let the hook proceed");
+        };
+        assert_eq!(policy.instance, Some(req.instance));
+        assert_eq!(controls.hook_policy(&store, &subject, task.pid), Ok(policy));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_approval_back_on_does_not_revive_a_waiting_hook() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task = adopted(&state, "waiting").await;
+        let (subject, _) = binding(&state, &task).unwrap();
+        let store = state.vapor_store().unwrap();
+        let controls = state.approval_controls();
+        let review = controls.begin_hook(&store, &subject, task.pid, ProviderKind::Claude);
+        tokio::pin!(review);
+        assert!(futures_util::poll!(&mut review).is_pending());
+        for enabled in [false, true] {
+            let (revision, _) = store.session_approval(&subject).unwrap();
+            store
+                .change_session_approval(&subject, revision, enabled)
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(review.await, Err(Error::CONFLICT));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_moved_to_a_new_release_is_heard_at_once() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task = adopted(&state, "moved").await;
+        let (subject, pid) = binding(&state, &task).unwrap();
+        let owner = Some(Peer::Process(pid));
+        let mut before = Synchronize {
+            sequence: 1,
+            session_id: subject.session_id.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        let revision = synchronize(&state, owner, &before, true)
+            .unwrap()
+            .0
+            .revision;
+        before.sequence += 1;
+        before.applied_revision = Some(revision);
+        assert!(synchronize(&state, owner, &before, true).unwrap().0.applied);
+
+        // The new program counts from the start, and its limits can differ.
+        let mut after = Synchronize {
+            sequence: 1,
+            instance: "2".repeat(32),
+            limits: Limits {
+                launch_questions: false,
+                ..before.limits
+            },
+            ..before.clone()
+        };
+        let first = synchronize(&state, owner, &after, true).unwrap().0;
+        assert!(!first.applied, "it has yet to hear the setting");
+        assert!(matches!(
+            synchronize(&state, owner, &before, false),
+            Err(Error::CONFLICT)
+        ));
+        after.sequence += 1;
+        assert!(synchronize(&state, owner, &after, true).unwrap().0.applied);
+        let store = state.vapor_store().unwrap();
+        let controls = state.approval_controls();
+        let policy = controls.hook_policy(&store, &subject, Some(pid)).unwrap();
+        assert_eq!(policy.instance, Some(after.instance));
+    }
+
+    #[tokio::test]
+    async fn only_the_serving_wrapper_can_ack_the_actual_revision_and_binding() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let pid = std::process::id();
+        let task = adopted(&state, "fixture-wrapper").await;
         let (subject, _) = binding(&state, &task).unwrap();
         let mut req = Synchronize {
             sequence: 1,
@@ -578,7 +702,7 @@ mod tests {
         assert!(!off.applied && !off.enabled);
         req.instance = "2".repeat(32);
         assert!(matches!(
-            synchronize(&state, owner, &req, true),
+            synchronize(&state, owner, &req, false),
             Err(Error::CONFLICT)
         ));
         req.instance = "1".repeat(32);
@@ -629,20 +753,7 @@ mod tests {
     async fn a_recycled_process_cannot_report_or_change_a_live_approval_choice() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let pid = std::process::id();
-        let task = state
-            .adopt_session(AdoptSessionRequest {
-                pid,
-                host_id: Some(state.host_id().clone()),
-                session_id: SessionId("approval-process".into()),
-                account_id: AccountId("claude:fixture".into()),
-                provider: ProviderKind::Claude,
-                cwd: "/fixture".into(),
-                rex_session: None,
-                rex_block: None,
-                native_session_id: None,
-            })
-            .await
-            .unwrap();
+        let task = adopted(&state, "approval-process").await;
         let (subject, _) = binding(&state, &task).unwrap();
         let mut req = Synchronize {
             sequence: 1,
@@ -672,13 +783,11 @@ mod tests {
                 .is_ok()
         );
         let peer = Some(Peer::Process(pid));
-        assert_eq!(live_wrapper_pid(&state, &task, &subject), None);
         let first = synchronize(&state, peer, &req, true).unwrap().0;
         req.sequence += 1;
         req.applied_revision = Some(first.revision);
         let confirmed = synchronize(&state, peer, &req, true).unwrap().0;
         assert!(confirmed.applied && confirmed.enabled);
-        assert_eq!(live_wrapper_pid(&state, &task, &subject), Some(pid));
         assert_eq!(
             state
                 .approval_controls()
@@ -705,7 +814,6 @@ mod tests {
                 .get_mut(&subject.session_id)
                 .unwrap()
                 .process_birth = birth;
-            assert_eq!(live_wrapper_pid(&state, &task, &subject), None);
             assert!(
                 state
                     .approval_controls()

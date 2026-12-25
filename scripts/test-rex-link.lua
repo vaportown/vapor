@@ -1,0 +1,204 @@
+-- Copyright 2026 XTE Industries LLC
+-- SPDX-License-Identifier: FSL-1.1-MIT
+
+-- Run from the repository root with lua scripts/test-rex-link.lua.
+-- Exercise the shipped script with an in-memory Rex and no server.
+
+-- Lua's own notation stands in for JSON.
+local function encode(value)
+  if type(value) ~= "table" then return ("%q"):format(value) end
+  local rows = {}
+  for key, inner in pairs(value) do rows[#rows + 1] = ("[%q]=%s"):format(key, encode(inner)) end
+  table.sort(rows)
+  return "{" .. table.concat(rows, ",") .. "}"
+end
+local function decode(text) return load("return " .. text)() end
+
+-- One group with a tab for each pane. `rex` answers from this table.
+local function start(panes)
+  local server = { panes = panes, calls = {}, said = {}, tabs = {} }
+  local timers, heard, feed = {}, {}, nil
+  for block in pairs(panes) do server.tabs[block] = "tab of " .. block end
+  local answer = {}
+  answer["server.status"] = function()
+    return { api_revision = 31, started_at = "2001-09-09T01:46:40Z" }
+  end
+  answer["session.list"] = function() return { sessions = { { session_id = "g", label = "Work" } } } end
+  answer["session.view"] = function()
+    if server.silent then return nil, "code=timeout" end
+    local windows = {}
+    for block in pairs(server.panes) do
+      windows[#windows + 1] = {
+        window_id = server.tabs[block], label = "main", layers = { { blocks = { { block_id = block, label = block } } } },
+      }
+    end
+    return { windows = windows, active_window_id = server.active }
+  end
+  answer["session.focus_block"] = function(p)
+    server.active = server.tabs[p.block_id]
+    return {}
+  end
+  answer["client.list"] = function()
+    return { clients = { not server.closed and { client_id = "app", principal = { transport = "unix" } } or nil } }
+  end
+  answer["client.perform"] = function()
+    if server.refuses then return nil, server.refuses end
+    return {}
+  end
+  answer["block.method"] = function(p)
+    local pane = server.panes[p.block_id]
+    if not pane then return nil, "code=not_found" end
+    if p.method == "process" then return pane end
+    return p.method == "format" and { content = pane.text } or {}
+  end
+  answer["session.new_window"] = function() return { block_ids = { "new tab" } } end
+  answer["session.new_split"] = function() return { block_ids = { "in its place" } } end
+  rex = {
+    args = { oldest = 26, pipe = "pipe" }, json = { encode = encode, decode = decode },
+    on = function(event, run) heard[event] = run end,
+    after = function(_, run) timers[#timers + 1] = run end,
+    exec = { start = function(_, to)
+      feed = to.stdout
+      return true
+    end },
+    call = function(method, p)
+      server.calls[#server.calls + 1] = { method = method, p = p }
+      if answer[method] then return answer[method](p) end
+      return {}
+    end,
+  }
+  local write = io.write
+  io.write = function(text) server.said[#server.said + 1] = decode(text) end
+  assert(loadfile("crates/vapord/src/rex_link.lua"))()
+  -- Runs what waits for its time.
+  function server.pass()
+    local due = timers
+    timers = {}
+    for _, run in ipairs(due) do run() end
+  end
+  function server.changed() heard.session_view_changed(nil, { session_id = "g" }) end
+  function server.ask(ask)
+    ask.id = 1
+    server.calls = {}
+    feed(encode(ask) .. "\n")
+    return table.remove(server.said)
+  end
+  function server.did(method)
+    for _, call in ipairs(server.calls) do
+      if call.method == method then return call.p end
+    end
+  end
+  function server.stop() io.write = write end
+  assert(table.remove(server.said, 1).up.started == "2001-09-09T01:46:40Z")
+  server.pass()
+  return server
+end
+local function panes(said)
+  local count = 0
+  for _, group in ipairs(said.layout.groups or {}) do count = count + #(group.tabs or {}) end
+  return count
+end
+local vapor = { child = { name = "vapor", pid = 5 }, foreground = { pid = 5 } }
+local ended = { last_exit = { exit_code = 0 } }
+local function shell(text) return { child = { name = "login", pid = 6 }, foreground = { pid = 7, argv0 = "-zsh" }, text = text } end
+
+-- A group that Rex can't tell about isn't empty.
+local rex_1 = start({ one = vapor, two = vapor })
+assert(panes(table.remove(rex_1.said)) == 2)
+rex_1.silent, rex_1.panes.three, rex_1.tabs.three = true, vapor, "tab of three"
+rex_1.changed()
+for _ = 1, 3 do rex_1.pass() end
+assert(#rex_1.said == 0, "it reported a layout without its panes")
+rex_1.silent = false
+rex_1.pass()
+assert(panes(table.remove(rex_1.said)) == 3, "it never asked again")
+
+-- The app goes to the tab that has the pane at that moment.
+rex_1.tabs.two = "another tab"
+assert(rex_1.ask({ run = "focus", group = "g", block = "two", show = true }).done.shown)
+assert(rex_1.did("client.perform").args.window_id == "another tab")
+
+-- What somebody types in another terminal waits for Rex's app, when that is closed.
+local function type_in(block, from)
+  return rex_1.ask({ run = "focus", group = "g", block = block, show = true, from = from }).done
+end
+local function goes()
+  rex_1.calls = {}
+  rex_1.pass()
+  local went = rex_1.did("client.perform")
+  return went and went.args.window_id
+end
+rex_1.closed = true
+assert(not type_in("one").shown and not type_in("three").shown and not goes())
+rex_1.closed, rex_1.refuses = false, "code=client_unavailable"
+assert(goes() == "tab of three", "it didn't ask the app that opened")
+rex_1.refuses = nil
+assert(goes() == "tab of three", "it didn't ask again while the app starts")
+assert(not goes(), "it goes there again and again")
+-- The app is open by the time of the second command.
+rex_1.closed = true
+type_in("one")
+rex_1.closed = false
+assert(type_in("three").shown and not goes(), "it left the last tab")
+-- Nobody opens the app.
+rex_1.closed = true
+type_in("one")
+for _ = 1, 40 do rex_1.pass() end
+rex_1.closed = false
+assert(not goes(), "it waits for ever")
+-- The app refuses, or may still go there.
+for _, why in ipairs({ "code=refused", "code=timeout" }) do
+  rex_1.refuses = why
+  assert(type_in("one").why == why and not goes(), "it asks an app again that said " .. why)
+end
+-- Somebody clicks in Vapor's screen, and Rex doesn't know the app.
+rex_1.closed, rex_1.refuses = true, nil
+type_in("one", "two")
+rex_1.closed = false
+assert(not goes(), "a click moves an app that opens later")
+rex_1.stop()
+
+-- Vapor presses Control+D in a shell that shows the same, and closes no shell itself.
+local rex_2 = start({ used = shell("$ git commit "), over = ended, runs = vapor })
+local function typed(pid, text)
+  rex_2.ask({ run = "leave", group = "g", block = "used", shell = pid, text = text })
+  local last = rex_2.calls[#rex_2.calls].p
+  return last.method == "write" and last.args.data
+end
+assert(typed(7, "$ git commit ") == "\4")
+assert(not typed(7, "$ ") and not typed(8, "$ git commit "), "somebody is typing there")
+local function open(old)
+  return rex_2.ask({ run = "open", group = "g", instead = { group = "g", block = old } }).done.block
+end
+assert(open("used") == "new tab" and not rex_2.did("block.close"), "it closed a shell")
+assert(open("gone") == "new tab" and not rex_2.did("block.close"))
+assert(open("over") == "in its place" and rex_2.did("block.close").block_id == "over")
+local function close(block) return rex_2.ask({ run = "close", group = "g", block = block }) end
+assert(close("used").done.stays and not rex_2.did("block.close"), "it closed a shell")
+assert(close("gone").no and not rex_2.did("block.close"), "it closed a pane that it can't see into")
+assert(not close("runs").done.stays and rex_2.did("block.close").block_id == "runs")
+assert(not close("over").done.stays and rex_2.did("block.close").block_id == "over")
+rex_2.stop()
+
+local rex_3 = start({})
+-- Rex closes a pane whose program has ended, unless the program failed quickly.
+local function stays(closes, code)
+  rex_3.ask({ run = "open", group = "g", closes = closes })
+  local exit = rex_3.did("session.new_window").layout.block.options.exit
+  local ran = 600000
+  return not exit.on_completion or code ~= 0 and ran <= (exit.quick_exit_threshold_ms or 250)
+end
+assert(not stays("after_success", 0), "nobody needs the tab of a finished sign-in")
+assert(stays("after_success", 1), "nobody can read why the sign-in failed")
+assert(stays("never", 0) and stays("never", 1) and not stays("always", 1))
+-- A label from Vapor would count as the person's own, so a tab without a title gets none.
+for title, label in pairs({ ["Fix it"] = "Fix it", [""] = false }) do
+  rex_3.ask({ run = "open", group = "g", closes = "never", title = title })
+  local made = rex_3.did("session.new_window")
+  assert((made.window_label or false) == label and (made.layout.block.label or false) == label)
+end
+-- After a restart, Rex has a shell in that tab.
+rex_3.panes["new tab"] = shell("$ git commit ")
+local left = rex_3.ask({ run = "close", group = "g", block = "new tab" })
+assert(left.done.stays and not rex_3.did("block.close"), "somebody is typing in the tab of the sign-in")
+rex_3.stop()

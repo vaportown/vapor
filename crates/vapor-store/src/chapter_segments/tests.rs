@@ -2,25 +2,22 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use vapor_events::{Append, Origin, Timestamp, Trust};
-use vapor_proto::{
-    AccountId, HandoffReceipt, HostId, PoolEvent, ProviderKind, SessionId, SwapEpoch,
-};
+use vapor_proto::{AccountId, HostId, ProviderKind, SessionId};
 
 const HOST: &str = "local";
 const WRAPPER: &str = "wrapper";
-const FIRST: &str = "claude:82ad9c90e8efc1122ff0194a";
-const SECOND: &str = "codex:be091036101ef54cb90cfb22";
+const FIRST: &str = "claude:c1f47e6a1f5228eb80393333";
+const SECOND: &str = "codex:d77272415d61aab0cb4b3ca4";
 const BIRTH: &str = "same-process";
 
-fn select(db: &VaporStore, account: &str, provider: ProviderKind, digit: &str) -> TaskRecord {
+fn select(db: &VaporStore, account: &str, provider: ProviderKind, number: &str) -> TaskRecord {
     let mut t = crate::tests::sample_task("task", "Same title", 12);
     t.host_id = Some(HostId(HOST.into()));
     t.session_id = Some(SessionId(WRAPPER.into()));
     t.pid = Some(41);
     t.provider = provider;
     t.account_id = Some(AccountId(account.into()));
-    let id = "00000000-0000-0000-0000-000000000000".replace('0', digit);
+    let id = native(number);
     t.facets.insert(
         vapor_proto::NATIVE_SESSION_FACET.into(),
         serde_json::json!({
@@ -31,37 +28,13 @@ fn select(db: &VaporStore, account: &str, provider: ProviderKind, digit: &str) -
     t
 }
 
-fn switch(db: &VaporStore, from: &str, to: &str, provider: ProviderKind, trust: Trust) {
-    let event = PoolEvent::HandoffCommitted(HandoffReceipt {
-        session_id: SessionId(WRAPPER.into()),
-        swap_epoch: SwapEpoch(1),
-        from_account: AccountId(from.into()),
-        to_account: AccountId(to.into()),
-        to_provider: provider,
-        committed_at_secs: 30,
-        reason: None,
-    });
-    let draft = vapor_events::map::from_pool_event(&event, Some("task"))
-        .pop()
-        .unwrap();
-    let mut record = Append::built_in(
-        draft,
-        HOST,
-        Origin {
-            trust,
-            ..Origin::INTERNAL
-        },
-        Timestamp::from_secs(30),
-    )
-    .unwrap();
-    record.id = Some(format!("report/wrapper/{}", db.event_head().unwrap() + 1));
-    db.append_event(&record).unwrap().unwrap();
+fn native(number: &str) -> String {
+    format!("{number:0>8}-0000-0000-0000-000000000000")
 }
 
 fn seed(db: &VaporStore) -> TaskRecord {
     let a = select(db, "a", ProviderKind::Claude, "1");
     db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
-    switch(db, "a", "b", ProviderKind::Codex, Trust::Internal);
     let b = select(db, "b", ProviderKind::Codex, "2");
     db.remember_chapter_source(HOST, &b, BIRTH, SECOND).unwrap();
     b
@@ -72,7 +45,6 @@ fn earlier(db: &VaporStore, sid: &str) -> Vec<String> {
         .unwrap()
 }
 
-// spec[verify session.timeline.one-across-harnesses]
 #[test]
 fn one_wrapper_keeps_prior_sources_across_restart_without_repeating_a_returned_conversation() {
     let dir = std::env::temp_dir().join(format!("vapor-segments-{}", std::process::id()));
@@ -82,9 +54,7 @@ fn one_wrapper_keeps_prior_sources_across_restart_without_repeating_a_returned_c
         let db = VaporStore::open(&path, HOST).unwrap();
         let b = seed(&db);
         assert_eq!(earlier(&db, SECOND), [FIRST]);
-        let outbox = db.outbox_len().unwrap();
         db.remember_chapter_source(HOST, &b, BIRTH, SECOND).unwrap();
-        assert_eq!(db.outbox_len().unwrap(), outbox);
     }
     {
         let db = VaporStore::open(&path, HOST).unwrap();
@@ -100,7 +70,6 @@ fn one_wrapper_keeps_prior_sources_across_restart_without_repeating_a_returned_c
                 .unwrap()
                 .is_empty()
         );
-        switch(&db, "b", "a", ProviderKind::Claude, Trust::Internal);
         let a = select(&db, "a", ProviderKind::Claude, "1");
         db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
         assert_eq!(earlier(&db, FIRST), [SECOND]);
@@ -159,7 +128,6 @@ fn a_registered_copy_may_change_its_resume_target_and_headline_without_changing_
     resume(&mut row, "original");
     db.remember_chapter_source(HOST, &row, BIRTH, FIRST)
         .unwrap();
-    switch(&db, "a", "b", ProviderKind::Claude, Trust::Internal);
     let mut copy = select(&db, "b", ProviderKind::Claude, "2");
     resume(&mut copy, "original");
     let captured = copy.clone();
@@ -174,20 +142,65 @@ fn a_registered_copy_may_change_its_resume_target_and_headline_without_changing_
     assert!(earlier(&db, &trail).is_empty());
 }
 
+fn trail(task: &TaskRecord) -> String {
+    let (_, native) = identity(HOST, task).unwrap();
+    format!("{}:{}", task.provider.as_str(), &native[..24])
+}
+
+/// The person answers Claude Code's question, or the daemon is away and misses the report. The
+/// registration that follows is all it gets.
 #[test]
-fn only_the_four_most_recent_distinct_sources_survive() {
+fn a_copy_that_nobody_reported_keeps_the_original() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let a = select(&db, "a", ProviderKind::Claude, "1");
+    db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
+    // It goes on with the original on the other login, until the client has made the copy.
+    let b = select(&db, "b", ProviderKind::Claude, "1");
+    db.remember_chapter_source(HOST, &b, BIRTH, FIRST).unwrap();
+    assert!(earlier(&db, FIRST).is_empty());
+    let copy = select(&db, "b", ProviderKind::Claude, "2");
+    let sid = trail(&copy);
+    db.remember_chapter_source(HOST, &copy, BIRTH, &sid)
+        .unwrap();
+    assert_eq!(earlier(&db, &sid), [FIRST]);
+}
+
+#[test]
+fn a_session_that_opens_again_keeps_its_earlier_conversations() {
+    const LATER: &str = "later";
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let a = select(&db, "a", ProviderKind::Codex, "2");
+    db.remember_chapter_source(HOST, &a, BIRTH, SECOND).unwrap();
+    let b = select(&db, "b", ProviderKind::Claude, "1");
+    db.remember_chapter_source(HOST, &b, BIRTH, FIRST).unwrap();
+    assert_eq!(earlier(&db, FIRST), [SECOND]);
+
+    // Somebody closed it. Now a new wrapper goes on with it, on a third login.
+    let go_on = |number: &str| {
+        let mut row = select(&db, "c", ProviderKind::Claude, number);
+        (row.session_id, row.pid) = (Some(SessionId(LATER.into())), Some(42));
+        db.upsert_task(&row).unwrap();
+        let sid = trail(&row);
+        db.remember_chapter_source(HOST, &row, "a new process", &sid)
+            .unwrap();
+        db.earlier_chapter_sources(HOST, "task", LATER, &sid)
+            .unwrap()
+    };
+    assert_eq!(go_on("1"), [SECOND]);
+    assert_eq!(go_on("3"), [SECOND, FIRST]);
+
+    // It went from Codex to Claude Code. The person began the last one with `/clear`.
+    let left = |host: &str, sid: &str| db.sessions_that_left(host, sid).unwrap();
+    assert_eq!(left(HOST, SECOND), ["task"]);
+    assert!(left(HOST, FIRST).is_empty());
+    assert!(left("away", SECOND).is_empty());
+}
+
+#[test]
+fn only_the_most_recent_distinct_sources_survive() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let mut all = Vec::new();
-    for n in 1..=7 {
-        if n > 1 {
-            switch(
-                &db,
-                &(n - 1).to_string(),
-                &n.to_string(),
-                ProviderKind::Claude,
-                Trust::Internal,
-            );
-        }
+    for n in 1..=LIMIT + 3 {
         let row = select(&db, &n.to_string(), ProviderKind::Claude, &n.to_string());
         let trail = format!("claude:{}", &identity(HOST, &row).unwrap().1[..24]);
         db.remember_chapter_source(HOST, &row, BIRTH, &trail)
@@ -198,35 +211,15 @@ fn only_the_four_most_recent_distinct_sources_survive() {
 }
 
 #[test]
-fn unverified_missing_ambiguous_and_recycled_wrapper_switches_are_not_a_chain() {
-    for change in 0..5 {
+fn another_process_cannot_go_on_with_the_conversations_of_a_session() {
+    for (pid, birth) in [(41, "recycled"), (42, BIRTH)] {
         let db = VaporStore::open_in_memory(HOST).unwrap();
         let a = select(&db, "a", ProviderKind::Claude, "1");
         db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
-        if change != 0 {
-            switch(
-                &db,
-                if change == 4 { "wrong" } else { "a" },
-                "b",
-                ProviderKind::Codex,
-                if change == 1 {
-                    Trust::Legacy
-                } else {
-                    Trust::Internal
-                },
-            );
-        }
-        if change == 2 {
-            switch(&db, "a", "b", ProviderKind::Codex, Trust::Internal);
-        }
-        let b = select(&db, "b", ProviderKind::Codex, "2");
-        db.remember_chapter_source(
-            HOST,
-            &b,
-            if change == 3 { "recycled" } else { BIRTH },
-            SECOND,
-        )
-        .unwrap();
-        assert!(earlier(&db, SECOND).is_empty(), "{change}");
+        let mut b = select(&db, "b", ProviderKind::Codex, "2");
+        b.pid = Some(pid);
+        db.upsert_task(&b).unwrap();
+        db.remember_chapter_source(HOST, &b, birth, SECOND).unwrap();
+        assert!(earlier(&db, SECOND).is_empty(), "{pid} {birth}");
     }
 }

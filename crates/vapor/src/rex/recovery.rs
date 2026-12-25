@@ -4,7 +4,8 @@
 //! Report a fixed command to Rex. A fresh wrapper verifies its private
 //! checkpoint before asking the original client to open the conversation.
 
-mod options;
+#[path = "recovery/options.rs"]
+mod client_options;
 mod recorder;
 
 pub(crate) use recorder::Recorder;
@@ -12,14 +13,16 @@ pub(crate) use recorder::Recorder;
 use crate::VaporClient;
 use crate::approvals::ApprovalMode;
 use crate::swap::RunnerConfig;
+use crate::swap::settings::Permissions;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_os::private_file;
-use vapor_proto::{AccountRecord, ProviderKind};
+use vapor_proto::{AccountRecord, ProviderKind, RESUME_FACET, TaskRecord};
 use vapor_providers::rex_recovery::{
-    Checkpoint, Claim, Recovery, Replacement, Server, View, reference,
+    Checkpoint, Claim, Options, Recovery, Server, View, reference,
 };
+use vapor_providers::session_options::Saved;
 use vapor_providers::trail::{profile_key, uuid};
 
 const RULE: &str =
@@ -61,8 +64,8 @@ fn now() -> u64 {
 }
 
 /// A different installation must not treat a missing pane as a restart.
-fn server(block: &str, moved: Option<&Replacement>) -> Option<Server> {
-    let view = View::inspect(&super::find_rex_binary()?, block, moved)?;
+fn server(block: &str) -> Option<Server> {
+    let view = View::inspect(&super::find_rex_binary()?, block)?;
     (view.pane?.foreground == Some(std::process::id())).then_some(view.server)
 }
 
@@ -91,17 +94,16 @@ fn file_matches(item: &Checkpoint, root: &Path) -> bool {
         return false;
     }
     match item.provider {
+        // `/cd` and a worktree move it to the project of another folder.
         ProviderKind::Claude => {
-            rel == &Path::new("projects")
-                .join(vapor_providers::claude::slug_for_cwd(&item.cwd))
-                .join(format!("{id}.jsonl"))
+            rel.starts_with("projects")
+                && rel.components().count() == 3
+                && rel.ends_with(format!("{id}.jsonl"))
         }
         ProviderKind::Codex => {
             rel.starts_with("sessions")
-                && rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with("rollout-") && n.ends_with(&format!("-{id}.jsonl"))
-                })
-                && crate::trail::codex_subscription_rollout(&root.join(rel), id, &item.cwd)
+                && vapor_providers::codex::conversation_of(rel) == Some(id)
+                && crate::trail::codex_subscription_rollout(&root.join(rel), id)
         }
         ProviderKind::Antigravity => rel == &Path::new("conversations").join(format!("{id}.db")),
     }
@@ -122,7 +124,7 @@ pub(crate) fn verify_account(item: &Checkpoint, account: &AccountRecord) -> Resu
 }
 
 fn same_place(item: &Checkpoint, home: &Path, cwd: &Path, block: &str) -> bool {
-    (item.block == block || item.replacement.is_some())
+    item.block == block
         && vapor_providers::host_identity::load_host_id(home).as_ref() == Some(&item.host)
         && cwd == Path::new(&item.cwd)
         && profile_key(cwd).as_ref() == Some(&item.cwd_key)
@@ -145,7 +147,7 @@ pub(crate) async fn prepare(id: &str) -> Result<Box<Checkpoint>, String> {
     if !same_place(&item, &home, &cwd, &block) {
         return Err("This pane, host, or folder differs from the saved session.".into());
     }
-    let here = server(&block, None).ok_or("Rex could not confirm this terminal.")?;
+    let here = server(&block).ok_or("Rex could not confirm this terminal.")?;
     if !item.admits(&block, &here) {
         return Err("This Rex server differs from the saved session.".into());
     }
@@ -194,12 +196,9 @@ pub(crate) async fn claim(
         Some(allowed) => allowed,
         // A CLI update can precede the daemon's idle restart. Earlier
         // daemons can adopt an ordinary session in its original pane.
-        None if item.block == claim.block && item.replacement.is_none() => {
-            restore_with_earlier_host(client, &claim, item, config).await?
-        }
-        None => return Err("Update the local Vapor service to restore a missing pane.".into()),
+        None => restore_with_earlier_host(client, &claim, item, config).await?,
     };
-    Ok(may_continue && item.working && config.auto_continue)
+    Ok(may_continue && config.auto_continue)
 }
 
 async fn restore_with_earlier_host(
@@ -226,14 +225,11 @@ async fn restore_with_earlier_host(
         Some(task) => eligible(task, item) && !task.resumes_native_conversation(),
         None => {
             !tasks.iter().any(|t| t.id == owner)
-                && server(&claim.block, None)
-                    .is_some_and(|here| item.after_upgrade(&claim.block, &here))
+                && server(&claim.block).is_some_and(|here| item.after_upgrade(&claim.block, &here))
         }
     };
     if !can_restore
-        || tasks
-            .iter()
-            .any(|other| competing(other, item, &claim.block, owner))
+        || tasks.iter().any(|other| competing(other, item, owner))
         || !item.processes_gone()
     {
         return Err("Vapor could not confirm the interrupted session.".into());
@@ -265,26 +261,479 @@ async fn restore_with_earlier_host(
             },
         )
         .await?;
-    Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
+    let working = task.state == TaskState::Working && task.attention.is_none();
+    Ok(settings.continue_work && item.working && working)
 }
 
-pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), String> {
-    let opts = &item.options;
-    config.extra_args = options::arguments(item.provider, opts)
-        .ok_or("Vapor cannot verify the saved client options.")?;
+/// Registration and the Rex recorder both save the session's launch choices.
+/// The initial file reading is only for the first client. Saving it would
+/// turn a temporary Off into a permanent opt-out on reopen.
+mod options {
+    use super::*;
+    use crate::swap::running::Kept;
+    use vapor_proto::AccountId;
+
+    pub(super) fn capture(
+        config: &RunnerConfig,
+        kind: ProviderKind,
+        login: &AccountId,
+        used: Option<&Kept>,
+    ) -> Option<Options> {
+        // A checkpoint restores a session without the person, so it takes all of them or none.
+        let (options, all) = known(config, kind, login, used);
+        all.then_some(options)
+    }
+
+    /// The options that can be saved, and whether these are all of them.
+    pub(super) fn known(
+        config: &RunnerConfig,
+        kind: ProviderKind,
+        login: &AccountId,
+        used: Option<&Kept>,
+    ) -> (Options, bool) {
+        let (mut options, all) = client_options::known(config, kind, login, used);
+        if let Some((reader, _)) = &config.settings {
+            let mode = match (reader.limit, reader.permissions.fixed) {
+                (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
+                (ApprovalMode::Review, Some(ApprovalMode::Review)) => "fixed-review",
+                (limit, _) => limit.as_str(),
+            };
+            options.permissions = if reader.permissions.no_copy {
+                format!("no-copy:{mode}")
+            } else {
+                mode.to_owned()
+            };
+        }
+        (options, all)
+    }
+}
+
+/// The same allowlist as a checkpoint, even if Rex recovery is off. A board choice
+/// is resolved only once the lease is known. The spawn report supplies that result.
+/// An option that Vapor doesn't know never discards the mode, the model, or the person's
+/// limits on automatic help.
+pub(crate) fn for_registration(config: &RunnerConfig) -> Options {
+    let mut own = config.clone();
+    own.started = None;
+    let login = vapor_proto::AccountId(String::new());
+    options::known(&own, own.provider, &login, None).0
+}
+
+/// Options belonging to one program are not arguments to another after a switch.
+pub(crate) fn launched_options(
+    saved: &Options,
+    original: ProviderKind,
+    provider: ProviderKind,
+    launch: Option<&vapor_proto::dispatch::Launched>,
+) -> Options {
+    let mut next = saved.clone();
+    if original != provider {
+        next.model = None;
+        next.effort = None;
+        next.approval = None;
+        next.sandbox = None;
+        next.mode = None;
+    }
+    if let Some(launch) = launch {
+        next.model = (!launch.model.is_empty()).then(|| launch.model.clone());
+        next.effort = launch.effort.map(|level| level.name().to_owned());
+        if client_options::arguments(provider, &next).is_none() {
+            next.model = None;
+            next.effort = None;
+        }
+    }
+    next
+}
+
+/// The options that a lost session's client ran with. Vapor opens it again with them, so that
+/// answers that were off stay off.
+pub(crate) fn kept_options(task: &TaskRecord) -> Option<Saved> {
+    let kept = task
+        .facets
+        .get(RESUME_FACET)
+        .and_then(|r| r.get("options"))
+        .or_else(|| task.facets.get(vapor_providers::session_options::FACET));
+    kept.cloned().map(Saved::from)
+}
+
+/// Goes on with the saved options, whichever release saved them. No session ends over one that
+/// this release can't use: it is left out, and [`RunnerConfig::left_out`] names it.
+pub(crate) fn apply(config: &mut RunnerConfig, saved: &Options) -> Permissions {
+    let mut opts = saved.clone();
+    let unknown = client_options::leave_out_unknown(config.provider, &mut opts);
+    config.left_out.extend(unknown.into_iter().map(Into::into));
+    // Nobody can tell how much a lost limit allowed, or whether an option that only another
+    // release knows is one. Without these the client does no more than before.
+    let no_limits = [
+        "model",
+        "effort",
+        "permissions",
+        "native_review",
+        "launch_questions",
+        "retries",
+        "followup",
+        "primer",
+    ];
+    if !config
+        .left_out
+        .iter()
+        .all(|name| no_limits.contains(&&**name))
+    {
+        client_options::only_read(config.provider, &mut opts);
+    }
+    let args = client_options::arguments(config.provider, &opts).unwrap_or_default();
+    config.use_saved_args(args);
     config.pin_initial_provider = true;
     config.native_auto_review &= opts.native_review;
     config.auto_approve_folder &= opts.launch_questions;
     config.auto_continue &= opts.retries;
     config.auto_followup &= opts.followup;
     config.primer &= opts.primer;
-    config.approvals.mode = match (
-        config.approvals.mode,
-        ApprovalMode::parse(&opts.permissions),
-    ) {
-        (ApprovalMode::Off, _) | (_, None | Some(ApprovalMode::Off)) => ApprovalMode::Off,
-        (ApprovalMode::Review, _) | (_, Some(ApprovalMode::Review)) => ApprovalMode::Review,
-        _ => ApprovalMode::Auto,
+    // Keep the existing string field. Older wrappers treat unfamiliar
+    // choices as Off. A plain "auto" was never proof of an explicit flag.
+    let no_copy = opts.permissions.strip_prefix("no-copy:");
+    let (limit, fixed) = match no_copy.unwrap_or(&opts.permissions) {
+        "fixed-auto" => (ApprovalMode::Auto, Some(ApprovalMode::Auto)),
+        "fixed-review" => (ApprovalMode::Review, Some(ApprovalMode::Review)),
+        value => {
+            let limit = ApprovalMode::parse(value);
+            if limit.is_none() {
+                config.left_out.push("permissions".into());
+            }
+            (limit.unwrap_or(ApprovalMode::Off), None)
+        }
     };
-    Ok(())
+    config.approvals.mode = Permissions::restrict(config.approvals.mode, limit);
+    config.left_out.sort();
+    config.left_out.dedup();
+    Permissions {
+        fixed,
+        no_copy: no_copy.is_some(),
+    }
+}
+
+/// What the person should know about saved options that this release can't use.
+pub(crate) fn left_out_notice(config: &RunnerConfig) -> Option<String> {
+    let names = config.left_out.join(", ");
+    let names = names.escape_debug();
+    (!config.left_out.is_empty())
+        .then(|| format!("This version can't use these saved options of the session: {names}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // [sessions.options] [settings.now]
+    #[test]
+    fn a_move_and_repeated_reopens_keep_launch_choices_and_reread_files() {
+        use crate::approvals::ApprovalSettings;
+        use crate::swap::settings::Reader;
+        use ProviderKind::{Claude, Codex};
+        use vapor_proto::settings::Saved;
+
+        let home = tempfile::tempdir().unwrap();
+        let path = ApprovalSettings::path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let saved = home.path().join(Saved::FILE);
+        let login = vapor_proto::AccountId("fixture".into());
+        for fixed in [
+            None,
+            Some(ApprovalMode::Off),
+            Some(ApprovalMode::Review),
+            Some(ApprovalMode::Auto),
+        ] {
+            let mut config = RunnerConfig::new(Claude, "/work");
+            config.native_auto_review = true;
+            let mut permissions = Permissions {
+                fixed,
+                no_copy: false,
+            };
+            for opening in 0..3 {
+                let auto = opening == 1;
+                let mode = if auto {
+                    ApprovalMode::Auto
+                } else {
+                    ApprovalMode::Off
+                };
+                std::fs::write(&path, json!({"mode": mode.as_str()}).to_string()).unwrap();
+                std::fs::write(
+                    &saved,
+                    json!({"confirmed": 1, "continue-turns": auto}).to_string(),
+                )
+                .unwrap();
+                let reader = Reader::start(
+                    &config,
+                    permissions,
+                    false,
+                    Some(home.path().to_owned()),
+                    |name| {
+                        (opening == 0 && name == "VAPOR_AUTO_SWITCH_SLOT").then(|| "0".to_owned())
+                    },
+                )
+                .unwrap();
+                let initial = reader.request().blocking_recv().unwrap().0;
+                let expected = fixed.unwrap_or(mode);
+                assert_eq!(initial.approvals.mode, expected);
+                assert_eq!(initial.approve_folder, expected == ApprovalMode::Auto);
+                assert!(!initial.copy_conversation);
+                assert_eq!(initial.continue_turns, auto);
+                assert_eq!(
+                    initial.followup_turns,
+                    auto && expected == ApprovalMode::Auto
+                );
+                config.use_settings(reader, initial);
+                assert_eq!(
+                    config.native_auto_review,
+                    fixed.is_none_or(|mode| mode == ApprovalMode::Auto)
+                );
+
+                let moved =
+                    launched_options(&for_registration(&config), config.provider, Codex, None);
+                let checkpoint = options::capture(&config, Codex, &login, None).unwrap();
+                assert_eq!(moved, checkpoint);
+                let mut next = RunnerConfig::new(Codex, "/work");
+                next.native_auto_review = true;
+                permissions = apply(&mut next, &checkpoint);
+                config = next;
+            }
+        }
+    }
+
+    #[test]
+    fn an_environment_choice_survives_without_the_original_environment() {
+        use crate::swap::settings::Reader;
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.auto_continue = false;
+        config.auto_followup = false;
+        let reader = Reader::start(&config, Permissions::default(), false, None, |name| {
+            (name == "VAPOR_APPROVALS").then(|| "review".to_owned())
+        })
+        .unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader, initial);
+        let saved = for_registration(&config);
+        let mut next = RunnerConfig::new(config.provider, "/work");
+        let permissions = apply(&mut next, &saved);
+        let reader = Reader::start(&next, permissions, false, None, |_| None).unwrap();
+        let restored = reader.request().blocking_recv().unwrap().0;
+        assert_eq!(restored.approvals.mode, ApprovalMode::Review);
+        assert!(!restored.approve_folder && !restored.continue_turns && !restored.followup_turns);
+        assert!(restored.copy_conversation);
+    }
+
+    // [sessions.options] [approvals.off]
+    #[test]
+    fn registration_keeps_limits_even_with_an_option_that_cannot_be_replayed() {
+        for unknown in [false, true] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.approvals.mode = ApprovalMode::Off;
+            config.native_auto_review = false;
+            config.auto_approve_folder = false;
+            config.auto_continue = false;
+            config.auto_followup = false;
+            config.primer = false;
+            config.extra_args = vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "xhigh".into(),
+            ];
+            if unknown {
+                config
+                    .extra_args
+                    .extend(["--unknown".into(), "private".into()]);
+            }
+            let saved = for_registration(&config);
+            assert!(!json!(saved).to_string().contains("private"));
+            let mut next = RunnerConfig::new(ProviderKind::Claude, "/work");
+            next.approvals.mode = ApprovalMode::Auto;
+            next.native_auto_review = true;
+            next.auto_approve_folder = true;
+            next.auto_continue = true;
+            next.auto_followup = true;
+            next.primer = true;
+            apply(&mut next, &saved);
+            assert_eq!(next.approvals.mode, ApprovalMode::Off);
+            assert!(!next.native_auto_review && !next.auto_approve_folder && !next.auto_continue);
+            assert!(!next.auto_followup && !next.primer);
+            if !unknown {
+                assert_eq!(next.extra_args, config.extra_args);
+            }
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn a_board_launch_supplies_the_model_and_level_for_the_next_opening() {
+        use vapor_proto::home::{Client, Effort};
+        let kind = ProviderKind::Claude;
+        let mut config = RunnerConfig::new(kind, "/work");
+        config.approvals.mode = ApprovalMode::Off;
+        let flags = for_registration(&config);
+        let ran = vapor_proto::dispatch::Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Xhigh),
+            changed: false,
+        };
+        let saved = launched_options(&flags, kind, kind, Some(&ran));
+        let mut next = RunnerConfig::new(kind, "/work");
+        apply(&mut next, &saved);
+        assert_eq!(
+            next.extra_args,
+            ["--model", "claude-opus-5-6", "--effort", "xhigh"]
+        );
+        let switched = launched_options(&saved, kind, ProviderKind::Codex, None);
+        assert!(switched.model.is_none() && switched.effort.is_none());
+        assert_eq!(switched.permissions, "off");
+    }
+
+    /// The start of a session with the options that another release saved.
+    fn goes_on(kind: ProviderKind, saved: &serde_json::Value) -> (RunnerConfig, Permissions) {
+        let saved = Saved::from(saved.clone());
+        let mut config = RunnerConfig::new(kind, "/work");
+        config.approvals.mode = ApprovalMode::Auto;
+        config.native_auto_review = true;
+        config.left_out = saved.left_out;
+        let permissions = apply(&mut config, &saved.options);
+        (config, permissions)
+    }
+
+    fn all_on(permissions: &str) -> serde_json::Value {
+        json!({
+            "model": null, "effort": null, "sandbox": null, "approval": null, "mode": null,
+            "permissions": permissions, "native_review": true, "launch_questions": true,
+            "retries": true, "followup": true, "primer": true,
+        })
+    }
+
+    /// These lists never change. A session that version 0.8.0 started can move into this
+    /// release with any of them, or be opened again.
+    #[test]
+    fn every_option_that_0_8_0_can_save_counts() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        const LEVELS: &str = "none minimal low medium high xhigh persistent max ultra";
+        for (kind, name, values) in [
+            (Claude, "model", "opus claude-opus-5-6"),
+            (Claude, "effort", LEVELS),
+            (
+                Claude,
+                "mode",
+                "default plan manual acceptEdits auto dontAsk",
+            ),
+            (Codex, "model", "gpt-6.3-astra"),
+            (Codex, "effort", LEVELS),
+            (Codex, "sandbox", "read-only workspace-write"),
+            (Codex, "approval", "untrusted on-request on-failure never"),
+            (Antigravity, "model", "gemini-4-neon-xhigh"),
+            (Antigravity, "effort", LEVELS),
+            (Antigravity, "mode", "plan accept-edits auto"),
+        ] {
+            for value in values.split(' ') {
+                let mut saved = all_on("auto");
+                saved[name] = json!(value);
+                let (config, _) = goes_on(kind, &saved);
+                assert!(config.left_out.is_empty(), "{name} {value}");
+                assert_eq!(config.approvals.mode, ApprovalMode::Auto);
+                let last = config.extra_args.last().unwrap();
+                assert!(last.ends_with(value), "{name} {value}: {last}");
+            }
+        }
+        use ApprovalMode::{Auto, Off, Review};
+        for (mode, limit, fixed) in [
+            ("auto", Auto, None),
+            ("review", Review, None),
+            ("off", Off, None),
+            ("fixed-auto", Auto, Some(Auto)),
+            ("fixed-review", Review, Some(Review)),
+        ] {
+            for copies in ["", "no-copy:"] {
+                let saved = all_on(&format!("{copies}{mode}"));
+                let (config, permissions) = goes_on(Claude, &saved);
+                assert_eq!((config.approvals.mode, permissions.fixed), (limit, fixed));
+                assert_eq!(permissions.no_copy, !copies.is_empty());
+                assert!(config.left_out.is_empty() && config.native_auto_review);
+            }
+        }
+    }
+
+    #[test]
+    fn an_option_that_this_release_does_not_know_never_ends_a_session() {
+        use ProviderKind::{Claude, Codex};
+        let mut saved = all_on("no-copy:auto");
+        assert_eq!(left_out_notice(&goes_on(Claude, &saved).0), None);
+        saved["model"] = json!("opus");
+        saved["mode"] = json!("acceptEdits");
+        saved["effort"] = json!("tremendous");
+        saved["retries"] = json!("often");
+        let (config, permissions) = goes_on(Claude, &saved);
+        assert_eq!(config.left_out, ["effort", "retries"]);
+        let args = ["--model", "opus", "--permission-mode", "acceptEdits"];
+        assert_eq!(config.extra_args, args);
+        assert_eq!(config.approvals.mode, ApprovalMode::Auto);
+        assert!(config.native_auto_review && !config.auto_continue && permissions.no_copy);
+
+        // Nobody can tell how much a lost limit allowed, so the client gets its strictest. An
+        // option that only another release knows can be a limit too.
+        for (name, lost) in [
+            ("mode", json!("everything")),
+            ("mode", json!(7)),
+            ("may\u{1b}write", json!(false)),
+        ] {
+            let mut saved = saved.clone();
+            saved[name] = lost;
+            let (config, permissions) = goes_on(Claude, &saved);
+            assert_eq!(config.left_out, ["effort", name, "retries"]);
+            let args = ["--model", "opus", "--permission-mode", "plan"];
+            assert_eq!(config.extra_args, args);
+            assert_eq!(config.approvals.mode, ApprovalMode::Off);
+            assert!(!config.native_auto_review && permissions.no_copy);
+            let notice = left_out_notice(&config).unwrap();
+            assert!(!notice.contains(char::is_control), "{notice}");
+        }
+        let mut saved = all_on("superb");
+        let (config, _) = goes_on(Codex, &saved);
+        assert_eq!(config.left_out, ["permissions"]);
+        assert_eq!(config.approvals.mode, ApprovalMode::Off);
+        saved["sandbox"] = json!("wide-open");
+        let (config, _) = goes_on(Codex, &saved);
+        assert_eq!(config.left_out, ["sandbox"]);
+        let args = ["--sandbox", "read-only", "--ask-for-approval", "on-request"];
+        assert_eq!(config.extra_args, args);
+    }
+
+    #[test]
+    fn a_session_opens_again_with_the_limits_that_it_had() {
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "", "title": "", "provider": "claude", "cwd": "/",
+            "project": "test", "rex_session": "test", "state": "launching", "headline": "",
+            "created_at_secs": 1, "updated_at_secs": 1,
+            "facets": {RESUME_FACET: {"options": {
+                "model": "claude-opus-9", "mode": "plan", "permissions": "off",
+                "native_review": false, "launch_questions": false, "retries": false,
+                "followup": false, "primer": true,
+            }}},
+        }))
+        .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/");
+        config.started = Some((
+            "/".into(),
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Fable, None),
+        ));
+        config.approvals.mode = ApprovalMode::Auto;
+        config.auto_approve_folder = true;
+        config.auto_continue = true;
+        apply(&mut config, &kept_options(&task).unwrap().options);
+        let args = ["--model", "claude-opus-9", "--permission-mode", "plan"];
+        assert_eq!(config.extra_args, args);
+        assert_eq!(
+            config.started.unwrap().1.family,
+            vapor_proto::home::Family::Fable
+        );
+        assert_eq!(config.approvals.mode, ApprovalMode::Off);
+        assert!(!config.auto_approve_folder && !config.auto_continue);
+    }
 }

@@ -1,0 +1,1195 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::fit;
+use crate::sample::{NOW, busy};
+use crate::view::Piece;
+use proptest::prelude::*;
+
+pub(super) fn cx(width: u16) -> Cx {
+    Cx {
+        width,
+        rows: 20,
+        focused: true,
+        now: NOW,
+        utc_offset: 0,
+        pictures: false,
+        room: None,
+        tall: false,
+        tiles: false,
+        beside: None,
+    }
+}
+
+fn draw(part: &Sessions, home: &Home, width: u16) -> String {
+    text(&part.lines(home, &cx(width)))
+}
+
+/// The row with the words of the heading.
+fn heading(part: &Sessions, home: &Home, width: u16) -> Line {
+    let head = part.head(home, &cx(width)).unwrap();
+    head.rows(width, false, true).remove(0)
+}
+
+/// The heading in a pane of this width.
+pub(super) fn head(part: &Sessions, home: &Home, width: u16) -> String {
+    heading(part, home, width).text()
+}
+
+/// The word of the heading that stands on a pill.
+fn pill(part: &Sessions, home: &Home) -> Option<String> {
+    let words = heading(part, home, 75).left.into_iter();
+    let mut on = words.filter_map(|piece| match piece {
+        Piece::Text {
+            text,
+            tone: Tone::On,
+            ..
+        } => Some(text),
+        _ => None,
+    });
+    on.next()
+}
+
+pub(super) fn text(lines: &[Line]) -> String {
+    let rows = lines.iter().map(|line| {
+        let mark = if line.marked {
+            '>'
+        } else {
+            line.edge.unwrap_or(' ')
+        };
+        let text = format!("{mark}{}{}", " ".repeat(line.indent.into()), line.text());
+        text.trim_end().to_owned()
+    });
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+/// Shift+Tab, which changes the order.
+const SORT: Key = Key {
+    shift: true,
+    ..Key::plain(Code::Tab)
+};
+
+fn press(part: &mut Sessions, home: &Home, codes: &[Code]) -> Did {
+    let mut did = Did::Done;
+    for code in codes {
+        did = part.key(Key::plain(*code), home, &cx(75));
+    }
+    did
+}
+
+fn say(part: &mut Sessions, home: &Home, words: &str) -> Did {
+    let mut did = Did::Done;
+    for letter in words.chars() {
+        did = press(part, home, &[Code::Char(letter)]);
+    }
+    did
+}
+
+fn opened(home: &Home) -> Sessions {
+    let mut part = Sessions::default();
+    press(&mut part, home, &[Code::Enter]);
+    assert!(part.open());
+    part
+}
+
+/// The titles on screen, from the top.
+fn titles(part: &Sessions, home: &Home) -> Vec<String> {
+    let items = part.items(home, &cx(75)).into_iter();
+    let titles = items.filter_map(|item| match item {
+        Item::Session(id) => part.all(home).find(|s| s.id == id).map(|s| s.title.clone()),
+        _ => None,
+    });
+    titles.collect()
+}
+
+fn asks(did: &Did) -> Option<&HomeRequest> {
+    match did {
+        Did::And(Then::Ask(request)) => Some(request),
+        _ => None,
+    }
+}
+
+/// The question for the closed sessions that fit these words.
+fn closed(words: &str) -> HomeRequest {
+    HomeRequest::FindClosed {
+        words: words.into(),
+    }
+}
+
+/// The daemon answers that question with these sessions, by their IDs and titles.
+fn answer(part: &mut Sessions, home: &Home, words: &str, found: &[(&str, &str)]) {
+    let sessions = found.iter().map(|(id, title)| Session {
+        id: (*id).into(),
+        title: (*title).into(),
+        ..busy().sessions.remove(13)
+    });
+    let reply = HomeReply::Found {
+        sessions: sessions.collect(),
+        chapters: Vec::new(),
+    };
+    let did = part.reply_to(&closed(words), reply, home, &cx(75));
+    assert_eq!(did, Did::Done);
+}
+
+// [screen.way-back]
+#[test]
+fn the_last_row_leads_to_the_closed_sessions_and_esc_leads_back() {
+    let mut home = Home::empty();
+    home.recently_closed = 12;
+    for tiles in [false, true] {
+        for tap in [false, true] {
+            let mut part = Sessions::default();
+            let cx = Cx {
+                tiles,
+                room: Some(20),
+                ..cx(60)
+            };
+            let lines = if tiles {
+                let wall = part.tiles(&home, &cx);
+                let key = &wall.groups[0].items[0];
+                part.go_to(key, &home, &cx);
+                part.tile(key, &home, &cx)
+            } else {
+                part.lines(&home, &cx)
+            };
+            let row = text(&lines);
+            assert_eq!(
+                row.trim_start_matches(['>', ' ']),
+                "↺ 12 closed in the last 7 days"
+            );
+            assert_eq!(part.wants(&home, &cx), None);
+            if tap {
+                part.tap(lines[0].tap.as_ref().unwrap(), &home, &cx);
+            } else {
+                part.key(Key::plain(Code::Enter), &home, &cx);
+            }
+            assert_eq!((part.open(), part.show), (false, Show::Closed));
+            assert_eq!(part.wants(&home, &cx), Some(closed("")));
+            let esc = Key::plain(Code::Esc);
+            assert_eq!(part.key(esc, &home, &cx), Did::Done);
+            assert_eq!(part.show, Show::All);
+            assert_eq!(part.key(esc, &home, &cx), Did::Pass);
+        }
+    }
+    home.recently_closed = 0;
+    let part = Sessions::default();
+    assert_eq!(part.head(&home, &cx(60)), None);
+    assert!(part.lines(&home, &cx(60)).is_empty());
+}
+
+// [screen.way-back] [sessions.reopen]
+#[test]
+fn reopening_the_last_session_closes_the_closed_list() {
+    for width in [40, 60, 80, 240] {
+        let cx = Cx {
+            tiles: width == 240,
+            room: Some(20),
+            ..cx(width)
+        };
+        for tap in [false, true] {
+            let mut home = Home::empty();
+            home.recently_closed = 1;
+            let mut part = Sessions::default();
+            part.tap(&Tap("list".into()), &home, &cx);
+            assert_eq!(part.wants(&home, &cx), Some(closed("")));
+            answer(&mut part, &home, "", &[("s0", "Build")]);
+            if cx.tiles {
+                part.go_to("s0", &home, &cx);
+            }
+            let did = if tap {
+                part.tap(&Tap("open s0".into()), &home, &cx)
+            } else {
+                part.key(Key::plain(Code::Enter), &home, &cx)
+            };
+            let request = asks(&did).unwrap();
+            assert!(matches!(request, HomeRequest::Open { session, .. } if session == "s0"));
+            if tap {
+                part.reply_to(request, HomeReply::Done, &home, &cx);
+            }
+            assert!(part.open(), "the feed still shows no open session");
+            home.recently_closed = 0;
+            let mut session = busy().sessions.remove(0);
+            session.state = SessionState::Done;
+            home.sessions.push(session);
+            part.changed(&home, &cx);
+            if !tap {
+                part.reply_to(request, HomeReply::Done, &home, &cx);
+            }
+            assert!(!part.open());
+            let rows = if cx.tiles {
+                let wall = part.tiles(&home, &cx);
+                assert_eq!(wall.groups[0].items, ["s0"]);
+                wall.field
+            } else {
+                part.lines(&home, &cx)
+            };
+            let head = head(&part, &home, width);
+            assert!(head.contains("1 done"), "{head}");
+            assert!(!rows.iter().any(|row| row.key == "find"));
+        }
+    }
+}
+
+// [screen.letters] [screen.way-back]
+#[test]
+fn a_reopened_session_leaves_another_search_alone() {
+    let mut home = Home::empty();
+    home.recently_closed = 1;
+    let mut next = Home::empty();
+    next.sessions.push(busy().sessions.remove(0));
+    let search = || {
+        let mut part = opened(&home);
+        answer(&mut part, &home, "", &[("s0", "Build")]);
+        part
+    };
+    // Somebody else reopens it while this search is still empty.
+    let mut part = search();
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+
+    let mut part = search();
+    let did = press(&mut part, &home, &[Code::Enter]);
+    let no = HomeReply::Refused {
+        why: vapor_proto::home::Refusal::Failed,
+        say: "Rex is away.".into(),
+    };
+    part.reply_to(asks(&did).unwrap(), no, &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+
+    let mut part = search();
+    press(&mut part, &home, &[Code::Enter]);
+    part.paste("test", &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+    assert_eq!(part.field.text(), "test");
+
+    let mut part = opened(&home);
+    answer(&mut part, &home, "", &[("s0", "Build"), ("older", "Older")]);
+    part.tap(&Tap("open s0".into()), &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+    assert_eq!(titles(&part, &next), ["Older"]);
+}
+
+// [sessions.count]
+#[test]
+fn the_heading_counts_the_sessions_and_opens_the_whole_list() {
+    let mut home = busy();
+    let mut part = Sessions::default();
+    let counts = "◎ Sessions · 9 working · 3 done  Rex order · / find";
+    assert_eq!(head(&part, &home, 75), counts);
+    assert_eq!(part.wants(&home, &cx(75)), None);
+    // The daemon looks for closed sessions while the open ones are on screen.
+    press(&mut part, &home, &[Code::Enter]);
+    assert_eq!(part.wants(&home, &cx(75)), Some(closed("")));
+    assert_eq!(part.wants(&home, &cx(75)), None);
+    assert!(part.open());
+
+    // It counts the sessions in Rex. The row for the others says how many they are.
+    home.sessions.retain(|s| s.place == Place::Elsewhere);
+    let shut = Sessions::default();
+    let none = "◎ Sessions  Rex order · / find";
+    assert_eq!(head(&shut, &home, 75), none);
+    home.sessions.clear();
+    home.recently_closed = 0;
+    assert!(shut.head(&home, &cx(75)).is_none());
+    // An open list stays open, so that the person can still look at the closed ones.
+    assert_eq!(head(&part, &home, 75), "◎ Sessions  Rex order");
+}
+
+// [sessions.count] [screen.widths]
+#[test]
+fn the_counts_stay_when_there_is_no_room_for_the_words_beside_them() {
+    let home = busy();
+    let part = Sessions::default();
+    let heads: Vec<_> = [54, 50, 40, 33, 26]
+        .into_iter()
+        .map(|width| head(&part, &home, width))
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "◎ Sessions · 9 working · 3 done  Rex order · / find",
+            "◎ Sessions · 9 working · 3 done  Rex · / find",
+            "◎ Sessions · 9 work · 3 done  / find",
+            "◎ Sessions · 9 work · 3 done",
+            "◎ Sessions · 9 work · 3 done",
+        ]
+    );
+}
+
+// [sessions.rex-order]
+#[test]
+fn the_list_follows_rex() {
+    let home = busy();
+    let part = opened(&home);
+    assert_eq!(
+        draw(&part, &home, 75),
+        "❯Find in titles and chapters
+ Vapor  7 sessions
+>● Fix the flaky upload test  Cld·clb Opus high          2m
+   flaky-upload 4/8 · Editing upload_test.rs  3 in the background
+ ! Rotate the signing keys  Cdx·coa Sol high           4m
+   Run ./scripts/rotate-keys.sh --env staging --dry-run
+ ? Add rate limits to the public API  Cld·clb Opus high          3m
+   Which store should hold the counters?
+ ? Name the new settings page  Cld·clb Sonnet high        2m
+   What should the page be called?
+ ◇ Compare the two map libraries  Agy·ant Neon high          1m
+   Signed out. Sign in to continue.
+ ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
+   PR #402 merged · Lists the new upload lock and nine fixes.
+ ○ Trim the install script  Cdx·coa Terra low          1h
+   Removed two checks that the package does itself.
+ api  4 sessions
+ ● Split billing into its own service  Cld·clb Fable max  Ultra   1m
+   split-billing 11/40 · review 1/3 · main  4 in the background
+ ● Write the billing migration  Cld·clb Opus xhigh         3m
+   Compacting its conversation
+ ● Port the search filters  Cdx·coa Astra high         5m
+   /src/api · main
+ ● Cut the cold start time  Cdx·coa Sol xhigh          6m
+   PR #421 checks passed · Measuring a cold start · main
+ site  1 session
+ ○ Fix the pricing table on phones  Cld·clb Sonnet high        2h
+   The columns wrap below 400 pixels.
+ Outside Rex  1 session folded
+ ↺ 12 closed in the last 7 days"
+    );
+    // A phone has room for the login beside each title, but not for its client and the model.
+    let phone = draw(&part, &home, 37);
+    assert!(
+        phone.contains("\n Vapor  7 sessions\n>● Fix the flaky upload test  clb   2m\n"),
+        "{phone}"
+    );
+}
+
+// [sessions.rex-order]
+#[test]
+fn the_open_list_follows_a_group_and_its_panes_when_they_move() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    let before = titles(&part, &home);
+
+    // Move api ahead of Vapor and reverse the two panes in its first tab.
+    home.groups.swap(0, 1);
+    let (left, right) = home.sessions.split_at_mut(8);
+    std::mem::swap(&mut left[7].place, &mut right[0].place);
+    part.changed(&home, &cx(75));
+
+    let after = titles(&part, &home);
+    assert_eq!(after[0], before[8]);
+    assert_eq!(after[1], before[7]);
+    assert_eq!(after[2..4], before[9..11]);
+    assert_eq!(after[4..11], before[..7]);
+}
+
+// [prompt.newest]
+#[test]
+fn a_changed_launch_names_the_actual_model_effort_and_login() {
+    let mut home = busy();
+    let row = &mut home.sessions[0];
+    row.login = Some("work".into());
+    row.launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Codex,
+        model: "gpt-6-sol".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: true,
+    });
+    let part = opened(&home);
+    for width in [40, 60, 80] {
+        let Foot { left, right } = part.foot(&home, &cx(width));
+        let foot = fit::line(left, right, width).text();
+        assert!(
+            foot.contains("Using Codex gpt-6-sol high on work"),
+            "{foot}"
+        );
+    }
+}
+
+// [sessions.count]
+#[test]
+fn finished_work_has_a_sign_of_its_own_until_someone_has_looked_at_it() {
+    let mut home = busy();
+    let id = home.sessions[5].id.clone();
+    let part = Sessions {
+        at: Item::Session(id.clone()),
+        ..Sessions::default()
+    };
+    let says = |home: &Home| {
+        let Foot { left, right } = part.foot(home, &cx(75));
+        let rows = part.lines(
+            home,
+            &Cx {
+                room: Some(40),
+                ..cx(75)
+            },
+        );
+        let row = rows.iter().find(|line| line.key == id).unwrap();
+        (row.text(), fit::line(left, right, 75).text())
+    };
+    let (row, foot) = says(&home);
+    assert!(row.starts_with("○ Draft the 2.4") && foot.starts_with("done · "));
+    home.needs.push(vapor_proto::home::Need {
+        kind: vapor_proto::home::NeedKind::Review,
+        session: Some(id.clone()),
+        ..home.needs[0].clone()
+    });
+    let (row, foot) = says(&home);
+    assert!(row.starts_with("✓ Draft the 2.4"), "{row}");
+    assert!(foot.starts_with("done, not looked at · "), "{foot}");
+}
+
+// [screen.foot]
+#[test]
+fn the_last_row_names_the_release_that_runs() {
+    let mut home = busy();
+    let foot = |home: &Home| {
+        let part = Sessions {
+            at: Item::Session("s0".into()),
+            ..Sessions::default()
+        };
+        let Foot { left, right } = part.foot(home, &cx(90));
+        fit::line(left, right, 90).text()
+    };
+    assert!(foot(&home).contains(" · Opus high · "), "{}", foot(&home));
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    // Nobody has said how people call it.
+    let id = " · claude-opus-5-6 high · ";
+    for row in &mut home.models {
+        row.models.retain(|model| model.release.is_none());
+    }
+    assert!(foot(&home).contains(id), "{}", foot(&home));
+    let model = &mut home.models[0].models[0];
+    model.release = Some("claude-opus-5-6".into());
+    model.name = Some("Opus 5.6".into());
+    assert!(
+        foot(&home).contains(" · Opus 5.6 high · "),
+        "{}",
+        foot(&home)
+    );
+}
+
+// [screen.widths]
+#[test]
+fn the_last_row_has_the_title_that_its_own_row_cuts() {
+    let home = busy();
+    let foot = |id: &str, beside, width| {
+        let part = Sessions {
+            at: Item::Session(id.into()),
+            ..Sessions::default()
+        };
+        let cx = Cx {
+            room: Some(40),
+            beside,
+            ..cx(width)
+        };
+        let Foot { left, right } = part.foot(&home, &cx);
+        fit::line(left, right, width).text()
+    };
+    let whole = "working · Claude B · Opus high  Enter open";
+    assert_eq!(foot("s0", None, 50), whole);
+    let cut = "Split billing into its own service  Enter open";
+    assert_eq!(foot("s7", None, 50), cut);
+    let wide = "working · Claude B · Fable max with Ultra · /src/api  Enter open";
+    assert_eq!(foot("s7", None, 75), wide);
+    // The preview has it, too.
+    let beside = "Claude B · Fable max with Ultra  Enter open";
+    assert_eq!(foot("s7", Some((44, 37)), 50), beside);
+}
+
+// [sessions.chapters]
+#[test]
+fn the_last_row_says_what_a_chapter_is_about() {
+    let mut home = busy();
+    let foot = |home: &Home, width| {
+        let part = Sessions {
+            at: Item::Chapter("s0".into(), 4),
+            told: ["s0".to_string()].into(),
+            ..Sessions::default()
+        };
+        let cx = Cx {
+            room: Some(40),
+            ..cx(width)
+        };
+        let Foot { left, right } = part.foot(home, &cx);
+        fit::line(left, right, width).text()
+    };
+    let about = "The retry starts before the lock is released.";
+    assert_eq!(foot(&home, 75), format!("{about}  Enter open"));
+    // Its row has only the title here, so the words stay as long as they fit.
+    assert_eq!(foot(&home, 50), format!("{about}  ↵"));
+    assert_eq!(foot(&home, 30), "The retry starts before th…  ↵");
+    for chapter in &mut home.chapters {
+        chapter.summary.clear();
+    }
+    assert_eq!(foot(&home, 50), "Fix the race  Enter open");
+}
+
+// [screen.widths]
+#[test]
+fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
+    let mut home = busy();
+    // Codex has it among its levels.
+    home.sessions[10].effort = Some(vapor_proto::home::Effort::Ultra);
+    let part = Sessions {
+        at: Item::Session("s7".into()),
+        ..Sessions::default()
+    };
+    let beside = std::cell::Cell::new(None);
+    let ends = |id: &str, width, end: &str| {
+        let cx = Cx {
+            room: Some(40),
+            beside: beside.get(),
+            ..cx(width)
+        };
+        let rows = part.lines(&home, &cx);
+        let row = rows.iter().find(|line| line.key == id).unwrap().text();
+        assert!(row.ends_with(end), "{width}: {row}");
+    };
+    ends("s7", 68, "Cld·clb Fable max  Ultra   1m");
+    ends("s10", 68, "Cdx·coa Sol max  Ultra     6m");
+    ends("s7", 55, "Cld·clb Fable max·u   1m");
+    ends("s7", 47, "Cld·clb max·u    1m");
+    ends("s0", 47, "Cld·clb Opus     2m");
+    ends("s7", 42, "  clb max·u   1m");
+    ends("s7", 41, "  clb   1m");
+    // The preview beside the list has the model, so a tight row names only Ultra. No other
+    // title is shorter because of that.
+    beside.set(Some((44, 37)));
+    ends(
+        "s7",
+        50,
+        "● Split billing into its own…  max·u  Cld·clb   1m",
+    );
+    ends(
+        "s2",
+        50,
+        "? Add rate limits to the public API  Cld·clb   3m",
+    );
+    // In a pane of 156 columns there is room for both.
+    ends("s7", 65, "service  Cld·clb Fable max·u   1m");
+    ends("s0", 65, "Cld·clb Opus high     2m");
+    let Foot { left, right } = part.foot(&home, &cx(90));
+    let foot = fit::line(left, right, 90).text();
+    assert!(foot.contains(" · Fable max with Ultra · "), "{foot}");
+}
+
+// [screen.widths]
+#[test]
+fn the_mark_of_a_client_takes_the_place_of_its_letters() {
+    let home = busy();
+    let ends = |pictures, width, end: &str| {
+        let cx = Cx {
+            room: Some(40),
+            pictures,
+            ..cx(width)
+        };
+        let rows = Sessions::default().lines(&home, &cx);
+        let row = rows.iter().find(|line| line.key == "s7").unwrap().text();
+        assert!(row.ends_with(end), "{width}: {row}");
+    };
+    ends(true, 68, "  (Claude) clb Fable max  Ultra   1m");
+    // The mark takes two cells, so it stays in a row that has no room for the letters.
+    ends(true, 46, "  (Claude) clb max·u    1m");
+    ends(false, 46, "  clb max·u    1m");
+    ends(true, 42, "  clb max·u   1m");
+}
+
+// [sessions.reopen]
+#[test]
+fn an_interrupted_session_has_the_sign_of_one_that_can_go_on() {
+    let mut home = busy();
+    home.sessions[1].state = SessionState::Done;
+    home.sessions[1].title = "Build".into();
+    home.sessions[1].cut_off = true;
+    let mut part = opened(&home);
+    press(&mut part, &home, &[Code::Down]);
+    for width in [40, 60, 80] {
+        assert!(draw(&part, &home, width).contains(">↺ Build"));
+        home.sessions[1].state = SessionState::NeedsYou;
+        assert!(draw(&part, &home, width).contains(">! Build"));
+        home.sessions[1].state = SessionState::Done;
+    }
+    // The last row says what the sign means, and what Enter does.
+    let Foot { left, right } = part.foot(&home, &cx(80));
+    let foot = fit::line(left, right, 80).text();
+    assert!(
+        foot.starts_with("interrupted · ") && foot.ends_with("Enter go on"),
+        "{foot}"
+    );
+    home.sessions[1].cut_off = false;
+    assert!(draw(&part, &home, 40).contains(">○ Build"));
+}
+
+/// Second look at start-fixes. The line is for a session that runs something else than the
+/// person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_adds_no_line() {
+    let mut home = busy();
+    let part = opened(&home);
+    let before = draw(&part, &home, 75);
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    assert_eq!(draw(&part, &home, 75), before);
+}
+
+#[test]
+fn a_session_without_usage_says_when_it_returns() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    for (until, time, text) in [
+        (
+            Some(NOW + 1_800),
+            "3:50p",
+            "No usage left. It returns in 30m.",
+        ),
+        (Some(NOW - 1), "2m", "No usage left."),
+        (None, "2m", "No usage left."),
+    ] {
+        home.sessions[0].state = SessionState::WaitingForUsage { until };
+        part.changed(&home, &cx(75));
+        let list = draw(&part, &home, 75);
+        assert!(list.contains(&format!(" {time}\n   {text}\n")), "{list}");
+        assert!(list.contains(">% Fix the flaky upload test"), "{list}");
+    }
+}
+
+// [sessions.filter]
+#[test]
+fn the_filter_shows_the_working_the_done_and_the_closed_ones() {
+    let home = busy();
+    let mut part = opened(&home);
+    assert_eq!(pill(&part, &home), None);
+    let mut shown = Vec::new();
+    for _ in 0..3 {
+        press(&mut part, &home, &[Code::Tab]);
+        // The words stay where they are, and the pill goes from one to the next.
+        let words = "◎ Sessions · 9 working · 3 done · closed · all  Rex order";
+        assert_eq!(head(&part, &home, 75), words);
+        shown.push((pill(&part, &home).unwrap(), titles(&part, &home).len()));
+    }
+    // The filter reaches the one outside Rex, which the count leaves out.
+    let is = |words: &str, count| (words.to_owned(), count);
+    assert_eq!(
+        shown,
+        [is(" 9 working ", 10), is(" 3 done ", 3), is(" closed ", 2)]
+    );
+    press(&mut part, &home, &[Code::Tab]);
+    assert_eq!((pill(&part, &home), part.show), (None, Show::All));
+}
+
+// [sessions.filter] [screen.tap]
+#[test]
+fn a_tap_on_a_count_filters_and_a_second_one_shows_all_again() {
+    let home = busy();
+    let mut part = Sessions::default();
+    let tap = |part: &Sessions, words: &str| {
+        let head = heading(part, &home, 75);
+        let mut words = head.left.into_iter().filter_map(|piece| match piece {
+            Piece::Text { text, tap, .. } if text.trim() == words => tap,
+            _ => None,
+        });
+        words.next().unwrap()
+    };
+    for (words, show) in [("3 done", Show::Done), ("closed", Show::Closed)] {
+        part.tap(&tap(&part, words), &home, &cx(75));
+        assert_eq!(part.show, show);
+    }
+    part.tap(&tap(&part, "closed"), &home, &cx(75));
+    assert_eq!(part.show, Show::All);
+    part.tap(&tap(&part, "9 working"), &home, &cx(75));
+    part.tap(&tap(&part, "all"), &home, &cx(75));
+    assert_eq!((part.show, part.open()), (Show::All, false));
+}
+
+// [sessions.filter]
+#[test]
+fn a_filter_that_shows_nothing_says_so() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    press(&mut part, &home, &[Code::Tab]);
+    home.sessions
+        .retain(|session| session.state == SessionState::Done);
+    part.changed(&home, &cx(75));
+    assert!(draw(&part, &home, 75).ends_with("\n>No session is working."));
+    part.show = Show::Closed;
+    assert!(draw(&part, &home, 75).ends_with("\n>Reading the closed sessions"));
+    answer(&mut part, &home, "", &[]);
+    assert!(draw(&part, &home, 75).ends_with("\n>No closed sessions."));
+}
+
+// [sessions.filter]
+#[test]
+fn the_last_update_puts_the_newest_first() {
+    let home = busy();
+    let mut part = opened(&home);
+    part.key(SORT, &home, &cx(75));
+    assert_eq!(
+        titles(&part, &home)[..4],
+        [
+            "Compare the two map libraries",
+            "Split billing into its own service",
+            "Fix the flaky upload test",
+            "Name the new settings page",
+        ]
+    );
+    // The highlight stays on its session, and each row names its group.
+    assert!(head(&part, &home, 75).ends_with("  newest first"));
+    let list = draw(&part, &home, 75);
+    let row = |title: &str| list.lines().find(|row| row.contains(title)).unwrap();
+    assert!(row("Split billing").contains(" api "), "{list}");
+    let here = row("Fix the flaky upload test");
+    assert!(here.starts_with('>') && here.contains(" Vapor "), "{list}");
+    assert!(!list.contains("\n Vapor "), "{list}");
+}
+
+// [sessions.search]
+#[test]
+fn a_search_reads_titles_and_every_chapter() {
+    let home = busy();
+    let mut part = opened(&home);
+    say(&mut part, &home, "lock");
+    assert_eq!(part.wants(&home, &cx(75)), Some(closed("lock")));
+    assert_eq!(
+        titles(&part, &home),
+        [
+            "Fix the flaky upload test",
+            "Draft the 2.4 release notes",
+            "Make uploads resumable",
+        ]
+    );
+    let found = "◎ Sessions · 2 open · 1 closed";
+    assert_eq!(head(&part, &home, 75), found);
+    assert_eq!(
+        draw(&part, &home, 75),
+        "❯lock
+>● Fix the flaky upload test  Vapor Cld·clb Opus high      2m
+   Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
+ ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high   14m
+   Chapter 2 of 2, Collect the fixes. Notes the new upload lock.
+ ↺ Make uploads resumable        Cld·clb Opus high   3 Dec
+   Chapter 5 of 5, Locking. One writer for each file."
+    );
+    // Esc empties the search, keeps the highlight, and then closes the list.
+    press(&mut part, &home, &[Code::Down, Code::Esc]);
+    assert_eq!(part.at, Item::Session("s5".into()));
+    assert!(part.open() && !part.searches());
+    press(&mut part, &home, &[Code::Esc]);
+    assert!(!part.open());
+}
+
+// [sessions.search]
+#[test]
+fn the_best_match_comes_first_whether_it_is_open_or_closed() {
+    let mut home = busy();
+    home.sessions.truncate(2);
+    home.sessions[0].title = "Unlock it".into();
+    home.sessions[1].title = "Unlock the store".into();
+    home.chapters.clear();
+    let mut part = opened(&home);
+    say(&mut part, &home, "lock");
+    assert_eq!(titles(&part, &home), ["Unlock it", "Unlock the store"]);
+    assert_eq!(part.at, Item::Session("s0".into()));
+    // The closed one fits better than both. The highlight goes to it, as it does while
+    // someone types.
+    answer(&mut part, &home, "lock", &[("old", "Lock it")]);
+    assert_eq!(
+        titles(&part, &home),
+        ["Lock it", "Unlock it", "Unlock the store"]
+    );
+    assert_eq!(part.at, Item::Session("old".into()));
+
+    // Someone chose another one meanwhile, so the highlight stays there.
+    let mut part = opened(&home);
+    say(&mut part, &home, "lock");
+    press(&mut part, &home, &[Code::Down]);
+    answer(&mut part, &home, "lock", &[("old", "Lock it")]);
+    assert_eq!(part.at, Item::Session("s1".into()));
+    // The order is the search's own, so nothing offers another one, and nobody changes it.
+    part.key(SORT, &home, &cx(75));
+    assert!(!part.by_time);
+    let found = "◎ Sessions · 2 open · 1 closed";
+    assert_eq!(head(&part, &home, 75), found);
+}
+
+#[test]
+fn a_search_has_found_nothing_once_the_daemon_has_looked_too() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    let count = |part: &Sessions, home: &Home| part.results(home);
+    say(&mut part, &home, "zebra");
+    assert_eq!(count(&part, &home), "0 open");
+    answer(&mut part, &home, "zebr", &[]);
+    assert_eq!(count(&part, &home), "0 open");
+    answer(&mut part, &home, "zebra", &[]);
+    assert_eq!(count(&part, &home), "nothing found");
+    answer(&mut part, &home, "zebra", &[("old", "Feed the zebra")]);
+    assert_eq!(count(&part, &home), "1 closed");
+    // With a filter there may be more elsewhere, so the count says of what.
+    press(&mut part, &home, &[Code::Tab]);
+    assert_eq!(count(&part, &home), "0 working");
+    home.sessions[0].title = "Paint the zebra".into();
+    part.changed(&home, &cx(75));
+    assert_eq!(count(&part, &home), "1 working");
+}
+
+#[test]
+fn a_full_answer_says_that_there_may_be_more() {
+    let mut home = busy();
+    home.sessions
+        .retain(|session| session.state != SessionState::Closed);
+    let mut part = opened(&home);
+    let ids: Vec<_> = (0..CLOSED).map(|n| format!("old {n}")).collect();
+    let found: Vec<_> = ids.iter().map(|id| (&**id, "Feed the zebra")).collect();
+    answer(&mut part, &home, "", &found);
+    say(&mut part, &home, "zebra");
+    assert_eq!(part.results(&home), "50+ closed");
+    part.show = Show::Closed;
+    assert_eq!(part.results(&home), "50+ closed");
+}
+
+#[test]
+fn the_chat_of_an_archived_mission_is_among_the_closed_sessions() {
+    let mut home = busy();
+    let mut chat = home.session("m0-chat").unwrap().clone();
+    (chat.state, chat.place) = (SessionState::Closed, Place::Nowhere);
+    home.sessions.retain(|session| session.id != chat.id);
+    let mut part = opened(&home);
+    say(&mut part, &home, "test suite");
+    let reply = HomeReply::Found {
+        sessions: vec![chat],
+        chapters: Vec::new(),
+    };
+    part.reply_to(&closed("test suite"), reply, &home, &cx(75));
+    // The missions show it themselves until it is archived.
+    assert_eq!(titles(&part, &home), [""; 0]);
+    home.missions[0].state = MissionState::Archived;
+    part.changed(&home, &cx(75));
+    assert_eq!(titles(&part, &home), ["Keep the test suite green"]);
+}
+
+#[test]
+fn enter_opens_the_pane() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    let open = |id: &str| HomeRequest::Open {
+        session: id.into(),
+        from: None,
+    };
+    let did = press(&mut part, &home, &[Code::Down, Code::Enter]);
+    assert_eq!(asks(&did), Some(&open("s1")));
+    // No pane shows this one, so the line says where it runs.
+    part.at = Item::Session("s12".into());
+    part.show = Show::Working;
+    let did = press(&mut part, &home, &[Code::Enter]);
+    let words = "This session runs outside Rex, in /src/ops.".to_owned();
+    assert_eq!(did, Did::And(Then::Say(words)));
+
+    // The rows move, and the highlight stays on its session.
+    let mut part = opened(&home);
+    press(&mut part, &home, &[Code::Down]);
+    home.sessions[0].place = Place::Nowhere;
+    home.sessions[0].state = SessionState::Closed;
+    part.changed(&home, &cx(75));
+    assert_eq!(part.at, Item::Session("s1".into()));
+}
+
+#[test]
+fn chapters_open_under_their_session() {
+    let home = busy();
+    let mut part = opened(&home);
+    press(&mut part, &home, &[Code::Right]);
+    let chapters = part.items(&home, &cx(75)).into_iter();
+    let chapters: Vec<_> = chapters
+        .filter(|item| matches!(item, Item::Chapter(..)))
+        .collect();
+    let of = |n| Item::Chapter("s0".into(), n);
+    assert_eq!(chapters, [of(4), of(3), of(2), of(1)]);
+    let list = draw(&part, &home, 75);
+    let rows = "
+   4  Fix the race          The retry starts before the lock is released.
+   3  Reproduce it          Fails 3 times in 50 with two uploads.
+   2  Read the queue code   One worker owns the lock, two can retry.
+   1  Set up the branch     Tests pass on a fresh checkout.
+ ! Rotate the signing keys ";
+    assert!(list.contains(rows), "{list}");
+    // Without room beside the titles, each summary stands under its own.
+    for (width, rows) in [
+        (
+            63,
+            "
+   3  Reproduce it
+      Fails 3 times in 50 with two uploads.\n",
+        ),
+        (
+            37,
+            "
+   3  Reproduce it
+      Fails 3 times in 50 with two
+      uploads.\n",
+        ),
+    ] {
+        let list = draw(&part, &home, width);
+        assert!(list.contains(rows), "{list}");
+    }
+    // Titles take up to half of a wide pane.
+    let mut long = home.clone();
+    long.chapters[1].title = "Read the queue code and the worker that owns it".into();
+    let list = draw(&part, &long, 75);
+    let row = "
+   2  Read the queue code and the worker…   One worker owns the lock, two\n";
+    assert!(list.contains(row), "{list}");
+    press(&mut part, &home, &[Code::Down, Code::Down]);
+    assert_eq!(part.at, of(3));
+    press(&mut part, &home, &[Code::Left]);
+    assert_eq!(part.at, Item::Session("s0".into()));
+    assert!(part.told.is_empty());
+    let did = press(&mut part, &home, &[Code::Down, Code::Right]);
+    assert_eq!(did, Did::Done);
+    assert!(part.told.contains("s1"));
+    press(&mut part, &home, &[Code::Left]);
+    let wide = Cx {
+        beside: Some((60, 24)),
+        ..cx(75)
+    };
+    let did = part.key(Key::plain(Code::Right), &home, &wide);
+    assert!(matches!(did, Did::And(Then::Say(_))));
+}
+
+// [sessions.chapters] [screen.tap]
+#[test]
+fn a_tap_on_the_sign_opens_the_chapters_and_a_second_one_closes_them() {
+    let mut home = busy();
+    // Among the other parts, and as the whole list.
+    let short = Cx {
+        room: Some(20),
+        ..cx(75)
+    };
+    for (mut part, cx) in [(Sessions::default(), short), (opened(&home), cx(75))] {
+        let sign = |part: &Sessions, id: &str| {
+            let mut lines = part.lines(&home, &cx).into_iter();
+            let row = lines.find(|line| line.key == id).unwrap();
+            match &row.left[0] {
+                Piece::Text { tap, .. } => tap.clone().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let tap = sign(&part, "s0");
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        let lines = part.lines(&home, &cx).into_iter();
+        let keys: Vec<_> = lines.map(|line| line.key).collect();
+        assert!(keys.contains(&"s0/4".to_string()), "{keys:?}");
+        part.tap(&tap, &home, &cx);
+        assert!(part.told.is_empty());
+        assert_eq!(part.at, Item::Session("s0".into()));
+        // A narrow pane can request live words before the first chapter.
+        let tap = sign(&part, "s1");
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        assert!(part.told.contains("s1"));
+        part.tap(&tap, &home, &cx);
+        assert!(part.told.is_empty());
+        let wide = Cx {
+            beside: Some((60, 24)),
+            ..cx
+        };
+        assert_eq!(part.tap(&tap, &home, &wide), open(&home, "s1"));
+    }
+
+    // The preview can lead to one in a folded group.
+    let mut part = opened(&home);
+    let mut outside = home.sessions.iter().filter(|s| s.place == Place::Elsewhere);
+    let id = outside.next().unwrap().id.clone();
+    home.chapters[0].session.clone_from(&id);
+    assert!(!titles(&part, &home).contains(&home.session(&id).unwrap().title));
+    part.tap(&Tap(format!("chapters {id}")), &home, &cx(75));
+    assert_eq!(part.at, Item::Session(id));
+    assert!(draw(&part, &home, 75).contains("   1  Set up the branch"));
+}
+
+#[test]
+fn a_session_that_closes_is_looked_up_again() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    assert_eq!(part.wants(&home, &cx(75)), Some(closed("")));
+    let gone = home.sessions.remove(1);
+    part.changed(&home, &cx(75));
+    assert_eq!(part.wants(&home, &cx(75)), None);
+    // The daemon says that the closed sessions changed, or what was written about them. The
+    // next frame asks for them, and the answer brings this one back.
+    home.closed = 7;
+    part.changed(&home, &cx(75));
+    let ask = part.wants(&home, &cx(75));
+    assert_eq!(ask, Some(closed("")));
+    let mut back = gone.clone();
+    (back.state, back.place) = (SessionState::Closed, Place::Nowhere);
+    let (sessions, chapters) = (vec![back], Vec::new());
+    let reply = HomeReply::Found { sessions, chapters };
+    part.reply_to(&ask.unwrap(), reply, &home, &cx(75));
+    assert_eq!(part.closed.len(), 1);
+    // Once it is open again, it isn't listed twice.
+    home.sessions.push(gone);
+    part.changed(&home, &cx(75));
+    assert!(part.closed.is_empty());
+}
+
+thread_local! {
+    pub(super) static LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// [sessions.search]
+#[test]
+fn a_search_edit_builds_the_list_only_once() {
+    let home = busy();
+    let mut part = opened(&home);
+    say(&mut part, &home, "lock");
+    press(&mut part, &home, &[Code::Down]);
+    assert_ne!(part.index, 0);
+    for code in [Code::Char(' '), Code::Backspace] {
+        LISTS.set(0);
+        press(&mut part, &home, &[code]);
+        let shown = draw(&part, &home, 75);
+        assert_eq!(LISTS.get(), 1);
+        assert_eq!(part.index, 0);
+        assert!(shown.contains(">● Fix the flaky upload test"), "{shown}");
+    }
+}
+
+// [screen.fast]
+#[test]
+fn a_key_that_moves_the_highlight_writes_the_words_only_once() {
+    let home = busy();
+    let short = Cx {
+        room: Some(20),
+        ..cx(75)
+    };
+    for (mut part, cx) in [(Sessions::default(), short), (opened(&home), cx(75))] {
+        for code in [Code::Right, Code::Down, Code::Down, Code::Up, Code::Left] {
+            LISTS.set(0);
+            part.key(Key::plain(code), &home, &cx);
+            part.lines(&home, &cx);
+            part.foot(&home, &cx);
+            assert_eq!(LISTS.get(), 1, "{code:?}");
+            // The rows without words are the same ones.
+            let keys = |rows: Vec<Row>| -> Vec<_> {
+                let keys = rows.into_iter();
+                keys.map(|(item, line)| (item, line.key, line.marked))
+                    .collect()
+            };
+            let places = keys(part.places(&home, &cx));
+            assert_eq!(places, keys(part.rows(&home, &cx)));
+        }
+    }
+}
+
+// [sessions.search]
+/// Run it by hand: `cargo test --release -p vapor-home a_letter -- --ignored --nocapture`.
+/// The tests of `vapor_core::find` count the work instead, so they don't depend on a clock.
+#[test]
+#[ignore = "measures time"]
+fn a_letter_takes_under_eight_milliseconds() {
+    let mut home = busy();
+    let (session, chapter) = (home.sessions[0].clone(), home.chapters[0].clone());
+    let id = |n: u32| format!("session {}", n % 100);
+    home.sessions = (0..100)
+        .map(|n| Session {
+            id: id(n),
+            ..session.clone()
+        })
+        .collect();
+    home.chapters = (0..1_500)
+        .map(|n| Chapter {
+            session: id(n),
+            number: n / 100 + 1,
+            summary: "Moved the retry behind the upload lock, so only one writes. ".repeat(4),
+            ..chapter.clone()
+        })
+        .collect();
+    let mut part = opened(&home);
+    for letter in "one retry zebra".chars() {
+        let start = std::time::Instant::now();
+        press(&mut part, &home, &[Code::Char(letter)]);
+        part.lines(&home, &cx(75));
+        let took = start.elapsed();
+        println!("{letter}: {took:?}");
+        assert!(took.as_millis() < 8, "{letter} took {took:?}");
+    }
+}
+
+// [screen.fast]
+/// What an arrow key costs this list among 400 sessions, without the rest of the screen.
+#[test]
+#[ignore = "measures time"]
+fn an_arrow_among_four_hundred_sessions_takes_under_eight_milliseconds() {
+    let home = crate::sample::many(400);
+    let lists = [
+        ("short", Sessions::default(), Some(40)),
+        ("whole", opened(&home), None),
+    ];
+    for (name, mut part, room) in lists {
+        let cx = Cx { room, ..cx(75) };
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            part.key(Key::plain(Code::Down), &home, &cx);
+            part.lines(&home, &cx);
+            part.foot(&home, &cx);
+        }
+        let took = start.elapsed().as_secs_f64() * 1_000.0 / 50.0;
+        println!("PERF_METRIC home_arrow_in_{name}_list_of_400_ms={took:.2}");
+        assert!(took < 8.0, "{name}: {took}");
+    }
+}
+
+proptest! {
+    /// Any keys, at any width, leave the highlight on something that is shown.
+    #[test]
+    fn the_highlight_is_always_on_a_row(
+        keys in prop::collection::vec(0_usize..18, 0..40),
+        width in 0_u16..120,
+        room in 0_u16..40,
+    ) {
+        let home = busy();
+        let cx = |width| Cx { room: Some(room), ..cx(width) };
+        let mut part = Sessions::default();
+        part.changed(&home, &cx(width));
+        for key in keys {
+            let code = [
+                Code::Enter, Code::Tab, Code::Esc, Code::Up, Code::Down, Code::Left,
+                Code::Right, Code::Home, Code::End, Code::PageUp, Code::PageDown,
+                Code::Backspace, Code::Char('l'), Code::Char('o'), Code::Char('x'),
+                Code::Char(' '), Code::Char('t'), Code::Delete,
+            ][key];
+            part.key(Key::plain(code), &home, &cx(width));
+            let items = part.items(&home, &cx(width));
+            prop_assert_eq!(items.get(part.index), (!items.is_empty()).then_some(&part.at));
+            let marked = part.lines(&home, &cx(width)).into_iter().filter(|l| l.marked);
+            // The search field marks its row too, because it has the text cursor.
+            prop_assert!(marked.count() <= 2);
+        }
+    }
+}
+
+#[test]
+fn what_the_person_folded_survives_a_restart() {
+    let home = busy();
+    let mut part = opened(&home);
+    press(&mut part, &home, &[Code::Home, Code::Left]);
+    part.key(SORT, &home, &cx(75));
+    let mut after = Sessions::default();
+    after.restore(part.save());
+    assert_eq!((after.by_time, &after.turned), (true, &part.turned));
+    assert_eq!(after.turned.len(), 1);
+    after.restore(Value::Null);
+    assert!(!after.by_time);
+}

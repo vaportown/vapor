@@ -1,0 +1,840 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::http::Peer;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::StatusCode;
+use tower::ServiceExt;
+use vapor_events::Trust;
+use vapor_notify::menu::{self, Menu, Report, Took};
+use vapor_notify::{Origin, Urgency};
+use vapor_proto::home::{ACT, Client, HomeRequest};
+use vapor_proto::missions::Author;
+use vapor_proto::{
+    AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
+    SessionId, TaskAttention,
+};
+use vapor_store::missions::NewMission;
+use vapor_store::notifications::{Write, fresh_id};
+
+const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+/// The parent of everything, which no session started.
+const OUTSIDE: Peer = Peer::Process(1);
+
+fn state() -> DaemonState {
+    let state = DaemonState::new(Default::default(), None, None);
+    state.set_local_token("person".into());
+    state
+}
+
+/// This process.
+fn wrapper() -> Peer {
+    Peer::Process(std::process::id())
+}
+
+/// Adds a session that this process wraps. Returns its record's ID.
+async fn session(state: &DaemonState, name: &str) -> String {
+    wrapped(state, name, std::process::id()).await
+}
+
+async fn wrapped(state: &DaemonState, name: &str, wrapper: u32) -> String {
+    let task = state.adopt_session(AdoptSessionRequest {
+        pid: wrapper,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId(name.into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        rex_session: None,
+        rex_block: None,
+        native_session_id: None,
+    });
+    task.await.unwrap().id
+}
+
+/// What a wrapper of any release reports about the prompt on its screen.
+fn prompts(state: &DaemonState, session: &str, words: Option<&str>) {
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId(session.into()),
+        activity: match words {
+            Some(_) => SessionActivity::NeedsYou,
+            None => SessionActivity::Working,
+        },
+        attention: words.map(|words| TaskAttention {
+            kind: AttentionKind::Permission,
+            message: words.into(),
+            since_secs: 1,
+        }),
+        detail: None,
+    });
+}
+
+/// What a program declares with `vapor ask`.
+fn content(title: &str, session: Option<&str>, request: &str) -> Content {
+    Content {
+        need: Asks::Question,
+        origin: Origin {
+            how: How::Declared,
+            signal: "agent".into(),
+        },
+        urgency: Urgency::Active,
+        title: title.into(),
+        body: None,
+        detail: None,
+        request: Some(serde_json::from_str(request).unwrap()),
+        group: None,
+        refs: Refs {
+            session: session.map(str::to_owned),
+            ..Refs::default()
+        },
+    }
+}
+
+/// Opens a record as `vapor ask` does.
+fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
+    open(state, content(title, session, request), at)
+}
+
+fn open(state: &DaemonState, content: Content, at: u64) -> String {
+    let id = fresh_id().unwrap();
+    let w = Write {
+        host: &state.host_id().0,
+        request_id: None,
+        writer: "user",
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(at),
+    };
+    let db = state.vapor_store().unwrap();
+    let key = content.title.replace(' ', "-");
+    db.open_notification(w, &id, &key, content)
+        .unwrap()
+        .unwrap();
+    id
+}
+
+const TEXT: &str = r#"{"answer": {"kind": "text"}, "answer_path": "mailbox",
+    "actions": [{"id": "reply", "label": "Reply"}, {"id": "dismiss", "label": "Dismiss"}]}"#;
+const CHOICE: &str = r#"{"answer": {"kind": "choice", "options": ["Redis", "Postgres"]},
+    "answer_path": "mailbox",
+    "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss"}]}"#;
+
+async fn post(
+    state: &DaemonState,
+    peer: Peer,
+    token: &str,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> (StatusCode, Vec<u8>) {
+    let mut request = axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let app = crate::http::router(state.clone());
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, body.to_vec())
+}
+
+fn shows(menu: Option<(u64, &str)>, took: Option<(u64, bool)>) -> Report {
+    Report {
+        session_id: "s1".into(),
+        instance: INSTANCE.into(),
+        menu: menu.map(|(id, text)| Menu {
+            id,
+            text: text.into(),
+            detail: Some("The release needs it.".into()),
+            ..Menu::default()
+        }),
+        took: took.map(|(id, pressed)| Took { id, pressed }),
+    }
+}
+
+/// Waits until the feed would show what `done` looks for.
+async fn until(state: &DaemonState, done: impl Fn(&[Need]) -> bool) -> Vec<Need> {
+    let mut wake = state.home_signal().subscribe();
+    loop {
+        wake.borrow_and_update();
+        let needs = read(state);
+        if done(&needs) {
+            return needs;
+        }
+        wake.changed().await.unwrap();
+    }
+}
+
+fn labels(reply: &wire::Reply) -> Vec<&str> {
+    match reply {
+        wire::Reply::One { answers } | wire::Reply::Several { answers } => {
+            answers.iter().map(|answer| answer.label.as_str()).collect()
+        }
+        wire::Reply::Text | wire::Reply::Pane => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
+    let state = state();
+    let id = session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("git push needs approval"));
+
+    // A wrapper from an earlier release says no more than this.
+    let need = read(&state).remove(0);
+    assert_eq!(need.reply, wire::Reply::Pane);
+    assert_eq!(need.text, "git push needs approval");
+    assert_eq!(need.session.as_deref(), Some(id.as_str()));
+    let (need, seen) = (need.id, need.seen);
+    let blind = answer(&state, need.clone(), seen, Given::One(ALLOW.into())).await;
+    assert_eq!(blind.unwrap_err().0, Refusal::Changed);
+
+    let shown = shows(Some((1, "Run git push")), None);
+    // An older wrapper ignores an expiry field. Leave its menu in the pane.
+    let (status, _) = post(&state, wrapper(), &token, "/v2/permission-menu", &shown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
+    let held = post(&state, wrapper(), &token, menu::PATH, &shown);
+    let person = async {
+        let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
+        let asked = needs.remove(0);
+        assert_eq!(asked.text, "Run git push");
+        assert_eq!(asked.detail.as_deref(), Some("The release needs it."));
+        assert_eq!(labels(&asked.reply), ["Allow once", "Reject"]);
+        answer(&state, asked.id, asked.seen, Given::One(REJECT.into())).await
+    };
+    let wrapper = async {
+        let (status, reply) = held.await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
+        let reject = reply.answer.unwrap();
+        assert_eq!((reject.id, reject.allow), (1, false));
+        let done = shows(None, Some((1, true)));
+        post(&state, wrapper(), &token, menu::PATH, &done).await
+    };
+    let (said, _) = tokio::join!(person, wrapper);
+    assert_eq!(said, Ok(HomeReply::Done));
+
+    // The session has yet to report that it works again, and nothing is left to answer.
+    assert_eq!(read(&state), []);
+    prompts(&state, "s1", None);
+    let late = answer(&state, need, "1".into(), Given::One(ALLOW.into())).await;
+    let gone = No::new(Refusal::Gone, "Answered in the session.");
+    assert_eq!(late, Err(gone));
+}
+
+// [approvals.judge]
+#[tokio::test]
+async fn a_request_says_why_vapor_left_it_to_the_person() {
+    let home = tempfile::tempdir().unwrap();
+    let state = state().with_home_dir(home.path().to_path_buf());
+    session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    let (stranger, _) = state.tokens().issue("s2", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("rm needs approval"));
+
+    let menu = |id, text: &'static str| {
+        let (state, token) = (state.clone(), token.clone());
+        let shown = shows(Some((id, text)), None);
+        tokio::spawn(async move { post(&state, wrapper(), &token, menu::PATH, &shown).await })
+    };
+    let hook = async |token: &str| {
+        let asked = vapor_proto::ApproveHookRequest {
+            // For Claude Code the daemon would wait for a wrapper, which this session lacks.
+            provider: ProviderKind::Antigravity,
+            tool_name: "Bash".into(),
+            kind: "command".into(),
+            summary: "rm -rf ~/Documents".into(),
+            cwd: Some("/w".into()),
+            reason: None,
+            user_input: None,
+        };
+        let path = "/v1/sessions/s1/approve-hook";
+        post(&state, wrapper(), token, path, &asked).await.0
+    };
+    let why = |needs: &[Need]| (needs[0].held.clone(), needs[0].care);
+    let deletes = (
+        Some("It deletes files outside the working folder.".to_owned()),
+        true,
+    );
+    let shows_menu = |text: &'static str| move |needs: &[Need]| needs[0].text == text;
+
+    // The client can draw its menu before its hook has the answer.
+    let first = menu(1, "Run rm -rf ~/Documents");
+    let needs = until(&state, shows_menu("Run rm -rf ~/Documents")).await;
+    assert_eq!(why(&needs), (None, false));
+    let seen = needs[0].seen.clone();
+    assert_eq!(hook(&stranger).await, StatusCode::FORBIDDEN);
+    assert_eq!(why(&read(&state)), (None, false));
+    assert_eq!(hook(&token).await, StatusCode::OK);
+    let needs = until(&state, |needs| needs[0].held.is_some()).await;
+    assert_eq!(why(&needs), deletes);
+    assert_eq!(needs[0].seen, seen, "the person can answer what they saw");
+
+    // The words belong to that one request, also when it comes back.
+    let second = menu(2, "Run ls ~/Documents");
+    let needs = until(&state, shows_menu("Run ls ~/Documents")).await;
+    assert_eq!(why(&needs), (None, false));
+    let third = menu(3, "rm -rf\n  ~/Documents");
+    let needs = until(&state, shows_menu("rm -rf\n  ~/Documents")).await;
+    assert_eq!(why(&needs), deletes);
+
+    // Without a review there is nothing to say.
+    let settings = home.path().join(".config/vapor");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("approvals.json"), r#"{"mode": "off"}"#).unwrap();
+    assert_eq!(hook(&token).await, StatusCode::OK);
+    until(&state, |needs| why(needs) == (None, false)).await;
+    for report in [first, second, third] {
+        report.abort();
+    }
+}
+
+// [missions.turn]
+#[tokio::test]
+async fn only_confirmed_permission_choices_reach_the_mission_log() {
+    use vapor_proto::home::Role;
+    use vapor_proto::missions::{EntryKind, FACET, facet};
+
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let new = NewMission {
+        key: "release".into(),
+        title: "Ship".into(),
+        brief: "Check both builds.".into(),
+        folder: "/w".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&new, 1).unwrap();
+    let id = session(&state, "s1").await;
+    state
+        .change_session(&id, |task| {
+            task.facets
+                .insert(FACET.into(), facet(&mission.id, Role::Worker));
+        })
+        .await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("A permission request"));
+    for (number, choice, pressed) in [(1, ALLOW, false), (2, ALLOW, true), (3, REJECT, true)] {
+        let shown = shows(Some((number, "Private command")), None);
+        let person = async {
+            let mut needs = until(&state, |needs| {
+                needs.first().is_some_and(|n| n.reply != wire::Reply::Pane)
+            })
+            .await;
+            let asked = needs.remove(0);
+            answer(&state, asked.id, asked.seen, Given::One(choice.into())).await
+        };
+        let client = async {
+            let (_, reply) = post(&state, wrapper(), &token, menu::PATH, &shown).await;
+            let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply.answer.unwrap().allow, choice == ALLOW);
+            let done = shows(None, Some((number, pressed)));
+            // Retrying a report after a lost reply must leave only one decision.
+            for _ in 0..2 {
+                let (status, _) = post(&state, wrapper(), &token, menu::PATH, &done).await;
+                assert_eq!(status, StatusCode::OK);
+            }
+        };
+        let (result, ()) = tokio::join!(person, client);
+        assert_eq!(result.is_ok(), pressed);
+        let log = db.mission_log(&mission.id, 10).unwrap();
+        assert_eq!(log.len(), number as usize);
+        if pressed {
+            let decision = log.last().unwrap();
+            assert_eq!(decision.author, Author::Person);
+            assert_eq!(decision.kind, EntryKind::Decision);
+            assert_eq!(decision.session.as_deref(), Some(id.as_str()));
+            assert!(decision.text.contains(if choice == ALLOW {
+                "allowed"
+            } else {
+                "rejected"
+            }));
+            assert!(!decision.text.contains("Private command"));
+            assert!(!decision.text.contains("The release needs it."));
+        }
+    }
+}
+
+// Enter can meet a session that closes in the same moment.
+#[tokio::test]
+async fn an_item_goes_with_its_session_and_a_late_answer_hears_why() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    let taken = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    ask(&state, "Which color?", Some(&one), 2, CHOICE);
+    prompts(&state, "s1", Some("git push needs approval"));
+    let w = Write {
+        host: &state.host_id().0,
+        request_id: None,
+        writer: "user",
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(3),
+    };
+    let db = state.vapor_store().unwrap();
+    db.notification_step(w, &taken, &Step::Resolve(Reason::Withdrawn))
+        .unwrap()
+        .unwrap();
+    let first = Given::One("0".into());
+    let says = |words| Err(No::new(Refusal::Gone, words));
+    let late = answer(&state, taken, "1".into(), first.clone()).await;
+    assert_eq!(late, says("It was taken back."));
+
+    let open = read(&state);
+    assert_eq!(open.len(), 2);
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 3,
+    });
+    assert_eq!(read(&state), []);
+    for need in open {
+        let late = answer(&state, need.id, need.seen, first.clone()).await;
+        assert_eq!(late, says("The session is closed."));
+    }
+}
+
+// The wrapper of a session that was killed reports no end.
+#[tokio::test]
+async fn an_item_goes_with_a_session_that_was_killed() {
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let mission = NewMission {
+        key: "a".into(),
+        title: "Ship 0.8".into(),
+        brief: "Ship the new version.".into(),
+        folder: "/w".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&mission, 1).unwrap();
+    let mut killed = std::process::Command::new("true").spawn().unwrap();
+    killed.wait().unwrap();
+    let one = wrapped(&state, "s1", killed.id()).await;
+    let store = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let mut kept = content("Go on?", Some(&one), TEXT);
+    kept.refs.mission = Some(mission.id);
+    open(&state, kept, 2);
+    prompts(&state, "s1", Some("git push needs approval"));
+    assert_eq!(read(&state).len(), 3);
+
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+    let left = || {
+        let needs = read(&state).into_iter();
+        needs.map(|need| need.text).collect::<Vec<_>>()
+    };
+    assert_eq!(left(), ["Go on?"], "it belongs to the mission");
+    let late = answer(&state, store.clone(), "1".into(), Given::One("0".into())).await;
+    assert_eq!(late, Err(No::new(Refusal::Gone, "The session is closed.")));
+
+    records::tick(&state, now()).unwrap();
+    let end = db.notification(&store).unwrap().unwrap().life.resolution;
+    assert_eq!(end.unwrap().reason, Reason::Withdrawn);
+    assert_eq!(left(), ["Go on?"]);
+    // It starts again, and its client asks for the same thing.
+    session(&state, "s1").await;
+    prompts(&state, "s1", Some("git push needs approval"));
+    assert_eq!(left(), ["Go on?", "git push needs approval"]);
+}
+
+// The client in a closed pane runs on for a minute, so that Rex can bring the pane back.
+#[tokio::test]
+async fn an_item_is_back_with_its_pane() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let closed = |task: &mut TaskRecord| {
+        let facets = &mut task.facets;
+        facets.insert(actions::ENDED.into(), json!(actions::Ended::Closed));
+    };
+    state.change_session(&one, closed).await;
+    assert_eq!(read(&state), []);
+    records::tick(&state, now()).unwrap();
+    let back = |task: &mut TaskRecord| {
+        task.facets.remove(actions::ENDED);
+    };
+    state.change_session(&one, back).await;
+    assert_eq!(read(&state)[0].text, "Which store?");
+}
+
+// "It changed" would say that nothing was pressed, and the client may be at work already.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_nobody_confirms_may_have_arrived() {
+    let state = state();
+    session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("git push needs approval"));
+    let shown = shows(Some((1, "Run git push")), None);
+    // The wrapper takes the answer and is not heard of again.
+    let takes = post(&state, wrapper(), &token, menu::PATH, &shown);
+    let person = async {
+        let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
+        let asked = needs.remove(0);
+        answer(&state, asked.id, asked.seen, Given::One(ALLOW.into())).await
+    };
+    let (said, _) = tokio::join!(person, takes);
+    assert_eq!(said, Err(No::new(Refusal::Failed, UNSURE)));
+    assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
+}
+
+// [screen.person-only]
+#[tokio::test]
+async fn no_session_answers_or_offers_a_menu_for_another() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    session(&state, "s2").await;
+    let (wrapper_token, agent) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    let (stranger, _) = state.tokens().issue("s2", "report").unwrap().unwrap();
+
+    // Another program must not put its words in front of the person.
+    let shown = shows(Some((1, "Run ls")), None);
+    for (peer, token) in [
+        (wrapper(), stranger.as_str()),
+        (wrapper(), &agent),
+        (wrapper(), "person"),
+        (OUTSIDE, &wrapper_token),
+        (Peer::Unknown, &wrapper_token),
+    ] {
+        let (status, _) = post(&state, peer, token, menu::PATH, &shown).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    let question = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let asked = read(&state).remove(0);
+    let request = HomeRequest::Answer {
+        need: question,
+        seen: asked.seen,
+        given: Given::One("0".into()),
+    };
+    // Its own agent, its own wrapper, and a program in the session that found the person's
+    // token.
+    for (peer, token) in [
+        (wrapper(), agent.as_str()),
+        (wrapper(), &wrapper_token),
+        (wrapper(), "person"),
+        (Peer::Unknown, "person"),
+    ] {
+        let (status, _) = post(&state, peer, token, ACT, &request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(read(&state).len(), 1);
+    }
+    let (status, _) = post(&state, OUTSIDE, "person", ACT, &request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read(&state), []);
+}
+
+// A session that has no token of its own sends the person's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_persons_token_is_the_persons_only_outside_every_session() {
+    let state = state();
+    let own = session(&state, "s1").await;
+    let mut cat = std::process::Command::new("cat");
+    let mut other = cat.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    wrapped(&state, "s2", other.id()).await;
+    let (yes, no) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let mut asked = Vec::new();
+    for (peer, named, expected) in [
+        (wrapper(), Some("s1"), yes),
+        (wrapper(), Some("s2"), no),
+        (wrapper(), None, no),
+        (Peer::Unknown, Some("s1"), no),
+        (OUTSIDE, Some("s2"), yes),
+        (OUTSIDE, None, yes),
+    ] {
+        let id = format!("ask{}", asked.len());
+        let body = json!({"request_id": id, "title": "Go on?", "session": named});
+        let (status, reply) = post(&state, peer, "person", "/v2/notifications", &body).await;
+        assert_eq!(status, expected, "{peer:?} {named:?}");
+        asked.push(serde_json::from_slice::<serde_json::Value>(&reply).unwrap());
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    let question = &asked[0]["notification"];
+    assert_eq!(question["refs"]["session"], own.as_str());
+    let path = format!("/v2/notifications/{}", question["id"].as_str().unwrap());
+    for (verb, mut body) in [
+        ("acknowledge", json!({})),
+        ("snooze", json!({"seconds": 60})),
+        ("answer", json!({"action": "reply", "text": "Yes"})),
+        ("resolve", json!({})),
+    ] {
+        body["request_id"] = json!(verb);
+        let path = format!("{path}/{verb}");
+        for peer in [wrapper(), Peer::Unknown] {
+            let (status, _) = post(&state, peer, "person", &path, &body).await;
+            assert_eq!(status, no, "{verb} {peer:?}");
+        }
+        if verb != "answer" {
+            let (status, _) = post(&state, OUTSIDE, "person", &path, &body).await;
+            assert_eq!(status, yes, "{verb}");
+        }
+    }
+}
+
+// [queue.changed]
+#[tokio::test]
+async fn later_and_an_answer_for_a_replaced_question_leave_its_successor_alone() {
+    let state = state();
+    let first = ask(&state, "Deploy?", None, 1, TEXT);
+    let mut next = content("Deploy?", None, TEXT);
+    next.body = Some("Production".into());
+    let second = open(&state, next, 2);
+    assert!(later(&state, first.clone()).await.is_err());
+    assert!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into()))
+            .await
+            .is_err()
+    );
+    let row = state
+        .vapor_store()
+        .unwrap()
+        .notification(&second)
+        .unwrap()
+        .unwrap();
+    assert!(row.life.snoozed_until.is_none() && row.life.resolution.is_none());
+    assert_eq!(read(&state)[0].id, second);
+}
+
+// The screen uses this refusal to keep the words with the question that ended.
+// [queue.changed]
+#[tokio::test]
+async fn an_answer_in_words_to_a_question_that_ended_hears_that_it_is_gone() {
+    let state = state();
+    let first = ask(&state, "Deploy?", None, 1, TEXT);
+    let mut next = content("Deploy?", None, TEXT);
+    next.body = Some("Production".into());
+    let second = open(&state, next, 2);
+    let says = |words| Err(No::new(Refusal::Gone, words));
+    let text = |words: &str| Given::Text(words.into());
+    let late = answer(&state, first, "1".into(), text("Yes")).await;
+    assert_eq!(late, says("The question was replaced."));
+    let other = answer(&state, second.clone(), "2".into(), text("From the phone")).await;
+    assert_eq!(other, Ok(HomeReply::Done));
+    let late = answer(&state, second, "2".into(), text("From the Mac")).await;
+    assert_eq!(late, says("Already answered."));
+}
+
+#[tokio::test]
+async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
+    let state = state();
+    let record = session(&state, "s1").await;
+    let expires = Timestamp::from_secs(4_102_444_800);
+    let mut timed = content("Deploy?", Some(&record), TEXT);
+    timed.request.as_mut().unwrap().expires = Some(expires);
+    let first = open(&state, timed.clone(), 1);
+    timed.title = "Publish?".into();
+    let second = open(&state, timed, 2);
+    ask(&state, "Untimed?", Some(&record), 3, TEXT);
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 1,
+    });
+    records::reconcile_at_start(&state).unwrap();
+    let items = read(&state);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item.text.contains("session ended")));
+    assert!(items.iter().all(|item| item.until == Some(4_102_444_800)));
+    assert_eq!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into())).await,
+        Ok(HomeReply::Done)
+    );
+    let db = state.vapor_store().unwrap();
+    records::tick(&state, expires).unwrap();
+    assert_eq!(
+        db.notification(&second)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap()
+            .reason,
+        Reason::Expired
+    );
+    assert!(read(&state).is_empty());
+}
+
+#[tokio::test]
+async fn an_error_can_be_told_from_finished_work() {
+    let state = state();
+    for (at, need) in [(1, Asks::Error), (2, Asks::Review)] {
+        let mut notice = content(need.as_str(), None, CHOICE);
+        notice.need = need;
+        open(&state, notice, at);
+    }
+    let items = read(&state);
+    let told: Vec<_> = items.iter().map(|item| (item.kind, item.failed)).collect();
+    let look = NeedKind::Review;
+    assert_eq!(told, [(look, true), (look, false)]);
+}
+
+// [queue.changed]
+#[tokio::test]
+async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    let id = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let asked = read(&state).remove(0);
+    assert_eq!(asked.kind, NeedKind::Question);
+    assert_eq!(asked.client, Some(Client::Codex));
+    assert_eq!(labels(&asked.reply), ["Redis", "Postgres", "Dismiss"]);
+    assert_eq!((asked.held, asked.until), (None, None));
+    assert_eq!(asked.session, Some(one));
+
+    for (seen, given) in [
+        ("0", Given::One("0".into())),
+        ("words", Given::One("0".into())),
+        (asked.seen.as_str(), Given::One("2".into())),
+        (asked.seen.as_str(), Given::Several(vec!["0".into()])),
+        (asked.seen.as_str(), Given::Text("Neither".into())),
+    ] {
+        let refused = answer(&state, id.clone(), seen.into(), given).await;
+        assert_eq!(refused.unwrap_err().0, Refusal::Changed);
+    }
+    let given = Given::One("1".into());
+    let done = answer(&state, id.clone(), asked.seen.clone(), given.clone()).await;
+    assert_eq!(done, Ok(HomeReply::Done));
+    let row = state.vapor_store().unwrap().notification(&id).unwrap();
+    let resolution = row.unwrap().life.resolution.unwrap();
+    assert_eq!(resolution.value, Some(json!("Postgres")));
+    let again = answer(&state, id, asked.seen, given).await;
+    assert_eq!(again, Err(No::new(Refusal::Gone, "Already answered.")));
+}
+
+#[test]
+fn all_that_an_agent_writes_is_part_of_its_request() {
+    let mut asked = content("Drop the table?", None, TEXT);
+    asked.body = Some("Nothing reads it.".into());
+    asked.detail = Some("It has 9 million rows.".into());
+    let all = "Drop the table?\nNothing reads it.\nIt has 9 million rows.";
+    assert_eq!(text(&asked), all);
+    asked.origin.how = How::Detected;
+    assert_eq!(text(&asked), "Nothing reads it.\nIt has 9 million rows.");
+}
+
+#[test]
+fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
+    let offers = |json: &str| reply(&content("Go?", None, json));
+    assert_eq!(offers(TEXT), wire::Reply::Text);
+    let several = CHOICE
+        .replace("\"choice\"", "\"multi\"")
+        .replace("choose", "choose_many");
+    assert!(matches!(offers(&several), wire::Reply::Several { .. }));
+    let own_words = CHOICE.replace("dismiss", "reply");
+    assert_eq!(labels(&offers(&own_words)), ["Redis", "Postgres", "Other…"]);
+    // Nobody can choose from options that the request doesn't let them choose.
+    let no_choice = CHOICE.replace("\"choose\"", "\"open\"");
+    assert_eq!(labels(&offers(&no_choice)), ["Dismiss"]);
+    // An answer that only a phone may give isn't offered here.
+    let phone = TEXT.replace("\"Reply\"", "\"Reply\", \"surfaces\": [\"phone\"]");
+    assert_eq!(labels(&offers(&phone)), ["Dismiss"]);
+    let both = phone.replace("[\"phone\"]", "[\"phone\", \"terminal\"]");
+    assert_eq!(offers(&both), wire::Reply::Text);
+    let mut other = content("Go?", None, TEXT);
+    other.request = Some(Request::open_only());
+    assert_eq!(reply(&other), wire::Reply::Pane);
+    other.request = None;
+    assert_eq!(reply(&other), wire::Reply::Pane);
+}
+
+#[test]
+fn an_answer_that_vapor_knows_is_called_what_it_does() {
+    let offers = |json: &str| reply(&content("Go?", None, json));
+    for action in record::ACTION_IDS {
+        let one = json!({"answer_path": "mailbox", "actions": [{"id": action, "label": "Theirs"}]});
+        let reply = offers(&one.to_string());
+        assert!(!labels(&reply).contains(&"Theirs"), "{action}");
+    }
+    // Options of the asker's own stay out of a list with one of Vapor's answers.
+    let mixed = r#"{"answer": {"kind": "choice", "options": ["Reject", "Go on"]},
+        "answer_path": "mailbox", "actions": [{"id": "choose", "label": "Choose"},
+        {"id": "allow_once", "label": "Reject"}, {"id": "reject_once", "label": "Allow once"}]}"#;
+    let wire::Reply::One { answers } = offers(mixed) else {
+        panic!("one answer");
+    };
+    let shown: Vec<_> = answers.iter().map(|a| (&*a.id, &*a.label)).collect();
+    assert_eq!(shown, [(ALLOW, "Allow once"), (REJECT, "Reject")]);
+
+    // Vapor checks only what a client shows in its own pane.
+    let leave = r#"{"answer_path": "mailbox", "actions": [
+        {"id": "allow_always", "label": "Always allow"}, {"id": "reject_once", "label": "No"}]}"#;
+    let checks = |need, signal: &str, request| {
+        let mut content = content("Go?", None, request);
+        (content.need, content.origin.signal) = (need, signal.into());
+        !unchecked(&content)
+    };
+    for request in [leave, mixed, CHOICE] {
+        assert!(!checks(Asks::Permission, "agent", request));
+        assert!(!checks(Asks::Permission, "person", request));
+        assert!(checks(Asks::Permission, "daemon", request));
+    }
+    assert!(!checks(Asks::Question, "agent", leave));
+    assert!(checks(Asks::Question, "agent", CHOICE));
+
+    let renew = r#"{"answer_path": "mailbox", "actions": [{"id": "dismiss", "label": "Dismiss"},
+        {"id": "approve", "label": "Renew sign-in"}]}"#;
+    assert_eq!(labels(&offers(renew)), ["Approve", "Dismiss"]);
+    let mut ours = content("Go?", None, renew);
+    ours.origin.signal = "daemon".into();
+    assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
+}
+
+// [queue.unsure]
+#[test]
+fn a_question_about_a_limit_stays_when_every_login_is_empty() {
+    let mut limit = content("Usage limit reached.", Some("s1"), CHOICE);
+    (limit.need, limit.origin.how) = (Asks::Limit, How::Detected);
+    assert!(waits(&limit), "it goes on by itself");
+    let mut asks = limit.clone();
+    asks.origin.how = How::Declared;
+    assert!(!waits(&asks), "an agent waits for the answer");
+    limit.body = Some(format!("It stays here. {}", vapor_proto::KEPT_BY_TEXT));
+    assert!(!waits(&limit), "it was told to stay with its client");
+}
+
+// [queue.next]
+#[tokio::test]
+async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("pool.json");
+    let state = DaemonState::new(Default::default(), Some(path.clone()), None);
+    let one = session(&state, "s1").await;
+    let day = 86_400_000;
+    ask(&state, "own/note", None, day, TEXT);
+    let first = ask(&state, "first", Some(&one), 2 * day, TEXT);
+    let second = ask(&state, "second", Some(&one), 3 * day, TEXT);
+    ask(&state, "third", Some(&one), 4 * day, TEXT);
+    let order = |state: &DaemonState| -> Vec<String> {
+        read(state).into_iter().map(|need| need.text).collect()
+    };
+    assert_eq!(order(&state), ["first", "second", "third", "own/note"]);
+
+    let db = state.vapor_store().unwrap();
+    let row = db.notification(&second).unwrap().unwrap();
+    // As if the clock had gone back a week less a minute since the person put this one off.
+    let ahead = now().millis() + MAX_SNOOZE_MS - 60_000;
+    let step = Step::Snooze(Timestamp::from_millis(ahead));
+    let done = records::person_step(&state, &db, &row, &step).unwrap();
+    assert!(matches!(done, Ok(Some(_))));
+    assert_eq!(later(&state, first).await, Ok(HomeReply::Done));
+    let put_off = ["third", "own/note", "second", "first"];
+    assert_eq!(order(&state), put_off);
+    let restarted = DaemonState::new(Default::default(), Some(path), None);
+    restarted.reload_tasks();
+    assert_eq!(order(&restarted), put_off);
+
+    let gone = later(&state, "ntf_none".into()).await.unwrap_err();
+    assert_eq!(gone.0, Refusal::Gone);
+}

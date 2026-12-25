@@ -15,17 +15,15 @@ base64.workspace = true
 miniz_oxide = "0.9.1"
 vapor-notify = { workspace = true }
 vapor-proto = { workspace = true }
-vapor-store = { workspace = true }
 vapor-search.workspace = true
 vapor-events = { workspace = true }
 vapor-core = { workspace = true }
 vapor-vt = { workspace = true }
 vapor-providers = { workspace = true }
-vapor-tui = { workspace = true }
+vapor-home = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
-vapor-os = { workspace = true, features = ["secrets", "host-health", "sqlite-backup", "local-reply", "pty-handover", "termination-cleanup"] }
-vapor-files.workspace = true
+vapor-os = { workspace = true, features = ["secrets", "local-reply", "pty-handover", "termination-cleanup"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
 form_urlencoded = "1"
 tokio-rustls.workspace = true
@@ -38,7 +36,6 @@ tempfile = "3"
 sha2.workspace = true
 ring.workspace = true
 zeroize.workspace = true
-unicode-normalization = "0.1"
 portable-pty = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -49,7 +46,7 @@ libc = { workspace = true }
 signal-hook = "0.3"
 
 [dev-dependencies]
-crossterm.workspace = true
+vapor-os = { workspace = true, features = ["test-store"] }
 vapor-test-support = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

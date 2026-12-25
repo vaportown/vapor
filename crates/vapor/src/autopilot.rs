@@ -20,10 +20,11 @@
 //! under the same rules as [`Continuation`].
 
 use crate::approvals::ApprovalNotice;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::swap::health::RecoveryWatch;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::session_input;
 use vapor_proto::{
@@ -33,10 +34,9 @@ use vapor_proto::{
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
-use vapor_store::local_health::{RecoveryKind, RecoveryOutcome};
 use vapor_vt::{
-    AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
-    StatusReport,
+    AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
+    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -49,6 +49,10 @@ use vapor_vt::{
 pub struct Pace {
     /// The client must have been silent this long, so a question is not still being drawn.
     pub output_quiet: Duration,
+    /// A menu must have been on the screen this long before Vapor presses a key in it. Claude
+    /// Code loses every key of the first 150 ms, so that somebody who is typing doesn't answer
+    /// a menu by accident.
+    pub menu_ready: Duration,
     /// A reading of the folder question must have stood this long before it is acted on.
     pub settle: Duration,
     /// Extra patience per arrow key already sent, for a client that redraws slowly.
@@ -64,6 +68,9 @@ pub struct Pace {
     /// A request must stand this long before it is reported as needing a person, so a
     /// prompt that is answered or redrawn within a moment never raises a badge.
     pub needs_you_hold: Duration,
+    /// The same when the client asks for a sign-in. Vapor first looks for another login that
+    /// can go on with the turn, and says so itself when there is none.
+    pub sign_in_hold: Duration,
     /// The session must have sat at an empty prompt this long before its conversation is
     /// read for a failed turn.
     pub idle_settle: Duration,
@@ -78,6 +85,9 @@ pub struct Pace {
     /// than a live message lasts. The daemon can offer a claimed message again at any
     /// time. The remembered ids keep it from being typed twice, not this wait.
     pub echo_wait: Duration,
+    /// How long text that Vapor typed may stand in the editor before the session asks for the
+    /// person.
+    pub text_waits: Duration,
     /// The least time between two reports of the client's window title to the daemon.
     pub title_report_pause: Duration,
     /// How often the profile is read for the conversation a copy made, after the client
@@ -90,16 +100,24 @@ pub struct Pace {
     pub rewalk_unknown: Duration,
     /// The longest a session at its limit waits before walking the pool again.
     pub rewalk_ceiling: Duration,
-    /// How long Claude's limit menu must stay on screen before background work the client
-    /// still reports as running stops holding the session at the limit. Background agents
-    /// on the same harness usually stop at the same limit.
+    /// How long a refusal must stay on the screen before Vapor takes it for the limit while
+    /// the client says that it works. A turn that began after the refusal says so before it is
+    /// painted, and a busy machine can need seconds for that. Background work says the same for
+    /// as long as it runs, and never paints over the refusal.
     pub limit_background_grace: Duration,
+    /// After this long without a key, the person has left the pane. Until then a limit is
+    /// theirs to answer, and their session waits for no other one.
+    pub person_left: Duration,
+    /// How long the client of an interrupted turn waits for the daemon's word before it opens.
+    /// A word that comes later is typed.
+    pub launch_word: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
         Self {
             output_quiet: Duration::from_millis(200),
+            menu_ready: Duration::from_millis(300),
             settle: Duration::from_millis(250),
             settle_per_move: Duration::from_millis(300),
             settle_cap: Duration::from_millis(1200),
@@ -107,16 +125,20 @@ impl Default for Pace {
             deadline: Duration::from_secs(8),
             answer_grace: Duration::from_secs(3),
             needs_you_hold: Duration::from_millis(600),
+            sign_in_hold: Duration::from_secs(10),
             idle_settle: Duration::from_millis(1500),
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
             echo_wait: Duration::from_secs(30),
+            text_waits: Duration::from_secs(60),
             title_report_pause: Duration::from_secs(2),
             copy_watch_every: Duration::from_millis(500),
             rewalk_floor: Duration::from_secs(60),
             rewalk_unknown: Duration::from_secs(30 * 60),
             rewalk_ceiling: Duration::from_secs(6 * 3600),
-            limit_background_grace: Duration::from_secs(60),
+            limit_background_grace: Duration::from_secs(5),
+            person_left: Duration::from_secs(60),
+            launch_word: Duration::from_secs(3),
         }
     }
 }
@@ -144,6 +166,7 @@ impl Pace {
         let factor = factor.max(1);
         Self {
             output_quiet: self.output_quiet / factor,
+            menu_ready: self.menu_ready / factor,
             settle: self.settle / factor,
             settle_per_move: self.settle_per_move / factor,
             settle_cap: self.settle_cap / factor,
@@ -151,19 +174,32 @@ impl Pace {
             deadline: self.deadline / factor,
             answer_grace: self.answer_grace / factor,
             needs_you_hold: self.needs_you_hold / factor,
+            sign_in_hold: self.sign_in_hold / factor,
             idle_settle: self.idle_settle / factor,
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
             echo_wait: self.echo_wait / factor,
+            // The pauses between two Enters stay as they are, too.
+            text_waits: self.text_waits,
             title_report_pause: self.title_report_pause / factor,
             copy_watch_every: self.copy_watch_every / factor,
             rewalk_floor: self.rewalk_floor / factor,
             rewalk_unknown: self.rewalk_unknown / factor,
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
+            person_left: self.person_left / factor,
+            launch_word: self.launch_word / factor,
         }
     }
 }
+
+/// The pause before the next Enter when the client has left the text in its editor.
+pub(crate) fn enter_pause(enters: usize) -> Duration {
+    Duration::from_secs([1, 3, 10, 30].get(enters).copied().unwrap_or(60))
+}
+
+pub(crate) const TEXT_WAITS: &str =
+    "Text that Vapor typed waits in the editor. Press Enter to send it.";
 
 // ---------------------------------------------------------------------------
 // Terminal modes the child has switched on
@@ -285,7 +321,6 @@ impl TermModes {
 
     /// Leave the banner on the primary screen. Unwind each stack while its
     /// screen is selected, even if the client left the alternate screen early.
-    // spec[impl session.switch.same-session]
     #[must_use]
     pub fn reset_bytes(&self) -> Vec<u8> {
         let mut out = b"\x1b[?2026l\x1b[?1l".to_vec();
@@ -478,9 +513,13 @@ pub enum LeftToPerson {
     Typed,
     /// The person turned off automatic answers while this question stood.
     Disabled,
-    /// The question names a folder other than the one the session was started in, or an
-    /// account other than the one the profile is signed in to.
+    /// The question names a folder other than the one the session was started in, a
+    /// repository that the session may not answer for, or an account other than the one the
+    /// profile is signed in to.
     OtherFolder,
+    /// The person said no to the folder on a login of this client, or nobody can tell. Or the
+    /// session moved there, and they trust it on no login.
+    Declined,
     /// The pointer never reached the accepting choice.
     Stuck,
 }
@@ -490,9 +529,10 @@ pub enum LeftToPerson {
 pub trait LaunchQuestion: Clone + PartialEq {
     /// The next key toward the accepting choice.
     fn next_step(&self) -> FolderStep;
-    /// Whether the question is only about what `allowed` names. `None` when the question
-    /// names nothing to check, which leaves it unverified.
-    fn names_only(&self, allowed: &[String]) -> Option<bool>;
+    /// Whether the question is only about what `allowed` names, and at most a repository
+    /// whose root is one of `repositories`. `None` when the question names nothing to check,
+    /// which leaves it unverified.
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool>;
     /// Whether the same question shows the one move the client was asked to make.
     /// A reader that cannot check the pointer must leave the next key to the person.
     fn follows_arrow(&self, _previous: &Self) -> bool {
@@ -509,13 +549,14 @@ impl LaunchQuestion for FolderQuestion {
         FolderQuestion::next_step(self)
     }
 
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
-        FolderQuestion::names_only(self, allowed)
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool> {
+        FolderQuestion::names_only(self, allowed, repositories)
     }
 
     fn follows_arrow(&self, previous: &Self) -> bool {
         self.provider == previous.provider
-            && self.folders == previous.folders
+            && self.folder == previous.folder
+            && self.repository == previous.repository
             && self.choice_count == previous.choice_count
             && self.accept == previous.accept
             && one_row_closer(previous.selected, self.selected, self.accept)
@@ -529,7 +570,7 @@ impl LaunchQuestion for AccountCopyQuestion {
 
     /// `allowed` holds the account the profile is signed in to. With none known the copy is
     /// never confirmed.
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
         Some(allowed.iter().any(|login| self.copies_to(login)))
     }
 
@@ -538,6 +579,53 @@ impl LaunchQuestion for AccountCopyQuestion {
             && self.login == previous.login
             && self.choice_count == previous.choice_count
             && self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
+    }
+}
+
+impl LaunchQuestion for AddedFolder {
+    fn next_step(&self) -> FolderStep {
+        AddedFolder::next_step(self)
+    }
+
+    /// `allowed` holds a folder that the person added in this session.
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
+        Some(allowed.iter().any(|folder| self.names(folder)))
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.moved_from(previous)
+    }
+}
+
+impl LaunchQuestion for ResumeQuestion {
+    fn next_step(&self) -> FolderStep {
+        ResumeQuestion::next_step(self)
+    }
+
+    /// It is about the conversation that Vapor opened.
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
+    }
+}
+
+impl LaunchQuestion for ImportsQuestion {
+    fn next_step(&self) -> FolderStep {
+        ImportsQuestion::next_step(self)
+    }
+
+    /// Whoever reads it has the person's answer for this project.
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.accept == previous.accept
             && one_row_closer(previous.selected, self.selected, self.accept)
     }
 }
@@ -553,6 +641,10 @@ pub struct LaunchAnswerer<Q> {
     answered: bool,
     last_sent: Option<Instant>,
     allowed_folders: Vec<String>,
+    /// Roots of repositories around the session's folder that an answer may cover.
+    repositories: Vec<String>,
+    /// More such roots, from a thread that is still reading what the person trusts.
+    trusted: Option<Receiver<Vec<String>>>,
     started: Instant,
     enabled: bool,
     moves: u32,
@@ -560,11 +652,15 @@ pub struct LaunchAnswerer<Q> {
     first_seen: Option<Instant>,
     left: Option<LeftToPerson>,
     acted_on: Option<Q>,
+    /// The moves, `acted_on`, and `last_sent` from before the last key.
+    undo: Option<(u32, Option<Q>, Option<Instant>)>,
     pace: Pace,
 }
 
 /// Answers the folder question a client asks at launch.
 pub type FolderAnswerer = LaunchAnswerer<FolderQuestion>;
+/// Answers for one folder beside the session's own. Claude Code asks about one after the other.
+pub(crate) type AddedAnswerer = LaunchAnswerer<AddedFolder>;
 
 impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     /// `allowed_folders` is what the question may name: the session's folder in every
@@ -575,16 +671,44 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             enabled,
             pace,
             allowed_folders,
+            repositories: Vec::new(),
+            trusted: None,
             started,
             first_seen: None,
             reading: None,
             reading_since: started,
             acted_on: None,
+            undo: None,
             last_sent: None,
             moves: 0,
             answered: false,
             left: None,
         }
+    }
+
+    /// An answerer for another question of the same client.
+    pub(crate) fn beside<R: LaunchQuestion>(&self) -> LaunchAnswerer<R> {
+        LaunchAnswerer::new(true, Vec::new(), self.started, self.pace)
+    }
+
+    /// Whether this one is for what the question names.
+    pub(crate) fn is_for(&self, question: &Q) -> bool {
+        question.names_only(&self.allowed_folders, &self.repositories) == Some(true)
+    }
+
+    /// Lets an answer cover the repositories with these roots.
+    #[must_use]
+    pub(crate) fn for_repositories(mut self, roots: Vec<String>) -> Self {
+        self.repositories = roots;
+        self
+    }
+
+    /// Lets an answer also cover the roots that `trusted` brings. Every question waits for
+    /// them. If they never come, it is the person's, also about the session's own folder.
+    #[must_use]
+    pub(crate) fn for_trusted(mut self, trusted: Option<Receiver<Vec<String>>>) -> Self {
+        self.trusted = trusted;
+        self
     }
 
     /// An answerer that never answers: for a child that is past its launch.
@@ -626,6 +750,11 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
         }
     }
 
+    /// Nobody may answer for now. After that the question has its whole time again.
+    pub(crate) fn begin_again(&mut self) {
+        self.first_seen = None;
+    }
+
     /// Whether Enter went to the accepting choice.
     #[must_use]
     pub fn answered(&self) -> bool {
@@ -659,7 +788,18 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             self.left = Some(LeftToPerson::Stuck);
             return None;
         }
-        if question.names_only(&self.allowed_folders) != Some(true) {
+        if let Some(trusted) = &self.trusted {
+            match trusted.try_recv() {
+                Ok(roots) => self.repositories.extend(roots),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.left = Some(LeftToPerson::Declined);
+                    return None;
+                }
+            }
+            self.trusted = None;
+        }
+        if question.names_only(&self.allowed_folders, &self.repositories) != Some(true) {
             self.left = Some(LeftToPerson::OtherFolder);
             return None;
         }
@@ -669,12 +809,13 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             return None;
         }
         let pace = self.pace;
-        let settle = (pace.settle + pace.settle_per_move * self.moves).min(pace.settle_cap);
+        let settle = (pace.settle + pace.settle_per_move * self.moves)
+            .min(pace.settle_cap)
+            .max(pace.menu_ready);
         if quiet_for < pace.output_quiet || now.duration_since(self.reading_since) < settle {
             return None;
         }
 
-        // spec[impl approval-request.reread]
         // A slow redraw and a lost arrow look identical. A second arrow can
         // overshoot the target. Keep the original deadline through blank frames.
         if let Some(previous) = &self.acted_on {
@@ -687,6 +828,7 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             }
         }
         let step = question.next_step();
+        let before = (self.moves, self.acted_on.clone(), self.last_sent);
         if step == FolderStep::Confirm {
             self.answered = true;
         } else {
@@ -696,9 +838,19 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             }
             self.moves += 1;
         }
+        self.undo = Some(before);
         self.acted_on = Some(question.clone());
         self.last_sent = Some(now);
         Some(modes.key_for(step))
+    }
+
+    /// The client wrote something before the key could go out, so it never got the key. The
+    /// next pass reads that and decides again, until the same deadline.
+    pub(crate) fn key_deferred_for_output(&mut self) {
+        if let Some((moves, acted_on, last_sent)) = self.undo.take() {
+            self.answered = false;
+            (self.moves, self.acted_on, self.last_sent) = (moves, acted_on, last_sent);
+        }
     }
 
     /// A withheld or failed key cannot confirm the displayed choice. The
@@ -811,6 +963,14 @@ impl AccountCopier {
         Some(key)
     }
 
+    pub(crate) fn key_deferred_for_output(&mut self, stage: AccountCopyStage) {
+        match stage {
+            AccountCopyStage::OtherAccount => self.other.key_deferred_for_output(),
+            AccountCopyStage::ConfirmCopy => self.confirm.key_deferred_for_output(),
+        }
+        self.copied_at = None;
+    }
+
     pub(crate) fn key_withheld(&mut self, stage: AccountCopyStage) {
         match stage {
             AccountCopyStage::OtherAccount => self.other.key_withheld(),
@@ -832,6 +992,11 @@ impl AccountCopier {
         self.confirm
             .left_to_person()
             .or(self.other.left_to_person())
+    }
+
+    pub(crate) fn begin_again(&mut self) {
+        self.other.begin_again();
+        self.confirm.begin_again();
     }
 
     pub(crate) fn yield_current(&mut self) {
@@ -899,7 +1064,6 @@ impl Status {
 
     // The terminal classifier has already established that work is underway.
     // Only a bounded public status prefix may refine it. Preserve no screen text.
-    // spec[impl session.activity.no-model] spec[impl session.activity.no-arguments]
     pub(crate) fn with_working_frame(
         mut self,
         provider: vapor_proto::ProviderKind,
@@ -932,7 +1096,8 @@ impl Status {
                     .as_deref()
                     .or(report.title.as_deref())
                     .map(str::trim)
-                    .filter(|text| !text.is_empty());
+                    // Claude Code says "dialog open" about every dialog.
+                    .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("dialog open"));
                 Self::needs_you(kind, said.unwrap_or(fallback))
             }
         }
@@ -1004,26 +1169,55 @@ fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     parts.next().is_none()
 }
 
-pub(crate) fn tool_activity(kind: vapor_core::activity::ToolKind) -> LiveActivity {
-    use vapor_core::activity::ToolKind;
-    match kind {
-        ToolKind::Read => LiveActivity::ReadingFiles,
-        ToolKind::Edit | ToolKind::Move | ToolKind::Delete => LiveActivity::EditingFiles,
-        ToolKind::Execute => LiveActivity::RunningCommands,
-        ToolKind::Search | ToolKind::Fetch => LiveActivity::Searching,
-        _ => LiveActivity::CallingTools,
+/// What a call of one of a client's own tools is, by the name that the client shows.
+fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivity {
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+    match (provider, name) {
+        (Claude, "Read") | (Codex, "read_file" | "view_image") | (Antigravity, "read_file") => {
+            LiveActivity::ReadingFiles
+        }
+        (Claude, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+        | (Codex, "apply_patch")
+        | (Antigravity, "edit_file" | "write_file") => LiveActivity::EditingFiles,
+        (Claude, "Bash" | "Monitor")
+        | (Codex, "exec" | "exec_command" | "shell" | "local_shell")
+        | (Antigravity, "run_command") => LiveActivity::RunningCommands,
+        (Claude, "Glob" | "Grep" | "LS" | "WebSearch" | "ToolSearch" | "WebFetch")
+        | (Codex, "list_dir" | "grep_files" | "web_search")
+        | (Antigravity, "search_web") => LiveActivity::Searching,
+        (
+            Claude,
+            "Agent" | "Task" | "Workflow" | "SendMessage" | "AskUserQuestion" | "TodoWrite"
+            | "ExitPlanMode" | "ScheduleWakeup" | "CronCreate",
+        )
+        | (
+            Codex,
+            "update_plan"
+            | "collaboration.spawn_agent"
+            | "collaboration.send_message"
+            | "collaboration.followup_task"
+            | "send_message_to_user_async"
+            | "request_user_input_async",
+        )
+        | (
+            Antigravity,
+            "update_steps" | "send_message" | "invoke_subagent" | "schedule" | "ask_question",
+        ) => LiveActivity::CallingTools,
+        (_, name) if name.starts_with("mcp__") => LiveActivity::CallingTools,
+        _ => LiveActivity::Working,
     }
 }
 
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
-    use vapor_core::activity::{Client, kind_of};
     use vapor_proto::ProviderKind;
-    let client = match provider {
-        ProviderKind::Claude => Client::ClaudeCode,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    };
     let mut above_queue = false;
+    // A short conversation leaves the rows below it empty.
+    let filled = |row: &Vec<char>| row.iter().any(|c| !c.is_whitespace());
+    let end = grid.iter().rposition(filled).map_or(0, |last| last + 1);
+    let grid = match provider {
+        ProviderKind::Codex => &grid[..end],
+        _ => above_prompt(&grid[..end]),
+    };
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
         let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');
@@ -1064,12 +1258,19 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
             continue;
         }
         label = label[marker.len_utf8()..].trim_start();
-        if label.starts_with("Thinking…")
-            || label.starts_with("Thinking...")
-            || label.starts_with("Thinking (")
-            || label == "Thinking"
-        {
+        // A sentence of the agent can begin with the same words, and goes on.
+        let says = |words: &str| {
+            let rest = label.strip_prefix(words);
+            rest.is_some_and(|rest| {
+                rest.is_empty() || ["…", "...", " ("].iter().any(|end| rest.starts_with(end))
+            })
+        };
+        if says("Thinking") {
             return LiveActivity::Thinking;
+        }
+        // Codex shortens its context, and the others their conversation.
+        if says("Compacting conversation") || says("Compacting context") {
+            return LiveActivity::Compacting;
         }
         if label.starts_with("Running ") || label.starts_with("Running…") {
             return LiveActivity::RunningCommands;
@@ -1087,11 +1288,7 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
             return LiveActivity::CallingTools;
         }
         if let Some((name, _)) = label.split_once('(') {
-            return match kind_of(client, name.trim_end()) {
-                Some(kind) => tool_activity(kind),
-                None if name.starts_with("mcp__") => LiveActivity::CallingTools,
-                None => LiveActivity::Working,
-            };
+            return tool_activity(provider, name.trim_end());
         }
         // A newer unrecognized activity overrides old tool labels above it.
         return LiveActivity::Working;
@@ -1099,26 +1296,34 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     LiveActivity::Working
 }
 
-/// A request closed without a new report from the client. The session
-/// remains active, but this does not establish work or a successful switch.
-pub(crate) const AWAITING_CLIENT: &str = "Waiting for client status";
+/// The rows above the two rules around the prompt. Claude Code lists its agents under them, and
+/// each has a mark in front, too.
+fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
+    let mut rules = (0..grid.len())
+        .rev()
+        .filter(|at| grid[*at].first() == Some(&'─'));
+    match (rules.next(), rules.next()) {
+        (Some(_), Some(top)) => &grid[..top],
+        _ => grid,
+    }
+}
 
 /// A menu read off the screen. An answer is never an authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
-    Permission(&'static str),
+    Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
-    pub(crate) fn kind(self) -> AttentionKind {
+    pub(crate) fn kind(&self) -> AttentionKind {
         match self {
             Self::Answer => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => "Answer the question in the terminal.",
             Self::Permission(message) => message,
@@ -1126,38 +1331,32 @@ impl ScreenQuestion {
     }
 }
 
-/// A warning changes only the report sent to the host. An idle client
-/// must remain eligible for a handoff, an inbox reply, or checkpoint exit.
-#[derive(Debug)]
-struct IdleMission {
-    since: Instant,
-    checked: Option<Instant>,
-    warning: Option<Status>,
-}
-
 /// Decides when a change of status is worth telling the daemon.
 #[derive(Debug)]
 pub struct StatusTracker {
     session_id: SessionId,
     needs_you_hold: Duration,
+    sign_in_hold: Duration,
     /// What the client last reported, or what the screen last showed.
     base: Option<Status>,
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// Shown while the client has nothing to do. Unlike `hold`, it leaves the session open to
+    /// messages and follow-ups.
+    notice: Option<Status>,
     /// Only a wait published for the client's panel belongs to its redraw.
     panel_question: bool,
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
     /// and must be reported on the same tick without waiting out `needs_you_hold`.
     hold_immediate: bool,
-    /// The last request until a different status reaches the daemon.
+    /// The last request until a different status is queued.
     last_approval: Option<ApprovalNotice>,
     desired: Option<Status>,
     desired_since: Instant,
     desired_since_secs: u64,
-    sent: Option<Status>,
-    sent_mission_warning: bool,
-    idle_mission: Option<IdleMission>,
+    /// Last change handed to the background sender. It owns delivery and retries.
+    queued: Option<Status>,
 }
 
 impl StatusTracker {
@@ -1166,17 +1365,17 @@ impl StatusTracker {
         Self {
             session_id,
             needs_you_hold: pace.needs_you_hold,
+            sign_in_hold: pace.sign_in_hold,
             base: None,
             hold: None,
+            notice: None,
             panel_question: false,
             hold_immediate: false,
             last_approval: None,
             desired: None,
             desired_since: now,
             desired_since_secs: 0,
-            sent: None,
-            sent_mission_warning: false,
-            idle_mission: None,
+            queued: None,
         }
     }
 
@@ -1184,10 +1383,26 @@ impl StatusTracker {
         self.base = Some(status);
     }
 
+    pub(crate) fn notice(&mut self) -> &mut Option<Status> {
+        &mut self.notice
+    }
+
+    /// Says that text of Vapor waits in the editor, or takes that back. Another notice stays.
+    pub(crate) fn text_waits(&mut self, waits: bool) {
+        if waits {
+            (self.notice)
+                .get_or_insert_with(|| Status::needs_you(AttentionKind::Error, TEXT_WAITS));
+        } else {
+            let says_so = |notice: &mut Status| {
+                (notice.attention.as_ref()).is_some_and(|(_, message)| message == TEXT_WAITS)
+            };
+            self.notice.take_if(says_so);
+        }
+    }
+
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
     pub(crate) fn forget_base(&mut self) {
         self.base = None;
-        self.idle_mission = None;
     }
 
     pub fn set_hold(&mut self, status: Option<Status>) {
@@ -1210,7 +1425,6 @@ impl StatusTracker {
 
     /// One permission menu can replace another without an idle frame between
     /// them. A confirmed handoff takes effect even during the folder delay.
-    // spec[impl approval-request.left-needs-you]
     pub(crate) fn sync_permission(
         &mut self,
         question: Option<ScreenQuestion>,
@@ -1230,7 +1444,6 @@ impl StatusTracker {
                 // A review replaces the previous wait even when the client
                 // hasn't reported an activity. Keep the client's own status
                 // for when the review ends.
-                // spec[impl approval-request.review-not-needs-you]
                 self.set_hold(Some(Status::working()));
                 return;
             };
@@ -1298,75 +1511,11 @@ impl StatusTracker {
             .is_some_and(|status| status.activity == SessionActivity::Working)
     }
 
-    /// The client can return to the same activity after an automatic
-    /// approval. No public status change is required in that case.
-    pub(crate) fn working_detail(&self) -> Option<LiveActivity> {
-        let status = self.hold.as_ref().or(self.base.as_ref())?;
-        (status.activity == SessionActivity::Working)
-            .then_some(status.detail.unwrap_or(LiveActivity::Working))
-    }
-
-    // spec[impl notification.needs-you.detected]
-    pub(crate) fn observe_mission_idle(
-        &mut self,
-        seen: Observed,
-        started: Instant,
-        watching: bool,
-        checkpointed: impl FnOnce() -> bool,
-    ) {
-        let now = seen.now;
-        // A retained native Idle cannot overrule a busy or unreadable screen.
-        if !watching
-            || !seen.at_empty_prompt
-            || !seen.clear_to_submit
-            || seen.working
-            || !self.is_idle()
-        {
-            self.idle_mission = None;
-            return;
-        }
-        let idle = self.idle_mission.get_or_insert(IdleMission {
-            since: now,
-            checked: None,
-            warning: None,
-        });
-        let quiet = now.saturating_duration_since(idle.since);
-        let overdue = now.saturating_duration_since(started) >= Duration::from_secs(2 * 3600);
-        // Allow the client to finish its turn even after a long pass.
-        if idle.warning.is_some() || quiet < Duration::from_secs(5 * 60) {
-            return;
-        }
-        // Check the local marker at most once a minute while waiting
-        // for the two-hour threshold. No file read on ordinary ticks.
-        if !overdue
-            && (quiet < Duration::from_secs(30 * 60)
-                || idle.checked.is_some_and(|last| {
-                    now.saturating_duration_since(last) < Duration::from_secs(60)
-                }))
-        {
-            return;
-        }
-        idle.checked = Some(now);
-        let message = if checkpointed() {
-            "This Mission saved a checkpoint but its session is idle. Check the terminal before closing the session."
-        } else if overdue {
-            "This Mission pass has been open for two hours and the session is idle. Check the terminal before resuming the pass."
-        } else {
-            return;
-        };
-        idle.warning = Some(Status::needs_you(AttentionKind::Error, message));
-    }
-
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
-        let desired = self.hold.as_ref().or(self.base.as_ref());
-        let warning = self
-            .idle_mission
-            .as_ref()
-            .filter(|_| self.is_idle())
-            .and_then(|idle| idle.warning.as_ref());
-        let desired = warning.or(desired);
+        let notice = self.notice.as_ref().filter(|_| self.is_idle());
+        let desired = (self.hold.as_ref()).or(notice).or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
             self.desired_since = now;
@@ -1376,30 +1525,24 @@ impl StatusTracker {
             // A withdrawal can be the last thing a quiet client shows.
             // Clear a published permission once, without inferring that
             // the client accepted an answer or has an empty prompt.
-            // spec[impl notification.needs-you.withdrawn]
             // A clipped question has no approval record. Retire the wait
             // we published even in that case.
-            // A full reset can also invalidate our idle warning. Only
-            // withdraw errors the idle observer itself published.
-            if !self.sent_mission_warning
-                && !matches!(
-                    self.sent.as_ref()?.attention,
-                    Some((AttentionKind::Permission | AttentionKind::Question, _))
-                )
-            {
+            if !matches!(
+                self.queued.as_ref()?.attention,
+                Some((AttentionKind::Permission | AttentionKind::Question, _))
+            ) {
                 return None;
             }
             self.last_approval = None;
-            self.sent = None;
-            self.sent_mission_warning = false;
+            self.queued = None;
             return Some(PoolEvent::SessionStatus {
                 session_id: self.session_id.clone(),
                 activity: SessionActivity::Working,
                 attention: None,
-                detail: Some(AWAITING_CLIENT.into()),
+                detail: Some(vapor_proto::AWAITING_CLIENT.into()),
             });
         };
-        if self.sent.as_ref() == Some(desired) {
+        if self.queued.as_ref() == Some(desired) {
             return None;
         }
         // A confirmed approval handoff must not wait on an unrelated
@@ -1409,15 +1552,20 @@ impl StatusTracker {
                 self.desired_since = now;
                 return None;
             }
-            if now.duration_since(self.desired_since) < self.needs_you_hold {
+            let signed_out = matches!(desired.attention, Some((AttentionKind::Auth, _)));
+            let hold = if signed_out && self.hold.is_none() {
+                self.sign_in_hold
+            } else {
+                self.needs_you_hold
+            };
+            if now.duration_since(self.desired_since) < hold {
                 return None;
             }
         }
         if !self.hold_immediate {
             self.last_approval = None;
         }
-        self.sent_mission_warning = warning.is_some();
-        self.sent = Some(desired.clone());
+        self.queued = Some(desired.clone());
         Some(PoolEvent::SessionStatus {
             session_id: self.session_id.clone(),
             activity: desired.activity,
@@ -1482,7 +1630,8 @@ pub enum ContinueAction {
 /// with a growing wait between attempts and a cap, and never once a person has typed.
 #[derive(Debug)]
 pub struct Continuation {
-    pub(crate) watch: RecoveryWatch,
+    /// After Enter: how long the client has to start, and when the sentence was sent
+    /// (Unix milliseconds).
     submitted: Option<(Instant, u64)>,
     enabled: bool,
     policy: ContinuationPolicy,
@@ -1498,6 +1647,10 @@ pub struct Continuation {
     /// Enter still to be sent for a typed sentence: when it is due, and when the sentence
     /// went in (Unix milliseconds), and the failure that authorized it.
     pending_enter: Option<(Instant, u64, String)>,
+    /// The same three for the last Enter, until the client has taken it.
+    entered: Option<(Instant, u64, String)>,
+    /// How many of them the sentence has got.
+    enters: usize,
     gave_up_on: Option<String>,
     /// This client was seen running a turn. Until it has, it has written no conversation
     /// of its own, and one found on disk would be somebody else's.
@@ -1516,7 +1669,6 @@ impl Continuation {
     pub fn new(enabled: bool, client_started_ms: u64) -> Self {
         Self {
             enabled,
-            watch: RecoveryWatch::default(),
             submitted: None,
             policy: ContinuationPolicy::default(),
             pace: Pace::default(),
@@ -1526,6 +1678,8 @@ impl Continuation {
             next_read: None,
             waiting: None,
             pending_enter: None,
+            entered: None,
+            enters: 0,
             gave_up_on: None,
             turn_seen: false,
             prompt: CONTINUE_PROMPT,
@@ -1543,13 +1697,13 @@ impl Continuation {
     /// A new client took over the session (an account switch). Attempts already made still
     /// count toward the cap.
     pub fn client_replaced(&mut self, client_started_ms: u64) {
-        self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
         self.submitted = None;
         self.client_started_ms = client_started_ms;
         self.idle_since = None;
         self.next_read = None;
         self.waiting = None;
         self.pending_enter = None;
+        self.entered = None;
         self.turn_seen = false;
     }
 
@@ -1571,19 +1725,32 @@ impl Continuation {
         }
     }
 
-    /// Discard the planned Enter if the text write failed or lost its permission.
-    /// A partial write may have reached the editor. Keep the attempt charged.
+    /// Nothing of the last action reached the client: it was drawing, or the settings took a
+    /// moment to read. A sentence that didn't go in is no attempt. Its Enter is tried again
+    /// after a moment.
+    pub(crate) fn refused(&mut self) {
+        if let Some((due, typed_ms, failure)) = self.entered.take() {
+            self.pending_enter = Some((due + self.pace.enter_delay, typed_ms, failure));
+        } else {
+            self.attempts_ms.pop();
+            self.withheld();
+        }
+    }
+
+    /// Discard the planned Enter if a write failed part-way or lost its permission.
+    /// The sentence may have reached the editor. Keep the attempt charged.
     pub(crate) fn withheld(&mut self) {
-        self.watch.note(RecoveryOutcome::Withheld, Instant::now());
         self.pending_enter = None;
+        self.entered = None;
         self.idle_since = None;
         self.next_read = None;
     }
 
     /// Only the wrapper can confirm the write itself succeeded.
     pub(crate) fn submitted(&mut self, seen: Observed) {
-        self.watch.note(RecoveryOutcome::Submitted, seen.now);
-        self.submitted = Some((seen.now + self.pace.answer_grace * 2, seen.now_ms));
+        let wait = (self.pace.answer_grace * 2).max(enter_pause(self.enters));
+        self.submitted = Some((seen.now + wait, seen.now_ms));
+        self.enters += 1;
     }
 
     /// One supervision step. When Enter is due, clear_to_submit must also
@@ -1609,7 +1776,7 @@ impl Continuation {
         seen: Observed,
         modes: &TermModes,
         read_failure: &mut dyn FnMut() -> FailureRead,
-        draft_shown: impl FnOnce(&str) -> bool,
+        draft_shown: impl Fn(&str) -> bool,
     ) -> ContinueAction {
         let Observed {
             now,
@@ -1626,20 +1793,23 @@ impl Continuation {
             self.turn_seen = true;
         }
         if let Some((until, sent)) = self.submitted {
-            let outcome =
-                if last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= sent) {
-                    RecoveryOutcome::Withdrawn
-                } else if working {
-                    RecoveryOutcome::Started
-                } else if now >= until {
-                    RecoveryOutcome::Unconfirmed
-                } else if !clear_to_submit {
-                    RecoveryOutcome::Withdrawn
-                } else {
-                    return ContinueAction::Nothing;
-                };
-            self.watch.note(outcome, now);
+            let typed = last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= sent);
+            if !typed && !working && now < until && clear_to_submit {
+                return ContinueAction::Nothing;
+            }
             self.submitted = None;
+        }
+        if working || at_empty_prompt {
+            self.entered = None;
+        }
+        // A client that has left the sentence in its editor gets another Enter, after the same
+        // checks as for the first.
+        if clear_to_submit
+            && self.entered.is_some()
+            && self.pending_enter.is_none()
+            && draft_shown(self.prompt)
+        {
+            self.pending_enter = self.entered.take().map(|(_, at, id)| (now, at, id));
         }
         if let Some((due, typed_ms, expected)) = &self.pending_enter {
             // Enter submits whatever the composer holds and answers whatever has focus. It
@@ -1655,6 +1825,7 @@ impl Continuation {
                 || !clear_to_submit
                 || working
                 || now.saturating_duration_since(*due) >= self.pace.answer_grace
+                    && !draft_shown(self.prompt)
             {
                 self.withheld();
                 return ContinueAction::Nothing;
@@ -1674,7 +1845,7 @@ impl Continuation {
                     return ContinueAction::Nothing;
                 }
             }
-            self.pending_enter = None;
+            self.entered = self.pending_enter.take();
             self.idle_since = None;
             self.next_read = None;
             return ContinueAction::Type(b"\r".to_vec());
@@ -1724,17 +1895,17 @@ impl Continuation {
                     self.next_read = None;
                     return ContinueAction::Nothing;
                 }
-                self.watch.begin(RecoveryKind::Transient, now);
                 match modes.typed_text(self.prompt) {
                     Ok(bytes) => {
                         self.attempts_ms.push(now_ms);
+                        self.entered = None;
+                        self.enters = 0;
                         self.pending_enter =
                             Some((now + self.pace.enter_delay, now_ms, failure.id));
                         ContinueAction::Type(bytes)
                     }
                     Err(refused) => {
                         // The sentence is fixed: a refusal now is a refusal every time.
-                        self.watch.note(RecoveryOutcome::Withheld, now);
                         self.enabled = false;
                         ContinueAction::Refused(refused)
                     }
@@ -1742,8 +1913,6 @@ impl Continuation {
             }
             ContinuationDecision::LeaveToPerson(reason) => {
                 if reason == TOO_MANY && self.gave_up_on.as_deref() != Some(failure.id.as_str()) {
-                    self.watch.begin(RecoveryKind::Transient, now);
-                    self.watch.note(RecoveryOutcome::Capped, now);
                     self.gave_up_on = Some(failure.id);
                     return ContinueAction::GaveUp(failure.summary);
                 }
@@ -1770,6 +1939,8 @@ pub use vapor_proto::selection_effects::{PREFIX as INBOX_PREFIX, inbox_line_with
 const INBOX_ENTER_ATTEMPTS: u32 = 3;
 /// How many message ids are remembered, so one offered again is not typed again.
 const INBOX_REMEMBERED: usize = 256;
+/// How many of them go along to a newer Vapor. The daemon hands out one message at a time.
+const INBOX_HANDED: usize = 16;
 /// Outcome of a message with nothing in it to type.
 pub const INBOX_EMPTY: &str = "empty";
 /// Outcome of a message whose bytes the client's terminal refused.
@@ -1786,6 +1957,18 @@ pub const INBOX_STALE: &str = "stale";
 pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// The wrapper wrote to the client but could not confirm delivery.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
+/// What another Vapor can say about a message. Any other word counts as unconfirmed.
+const INBOX_OUTCOMES: [&str; 9] = [
+    InboxSettle::SENT,
+    InboxSettle::LEFT_IN_EDITOR,
+    InboxSettle::EXPIRED,
+    INBOX_EMPTY,
+    INBOX_WRITE_FAILED,
+    INBOX_SESSION_ENDED,
+    INBOX_REFUSED,
+    INBOX_STALE,
+    INBOX_TOO_LONG,
+];
 
 // Mission effect addresses survive a daemon upgrade. Older daemons send these
 // same IDs without any separate field for the delivery policy.
@@ -1867,6 +2050,8 @@ pub struct Inbox {
     idle_since: Option<Instant>,
     typing: Option<InboxTyping>,
     unconfirmed: Option<InboxWrite>,
+    /// The Vapor before this one didn't say which messages it had.
+    unsure: bool,
 }
 
 #[cfg(test)]
@@ -1886,6 +2071,30 @@ impl Inbox {
             idle_since: None,
             typing: None,
             unconfirmed: None,
+            unsure: false,
+        }
+    }
+
+    /// What became of the last messages, for a newer Vapor that goes on with this session.
+    pub(crate) fn outcomes(&self) -> Vec<(String, String)> {
+        let earlier = self.remembered.len().saturating_sub(INBOX_HANDED);
+        let last = self.remembered.iter().skip(earlier);
+        last.filter_map(|id| {
+            let outcome = (*self.known.get(id)?)?;
+            Some((id.clone(), outcome.to_owned()))
+        })
+        .collect()
+    }
+
+    /// Goes on for an earlier Vapor. The daemon offers a message again if it never heard what
+    /// became of it, for example because it was restarting. Version 0.8.0 names no outcomes.
+    pub(crate) fn goes_on(&mut self, outcomes: Option<&[(String, String)]>) {
+        self.unsure = outcomes.is_none();
+        for (id, said) in outcomes.unwrap_or_default() {
+            let known = INBOX_OUTCOMES.into_iter().find(|known| **known == **said);
+            self.remember(id);
+            self.known
+                .insert(id.clone(), Some(known.unwrap_or(INBOX_UNCONFIRMED)));
         }
     }
 
@@ -1912,7 +2121,6 @@ impl Inbox {
 
     /// A focused side tab can acknowledge a submitted question without
     /// ever making its composer available for another message.
-    // spec[impl session.commands.durable+2]
     pub(crate) fn confirm_btw(&mut self, received: impl FnOnce(&str) -> bool) {
         if let Some(sent) = self.typing.take_if(|t| {
             matches!(t.step, InboxStep::Started { .. })
@@ -1929,6 +2137,11 @@ impl Inbox {
         match self.known.get(&message.id) {
             Some(Some(outcome)) => self.settled.push_back((message.id, outcome)),
             Some(None) => {}
+            // It can stand in the conversation already, and an instruction must not run twice.
+            None if self.unsure && message.offered_before => {
+                self.remember(&message.id);
+                self.settle(message.id, INBOX_UNCONFIRMED);
+            }
             None => {
                 self.remember(&message.id);
                 // A person's reviewed line must arrive unchanged or be refused whole.
@@ -2001,6 +2214,13 @@ impl Inbox {
         self.typing.is_some()
     }
 
+    /// The text that has just gone in, before its first Enter.
+    pub(crate) fn needs_enter(&self) -> Option<&str> {
+        (self.typing.as_ref())
+            .filter(|typing| typing.enters == 0)
+            .map(|typing| typing.message.text.as_str())
+    }
+
     fn earliest_enter_secs(&self, now_ms: u64) -> u64 {
         let delay = u64::try_from(self.pace.enter_delay.as_millis()).unwrap_or(u64::MAX);
         now_ms.saturating_add(delay) / 1000
@@ -2036,22 +2256,15 @@ impl Inbox {
     /// frame was part-way drawn, or the screen offered paid usage. Text that never went
     /// in is typed later, from the start. A first Enter that never went in is tried
     /// again on a later step, under every rule it was first sent under. A later Enter
-    /// counts as pressed.
+    /// counts as pressed. A person's reply that meets a turn, a question, or local input
+    /// on that later step is given up there.
     pub fn withheld(&mut self) {
         match (self.unconfirmed.take(), self.typing.take()) {
             (Some(InboxWrite::Text), Some(typing)) => {
-                if typing.message.id.starts_with(session_input::INBOX_REF) {
-                    self.settle(typing.message.id, INBOX_REFUSED);
-                    return;
-                }
                 self.waiting.push_front(typing.message);
                 self.idle_since = None;
             }
             (Some(InboxWrite::Enter), Some(mut typing)) => {
-                if typing.message.id.starts_with(session_input::INBOX_REF) {
-                    self.settle(typing.message.id, InboxSettle::LEFT_IN_EDITOR);
-                    return;
-                }
                 if typing.enters == 1 {
                     typing.enters = 0;
                     typing.step = InboxStep::Enter;
@@ -2232,7 +2445,6 @@ impl Inbox {
                 }
                 InboxStep::Started { until } if now < until => return InboxAction::Nothing,
                 InboxStep::Started { .. } => {
-                    // spec[impl journal.unknown-no-repeat]
                     // A stale frame can show the draft after the client accepted
                     // Enter. A Mission prompt has no receiver-side deduplication.
                     let draft = draft_shown(&typing.message.text);
@@ -2272,7 +2484,6 @@ impl Inbox {
         }
         // Check even when the screen is blocked. Never spend a later prompt
         // on a side question held across a long pause or a refused write.
-        // spec[impl session.commands.durable+2]
         let enter_at = self.earliest_enter_secs(now_ms);
         if let Some(message) = self.waiting.pop_front_if(|m| m.expired(enter_at)) {
             self.settle(message.id, InboxSettle::EXPIRED);
@@ -2371,7 +2582,8 @@ mod tests {
     fn question(selected: usize, accept: usize) -> FolderQuestion {
         FolderQuestion {
             provider: VtProvider::ClaudeCode,
-            folders: vec!["/work/app".to_string()],
+            folder: Some("/work/app".to_string()),
+            repository: None,
             selected,
             accept,
             choice_count: 2,
@@ -2395,6 +2607,8 @@ mod tests {
         assert_eq!(pace.idle_settle, IDLE_SETTLE);
         assert_eq!(pace.idle_recheck, IDLE_RECHECK);
         assert_eq!(pace.enter_delay, ENTER_DELAY);
+        // Twice as long as Claude Code loses keys.
+        assert_eq!(pace.menu_ready, Duration::from_millis(300));
         assert_eq!(pace.echo_wait, Duration::from_secs(30));
         // The copy watch reads the profile twice a second in production.
         assert_eq!(pace.copy_watch_every, Duration::from_millis(500));
@@ -2467,7 +2681,6 @@ mod tests {
         assert!(!modes.needs_reset());
     }
 
-    // spec[verify session.switch.same-session]
     #[test]
     fn modes_handoff_keeps_independent_keyboard_stacks() {
         let mut modes = TermModes::default();
@@ -2479,7 +2692,6 @@ mod tests {
         assert!(modes.restore_bytes().is_empty());
     }
 
-    // spec[verify session.switch.same-session]
     #[test]
     fn modes_handoff_replays_both_screens_of_recorded_clients() {
         for (raw, keyboard, private, undo) in [
@@ -2650,6 +2862,24 @@ mod tests {
             c.tick(idle(later, failed_at + 600_000), &modes, &mut read),
             ContinueAction::Nothing
         );
+    }
+
+    #[test]
+    fn a_question_gets_no_key_while_its_client_would_lose_it() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let pace = Pace {
+            output_quiet: Duration::ZERO,
+            settle: Duration::ZERO,
+            ..Pace::default()
+        };
+        let mut a = FolderAnswerer::new(true, vec!["/work/app".to_string()], start, pace);
+        let asked = question(0, 0);
+        let mut at = |now| a.observe(now, Some(&asked), QUIET, false, &modes);
+        assert_eq!(at(start), None);
+        let ready = start + pace.menu_ready;
+        assert_eq!(at(ready - Duration::from_millis(1)), None);
+        assert_eq!(at(ready), Some(b"\r".as_slice()));
     }
 
     #[test]
@@ -2848,7 +3078,6 @@ mod tests {
         assert!(!left.awaits_login());
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_delayed_launch_redraw_gets_one_arrow_then_one_enter() {
         let start = Instant::now();
@@ -2878,7 +3107,6 @@ mod tests {
         assert!(a.answered());
     }
 
-    // spec[verify approval-request.reread]
     #[test]
     fn a_copy_arrow_cannot_confirm_a_different_menu_or_a_skipped_row() {
         use AccountCopyStage::OtherAccount;
@@ -2920,6 +3148,85 @@ mod tests {
         assert!(!a.engaged());
     }
 
+    // [approvals.judge]
+    #[test]
+    fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let later = start + Duration::from_secs(1);
+        let mut asked = question(0, 0);
+        asked.folder = None;
+        asked.repository = Some("/work".to_string());
+        let look = |answerer: &mut FolderAnswerer, at: Instant| {
+            answerer.observe(at, Some(&asked), QUIET, false, &modes)
+        };
+
+        // The folder alone says nothing about the repository around it.
+        let mut folder = answerer(start);
+        assert_eq!(look(&mut folder, later), None);
+        assert_eq!(folder.left_to_person(), Some(LeftToPerson::OtherFolder));
+
+        // The session worked in this folder before.
+        let mut worked = answerer(start).for_repositories(vec!["/work".to_string()]);
+        assert_eq!(look(&mut worked, later), None);
+        assert_eq!(
+            look(&mut worked, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // What the person trusts elsewhere is still being read: no key, and nobody is asked.
+        let (send, roots) = std::sync::mpsc::channel();
+        let mut waits = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut waits, later), None);
+        assert!(waits.engaged());
+        send.send(vec!["/work".to_string()]).unwrap();
+        assert_eq!(
+            look(&mut waits, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // Another root leaves the question to the person.
+        let (send, roots) = std::sync::mpsc::channel();
+        send.send(vec!["/work/other".to_string()]).unwrap();
+        let mut left = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut left, later), None);
+        assert_eq!(left.left_to_person(), Some(LeftToPerson::OtherFolder));
+    }
+
+    /// The person can have said no on another login, also to the session's own folder.
+    #[test]
+    fn no_question_is_answered_before_the_logins_were_read() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let (later, settled) = (Duration::from_secs(1), Duration::from_secs(2));
+        let mut root = question(0, 0);
+        root.repository = Some("/work".to_string());
+        for (asked, roots) in [(question(0, 0), vec![]), (root, vec!["/work".to_string()])] {
+            for read in [true, false] {
+                let (send, trusted) = std::sync::mpsc::channel();
+                let mut waits = answerer(start).for_trusted(Some(trusted));
+                let mut look = |after| {
+                    let key = waits.observe(start + after, Some(&asked), QUIET, false, &modes);
+                    (key, waits.engaged(), waits.left_to_person())
+                };
+                assert_eq!(look(later), (None, true, None));
+                if read {
+                    send.send(roots.clone()).unwrap();
+                }
+                drop(send);
+                let first = look(later);
+                let then = look(settled);
+                if read {
+                    assert_eq!(first, (None, true, None));
+                    assert_eq!(then, (Some(&b"\r"[..]), false, None));
+                } else {
+                    let left = (None, false, Some(LeftToPerson::Declined));
+                    assert_eq!((first, then), (left, left));
+                }
+            }
+        }
+    }
+
     #[test]
     fn nothing_is_sent_while_drawing_after_typing_or_for_another_folder() {
         let start = Instant::now();
@@ -2949,7 +3256,7 @@ mod tests {
 
         let mut elsewhere = answerer(start);
         let mut other = question(0, 0);
-        other.folders = vec!["/work/other".to_string()];
+        other.folder = Some("/work/other".to_string());
         assert_eq!(
             elsewhere.observe(later, Some(&other), QUIET, false, &modes),
             None
@@ -2958,7 +3265,7 @@ mod tests {
 
         let mut unnamed = answerer(start);
         let mut nameless = question(0, 0);
-        nameless.folders.clear();
+        nameless.folder = None;
         assert_eq!(
             unnamed.observe(later, Some(&nameless), QUIET, false, &modes),
             None
@@ -3010,13 +3317,38 @@ mod tests {
             (Antigravity, "✦ Searching for example", "Searching"),
             (
                 Claude,
+                "✻ Compacting conversation… (12s · esc to interrupt)",
+                "Compacting the conversation",
+            ),
+            (
+                Claude,
+                "⏺ Compacting conversation logs saves room.",
+                "Working",
+            ),
+            (
+                Codex,
+                "• Compacting context (54s • esc to interrupt)",
+                "Compacting the conversation",
+            ),
+            (
+                Claude,
                 "⏺ mcp__server__action(private argument)",
                 "Calling tools",
+            ),
+            (
+                Antigravity,
+                "⣾ Compacting conversation...",
+                "Compacting the conversation",
             ),
             (
                 Codex,
                 "• Running old\n• Working (1m · esc to interrupt)\n› Thinking…",
                 "Working",
+            ),
+            (
+                Claude,
+                "✻ Compacting conversation… (12s)\n\n───\n❯\n───\n  auto mode on\n\n  ⏺ main\n  ◯ general-purpose  Sort the menu",
+                "Compacting the conversation",
             ),
         ] {
             let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
@@ -3024,10 +3356,14 @@ mod tests {
             tracker.set_base(status.clone());
             assert!(
                 matches!(tracker.poll(start, 100, false), Some(PoolEvent::SessionStatus {
-                detail: Some(label), ..}) if label == expected && LiveActivity::from_label(&label).is_some())
+                detail: Some(label), ..}) if label == expected)
             );
             tracker.set_base(status);
             assert!(tracker.poll(start, 100, false).is_none());
+            let mut tall = grid.clone();
+            tall.resize(grid.len() + 30, vec![' '; 40]);
+            let same = Status::working().with_working_frame(provider, &tall);
+            assert_eq!(same.detail.map(|label| label.label()), Some(expected));
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()
@@ -3035,7 +3371,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.activity.no-model] spec[verify session.activity.no-arguments]
     #[test]
     fn codex_open_circle_activity_uses_the_latest_status_row() {
         use vapor_proto::ProviderKind::{Claude, Codex};
@@ -3072,7 +3407,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.activity.no-model] spec[verify session.activity.no-arguments]
     #[test]
     fn codex_activity_stays_the_same_across_spinners_and_queue_updates() {
         use vapor_proto::ProviderKind::Codex;
@@ -3114,7 +3448,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.activity.no-model]
     #[test]
     fn codex_activity_does_not_infer_work_from_history_or_an_incomplete_status() {
         use vapor_proto::ProviderKind::{Claude, Codex};
@@ -3245,188 +3578,19 @@ mod tests {
             Some(PoolEvent::SessionStatus {detail: Some(label), ..}) if label == "Working"));
     }
 
-    // spec[verify notification.needs-you.detected]
     #[test]
-    fn an_idle_mission_warns_once_without_blocking_recovery() {
+    fn a_reset_does_not_withdraw_an_error() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        for (saved, threshold) in [(false, 7200u64), (true, 1800u64)] {
-            let mut tracker = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
-            tracker.set_base(Status::idle());
-            let observe = |t: &mut StatusTracker, s| {
-                t.observe_mission_idle(quiet(start, Duration::from_secs(s)), start, true, || saved);
-                status_event(t.poll(at(s), s, false))
-            };
-            assert_eq!(
-                observe(&mut tracker, 0),
-                Some((SessionActivity::Idle, None))
-            );
-            assert_eq!(observe(&mut tracker, threshold - 1), None);
-            observe(&mut tracker, threshold);
-            let Some((SessionActivity::NeedsYou, Some(note))) =
-                observe(&mut tracker, threshold + 3)
-            else {
-                panic!("the host needs a warning for a pass left idle");
-            };
-            assert_eq!(note.kind, AttentionKind::Error);
-            assert_eq!(note.since_secs, threshold);
-            assert_eq!(note.message.contains("saved"), saved);
-            assert!(tracker.is_idle());
-            assert_eq!(tracker.hold_kind(), None);
-            assert_eq!(observe(&mut tracker, threshold + 90), None);
-            tracker.set_base(Status::working());
-            assert_eq!(
-                observe(&mut tracker, threshold + 91),
-                Some((SessionActivity::Working, None))
-            );
-            tracker.set_base(Status::idle());
-            assert_eq!(
-                observe(&mut tracker, threshold + 92),
-                Some((SessionActivity::Idle, None))
-            );
-            assert_eq!(observe(&mut tracker, threshold + 100), None);
-        }
-    }
-
-    #[test]
-    fn a_stale_idle_report_cannot_count_a_working_unknown_or_blocked_screen() {
-        let start = Instant::now();
-        let mut t = StatusTracker::new(SessionId("mission".into()), start, Pace::default());
-        t.set_base(Status::idle());
-        for frame in [
-            turn(start, Duration::from_secs(7200)),
-            drafted(start, Duration::from_secs(7200)),
-            Observed {
-                clear_to_submit: false,
-                ..quiet(start, Duration::from_secs(7200))
-            },
-        ] {
-            t.observe_mission_idle(quiet(start, Duration::ZERO), start, true, || false);
-            // A native Idle can outlast the screen that reported it.
-            t.observe_mission_idle(frame, start, true, || panic!("no current idle editor"));
-            t.observe_mission_idle(quiet(start, Duration::from_secs(7201)), start, true, || {
-                panic!("fresh idle")
-            });
-            assert!(t.is_idle());
-            t.forget_base();
-            t.set_base(Status::idle());
-        }
-    }
-
-    #[test]
-    fn a_reset_withdraws_only_the_idle_mission_error() {
-        let start = Instant::now();
-        for mission in [true, false] {
-            let mut t = StatusTracker::new(SessionId("mission".into()), start, Pace::default());
-            if mission {
-                t.set_base(Status::idle());
-                for s in [0, 7200] {
-                    t.observe_mission_idle(
-                        quiet(start, Duration::from_secs(s)),
-                        start,
-                        true,
-                        || false,
-                    );
-                }
-            } else {
-                t.set_base(Status::needs_you(AttentionKind::Error, "client error"));
-            }
-            let at = |s| start + Duration::from_secs(s);
-            assert!(t.poll(at(7200), 7200, false).is_none());
-            let (_, Some(alert)) = status_event(t.poll(at(7201), 7201, false)).unwrap() else {
-                panic!("expected a published error")
-            };
-            assert_eq!(alert.kind, AttentionKind::Error);
-            t.forget_base();
-            assert_eq!(
-                status_event(t.poll(at(7202), 7202, false)),
-                mission.then_some((SessionActivity::Working, None))
-            );
-            assert!(t.poll(at(7203), 7203, false).is_none());
-        }
-    }
-
-    #[test]
-    fn a_late_checkpoint_is_observed_without_reading_a_file_on_every_tick() {
-        let start = Instant::now();
-        let at = |s| start + Duration::from_secs(s);
-        let mut t = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
-        t.set_base(Status::idle());
-        t.observe_mission_idle(quiet(start, Duration::ZERO), start, true, || {
-            panic!("fresh idle")
-        });
-        t.poll(start, 0, false);
-        for s in [1800, 1859, 1860] {
-            t.observe_mission_idle(quiet(start, Duration::from_secs(s)), start, true, || {
-                assert_ne!(s, 1859);
-                s == 1860
-            });
-            assert!(t.poll(at(s), s, false).is_none());
-        }
-        assert!(matches!(
-            status_event(t.poll(at(1861), 1861, false)),
-            Some((
-                SessionActivity::NeedsYou,
-                Some(TaskAttention {
-                    kind: AttentionKind::Error,
-                    ..
-                })
-            ))
-        ));
-        t.forget_base();
-        t.set_base(Status::idle());
-        t.observe_mission_idle(quiet(start, Duration::from_secs(1862)), start, true, || {
-            panic!("new screen")
-        });
-        assert_eq!(
-            status_event(t.poll(at(1862), 1862, false)),
-            Some((SessionActivity::Idle, None))
-        );
-    }
-
-    #[test]
-    fn mission_warnings_wait_for_continuous_idle_and_yield_to_decisions() {
-        let start = Instant::now();
-        let at = |s| start + Duration::from_secs(s);
-        let mut t = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
-        t.set_base(Status::idle());
-        t.poll(start, 0, false);
-        for s in [0, 1799, 7200] {
-            t.observe_mission_idle(
-                quiet(start, Duration::from_secs(s)),
-                start,
-                s != 7200,
-                || panic!("not due"),
-            );
-            assert!(t.poll(at(s), s, false).is_none());
-        }
-        for s in [7201, 7500] {
-            t.observe_mission_idle(quiet(start, Duration::from_secs(s)), start, true, || {
-                panic!("too soon after a pause")
-            });
-            assert!(t.poll(at(s), s, false).is_none());
-        }
-        t.observe_mission_idle(quiet(start, Duration::from_secs(7501)), start, true, || {
-            false
-        });
-        assert!(t.poll(at(7501), 7501, false).is_none());
-        assert!(t.poll(at(7502), 7502, false).is_some());
-        t.set_hold_immediate(Some(Status::needs_you(AttentionKind::Permission, "Allow?")));
-        t.observe_mission_idle(quiet(start, Duration::from_secs(7503)), start, true, || {
-            panic!("permission pending")
-        });
-        let (_, Some(request)) = status_event(t.poll(at(7503), 7503, false)).unwrap() else {
-            panic!("missing permission request")
+        let mut t = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        t.set_base(Status::needs_you(AttentionKind::Error, "client error"));
+        assert!(t.poll(at(0), 0, false).is_none());
+        let (_, Some(alert)) = status_event(t.poll(at(1), 1, false)).unwrap() else {
+            panic!("expected a published error")
         };
-        assert_eq!(request.kind, AttentionKind::Permission);
-        t.set_hold(None);
-        t.observe_mission_idle(quiet(start, Duration::from_secs(7510)), start, true, || {
-            panic!("fresh idle")
-        });
-        assert_eq!(
-            status_event(t.poll(at(7510), 7510, false)),
-            Some((SessionActivity::Idle, None))
-        );
+        assert_eq!(alert.kind, AttentionKind::Error);
+        t.forget_base();
+        assert!(t.poll(at(2), 2, false).is_none());
     }
 
     #[test]
@@ -3476,7 +3640,6 @@ mod tests {
         assert_eq!(tracker.poll(t5, 109, false), None, "still working, as sent");
     }
 
-    // spec[verify approval-request.left-needs-you]
     #[test]
     fn approval_notice_is_immediate_during_another_answerers_grace_period() {
         let start = Instant::now();
@@ -3494,7 +3657,7 @@ mod tests {
         assert_eq!(attention.unwrap().message, "Review timed out");
         assert!(tracker.poll(start, 2, false).is_none());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3504,7 +3667,6 @@ mod tests {
         assert_eq!(attention.unwrap().message, "Folder question");
     }
 
-    // spec[verify notification.needs-you.withdrawn]
     #[test]
     fn approval_notice_clears_once_when_a_full_redraw_supplies_no_activity() {
         let now = Instant::now();
@@ -3538,7 +3700,6 @@ mod tests {
         );
         assert!(tracker.poll(now, 3, false).is_none());
         assert!(!tracker.is_idle() && !tracker.is_working());
-        assert_eq!(tracker.working_detail(), None);
         tracker.set_base(Status::working());
         assert!(matches!(tracker.poll(now,4,false),
             Some(PoolEvent::SessionStatus {activity:SessionActivity::Working,attention:None,detail:Some(detail),..})
@@ -3546,7 +3707,6 @@ mod tests {
         ));
     }
 
-    // spec[verify approval-request.review-not-needs-you]
     #[test]
     fn approval_notice_during_review_preserves_unrelated_holds_and_the_client_status() {
         let now = Instant::now();
@@ -3579,14 +3739,13 @@ mod tests {
         }
     }
 
-    // spec[verify approval-request.left-needs-you]
     #[test]
     fn approval_notice_tracks_the_question_on_screen_without_an_idle_gap() {
         let start = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
         tracker.set_base(Status::idle());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3664,6 +3823,73 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_sign_in_is_told_when_no_other_login_goes_on_with_the_turn() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let told = |tracker: &mut StatusTracker, ms| {
+            status_event(tracker.poll(at(ms), ms / 1000, false)).map(|(activity, _)| activity)
+        };
+        let lost = || {
+            let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+            tracker.set_base(Status::working());
+            assert_eq!(told(&mut tracker, 0), Some(SessionActivity::Working));
+            tracker.set_base(Status::needs_you(AttentionKind::Auth, "Please run /login"));
+            assert_eq!(told(&mut tracker, 1_000), None);
+            assert_eq!(told(&mut tracker, 6_000), None);
+            tracker
+        };
+        // The client of another login says what it does.
+        let mut moved = lost();
+        moved.set_base(Status::idle());
+        assert_eq!(told(&mut moved, 7_000), Some(SessionActivity::Idle));
+        // Vapor has looked, and no login has room.
+        let mut stays = lost();
+        stays.set_hold(Some(Status::needs_you(AttentionKind::Auth, "Sign in")));
+        assert_eq!(told(&mut stays, 7_000), None);
+        assert_eq!(told(&mut stays, 7_600), Some(SessionActivity::NeedsYou));
+        // Vapor has nothing to say about it.
+        let mut quiet = lost();
+        assert_eq!(told(&mut quiet, 10_999), None);
+        assert_eq!(told(&mut quiet, 11_000), Some(SessionActivity::NeedsYou));
+    }
+
+    #[test]
+    fn a_notice_stands_whenever_the_client_is_idle_and_keeps_the_session_open_to_messages() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        let lost = Status::needs_you(AttentionKind::Error, "Tell the new client what to do next.");
+        *tracker.notice() = Some(lost);
+        let shown = |tracker: &mut StatusTracker, s| {
+            assert!(tracker.hold_kind().is_none());
+            assert!(tracker.poll(at(s), s, false).is_none_or(|event| {
+                status_event(Some(event)).unwrap().0 != SessionActivity::NeedsYou
+            }));
+            status_event(tracker.poll(at(s + 1), s + 1, false))
+        };
+        // The recap itself, then the wait for the person.
+        tracker.set_base(Status::working());
+        assert_eq!(shown(&mut tracker, 0), None);
+        tracker.set_base(Status::idle());
+        let (_, Some(first)) = shown(&mut tracker, 2).unwrap() else {
+            panic!("expected the notice")
+        };
+        assert_eq!(first.kind, AttentionKind::Error);
+        assert!(tracker.is_idle());
+        // A message from Vapor or another session answers nothing.
+        tracker.set_base(Status::working());
+        assert_eq!(shown(&mut tracker, 4), None);
+        tracker.set_base(Status::idle());
+        assert!(shown(&mut tracker, 6).unwrap().1.is_some());
+        // The person does.
+        *tracker.notice() = None;
+        assert_eq!(
+            status_event(tracker.poll(at(8), 8, false)),
+            Some((SessionActivity::Idle, None))
+        );
+    }
+
+    #[test]
     fn an_erased_screen_supplies_no_turn_evidence_and_preserves_wrapper_holds() {
         let now = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
@@ -3687,10 +3913,13 @@ mod tests {
     #[test]
     fn client_reports_map_to_statuses() {
         let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
-        assert_eq!(
-            Status::from_report(&report),
-            Status::needs_you(AttentionKind::Question, "Waiting for your answer")
-        );
+        for says_nothing in [None, Some("dialog open".to_string())] {
+            report.message = says_nothing;
+            assert_eq!(
+                Status::from_report(&report),
+                Status::needs_you(AttentionKind::Question, "Waiting for your answer")
+            );
+        }
         report.kind = Some(BlockedKind::Permission);
         report.message = Some("Allow Bash: cargo test".to_string());
         assert_eq!(
@@ -3789,7 +4018,6 @@ mod tests {
         (c, typed_at, typed_ms)
     }
 
-    // spec[verify typed-prompt.one-line]
     #[test]
     fn continuation_keeps_the_deadline_across_a_probe_and_rechecks_before_enter() {
         for still_failed in [true, false] {
@@ -3846,10 +4074,12 @@ mod tests {
 
     #[test]
     fn continuation_enter_needs_a_successful_write_and_a_matching_echo_in_time() {
-        for (written, delay, enter) in [
-            (false, Duration::ZERO, false),
-            (true, Duration::ZERO, true),
-            (true, Pace::default().answer_grace, false),
+        let late = Pace::default().answer_grace;
+        for (written, delay, shown, enter) in [
+            (false, Duration::ZERO, CONTINUE_PROMPT, false),
+            (true, Duration::ZERO, CONTINUE_PROMPT, true),
+            (true, late, CONTINUE_PROMPT, true),
+            (true, late, "Another draft", false),
         ] {
             let (mut c, at, ms) = typed_and_awaiting_enter();
             let seen = Observed {
@@ -3874,7 +4104,7 @@ mod tests {
                 now: seen.now + delay,
                 ..seen
             };
-            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == CONTINUE_PROMPT);
+            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == shown);
             assert_eq!(
                 action,
                 if enter {
@@ -3884,6 +4114,87 @@ mod tests {
                 }
             );
             assert!(!c.typing());
+        }
+    }
+
+    /// Before a write the wrapper asks for the settings and for a quiet terminal, and gets
+    /// neither for a moment on a busy computer. That must not end the work.
+    #[test]
+    fn a_retry_that_could_not_be_typed_is_tried_again() {
+        let (mut c, at, ms) = typed_and_awaiting_enter();
+        let modes = TermModes::default();
+        let mut read = || Some(failure("f1", STARTED_MS + 60_000, 1));
+        let seen = |after: Duration, at_empty_prompt| Observed {
+            now: at + after,
+            now_ms: ms + after.as_millis() as u64,
+            at_empty_prompt,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        let sentence = ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec());
+        let enter = ContinueAction::Type(b"\r".to_vec());
+        // The sentence did not go in, so it is typed again after the next quiet moment.
+        c.refused();
+        assert!(!c.typing());
+        let again = IDLE_SETTLE * 2;
+        c.tick(seen(IDLE_SETTLE, true), &modes, &mut read);
+        assert_eq!(c.tick(seen(again, true), &modes, &mut read), sentence);
+        // Its Enter did not go in. It is due for as long as the sentence stands there.
+        let late = Pace::default().answer_grace;
+        for wait in [ENTER_DELAY, ENTER_DELAY * 2, ENTER_DELAY + late] {
+            assert_eq!(c.tick(seen(again + wait, false), &modes, &mut read), enter);
+            c.refused();
+            assert!(c.typing());
+        }
+        let gone = c.tick_in_editor(
+            seen(again + (ENTER_DELAY + late) * 2, false),
+            &modes,
+            &mut || FailureRead::Ready(read()),
+            |_| false,
+        );
+        assert_eq!(gone, ContinueAction::Nothing);
+        assert!(!c.typing());
+    }
+
+    #[test]
+    fn a_retry_gets_enter_again_while_its_sentence_stands_in_the_editor() {
+        for case in ["taken", "typed", "changed", "newer"] {
+            let (mut c, at, ms) = typed_and_awaiting_enter();
+            let modes = TermModes::default();
+            let mut look = |seconds: u64, working, last_typed_ms, shown: &str, id: &str| {
+                let seen = Observed {
+                    now: at + Duration::from_secs(seconds),
+                    now_ms: ms + seconds * 1000,
+                    at_empty_prompt: false,
+                    working,
+                    last_typed_ms,
+                    clear_to_submit: !working,
+                };
+                let mut read = || FailureRead::Ready(Some(failure(id, STARTED_MS + 60_000, 1)));
+                let action = c.tick_in_editor(seen, &modes, &mut read, |text| text == shown);
+                let entered = action != ContinueAction::Nothing;
+                if entered {
+                    assert_eq!(action, ContinueAction::Type(b"\r".to_vec()));
+                    c.submitted(seen);
+                }
+                entered
+            };
+            let enters: Vec<u64> = (0..=173)
+                .filter(|at| look(*at, false, None, CONTINUE_PROMPT, "f1"))
+                .collect();
+            assert_eq!(enters, [1, 7, 13, 23, 53, 113, 173], "{case}");
+
+            let (mut typed, mut shown, mut id) = (None, CONTINUE_PROMPT, "f1");
+            match case {
+                "taken" => assert!(!look(174, true, None, CONTINUE_PROMPT, "f1")),
+                "typed" => typed = Some(ms + 173_500),
+                "changed" => shown = "Another draft",
+                _ => id = "f2",
+            }
+            for at in 175..=400 {
+                assert!(!look(at, false, typed, shown, id), "{case} {at}");
+            }
         }
     }
 
@@ -3980,7 +4291,6 @@ mod tests {
         }
     }
 
-    // spec[verify typed-prompt.one-line]
     #[test]
     fn a_late_failure_wakes_the_idle_reader_without_skipping_backoff() {
         let start = Instant::now();
@@ -4432,7 +4742,6 @@ mod tests {
         (inbox, start)
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn person_reply_keeps_the_exact_text_and_submits_at_most_once() {
         for working in [true, false] {
@@ -4525,7 +4834,6 @@ mod tests {
         assert_eq!(blind(&mut inbox, busy), settled(REPLY, InboxSettle::SENT));
     }
 
-    // spec[verify typed-prompt.refuse-control]
     #[test]
     fn person_reply_refuses_a_changed_command_or_missing_recipient_whole() {
         for invalid in [
@@ -4576,6 +4884,72 @@ mod tests {
                 blind(&mut inbox, quiet(start, Duration::from_secs(9))),
                 InboxAction::Nothing
             );
+        }
+    }
+
+    #[test]
+    fn person_reply_goes_in_later_when_its_keys_stayed_back() {
+        let (mut inbox, start) = reply_ready();
+        let text = || InboxAction::Type(RAW.as_bytes().to_vec());
+        assert_eq!(blind(&mut inbox, quiet(start, IDLE_SETTLE)), text());
+        // Output came in with the key, so nothing was written.
+        inbox.withheld();
+        let later = IDLE_SETTLE + Duration::from_millis(1);
+        assert_eq!(blind(&mut inbox, quiet(start, later)), InboxAction::Nothing);
+        let again = later + IDLE_SETTLE;
+        assert_eq!(blind(&mut inbox, quiet(start, again)), text());
+        let due = again + ENTER_DELAY;
+        for _ in 0..2 {
+            assert_eq!(
+                inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| true),
+                enter()
+            );
+            inbox.withheld();
+        }
+        assert_eq!(
+            inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| true),
+            enter()
+        );
+        let mut works = quiet(start, due + ENTER_DELAY);
+        works.working = true;
+        assert_eq!(blind(&mut inbox, works), settled(REPLY, InboxSettle::SENT));
+    }
+
+    #[test]
+    fn person_reply_whose_keys_stayed_back_never_waits_for_another_prompt() {
+        for entering in [false, true] {
+            for i in 0..4 {
+                let (mut inbox, start) = reply_ready();
+                assert!(matches!(
+                    blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                    InboxAction::Type(_)
+                ));
+                let mut frame = quiet(start, IDLE_SETTLE);
+                if entering {
+                    frame = drafted(start, IDLE_SETTLE + ENTER_DELAY);
+                    let shown = &mut |_: &str| true;
+                    assert_eq!(inbox.tick(frame, &TermModes::default(), shown), enter());
+                }
+                inbox.withheld();
+                match i {
+                    0 => frame.working = true,
+                    1 => frame.clear_to_submit = false,
+                    2 if entering => frame.now += ANSWER_GRACE,
+                    2 => frame.at_empty_prompt = false,
+                    _ => frame.last_typed_ms = Some(frame.now_ms),
+                }
+                let outcome = if entering {
+                    InboxSettle::LEFT_IN_EDITOR
+                } else {
+                    INBOX_REFUSED
+                };
+                assert_eq!(
+                    blind(&mut inbox, frame),
+                    settled(REPLY, outcome),
+                    "entering: {entering}, case {i}"
+                );
+                assert!(!inbox.holding());
+            }
         }
     }
 
@@ -5228,7 +5602,6 @@ mod tests {
         );
     }
 
-    // spec[verify journal.unknown-no-repeat]
     #[test]
     fn a_mission_prompt_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
         const PROMPT: &str = "mission/child#fx=1:1.0";
@@ -5392,6 +5765,39 @@ mod tests {
         inbox.offer(message("a", "first"));
         inbox.offer(message("b", "second"));
         assert_eq!(inbox.waiting.len(), 2);
+    }
+
+    /// The daemon can be away when a message has gone in. By the time it offers the message
+    /// again, a newer Vapor can have taken over the session.
+    #[test]
+    fn a_message_is_typed_once_across_an_update() {
+        let again = InboxMessage {
+            offered_before: true,
+            ..message(INBOX_ID, "Check lint failed.")
+        };
+        let mut before = Inbox::new(Pace::default());
+        before.offer(message("empty", ""));
+        before.remember(INBOX_ID);
+        before.settle(INBOX_ID.into(), InboxSettle::SENT);
+        before.offer(message("waits", "Not typed yet."));
+        let said = before.outcomes();
+        let one = |id: &str, outcome: &str| (id.to_owned(), outcome.to_owned());
+        assert_eq!(said, [one("empty", INBOX_EMPTY), one(INBOX_ID, "sent")]);
+
+        let next = |outcomes: Option<&[(String, String)]>, offered: InboxMessage| {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.goes_on(outcomes);
+            inbox.offer(offered);
+            (inbox.waiting.len(), inbox.settled.pop_front())
+        };
+        let told = |outcome: &'static str| (0, Some((INBOX_ID.to_owned(), outcome)));
+        assert_eq!(next(Some(&said), again.clone()), told(InboxSettle::SENT));
+        let later = [one(INBOX_ID, "a word of a later release")];
+        assert_eq!(next(Some(&later), again.clone()), told(INBOX_UNCONFIRMED));
+        assert_eq!(next(None, again.clone()), told(INBOX_UNCONFIRMED));
+        // The session never had these.
+        assert_eq!(next(Some(&[]), again), (1, None));
+        assert_eq!(next(None, message(INBOX_ID, "New.")), (1, None));
     }
 
     #[test]

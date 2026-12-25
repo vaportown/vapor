@@ -47,7 +47,6 @@ fn reply() -> Value {
         "message":{"role":"assistant","content":answer.to_string()}})
 }
 
-// spec[verify helper.no-tools+3]
 #[test]
 fn local_usage_never_authenticates_another_model_or_a_tool_call() {
     let local = LocalModel {
@@ -205,12 +204,11 @@ async fn full_context_wins_then_one_shorter_turn_can_reach_the_same_checked_weig
     }).await.unwrap();
 }
 
-// spec[verify helper.small-tier+2] spec[verify helper.no-tools+3]
 #[tokio::test]
 async fn only_the_checked_local_weights_receive_one_tool_free_request() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use vapor_search::history::DigestSource;
-    use vapor_store::mission_effects::digest::Reserved;
+    use vapor_store::summaries::digest::Reserved;
     let allowed = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let tags = Arc::new(Mutex::new(json!({"models":[weights()]})));

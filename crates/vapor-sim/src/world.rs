@@ -899,7 +899,7 @@ mod tests {
         world.verify_all_invariants();
     }
 
-    // spec[ref routing.explain.output] Check the lease a preview can actually obtain.
+    // Check the lease a preview can actually obtain.
     #[test]
     fn grouped_quota_and_sign_out_survive_each_restart_boundary() {
         use vapor_core::ranking::hold_readiness;

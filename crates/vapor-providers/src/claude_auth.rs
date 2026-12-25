@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Observe the native CLI's view of a local Claude profile. Its credential store
-//! may include environment tokens or the OS keychain.
+//! may be the OS keychain. A key or token in the environment is no login, and no
+//! session runs on one ([`crate::claude_payer`]).
 use serde_json::Value;
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -14,35 +16,253 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 
 pub const UNVERIFIED: &str = "Claude sign-in unverified";
 
+/// Names the folder of a login to `claude`.
+const FOLDER: &str = "CLAUDE_CONFIG_DIR";
+
+/// Claude Code's settings, which also name the account.
+const SETTINGS: &str = ".claude.json";
+
+/// `claude auth status` answers in about a second.
+const ASK_WITHIN: Duration = Duration::from_secs(3);
+
+/// Who is signed in to `profile`, as the client says it.
 pub fn status(bin: &str, profile: &Path, timeout: Duration) -> Option<Value> {
-    status_for_profile(bin, Some(profile), timeout)
+    let bin = OsStr::new(bin);
+    let Some(own) = Own::of(profile) else {
+        return ask(bin, Some(profile), Some(profile), timeout);
+    };
+    if let Some((named, true)) = own.last() {
+        let answer = own.ask(bin, named, timeout);
+        if status_login(answer.as_ref()) != StatusLogin::SignedOut {
+            return answer;
+        }
+    }
+    own.find(bin, timeout).1
 }
 
+/// Like [`status`]. Without a folder this asks about the login that `claude` finds by itself.
 pub fn status_for_profile(bin: &str, profile: Option<&Path>, timeout: Duration) -> Option<Value> {
+    match profile {
+        Some(profile) => status(bin, profile, timeout),
+        None => ask(OsStr::new(bin), None, None, timeout),
+    }
+}
+
+/// Makes `command`, which starts `claude`, use the login in `folder`.
+pub fn use_folder(command: &mut Command, bin: impl AsRef<OsStr>, folder: &Path) {
+    match folder_to_name(bin, folder) {
+        Some(name) => command.env(FOLDER, name),
+        None => command.env_remove(FOLDER),
+    };
+}
+
+/// The folder to name to `claude` for the login in `folder`. Nothing means that `claude` must
+/// find the folder by itself.
+pub fn folder_to_name(bin: impl AsRef<OsStr>, folder: &Path) -> Option<PathBuf> {
+    let Some(own) = Own::of(folder) else {
+        return Some(folder.to_owned());
+    };
+    let named = match own.last() {
+        Some((named, true)) => named,
+        _ => own.find(bin.as_ref(), ASK_WITHIN).0,
+    };
+    named.then_some(own.folder)
+}
+
+/// Call this after a sign-in to `folder`: the login can be at its other place now.
+pub fn ask_again(folder: &Path) {
+    if let Some(own) = Own::of(folder)
+        && let Some((named, true)) = own.last()
+    {
+        own.note(named, false);
+    }
+}
+
+/// The file with Claude Code's settings for `folder`. This never waits for the client.
+pub fn settings_file(folder: &Path) -> PathBuf {
+    match Own::of(folder) {
+        Some(own) if !own.last().is_some_and(|(named, _)| named) => own.home.join(SETTINGS),
+        _ => folder.join(SETTINGS),
+    }
+}
+
+/// The folder of a login that Vapor saved without one. That is `~/.claude` when Claude Code's
+/// settings there name the address that the login is called.
+///
+/// Without that proof the folder stays unknown. Vapor 0.7 saved no folder for `vapor harness
+/// add` without `--config-dir`, also when the shell's `CLAUDE_CONFIG_DIR` named another one,
+/// and then its sessions used the shell's.
+pub fn unsaved_folder(row: &AccountRecord, home: &Path) -> Option<PathBuf> {
+    let address = address_in_name(&row.label)?;
+    let own = home.join(".claude");
+    let mut emails = [home.join(SETTINGS), own.join(SETTINGS)]
+        .into_iter()
+        .filter_map(|file| crate::claude::email_in(&file));
+    emails
+        .any(|email| email.eq_ignore_ascii_case(address))
+        .then_some(own)
+}
+
+/// The address that a login is called. Vapor 0.7 could write `you@example.com (local)`.
+pub fn address_in_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    vapor_proto::login_address(name.strip_suffix(" (local)").unwrap_or(name))
+}
+
+/// Whether two paths lead to one folder, also through a link.
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn ask(
+    bin: &OsStr,
+    name: Option<&Path>,
+    folder: Option<&Path>,
+    timeout: Duration,
+) -> Option<Value> {
     if timeout.is_zero() {
         return None;
     }
     let mut cmd = Command::new(bin);
     cmd.args(["auth", "status", "--json"])
         .current_dir(std::env::temp_dir());
-    match profile {
-        Some(profile) => {
-            cmd.env("CLAUDE_CONFIG_DIR", profile);
-        }
-        None => {
-            cmd.env_remove("CLAUDE_CONFIG_DIR");
-        }
+    match name {
+        Some(name) => cmd.env(FOLDER, name),
+        None => cmd.env_remove(FOLDER),
+    };
+    // With a key in the environment, it answers for the key.
+    for (name, _) in crate::claude_payer::left_out(|name| std::env::var_os(name)) {
+        cmd.env_remove(name);
     }
     let (exit, bytes) = crate::native_output::read(cmd, timeout, 65536).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
-    if let Some(profile) = profile
+    if let Some(folder) = folder
         && let Some(actual) = v.get("configDirectory").and_then(Value::as_str)
-        && Path::new(actual).canonicalize().ok()? != profile.canonicalize().ok()?
+        && Path::new(actual).canonicalize().ok()? != folder.canonicalize().ok()?
     {
         return None;
     }
     let logged_in = v.get("loggedIn")?.as_bool()?;
     (exit.success() || (!logged_in && exit.code() == Some(1))).then_some(v)
+}
+
+/// The person's own folder, `~/.claude`.
+///
+/// On a Mac, Claude Code can keep two logins for it. The name of a login in the keychain
+/// depends on whether `CLAUDE_CONFIG_DIR` is set, even when it names the folder that Claude
+/// Code uses anyway. `claude auth login` in a terminal makes the login without the name, and
+/// Vapor 0.7 could make the one with it. So Vapor asks at both places, and it remembers which
+/// one to use, because the start of a session must not wait for two answers.
+struct Own {
+    home: PathBuf,
+    folder: PathBuf,
+}
+
+impl Own {
+    fn of(folder: &Path) -> Option<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let own = home.join(".claude");
+        (home.is_absolute() && same_folder(folder, &own)).then_some(Self { home, folder: own })
+    }
+
+    fn ask(&self, bin: &OsStr, named: bool, timeout: Duration) -> Option<Value> {
+        let name = named.then_some(self.folder.as_path());
+        ask(bin, name, Some(&self.folder), timeout)
+    }
+
+    /// Asks at both places, and remembers the one that has this login.
+    fn find(&self, bin: &OsStr, timeout: Duration) -> (bool, Option<Value>) {
+        let [without, with] = [false, true].map(|named| self.ask(bin, named, timeout));
+        let signed_in = |answer: &Option<Value>| {
+            let answer = answer
+                .as_ref()
+                .and_then(|answer| answer["loggedIn"].as_bool());
+            answer == Some(true)
+        };
+        let (saved_without, saved_with) = self.saved();
+        let saved = saved_with.as_ref().or(saved_without.as_ref());
+        let address = saved.and_then(|row| address_in_name(&row.label));
+        let is_theirs = |answer: &Option<Value>| match status_login(answer.as_ref()) {
+            StatusLogin::SignedIn(email) => address.is_some_and(|a| a.eq_ignore_ascii_case(&email)),
+            _ => false,
+        };
+        // Another login was saved without a folder, so it has the place without the name.
+        let taken = saved_without.is_some() && saved_with.is_some() && !is_theirs(&without);
+        let named = match (signed_in(&without) && !taken, signed_in(&with)) {
+            (true, true) if is_theirs(&without) != is_theirs(&with) => is_theirs(&with),
+            // Vapor 0.7 named the folder only for a login that it had saved with one.
+            (true, true) => self.last().map_or(saved_with.is_some(), |(named, _)| named),
+            // When nobody is signed in, the next `claude auth login` counts.
+            (_, with) => with || taken,
+        };
+        let both_answered = without.is_some() && with.is_some();
+        let answer = if named { with } else { without };
+        let found = signed_in(&answer);
+        self.note(named, found && both_answered);
+        // A place that gave no answer can still have the login, so nobody is signed out yet.
+        (named, answer.filter(|_| found || both_answered))
+    }
+
+    /// The first logins that Vapor saved for this folder: without it, and with it.
+    fn saved(&self) -> (Option<AccountRecord>, Option<AccountRecord>) {
+        #[derive(serde::Deserialize)]
+        struct Pool {
+            accounts: Vec<AccountRecord>,
+        }
+        let pool = std::fs::read(self.home.join(".config/vapor/pool.json")).unwrap_or_default();
+        let rows =
+            serde_json::from_slice::<Pool>(&pool).map_or_else(|_| Vec::new(), |p| p.accounts);
+        let installation = crate::host_identity::load_host_id(&self.home);
+        let hostname = crate::host_identity::local_hostname();
+        let (mut without, mut with) = (None, None);
+        for row in rows {
+            if row.provider != ProviderKind::Claude
+                || !crate::host_identity::local_enrollment(&row, installation.as_ref(), &hostname)
+            {
+                continue;
+            }
+            let first = match row.config_dir.as_deref().filter(|dir| !dir.is_empty()) {
+                None => &mut without,
+                Some(dir) if Own::of(Path::new(dir)).is_some() => &mut with,
+                Some(_) => continue,
+            };
+            first.get_or_insert(row);
+        }
+        (without, with)
+    }
+
+    fn notes() -> Option<PathBuf> {
+        Some(vapor_os::paths::state_dir()?.join("claude-login-place"))
+    }
+
+    /// Which place had the login last time, and whether that still counts.
+    fn last(&self) -> Option<(bool, bool)> {
+        let note = std::fs::read_to_string(Self::notes()?).ok()?;
+        let (place, counts) = match note.strip_suffix("?") {
+            Some(place) => (place, false),
+            None => (note.as_str(), true),
+        };
+        match place {
+            "named" => Some((true, counts)),
+            "unnamed" => Some((false, counts)),
+            _ => None,
+        }
+    }
+
+    /// Without the note, Vapor asks again next time.
+    fn note(&self, named: bool, counts: bool) {
+        if self.last() == Some((named, counts)) {
+            return;
+        }
+        let place = if named { "named" } else { "unnamed" };
+        let doubt = if counts { "" } else { "?" };
+        if let Some(path) = Self::notes()
+            && let Some(folder) = path.parent()
+            && vapor_os::private_file::create_dir(folder, true).is_ok()
+        {
+            let _ = std::fs::write(&path, format!("{place}{doubt}"));
+        }
+    }
 }
 
 /// Who a profile is signed in to, as `claude auth status --json` reports it.
@@ -136,10 +356,14 @@ pub fn enrolled_profile<'a>(row: &'a AccountRecord, home: &Path) -> Option<&'a P
     .then_some(path)
 }
 
-/// The profile a harness with no directory uses: the one `CLAUDE_CONFIG_DIR` names for
-/// this process, or the client's default when it names none.
+/// The folder that the person's shell names as Claude Code's own. In a session that Vapor
+/// started, the variable names the folder of that session's login, so there it says nothing
+/// about the person.
 pub fn inherited_profile() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
+    if std::env::var_os("VAPOR_ACCOUNT_ID").is_some() {
+        return None;
+    }
+    std::env::var_os(FOLDER)
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
 }
@@ -203,9 +427,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn only_a_claude_harness_with_no_directory_in_this_users_home_uses_the_default_profile() {
-        let row = |provider, config_dir: Option<&str>| AccountRecord {
+    fn row(provider: ProviderKind, config_dir: Option<&str>) -> AccountRecord {
+        AccountRecord {
             facets: Default::default(),
             id: AccountId("fixture".into()),
             label: "Fixture".into(),
@@ -218,7 +441,11 @@ mod tests {
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
-        };
+        }
+    }
+
+    #[test]
+    fn only_a_claude_harness_with_no_directory_in_this_users_home_uses_the_default_profile() {
         let own = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let other = Path::new("/nonexistent/another-users-home");
         // Another user's home is never this process's default profile.
@@ -231,6 +458,106 @@ mod tests {
             ));
             assert!(!enrolled_default(&row(ProviderKind::Codex, None), home));
         }
+    }
+
+    /// Like Claude Code on a Mac, this keeps two logins for `~/.claude`: one for a command
+    /// that names the folder, and one for a command that doesn't.
+    const TWO_LOGINS: &str = r#"#!/bin/sh
+place=without
+[ -z "$CLAUDE_CONFIG_DIR" ] || place=with
+who=$(cat "$HOME/$place") || exit 2
+[ "$who" != nobody ] || { echo '{"loggedIn":false}'; exit 1; }
+echo "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"$who\"}"
+"#;
+
+    #[test]
+    fn a_login_in_the_persons_own_folder_is_found_at_either_place() {
+        const TEST: &str =
+            "claude_auth::tests::a_login_in_the_persons_own_folder_is_found_at_either_place";
+        const CHILD: &str = "VAPOR_TEST_CLAUDE_PLACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = crate::claude_usage::PrivateTempDir::create().unwrap();
+            let bin = home.path().join("claude");
+            vapor_test_support::write_executable(&bin, TWO_LOGINS, 0o755);
+            let ended = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .envs([(CHILD, "1"), ("PATH", "/usr/bin:/bin")])
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(
+                ended.status.success() && said.contains("1 passed"),
+                "{said}\n{failed}"
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let own = home.join(".claude");
+        std::fs::create_dir(&own).unwrap();
+        let bin = home.join("claude").to_str().unwrap().to_owned();
+        let (ann, bob) = ("ann@example.com", "bob@example.com");
+        // Without a file, the client fails at that place.
+        let is_signed_in = |without: Option<&str>, with: Option<&str>| {
+            for (place, who) in [("without", without), ("with", with)] {
+                let _ = std::fs::remove_file(home.join(place));
+                if let Some(who) = who {
+                    std::fs::write(home.join(place), who).unwrap();
+                }
+            }
+        };
+        let saved = |rows: &[(&str, bool)]| {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(name, named)| {
+                    let folder = named.then(|| own.to_str().unwrap());
+                    let mut row = row(ProviderKind::Claude, folder);
+                    row.label = (*name).to_owned();
+                    row
+                })
+                .collect();
+            let folder = home.join(".config/vapor");
+            std::fs::create_dir_all(&folder).unwrap();
+            let pool = json!({ "accounts": rows }).to_string();
+            std::fs::write(folder.join("pool.json"), pool).unwrap();
+        };
+        let found = || {
+            let status = status(&bin, &own, ASK_WITHIN);
+            (
+                folder_to_name(&bin, &own).is_some(),
+                status_login(status.as_ref()),
+            )
+        };
+        let login = |email: &str| StatusLogin::SignedIn(email.to_owned());
+
+        // Nobody is signed in, so the next `claude auth login` counts.
+        is_signed_in(Some("nobody"), Some("nobody"));
+        assert_eq!(found(), (false, StatusLogin::SignedOut));
+        is_signed_in(Some(ann), Some("nobody"));
+        assert_eq!(found(), (false, login(ann)));
+        // The remembered place says that nobody is signed in, so Vapor asks at the other one.
+        is_signed_in(Some("nobody"), Some(ann));
+        assert_eq!(found(), (true, login(ann)));
+        // Both are signed in. The login's own address decides, but only after a sign-in: a
+        // session's start must not ask twice.
+        saved(&[("bob@example.com (local)", true)]);
+        is_signed_in(Some(bob), Some(ann));
+        assert_eq!(found(), (true, login(ann)));
+        ask_again(&own);
+        assert_eq!(found(), (false, login(bob)));
+        is_signed_in(Some(ann), Some(bob));
+        ask_again(&own);
+        assert_eq!(found(), (true, login(bob)));
+        // Another login was saved without a folder, so it has the first place.
+        saved(&[(ann, false), ("Work", true)]);
+        is_signed_in(Some(ann), Some("nobody"));
+        assert_eq!(found(), (true, StatusLogin::SignedOut));
+        // One place gives no answer, so nobody knows whether the login is gone.
+        saved(&[]);
+        is_signed_in(None, Some("nobody"));
+        assert_eq!(found().1, StatusLogin::Unknown);
     }
 
     #[test]

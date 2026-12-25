@@ -1,1517 +1,1496 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Host-local Mission scheduling and fuel accounting.
-mod checkpoint_reminder;
-pub mod edit;
-pub use checkpoint_reminder::{ReminderCheck, ReminderStep};
-mod fuel_pool;
-mod question;
-pub(crate) mod request_wait;
-mod settlement;
-use super::{SqlVal, SqliteConn, VaporStore};
-use crate::sqlite_ffi::SqlRow;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use vapor_proto::missions::*;
+//! Missions, their logs, and the sessions that belong to them.
+//!
+//! Every function here is one transaction. The database itself refuses an active mission
+//! without a next check, because that check is what keeps a mission from stopping.
 
-const DAY: i128 = 86_400;
-const MAX_CLOCK: u64 = i64::MAX as u64;
-const MAX_PAGE: usize = 256;
-const DUE: &str = "SELECT data FROM mission_records WHERE host=?1 AND due IS NOT NULL AND due<=?2 ORDER BY due,id LIMIT 1";
-// save() sets waiting_question only for an eligible, unconsumed question.
-// Look up only that question in the guarded answer view. A left join can
-// materialize the whole Forum even when reading a single Mission.
-// spec[ref field.forum.discussions]
-const MISSION_READ: &str = "SELECT m.data,
-    CASE WHEN json_extract(m.data,'$.mission.brief.wake.kind')='event' THEN EXISTS(
-        SELECT 1 FROM _vapor_mission_mailboxes b WHERE b.key=json_extract(m.data,'$.mission.brief.wake.key') AND b.host=m.host
-        AND b.mission=m.id AND b.generation=json_extract(m.data,'$.brief_generation')
-        AND b.reason IN ('answered','expired'))
-    WHEN m.waiting_question IS NULL THEN 0
-    ELSE EXISTS(
-        SELECT 1 FROM _vapor_mission_answers q WHERE q.id=m.waiting_question
-        AND q.project=m.project AND q.answer IS NOT NULL) END,
-    (SELECT summary FROM _vapor_mission_summaries WHERE mission=m.id AND host=m.host)
-    FROM mission_records AS m";
+use crate::VaporStore;
+use crate::notifications::{self, NotificationRow, Write};
+use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
+use std::collections::BTreeMap;
+use vapor_events::{Timestamp, Trust};
+use vapor_notify::{
+    Answer, AnswerKind, AnswerPath, Content, How, Need, Origin, Reason, Refs, Request,
+    RequestAction, Resolution, Urgency,
+};
+use vapor_proto::TaskRecord;
+use vapor_proto::home::{MissionAct, Secs};
+use vapor_proto::missions::{
+    ANSWER, Author, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER, Schedule, Status,
+};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StoredMissionRun {
-    pub run: MissionRun,
-    pub admission: Mission,
-    pub launch_claimed: bool,
-    pub checkpoint: Option<MissionCheckpoint>,
-    pub estimated_settlement: bool,
-    pub retry_count: u32,
-    pub retry_at_secs: u64,
-    pub actual_microfuel: Option<i64>,
-    // The live meter's durable stop is retired when a final price arrives.
-    // This is local accounting evidence, never an instruction to a wrapper.
-    #[serde(skip)]
-    pub fuel_stop_pending: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub price_basis: Option<String>,
-}
+/// The chat can improve the brief before the manager looks at it for the first time.
+pub const FIRST_CHECK_SECS: u64 = 120;
+/// How many workers a mission may have open at the same time, until somebody changes it.
+pub const MAX_WORKERS: u32 = 4;
+/// What the list says about a mission that came back from the archive.
+const OPENED: &str = "It was archived, so it is paused until you resume it.";
+/// A line that ends with this says why a mission is paused, so it goes when that is over.
+const RESUME: &str = "until you resume it.";
+// A paused mission still watches its chat. Only an archive whose panes have
+// closed can be left alone, even after a restart.
+const MANAGED: &str = "status<>'archived' OR busy=1";
+/// Read this many entries at a time, plus any later decisions.
+const UNREAD: i64 = 200;
+const MAX_TEXT: usize = 64 * 1024;
 
-/// Trail's measured charge and the catalog it used. Earlier Trail versions
-/// supplied only the charge, so that catalog remains unknown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MeasuredFuel {
-    microfuel: i64,
-    price_basis: Option<String>,
-}
-
-impl MeasuredFuel {
-    pub fn amount(&self) -> u64 {
-        // The constructor rejects negative receipts.
-        self.microfuel as u64
-    }
-
-    /// Accept catalog identifiers as opaque, printable names across Trail versions.
-    pub fn new(microfuel: i64, price_basis: Option<String>) -> Result<Self, String> {
-        if microfuel < 0 {
-            return Err("negative Mission usage".into());
-        }
-        if price_basis.as_ref().is_some_and(|id| {
-            id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic())
-        }) {
-            return Err("invalid Mission price basis".into());
-        }
-        Ok(Self {
-            microfuel,
-            price_basis,
-        })
-    }
-}
-
-pub(crate) fn migrate_price_basis(conn: &SqliteConn) -> Result<(), String> {
-    if conn
-        .query(
-            "SELECT 1 FROM pragma_table_info('mission_runs') WHERE name='price_basis'",
-            &[],
-        )?
-        .is_empty()
-    {
-        // Another host process may open the same store between the query and ALTER.
-        match conn.exec_batch("ALTER TABLE mission_runs ADD COLUMN price_basis TEXT CHECK(price_basis IS NULL OR actual IS NOT NULL)") {
-            Err(error) if error.contains("duplicate column") => {}
-            other => other?,
-        }
-    }
-    Ok(())
-}
-
-#[derive(Serialize, Deserialize)]
-struct Ledger {
-    mission: Mission,
-    accrued_at: u64,
-    // Numerator remaining after dividing daily_microfuel * elapsed by DAY.
-    remainder: i64,
-    brief_generation: u64,
-    // During a reservation, track the balance that would exist without its debit.
-    // A refund restores at most those savings, including explicit owner grants.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refundable_balance: Option<(i64, i64)>,
-}
-
-fn encode<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string(value).map_err(|e| e.to_string())
-}
-fn decode<T: DeserializeOwned>(json: &str) -> Result<T, String> {
-    serde_json::from_str(json).map_err(|e| e.to_string())
-}
-fn validate_id(value: &str) -> Result<(), String> {
-    if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
-        return Err("invalid Mission identifier".into());
-    }
-    Ok(())
-}
-fn validate_mission_id(id: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > 128
-        || matches!(id, "commands" | "runs")
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err("invalid Mission ID".into());
-    }
-    Ok(())
-}
-fn validate_time(value: u64) -> Result<(), String> {
-    if value > MAX_CLOCK {
-        return Err("Mission time out of range".into());
-    }
-    Ok(())
-}
-fn validate_event_component(value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > 128
-        || !value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err("invalid Mission event key or ID".into());
-    }
-    Ok(())
-}
-
-fn validate_wake(wake: &MissionWake) -> Result<(), String> {
-    match wake {
-        MissionWake::Manual => Ok(()),
-        MissionWake::Event { key } => validate_event_component(key),
-        MissionWake::Question { question_id } => validate_id(question_id),
-        MissionWake::At { at_secs } => validate_time(*at_secs),
-        MissionWake::Interval {
-            every_secs,
-            next_at_secs,
-        } if *every_secs > 0 && *every_secs <= MAX_CLOCK => validate_time(*next_at_secs),
-        MissionWake::Interval { .. } => Err("invalid Mission interval".into()),
-    }
-}
-fn validate_brief(brief: &MissionBrief) -> Result<(), String> {
-    validate_id(&brief.project)?;
-    if let Some(id) = &brief.source_task_id {
-        validate_id(id)?;
-    }
-    if brief.spare_capacity.as_ref().is_some_and(|c| {
-        c.interactive_reserve_microfuel < 0
-            || c.within_secs == 0
-            || c.within_secs > 7 * 86400
-            || brief
-                .estimate_microfuel
-                .checked_add(c.interactive_reserve_microfuel)
-                .is_none_or(|n| n > 1_i64 << 52)
-    }) {
-        return Err(
-            "Choose a valid interactive fuel reserve and a reset window of up to seven days".into(),
-        );
-    }
-    if brief.project == "*"
-        || brief.title.trim().is_empty()
-        || brief.title.len() > 1024
-        || brief.instructions.trim().is_empty()
-        || brief.instructions.len() > 65536
-        || brief.cwd.len() > 4096
-        || !std::path::Path::new(&brief.cwd).is_absolute()
-        || brief.cwd.contains('\0')
-        || brief.daily_microfuel < 0
-        || brief.estimate_microfuel <= 0
-        || brief.estimate_microfuel > brief.capacity_microfuel
-    {
-        return Err("invalid Mission brief".into());
-    }
-    if brief.wake.is_mailbox() {
-        return Err("only the originating pass can checkpoint a Mission mailbox wait".into());
-    }
-    validate_wake(&brief.wake)
-}
-fn accrue_balance(balance: i64, remainder: i64, elapsed: u64, brief: &MissionBrief) -> (i64, i64) {
-    // Explicit owner grants can exceed the savings cap.
-    if balance >= brief.capacity_microfuel {
-        return (balance, 0);
-    }
-    let total = i128::from(elapsed) * i128::from(brief.daily_microfuel) + i128::from(remainder);
-    let value = i128::from(balance) + total / DAY;
-    if value >= i128::from(brief.capacity_microfuel) {
-        (brief.capacity_microfuel, 0)
-    } else {
-        (value as i64, (total % DAY) as i64)
-    }
-}
-impl Ledger {
-    fn accrue(&mut self, now: u64) {
-        let elapsed = now.saturating_sub(self.accrued_at);
-        self.accrued_at = self.accrued_at.max(now);
-        let b = &self.mission.brief;
-        (self.mission.balance_microfuel, self.remainder) =
-            accrue_balance(self.mission.balance_microfuel, self.remainder, elapsed, b);
-        if let Some((balance, remainder)) = self.refundable_balance {
-            self.refundable_balance = Some(accrue_balance(balance, remainder, elapsed, b));
-        }
-    }
-
-    fn affordable_at(&self) -> Option<u64> {
-        let b = &self.mission.brief;
-        let need = i128::from(b.estimate_microfuel) - i128::from(self.mission.balance_microfuel);
-        if need <= 0 {
-            return Some(0);
-        }
-        if b.daily_microfuel == 0 {
-            return None;
-        }
-        let rate = i128::from(b.daily_microfuel);
-        let wait = (need * DAY - i128::from(self.remainder) + rate - 1) / rate;
-        u64::try_from(i128::from(self.accrued_at) + wait)
-            .ok()
-            .filter(|t| *t <= MAX_CLOCK)
-    }
-    fn save(&self, db: &SqliteConn) -> Result<(), String> {
-        let m = &self.mission;
-        let eligible = m.status == MissionStatus::Active && m.active_run_id.is_none();
-        let affordable = self.affordable_at().filter(|_| eligible);
-        let mut waiting = None;
-        let reason = if m.pending_wake {
-            Some(0)
-        } else {
-            match &m.brief.wake {
-                MissionWake::Event { key } if key.starts_with(request_wait::PREFIX) && eligible => {
-                    request_wait::ready(db, self, key)?.then_some(0)
-                }
-                MissionWake::Manual | MissionWake::Event { .. } => None,
-                MissionWake::At { at_secs } => Some(*at_secs),
-                MissionWake::Interval { next_at_secs, .. } => Some(*next_at_secs),
-                MissionWake::Question { question_id } => {
-                    if eligible && !used_question(db, &m.id, question_id)? {
-                        waiting = Some(question_id.clone());
-                        answered(db, &m.brief.project, question_id)?.then_some(0)
-                    } else {
-                        None
-                    }
-                }
-            }
-        };
-        let due = reason.zip(affordable).map(|(a, b)| a.max(b));
-        let sql = "INSERT INTO mission_records(id,host,project,data,due,affordable_at,waiting_question)
-            VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET project=excluded.project,data=excluded.data,
-            due=excluded.due,affordable_at=excluded.affordable_at,waiting_question=excluded.waiting_question";
-        db.execute(
-            sql,
-            &[
-                m.id.as_str().into(),
-                m.host.as_str().into(),
-                m.brief.project.as_str().into(),
-                encode(self)?.into(),
-                due.map_or(SqlVal::Null, Into::into),
-                affordable.map_or(SqlVal::Null, Into::into),
-                waiting.into(),
-            ],
-        )?;
-        Ok(())
-    }
-}
-fn answered(db: &SqliteConn, project: &str, question: &str) -> Result<bool, String> {
-    let sql = "SELECT 1 FROM _vapor_mission_answers WHERE id=?1 AND project=?2";
-    let rows = db.query(sql, &[question.into(), project.into()])?;
-    Ok(!rows.is_empty())
-}
-fn used_question(db: &SqliteConn, mission: &str, question: &str) -> Result<bool, String> {
-    Ok(!db
-        .query(
-            "SELECT 1 FROM mission_question_receipts WHERE mission_id=?1 AND question=?2",
-            &[mission.into(), question.into()],
-        )?
-        .is_empty())
-}
-fn get(db: &SqliteConn, host: &str, id: &str, now: u64) -> Result<Option<Ledger>, String> {
-    validate_time(now)?;
-    let Some(row) = db
-        .query(
-            "SELECT data FROM mission_records WHERE host=?1 AND id=?2",
-            &[host.into(), id.into()],
-        )?
-        .pop()
-    else {
-        return Ok(None);
+/// A session names its mission and its role in its own record. The index
+/// `core_tasks_mission` is on these two, so a query must spell them the same way.
+macro_rules! session {
+    (mission) => {
+        r#"CASE WHEN json_valid(facets_json) THEN json_extract(facets_json,'$."vapor.mission".mission_id') END"#
     };
-    let mut state: Ledger = decode(&row.get_string(0))?;
-    state.accrue(now);
-    Ok(Some(state))
+    (role) => {
+        r#"CASE WHEN json_valid(facets_json) THEN json_extract(facets_json,'$."vapor.mission".role') END"#
+    };
 }
 
-fn project_mission(row: &SqlRow, now: u64) -> Result<Mission, String> {
-    let mut state: Ledger = decode(&row.get_string(0))?;
-    state.accrue(now);
-    let mut mission = state.mission;
-    mission.last_summary = row.get_opt_string(2);
-    if mission.status == MissionStatus::Active && mission.active_run_id.is_none() {
-        mission.pending_wake |= match mission.brief.wake {
-            MissionWake::At { at_secs } => at_secs <= now,
-            MissionWake::Interval { next_at_secs, .. } => next_at_secs <= now,
-            MissionWake::Question { .. } => row.get_i64(1) != 0,
-            MissionWake::Event { ref key } if key.starts_with(request_wait::PREFIX) => {
-                row.get_i64(1) != 0
-            }
-            MissionWake::Manual | MissionWake::Event { .. } => false,
-        };
+const COLUMNS: &str = concat!(
+    "id,title,brief,folder,status,status_line,done,check_at,every_secs,run_at,
+     (SELECT t.id FROM core_tasks t WHERE ",
+    session!(mission),
+    // The `+` drops the column's type, or SQLite wouldn't use the index.
+    "=+missions.id AND ",
+    session!(role),
+    "='chat' AND t.deleted=0 ORDER BY t.rowid DESC LIMIT 1),
+     max_workers,models,read_to,revision,brief_revision,created,updated,
+     (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),
+     CAST(manager AS BLOB),
+     (SELECT fuel FROM mission_limits WHERE mission_id=missions.id)"
+);
+
+// Read bytes so that even invalid UTF-8 only stops its own mission. An empty
+// string cannot decode as a manager. The original bytes stay in SQLite.
+fn manager_text(row: &SqlRow, column: usize) -> &str {
+    row.0[column]
+        .as_blob()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or_default()
+}
+
+/// A mission to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMission {
+    /// The same key never makes two missions.
+    pub key: String,
+    pub title: String,
+    pub brief: String,
+    /// An absolute path.
+    pub folder: String,
+    pub by: Author,
+}
+
+/// An entry to add to a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEntry {
+    pub author: Author,
+    pub kind: EntryKind,
+    pub text: String,
+    pub session: Option<String>,
+    /// A caller's key is unique within its session and the destination mission.
+    pub key: Option<String>,
+}
+
+/// A question to the person. It belongs to the mission, so it stays open until the person
+/// answers it, the manager takes it back, or the mission is archived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewQuestion {
+    /// Asking again with the same key changes the open question.
+    pub key: String,
+    pub question: String,
+    /// None, or two to eight.
+    pub choices: Vec<String>,
+}
+
+/// What the wrapper has acknowledged for one instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Unconfirmed,
+    Claimed,
+    Delivered,
+}
+
+/// A mission, as the manager reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Managed {
+    pub mission: MissionRecord,
+    /// A status change or unfinished work needs the daemon's attention.
+    pub busy: bool,
+    /// What the manager keeps for itself, as JSON. Only `vapor_core::missions` reads it.
+    pub manager: String,
+    /// The oldest unread entries, later decisions, and each worker's latest result.
+    pub unread: Vec<Entry>,
+}
+
+/// A manager and the folder for workers that don't have a session yet.
+pub struct OtherManager {
+    pub id: String,
+    pub folder: String,
+    pub manager: String,
+}
+
+/// A mission, as the screen and the commands show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub mission: MissionRecord,
+    /// See [`Managed::manager`].
+    pub manager: String,
+    /// The newest entries, in the order they were written.
+    pub log: Vec<Entry>,
+}
+
+/// What the manager changes in one go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MissionStep {
+    pub id: String,
+    /// The `revision` that this step was worked out from.
+    pub revision: u64,
+    pub manager: String,
+    /// The daemon still has work to do, even if the mission is archived.
+    pub busy: bool,
+    pub status: Status,
+    pub status_line: String,
+    pub done: bool,
+    pub check_at: Option<Secs>,
+    pub run_at: Option<Secs>,
+    pub read_to: u64,
+    pub lines: Vec<NewEntry>,
+    /// The ID of another mission, and what to tell it.
+    pub messages: Vec<(String, String)>,
+    pub asks: Vec<NewQuestion>,
+    /// The keys of open questions to take back.
+    pub withdraw: Vec<String>,
+    /// The person chose another limit.
+    pub limit: Option<Limit>,
+}
+
+fn word<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(word)) => Ok(word),
+        other => Err(format!("not a word: {other:?}")),
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(word: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(word.to_owned())).map_err(|e| e.to_string())
+}
+
+fn number(row: &SqlRow, i: usize) -> Option<u64> {
+    row.0
+        .get(i)
+        .and_then(SqlVal::as_i64)
+        .and_then(|n| u64::try_from(n).ok())
+}
+
+fn or_null(value: Option<u64>) -> SqlVal {
+    value.map_or(SqlVal::Null, SqlVal::from)
+}
+
+fn mission(row: &SqlRow) -> Result<MissionRecord, String> {
+    let status = parse(row.text(4)).map_err(|_| "Vapor can't read this mission's status.")?;
+    if status == Status::Active && number(row, 7).is_none() {
+        return Err("Vapor can't read the time of this mission's next check.".into());
+    }
+    if !matches!((number(row, 13), number(row, 18)), (Some(read), Some(last)) if read <= last) {
+        return Err("Vapor can't tell how much of this mission's log was read.".into());
+    }
+    Ok(record(row, status))
+}
+
+fn record(row: &SqlRow, status: Status) -> MissionRecord {
+    MissionRecord {
+        id: row.get_string(0),
+        title: row.get_string(1),
+        brief: row.get_string(2),
+        folder: row.get_string(3),
+        status,
+        status_line: row.get_string(5),
+        done: row.get_i64(6) != 0,
+        check_at: number(row, 7),
+        every_secs: number(row, 8),
+        run_at: number(row, 9),
+        chat: row.get_opt_string(10),
+        max_workers: u32::try_from(row.get_u64(11)).unwrap_or(MAX_WORKERS),
+        // A model that this version doesn't know is one that it can't choose either.
+        models: row
+            .json::<Vec<serde_json::Value>>(12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| serde_json::from_value(m).ok())
+            .collect(),
+        limit: number(row, 20).map(|fuel| u32::try_from(fuel).unwrap_or(u32::MAX)),
+        read_to: row.get_u64(13),
+        revision: row.get_u64(14),
+        brief_revision: row.get_u64(15),
+        created: row.get_u64(16),
+        updated: row.get_u64(17),
+        last_line: row.get_u64(18),
+    }
+}
+
+fn labels(author: &str, kind: &str) -> Option<(Author, EntryKind)> {
+    Some((parse(author).ok()?, parse(kind).ok()?))
+}
+
+/// Check the whole unread range, even when the screen only asks for the newest
+/// lines. A newer version may have written a decision we don't understand.
+fn log_problem(conn: &SqliteConn, mission: &MissionRecord) -> Result<Option<String>, String> {
+    if mission.last_line <= mission.read_to {
+        return Ok(None);
+    }
+    let rows = conn.query_cached(
+        "SELECT min(seq),author,kind,count(*),
+                typeof(seq)='integer' AND typeof(text)='text' AS readable
+         FROM mission_log WHERE mission_id=?1 AND seq>?2 AND seq<=?3
+         GROUP BY author,kind,readable ORDER BY min(seq)",
+        &[
+            mission.id.as_str().into(),
+            mission.read_to.into(),
+            mission.last_line.into(),
+        ],
+    )?;
+    let mut count = 0;
+    for row in rows {
+        if row.get_i64(4) == 0 || labels(row.text(1), row.text(2)).is_none() {
+            return Ok(Some(format!(
+                "Vapor can't read log entry {}.",
+                row.get_u64(0)
+            )));
+        }
+        count += row.get_u64(3);
+    }
+    // The manager stops at a gap. A missing row would keep it reading the same page.
+    if count != mission.last_line - mission.read_to {
+        return Ok(Some("An entry is missing from this mission's log.".into()));
+    }
+    Ok(None)
+}
+
+/// A decoding problem belongs to this mission. A database error still fails the read.
+fn inspect(conn: &SqliteConn, row: &SqlRow) -> Result<(MissionRecord, Option<String>), String> {
+    let mission = match mission(row) {
+        Ok(mission) => mission,
+        Err(why) => return Ok((record(row, Status::Paused), Some(why))),
+    };
+    let problem = log_problem(conn, &mission)?;
+    Ok((mission, problem))
+}
+
+/// Leave the record and its read position intact for a version that understands them.
+fn listed_record(conn: &SqliteConn, row: &SqlRow) -> Result<MissionRecord, String> {
+    let (mut mission, problem) = inspect(conn, row)?;
+    if let Some(why) = problem {
+        mission.status_line = why;
+        if mission.status != Status::Archived {
+            mission.status = Status::Paused;
+            mission.check_at = None;
+            mission
+                .status_line
+                .push_str(" This mission is paused until Vapor can read it.");
+        }
     }
     Ok(mission)
 }
 
-fn require(db: &SqliteConn, host: &str, id: &str, now: u64) -> Result<Ledger, String> {
-    get(db, host, id, now)?.ok_or_else(|| "Mission not found on this host".into())
-}
-fn interval_after(first: u64, every: u64, now: u64) -> MissionWake {
-    // The last representable occurrence is still work. Beyond SQLite's
-    // timestamp range there is no next deadline for this schedule.
-    if every == 0 {
-        return MissionWake::Manual;
-    }
-    let elapsed = u128::from(now.saturating_sub(first));
-    let every_wide = u128::from(every);
-    let next = u128::from(first) + (elapsed / every_wide + 1) * every_wide;
-    if next > u128::from(MAX_CLOCK) {
-        return MissionWake::Manual;
-    }
-    MissionWake::Interval {
-        every_secs: every,
-        next_at_secs: next as u64,
+fn entry(row: &SqlRow) -> Entry {
+    // Keep the text visible without treating an unknown entry as an instruction.
+    let (author, kind) =
+        labels(row.text(2), row.text(3)).unwrap_or((Author::Vapor, EntryKind::Note));
+    Entry {
+        seq: row.get_u64(0),
+        at: row.get_u64(1),
+        author,
+        kind,
+        text: row.get_string(4),
+        session: row.get_opt_string(5),
+        key: row.get_opt_string(6),
     }
 }
 
-fn command_replay(
-    db: &SqliteConn,
-    host: &str,
-    cmd: &MissionCommand,
-    payload: &str,
-) -> Result<Option<Mission>, String> {
-    let previous = db.query(
-        "SELECT command,response FROM mission_commands WHERE host=?1 AND request_id=?2",
-        &[host.into(), cmd.request_id.as_str().into()],
+fn find(conn: &SqliteConn, id: &str) -> Result<Option<MissionRecord>, String> {
+    conn.query_cached(
+        &format!("SELECT {COLUMNS} FROM missions WHERE id=?1"),
+        &[id.into()],
+    )?
+    .first()
+    .map(mission)
+    .transpose()
+}
+
+fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
+    find(conn, id)?.ok_or_else(|| format!("There is no mission {id}."))
+}
+
+fn start_key(key: &str) -> String {
+    format!("start/{key}")
+}
+
+fn started_by(conn: &SqliteConn, request_id: &str) -> Result<Option<MissionRecord>, String> {
+    conn.query_cached(
+        "SELECT mission_id FROM mission_log WHERE request_id=?1 AND kind='brief'",
+        &[request_id.into()],
+    )?
+    .first()
+    .map(|row| get(conn, row.text(0)))
+    .transpose()
+}
+
+/// Questions and messages must still work when the schedule or read position is unreadable.
+fn stored_status(conn: &SqliteConn, id: &str) -> Result<Option<String>, String> {
+    let rows = conn.query_cached("SELECT status FROM missions WHERE id=?1", &[id.into()])?;
+    Ok(rows.first().map(|row| row.get_string(0)))
+}
+
+/// The newest entries through a given line, in the order they were written.
+fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<Entry>, String> {
+    let rows = conn.query_cached(
+        "SELECT seq,at,author,kind,text,session_id,request_id FROM mission_log
+         WHERE mission_id=?1 AND seq<=?2 ORDER BY seq DESC LIMIT ?3",
+        &[id.into(), through.into(), limit.into()],
     )?;
-    let Some(row) = previous.first() else {
-        return Ok(None);
-    };
-    if row.get_string(0) != payload {
-        return Err("Mission request ID reused with different command".into());
-    }
-    decode(&row.get_string(1)).map(Some)
+    Ok(rows.iter().rev().map(entry).collect())
 }
 
-fn apply_command(
-    db: &SqliteConn,
-    host: &str,
-    cmd: &MissionCommand,
-    request: String,
-    now: u64,
-) -> Result<Mission, String> {
-    if let Some(previous) = command_replay(db, host, cmd, &request)? {
-        return Ok(previous);
-    }
-    let mut ledger = if let MissionAction::Create { brief } = &cmd.action {
-        validate_brief(brief)?;
-        if cmd.expected_revision != 0
-            || !db
-                .query(
-                    "SELECT 1 FROM mission_records WHERE id=?1",
-                    &[cmd.mission_id.as_str().into()],
-                )?
-                .is_empty()
-        {
-            return Err("Mission already exists or revision conflict".into());
-        }
-        Ledger {
-            mission: Mission {
-                id: cmd.mission_id.clone(),
-                host: host.into(),
-                revision: 0,
-                status: MissionStatus::Active,
-                brief: brief.clone(),
-                funding_pool: None,
-                balance_microfuel: brief.capacity_microfuel,
-                goals: Vec::new(),
-                last_result: None,
-                last_summary: None,
-                active_run_id: None,
-                pending_wake: false,
-                pending_event: None,
-                next_work_class: None,
-            },
-            accrued_at: now,
-            remainder: 0,
-            brief_generation: 0,
-            refundable_balance: None,
-        }
-    } else {
-        let mut ledger = require(db, host, &cmd.mission_id, now)?;
-        let mission = &mut ledger.mission;
-        if let MissionAction::Signal { key, event_id } = &cmd.action {
-            validate_event_component(key)?;
-            if key.starts_with(request_wait::PREFIX) {
-                return Err("a Mission mailbox wakes only on its recorded disposition".into());
-            }
-            validate_event_component(event_id)?;
-            if let Some(row) = db.query("SELECT event_key FROM mission_event_receipts WHERE mission_id=?1 AND event_id=?2", &[mission.id.as_str().into(),event_id.as_str().into()])?.first() {
-                if row.get_string(0) != *key { return Err("Mission event ID reused under another key".into()) }
-                return record_command(db,host,cmd,&request,mission);
-            }
-        }
-        if mission.revision != cmd.expected_revision || mission.status == MissionStatus::Ended {
-            return Err("Mission revision or lifecycle conflict".into());
-        }
-        // A reserved pass has a snapshot of the old capacity policy. Reconsider it
-        // under the new policy before launch while preserving its reason to wake.
-        let capacity_changed = match &cmd.action {
-            MissionAction::DisableSpareCapacity => mission.brief.spare_capacity.is_some(),
-            MissionAction::Edit { brief } => {
-                brief.spare_capacity.is_some()
-                    && brief.spare_capacity != mission.brief.spare_capacity
-            }
-            _ => false,
-        };
-        let retires_wait = matches!(cmd.action, MissionAction::Edit { .. } | MissionAction::End);
-        if retires_wait {
-            request_wait::withdraw(db, &ledger, now)?;
-        }
-        let retires_reservation = retires_wait
-            && request_wait::reserved_continuation(
-                db,
-                host,
-                ledger.mission.active_run_id.as_deref(),
-            )?;
-        if capacity_changed || retires_reservation {
-            release_unclaimed(db, host, &mut ledger)?;
-            if retires_reservation {
-                ledger.mission.pending_wake = false;
-                ledger.mission.pending_event = None;
-            }
-        }
-        let mission = &mut ledger.mission;
-        match &cmd.action {
-            MissionAction::Edit { brief } => {
-                let mut brief = brief.clone();
-                if brief.spare_capacity.is_none() {
-                    brief.spare_capacity = mission.brief.spare_capacity.clone();
-                }
-                validate_brief(&brief)?;
-                if brief.project != mission.brief.project {
-                    return Err("Mission project is immutable".into());
-                }
-                if mission.funding_pool.is_some()
-                    && brief.daily_microfuel != mission.brief.daily_microfuel
-                {
-                    return Err(
-                        "Edit the shared fuel pool to change this Mission's daily allowance".into(),
-                    );
-                }
-                if brief.source_task_id.is_some()
-                    && brief.source_task_id != mission.brief.source_task_id
-                {
-                    return Err("The Mission's source session is immutable".into());
-                }
-                let source = mission.brief.source_task_id.clone();
-                mission.brief = brief;
-                mission.brief.source_task_id = source;
-                mission.next_work_class = None;
-                ledger.brief_generation += 1;
-                settlement::policy(db, &ledger)?;
-            }
-            MissionAction::Pause | MissionAction::End => {
-                mission.status = if cmd.action == MissionAction::Pause {
-                    MissionStatus::Paused
-                } else {
-                    MissionStatus::Ended
-                };
-                if mission.status == MissionStatus::Ended {
-                    mission.pending_wake = false;
-                    mission.pending_event = None;
-                }
-                release_unclaimed(db, host, &mut ledger)?;
-            }
-            MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,
-            MissionAction::Resume => mission.status = MissionStatus::Active,
-            MissionAction::Wake if mission.brief.wake.is_mailbox() => {
-                return Err(
-                    "this Mission is waiting for its mailbox; edit the brief to retire the request"
-                        .into(),
-                );
-            }
-            MissionAction::Wake => mission.pending_wake = true,
-            MissionAction::Signal { key, event_id } => {
-                if !matches!(&mission.brief.wake, MissionWake::Event{key: waiting} if waiting == key)
-                {
-                    return Err("Mission is not waiting for this event key".into());
-                }
-                db.execute("INSERT INTO mission_event_receipts(mission_id,event_id,event_key) VALUES(?1,?2,?3)", &[mission.id.as_str().into(),event_id.as_str().into(),key.as_str().into()])?;
-                mission.pending_event = Some(MissionEvent {
-                    key: key.clone(),
-                    event_id: event_id.clone(),
-                });
-                mission.pending_wake = true;
-            }
-            MissionAction::Grant { microfuel } if *microfuel > 0 => {
-                settlement::record(
-                    db,
-                    &mission.id,
-                    ledger.accrued_at,
-                    &settlement::Entry::Grant(*microfuel),
-                    None,
-                )?;
-                ledger.grant(*microfuel)?;
-            }
-            _ => return Err("invalid Mission command".into()),
-        }
-        ledger
-    };
-    ledger.mission.revision += 1;
-    ledger.save(db)?;
-    record_command(db, host, cmd, &request, &ledger.mission)
-}
-
-fn record_command(
-    db: &SqliteConn,
-    host: &str,
-    cmd: &MissionCommand,
-    request: &str,
-    mission: &Mission,
-) -> Result<Mission, String> {
-    db.execute(
-        "INSERT INTO mission_commands(host,request_id,command,response) VALUES(?1,?2,?3,?4)",
+fn unread(conn: &SqliteConn, mission: &MissionRecord, through: u64) -> Result<Vec<Entry>, String> {
+    // The log keeps the notification ID for deduplication. Only the rules get the
+    // question key and selected option in its place. Typed replies have no choice. They
+    // come third, so nothing takes them for one.
+    let rows = conn.query_cached(
+        "SELECT seq,at,author,kind,text,session_id,
+           CASE WHEN kind='answer' THEN (
+             SELECT CASE json_extract(n.resolution,'$.action')
+               WHEN 'choose' THEN json_array(substr(n.key,length(?5)+1),
+                 json_extract(n.resolution,'$.value'))
+               WHEN 'reply' THEN json_array(substr(n.key,length(?5)+1),NULL,
+                 json_extract(n.resolution,'$.text')) END
+             FROM notifications n
+             WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
+               AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
+               AND n.state='resolved' AND CASE WHEN json_valid(n.resolution) THEN
+                 json_extract(n.resolution,'$.reason')='answered' END
+           ) ELSE request_id END
+         FROM mission_log l
+         WHERE mission_id=?1 AND seq>?2 AND seq<=?3
+           AND (seq<=?2+?4 OR author IN ('person','chat') OR kind='answer'
+             OR seq IN (
+               SELECT max(seq) FROM mission_log
+               WHERE mission_id=?1 AND seq>?2+?4 AND seq<=?3
+                 AND author='worker' AND kind='result' AND session_id IS NOT NULL
+               GROUP BY session_id
+             ))
+         ORDER BY seq",
         &[
-            host.into(),
-            cmd.request_id.as_str().into(),
-            request.into(),
-            encode(mission)?.into(),
+            mission.id.as_str().into(),
+            mission.read_to.into(),
+            through.into(),
+            UNREAD.into(),
+            question_key(&mission.id, "").into(),
         ],
     )?;
-    Ok(mission.clone())
+    Ok(rows.iter().map(entry).collect())
 }
 
-// The command and claim share an immediate transaction. After claim, the
-// process may already exist even if Rex has not acknowledged it.
-fn release_unclaimed(db: &SqliteConn, host: &str, ledger: &mut Ledger) -> Result<(), String> {
-    let mission = &mut ledger.mission;
-    let Some(id) = mission.active_run_id.as_deref() else {
-        return Ok(());
+/// Adds an entry and returns its number. An entry whose key is already there is left alone.
+fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64, String> {
+    append_with_key(conn, id, new, new.key.clone(), now)
+}
+
+fn append_with_key(
+    conn: &SqliteConn,
+    id: &str,
+    new: &NewEntry,
+    key: Option<String>,
+    now: Secs,
+) -> Result<u64, String> {
+    if new.text.trim().is_empty() || new.text.len() > MAX_TEXT {
+        return Err("A log entry has 1 to 65,536 bytes of text.".into());
+    }
+    if let Some(key) = &key
+        && let Some(row) = conn
+            .query_cached(
+                "SELECT seq FROM mission_log WHERE request_id=?1 AND mission_id=?2",
+                &[key.as_str().into(), id.into()],
+            )?
+            .first()
+    {
+        return Ok(row.get_u64(0));
+    }
+    let seq = conn
+        .query_cached(
+            "INSERT INTO mission_log(mission_id,seq,at,author,kind,text,session_id,request_id)
+             VALUES(?1,(SELECT coalesce(max(seq),0)+1 FROM mission_log WHERE mission_id=?1),
+                    ?2,?3,?4,?5,?6,?7) RETURNING seq",
+            &[
+                id.into(),
+                now.into(),
+                String::from(new.author.clone()).into(),
+                word(&new.kind)?.into(),
+                new.text.trim_end().into(),
+                new.session.clone().into(),
+                key.into(),
+            ],
+        )?
+        .first()
+        .ok_or("The log entry wasn't stored.")?
+        .get_u64(0);
+    // While archived, updated dates the archive in the list. Late reports
+    // still advance the revision and have their own times in the log.
+    conn.execute_cached(
+        "UPDATE missions SET revision=revision+1,
+             updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?2) END WHERE id=?1",
+        &[id.into(), now.into()],
+    )?;
+    Ok(seq)
+}
+
+fn note(conn: &SqliteConn, id: &str, text: &str, now: Secs) -> Result<(), String> {
+    let new = NewEntry {
+        author: Author::Person,
+        kind: EntryKind::Note,
+        text: text.into(),
+        session: None,
+        key: None,
     };
-    let row = run_row(db, host, id)?.ok_or("missing active Mission run")?;
-    if row.get_i64(4) != 0 || row.get_i64(6) != 0 {
-        return Ok(());
-    }
-    let record = run_value(&row)?;
-    if mission.status != MissionStatus::Ended {
-        mission.pending_wake = true;
-        if ledger.brief_generation == row.get_u64(8) {
-            if mission.pending_event.is_none() {
-                mission.pending_event = record.admission.pending_event;
-            }
-            mission.next_work_class = record.admission.next_work_class;
-            if let MissionWake::Question { question_id } = &record.admission.brief.wake {
-                db.execute(
-                    "DELETE FROM mission_question_receipts WHERE mission_id=?1 AND question=?2",
-                    &[mission.id.as_str().into(), question_id.as_str().into()],
-                )?;
-            }
-            mission.brief.wake = record.admission.brief.wake;
-        }
-    }
-    settlement::record(
-        db,
-        &mission.id,
-        ledger.accrued_at,
-        &settlement::Entry::Finish(record.run.reserved_microfuel),
-        Some(id),
-    )?;
-    if let Some((balance, remainder)) = ledger.refundable_balance.take() {
-        mission.balance_microfuel = balance;
-        ledger.remainder = remainder;
+    append(conn, id, &new, now).map(drop)
+}
+
+/// Writes a message into the log of another mission, or says in the sender's own log that
+/// nobody is there to read it.
+fn send(conn: &SqliteConn, from: &str, to: &str, text: &str, now: Secs) -> Result<(), String> {
+    // An unknown status in the destination must not roll back the sender's turn.
+    let open = to != from
+        && matches!(
+            stored_status(conn, to)?.as_deref(),
+            Some("active" | "paused")
+        );
+    let (id, author, kind, text) = if open {
+        let from = Author::Mission(from.into());
+        (to, from, EntryKind::Message, text.into())
     } else {
-        // A legacy in-flight run predates the recorded savings ceiling.
-        mission.balance_microfuel = mission
-            .balance_microfuel
-            .checked_add(record.run.reserved_microfuel)
-            .ok_or("Mission balance overflow")?;
+        let text = format!("No open mission is called {to}, so nobody got this message: {text}");
+        (from, Author::Vapor, EntryKind::Problem, text)
+    };
+    let new = NewEntry {
+        author,
+        kind,
+        text,
+        session: None,
+        key: None,
+    };
+    append(conn, id, &new, now).map(drop)
+}
+
+/// The next time after `now` that keeps the schedule's rhythm. Several missed times make one.
+fn next_run(run_at: Secs, every: u64, now: Secs) -> Secs {
+    if run_at > now {
+        return run_at;
     }
-    db.execute(
-        "DELETE FROM mission_capacity_holds WHERE run_id=?1",
-        &[id.into()],
-    )?;
-    db.execute("UPDATE mission_runs SET actual=0,settled=1,retry_at=0,retry_count=0 WHERE id=?1 AND host=?2 AND launch_claimed=0 AND settled=0", &[id.into(),host.into()])?;
-    mission.active_run_id = None;
+    run_at.saturating_add(((now - run_at) / every.max(1) + 1).saturating_mul(every.max(1)))
+}
+
+fn check_title(title: &str) -> Result<(), String> {
+    if title.trim().is_empty()
+        || title.chars().count() > vapor_notify::record::MAX_TITLE
+        || title.chars().any(char::is_control)
+    {
+        return Err("A title has 1 to 200 characters on one line.".into());
+    }
     Ok(())
 }
 
-// The wait is durable even if an upload choice committed in another process
-// or the first attempt to reschedule a Mission could not read the answer.
-fn parked_question(db: &SqliteConn, host: &str) -> Result<bool, String> {
-    Ok(!db
-        .query_cached(
-            "SELECT 1 FROM mission_records INDEXED BY mission_question
-         WHERE waiting_question IS NOT NULL AND host=?1 AND due IS NULL
-           AND affordable_at IS NOT NULL LIMIT 1",
-            &[host.into()],
-        )?
-        .is_empty())
+fn check_brief(brief: &str) -> Result<(), String> {
+    if brief.trim().is_empty() || brief.len() > MAX_TEXT || brief.contains('\0') {
+        return Err("A brief has 1 to 65,536 bytes of text.".into());
+    }
+    Ok(())
 }
 
-fn admit(db: &SqliteConn, host: &str, now: u64) -> Result<Option<MissionRun>, String> {
-    let Some(row) = db.query(DUE, &[host.into(), now.into()])?.pop() else {
-        return Ok(None);
+fn check_folder(folder: &str) -> Result<(), String> {
+    if folder.len() > 4096 || folder.contains('\0') || !std::path::Path::new(folder).is_absolute() {
+        return Err("The folder must be an absolute path.".into());
+    }
+    Ok(())
+}
+
+fn question_key(mission: &str, key: &str) -> String {
+    format!("mission/{mission}/ask/{key}")
+}
+
+fn by_vapor(host: &str, now: Secs) -> Write<'_> {
+    Write {
+        host,
+        request_id: None,
+        writer: "user",
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(now.saturating_mul(1000)),
+    }
+}
+
+/// The text as a title: one line, and not too long.
+fn one_line(text: &str) -> String {
+    let words: Vec<_> = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let line = words.join(" ");
+    let end = line.char_indices().nth(vapor_notify::record::MAX_TITLE);
+    end.map_or(line.clone(), |(end, _)| line[..end].into())
+}
+
+fn mission_review(
+    conn: &SqliteConn,
+    host: &str,
+    key: &str,
+    title: String,
+    body: String,
+    now: Secs,
+    mission: Option<&str>,
+) -> Result<(), String> {
+    let content = Content {
+        need: Need::Review,
+        origin: Origin {
+            how: How::Declared,
+            signal: if mission.is_some() {
+                "mission"
+            } else {
+                "upgrade"
+            }
+            .into(),
+        },
+        urgency: Urgency::Active,
+        title,
+        body: Some(body),
+        detail: None,
+        request: Some(Request {
+            answer: None,
+            actions: vec![RequestAction {
+                id: "dismiss".into(),
+                label: "Dismiss".into(),
+                surfaces: Vec::new(),
+            }],
+            answer_path: AnswerPath::Mailbox,
+            expires: None,
+        }),
+        group: None,
+        refs: Refs {
+            mission: mission.map(str::to_owned),
+            ..Refs::default()
+        },
     };
-    let mut ledger: Ledger = decode(&row.get_string(0))?;
-    ledger.accrue(now);
-    if let MissionWake::Event { key } = &ledger.mission.brief.wake
-        && key.starts_with(request_wait::PREFIX)
-        && !request_wait::ready(db, &ledger, key)?
-    {
-        ledger.mission.pending_wake = false;
-        ledger.save(db)?;
-        return Ok(None);
+    content.check()?;
+    let id = notifications::fresh_id()?;
+    notifications::open_in(conn, &by_vapor(host, now), &id, key, content).map(drop)
+}
+
+impl NewQuestion {
+    /// Says what is wrong with a question before anything is stored.
+    pub fn check(&self) -> Result<(), String> {
+        self.content("m").check()?;
+        vapor_notify::record::check_key(&question_key("m", &self.key))
     }
-    let admission = encode(&ledger.mission)?;
-    let mission = &mut ledger.mission;
-    if mission.status != MissionStatus::Active
-        || mission.active_run_id.is_some()
-        || mission.balance_microfuel < mission.brief.estimate_microfuel
-    {
-        return Err("Mission admission invariant failed".into());
+
+    fn content(&self, mission: &str) -> Content {
+        const TITLE: usize = vapor_notify::record::MAX_TITLE;
+        let line = self
+            .question
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = if line.chars().count() > TITLE {
+            line.chars().take(TITLE - 1).chain(['…']).collect()
+        } else {
+            line
+        };
+        // The person may always answer in their own words.
+        let mut actions = vec![("reply", "Reply"), ("dismiss", "Dismiss")];
+        let kind = if self.choices.is_empty() {
+            AnswerKind::Text
+        } else {
+            actions.insert(0, ("choose", "Choose"));
+            AnswerKind::Choice
+        };
+        Content {
+            need: Need::Question,
+            origin: Origin {
+                how: How::Declared,
+                signal: "manager".into(),
+            },
+            urgency: Urgency::Active,
+            body: (title != self.question).then(|| self.question.clone()),
+            title,
+            detail: None,
+            request: Some(Request {
+                answer: Some(Answer {
+                    kind,
+                    options: self.choices.clone(),
+                }),
+                actions: actions
+                    .into_iter()
+                    .map(|(id, label)| RequestAction {
+                        id: id.into(),
+                        label: label.into(),
+                        surfaces: Vec::new(),
+                    })
+                    .collect(),
+                answer_path: AnswerPath::Mailbox,
+                expires: None,
+            }),
+            group: None,
+            refs: Refs {
+                mission: Some(mission.into()),
+                ..Refs::default()
+            },
+        }
     }
-    match mission.brief.wake.clone() {
-        MissionWake::Event { key } if key.starts_with(request_wait::PREFIX) => {
-            mission.brief.wake = MissionWake::Manual;
-        }
-        MissionWake::At { at_secs } if at_secs <= now => mission.brief.wake = MissionWake::Manual,
-        MissionWake::Interval {
-            every_secs,
-            next_at_secs,
-        } if next_at_secs <= now => {
-            mission.brief.wake = interval_after(next_at_secs, every_secs, now);
-        }
-        MissionWake::Question { question_id }
-            if answered(db, &mission.brief.project, &question_id)? =>
-        {
-            db.execute(
-                "INSERT OR IGNORE INTO mission_question_receipts(mission_id,question) VALUES(?1,?2)",
-                &[mission.id.as_str().into(), question_id.into()],
-            )?;
-            mission.brief.wake = MissionWake::Manual;
-        }
-        MissionWake::Question { .. } if !mission.pending_wake => {
-            ledger.save(db)?;
-            return Ok(None);
-        }
-        _ => {}
-    }
-    let id = db.query("SELECT 'mission-' || lower(hex(randomblob(16)))", &[])?[0].get_string(0);
-    let run = MissionRun {
-        id,
-        mission_id: mission.id.clone(),
-        reserved_microfuel: mission.brief.estimate_microfuel,
-        started_at_secs: now,
+}
+
+fn ask(
+    conn: &SqliteConn,
+    host: &str,
+    mission: &str,
+    new: &NewQuestion,
+    now: Secs,
+) -> Result<(), String> {
+    new.check()?;
+    let key = question_key(mission, &new.key);
+    let id = notifications::fresh_id()?;
+    let content = new.content(mission);
+    notifications::open_in(conn, &by_vapor(host, now), &id, &key, content).map(drop)
+}
+
+/// Writes how a mission's question ended into the mission's log. The caller's transaction
+/// also closes the question, so an answer can't be lost between the two.
+pub(crate) fn settled(
+    conn: &SqliteConn,
+    question: &NotificationRow,
+    now: Timestamp,
+) -> Result<(), String> {
+    let content = &question.content;
+    let (Some(id), Some(end)) = (&content.refs.mission, &question.life.resolution) else {
+        return Ok(());
     };
-    db.execute(
-        "INSERT INTO mission_runs(id,host,mission_id,reserve,started,brief_generation,admission)
-        VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        &[
-            run.id.as_str().into(),
-            host.into(),
-            mission.id.as_str().into(),
-            run.reserved_microfuel.into(),
-            now.into(),
-            ledger.brief_generation.into(),
-            admission.into(),
-        ],
-    )?;
-    mission.active_run_id = Some(run.id.clone());
-    mission.pending_wake = false;
-    mission.pending_event = None;
-    mission.next_work_class = None;
-    settlement::record(
-        db,
-        &mission.id,
-        ledger.accrued_at,
-        &settlement::Entry::Reserve(run.reserved_microfuel),
-        None,
-    )?;
-    mission.revision += 1;
-    ledger.reserve(run.reserved_microfuel)?;
-    ledger.save(db)?;
-    Ok(Some(run))
+    if content.need != Need::Question || stored_status(conn, id)?.is_none() {
+        return Ok(());
+    }
+    let Some((author, kind, answer)) = ending(end) else {
+        return Ok(());
+    };
+    let asked = content.body.as_ref().unwrap_or(&content.title);
+    let new = NewEntry {
+        author,
+        kind,
+        text: format!("{asked}\n\n{answer}"),
+        session: content.refs.session.clone(),
+        key: Some(question.id.clone()),
+    };
+    append(conn, id, &new, now.millis() / 1000).map(drop)
 }
 
-impl VaporStore {
-    pub fn mission_question_answer(
-        &self,
-        project: &str,
-        id: &str,
-    ) -> Result<Option<String>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                "SELECT answer FROM _vapor_mission_answers WHERE project=?1 AND id=?2",
-                &[project.into(), id.into()],
-            )?
-            .first()
-            .and_then(|r| r.get_opt_string(0)))
-    }
-    pub fn mission_command(
-        &self,
-        host: &str,
-        cmd: &MissionCommand,
-        now: u64,
-    ) -> Result<Mission, String> {
-        self.mission_command_with_cwd(host, cmd, None, now)
-    }
-
-    pub fn mission_command_replay(
-        &self,
-        host: &str,
-        cmd: &MissionCommand,
-    ) -> Result<Option<Mission>, String> {
-        if host != cmd.host {
-            return Err("Mission command targets another host".into());
+/// Who ended a question, and how the log says it. Absent when somebody took it back, because
+/// whoever did that knows why.
+fn ending(end: &Resolution) -> Option<(Author, EntryKind, String)> {
+    Some(match (end.reason, end.action.as_deref()) {
+        (Reason::Answered, Some("dismiss")) => {
+            (Author::Person, EntryKind::Answer, NO_ANSWER.into())
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission command targets another host".into());
-        }
-        command_replay(&guard.conn, host, cmd, &encode(cmd)?)
-    }
-
-    pub fn mission_command_with_cwd(
-        &self,
-        host: &str,
-        cmd: &MissionCommand,
-        verified_cwd: Option<&str>,
-        now: u64,
-    ) -> Result<Mission, String> {
-        validate_time(now)?;
-        validate_id(host)?;
-        validate_mission_id(&cmd.mission_id)?;
-        validate_id(&cmd.request_id)?;
-        if host != cmd.host {
-            return Err("Mission command targets another host".into());
-        }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission command targets another host".into());
-        }
-        let request = encode(cmd)?;
-        let mut normalized = cmd.clone();
-        if let Some(cwd) = verified_cwd
-            && let MissionAction::Create { brief } | MissionAction::Edit { brief } =
-                &mut normalized.action
-        {
-            brief.cwd = cwd.to_owned();
-        }
-        guard
-            .conn
-            .with_tx(|db| apply_command(db, host, &normalized, request, now))
-    }
-
-    pub fn mission(&self, host: &str, id: &str, now: u64) -> Result<Option<Mission>, String> {
-        validate_time(now)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = format!("{MISSION_READ} WHERE m.host=?1 AND m.id=?2");
-        guard
-            .conn
-            .query_cached(&sql, &[host.into(), id.into()])?
-            .first()
-            .map(|row| project_mission(row, now))
-            .transpose()
-    }
-    pub fn missions(
-        &self,
-        host: &str,
-        after: Option<&str>,
-        limit: usize,
-        now: u64,
-    ) -> Result<Vec<Mission>, String> {
-        if let Some(cursor) = after {
-            validate_mission_id(cursor)?;
-        }
-        validate_time(now)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = format!("{MISSION_READ} WHERE m.host=?1 AND m.id>?2 ORDER BY m.id LIMIT ?3");
-        guard
-            .conn
-            .query_cached(
-                &sql,
-                &[host.into(), after.unwrap_or("").into(), page_limit(limit)?],
-            )?
-            .iter()
-            .map(|row| project_mission(row, now))
-            .collect()
-    }
-    pub fn mission_next_due(&self, host: &str) -> Result<Option<u64>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = "SELECT due FROM mission_records WHERE host=?1 AND due IS NOT NULL ORDER BY due,id LIMIT 1";
-        let rows = guard.conn.query(sql, &[host.into()])?;
-        Ok(rows.first().map(|row| row.get_u64(0)))
-    }
-
-    /// A waiting Forum answer can become local without a notification.
-    pub fn mission_waiting_for_answer(&self, host: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        parked_question(&guard.conn, host)
-    }
-
-    pub fn mission_admit(&self, host: &str, now: u64) -> Result<Option<MissionRun>, String> {
-        validate_time(now)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Ok(None);
-        }
-        if parked_question(&guard.conn, host)? {
-            // A damaged answer must not prevent other due Missions from running.
-            // Admission checks the selected answer again in its own transaction.
-            let _ = crate::forum_answers::wake_local(&guard.conn, host);
-        }
-        guard.conn.with_tx(|db| admit(db, host, now))
-    }
-    /// Refund only after the host has durably fenced this pass's unstarted
-    /// wrapper. Reset the launch claim and return fuel in one transaction.
-    pub fn mission_refund_fenced_launch(
-        &self,
-        host: &str,
-        pass: &MissionRun,
-        now: u64,
-    ) -> Result<(), String> {
-        validate_time(now)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission recovery targets another host".into());
-        }
-        guard.conn.with_tx(|db| {
-            let mut ledger = require(db, host, &pass.mission_id, now)?;
-            if ledger.mission.active_run_id.as_deref() != Some(&pass.id) {
-                return Ok(());
-            }
-            let count = db.execute("UPDATE mission_runs SET launch_claimed=0 WHERE host=?1 AND id=?2 AND mission_id=?3 AND launch_claimed=1 AND settled=0 AND checkpoint IS NULL",
-                &[host.into(), pass.id.as_str().into(), pass.mission_id.as_str().into()])?;
-            if count == 1 {
-                release_unclaimed(db, host, &mut ledger)?;
-                ledger.mission.revision += 1;
-                ledger.save(db)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Persist the initial session and consume the right to launch in one transaction.
-    /// A duplicate controller gets false. A task ID collision cannot overwrite history.
-    pub fn mission_claim_launch_with_task(
-        &self,
-        host: &str,
-        id: &str,
-        task: &vapor_proto::TaskRecord,
-    ) -> Result<bool, String> {
-        if task.id != id
-            || task.host_id.as_ref().map(|h| h.0.as_str()) != Some(host)
-            || task.state != vapor_proto::TaskState::Launching
-        {
-            return Err("Mission launch session identity mismatch".into());
-        }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission launch targets another host".into());
-        }
-        guard.conn.with_tx(|conn| {
-            let Some(row) = run_row(conn, host, id)? else {
-                return Err("Mission run not found on this host".into());
-            };
-            if row.get_i64(4) != 0 || row.get_i64(6) != 0 {
-                return Ok(false);
-            }
-            let run = run_value(&row)?;
-            let scope = &run.admission.brief;
-            if task.project != scope.project || task.cwd != scope.cwd {
-                return Err("Mission launch session outside admitted scope".into());
-            }
-            if !request_wait::may_launch(conn, host, &run)? {
-                return Ok(false);
-            }
-            if !conn
-                .query("SELECT 1 FROM core_tasks WHERE id=?1", &[id.into()])?
-                .is_empty()
-            {
-                return Err("Mission launch session ID already exists".into());
-            }
-            let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
-            super::write_task(
-                conn,
-                guard.fts5_enabled,
-                stamp,
-                task,
-                0,
-                guard.mission_shadow_host.as_deref(),
-            )?;
-            super::session_views::birth(conn, task, host)?;
-            conn.execute_cached(
-                "INSERT INTO _vapor_fuel_births(task,incarnation) SELECT task,incarnation
-                 FROM _vapor_view_sources WHERE task=?1 AND live=1",
-                &[id.into()],
-            )?;
-            conn.execute(
-                "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
-                &[id.into()],
-            )?;
-            Ok(true)
-        })
-    }
-
-    /// Once true, absence of a process is an uncertain launch until the supervisor reconciles it.
-    pub fn mission_claim_launch(&self, host: &str, id: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Ok(false);
-        }
-        guard.conn.with_tx(|db| {
-            let Some(row) = run_row(db, host, id)? else {
-                return Ok(false);
-            };
-            if row.get_i64(4) != 0
-                || row.get_i64(6) != 0
-                || !request_wait::may_launch(db, host, &run_value(&row)?)?
-            {
-                return Ok(false);
-            }
-            db.execute(
-                "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
-                &[id.into()],
-            )?;
-            Ok(true)
-        })
-    }
-}
-fn page_limit(limit: usize) -> Result<SqlVal, String> {
-    if !(1..=MAX_PAGE).contains(&limit) {
-        return Err("invalid Mission page size".into());
-    }
-    Ok((limit as i64).into())
-}
-
-const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis,
-    EXISTS(SELECT 1 FROM mission_fuel_stops WHERE run_id=mission_runs.id)";
-fn run_identity(row: &SqlRow) -> MissionRun {
-    MissionRun {
-        id: row.get_string(0),
-        mission_id: row.get_string(1),
-        reserved_microfuel: row.get_i64(2),
-        started_at_secs: row.get_u64(3),
-    }
-}
-
-fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
-    let actual = row.0.get(7).and_then(SqlVal::as_i64);
-    Ok(StoredMissionRun {
-        run: run_identity(row),
-        admission: decode(&row.get_string(9))?,
-        retry_count: row.get_u64(10) as u32,
-        retry_at_secs: row.get_u64(11),
-        launch_claimed: row.get_i64(4) != 0,
-        checkpoint: row.get_opt_string(5).map(|s| decode(&s)).transpose()?,
-        estimated_settlement: row.get_i64(6) != 0 && actual.is_none(),
-        actual_microfuel: actual,
-        price_basis: row.get_opt_string(12),
-        fuel_stop_pending: row.get_i64(13) != 0,
+        (Reason::Answered, _) => (
+            Author::Person,
+            EntryKind::Answer,
+            format!("{ANSWER}{}", words(end)),
+        ),
+        (Reason::Expired, _) => (
+            Author::Vapor,
+            EntryKind::Problem,
+            "Nobody answered this question in time.".into(),
+        ),
+        _ => return None,
     })
 }
-fn run_row(db: &SqliteConn, host: &str, id: &str) -> Result<Option<SqlRow>, String> {
-    Ok(db
-        .query(
-            &format!("SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND id=?2"),
-            &[host.into(), id.into()],
-        )?
-        .pop())
-}
-impl VaporStore {
-    /// Limit the live meter to claimed passes. Historical estimates are
-    /// retried separately and cannot authorize a stop.
-    pub fn mission_live_passes(&self, host: &str) -> Result<Vec<(MissionRun, bool)>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission meter targets another host".into());
-        }
-        let rows = guard.conn.query(
-            "SELECT id,mission_id,reserve,started,
-                    EXISTS(SELECT 1 FROM mission_fuel_stops WHERE run_id=mission_runs.id)
-             FROM mission_runs
-             WHERE host=?1 AND actual IS NULL AND settled=0 AND launch_claimed=1",
-            &[host.into()],
-        )?;
-        Ok(rows
+
+fn words(end: &Resolution) -> String {
+    match (&end.text, &end.value) {
+        (Some(text), _) => text.clone(),
+        (None, Some(serde_json::Value::String(choice))) => choice.clone(),
+        (None, Some(serde_json::Value::Array(choices))) => choices
             .iter()
-            .map(|row| (run_identity(row), row.get_i64(4) != 0))
-            .collect())
+            .filter_map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => end.action.clone().unwrap_or_default(),
+    }
+}
+
+fn set_limit(conn: &SqliteConn, id: &str, fuel: Option<u32>) -> Result<(), String> {
+    match fuel {
+        Some(fuel) => conn.execute_cached(
+            "INSERT OR REPLACE INTO mission_limits(mission_id,fuel) VALUES(?1,?2)",
+            &[id.into(), u64::from(fuel).into()],
+        ),
+        None => conn.execute_cached(
+            "DELETE FROM mission_limits WHERE mission_id=?1",
+            &[id.into()],
+        ),
+    }
+    .map(drop)
+}
+
+/// Takes back every open question of a mission, whoever asked it.
+fn withdraw_all(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result<(), String> {
+    for row in conn.query_cached(
+        "SELECT key FROM notifications WHERE mission=?1 AND state<>'resolved' AND need='question'",
+        &[id.into()],
+    )? {
+        notifications::clear_in(conn, &by_vapor(host, now), row.text(0))?;
+    }
+    Ok(())
+}
+
+impl VaporStore {
+    fn read_missions<T>(
+        &self,
+        work: impl FnOnce(&SqliteConn) -> Result<T, String>,
+    ) -> Result<T, String> {
+        work(&self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn)
     }
 
-    // spec[impl mission.fuel.stop]
-    /// Record the first crossing without settling the pass. A grant, refill
-    /// or prior settlement during pricing must be visible to this decision.
-    pub fn mission_request_fuel_stop(
+    fn write_missions<T>(
+        &self,
+        work: impl FnOnce(&SqliteConn) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(work)
+    }
+
+    /// Looks up a start by its original key, even if the folder has since moved.
+    pub fn mission_started_by(&self, key: &str) -> Result<Option<MissionRecord>, String> {
+        self.read_missions(|conn| started_by(conn, &start_key(key)))
+    }
+
+    /// Starts a mission, or returns the one that this key started before. The flag says
+    /// whether it is new.
+    pub fn create_mission(
+        &self,
+        new: &NewMission,
+        now: Secs,
+    ) -> Result<(MissionRecord, bool), String> {
+        check_title(&new.title)?;
+        check_brief(&new.brief)?;
+        check_folder(&new.folder)?;
+        let key = start_key(&new.key);
+        self.write_missions(|conn| {
+            if let Some(mission) = started_by(conn, &key)? {
+                return Ok((mission, false));
+            }
+            let id = conn
+                .query_cached(
+                    "INSERT INTO missions(id,title,brief,folder,status,check_at,max_workers,created,updated)
+                     VALUES('m-'||lower(hex(randomblob(4))),?1,?2,?3,'active',?4,?5,?6,?6) RETURNING id",
+                    &[
+                        new.title.trim().into(),
+                        new.brief.as_str().into(),
+                        new.folder.as_str().into(),
+                        now.saturating_add(FIRST_CHECK_SECS).into(),
+                        u64::from(MAX_WORKERS).into(),
+                        now.into(),
+                    ],
+                )?
+                .first()
+                .ok_or("The mission wasn't stored.")?
+                .get_string(0);
+            append(
+                conn,
+                &id,
+                &NewEntry {
+                    author: new.by.clone(),
+                    kind: EntryKind::Brief,
+                    text: new.brief.clone(),
+                    session: None,
+                    key: Some(key),
+                },
+                now,
+            )?;
+            Ok((get(conn, &id)?, true))
+        })
+    }
+
+    /// One mission or every one, the one that changed last first, with the newest `lines` of
+    /// each log.
+    pub fn list_missions(&self, id: Option<&str>, lines: usize) -> Result<Vec<Listed>, String> {
+        let lines = i64::try_from(lines).unwrap_or(i64::MAX);
+        self.read_missions(|conn| {
+            conn.query_cached(
+                &format!(
+                    "SELECT {COLUMNS} FROM missions WHERE ?1 IS NULL OR id=?1
+                     ORDER BY updated DESC,id"
+                ),
+                &[id.map(str::to_owned).into()],
+            )?
+            .iter()
+            .map(|row| {
+                let mission = listed_record(conn, row)?;
+                Ok(Listed {
+                    log: entries(conn, &mission.id, mission.last_line, lines)?,
+                    manager: manager_text(row, 19).to_owned(),
+                    mission,
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Every mission, the one that changed last first.
+    pub fn mission_records(&self) -> Result<Vec<MissionRecord>, String> {
+        self.read_missions(|conn| {
+            conn.query_cached(
+                &format!("SELECT {COLUMNS} FROM missions ORDER BY updated DESC,id"),
+                &[],
+            )?
+            .iter()
+            .map(|row| listed_record(conn, row))
+            .collect()
+        })
+    }
+
+    pub fn mission_record(&self, id: &str) -> Result<Option<MissionRecord>, String> {
+        self.read_missions(|conn| find(conn, id))
+    }
+
+    /// The newest entries of a mission's log, in the order they were written.
+    pub fn mission_log(&self, id: &str, limit: usize) -> Result<Vec<Entry>, String> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read_missions(|conn| entries(conn, id, i64::MAX as u64, limit))
+    }
+
+    /// Keep the turn's unread entries fixed even if someone wrote while the client started.
+    /// Fill any remaining space with earlier context.
+    pub fn mission_turn_log(
+        &self,
+        seen: &Managed,
+        through: u64,
+        context: usize,
+    ) -> Result<Vec<Entry>, String> {
+        // A newer result from the same worker can displace one beyond the page.
+        let mission = &seen.mission;
+        let snapshot;
+        let page = if through < mission.last_line
+            && through.saturating_sub(mission.read_to) > UNREAD as u64
+        {
+            snapshot = self.read_missions(|conn| unread(conn, mission, through))?;
+            snapshot.as_slice()
+        } else {
+            let end = seen.unread.partition_point(|e| e.seq <= through);
+            &seen.unread[..end]
+        };
+        let older = context.saturating_sub(page.len());
+        let mut log = if older == 0 {
+            Vec::new()
+        } else {
+            let limit = i64::try_from(older).unwrap_or(i64::MAX);
+            self.read_missions(|conn| entries(conn, &mission.id, mission.read_to, limit))?
+        };
+        log.extend_from_slice(page);
+        Ok(log)
+    }
+
+    /// Adds an entry and returns its number. The manager reads it on its next turn.
+    pub fn add_to_mission(&self, id: &str, new: &NewEntry, now: Secs) -> Result<u64, String> {
+        // The daemon supplies the author and session. Only Vapor may use its own
+        // keys here. A caller can put anything in a key, including slashes.
+        let key = match (&new.author, &new.key) {
+            (Author::Vapor, _) | (_, None) => new.key.clone(),
+            (_, Some(key)) => Some(
+                serde_json::to_string(&("log", &new.session, key)).map_err(|e| e.to_string())?,
+            ),
+        };
+        self.write_missions(|conn| {
+            get(conn, id)?;
+            append_with_key(conn, id, new, key, now)
+        })
+    }
+
+    /// A wrapper confirmed the person's choice. The menu may contain secrets,
+    /// so only the decision and the session that asked belong in the log.
+    pub fn mission_permission(&self, session: &str, allow: bool, now: Secs) -> Result<(), String> {
+        self.write_missions(|conn| {
+            let Some(id) = of_session(conn, session)? else {
+                return Ok(());
+            };
+            // A closed worker also leaves a personal decision with a session.
+            // Mark permissions separately. Each append advances the revision
+            // in this transaction, even for two choices in the same second.
+            let rows = conn.query_cached(
+                "SELECT revision FROM missions WHERE id=?1",
+                &[id.as_str().into()],
+            )?;
+            let Some(mission) = rows.first() else {
+                return Ok(());
+            };
+            let who = vapor_proto::missions::short_name(&id, session).unwrap_or("this session");
+            let choice = if allow { "allowed" } else { "rejected" };
+            let decision = NewEntry {
+                author: Author::Person,
+                kind: EntryKind::Decision,
+                text: format!("The person {choice} the permission request from {who}."),
+                session: Some(session.into()),
+                key: Some(format!("permission/{}", mission.get_u64(0))),
+            };
+            append(conn, &id, &decision, now).map(drop)
+        })
+    }
+
+    /// Changes what a mission is asked to do. A new brief is looked at at once.
+    pub fn edit_mission(
+        &self,
+        id: &str,
+        edit: &Edit,
+        by: Author,
+        session: Option<&str>,
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        edit.title.as_deref().map(check_title).transpose()?;
+        edit.brief.as_deref().map(check_brief).transpose()?;
+        edit.folder.as_deref().map(check_folder).transpose()?;
+        if edit.max_workers.is_some_and(|n| !(1..=16).contains(&n)) {
+            return Err("A mission has 1 to 16 workers.".into());
+        }
+        if edit.limit == Some(Limit::Fuel(0)) {
+            return Err("A limit is at least 1 fuel. To stop a mission, pause it.".into());
+        }
+        if let Some(Schedule::Every { secs, next }) = edit.schedule
+            && (!(60..=366 * 86_400).contains(&secs) || next <= now)
+        {
+            return Err(
+                "A schedule repeats every minute to every year, from a time to come.".into(),
+            );
+        }
+        self.write_missions(|conn| {
+            let old = get(conn, id)?;
+            let title = edit.title.as_deref().unwrap_or(&old.title).trim();
+            let folder = edit.folder.as_deref().unwrap_or(&old.folder);
+            let max_workers = edit.max_workers.unwrap_or(old.max_workers);
+            let models = edit.models.as_ref().unwrap_or(&old.models);
+            let limit = edit.limit.map_or(old.limit, Limit::fuel);
+            if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
+                return Err("Only the person can raise a mission's limit or take it away.".into());
+            }
+            let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
+            let (every, run_at) = match edit.schedule {
+                Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
+                Some(Schedule::Off) => (None, None),
+                None => (old.every_secs, old.run_at),
+            };
+
+            // A retry reads the new revision. The log tells it which decisions
+            // came after the manager started, even if someone undid an edit.
+            let mut changes = Vec::new();
+            if title != old.title {
+                changes.push("Changed the title.");
+            }
+            if folder != old.folder {
+                changes.push("Changed the folder.");
+            }
+            if (every, run_at) != (old.every_secs, old.run_at) {
+                changes.push("Changed the schedule.");
+            }
+            if max_workers != old.max_workers {
+                changes.push("Changed the worker limit.");
+            }
+            if models != &old.models {
+                changes.push("Changed the allowed models.");
+            }
+            let words;
+            if limit != old.limit {
+                words = limit.map_or(Limit::Off, Limit::Fuel).logged();
+                changes.push(&words);
+                set_limit(conn, id, limit)?;
+            }
+            if changes.is_empty() && brief.is_none() {
+                return Ok(old);
+            }
+            let log = |kind, text| {
+                append(
+                    conn,
+                    id,
+                    &NewEntry {
+                        author: by.clone(),
+                        kind,
+                        text,
+                        session: session.map(str::to_owned),
+                        key: None,
+                    },
+                    now,
+                )
+            };
+            if !changes.is_empty() {
+                log(EntryKind::Decision, changes.join(" "))?;
+            }
+            if let Some(brief) = brief {
+                log(EntryKind::Brief, brief.clone())?;
+            }
+            let check_at = old.check_at.map(|at| {
+                let at = if brief.is_some() { now } else { at };
+                run_at.map_or(at, |run| at.min(run))
+            });
+            conn.execute_cached(
+                "UPDATE missions SET title=?2,brief=?3,folder=?4,every_secs=?5,run_at=?6,
+                     check_at=?7,max_workers=?8,models=?9,done=CASE WHEN ?10 THEN 0 ELSE done END,
+                     revision=revision+1,
+                     brief_revision=CASE WHEN ?10 THEN revision+1 ELSE brief_revision END,
+                     updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?11) END WHERE id=?1",
+                &[
+                    id.into(),
+                    title.into(),
+                    edit.brief.as_deref().unwrap_or(&old.brief).into(),
+                    folder.into(),
+                    or_null(every),
+                    or_null(run_at),
+                    or_null(check_at),
+                    u64::from(max_workers).into(),
+                    serde_json::to_string(models)
+                        .map_err(|e| e.to_string())?
+                        .into(),
+                    brief.is_some().into(),
+                    now.into(),
+                ],
+            )?;
+            get(conn, id)
+        })
+    }
+
+    /// Pauses, resumes, archives, or reopens a mission. Doing it twice changes nothing.
+    ///
+    /// Pausing an archived mission brings it back without a next check, so the person can look
+    /// at it and nothing runs.
+    pub fn set_mission(
         &self,
         host: &str,
         id: &str,
-        charge: &MeasuredFuel,
-        now: u64,
-    ) -> Result<bool, String> {
-        validate_time(now)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission meter targets another host".into());
-        }
-        guard.conn.with_tx(|db| {
-            let mut rows = db.query(
-                "SELECT m.data, r.reserve,
-                        EXISTS(SELECT 1 FROM mission_fuel_stops WHERE run_id=r.id)
-                 FROM mission_runs r
-                 JOIN mission_records m ON r.mission_id=m.id AND r.host=m.host
-                 WHERE r.host=?1 AND r.id=?2 AND r.launch_claimed=1
-                   AND r.settled=0 AND r.actual IS NULL",
-                &[host.into(), id.into()],
-            )?;
-            let Some(row) = rows.pop() else {
-                return Ok(false);
+        act: MissionAct,
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        self.write_missions(|conn| {
+            let old = get(conn, id)?;
+            let (status, words) = match (act, old.status) {
+                (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
+                (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
+                (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
+                (MissionAct::Archive, Status::Active | Status::Paused) => {
+                    (Status::Archived, "Archived.")
+                }
+                (MissionAct::Reopen | MissionAct::Resume, Status::Archived) => {
+                    (Status::Active, "Reopened.")
+                }
+                _ => return Ok(old),
             };
-            let mut ledger: Ledger = decode(&row.get_string(0))?;
-            if ledger.mission.active_run_id.as_deref() != Some(id) {
-                return Ok(false);
+            let status_line = match (old.status, status) {
+                (Status::Archived, Status::Paused) => OPENED,
+                // Its next line comes from the manager.
+                (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
+                _ => old.status_line.as_str(),
+            };
+            let run_at = match (old.run_at, old.every_secs) {
+                (Some(at), Some(every)) if status == Status::Active => {
+                    Some(next_run(at, every, now))
+                }
+                (at, _) => at,
+            };
+            let check_at = match (old.status, status) {
+                // The person reopened it to say something first.
+                (Status::Archived, Status::Active) => Some(now.saturating_add(FIRST_CHECK_SECS)),
+                (_, Status::Active) => Some(now),
+                _ => None,
+            };
+            if status == Status::Archived {
+                withdraw_all(conn, host, id, now)?;
             }
-            if row.get_i64(2) != 0 {
-                return Ok(true);
-            }
-            ledger.accrue(now);
-            ledger.charge(row.get_i64(1), Some(charge.microfuel))?;
-            if ledger.mission.balance_microfuel >= 0 {
-                return Ok(false);
-            }
-            db.execute(
-                "INSERT INTO mission_fuel_stops(run_id, observed) VALUES(?1,?2)",
-                &[id.into(), charge.microfuel.into()],
+            // Even two changes between looks need a fresh decision about the panes.
+            conn.execute_cached(
+                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
+                     updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
+                &[
+                    id.into(),
+                    word(&status)?.into(),
+                    or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
+                    or_null(run_at),
+                    status_line.into(),
+                    now.into(),
+                ],
             )?;
+            note(conn, id, words, now)?;
+            get(conn, id)
+        })
+    }
+
+    /// Moves the next check of an active mission that is still as the caller read it. Says
+    /// whether it was. A step of the manager from before can't undo this.
+    pub fn check_mission(&self, id: &str, revision: u64, at: Secs) -> Result<bool, String> {
+        self.write_missions(|conn| {
+            let changed = conn.execute_cached(
+                "UPDATE missions SET check_at=?3,revision=revision+1
+                 WHERE id=?1 AND revision=?2 AND status='active'",
+                &[id.into(), revision.into(), at.into()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Time a continuous read failure separately from the mission. Both the
+    /// timer and a dismissal survive a restart. Recovery clears the notice
+    /// and lets a later, unrelated failure get its own ten minutes.
+    pub fn mission_read_warnings(
+        &self,
+        host: &str,
+        now: Secs,
+        problems: &BTreeMap<String, String>,
+    ) -> Result<bool, String> {
+        let pending = self.read_missions(|conn| {
+            conn.query_cached(
+                "SELECT mission_id,since,warned FROM mission_read_failures",
+                &[],
+            )
+        })?;
+        // Most looks require no write, even while a mission waits.
+        let due = |row: &SqlRow| row.get_i64(2) == 0 && now.saturating_sub(row.get_u64(1)) >= 600;
+        if pending.len() == problems.len()
+            && pending
+                .iter()
+                .all(|row| problems.contains_key(row.text(0)) && !due(row))
+        {
+            return Ok(false);
+        }
+        self.write_missions(|conn| {
+            let mut changed = false;
+            for row in &pending {
+                let id = row.text(0);
+                let key = format!("missions/unreadable/{id}");
+                if let Some(why) = problems.get(id) {
+                    if !due(row) {
+                        continue;
+                    }
+                    let rows =
+                        conn.query_cached("SELECT title FROM missions WHERE id=?1", &[id.into()])?;
+                    let Some(mission) = rows.first() else {
+                        continue;
+                    };
+                    let title = one_line(&format!("{} is waiting", mission.text(0)));
+                    mission_review(conn, host, &key, title, why.clone(), now, Some(id))?;
+                    conn.execute_cached(
+                        "UPDATE mission_read_failures SET warned=1 WHERE mission_id=?1",
+                        &[id.into()],
+                    )?;
+                } else {
+                    notifications::clear_in(conn, &by_vapor(host, now), &key)?;
+                    conn.execute_cached(
+                        "DELETE FROM mission_read_failures WHERE mission_id=?1",
+                        &[id.into()],
+                    )?;
+                }
+                changed = true;
+            }
+            for id in problems.keys() {
+                changed |= conn.execute_cached(
+                    "INSERT OR IGNORE INTO mission_read_failures(mission_id,since) VALUES(?1,?2)",
+                    &[id.as_str().into(), now.into()],
+                )? != 0;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Active and paused missions, plus archives still closing. A mission that can't be
+    /// read stays on the screen with the reason and gets no work until it can be read.
+    pub fn managed_missions(&self) -> Result<Vec<Managed>, String> {
+        self.managed(None, &mut BTreeMap::new())
+    }
+
+    pub fn managed_mission(&self, id: &str) -> Result<Option<Managed>, String> {
+        Ok(self.managed(Some(id), &mut BTreeMap::new())?.pop())
+    }
+
+    /// Only the wrapper can confirm delivery. A queue entry or a claim alone
+    /// doesn't mean the text reached the client.
+    pub fn mission_delivery(
+        &self,
+        session: &str,
+        key: &str,
+        now: Secs,
+    ) -> Result<Delivery, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                "SELECT state,claimed_at FROM session_inbox WHERE id=?1 AND session=?2
+                 AND source='mission'",
+                &[key.into(), session.into()],
+            )?;
+            Ok(match rows.first() {
+                Some(row) if row.text(0) == "delivered" => Delivery::Delivered,
+                Some(row)
+                    if row.text(0) == "claimed"
+                        && now.saturating_sub(row.get_u64(1))
+                            < crate::landings::INBOX_CLAIM_SECS =>
+                {
+                    Delivery::Claimed
+                }
+                _ => Delivery::Unconfirmed,
+            })
+        })
+    }
+
+    /// The daemon compares the actual session directories. A mission can have
+    /// workers outside its current folder or an unreadable schedule or log.
+    pub fn other_mission_managers(
+        &self,
+        mission: &MissionRecord,
+    ) -> Result<Vec<OtherManager>, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                &format!(
+                    "SELECT id,folder,CAST(manager AS BLOB) FROM missions
+                     WHERE id<>?1 AND ({MANAGED})"
+                ),
+                &[mission.id.as_str().into()],
+            )?;
+            Ok(rows
+                .iter()
+                .map(|row| OtherManager {
+                    id: row.get_string(0),
+                    folder: row.get_string(1),
+                    manager: manager_text(row, 2).to_owned(),
+                })
+                .collect())
+        })
+    }
+
+    /// Include any problem with a schedule or log in the same pass that
+    /// checks the manager records. A failed query is not a recovery.
+    pub fn managed_with_problems(
+        &self,
+        problems: &mut BTreeMap<String, String>,
+    ) -> Result<Vec<Managed>, String> {
+        self.managed(None, problems)
+    }
+
+    fn managed(
+        &self,
+        id: Option<&str>,
+        problems: &mut BTreeMap<String, String>,
+    ) -> Result<Vec<Managed>, String> {
+        self.read_missions(|conn| {
+            let which = if id.is_some() { "id=?1" } else { MANAGED };
+            let params: Vec<_> = id.into_iter().map(SqlVal::from).collect();
+            let rows = conn.query_cached(
+                &format!("SELECT {COLUMNS},busy FROM missions WHERE {which} ORDER BY check_at,id"),
+                &params,
+            )?;
+            let mut all = Vec::new();
+            for row in &rows {
+                let (mission, problem) = inspect(conn, row)?;
+                if let Some(why) = problem {
+                    if id.is_some() {
+                        return Err(why);
+                    }
+                    problems.insert(mission.id, why);
+                    continue;
+                }
+                let unread = unread(conn, &mission, mission.last_line)?;
+                all.push(Managed {
+                    manager: manager_text(row, 19).to_owned(),
+                    busy: row.get_u64(21) != 0,
+                    mission,
+                    unread,
+                });
+            }
+            Ok(all)
+        })
+    }
+
+    /// The open questions that the manager asked for this mission, the oldest first. The ones
+    /// that a session asked itself aren't here, because the manager can't take them back.
+    pub fn mission_questions(&self, id: &str) -> Result<Vec<NewQuestion>, String> {
+        let prefix = question_key(id, "");
+        self.read_missions(|conn| {
+            conn.query_cached(
+                "SELECT key,coalesce(body,title),json_extract(request,'$.answer.options')
+                 FROM notifications
+                 WHERE mission=?1 AND state<>'resolved' AND substr(key,1,length(?2))=?2
+                 ORDER BY opened,id",
+                &[id.into(), prefix.as_str().into()],
+            )?
+            .iter()
+            .map(|row| {
+                Ok(NewQuestion {
+                    key: row.text(0)[prefix.len()..].into(),
+                    question: row.get_string(1),
+                    choices: match row.get_opt_string(2) {
+                        Some(choices) => {
+                            serde_json::from_str(&choices).map_err(|e| e.to_string())?
+                        }
+                        None => Vec::new(),
+                    },
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// Writes all of a manager's step, or nothing and answers false because somebody changed
+    /// the mission or its log after the manager read it.
+    pub fn step_mission(&self, host: &str, step: &MissionStep, now: Secs) -> Result<bool, String> {
+        self.write_missions(|conn| {
+            let old = get(conn, &step.id)?;
+            if old.revision != step.revision {
+                return Ok(false);
+            }
+            if step.read_to > old.last_line {
+                return Err("The manager tried to mark a future log entry as read.".into());
+            }
+            if let Some(why) = log_problem(conn, &old)? {
+                return Err(why);
+            }
+            if step.status == Status::Archived && old.status != Status::Archived {
+                withdraw_all(conn, host, &step.id, now)?;
+            }
+            let run_at = old.every_secs.and(step.run_at.or(old.run_at));
+            let check_at = step.check_at.map(|at| run_at.map_or(at, |run| at.min(run)));
+            conn.execute_cached(
+                "UPDATE missions SET manager=?2,busy=?3,status=?4,status_line=?5,done=?6,
+                     check_at=?7,run_at=?8,read_to=max(read_to,?9),revision=revision+1,
+                     updated=CASE WHEN status='archived' THEN updated
+                                  WHEN ?4='archived' THEN ?10 ELSE max(updated,?10) END WHERE id=?1",
+                &[
+                    step.id.as_str().into(),
+                    step.manager.as_str().into(),
+                    step.busy.into(),
+                    word(&step.status)?.into(),
+                    step.status_line.as_str().into(),
+                    step.done.into(),
+                    or_null(check_at),
+                    or_null(run_at),
+                    step.read_to.into(),
+                    now.into(),
+                ],
+            )?;
+            for line in &step.lines {
+                append(conn, &step.id, line, now)?;
+            }
+            for key in &step.withdraw {
+                let key = question_key(&step.id, key);
+                notifications::clear_in(conn, &by_vapor(host, now), &key)?;
+            }
+            for question in &step.asks {
+                ask(conn, host, &step.id, question, now)?;
+            }
+            for (to, text) in &step.messages {
+                send(conn, &step.id, to, text, now)?;
+            }
+            if let Some(limit) = step.limit {
+                set_limit(conn, &step.id, limit.fuel())?;
+            }
             Ok(true)
         })
     }
 
-    pub fn mission_run(&self, host: &str, id: &str) -> Result<Option<StoredMissionRun>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        run_row(&guard.conn, host, id)?
-            .as_ref()
-            .map(run_value)
-            .transpose()
-    }
-    /// Newest first. An opaque run ID resumes the same host and Mission in strict order.
-    /// `started` is in whole seconds and run ids are random, so passes that start in the
-    /// same second are ordered by insertion (`rowid`), never by id.
-    pub fn mission_passes(
-        &self,
-        host: &str,
-        mission_id: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<StoredMissionRun>, String> {
-        let limit = page_limit(limit)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = if let Some(id) = after {
-            let cursor = guard.conn.query(
-                "SELECT started,rowid FROM mission_runs WHERE id=?1 AND mission_id=?2 AND host=?3",
-                &[id.into(), mission_id.into(), host.into()],
-            )?;
-            let cursor = cursor.first().ok_or("invalid Mission run cursor")?;
-            let sql = format!(
-                "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND mission_id=?2
-                AND (started,rowid)<(?3,?4) ORDER BY started DESC,rowid DESC LIMIT ?5"
-            );
-            guard.conn.query(
-                &sql,
-                &[
-                    host.into(),
-                    mission_id.into(),
-                    cursor.get_i64(0).into(),
-                    cursor.get_i64(1).into(),
-                    limit,
-                ],
+    /// The sessions of a mission, the oldest first. `vapor_proto::missions::mission_of` says
+    /// which is the chat.
+    pub fn mission_sessions(&self, id: &str) -> Result<Vec<TaskRecord>, String> {
+        self.read_missions(|conn| {
+            conn.query_cached(
+                concat!(
+                    "SELECT record_json,facets_json FROM core_tasks WHERE ",
+                    session!(mission),
+                    "=?1 AND deleted=0 ORDER BY rowid"
+                ),
+                &[id.into()],
             )?
-        } else {
-            let sql = format!(
-                "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND mission_id=?2
-                ORDER BY started DESC,rowid DESC LIMIT ?3"
-            );
-            guard
-                .conn
-                .query(&sql, &[host.into(), mission_id.into(), limit])?
-        };
-        rows.iter().map(run_value).collect()
-    }
-
-    pub fn mission_due_recoveries(
-        &self,
-        host: &str,
-        now: u64,
-        limit: usize,
-    ) -> Result<Vec<StoredMissionRun>, String> {
-        validate_time(now)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        page_limit(limit)?;
-        let sql = format!(
-            "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND settled=?2
-            AND actual IS NULL AND retry_at<=?3 ORDER BY retry_at,id LIMIT ?4"
-        );
-        let due = |settled: i64, count: usize| {
-            guard.conn.query(
-                &sql,
-                &[
-                    host.into(),
-                    settled.into(),
-                    now.into(),
-                    (count as i64).into(),
-                ],
-            )
-        };
-        let mut rows = due(0, limit)?;
-        // A backlog of slow pricing jobs cannot hide live sessions. Keep one
-        // quarter of each reconciliation batch available for late receipts.
-        let price_slots = if limit == 1 && !rows.is_empty() {
-            0
-        } else {
-            (limit / 4).max(1)
-        };
-        let prices = due(1, price_slots)?;
-        rows.truncate(limit - prices.len());
-        rows.extend(prices);
-        rows.iter().map(run_value).collect()
-    }
-    pub fn mission_next_recovery(&self, host: &str) -> Result<Option<u64>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = "SELECT retry_at FROM mission_runs WHERE host=?1 AND actual IS NULL ORDER BY retry_at,id LIMIT 1";
-        Ok(guard
-            .conn
-            .query(sql, &[host.into()])?
-            .first()
-            .map(|r| r.get_u64(0)))
-    }
-    /// A checkpoint, settlement or concurrent controller can advance a run while a receipt is read.
-    /// A stale observation must leave the new phase immediately eligible.
-    pub fn mission_defer_recovery(
-        &self,
-        host: &str,
-        observed: &StoredMissionRun,
-        until: u64,
-    ) -> Result<(), String> {
-        validate_time(until)?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission recovery targets another host".into());
-        }
-        let sql="UPDATE mission_runs SET retry_at=?3,retry_count=CASE WHEN ?3=0 THEN 0 ELSE min(retry_count+1,4294967295) END
-            WHERE host=?1 AND id=?2 AND actual IS NULL AND retry_count=?4 AND launch_claimed=?5
-            AND (checkpoint IS NOT NULL)=?6 AND settled=?7";
-        guard.conn.execute(
-            sql,
-            &[
-                host.into(),
-                observed.run.id.as_str().into(),
-                until.into(),
-                i64::from(observed.retry_count).into(),
-                observed.launch_claimed.into(),
-                observed.checkpoint.is_some().into(),
-                observed.estimated_settlement.into(),
-            ],
-        )?;
-        Ok(())
-    }
-    pub fn mission_retry_run(&self, host: &str, id: &str) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission recovery targets another host".into());
-        }
-        let sql = "UPDATE mission_runs SET retry_at=0,retry_count=0 WHERE host=?1 AND id=?2 AND actual IS NULL";
-        guard.conn.execute(sql, &[host.into(), id.into()])?;
-        Ok(())
-    }
-    pub fn mission_retry_launches(&self, host: &str) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission recovery targets another host".into());
-        }
-        let sql = "UPDATE mission_runs SET retry_at=0,retry_count=0 WHERE host=?1 AND launch_claimed=0 AND actual IS NULL AND retry_at!=0";
-        guard.conn.execute(sql, &[host.into()])?;
-        Ok(())
-    }
-    pub fn mission_runs(
-        &self,
-        host: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<StoredMissionRun>, String> {
-        self.list_mission_runs(host, after, limit, false)
-    }
-    pub fn mission_recovery_runs(
-        &self,
-        host: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<StoredMissionRun>, String> {
-        self.list_mission_runs(host, after, limit, true)
-    }
-    fn list_mission_runs(
-        &self,
-        host: &str,
-        after: Option<&str>,
-        limit: usize,
-        unresolved: bool,
-    ) -> Result<Vec<StoredMissionRun>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let filter = if unresolved { "AND actual IS NULL" } else { "" };
-        let sql = format!(
-            "SELECT {RUN_COLS} FROM mission_runs WHERE host=?1 AND id>?2 {filter} ORDER BY id LIMIT ?3"
-        );
-        let rows = guard.conn.query(
-            &sql,
-            &[host.into(), after.unwrap_or("").into(), page_limit(limit)?],
-        )?;
-        rows.iter().map(run_value).collect()
-    }
-
-    pub fn mission_checkpoint(
-        &self,
-        host: &str,
-        checkpoint: &MissionCheckpoint,
-        now: u64,
-    ) -> Result<Mission, String> {
-        self.mission_checkpoint_from_pass(host, checkpoint, false, now)
-    }
-
-    // Route evidence comes from the host. The writer cannot select a provider
-    // in its checkpoint. Retries compare only the permanent checkpoint fields.
-    pub fn mission_checkpoint_from_pass(
-        &self,
-        host: &str,
-        checkpoint: &MissionCheckpoint,
-        claude_only: bool,
-        now: u64,
-    ) -> Result<Mission, String> {
-        if checkpoint.result.trim().is_empty()
-            || checkpoint.result.len() > 65536
-            || checkpoint.goals.len() > 128
-            || checkpoint
-                .goals
-                .iter()
-                .any(|g| g.title.trim().is_empty() || g.title.len() > 1024)
-        {
-            return Err("invalid Mission checkpoint".into());
-        }
-        match &checkpoint.next_wake {
-            MissionWake::Event { key } if key.starts_with(request_wait::PREFIX) => {
-                request_wait::parts(key)?;
-            }
-            wake => validate_wake(wake)?,
-        }
-        self.store_checkpoint(host, &checkpoint.run_id, Some(checkpoint), claude_only, now)
-    }
-
-    /// Called only after observing the wrapper's exit. The live meter may have
-    /// recorded a stop since the supervisor read this run. Resolve the cause
-    /// and preserve any racing agent checkpoint in the same transaction.
-    pub fn mission_checkpoint_on_exit(
-        &self,
-        host: &str,
-        id: &str,
-        now: u64,
-    ) -> Result<Mission, String> {
-        self.store_checkpoint(host, id, None, false, now)
-    }
-
-    fn store_checkpoint(
-        &self,
-        host: &str,
-        id: &str,
-        submitted: Option<&MissionCheckpoint>,
-        claude_only: bool,
-        now: u64,
-    ) -> Result<Mission, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission run belongs to another host".into());
-        }
-        guard.conn.with_tx(|db| {
-            let row = run_row(db, host, id)?
-                .ok_or("Mission run not found on this host")?;
-            let run = run_value(&row)?;
-            let mut s = require(db, host, &run.run.mission_id, now)?;
-            let mut original = submitted.cloned().unwrap_or_else(|| MissionCheckpoint {
-                run_id: id.into(),
-                result: if run.fuel_stop_pending {
-                    "Vapor requested a stop when this pass exceeded the Mission’s fuel budget. The session exited before recording its checkpoint. Check the work and fuel before waking this Mission."
-                } else {
-                    "The session exited before recording its checkpoint. Review the session before waking this Mission."
-                }.into(),
-                summary: None,
-                goals: run.admission.goals.clone(),
-                next_work_class: None,
-                next_wake: MissionWake::Manual,
-            });
-            let summary = original.summary.take();
-            let checkpoint = &original;
-            if let Some(prior) = run.checkpoint {
-                if prior != *checkpoint {
-                    return Err("Mission checkpoint conflict".into());
-                }
-                return Ok(s.mission);
-            }
-            if !run.launch_claimed || s.mission.active_run_id.as_deref() != Some(&checkpoint.run_id)
-            {
-                return Err("inactive Mission run".into());
-            }
-            if let MissionWake::Question { question_id } = &checkpoint.next_wake
-                && db
-                    .query(
-                        "SELECT 1 FROM plugin_forum__questions WHERE id=?1 AND project=?2",
-                        &[
-                            question_id.as_str().into(),
-                            run.admission.brief.project.as_str().into(),
-                        ],
-                    )?
-                    .is_empty()
-            {
-                return Err("Forum question not found in this Mission's project".into());
-            }
-            if let MissionWake::Event { key } = &checkpoint.next_wake
-                && key.starts_with(request_wait::PREFIX)
-            {
-                if s.brief_generation != row.get_u64(8) || s.mission.status != MissionStatus::Active
-                {
-                    return Err("the Mission changed before its request was parked".into());
-                }
-                request_wait::bind(db, &s, &checkpoint.run_id, key)?;
-            }
-            db.execute(
-                "UPDATE mission_runs SET checkpoint=?2,retry_at=0,retry_count=0 WHERE id=?1",
-                &[
-                    checkpoint.run_id.as_str().into(),
-                    encode(checkpoint)?.into(),
-                ],
-            )?;
-            s.mission.goals = checkpoint.goals.clone();
-            s.mission.last_result = Some(checkpoint.result.clone());
-            db.execute_cached(
-                "DELETE FROM _vapor_mission_summaries WHERE mission=?1 AND host=?2",
-                &[s.mission.id.as_str().into(), host.into()],
-            )?;
-            // An optional malformed preview cannot cost a pass its original result.
-            if let Some(text) = summary
-                .as_deref()
-                .and_then(|s| usable_summary(s, &checkpoint.result))
-                && !run.waits_for_mailbox()
-                && !checkpoint.next_wake.is_mailbox()
-                && crate::mission_effects::automatic::mission_permitted(
-                    db,
-                    host,
-                    run.run.started_at_secs,
-                    claude_only,
-                    now,
-                )
-            {
-                db.execute_cached(
-                    "INSERT INTO _vapor_mission_summaries(mission,host,summary) VALUES(?1,?2,?3)",
-                    &[s.mission.id.as_str().into(), host.into(), text.into()],
-                )?;
-            }
-            // A checkpoint from an older brief cannot replace an owner's newer wake policy.
-            if s.brief_generation == row.get_u64(8) {
-                s.mission.next_work_class = checkpoint.next_work_class.or_else(|| {
-                    checkpoint
-                        .goals
-                        .iter()
-                        .find(|goal| !goal.done)
-                        .and_then(|goal| goal.work_class)
-                });
-                s.mission.brief.wake = checkpoint.next_wake.clone();
-                // Keep the existing interval's phase when an agent returns its starting schedule.
-                if let MissionWake::Interval {
-                    every_secs,
-                    next_at_secs,
-                } = s.mission.brief.wake
-                    && next_at_secs <= run.run.started_at_secs
-                {
-                    s.mission.brief.wake =
-                        interval_after(next_at_secs, every_secs, run.run.started_at_secs);
-                }
-            }
-            s.mission.revision += 1;
-            s.save(db)?;
-            Ok(s.mission)
-        })
-    }
-    /// An incomplete pass retains the larger of its reservation or its observed
-    /// crossing. A complete receipt replaces that hold at the original exit time.
-    pub fn mission_settle(
-        &self,
-        host: &str,
-        id: &str,
-        actual_microfuel: Option<i64>,
-        now: u64,
-    ) -> Result<Mission, String> {
-        let receipt = actual_microfuel
-            .map(|value| MeasuredFuel::new(value, None))
-            .transpose()?;
-        self.mission_settle_receipt(host, id, receipt, now)
-    }
-
-    /// Keep the catalog supplied by the receipt that first settled the measured charge.
-    // spec[impl fuel.price.basis]
-    pub fn mission_settle_receipt(
-        &self,
-        host: &str,
-        id: &str,
-        receipt: Option<MeasuredFuel>,
-        now: u64,
-    ) -> Result<Mission, String> {
-        let actual_microfuel = receipt.as_ref().map(|r| r.microfuel);
-        let price_basis = receipt.and_then(|r| r.price_basis);
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
-            return Err("Mission run belongs to another host".into());
-        }
-        guard.conn.with_tx(|db| {
-            let row = run_row(db, host, id)?.ok_or("Mission run not found on this host")?;
-            let run = run_value(&row)?;
-            let mut s = require(db, host, &run.run.mission_id, now)?;
-            if let Some(measured) = run.actual_microfuel {
-                if actual_microfuel.is_some_and(|v| v != measured)
-                    || run.price_basis.as_ref().zip(price_basis.as_ref()).is_some_and(|(stored, incoming)| stored != incoming) {
-                    return Err("Mission settlement conflict".into());
-                }
-                return Ok(s.mission);
-            }
-            if run.estimated_settlement && actual_microfuel.is_none() {
-                return Ok(s.mission);
-            }
-            if run.checkpoint.is_none() {
-                return Err("Mission checkpoint required".into());
-            }
-            if !run.estimated_settlement {
-                if s.mission.active_run_id.as_deref() != Some(id) {
-                    return Err("inactive Mission run".into());
-                }
-                s.mission.active_run_id = None;
-            }
-            if !run.estimated_settlement {
-                if actual_microfuel.is_none(){ settlement::start(db,&s)?; }
-                settlement::record(db,&s.mission.id,s.accrued_at,&settlement::Entry::Finish(run.run.reserved_microfuel),Some(id))?;
-                let hold = if actual_microfuel.is_none() {
-                    settlement::stop_hold(db, id, run.run.reserved_microfuel)?
-                } else { None };
-                s.charge(run.run.reserved_microfuel,actual_microfuel.or(hold))?;
-            }
-            db.execute("UPDATE mission_capacity_holds SET finished_at=coalesce(finished_at,?2) WHERE run_id=?1", &[id.into(),now.into()])?;
-            db.execute(
-                "UPDATE mission_runs SET actual=?2,price_basis=?3,settled=1,retry_at=0,retry_count=0 WHERE id=?1",
-                &[id.into(), actual_microfuel.map_or(SqlVal::Null, Into::into), price_basis.into()],
-            )?;
-            if actual_microfuel.is_some() {
-                db.execute("DELETE FROM mission_fuel_stops WHERE run_id=?1", &[id.into()])?;
-            }
-            if run.estimated_settlement && !settlement::replay(db,&mut s,id)? {
-                // Only development snapshots from before financial journaling
-                // can have an estimate without its history. A missing historical
-                // cap/grant timeline cannot substantiate extra savings.
-                let delta=run.run.reserved_microfuel-actual_microfuel.unwrap_or(run.run.reserved_microfuel);
-                if delta<0 {
-                    settlement::record(db,&s.mission.id,s.accrued_at,&settlement::Entry::Grant(delta),None)?;
-                    s.mission.balance_microfuel=s.mission.balance_microfuel.checked_add(delta).ok_or("Mission balance overflow")?;
-                    if let Some((balance,_))=&mut s.refundable_balance{
-                        *balance=balance.checked_add(delta).ok_or("Mission balance overflow")?;
-                    }
-                }
-            }
-            s.mission.revision += 1;
-            s.save(db)?;
-            Ok(s.mission)
+            .iter()
+            .map(crate::decode_task)
+            .collect()
         })
     }
 }
 
+/// A wrapper can poll after a pause, or after the manager moved the same
+/// words to a new pane's first prompt. Check the saved instruction in the
+/// transaction that queues or claims it.
+pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bool, String> {
+    let Some((id, event)) = key
+        .strip_prefix("mission/")
+        .and_then(|s| s.rsplit_once('/'))
+    else {
+        return Ok(false);
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1 AND status='active'
+           AND NOT EXISTS(SELECT 1 FROM mission_read_failures WHERE mission_id=?1)",
+        &[id.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0)) else {
+        return Ok(false);
+    };
+    // The one model notice goes only to the mission's own chat.
+    if event == "weaker" {
+        return Ok(manager["chat"]["weaker"].is_string()
+            && get(conn, id)?.chat.as_deref() == Some(session));
+    }
+    // A mission at its limit gives no more work, also none that was queued before.
+    if manager["limit"]["full"].is_object() {
+        return Ok(false);
+    }
+    Ok(manager["workers"].as_array().is_some_and(|workers| {
+        workers.iter().any(|worker| {
+            worker["stage"] == "open"
+                && worker["session"] == session
+                && worker["owes"].as_bool() == Some(true)
+                && worker["tell"]["delivered"] != true
+                && worker["tell"]["key"] == key
+                && worker["tell"]["at"].is_u64()
+        })
+    }))
+}
+
+/// Whether this session works for a mission that is paused or at its limit. The chat never waits,
+/// and neither does a session that the mission is done with.
+pub(crate) fn rests(conn: &SqliteConn, session: &str) -> Result<bool, String> {
+    let Some(id) = of_session(conn, session)? else {
+        return Ok(false);
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB),status='paused' FROM missions WHERE id=?1",
+        &[id.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let manager: serde_json::Value = serde_json::from_str(manager_text(row, 0)).unwrap_or_default();
+    let works = |worker: &serde_json::Value| {
+        worker["session"] == session && worker["stage"].get("ended").is_none()
+    };
+    let workers = manager["workers"].as_array();
+    Ok(workers.is_some_and(|all| all.iter().any(works))
+        && (row.get_i64(1) != 0 || manager["limit"]["full"].is_object()))
+}
+
+/// The mission that a session's own record names.
+pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<String>, String> {
+    let rows = conn.query_cached(
+        concat!("SELECT ", session!(mission), " FROM core_tasks WHERE id=?1"),
+        &[session.into()],
+    )?;
+    Ok(rows.first().and_then(|row| row.get_opt_string(0)))
+}
+
+/// Whether a question of this mission stays open when the session that asked it is gone.
+pub(crate) fn keeps_questions(conn: &SqliteConn, id: &str) -> Result<bool, String> {
+    if let Some(status) = stored_status(conn, id)? {
+        return Ok(status != "archived");
+    }
+    old::left_behind(conn, id)
+}
+
+mod old;
 #[cfg(test)]
 mod tests;

@@ -10,7 +10,6 @@ import sys
 import tempfile
 
 
-# spec[verify update.install.package-manager]
 def check(binary, installed):
     offered = f"{int(installed.split('.')[0]) + 1}.0.0"
     latest = {"version": offered, "manifestUrl": "https://example.invalid/manifest"}
@@ -46,7 +45,7 @@ printf '%s' "$ANSWER"
 
         staged = {"latest": latest, "rolloutPercent": 0}
         withdrawn = {"blocked": [installed]}
-        for method, hint in [("brew", "brew upgrade vapor"), ("npm", "npm update"),
+        for method, hint in [("brew", "brew uninstall vapor && curl"), ("npm", "npm update"),
                              ("pip", "pipx upgrade"), ("source", "cargo install")]:
             for answer, version, args in [
                 ({"latest": latest}, offered, []), (staged, offered, []),

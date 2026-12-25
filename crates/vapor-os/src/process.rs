@@ -11,79 +11,7 @@
 use std::fs::Metadata;
 use std::io;
 use std::process::{ChildStdout, Command};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-/// Prepare the desktop viewer for a local copy the person explicitly chose to
-/// open. Pass the absolute file name as a single argument, never to a shell.
-pub fn file_viewer(path: &std::path::Path) -> io::Result<Command> {
-    #[cfg(target_os = "macos")]
-    let mut viewer = Command::new("/usr/bin/open");
-    #[cfg(windows)]
-    let mut viewer =
-        Command::new(std::path::PathBuf::from(system_windows_directory()?).join("explorer.exe"));
-    #[cfg(target_os = "linux")]
-    let mut viewer = Command::new("xdg-open");
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    {
-        viewer.arg(std::path::absolute(path)?);
-        Ok(viewer)
-    }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        let _ = path;
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-/// The only environment entry needed by a packaged network helper after
-/// `env_clear`. Windows locates socket providers under the OS installation
-/// directory, so obtain it directly instead of inheriting `SystemRoot`.
-#[inline]
-pub fn network_helper_environment() -> io::Result<Option<(&'static str, std::ffi::OsString)>> {
-    #[cfg(windows)]
-    {
-        Ok(Some(("SystemRoot", system_windows_directory()?)))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(None)
-    }
-}
-
-#[cfg(windows)]
-fn system_windows_directory() -> io::Result<std::ffi::OsString> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-
-    let mut buffer = vec![0u16; 260];
-    loop {
-        // SAFETY: the API only writes up to the provided UTF-16 buffer length.
-        let length =
-            unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-        if length == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (length as usize) < buffer.len() {
-            return Ok(std::ffi::OsString::from_wide(&buffer[..length as usize]));
-        }
-        // When the buffer is too small, length includes the terminating NUL.
-        buffer.resize(length as usize + 1, 0);
-    }
-}
-
-/// The signal sent when a Unix terminal hangs up. Windows has no corresponding signal.
-pub fn terminal_hangup_signal() -> Option<i32> {
-    #[cfg(unix)]
-    {
-        Some(libc::SIGHUP)
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
 
 /// Run once in a short-lived command that normally exits on SIGTERM. Poll the
 /// flag while waiting and return promptly so local guards can clean up. Never
@@ -99,7 +27,7 @@ pub fn with_termination_cleanup<T>(
 
     #[cfg(unix)]
     {
-        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, atomic::Ordering};
 
         let requested = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -216,6 +144,43 @@ pub fn own_group(command: &mut Command) -> &mut Command {
     }
 }
 
+/// Whether somebody typed this command at the prompt of a shell, which gives each such command a
+/// process group of its own. What a script starts stays in the script's group, and what a
+/// terminal starts without a shell leads a session.
+pub fn typed_at_a_prompt() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: the three calls only read numbers of this process.
+        let (own, group, session) = unsafe { (libc::getpid(), libc::getpgrp(), libc::getsid(0)) };
+        group == own && session != own
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// Starts `program` so that it can't read what is in `folder`. Only macOS can hide one folder
+/// from a program. Elsewhere, and when there is no such folder, it starts as usual.
+pub fn without_folder(program: &str, folder: &std::path::Path) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        const TOOL: &str = "/usr/bin/sandbox-exec";
+        const RULE: &str = "(version 1)(allow default)\
+             (deny file-read* (subpath (param \"HIDDEN\")) (with no-log))";
+        // The rule compares with the path behind every link.
+        if let Ok(folder) = folder.canonicalize()
+            && let Some(folder) = folder.to_str()
+            && std::path::Path::new(TOOL).is_file()
+        {
+            let mut command = Command::new(TOOL);
+            // `--` keeps a program that begins with a dash from being an option.
+            command.args(["-D", &format!("HIDDEN={folder}"), "-p", RULE, "--", program]);
+            return command;
+        }
+    }
+    let _ = folder;
+    Command::new(program)
+}
+
 /// Ends the process group `group` (the pid of a process started with [`own_group`]) and
 /// everything in it at once. Refuses 0, 1, an id past the platform's range, and the
 /// caller's own group.
@@ -241,6 +206,36 @@ pub fn kill_group(group: u32) -> io::Result<()> {
     {
         let _ = group;
         Err(crate::unsupported("ending a process group"))
+    }
+}
+
+/// Tells the program `pid` that its terminal is gone. The rest of its process group hears it
+/// too, unless that group is the caller's own.
+pub fn hang_up(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process"))?;
+        // SAFETY: both calls only look a process up.
+        let (group, own) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+        let to = if group > 1 && group != own {
+            -group
+        } else {
+            pid
+        };
+        // SAFETY: `kill` takes plain integers and touches no memory of this process.
+        if unsafe { libc::kill(to, libc::SIGHUP) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err(crate::unsupported("hanging up on a program"))
     }
 }
 
@@ -431,26 +426,55 @@ impl WriterScan {
     }
 }
 
+/// The files that a client writes. Its login's data is in `folder`. Vapor starts the client, or
+/// a launcher that starts it, so the client is the first program from `root_pid` down that
+/// writes there. What runs below it says nothing about the conversation: a server, a browser, a
+/// build, or another client. When no program writes there, these are the files of all of them.
+pub fn client_writer_scan(
+    root_pid: u32,
+    folder: &std::path::Path,
+    deadline: Instant,
+) -> WriterScan {
+    let mut level: Vec<u32> = (root_pid != 0).then_some(root_pid).into_iter().collect();
+    while !level.is_empty() {
+        let mut unread = None;
+        for &pid in &level {
+            match writer_scan(pid, false, deadline) {
+                WriterScan::Complete(files) if files.iter().any(|f| f.starts_with(folder)) => {
+                    return WriterScan::Complete(files);
+                }
+                WriterScan::Complete(_) => {}
+                other => unread = Some(other),
+            }
+        }
+        // That one can be the client, and then nothing below it is.
+        if let Some(unread) = unread {
+            return unread;
+        }
+        let below = level.into_iter().flat_map(children);
+        level = below.filter_map(|pid| pid.try_into().ok()).collect();
+    }
+    tree_writer_scan(root_pid, deadline)
+}
+
 /// Inspect a tree before the caller's retry deadline. macOS bounds the wait
 /// for native queries by that same deadline, including any time in the queue.
 pub fn tree_writer_scan(root_pid: u32, deadline: Instant) -> WriterScan {
+    writer_scan(root_pid, true, deadline)
+}
+
+fn writer_scan(root_pid: u32, descendants: bool, deadline: Instant) -> WriterScan {
     if Instant::now() >= deadline {
         return WriterScan::Incomplete;
     }
     #[cfg(target_os = "macos")]
     {
-        macos_writers::scan(root_pid, true, deadline)
+        macos_writers::scan(root_pid, descendants, deadline)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        writable_paths(root_pid, true).map_or(WriterScan::Incomplete, WriterScan::Complete)
+        writable_paths(root_pid, descendants).map_or(WriterScan::Incomplete, WriterScan::Complete)
     }
-}
-
-/// Files held open for writing by the process or its descendants. An incomplete
-/// query or a tree larger than 64 processes yields no ownership evidence.
-pub fn tree_writable_files(root_pid: u32) -> Option<Vec<std::path::PathBuf>> {
-    writable_paths(root_pid, true)
 }
 
 /// Writable files of this process alone. Billing attribution must not follow a
@@ -459,6 +483,7 @@ pub fn writable_files(pid: u32) -> Option<Vec<std::path::PathBuf>> {
     writable_paths(pid, false)
 }
 
+/// An incomplete query or a tree larger than 64 processes yields no ownership evidence.
 fn writable_paths(root_pid: u32, descendants: bool) -> Option<Vec<std::path::PathBuf>> {
     if root_pid == 0 {
         return Some(Vec::new());
@@ -574,13 +599,80 @@ fn linux_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
     collect_descendants(root_pid, &pairs)
 }
 
+/// Keeps every program that runs under this process there, also when the one that started it
+/// ends before it. Only Linux can. Call [`clear_orphans`] from time to time afterwards.
+pub fn adopt_orphans() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: this sets one flag of this process.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+
+/// Clears away the adopted programs that have ended. This process waits for its `clients`
+/// itself, and for its helpers, which it starts in its own terminal session.
+pub fn clear_orphans(clients: &[u32]) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut adopts: libc::c_int = 0;
+        // SAFETY: the kernel writes one integer.
+        unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut adopts, 0, 0, 0) };
+        if adopts == 0 {
+            return;
+        }
+        // SAFETY: getsid only looks a process up.
+        let session = |pid| unsafe { libc::getsid(pid) };
+        for pid in children(std::process::id()) {
+            if clients.contains(&pid.cast_unsigned()) || session(pid) == session(0) {
+                continue;
+            }
+            // SAFETY: this looks at one child, and takes only one that has ended.
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = clients;
+}
+
+/// Whether a program that `pid` started still runs.
+pub fn has_children(pid: u32) -> bool {
+    !children(pid).is_empty()
+}
+
+/// The programs that `pid` started, with those that ended and that it hasn't cleared away.
+fn children(pid: u32) -> Vec<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut found = Vec::new();
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+        for thread in threads.into_iter().flatten().flatten() {
+            let children = std::fs::read_to_string(thread.path().join("children"));
+            let children = children.unwrap_or_default();
+            found.extend(children.split_whitespace().flat_map(str::parse::<i32>));
+        }
+        found
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return Vec::new();
+        };
+        let mut found: Vec<libc::pid_t> = vec![0; 1024];
+        let size = std::mem::size_of_val(found.as_slice()) as libc::c_int;
+        // SAFETY: the system writes no more process IDs than the buffer holds.
+        let count = unsafe { libc::proc_listchildpids(pid, found.as_mut_ptr().cast(), size) };
+        found.truncate(count.try_into().unwrap_or(0));
+        found
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_writers;
-
-#[cfg(feature = "local-reply")]
-mod child_writers;
-#[cfg(feature = "local-reply")]
-pub(crate) use child_writers::owned_child_writers;
 
 /// The target this build runs on, as `arch-os-env` (for example
 /// `x86_64-linux-gnu`): what a measurement that depends on the compiled code, such as
@@ -599,24 +691,21 @@ pub fn target() -> &'static str {
     TARGET.get_or_init(|| format!("{}-{}-{env}", std::env::consts::ARCH, std::env::consts::OS))
 }
 
-/// The CPU time the calling thread has used. `None` where the platform does not report
-/// it, or the clock cannot be read.
-pub fn thread_cpu_time() -> Option<Duration> {
-    #[cfg(unix)]
+/// Asks the system to run this thread before background work. A Mac that builds and tests in
+/// other windows otherwise answers a key press tens of milliseconds late. Linux already shares
+/// the processor fairly between terminal sessions, so nothing is asked there.
+pub fn raise_priority() -> bool {
+    #[cfg(target_os = "macos")]
     {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a valid, writable timespec for the duration of the call.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-        let secs = u64::try_from(now.tv_sec).ok()?;
-        let nanos = u32::try_from(now.tv_nsec).ok()?;
-        (rc == 0).then(|| Duration::new(secs, nanos))
+        // SAFETY: the call takes two plain values and changes only the calling thread.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+                == 0
+        }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "macos"))]
     {
-        None
+        false
     }
 }
 
@@ -629,207 +718,142 @@ fn resident_bytes(status: &str) -> Option<u64> {
     (words.next()? == "kB").then(|| kib.checked_mul(1024))?
 }
 
-/// What one look at a watched helper found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sample {
-    /// It has exited, whether or not its parent has collected it yet.
-    Ended,
-    /// It is running and holds this many bytes.
-    Bytes(u64),
-    /// It may be running, but its memory could not be read.
-    Unknown,
-}
-
-/// Looks at the helper `pid` for the watchdog.
-fn sample(pid: u32) -> Sample {
-    #[cfg(target_os = "linux")]
-    {
-        linux_read(std::fs::read_to_string(format!("/proc/{pid}/status")))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // An exited macOS process that is not yet collected reads as zero bytes.
-        footprint_bytes(pid).map_or(Sample::Unknown, Sample::Bytes)
-    }
-}
-
-/// The result of reading a Linux `/proc/<pid>/status` file, as a sample. A file that
-/// cannot be read, missing included, proves nothing: where `/proc` is not mounted or not
-/// visible a running helper has none. It is `Unknown`, and the watchdog asks whether the
-/// process exists before it counts that as a breach.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn linux_read(status: io::Result<String>) -> Sample {
-    status.map_or(Sample::Unknown, |status| linux_sample(&status))
-}
-
-/// A Linux `/proc/<pid>/status` file read as a sample: a zombie (`Z`) or a dead (`X`)
-/// process has ended, and has no resident set line.
-///
-/// This relies on a confined helper having one thread: the seccomp list denies `clone`
-/// and `clone3`. A thread-group leader that exits while its other threads run also reads
-/// `Z` and has no resident set line, although the process is alive. If a profile ever
-/// allows threads, this rule must change (for example, to look at `/proc/<pid>/task`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn linux_sample(status: &str) -> Sample {
-    let state = status
-        .lines()
-        .find_map(|l| l.strip_prefix("State:"))
-        .and_then(|rest| rest.split_whitespace().next());
-    if matches!(state, Some("Z" | "X")) {
-        return Sample::Ended;
-    }
-    resident_bytes(status).map_or(Sample::Unknown, Sample::Bytes)
-}
-
-/// The most memory and wall time a watched helper may use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub memory_bytes: u64,
-    pub wall: Duration,
-}
-
-/// Why the watchdog ended a helper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Breach {
-    /// It held this many bytes, more than its limit.
-    Memory(u64),
-    /// It ran past its wall time.
-    Time,
-    /// It was running but its memory could not be read, so its limit could not be held.
-    Unmeasured,
-}
-
-impl Limits {
-    /// The limit a helper that has run for `elapsed` and holds `footprint` bytes has
-    /// passed, if any. An unknown footprint counts as passed: a limit that cannot be
-    /// checked is not held.
-    pub fn check(&self, footprint: Option<u64>, elapsed: Duration) -> Option<Breach> {
-        if elapsed > self.wall {
-            return Some(Breach::Time);
-        }
-        match footprint {
-            None => Some(Breach::Unmeasured),
-            Some(bytes) if bytes > self.memory_bytes => Some(Breach::Memory(bytes)),
-            Some(_) => None,
-        }
-    }
-}
-
-/// Samples a helper's memory and wall time on a thread of its own, and ends the helper's
-/// whole process group the first time it passes a limit. Memory is measured on the group's
-/// leader only (a confined helper cannot fork). A helper that has exited, collected or
-/// not, has ended: the watch stops without a kill. It is taken as ended only on evidence
-/// (`kill(pid, 0)` finds no such process, or Linux reports it a zombie; see
-/// `linux_sample` for the one-thread assumption that rests on); a helper that exists but
-/// cannot be measured counts as past its limit. The operating system's own resource
-/// limits are not relied on: macOS does not enforce one on memory.
-///
-/// The watch knows the helper only by its pid, so it must end before the helper is
-/// collected: once `wait` has collected it, its pid (and group id) may name another
-/// process. The watchdog borrows the helper's [`Child`](std::process::Child) for as long
-/// as it runs, so `wait` cannot be called until [`Watchdog::stop`] or a drop, which also
-/// stops the watch and joins its thread.
-pub struct Watchdog<'a> {
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    thread: Option<JoinHandle<Option<Breach>>>,
-    _helper: std::marker::PhantomData<&'a std::process::Child>,
-}
-
-impl<'a> Watchdog<'a> {
-    /// Starts watching `helper`, started with [`own_group`] so its pid names its group,
-    /// from now, sampling every `interval`.
-    pub fn start(
-        helper: &'a std::process::Child,
-        limits: Limits,
-        interval: Duration,
-    ) -> io::Result<Self> {
-        Self::watch_group(helper.id(), limits, interval)
-    }
-
-    fn watch_group(group: u32, limits: Limits, interval: Duration) -> io::Result<Self> {
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let signal = Arc::clone(&stop);
-        let started = Instant::now();
-        let thread = std::thread::Builder::new()
-            .name("vapor-os-watchdog".into())
-            .spawn(move || {
-                watch(
-                    &limits,
-                    || stopped_within(&signal, interval),
-                    || is_alive(group),
-                    || sample(group),
-                    || started.elapsed(),
-                    || {
-                        let _ = kill_group(group);
-                    },
-                )
-            })?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-            _helper: std::marker::PhantomData,
-        })
-    }
-
-    /// Stops watching. Returns the limit the helper passed when the watchdog ended it.
-    pub fn stop(mut self) -> Option<Breach> {
-        self.finish()
-    }
-
-    fn finish(&mut self) -> Option<Breach> {
-        let (flag, wake) = &*self.stop;
-        *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        wake.notify_all();
-        self.thread.take()?.join().ok().flatten()
-    }
-}
-
-impl Drop for Watchdog<'_> {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
-
-/// Waits up to `interval` for a stop request; `true` when one came.
-fn stopped_within(stop: &(Mutex<bool>, Condvar), interval: Duration) -> bool {
-    let (flag, wake) = stop;
-    let guard = flag.lock().unwrap_or_else(|e| e.into_inner());
-    let (guard, _) = wake
-        .wait_timeout_while(guard, interval, |stopped| !*stopped)
-        .unwrap_or_else(|e| e.into_inner());
-    *guard
-}
-
-/// The watchdog's loop, with the clock, the process, and the kill passed in.
-fn watch(
-    limits: &Limits,
-    mut stopped: impl FnMut() -> bool,
-    mut alive: impl FnMut() -> Option<bool>,
-    mut sample: impl FnMut() -> Sample,
-    mut elapsed: impl FnMut() -> Duration,
-    kill: impl FnOnce(),
-) -> Option<Breach> {
-    loop {
-        if stopped() || alive() == Some(false) {
-            return None;
-        }
-        let footprint = match sample() {
-            Sample::Ended => return None,
-            Sample::Bytes(bytes) => Some(bytes),
-            // A helper that ended between the two questions passed nothing.
-            Sample::Unknown if alive() == Some(false) => return None,
-            Sample::Unknown => None,
-        };
-        if let Some(breach) = limits.check(footprint, elapsed()) {
-            kill();
-            return Some(breach);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_mac_runs_a_thread_before_others() {
+        // On a thread of its own, so that the other tests keep theirs.
+        let raised = std::thread::spawn(raise_priority).join().unwrap();
+        assert_eq!(raised, cfg!(target_os = "macos"));
+    }
+
+    // The test starts itself as a shell does it for a person, as a script does, and as a terminal.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_command_from_a_prompt_has_a_group_and_no_session() {
+        use std::os::unix::process::CommandExt;
+        const ASKED: &str = "VAPOR_OS_TEST_TYPED";
+        if std::env::var_os(ASKED).is_some() {
+            println!("typed: {}", typed_at_a_prompt());
+            return;
+        }
+        let ask = |start: &dyn Fn(&mut Command)| {
+            let mut test = Command::new(std::env::current_exe().unwrap());
+            let name = "process::tests::only_a_command_from_a_prompt_has_a_group_and_no_session";
+            test.args(["--exact", name, "--nocapture"]).env(ASKED, "1");
+            start(&mut test);
+            let said = String::from_utf8(test.output().unwrap().stdout).unwrap();
+            let typed = said.contains("typed: true");
+            assert!(typed || said.contains("typed: false"), "{said}");
+            typed
+        };
+        assert!(ask(&|test| {
+            own_group(test);
+        }));
+        assert!(!ask(&|_| {}));
+        let session = || match unsafe { libc::setsid() } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        // SAFETY: the new process only makes one system call before it becomes the test.
+        assert!(!ask(&|test| unsafe {
+            test.pre_exec(session);
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_ends_a_program_and_its_group_but_never_ours() {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        let hung_up = |mut program: std::process::Child| {
+            hang_up(program.id()).unwrap();
+            program.wait().unwrap().signal() == Some(libc::SIGHUP)
+        };
+        // This one shares the group of the test.
+        assert!(hung_up(Command::new("sleep").arg("60").spawn().unwrap()));
+
+        let mut shell = Command::new("sh");
+        shell.args(["-c", "sleep 60 & echo; wait"]);
+        shell.stdout(std::process::Stdio::piped());
+        let mut shell = own_group(&mut shell).spawn().unwrap();
+        let mut out = shell.stdout.take().unwrap();
+        out.read_exact(&mut [0]).unwrap();
+        assert!(hung_up(shell));
+        // The other program in the group has the pipe open until it ends.
+        assert_eq!(out.read(&mut [0]).unwrap(), 0);
+        for pid in [0, 1, u32::MAX] {
+            assert!(hang_up(pid).is_err());
+        }
+    }
+
+    /// A Codex session can run a server, a browser, a build, and `codex exec`. Its launcher can
+    /// be the program that Vapor started.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_client_is_the_first_program_that_writes_in_its_logins_folder() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let script = r#"/bin/sh -c '
+            exec 5<&0; i=0
+            while [ $i -lt 70 ]; do cat <&5 >/dev/null & i=$((i+1)); done
+            exec 3>>own
+            /bin/sh -c "exec 3>&- 4>>other; printf .; read -r line"; :'; :"#;
+        let piped = std::process::Stdio::piped;
+        let mut launcher = Command::new("/bin/sh")
+            .current_dir(&folder)
+            .args(["-c", script])
+            .stdin(piped())
+            .stdout(piped())
+            .spawn()
+            .unwrap();
+        let mut ready = launcher.stdout.take().unwrap();
+        ready.read_exact(&mut [0]).unwrap();
+        let later = || Instant::now() + Duration::from_secs(5);
+        let files = client_writer_scan(launcher.id(), &folder, later()).into_files();
+        let files = files.expect("the client answers");
+        assert!(files.contains(&folder.join("own")), "{files:?}");
+        assert!(!files.contains(&folder.join("other")), "{files:?}");
+        // The whole tree is too large for a look at each program.
+        assert_eq!(tree_writer_scan(launcher.id(), later()).into_files(), None);
+        // Every program ends with its input.
+        drop(launcher.stdin.take());
+        launcher.wait().unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_program_has_children_while_one_of_them_runs() {
+        let piped = std::process::Stdio::piped();
+        let mut child = Command::new("cat").stdin(piped).spawn().unwrap();
+        assert!(has_children(std::process::id()));
+        assert!(!has_children(child.id()));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(!has_children(u32::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_reads_around_the_hidden_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("a \"hidden\" folder");
+        let (open, secret) = (dir.path().join("open"), hidden.join("secret"));
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(&open, "open").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        let read = |folder: &std::path::Path, file: &std::path::Path| {
+            let mut command = without_folder("cat", folder);
+            command.arg(file).output().unwrap().stdout
+        };
+        assert_eq!(read(&hidden, &open), b"open");
+        let shown = !cfg!(target_os = "macos");
+        assert_eq!(read(&hidden, &secret) == b"secret", shown);
+        assert_eq!(read(&dir.path().join("missing"), &secret), b"secret");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -865,14 +889,6 @@ mod tests {
             program_version(&program.parent().unwrap().metadata().unwrap()),
             None
         );
-    }
-
-    #[test]
-    fn the_thread_cpu_clock_reads_and_never_goes_back() {
-        let first = thread_cpu_time();
-        let second = thread_cpu_time();
-        assert_eq!(first.is_some(), cfg!(unix));
-        assert!(second >= first);
     }
 
     #[test]
@@ -958,206 +974,6 @@ mod tests {
         assert_eq!(resident_bytes("VmRSS:\t12 MB\n"), None);
     }
 
-    #[test]
-    fn limits_end_a_helper_past_time_or_memory_or_when_memory_is_unknown() {
-        let limits = Limits {
-            memory_bytes: 100,
-            wall: Duration::from_secs(10),
-        };
-        let second = Duration::from_secs(1);
-        assert_eq!(limits.check(Some(100), second), None);
-        assert_eq!(limits.check(Some(101), second), Some(Breach::Memory(101)));
-        assert_eq!(limits.check(None, second), Some(Breach::Unmeasured));
-        assert_eq!(
-            limits.check(Some(1), Duration::from_secs(11)),
-            Some(Breach::Time)
-        );
-        assert_eq!(limits.check(Some(1), Duration::from_secs(10)), None);
-    }
-
-    #[test]
-    fn the_watchdog_kills_once_at_the_first_breach_and_never_after_a_stop() {
-        let limits = Limits {
-            memory_bytes: 100,
-            wall: Duration::from_secs(10),
-        };
-        // Memory grows each sample; the third is past the limit.
-        let mut samples = [10, 50, 150, 10].into_iter();
-        let mut kills = 0;
-        let breach = watch(
-            &limits,
-            || false,
-            || Some(true),
-            || samples.next().map_or(Sample::Unknown, Sample::Bytes),
-            || Duration::from_secs(1),
-            || kills += 1,
-        );
-        assert_eq!(breach, Some(Breach::Memory(150)));
-        assert_eq!(kills, 1);
-
-        // Time runs out on the second sample.
-        let mut clock = [1, 11].into_iter().map(Duration::from_secs);
-        let mut killed = false;
-        let breach = watch(
-            &limits,
-            || false,
-            || Some(true),
-            || Sample::Bytes(1),
-            || clock.next().unwrap(),
-            || killed = true,
-        );
-        assert_eq!((breach, killed), (Some(Breach::Time), true));
-
-        // A stop, or a helper that ended, ends the watch without a kill.
-        let mut killed = false;
-        assert_eq!(
-            watch(
-                &limits,
-                || true,
-                || Some(true),
-                || Sample::Bytes(1000),
-                || Duration::ZERO,
-                || killed = true
-            ),
-            None
-        );
-        let mut alive = [Some(true), Some(false)].into_iter();
-        assert_eq!(
-            watch(
-                &limits,
-                || false,
-                || alive.next().unwrap(),
-                || Sample::Unknown,
-                || Duration::ZERO,
-                || killed = true
-            ),
-            None
-        );
-        assert!(!killed);
-    }
-
-    #[test]
-    fn linux_zombies_have_ended_and_running_processes_have_a_size() {
-        let zombie = "Name:\tx\nState:\tZ (zombie)\nThreads:\t1\n";
-        assert_eq!(linux_sample(zombie), Sample::Ended);
-        assert_eq!(linux_sample("State:\tX (dead)\n"), Sample::Ended);
-        let running = "State:\tR (running)\nVmRSS:\t  8 kB\n";
-        assert_eq!(linux_sample(running), Sample::Bytes(8192));
-        assert_eq!(linux_sample("State:\tS (sleeping)\n"), Sample::Unknown);
-    }
-
-    /// Linux sampling without a real `/proc`: the reader's result is injected. Ended only
-    /// on positive evidence; an unreadable status while the process exists is a breach.
-    #[test]
-    fn a_linux_helper_is_ended_only_when_gone_or_a_zombie_and_unreadable_is_a_breach() {
-        let limits = Limits {
-            memory_bytes: 1 << 30,
-            wall: Duration::from_secs(3600),
-        };
-        let missing = || Err(io::Error::from(io::ErrorKind::NotFound));
-        let run = |alive: [Option<bool>; 2], read: &dyn Fn() -> io::Result<String>| {
-            let mut alive = alive.into_iter();
-            let mut killed = false;
-            let breach = watch(
-                &limits,
-                || false,
-                || alive.next().unwrap(),
-                || linux_read(read()),
-                || Duration::ZERO,
-                || killed = true,
-            );
-            (breach, killed)
-        };
-        // Gone: kill(pid, 0) says no such process once the status cannot be read.
-        assert_eq!(run([Some(true), Some(false)], &missing), (None, false));
-        // A zombie: its state says so, and it is not killed.
-        let zombie = || Ok("Name:\tx\nState:\tZ (zombie)\n".to_string());
-        assert_eq!(run([Some(true), Some(true)], &zombie), (None, false));
-        // Missing or hidden /proc while the process exists: unmeasurable, so a breach.
-        assert_eq!(
-            run([Some(true), Some(true)], &missing),
-            (Some(Breach::Unmeasured), true)
-        );
-        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        assert_eq!(
-            run([Some(true), Some(true)], &denied),
-            (Some(Breach::Unmeasured), true)
-        );
-        // Unknown liveness is not proof of an end either.
-        assert_eq!(
-            run([Some(true), None], &missing),
-            (Some(Breach::Unmeasured), true)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_exited_unreaped_helper_has_ended_and_is_not_killed() {
-        let mut command = Command::new("/usr/bin/true");
-        let mut child = own_group(&mut command).spawn().unwrap();
-        let pid = child.id();
-        // Wait for it to exit without collecting it, so it stays a zombie.
-        // SAFETY: siginfo_t is plain data; waitid writes it for this one child.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        assert_eq!(waited, 0, "{}", io::Error::last_os_error());
-        assert_eq!(is_alive(pid), Some(true), "a zombie still answers kill(0)");
-        #[cfg(target_os = "linux")]
-        {
-            // The shape that once read as unmeasured: state Z and no resident set line.
-            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-            assert!(
-                status.lines().any(|l| l.starts_with("State:\tZ")),
-                "{status}"
-            );
-            assert_eq!(footprint_bytes(pid), None);
-            assert_eq!(sample(pid), Sample::Ended);
-        }
-        let limits = Limits {
-            memory_bytes: 1,
-            wall: Duration::from_secs(3600),
-        };
-        let mut looks = 0;
-        let mut killed = false;
-        let breach = watch(
-            &limits,
-            || {
-                looks += 1;
-                looks > 2
-            },
-            || is_alive(pid),
-            || sample(pid),
-            || Duration::ZERO,
-            || killed = true,
-        );
-        assert_eq!((breach, killed), (None, false));
-        // The watchdog itself on the same helper: it holds the child until stopped, and
-        // only then can the helper be collected.
-        let watchdog = Watchdog::start(&child, limits, Duration::from_secs(3600)).unwrap();
-        assert_eq!(watchdog.stop(), None);
-        child.wait().unwrap();
-    }
-
-    #[test]
-    fn a_stopped_watchdog_returns_at_once() {
-        // A pid no process has, limits nothing passes, and a stop before the first
-        // sample: no wait and no kill.
-        let limits = Limits {
-            memory_bytes: u64::MAX,
-            wall: Duration::from_secs(3600),
-        };
-        let watchdog =
-            Watchdog::watch_group(i32::MAX as u32, limits, Duration::from_secs(3600)).unwrap();
-        assert_eq!(watchdog.stop(), None);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_partial_process_tree_is_never_a_unique_writer() {
@@ -1216,13 +1032,13 @@ mod tests {
     }
 
     #[test]
-    fn tree_writable_files_finds_files_held_open_for_writing() {
+    fn files_held_open_for_writing_are_found() {
         assert_eq!(writable_files(0), Some(Vec::new()));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let pid = std::process::id();
             assert_eq!(
-                (tree_writable_files(pid), writable_files(pid)),
+                (writable_paths(pid, true), writable_files(pid)),
                 (None, None)
             );
         }
@@ -1259,7 +1075,7 @@ mod tests {
                 .unwrap()
                 .read_exact(&mut [0])
                 .unwrap();
-            let listed = tree_writable_files(writer.id());
+            let listed = writable_paths(writer.id(), true);
             let direct = writable_files(writer.id());
             let status = writer.wait().unwrap();
             let _ = std::fs::remove_file(&path);

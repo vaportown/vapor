@@ -19,7 +19,6 @@
 //! The primer is the same text in every build's sessions, so fuel metering can
 //! recognize its arguments exactly and set them aside ([`launch_options`]).
 //!
-//! spec[impl session.primer.given]
 use std::path::{Path, PathBuf};
 use vapor_core::SpawnSpec;
 use vapor_proto::ProviderKind;
@@ -53,13 +52,7 @@ pub fn codex_setting() -> String {
 /// Add the primer to a session's launch. `home` locates Codex's default config and the
 /// folder that holds Antigravity's copy of the primer.
 pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> Applied {
-    let expected = match kind {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    };
-    // A managed launcher or a wrapper script may not take the client's flags.
-    if Path::new(&spec.program).file_name() != Some(std::ffi::OsStr::new(expected)) {
+    if !runs_client(kind, &spec.program) {
         return Applied::Skipped("the launch does not run the client directly");
     }
     let end = options_end(&spec.argv);
@@ -93,21 +86,16 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
             Applied::Added
         }
         ProviderKind::Codex => {
-            if codex_sets_instructions(&spec.argv[..end]) {
+            if codex_override(&spec.argv, assigns_instructions) {
                 return Applied::Skipped("developer_instructions is set on the command line");
             }
-            let codex_home = spec
+            let login = spec
                 .env
                 .iter()
                 .rev()
                 .find(|(k, _)| k == "CODEX_HOME")
-                .map(|(_, v)| PathBuf::from(v))
-                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .or_else(|| home.map(|h| h.join(".codex")));
-            let mut configs: Vec<PathBuf> = codex_home.into_iter().collect();
-            configs.extend(project_codex_folders(Path::new(&spec.cwd)));
-            configs.push(PathBuf::from("/etc/codex"));
-            for folder in configs {
+                .map(|(_, v)| v.as_str());
+            for folder in codex_config_folders(login, home, &spec.cwd) {
                 match std::fs::read_to_string(folder.join("config.toml")) {
                     Ok(text) if config_sets_instructions(&text) => {
                         return Applied::Skipped("developer_instructions is set in config.toml");
@@ -135,37 +123,57 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
     }
 }
 
-/// The options of a launch before any `--`, without the primer's own arguments, so
-/// checks of the launch's shape see what the owner and Vapor's routing chose.
+/// Whether a launch runs the client itself. A managed launcher or a wrapper script may not take
+/// the client's flags.
+pub(crate) fn runs_client(kind: ProviderKind, program: &str) -> bool {
+    let expected = match kind {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "agy",
+    };
+    Path::new(program).file_name() == Some(std::ffi::OsStr::new(expected))
+}
+
+/// Options before `--`, excluding the primer, what a login shares, and the Codex flags that
+/// suppress update and model questions. These flags do not affect metering.
 pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let options = &argv[..options_end(argv)];
-    let pair: Option<(&str, String)> = match kind {
-        ProviderKind::Claude => Some((CLAUDE_FLAG, PRIMER.to_owned())),
-        ProviderKind::Codex => Some(("-c", codex_setting())),
-        ProviderKind::Antigravity => None,
+    let [flag, no_question] = crate::codex::NO_UPDATE_QUESTION;
+    let own = match kind {
+        ProviderKind::Claude => vec![(CLAUDE_FLAG, PRIMER.to_owned())],
+        ProviderKind::Codex => vec![
+            (flag, codex_setting()),
+            (flag, no_question.to_owned()),
+            (flag, crate::codex::NO_MODEL_NUDGE[1].to_owned()),
+        ],
+        ProviderKind::Antigravity => Vec::new(),
     };
     let mut out = Vec::with_capacity(options.len());
     let mut i = 0;
-    while i < options.len() {
-        if let Some((flag, value)) = &pair
-            && options[i] == *flag
-            && options.get(i + 1).is_some_and(|v| v == value)
-        {
-            i += 2;
-            continue;
+    while let Some(option) = options.get(i) {
+        let value = options.get(i + 1);
+        let is_own = own.iter().any(|(f, v)| option == f && value == Some(v))
+            || kind == ProviderKind::Codex
+                && option == flag
+                && value.is_some_and(|v| v.starts_with(crate::codex::DECLINED_MODELS));
+        let words = match is_own {
+            true => 2,
+            false => crate::sharing::added_words(kind, &options[i..]),
+        };
+        if words == 0 {
+            out.push(option.as_str());
         }
-        out.push(options[i].as_str());
-        i += 1;
+        i += words.max(1);
     }
     out
 }
 
-fn options_end(argv: &[String]) -> usize {
+pub(crate) fn options_end(argv: &[String]) -> usize {
     argv.iter().position(|a| a == "--").unwrap_or(argv.len())
 }
 
-fn codex_sets_instructions(options: &[String]) -> bool {
-    let mut iter = options.iter();
+pub(crate) fn codex_override(options: &[String], assigns: fn(&str) -> bool) -> bool {
+    let mut iter = options[..options_end(options)].iter();
     while let Some(arg) = iter.next() {
         let value = match arg.as_str() {
             "-c" | "--config" => iter.next().map(String::as_str),
@@ -173,7 +181,7 @@ fn codex_sets_instructions(options: &[String]) -> bool {
                 .strip_prefix("--config=")
                 .or_else(|| other.strip_prefix("-c")),
         };
-        if value.is_some_and(assigns_instructions) {
+        if value.is_some_and(assigns) {
             return true;
         }
     }
@@ -194,6 +202,21 @@ fn assigns_instructions(line: &str) -> bool {
             .trim_start()
             .starts_with('=')
     })
+}
+
+pub(crate) fn codex_config_folders(
+    login: Option<&str>,
+    home: Option<&Path>,
+    cwd: &str,
+) -> Vec<PathBuf> {
+    let folder = login
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| home.map(|h| h.join(".codex")));
+    let mut configs: Vec<_> = folder.into_iter().collect();
+    configs.extend(project_codex_folders(Path::new(cwd)));
+    configs.push(PathBuf::from("/etc/codex"));
+    configs
 }
 
 /// The `.codex` folders Codex reads project settings from: the launch folder and each

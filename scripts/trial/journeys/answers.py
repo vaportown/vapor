@@ -1,0 +1,244 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""What needs the person: permission requests and questions, answered on Vapor's screen."""
+from home import Miss, comes, until
+from journeys import journey
+
+CLEAN = {"Clean the build": [["run", "rm -rf build", "Start from nothing"], ["work", 1], ["say", "The build is clean."]]}
+MODELS = {"claude": "opus", "codex": "astra", "agy": "neon"}
+
+
+def answers(home):
+    """Every answer that reached a client, however it came: (client, its choice)."""
+    return [(r["client"], r["choice"]) for r in home.calls("answered")] + [(r["client"], "hook") for r in home.calls("hook") if r["allow"]]
+
+
+@journey("queue.first", "queue.answer-once", "approvals.off", limit=150, classic=True)
+def allow_once(home):
+    """Each client asks for the same command, and the person allows it once on the screen."""
+    for client in MODELS:
+        home.login(client)
+    home.approvals("off")
+    home.begin()
+    home.plan(**CLEAN)
+    me = home.screen()
+    me.sees("Describe the work")
+    for client, model in MODELS.items():
+        home.start_session("Clean the build", model)
+        me.sees("rm -rf build", "Allow once", "Reject")
+        me.picture(client)
+        me.tap("Allow once")
+        me.misses("Allow once")
+        until(lambda: any(r["client"] == client and r["step"] == "say" for r in home.calls("step")), f"{client} doesn't go on", 20)
+        got = [choice for who, choice in answers(home) if who == client]
+        if len(got) != 1 or not (got[0] == "hook" or got[0].startswith("Yes")):
+            raise Miss(f"{client} got {got}")
+
+
+@journey("queue.next", "queue.person-answers", limit=150, classic=True)
+def reject(home):
+    """Two sessions ask. The first request is rejected with the keyboard, and the next one takes its place."""
+    for client in ("claude", "codex"):
+        home.login(client)
+    home.approvals("off")
+    home.begin()
+    home.plan(**CLEAN, **{"Publish the notes": [["run", "git push origin notes", "Share them"], ["say", "Published."]]})
+    me = home.screen()
+    me.sees("Describe the work")
+    me.type("Rename the")
+    home.start_session("Clean the build", "opus")
+    me.sees("rm -rf build")
+    home.start_session("Publish the notes", "astra")
+    me.sees("git push origin notes")
+    me.type(" settings page")
+    me.sees("Rename the settings page")
+    me.picture("two-need-you")
+    if answers(home):
+        raise Miss(f"typing in the prompt answered a request: {answers(home)}")
+    me.tap("Reject")
+    me.sees("git push origin notes", "Rename the settings page")
+    me.misses("rm -rf build")
+    me.tap("Reject")
+    me.misses("Reject")
+    me.picture("both-rejected")
+    until(lambda: len(answers(home)) == 2, lambda: f"the clients got {answers(home)}")
+    if any(choice == "hook" or choice.startswith("Yes") for _, choice in answers(home)):
+        raise Miss(f"a rejected request was allowed: {answers(home)}")
+
+
+@journey("queue.changed", "queue.answer-once", limit=120)
+def changed(home):
+    """The request changes in its pane at the moment in which the person answers the old one."""
+    home.login("codex")
+    home.approvals("off")
+    home.begin()
+    home.plan(**CLEAN)
+    me = home.screen()
+    home.start_session("Clean the build", "astra")
+    me.sees("rm -rf build", "Allow once")
+    where = me.place("Allow once")
+    me.act("taps while the request changes")
+    home.tell("Clean the build", "menu", command="rm -rf /srv/data")
+    home.app.click(*where)
+    me.sees("rm -rf /srv/data")
+    me.picture("changed")
+    if answers(home):
+        raise Miss(f"the answer to the old request went to the new one: {answers(home)}")
+    me.tap("Reject")
+    until(lambda: len(answers(home)) == 1, "the new request can't be answered")
+
+
+@journey("queue.answer-once", limit=150)
+def two_screens(home):
+    """Two screens show the same question. One answers it while the other one has half an answer in its field."""
+    home.login("codex")
+    home.approvals("off")
+    home.begin()
+    home.plan(**{"Name the page": [["ask", "What should the settings page be called?"], ["say", "It has a name."]]})
+    me, other = home.screen(), home.screen("other")
+    home.start_session("Name the page", "astra")
+    me.sees("What should the settings page be called?")
+    other.sees("What should the settings page be called?")
+    me.tap("Write an answer")
+    me.type("Preferences, bec")
+    other.tap("Write an answer")
+    other.type("Settings")
+    other.key("enter")
+    other.misses("What should the settings page be called?", cols=54)
+    me.sees("It no longer waits for an answer. Esc closes this.", "Preferences, bec")
+    me.type("ause it is clearer")
+    me.picture("answered-elsewhere")
+    me.key("enter")
+    me.key("esc")
+    me.misses("It no longer waits for an answer.")
+    said = [r["text"] for r in home.calls("program ended")]
+    if len(said) != 1 or "Settings" not in said[0] or "Preferences" in said[0]:
+        raise Miss(f"the session got {said}")
+    if len(home.calls("prompt")) != 1:
+        raise Miss("the rest of the answer started a session")
+
+
+@journey("queue.show-all", limit=120, classic=True)
+def long_command(home):
+    """A command that doesn't fit counts only after all of it was on the screen."""
+    home.login("claude")
+    home.approvals("off")
+    home.begin()
+    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 9))
+    home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
+    me = home.screen()
+    me.size(80, 30)  # From 92 columns on, the preview shows all of it at once.
+    home.start_session("Clean the parts", "opus")
+    me.sees("Show all")
+    me.picture("cut")
+    if "Allow once" in me.text():
+        raise Miss("it offers Allow once before the whole command was on the screen")
+    me.tap("Show all")
+    me.sees("rm -f build/part-08.o")
+    me.picture("whole")
+    me.tap("Allow once")
+    until(lambda: len(answers(home)) == 1, "the answer didn't arrive")
+
+
+PARTS = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
+
+
+@journey("queue.show-all", "queue.answer-once", limit=150)
+def longer_than_its_pane(home):
+    """A command that is longer than its pane. The person reads all of it on Vapor's screen, and one answer reaches the client."""
+    home.login("claude")
+    home.approvals("off")
+    home.begin()
+    home.plan(**{"Clean the parts": [["run", PARTS, "Remove every part"], ["say", "The parts are gone."]]})
+    me = home.screen()
+    home.start_session("Clean the parts", "opus")
+    me.sees("Show all")
+    me.picture("cut")
+    home.check("Allow once" not in me.text(), "it offers Allow once before the whole command was on the screen")
+    me.tap("Show all")
+    me.sees("rm -f build/part-01.o")
+    for _ in range(12):
+        if "Allow once" in me.text():
+            break
+        me.key("down")
+    me.sees("rm -f build/part-80.o", "Allow once")
+    me.picture("whole")
+    me.tap("Allow once")
+    until(lambda: any(r["step"] == "say" for r in home.calls("step")), "the client doesn't go on", 20)
+    home.check(len(answers(home)) == 1, f"the client got {answers(home)}")
+
+
+@journey("queue.unsure", limit=90)
+def cut_off(home):
+    """Commands that are longer than the pane, on screens that Vapor can't make larger: Claude Code's classic one, and Codex without a
+    screen of its own. Nobody can answer them before they were on a screen, only open them."""
+    home.set("title", "Plans for the week")
+    home.login("claude")
+    home.login("codex")
+    home.begin()
+    home.plan(**{"Clean the parts": [["run", PARTS, "Remove every part"], ["say", "The parts are gone."]]})
+    me = home.screen()
+    home.start_session("Clean the parts", "opus")
+    home.start_session("Clean the parts again", "sol")
+    until(lambda: [c["state"] for c in home.clients()] == ["menu"] * 2, "the clients don't ask")
+    until(lambda: "NEEDS YOU · 2" in me.text(), "nobody hears that a session waits whose request is longer than its pane")
+    me.picture("items")
+    home.check("Allow once" not in me.text(), "it offers Allow once for a command that nobody can read")
+    me.tap("Open")
+    home.front("part-80.o")
+
+
+def tests_judged(home, *clients):
+    for client in clients:
+        home.login(client)
+    home.begin()
+    home.set("judge", [{"when": "make check", "decision": "approve", "rationale": "It runs the tests of this folder."}])
+    # A model thinks before it asks. Vapor needs that moment to learn whether a judge may answer in a new session.
+    home.plan(**{"Run the tests": [["work", 2], ["run", "make check", "See whether they pass"], ["say", "All of them pass."]],
+                 "Read the keys": [["run", "cat ~/.aws/credentials", "See which account it is"], ["say", "It is the account for tests."]]})
+    me = home.screen()
+    for client in clients:
+        home.start_session(f"Run the tests with {client}", MODELS[client])
+        until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
+    # The preview says "Ran make check", which is right.
+    home.check("Allow once" not in me.text(), "it asks the person about the tests")
+    me.sees(f"{len(clients)} done")
+    me.picture("tests-allowed")
+    for client in clients:
+        home.start_session(f"Read the keys with {client}", MODELS[client])
+        me.sees("cat ~/.aws/credentials", "Allow once", "Reject", within=30)
+        me.picture(f"secrets-{client}")
+        me.tap("Reject")
+        me.misses("cat ~/.aws/credentials", cols=54)
+    home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
+    # The screen lets go of a request at once. In Antigravity four keys follow, one after the other.
+    until(lambda: sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), lambda: f"the clients got {answers(home)}", 10)
+
+
+@journey("approvals.judge", "approvals.person", limit=150, classic=True)
+def judged(home):
+    """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
+    tests_judged(home, "claude", "codex")
+
+
+@journey("approvals.judge", "approvals.person", limit=150)
+def judged_antigravity(home):
+    """The same in Antigravity. Its menu comes whatever a hook says, so Vapor reads it and presses the key."""
+    tests_judged(home, "agy")
+
+
+@journey("queue.first", "queue.answer-once", limit=120)
+def choices(home):
+    """A session asks a question with three answers. One is tapped, and the session gets exactly that one."""
+    home.login("claude")
+    home.begin()
+    home.plan(**{"Name the page": [["ask", "What should the settings page be called?", ["Settings", "Preferences", "Options"]], ["say", "It has a name."]]})
+    me = home.screen()
+    home.start_session("Name the page", "opus")
+    me.sees("What should the settings page be called?", "Settings", "Preferences", "Options", "Other…", "Later")
+    me.picture("choices")
+    me.tap("Preferences")
+    me.misses("What should the settings page be called?", cols=54)
+    said = until(lambda: [r["text"] for r in home.calls("program ended")], "the session got no answer")
+    home.check(len(said) == 1 and "Preferences" in said[0] and "Settings" not in said[0], f"the session got {said}")

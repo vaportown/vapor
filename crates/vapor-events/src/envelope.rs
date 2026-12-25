@@ -129,7 +129,6 @@ impl<'de> Deserialize<'de> for EventType {
 /// `kind` is lowercase ASCII letters, digits, and `-`, at most 32 bytes. `id` is
 /// one to 256 bytes with no whitespace or control characters; it may itself hold
 /// `/`, so the first `/` separates the two.
-// spec[impl event.envelope.subject]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Subject {
     kind: String,
@@ -335,7 +334,6 @@ pub struct Refs {
 }
 
 /// One recorded event, as the log stores and serves it.
-// spec[impl event.log.single]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Position in this host's log, assigned at append and strictly increasing.
@@ -414,7 +412,6 @@ mod tests {
         }
     }
 
-    // spec[verify event.envelope.subject]
     #[test]
     fn subjects_are_written_kind_slash_id() {
         let subject = Subject::parse("harness/claude:work").unwrap();

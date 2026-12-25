@@ -124,8 +124,6 @@ pub const SIGNED_OUT_PROFILE: &str =
     "The Vapor Browser profile for this harness is not signed in to Google.";
 pub const WRONG_GOOGLE_SIGN_IN: &str =
     "This Vapor Browser profile is signed in to a different Google email.";
-pub const CHALLENGE_PAGE: &str =
-    "Google asked for verification or a passkey. Complete sign-in in Vapor Browser.";
 pub const STOPPED: &str = "Vapor stopped the harness switch because the daemon is shutting down.";
 
 #[must_use]

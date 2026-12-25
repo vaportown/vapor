@@ -6,10 +6,10 @@
 //! to the person's local credential.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
@@ -24,155 +24,7 @@ fn vapor_cmd(home: &Path) -> Command {
 }
 
 #[tokio::test]
-async fn files_ls_authenticates_with_session_credential_when_token_env_is_stripped() {
-    let home = tempfile::tempdir().unwrap();
-    let local_token_path = home.path().join(".local/share/vapor/local-token");
-    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
-    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-
-    let mut command = vapor_cmd(home.path());
-    command
-        .env("VAPOR_DAEMON_URL", &url)
-        .env("VAPOR_SESSION_ID", "session-codex-fixture")
-        .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-codex.cred")
-        .args(["files", "ls"]);
-
-    let server = tokio::spawn(async move {
-        let (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut socket = BufReader::new(socket);
-        let mut request_line = String::new();
-        socket.read_line(&mut request_line).await.unwrap();
-        assert!(
-            request_line.starts_with("GET /v2/files"),
-            "unexpected request: {request_line}"
-        );
-        let mut auth = None;
-        loop {
-            let mut line = String::new();
-            let read = socket.read_line(&mut line).await.unwrap();
-            assert_ne!(read, 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("authorization")
-            {
-                auth = Some(value.trim().to_owned());
-            }
-        }
-        assert_eq!(auth.as_deref(), Some("Bearer vapor-session-codex.cred"));
-        let body = r#"{"files":[]}"#;
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(reply.as_bytes()).await.unwrap();
-    });
-
-    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
-        .await
-        .unwrap()
-        .unwrap();
-    if !output.status.success() {
-        server.abort();
-        panic!(
-            "vapor files ls failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn empty_session_credential_env_blocks_local_token_fallback_and_person_commands() {
-    let home = tempfile::tempdir().unwrap();
-    let local_token_path = home.path().join(".local/share/vapor/local-token");
-    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
-    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
-
-    // Even without VAPOR_SESSION_ID or VAPOR_SESSION_TOKEN, an empty
-    // VAPOR_SESSION_CREDENTIAL keeps the process in session context and refuses
-    // to read the local token.
-    let files = tokio::time::timeout(
-        Duration::from_secs(10),
-        vapor_cmd(home.path())
-            .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
-            .env("VAPOR_SESSION_CREDENTIAL", "")
-            .args(["files", "ls"])
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!files.status.success());
-    let stderr = String::from_utf8_lossy(&files.stderr);
-    assert!(
-        stderr.contains("This session started without access to the host."),
-        "expected the missing host access message, got: {stderr}"
-    );
-
-    // Person-only connections commands also refuse when only VAPOR_SESSION_CREDENTIAL is set.
-    let conn = tokio::time::timeout(
-        Duration::from_secs(10),
-        vapor_cmd(home.path())
-            .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
-            .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-codex.cred")
-            .args(["connections", "show", "forge"])
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!conn.status.success());
-    let conn_err = String::from_utf8_lossy(&conn.stderr);
-    assert!(
-        conn_err.contains("VAPOR_SESSION_CREDENTIAL is set"),
-        "expected session marker rejection, got: {conn_err}"
-    );
-}
-
-// spec[verify files.agents.scoped-access]
-#[tokio::test]
-async fn link_alone_cannot_grant_access_or_become_the_person() {
-    let home = tempfile::tempdir().unwrap();
-    let marker = "VAPOR_SESSION_LINK_CREDENTIAL";
-    for (args, message) in [
-        (&["files", "ls"][..], "original session"),
-        (
-            &["history", "import", "--after", "1"][..],
-            "person's local client",
-        ),
-        (
-            &["connections", "show", "forge"][..],
-            "VAPOR_SESSION_LINK_CREDENTIAL is set",
-        ),
-    ] {
-        let output = tokio::time::timeout(
-            Duration::from_secs(10),
-            vapor_cmd(home.path())
-                .env(marker, "invalid-private-marker")
-                .args(args)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!error.contains("invalid-private-marker"));
-        assert!(error.contains(message), "unexpected refusal for {args:?}");
-    }
-}
-
-#[tokio::test]
-async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_notification_writes()
- {
+async fn blank_session_credential_never_falls_back_to_local_token_on_notification_writes() {
     let home = tempfile::tempdir().unwrap();
     let local_token_path = home.path().join(".local/share/vapor/local-token");
     std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
@@ -214,16 +66,15 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_
         }
     });
 
-    for (env_name, env_value) in [
-        ("VAPOR_SESSION_CREDENTIAL", ""),
-        ("VAPOR_SESSION_CREDENTIAL", "   "),
-        ("VAPOR_SESSION_LINK_CREDENTIAL", "unavailable"),
-        ("VAPOR_SESSION_TOKEN", ""),
+    let empty = "The session credential is empty";
+    let unknown = "Vapor could not verify this session";
+    for (env_name, env_value, refusal) in [
+        ("VAPOR_SESSION_CREDENTIAL", "", empty),
+        ("VAPOR_SESSION_CREDENTIAL", "   ", empty),
+        ("VAPOR_SESSION_LINK_CREDENTIAL", "unavailable", unknown),
+        ("VAPOR_SESSION_TOKEN", "", empty),
     ] {
-        for args in [
-            &["trigger", "fire", "demo"][..],
-            &["ask", "Need confirmation"][..],
-        ] {
+        for args in [&["ask", "Need confirmation"][..]] {
             let output = tokio::time::timeout(
                 Duration::from_secs(10),
                 vapor_cmd(home.path())
@@ -240,10 +91,7 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_
                 "{args:?} unexpectedly succeeded with {env_name}={env_value:?}"
             );
             let err = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                err.contains("empty") && err.contains("local token"),
-                "expected empty session credential refusal for {args:?}, got: {err}"
-            );
+            assert!(err.contains(refusal), "{args:?} with {env_name}: {err}");
         }
     }
 
@@ -270,9 +118,10 @@ async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_star
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(json["openrouter"], "disconnected");
     assert_eq!(json["installed"], false);
-    let models = json["defaults"].as_array().unwrap();
-    assert_eq!(models.len(), 3);
-    assert!(models.iter().all(|m| m["tier"] == "light"));
+    assert_eq!(
+        json["suggested"].as_array().unwrap().len(),
+        vapor_providers::opencode::routing::REVIEWED.len()
+    );
     for args in [
         &["budget", "off"][..],
         &["usage"],
@@ -280,8 +129,6 @@ async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_star
         &["credits"],
         &["logout"],
         &["resolve"],
-        &["--auto"],
-        &["--min-terminal-score", "57"],
         &["--model", "test/model"],
         &["--local"],
     ] {
@@ -292,52 +139,15 @@ async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_star
     }
     // A dispatched session can request a handoff. A disposable HOME has
     // no personal desktop, so the CLI must return the manual command.
-    for (args, fallback) in [
-        (&["setup", "auto"][..], "vapor opencode --auto"),
-        (
-            &["setup", "auto", "--min-terminal-score", "57"][..],
-            "vapor opencode --min-terminal-score 57",
-        ),
-    ] {
-        let blocked = run(args)
-            .env("VAPOR_TASK_ID", "dispatched")
-            .output()
-            .await
-            .unwrap();
-        assert!(!blocked.status.success());
-        assert!(String::from_utf8_lossy(&blocked.stderr).contains(fallback));
-        assert!(blocked.stdout.is_empty());
-    }
+    let blocked = run(&["setup", "auto"])
+        .env("VAPOR_TASK_ID", "dispatched")
+        .output()
+        .await
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("run vapor opencode in"));
+    assert!(blocked.stdout.is_empty());
     assert!(!home.path().join(".local/share/vapor-opencode").exists());
-}
-
-#[tokio::test]
-async fn benchmark_results_are_identical_for_people_and_wrapped_agents() {
-    let home = tempfile::tempdir().unwrap();
-    let mut outputs = Vec::new();
-    for context in [None, Some("VAPOR_SESSION_ID"), Some("VAPOR_OPENCODE_CHILD")] {
-        let mut command = vapor_cmd(home.path());
-        if let Some(key) = context {
-            command.env(key, "test");
-        }
-        let result = command
-            .args(["opencode", "benchmarks", "--json"])
-            .output()
-            .await
-            .unwrap();
-        assert!(result.status.success());
-        assert!(result.stderr.is_empty());
-        outputs.push(result.stdout);
-    }
-    assert!(outputs.windows(2).all(|p| p[0] == p[1]));
-    let data: serde_json::Value = serde_json::from_slice(&outputs[0]).unwrap();
-    assert_eq!(data["version"], 1);
-    assert_eq!(data["benchmark"]["version"], "4.1.0");
-    assert_eq!(data["defaults"][0]["run"]["accuracy"], 59.7);
-    assert_eq!(data["defaults"][1]["run"]["accuracy"], 56.97);
-    assert!(data["defaults"][2]["run"].is_null());
-    assert_eq!(data["hosted_references"].as_array().unwrap().len(), 3);
-    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -349,10 +159,7 @@ async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_t
         (&["opencode", "status", "--json"], false),
         (&["opencode", "setup"], false),
         (&["opencode", "setup", "--json"], false),
-        (
-            &["opencode", "setup", "auto", "--min-terminal-score", "57"],
-            false,
-        ),
+        (&["opencode", "setup", "auto"], false),
         (&["opencode", "install"], false),
         (&["guide"], true),
         (&["opencode", "--help"], true),
@@ -369,4 +176,270 @@ async fn opencode_tools_without_a_vapor_session_can_read_help_but_never_act_as_t
             assert!(String::from_utf8_lossy(&output.stderr).contains("personal terminal"));
         }
     }
+}
+
+#[tokio::test]
+async fn the_one_screen_never_takes_the_person_token_inside_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    for marker in [
+        "VAPOR_SESSION_ID",
+        "VAPOR_SESSION_TOKEN",
+        "VAPOR_SESSION_CREDENTIAL",
+        "VAPOR_SESSION_LINK_CREDENTIAL",
+        "VAPOR_TASK_ID",
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            vapor_cmd(home.path())
+                .env("VAPOR_DAEMON_URL", &url)
+                .env(marker, "session-fixture")
+                .arg("home")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success(), "{marker}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("outside an agent session"),
+            "{marker}: {error}"
+        );
+    }
+    let asked = tokio::time::timeout(Duration::from_millis(1), listener.accept()).await;
+    assert!(
+        asked.is_err(),
+        "the screen reached the daemon from a session"
+    );
+}
+
+/// The daemon tells from the token who changes a login.
+#[tokio::test]
+async fn a_change_to_a_login_carries_the_token_of_whoever_makes_it() {
+    const SESSION: &str = "vapor-session-fixture";
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&changes);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if socket.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let Some((call, headers)) = head.split_once(" HTTP/1.1\r\n") else {
+                continue;
+            };
+            let mut status = "404 Not Found";
+            if call.contains("/v1/accounts/") {
+                let token = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Authorization: "));
+                let token = token.unwrap_or_default().to_owned();
+                seen.lock().unwrap().push((call.to_owned(), token));
+                status = "200 OK";
+            }
+            let login = r#"{"id":"claude:a","label":"a","provider":"claude","readiness":"ready","usage":null,"active_sessions":0,"active_frontier_sessions":0,"supports_images":true}"#;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{login}",
+                login.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let run = |session: bool, args: &[&str]| {
+        let mut command = vapor_cmd(home.path());
+        command
+            .env("VAPOR_DAEMON_URL", &url)
+            .arg("harness")
+            .args(args);
+        if session {
+            command
+                .env("VAPOR_SESSION_ID", "session")
+                .env("VAPOR_SESSION_CREDENTIAL", SESSION);
+        }
+        command
+    };
+    for (session, token) in [(false, "person"), (true, SESSION)] {
+        for change in ["hold", "unhold"] {
+            let output = run(session, &[change, "claude:a"]).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let sent = changes.lock().unwrap().drain(..).collect::<Vec<_>>();
+            let path = format!("POST /v1/accounts/claude:a/{change}");
+            assert_eq!(sent, [(path, format!("Bearer {token}"))]);
+        }
+    }
+    for change in ["rm", "switch", "claim-reset"] {
+        let output = run(true, &[change, "claude:a"]).output().await.unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains(&format!("vapor harness {change} claude:a")),
+            "{said}"
+        );
+        assert!(changes.lock().unwrap().is_empty());
+    }
+    server.abort();
+}
+
+/// The terminal that a script or an agent's shell began in can close while `vapor ask` waits. Then
+/// the daemon can't tell who reads, and the command shows the request that it asked with.
+#[tokio::test]
+async fn a_question_whose_terminal_closed_is_read_with_the_request_that_asked_it() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut asked = String::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if socket.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let header = |name: &str| head.lines().find_map(|line| line.strip_prefix(name));
+            let shown = header("Authorization: Bearer ").unwrap_or_default();
+            let at = "2026-12-23T12:00:00.000Z";
+            let mut status = "200 OK";
+            let body = if head.starts_with("GET /v2/meta ") {
+                serde_json::json!({"features": [{"name": "notifications"}]})
+            } else if head.starts_with("POST /v2/notifications ") {
+                let length = header("Content-Length: ").unwrap().parse().unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                asked = body["request_id"].as_str().unwrap().to_owned();
+                serde_json::json!({"notification": {"id": "ntf_1", "updated": at}})
+            } else if head.starts_with("GET /v2/notifications/ntf_1/answer?") && shown == asked {
+                serde_json::json!({"id": "ntf_1", "updated": at, "state": "resolved",
+                    "resolution": {"reason": "answered", "text": "Stable", "at": at}})
+            } else {
+                status = "403 Forbidden";
+                serde_json::json!({"error": "read a question in the session that asked it"})
+            };
+            let body = body.to_string();
+            let length = body.len();
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    for session in [false, true] {
+        let mut command = vapor_cmd(home.path());
+        command
+            .env("VAPOR_DAEMON_URL", &url)
+            .args(["ask", "Which release?"]);
+        if session {
+            command
+                .env("VAPOR_SESSION_ID", "session-1")
+                .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-fixture");
+        }
+        let output = command.output().await.unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{session}: {output:?}");
+        assert!(said.contains("Stable"), "{session}: {said}");
+    }
+    server.abort();
+}
+
+/// The daemon shows a question to the person, whose token changes at each start, and to the
+/// session that asked, which it knows by its programs.
+#[tokio::test]
+async fn a_question_is_read_with_the_newest_token_of_the_person_and_without_it_in_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "before\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if socket.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let Some((call, headers)) = head.split_once(" HTTP/1.1\r\n") else {
+                continue;
+            };
+            let mut reply = ("200 OK", r#"{"features":[{"name":"notifications"}]}"#);
+            if call != "GET /v2/meta" {
+                let token = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Authorization: Bearer "))
+                    .unwrap_or_default();
+                seen.lock()
+                    .unwrap()
+                    .push((call.to_owned(), token.to_owned()));
+                reply = ("200 OK", "{}");
+                if token == "before" {
+                    // An update started this daemon while the command ran.
+                    std::fs::write(&local_token_path, "after\n").unwrap();
+                    reply = ("403 Forbidden", "{}");
+                }
+            }
+            let (status, body) = reply;
+            let length = body.len();
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let mut wrong = vec![];
+    for (session, words, sent) in [
+        (
+            false,
+            "ls --all",
+            vec![("?all=true", "before"), ("?all=true", "after")],
+        ),
+        (false, "show ntf_1", vec![("/ntf_1", "after")]),
+        (true, "show ntf_1", vec![("/ntf_1", "")]),
+        (true, "status", vec![("?count_only=1", "")]),
+        (true, "ls", vec![("?session=session-1", "")]),
+        (true, "ls --all", vec![("?all=true&session=session-1", "")]),
+        (
+            true,
+            "ls --session session-2",
+            vec![("?session=session-2", "")],
+        ),
+    ] {
+        let mut command = vapor_cmd(home.path());
+        command.env("VAPOR_DAEMON_URL", &url).arg("notification");
+        if session {
+            command
+                .env("VAPOR_SESSION_ID", "session-1")
+                .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-fixture");
+        }
+        let output = command.args(words.split(' ')).output().await.unwrap();
+        let read = std::mem::take(&mut *reads.lock().unwrap());
+        let sent = sent.into_iter().map(|(path, token)| {
+            let call = format!("GET /v2/notifications{path}");
+            (call, token.to_owned())
+        });
+        if !output.status.success() || read != sent.collect::<Vec<_>>() {
+            wrong.push((session, words, read));
+        }
+    }
+    server.abort();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

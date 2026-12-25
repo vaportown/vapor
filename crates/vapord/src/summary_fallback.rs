@@ -11,6 +11,7 @@ type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
 enum Helper {
     Subscription(Box<Seat>),
     Local(opencode::LocalModel),
+    Flash(Box<vapor::SummaryRoute>),
 }
 
 // Dispatch consumes the pair. Callers cannot substitute the full input
@@ -22,55 +23,83 @@ pub(super) struct Selection<'i> {
 
 pub(super) struct Receipt {
     pub(super) attempt: Attempt,
-    pub(super) model: String,
-    pub(super) provider: Option<ProviderKind>,
-    pub(super) harness: Option<String>,
+    pub(super) charge: Charge,
+}
+
+pub(super) enum Charge {
+    Subscription(pricing::Reference),
+    Local,
+    Router(u64),
 }
 
 impl Job<'_> {
-    pub(super) fn fallbacks(&self) -> &[Fallback] {
-        match &self.authority {
-            Authority::Automatic(approval) => &approval.job.policy.fallbacks,
-            Authority::Manual(_) => &[],
-        }
+    /// Only the source login may write for a separate session. Fail closed
+    /// for a removed login, too. Recheck after any model discovery.
+    fn can_share(&self) -> bool {
+        self.state
+            .hold_summary_sharing(&self.approval.job.record)
+            .is_some()
     }
 
-    // spec[impl summary.final.harness-model+2]
-    // spec[impl helper.vendor-setting] spec[impl helper.no-step-up]
+    pub(super) fn fallbacks(&self) -> &[Fallback] {
+        &self.approval.job.policy.fallbacks
+    }
+
     pub(super) async fn choose<'i>(
         &self,
         session: SessionId,
         input: &'i Input<'i>,
         abbreviated: Option<&'i Input<'i>>,
     ) -> Result<Selection<'i>, &'static str> {
-        let choice = match &self.authority {
-            Authority::Automatic(a) => Some(&a.job.policy.choice),
-            Authority::Manual(_) => None,
+        let choice = &self.approval.job.policy.choice;
+        let own = self.login();
+        let first = qualified(
+            self.state,
+            self.db,
+            &self.grant,
+            session.clone(),
+            own.as_ref(),
+            choice,
+        );
+        let mut blocked = match first.await {
+            Ok(seat) => {
+                return Ok(Selection {
+                    helper: Helper::Subscription(Box::new(seat)),
+                    input,
+                });
+            }
+            Err(reason) => reason,
         };
-        let mut blocked =
-            match qualified(self.state, self.db, &self.grant, session.clone(), choice).await {
-                Ok(seat) => {
-                    return Ok(Selection {
-                        helper: Helper::Subscription(Box::new(seat)),
-                        input,
-                    });
-                }
-                Err(reason) => reason,
-            };
         // An absent subscription can be skipped. An enrolled account that is
         // temporarily busy can still qualify when its capacity returns.
+        let retryable = |reason: &str| {
+            matches!(
+                reason,
+                "capacity" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+            )
+        };
         let mut deferred = Vec::new();
-        if matches!(blocked, "capacity" | "model") {
+        if blocked == "login" || retryable(blocked) {
             deferred.push(ProviderKind::Claude);
         }
         for &destination in self.fallbacks() {
-            let Authority::Automatic(approval) = &self.authority else {
-                return Err("withdrawn");
-            };
-            if !automatic::current(self.state, approval).await {
+            if !automatic::current(self.state, &self.approval).await {
                 return Err("withdrawn");
             }
             let family = match destination {
+                Fallback::FlashZdr | Fallback::Opencode if !self.can_share() => continue,
+                Fallback::FlashZdr => {
+                    if let Some(route) =
+                        vapor::SummaryRoute::prepare(self.grant.max_microfuel).await
+                    {
+                        return Ok(Selection {
+                            helper: Helper::Flash(Box::new(route)),
+                            input,
+                        });
+                    }
+                    blocked = deferral(blocked, "capacity");
+                    continue;
+                }
                 Fallback::Opencode => {
                     if let Some((model, input)) = opencode::probe(input, abbreviated).await {
                         return Ok(Selection {
@@ -82,6 +111,7 @@ impl Job<'_> {
                 }
                 Fallback::Codex => ModelFamily::Terra,
                 Fallback::Agy => ModelFamily::Hydrogen,
+                Fallback::Helium => ModelFamily::Helium,
             };
             if !self.grant.vendors.contains(&family.provider()) {
                 return Err("withdrawn");
@@ -90,6 +120,7 @@ impl Job<'_> {
                 self.state,
                 self.db,
                 session.clone(),
+                own.as_ref(),
                 choice,
                 family,
                 self.grant.max_microfuel,
@@ -99,7 +130,7 @@ impl Job<'_> {
                 Ok(seat) => seat,
                 // A later missing subscription cannot make an earlier
                 // rejected price look like a wait for a free login.
-                Err(reason @ ("capacity" | "model")) => {
+                Err(reason) if retryable(reason) => {
                     deferred.push(family.provider());
                     blocked = deferral(blocked, reason);
                     continue;
@@ -107,7 +138,7 @@ impl Job<'_> {
                 Err(_) => continue,
             };
             let quoted = affordable(input, abbreviated, self.grant.max_microfuel, |part| {
-                estimate(&self.path, &seat.0, part)
+                estimate(&self.path, &seat.3.reference, part)
             })
             .await;
             match quoted {
@@ -122,10 +153,7 @@ impl Job<'_> {
             let _ = self.state.release_lease(seat.2.token).await;
         }
         if blocked == automatic::QUOTE_EXCEEDED
-            && self
-                .state
-                .accounts()
-                .await
+            && readers(&self.state.accounts().await, own.as_ref())
                 .iter()
                 .any(|account| capacity_may_return(account, self.state.host_id(), &deferred))
         {
@@ -150,6 +178,7 @@ impl Job<'_> {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
                 let payer = headroom.meter.identity.key.clone();
+                let reference = headroom.reference.clone();
                 // The live client can take seconds to initialize. Recheck
                 // the source, payer and current grant after it is ready.
                 let reserve = async {
@@ -176,9 +205,24 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    harness: Some(account.id.0),
-                    provider: Some(account.provider),
-                    model: route.model,
+                    charge: Charge::Subscription(reference),
+                })
+            }
+            Helper::Flash(route) => {
+                let send = route.write(input)?;
+                verify.await?;
+                let (attempt, paid) = reads
+                    .call_digest(
+                        record,
+                        prev,
+                        preview,
+                        self.reserve_helper(Fallback::FlashZdr, Fallback::FLASH, lineage),
+                        || send,
+                    )
+                    .await?;
+                Ok(Receipt {
+                    attempt,
+                    charge: Charge::Router(paid),
                 })
             }
             Helper::Local(model) => {
@@ -195,26 +239,21 @@ impl Job<'_> {
                         record,
                         prev,
                         preview,
-                        self.reserve_local(&name, lineage),
+                        self.reserve_helper(Fallback::Opencode, &name, lineage),
                         || prepared.run(),
                     )
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    harness: None,
-                    provider: None,
-                    model: name,
+                    charge: Charge::Local,
                 })
             }
         }
     }
 
     async fn check_local_approval(&self) -> Result<(), &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
         let db = self.db.clone();
-        let approval = approval.clone();
+        let approval = self.approval.clone();
         crate::blocking::run(move || {
             db.with_summary_approval(&approval, DaemonState::now_secs(), || ())
         })
@@ -225,23 +264,22 @@ impl Job<'_> {
         .ok_or("withdrawn")
     }
 
-    // spec[impl helper.leased+2]
-    async fn reserve_local(
+    async fn reserve_helper(
         &self,
+        destination: Fallback,
         model: &str,
         lineage: (u64, u64),
     ) -> Result<Reserved, &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
-        if !approval.job.policy.fallbacks.contains(&Fallback::Opencode)
-            || !automatic::current(self.state, approval).await
-        {
+        let approval = self.approval.clone();
+        if !self.fallbacks().contains(&destination) || !self.can_share() {
             return Err("withdrawn");
         }
-        let approval = approval.clone();
         let history = history_op(&self.history, Ok).await?;
+        if !automatic::current(self.state, &approval).await {
+            return Err("withdrawn");
+        }
         let model = model.to_owned();
+        let state = self.state.clone();
         let db = self.db.clone();
         let grant = self.grant.clone();
         crate::blocking::run(move || {
@@ -254,9 +292,12 @@ impl Job<'_> {
                 quote,
                 now,
                 |host, session| {
-                    history
-                        .hold_summary_source(host, session)
-                        .map_err(|e| e.to_string())
+                    let Some(history) = history.hold_summary_source(host, session)? else {
+                        return Ok(None);
+                    };
+                    Ok(state
+                        .hold_summary_sharing(&approval.job.record)
+                        .map(|sharing| (history, sharing)))
                 },
             )
         })
@@ -267,7 +308,6 @@ impl Job<'_> {
     }
 }
 
-// spec[impl helper.call-cap]
 // Subscription clients have no dollar-limit flag. Count one token for
 // every byte of the complete serialized input, allow another 2,048 tokens
 // for client framing and use the local helper's output allowance. This is
@@ -288,14 +328,16 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
+        ("price", _) | (_, "price") => "price",
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
+        ("meter", _) | (_, "meter") => "meter",
         (_, "capacity") => "capacity",
         _ => previous,
     }
 }
 
-fn capacity_may_return(
+pub(super) fn capacity_may_return(
     account: &AccountRecord,
     host: &vapor_proto::HostId,
     waiting: &[ProviderKind],
@@ -330,9 +372,10 @@ async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
     }
 }
 
-async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
+async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>) -> Option<u64> {
     let usage = estimated_usage(input)?;
-    price(path, route.provider, &route.model, &usage)
+    reference
+        .price(path, &usage)
         .await
         .map(|(cost, _)| cost)
         .filter(|&n| n > 0)
@@ -485,7 +528,7 @@ fn gemini_buckets<'a>(
     if usage.groups.len() != 2
         || other.models.iter().any(|model| {
             let name = model.to_ascii_lowercase();
-            name.contains("gemini") || name.contains("hydrogen")
+            name.contains("gemini") || name.contains("hydrogen") || name.contains("helium")
         })
     {
         return None;
@@ -599,7 +642,6 @@ mod tests {
         }
     }
 
-    // spec[verify helper.call-cap]
     #[test]
     fn admission_counts_the_instruction_complete_json_and_both_chapters() {
         let mut input = Input {
@@ -625,7 +667,6 @@ mod tests {
         assert!(estimated_usage(&input).is_none());
     }
 
-    // spec[verify helper.call-cap] spec[verify summary.media.context]
     #[tokio::test]
     async fn a_second_price_uses_the_bounded_excerpt_and_never_replaces_the_local_preview() {
         let request = format!(
@@ -726,16 +767,19 @@ mod tests {
             })
             .await;
             if let Err(reason) = selected {
-                assert!(matches!(
-                    summary_failure(reason),
-                    Some(SummaryResult::Unavailable)
-                ));
-                let expected = if second == Some(3) {
-                    automatic::QUOTE_EXCEEDED
+                if second == Some(3) {
+                    assert_eq!(reason, automatic::QUOTE_EXCEEDED);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateLimit)
+                    ));
                 } else {
-                    automatic::QUOTE_UNAVAILABLE
-                };
-                assert_eq!(reason, expected);
+                    assert_eq!(reason, automatic::QUOTE_UNAVAILABLE);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateMissing)
+                    ));
+                }
             }
             assert_eq!(
                 selected.ok().map(|p| p.request),
@@ -756,12 +800,13 @@ mod tests {
         assert!(summary_failure("budget").is_none());
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn one_missing_price_keeps_both_helper_orders_retryable() {
         use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
 
         for other in [QUOTE_EXCEEDED, "capacity", "model"] {
+            assert_eq!(deferral("price", other), "price");
+            assert_eq!(deferral(other, "price"), "price");
             for attempts in [[QUOTE_UNAVAILABLE, other], [other, QUOTE_UNAVAILABLE]] {
                 let result = attempts.into_iter().fold("capacity", deferral);
                 assert_eq!(result, QUOTE_UNAVAILABLE);
@@ -772,7 +817,6 @@ mod tests {
         }
     }
 
-    // spec[verify summary.turn.automatic]
     #[test]
     fn a_busy_authorized_helper_defers_the_status_while_a_signed_out_profile_does_not() {
         let host = vapor_proto::HostId("local-host".into());
@@ -793,6 +837,204 @@ mod tests {
         assert!(!capacity_may_return(&busy, &host, &[ProviderKind::Codex]));
         busy.pinned_host = Some(vapor_proto::HostId("another-host".into()));
         assert!(!retry(&busy));
+    }
+
+    /// The reason that the setting shows when nobody can write. Someone has only a Claude login,
+    /// and lets Codex and Antigravity write too. That answer adds no login, so the reason stays
+    /// what it was. Only a login that is there can be busy, and worth another try each minute.
+    #[tokio::test]
+    async fn second_look_a_client_without_a_login_does_not_hide_that_claude_is_signed_out() {
+        use vapor_events::{Append, Class, EventType, Subject, Timestamp, Trust};
+        use vapor_store::summaries::automatic::Settings;
+
+        async fn reason(readers: &[Fallback], logins: &[&AccountRecord]) -> &'static str {
+            const HOST: &str = "fixture";
+            const NATIVE: &str = "11111111-1111-1111-1111-111111111111";
+            let home = tempfile::tempdir().unwrap();
+            let pool = home.path().join("pool.json");
+            let state = DaemonState::new(Default::default(), Some(pool), None)
+                .with_host_id(vapor_proto::HostId(HOST.into()))
+                .with_home_dir(home.path().to_owned());
+            for login in logins {
+                state.upsert_account((*login).clone()).await.unwrap();
+            }
+
+            let db = state.vapor_store().unwrap();
+            let settings = Settings {
+                source: "all",
+                daily: 20,
+                turn: 2,
+                choice: Choice::default(),
+                expected_revision: Some(0),
+            };
+            db.configure_summary_destinations(HOST, settings, Some(readers), 10)
+                .unwrap();
+            // The session runs on the first login.
+            let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+                "id": "task", "prompt": "", "title": "", "provider": "claude",
+                "account_id": logins[0].id,
+                "cwd": "/fixture", "project": "fixture", "rex_session": "",
+                "session_id": "wrapper", "host_id": HOST, "state": "idle", "headline": "",
+                "created_at_secs": 11, "updated_at_secs": 12,
+                "facets": {vapor_proto::NATIVE_SESSION_FACET: {"provider": "claude", "id": NATIVE}}
+            }))
+            .unwrap();
+            db.upsert_task(&task).unwrap();
+            state.hold_tasks().upsert(task);
+            db.append_event(&Append {
+                id: None,
+                source: "test".into(),
+                event_type: EventType::parse("session.updated").unwrap(),
+                class: Class::State,
+                time: Timestamp::from_secs(12),
+                received: Timestamp::from_secs(12),
+                host: HOST.into(),
+                subject: Subject::parse("session/task").unwrap(),
+                refs: Default::default(),
+                cause: None,
+                depth: 0,
+                trust: Trust::Internal,
+                data: json!({}),
+            })
+            .unwrap();
+
+            let session = crate::trail::trail_session_id("claude", NATIVE).unwrap();
+            let approval = Approval {
+                job: db.next_summary(HOST, 13).unwrap().expect("a queued turn"),
+                binding: db.task_chapter_binding(HOST, "task").unwrap().unwrap(),
+                session: session.clone(),
+            };
+            let grant = vapor_store::summaries::digest::request(&json!({
+                "session_id": session,
+                "exchange_id": format!("e_{}", "b".repeat(24)),
+                "source_revision": "c".repeat(64),
+                "vendors": approval.job.policy.vendors(),
+                "retain": "local_summaries",
+                "context": "session_chapter_summaries",
+                "max_microfuel": 2_000_000,
+            }))
+            .unwrap();
+            let job = Job {
+                state: &state,
+                db: &db,
+                approval,
+                grant,
+                path: home.path().join("no-trail"),
+                history: home.path().join("no-history"),
+                host: HOST.into(),
+            };
+            let input = Input {
+                turn: 1,
+                previous_chapter: "",
+                current_chapter: "",
+                request: "Why?",
+                response: "An answer.",
+            };
+            if readers.contains(&Fallback::FlashZdr) {
+                assert_eq!(job.can_share(), !logins[0].is_separate());
+                let permit = || state.hold_summary_sharing(&job.approval.job.record);
+                if !logins[0].is_separate() {
+                    let guard = permit().unwrap();
+                    assert!(state.ledger().try_write().is_err());
+                    drop(guard);
+                    let writer = state.ledger().try_write().unwrap();
+                    assert!(permit().is_none());
+                    drop(writer);
+                    let tasks = state.hold_tasks();
+                    assert!(permit().is_none());
+                    drop(tasks);
+                }
+                assert!(state.hold_summary_sharing("gone").is_none());
+                state
+                    .set_sharing(&logins[0].id, vapor_proto::Sharing::Separate)
+                    .await
+                    .unwrap();
+                // Discovery finished before the change. The transaction has
+                // to ask again after it obtains the store lock.
+                assert!(permit().is_none());
+                let result = db
+                    .reserve_summary(
+                        (&job.approval, &job.grant),
+                        (1, 0),
+                        (Fallback::FLASH, "low"),
+                        db.summary_capacity(HOST, 13).unwrap(),
+                        13,
+                        |_, _| Ok(permit()),
+                    )
+                    .unwrap();
+                assert!(matches!(result, Reserved::Refused("withdrawn")));
+                assert!(!db.attempted_summary(HOST, &job.grant, 1, 0).unwrap());
+                for (helper, name) in [
+                    (Fallback::FlashZdr, Fallback::FLASH),
+                    (Fallback::Opencode, "ollama:test"),
+                ] {
+                    assert!(matches!(
+                        job.reserve_helper(helper, name, (1, 0)).await,
+                        Err("withdrawn")
+                    ));
+                }
+            }
+            job.choose(SessionId(HOST.into()), &input, None)
+                .await
+                .err()
+                .expect("nobody can write")
+        }
+
+        let signed_out = account(AccountReadiness::SignedOut);
+        let paused = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
+        let codex = |readiness| AccountRecord {
+            id: vapor_proto::AccountId("codex:fixture".into()),
+            provider: ProviderKind::Codex,
+            ..account(readiness)
+        };
+        // What was said on a separate login goes to no other one, and it reads nothing of them.
+        let separate = |mut login: AccountRecord| {
+            login.set_sharing(vapor_proto::Sharing::Separate);
+            login
+        };
+        let work = separate(signed_out.clone());
+        let codex_work = separate(codex(AccountReadiness::Ready));
+        let more = &Fallback::SESSION_WRITERS;
+        assert_eq!(
+            reason(&[Fallback::Opencode, Fallback::FlashZdr], &[&work]).await,
+            "login"
+        );
+        let _ = reason(&[Fallback::Opencode, Fallback::FlashZdr], &[&signed_out]).await;
+        let found = [
+            ("Claude", reason(&[], &[&signed_out]).await),
+            ("Claude, paused", reason(&[], &[&paused]).await),
+            ("all", reason(more, &[&signed_out]).await),
+            ("all, paused", reason(more, &[&paused]).await),
+            (
+                "all, Codex signed out",
+                reason(more, &[&signed_out, &codex(AccountReadiness::SignedOut)]).await,
+            ),
+            (
+                "all, Codex busy",
+                reason(more, &[&signed_out, &codex(AccountReadiness::Ready)]).await,
+            ),
+            (
+                "Claude is separate",
+                reason(more, &[&work, &codex(AccountReadiness::Ready)]).await,
+            ),
+            (
+                "Codex is separate",
+                reason(more, &[&signed_out, &codex_work]).await,
+            ),
+        ];
+        assert_eq!(
+            found,
+            [
+                ("Claude", "login"),
+                ("Claude, paused", "unqualified"),
+                ("all", "login"),
+                ("all, paused", "unqualified"),
+                ("all, Codex signed out", "login"),
+                ("all, Codex busy", "capacity"),
+                ("Claude is separate", "login"),
+                ("Codex is separate", "login"),
+            ]
+        );
     }
 
     const NOW: u64 = 1_800_000_000;
@@ -850,7 +1092,6 @@ mod tests {
         )
     }
 
-    // spec[verify helper.headroom] spec[verify helper.call-cap]
     #[test]
     fn only_complete_matching_codex_windows_can_back_a_small_estimate() {
         for primary in [true, false] {
@@ -907,7 +1148,6 @@ mod tests {
         }
     }
 
-    // spec[verify helper.headroom] spec[verify helper.no-step-up]
     #[test]
     fn a_known_disjoint_meter_does_not_hide_gemini_or_authorize_a_mixed_limit() {
         let (mut a, mut report) = fixture(ProviderKind::Antigravity, true);

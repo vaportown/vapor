@@ -1,9 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Bind one Windows daemon to its protected installation and data folders.
+//! A database has one daemon at a time. On Windows, that daemon also holds its protected
+//! installation and data folders.
 
-#[cfg(windows)]
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -13,6 +13,9 @@ use std::path::Path;
 pub struct Profile {
     #[cfg(windows)]
     _handles: Vec<File>,
+    /// The system gives this lock back when the process ends, however it ends.
+    #[cfg(not(windows))]
+    lock: Option<File>,
 }
 
 impl Profile {
@@ -20,8 +23,34 @@ impl Profile {
     pub fn requires_local_token(&self) -> bool {
         cfg!(windows)
     }
+
+    /// Leaves the sentence that a second daemon ends with. Windows lets nobody else read a
+    /// locked file.
+    pub fn announce(&self, runs: &str) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let _ = runs;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        match self.lock.as_ref() {
+            Some(mut lock) => io::Write::write_all(&mut lock, runs.as_bytes()),
+            None => Ok(()),
+        }
+    }
 }
 
+/// Closing the file gives the lock back too, but not at once: a program that starts at this
+/// moment has a copy of it.
+#[cfg(not(windows))]
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = self.lock.as_ref().map(File::unlock);
+    }
+}
+
+/// Call this before the database opens. While another daemon has it, this waits a few seconds
+/// for one that is closing. The error is `ResourceBusy` then, and says what runs.
 pub fn acquire(home: &Path, state: Option<&Path>) -> io::Result<Profile> {
     #[cfg(windows)]
     {
@@ -29,8 +58,56 @@ pub fn acquire(home: &Path, state: Option<&Path>) -> io::Result<Profile> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (home, state);
-        Ok(Profile {})
+        use std::time::{Duration, Instant};
+        let end = Instant::now() + Duration::from_secs(10);
+        unix::claim(&unix::database_folder(home, state), || {
+            std::thread::sleep(Duration::from_millis(50));
+            Instant::now() < end
+        })
+    }
+}
+
+#[cfg(not(windows))]
+mod unix {
+    use super::*;
+    use crate::private_file::{Create, create_dir, open};
+    use std::fs::TryLockError;
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    /// The database lies beside a state file that has another place than usual.
+    pub(super) fn database_folder(home: &Path, state: Option<&Path>) -> PathBuf {
+        let database = crate::paths::default_vapor_db_path(home);
+        let usual = home.join(".config/vapor");
+        match state.and_then(Path::parent) {
+            Some(here) if here.as_os_str().is_empty() => ".".into(),
+            Some(dir) if dir != usual => dir.into(),
+            _ => database.parent().unwrap_or(home).into(),
+        }
+    }
+
+    /// `again` waits, and says whether to try once more.
+    pub(super) fn claim(dir: &Path, mut again: impl FnMut() -> bool) -> io::Result<Profile> {
+        if !dir.is_dir() {
+            create_dir(dir, true)?;
+        }
+        let lock = open(&dir.join("database.lock"), Create::OpenOrCreate)?;
+        while let Err(error) = lock.try_lock() {
+            match error {
+                TryLockError::WouldBlock if again() => {}
+                TryLockError::WouldBlock => {
+                    let mut runs = String::new();
+                    let _ = lock.take(1000).read_to_string(&mut runs);
+                    if runs.is_empty() {
+                        runs = "Another vapord already uses this database.".into();
+                    }
+                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, runs));
+                }
+                TryLockError::Error(error) => return Err(error),
+            }
+        }
+        lock.set_len(0)?;
+        Ok(Profile { lock: Some(lock) })
     }
 }
 
@@ -47,7 +124,7 @@ pub fn hold_parent_for_write(path: &Path) -> io::Result<Profile> {
     #[cfg(not(windows))]
     {
         std::fs::create_dir_all(dir)?;
-        Ok(Profile {})
+        Ok(Profile { lock: None })
     }
 }
 
@@ -163,19 +240,46 @@ mod native {
         }
         check_existing(&state_dir.join("tasks.json"))?;
         check_existing(&data.join("local-token"))?;
-        let primary = prior_database(data, "vapor.db")?;
-        let witness = prior_database(data, "vapor.db.session-views")?;
-        if primary.is_none() && witness.is_some() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        for (name, existing) in [("vapor.db", primary), ("vapor.db.session-views", witness)] {
-            handles.push(match existing {
-                Some(file) => file,
-                None => open(&data.join(name), Create::New)?,
-            });
-        }
+        handles.push(match prior_database(data, "vapor.db")? {
+            Some(file) => file,
+            None => open(&data.join("vapor.db"), Create::New)?,
+        });
         Ok(Profile { _handles: handles })
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn a_database_has_one_daemon_at_a_time() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("data");
+    let refused = || {
+        let error = unix::claim(&dir, || false).err().expect("two owners");
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        error.to_string()
+    };
+    let mut first = Some(unix::claim(&dir, || false).unwrap());
+    let unnamed = "Another vapord already uses this database.";
+    assert_eq!(refused(), unnamed);
+    let runs = "Vapor 1.2.3 already runs at http://127.0.0.1:1 as process 7.";
+    first.as_ref().unwrap().announce(runs).unwrap();
+    assert_eq!(refused(), runs);
+    let _other = unix::claim(&home.path().join("other"), || false).unwrap();
+
+    // The first one closes while the next one waits.
+    let _next = unix::claim(&dir, || first.take().is_some()).unwrap();
+    assert_eq!(refused(), unnamed, "that one is gone");
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn the_lock_lies_beside_the_database() {
+    let folder = |state: Option<&str>| unix::database_folder(Path::new("/a"), state.map(Path::new));
+    let usual = Path::new("/a/.local/share/vapor");
+    assert_eq!(folder(None), usual);
+    assert_eq!(folder(Some("/a/.config/vapor/pool.json")), usual);
+    assert_eq!(folder(Some("/b/pool.json")), Path::new("/b"));
+    assert_eq!(folder(Some("pool.json")), Path::new("."));
 }
 
 #[cfg(all(unix, test))]

@@ -4,9 +4,8 @@
 //! The folders Vapor keeps its files in.
 //!
 //! On macOS and Linux these are the folders Vapor has always used under the home folder:
-//! `~/.config/vapor`, `~/.local/share/vapor`, `~/.local/state/vapor`, and
-//! `~/.cache/vapor`. The daemon's socket lives in the state folder, so the runtime folder
-//! is the state folder. On Linux an `XDG_*_HOME` variable that names an absolute folder is
+//! `~/.config/vapor`, `~/.local/share/vapor`, and `~/.local/state/vapor`. The daemon's
+//! socket lives in the state folder, so the runtime folder is the state folder. On Linux an `XDG_*_HOME` variable that names an absolute folder is
 //! honoured, but only where the folder Vapor has always used does not exist yet: a host
 //! that already has its files never moves them. On Windows the folders are
 //! `%APPDATA%\Vapor` for configuration and `%LOCALAPPDATA%\Vapor` for the rest.
@@ -54,7 +53,6 @@ impl Platform {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folders {
     pub data: PathBuf,
-    pub cache: PathBuf,
     pub state: PathBuf,
     pub runtime: PathBuf,
     pub config: PathBuf,
@@ -77,10 +75,6 @@ const DATA: Kind = Kind {
 const STATE: Kind = Kind {
     under_home: ".local/state",
     xdg: "XDG_STATE_HOME",
-};
-const CACHE: Kind = Kind {
-    under_home: ".cache",
-    xdg: "XDG_CACHE_HOME",
 };
 
 impl Folders {
@@ -111,7 +105,6 @@ impl Folders {
                     data: folder(&DATA),
                     runtime: state.clone(),
                     state,
-                    cache: folder(&CACHE),
                 })
             }
             Platform::Windows => {
@@ -121,28 +114,11 @@ impl Folders {
                     config: roaming,
                     data: local.clone(),
                     state: local.clone(),
-                    cache: local.clone(),
                     runtime: local,
                 })
             }
             Platform::Other => None,
         }
-    }
-
-    /// Vapor's folders for `platform` under `home`, with no environment at all: no XDG
-    /// variable is honoured, so these are the folders Vapor uses when none is set. For
-    /// checks that must not trust the environment, with [`account_home`].
-    pub fn for_home(
-        platform: Platform,
-        home: &Path,
-        exists: impl Fn(&Path) -> bool,
-    ) -> Option<Self> {
-        let home = home.as_os_str().to_owned();
-        Self::resolve(
-            platform,
-            |name| (name == "HOME").then(|| home.clone()),
-            exists,
-        )
     }
 
     /// Vapor's folders for this process's platform, environment, and file system, as
@@ -245,11 +221,6 @@ pub fn state_dir() -> Option<PathBuf> {
     Folders::current().map(|f| f.state)
 }
 
-/// Where Vapor keeps files it can make again.
-pub fn cache_dir() -> Option<PathBuf> {
-    Folders::current().map(|f| f.cache)
-}
-
 /// Where the daemon's socket lives.
 pub fn runtime_dir() -> Option<PathBuf> {
     Folders::current().map(|f| f.runtime)
@@ -272,7 +243,6 @@ mod tests {
         false
     }
 
-    // spec[verify ui.terminal.parity]
     #[test]
     fn local_client_uses_one_profile_for_the_host_and_history() {
         let root = std::env::current_dir().unwrap();
@@ -317,7 +287,6 @@ mod tests {
             assert_eq!(folders.config, Path::new("/home/user/.config/vapor"));
             assert_eq!(folders.data, Path::new("/home/user/.local/share/vapor"));
             assert_eq!(folders.state, Path::new("/home/user/.local/state/vapor"));
-            assert_eq!(folders.cache, Path::new("/home/user/.cache/vapor"));
             assert_eq!(folders.runtime, folders.state);
         }
     }
@@ -329,16 +298,14 @@ mod tests {
             ("XDG_CONFIG_HOME", "/xdg/config"),
             ("XDG_DATA_HOME", "/xdg/data"),
             ("XDG_STATE_HOME", "relative/state"),
-            ("XDG_CACHE_HOME", "/xdg/cache"),
         ]);
-        let existing = |p: &Path| p == Path::new("/home/user/.cache/vapor");
+        let existing = |p: &Path| p == Path::new("/home/user/.local/share/vapor");
         let folders = Folders::resolve(Platform::Linux, vars, existing).unwrap();
         assert_eq!(folders.config, Path::new("/xdg/config/vapor"));
-        assert_eq!(folders.data, Path::new("/xdg/data/vapor"));
+        // A host that already has its data keeps it where it is.
+        assert_eq!(folders.data, Path::new("/home/user/.local/share/vapor"));
         // A relative XDG path is ignored, as the XDG rules say.
         assert_eq!(folders.state, Path::new("/home/user/.local/state/vapor"));
-        // A host that already has its cache keeps it where it is.
-        assert_eq!(folders.cache, Path::new("/home/user/.cache/vapor"));
     }
 
     #[test]
@@ -364,7 +331,7 @@ mod tests {
         if cfg!(unix) {
             let folders = folders.unwrap();
             assert_eq!(folders.config, Path::new("/roaming/Vapor"));
-            assert_eq!(folders.cache, Path::new("/local/Vapor"));
+            assert_eq!(folders.data, Path::new("/local/Vapor"));
         }
     }
 
@@ -382,17 +349,6 @@ mod tests {
         });
         assert_eq!(first, again);
         assert_eq!(again.unwrap().state, Path::new("/xdg/state/vapor"));
-    }
-
-    #[test]
-    fn folders_for_a_home_ignore_the_environment() {
-        let folders =
-            Folders::for_home(Platform::Linux, Path::new("/home/user"), nothing_exists).unwrap();
-        assert_eq!(folders.state, Path::new("/home/user/.local/state/vapor"));
-        assert_eq!(
-            Folders::for_home(Platform::Linux, Path::new("home"), nothing_exists),
-            None
-        );
     }
 
     #[test]

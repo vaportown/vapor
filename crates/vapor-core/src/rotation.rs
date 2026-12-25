@@ -207,7 +207,6 @@ impl InPlaceRotation {
                 }
             }
 
-            // spec[impl session.rotation.at-limit]
             // A replacement that is limited too, or that never reached its prompt, is retired
             // and the next harness is tried. Each try adds its harness to `tried_accounts`,
             // so the walk ends in `NoAccountAvailable` once the pool has no other.
@@ -632,7 +631,6 @@ mod tests {
     /// that is limited.
     #[test]
     fn replacement_timeout_retries_excluding_the_harness_that_did_not_start() {
-        // spec[verify session.rotation.at-limit]
         let mut sm = InPlaceRotation::new(Some(make_lease(1, "acc-a")));
         let _ = sm.step(RotationInput::LimitDetected {
             now_secs: 100,

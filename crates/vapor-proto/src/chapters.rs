@@ -3,19 +3,12 @@
 
 //! Select the history of a local Vapor record using the identity its caller observed.
 
-mod media;
-pub use media::{
-    AttachmentQuery, AttachmentRef, AttachmentReport, MAX_ATTACHMENT_BYTES, MAX_ORIGINAL_BYTES,
-    ORIGINAL_FEATURE, TurnQuery, TurnReport,
-};
 use serde::{Deserialize, Serialize};
 
 /// A summary route must also advertise the selected level for its release.
-// spec[impl helper.no-step-up]
 pub const SUMMARY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// A session may check its own eligibility without reading settings or text.
-// spec[impl summary.turn.automatic] spec[impl summary.reader.recovery]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSummaryCheck {
@@ -49,32 +42,6 @@ pub enum SummaryObservation {
     ReplyFallback,
     Cached,
     Unavailable,
-}
-
-/// Local input to a scope digest. A rename or progress update may change the
-/// displayed text while the person is reading. A different instruction, workflow,
-/// wrapper or project must end that read. Never publish these inputs in a reply.
-pub fn visit_scope(task: &crate::TaskRecord) -> impl Serialize + '_ {
-    // note_conversation replaces the resume target on a verified copy.
-    // Its native ID and account are independently checked on both sides.
-    let mut resume = task.facets.get(crate::RESUME_FACET).cloned();
-    if let Some(fields) = resume.as_mut().and_then(serde_json::Value::as_object_mut) {
-        fields.remove("id");
-        fields.remove("account_id");
-    }
-    (
-        &task.host_id,
-        &task.id,
-        &task.session_id,
-        task.created_at_secs,
-        task.origin,
-        &task.cwd,
-        &task.project,
-        &task.prompt,
-        task.facets.get("vapor.mission"),
-        task.facets.get("vapor.workflow"),
-        resume,
-    )
 }
 
 /// This local daemon serves verified session chapters through its person transport.
@@ -274,7 +241,7 @@ pub fn valid_trail_id(value: &str) -> bool {
     })
 }
 
-pub(crate) fn id(value: &str) -> bool {
+fn id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
@@ -324,7 +291,6 @@ impl ChapterQuery {
 mod compact_tests {
     use super::*;
 
-    // spec[verify session.timeline.one-across-harnesses]
     #[test]
     fn a_timeline_names_the_current_source_before_an_earlier_chapter_can_be_requested() {
         let fixture: serde_json::Value =
@@ -375,7 +341,6 @@ mod compact_tests {
         assert!(wire.get("timeline").is_none() && wire.get("earlier").is_none());
     }
 
-    // spec[verify summary.final.fallback] spec[verify naming.compat.features]
     #[test]
     fn reply_excerpts_need_an_exact_opted_in_binding_and_an_eligible_turn() {
         let selection = serde_json::json!({
@@ -449,7 +414,6 @@ mod compact_tests {
         }
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn legacy_selection_omits_the_key_and_only_exact_bindings_can_match() {
         let legacy = r#"{"host_id":"desk","tasks":[{"task_id":"one","session_id":"wrap"}]}"#;
@@ -478,5 +442,32 @@ mod compact_tests {
         assert!(query.accepts(&answer));
         query.tasks[0].trail_session_id = None;
         assert!(!query.accepts(&answer));
+    }
+}
+/// How a helper classified this turn. This is a model observation; assessment
+/// of actual task success is recorded separately when a judge is available.
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestOutcome {
+    Done,
+    Partial,
+    Asked,
+    Stuck,
+    Failed,
+    Answered,
+}
+
+#[test]
+fn a_conversation_is_named_by_its_client_and_a_short_lowercase_hash() {
+    assert!(valid_trail_id("codex:22635b11502532f4bbc60355"));
+    for malformed in [
+        "",
+        "codex:bad",
+        "codex:22635B11502532F4BBC60355",
+        "vendor:22635b11502532f4bbc60355",
+        "codex:22635b11502532f4bbc6035g",
+        "codex:11111111-1111-1111-1111-111111111111",
+    ] {
+        assert!(!valid_trail_id(malformed), "{malformed}");
     }
 }

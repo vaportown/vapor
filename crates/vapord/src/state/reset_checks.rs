@@ -72,7 +72,6 @@ mod tests {
     use super::*;
     use tokio::sync::oneshot;
 
-    // spec[verify harness.identity.not-fungible]
     #[tokio::test]
     async fn a_disconnected_first_caller_cannot_restart_or_redirect_a_check() {
         let checks = Arc::new(Checks::default());

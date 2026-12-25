@@ -4,6 +4,7 @@
 
 """Package a pull request's Trail pin under a different workflow revision, offline."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,25 @@ TARGET = "x86_64-unknown-linux-gnu"
 TAG = "v0.8.0"
 PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
+
+# Every size budget needs a build, and every build needs limits.
+build = WORKFLOW.split("\n  build:\n", 1)[1].split("\n    steps:", 1)[0]
+targets = re.findall(r"^ +- target: (\S+)$", build, re.M)
+limits = json.loads((ROOT / "budgets.json").read_text())["releaseTargets"]
+assert sorted(targets) == sorted(limits), (targets, sorted(limits))
+
+# A manual CI run can reach the reusable build, but must never reach the signer.
+release = (ROOT / ".github/workflows/release.yml").read_text()
+assert "workflow_dispatch:" not in release and "workflow_call:" not in release
+assert "environment:" not in WORKFLOW and not re.search(r"(?m)^\s*[\w-]+: write\s*$", WORKFLOW)
+
+# A pushed tag must not reach everybody: Vapor updates itself to the highest release that is
+# neither a draft nor a prerelease. A draft first, because a published release takes no files here.
+create = release.split("      - name: Create GitHub Release\n", 1)[1].split("\n      - name:", 1)[0]
+assert "\n          draft: true\n" in create and "\n          prerelease: true\n" in create
+commands = [line.strip() for line in release.splitlines() if re.match(r"(?!\s*#).*(?<![\w-])gh\s", line)]
+assert commands == ['run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease']
+assert "make_latest" not in release
 
 
 def named_step(name):
@@ -57,17 +77,29 @@ def check_arm_candidate():
 check_arm_candidate()
 
 
-def check_revision(root, env, receipt, event):
-    # A PR merge or manual dispatch can point at a different commit from the checkout.
-    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{TAG[1:]}"\n')
+def check_revision(root, env, receipt):
+    # Only a tag push can select a release. A branch name is never a version.
     build_env = root / "build.env"
-    settings = dict(env, GITHUB_EVENT_NAME=event, GITHUB_SHA="0" * 40,
-                    GITHUB_OUTPUT=root / "outputs", GITHUB_ENV=build_env,
-                    REQUESTED_TAG=TAG if event == "workflow_dispatch" else "", REF_NAME="main")
-    subprocess.run(["bash", "-eo", "pipefail", "-c", command("Resolve source version")],
-                   cwd=root, env=settings, check=True, timeout=15)
-    assert (root / "outputs").read_text().splitlines() == [f"value={TAG}"]
-    assert build_env.exists() and f"VAPOR_BUILD_COMMIT={receipt}" in build_env.read_text().splitlines()
+    outputs = root / "outputs"
+    for event, ref, allowed in [
+        ("pull_request", "refs/pull/1/merge", True),
+        ("workflow_dispatch", "refs/heads/v9.9.9", True),
+        ("push", f"refs/tags/{TAG}", True),
+        ("push", "refs/tags/v9.9.9", False),
+        ("push", f"refs/heads/{TAG}", False),
+    ]:
+        outputs.write_text("")
+        build_env.write_text("")
+        settings = dict(env, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_SHA="0" * 40,
+                        GITHUB_OUTPUT=outputs, GITHUB_ENV=build_env)
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", command("Resolve source version")],
+                                cwd=root, env=settings, capture_output=True, timeout=15)
+        assert (result.returncode == 0) == allowed, (event, ref, result.stderr)
+        expected = [f"value={TAG}"] if allowed else []
+        if event == "pull_request":
+            expected.append("measure_official=true")
+        assert outputs.read_text().splitlines() == expected
+        assert build_env.read_text().splitlines() == ([f"VAPOR_BUILD_COMMIT={receipt}"] if allowed else [])
     assert not re.search(r"(?m)^\s*VAPOR_BUILD_COMMIT:", WORKFLOW), "step overrides checkout revision"
 
 
@@ -104,7 +136,7 @@ def windows_reader():
 windows_reader()
 
 
-def exercise(version, change="", digest=None, event="pull_request"):
+def exercise(version, change="", digest=None):
     with tempfile.TemporaryDirectory(prefix="vapor-package-") as directory:
         root = Path(directory)
         scripts = root / "scripts"
@@ -131,8 +163,11 @@ def exercise(version, change="", digest=None, event="pull_request"):
             (root / doc).write_text(doc)
         env = dict(PATH=f"{scripts}:{Path(sys.executable).parent}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
         subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
-        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "fixture", "--allow-empty"], cwd=root, env=env, check=True)
+        for release in ("0.7.0", TAG[1:]):
+            (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{release}"\n')
+            subprocess.run(["git", "add", "Cargo.toml"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], cwd=root, env=env, check=True)
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", command("Package release archive")], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
         archive = root / "dist" / (PREFIX + ".tar.gz")
@@ -148,11 +183,11 @@ def exercise(version, change="", digest=None, event="pull_request"):
             assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"
             assert package.extractfile(f"{PREFIX}/{helper}").read() == PAYLOAD
             receipt = package.extractfile(f"{PREFIX}/SOURCE_COMMIT").read().decode().strip()
-            check_revision(root, env, receipt, event)
+            check_revision(root, env, receipt)
 
 
 exercise("0.6.4")
-exercise("9.8.7", event="workflow_dispatch")
+exercise("9.8.7")
 exercise("9.8.7", digest="0" * 64)
 exercise("9.8.7", 'mv "$dest/$name" "$dest/unrelated"')
 exercise("9.8.7", 'cp "$dest/$name" "$dest/vapor-trail-1.0.0"')

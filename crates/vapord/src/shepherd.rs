@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Pull request shepherd: tracks internal and external pull requests across
+//! Pull request shepherd for GitHub: tracks internal and external pull requests across
 //! restarts, monitors review feedback, conflicts, CI failures, and merges,
 //! delivers courteous alerts to live sessions, builds ground-truth session
 //! revival packets when the originating session exited, and triggers linked
@@ -42,6 +42,7 @@ use crate::forge_client::{self, DiscoveredPr, parse_rfc3339_secs};
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_SHEPHERD_INTERVAL_SECS: u64 = 15 * 60;
 const MAX_CONCURRENT_INSPECTS: usize = 4;
+const GITHUB_ONLY: &str = "Vapor watches pull requests on GitHub only";
 
 fn valid_forge_login(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -88,7 +89,7 @@ fn next_pr_id(now_secs: u64) -> String {
 
 type ShepherdFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// Multi-forge abstraction for pull/merge request shepherding so unit tests run offline.
+/// The pull request reads of the shepherd, so unit tests run offline.
 pub trait ShepherdForge: Send + Sync {
     fn inspect_pr<'a>(
         &'a self,
@@ -106,7 +107,7 @@ pub trait ShepherdForge: Send + Sync {
     ) -> ShepherdFuture<'a, Vec<DiscoveredPr>>;
 }
 
-struct MultiForgeShepherd;
+struct GhShepherd;
 
 async fn run_gh(host: &str, args: &[&str]) -> Result<String, String> {
     let bin = forge_client::find_cli("gh").unwrap_or_else(|| std::path::PathBuf::from("gh"));
@@ -309,7 +310,7 @@ fn parse_search_results(
     Ok(out)
 }
 
-impl ShepherdForge for MultiForgeShepherd {
+impl ShepherdForge for GhShepherd {
     fn inspect_pr<'a>(
         &'a self,
         forge: ForgeKind,
@@ -318,31 +319,17 @@ impl ShepherdForge for MultiForgeShepherd {
         pr: u64,
     ) -> ShepherdFuture<'a, PrLiveObservation> {
         Box::pin(async move {
-            match forge {
-                ForgeKind::GitHub => {
-                    let num = pr.to_string();
-                    let fields = "state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
-                    let out = run_gh(
-                        forge_host,
-                        &["pr", "view", &num, "-R", repo, "--json", fields],
-                    )
-                    .await?;
-                    parse_pr_observation(&out)
-                }
-                ForgeKind::GitLab => forge_client::gitlab_inspect(forge_host, repo, pr).await,
-                ForgeKind::Bitbucket => forge_client::bitbucket_inspect(forge_host, repo, pr).await,
-                ForgeKind::Forgejo => forge_client::forgejo_inspect(forge_host, repo, pr).await,
-                ForgeKind::AzureDevOps => {
-                    forge_client::azure_devops_inspect(forge_host, repo, pr).await
-                }
-                ForgeKind::SourceHut => forge_client::sourcehut_inspect(forge_host, repo, pr).await,
-                ForgeKind::Gerrit => forge_client::gerrit_inspect(forge_host, repo, pr).await,
-                ForgeKind::Phabricator => {
-                    forge_client::phabricator_inspect(forge_host, repo, pr).await
-                }
-                ForgeKind::Tangled => forge_client::tangled_inspect(forge_host, repo, pr).await,
-                ForgeKind::CodeCommit => forge_client::codecommit_inspect(repo, pr).await,
+            if !forge.is_github() {
+                return Err(GITHUB_ONLY.to_owned());
             }
+            let num = pr.to_string();
+            let fields = "state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
+            let out = run_gh(
+                forge_host,
+                &["pr", "view", &num, "-R", repo, "--json", fields],
+            )
+            .await?;
+            parse_pr_observation(&out)
         })
     }
 
@@ -354,90 +341,77 @@ impl ShepherdForge for MultiForgeShepherd {
         author: Option<&'a str>,
     ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
         Box::pin(async move {
-            match forge {
-                ForgeKind::GitHub => {
-                    let mut found = Vec::new();
-                    let mut seen: HashSet<(String, u64)> = HashSet::new();
-                    if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
-                        if !valid_forge_login(owner) {
-                            return Err(format!("invalid GitHub owner `{owner}`"));
-                        }
-                        let out = run_gh(
-                            forge_host,
-                            &[
-                                "search",
-                                "prs",
-                                "--owner",
-                                owner,
-                                "--state",
-                                "open",
-                                "--limit",
-                                "50",
-                                "--json",
-                                "repository,number,url,isDraft,author",
-                            ],
-                        )
-                        .await?;
-                        for item in parse_search_results(forge_host, &out, TrackedPrKind::Internal)?
-                        {
-                            if seen.insert((item.repo.clone(), item.pr)) {
-                                found.push(item);
-                            }
-                        }
-                    }
-                    if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
-                        if !valid_forge_login(author) {
-                            return Err(format!("invalid GitHub author `{author}`"));
-                        }
-                        let out = run_gh(
-                            forge_host,
-                            &[
-                                "search",
-                                "prs",
-                                "--author",
-                                author,
-                                "--state",
-                                "open",
-                                "--limit",
-                                "50",
-                                "--json",
-                                "repository,number,url,isDraft,author",
-                            ],
-                        )
-                        .await?;
-                        for item in parse_search_results(forge_host, &out, TrackedPrKind::External)?
-                        {
-                            if seen.insert((item.repo.clone(), item.pr)) {
-                                found.push(item);
-                            }
-                        }
-                    }
-                    Ok(found)
+            if !forge.is_github() {
+                return Err(GITHUB_ONLY.to_owned());
+            }
+            let mut found = Vec::new();
+            let mut seen: HashSet<(String, u64)> = HashSet::new();
+            if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_forge_login(owner) {
+                    return Err(format!("invalid GitHub owner `{owner}`"));
                 }
-                ForgeKind::GitLab => forge_client::gitlab_discover(forge_host, owner, author).await,
-                ForgeKind::Gerrit => forge_client::gerrit_discover(forge_host, owner, author).await,
-                ForgeKind::Bitbucket
-                | ForgeKind::Forgejo
-                | ForgeKind::AzureDevOps
-                | ForgeKind::SourceHut
-                | ForgeKind::Phabricator
-                | ForgeKind::Tangled
-                | ForgeKind::CodeCommit => {
-                    // Tracked change requests on these forges are registered explicitly via
-                    // `vapor prs track <url>` and swept on every tick.
-                    Ok(Vec::new())
+                let out = run_gh(
+                    forge_host,
+                    &[
+                        "search",
+                        "prs",
+                        "--owner",
+                        owner,
+                        "--state",
+                        "open",
+                        "--limit",
+                        "50",
+                        "--json",
+                        "repository,number,url,isDraft,author",
+                    ],
+                )
+                .await?;
+                for item in parse_search_results(forge_host, &out, TrackedPrKind::Internal)? {
+                    if seen.insert((item.repo.clone(), item.pr)) {
+                        found.push(item);
+                    }
                 }
             }
+            if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_forge_login(author) {
+                    return Err(format!("invalid GitHub author `{author}`"));
+                }
+                let out = run_gh(
+                    forge_host,
+                    &[
+                        "search",
+                        "prs",
+                        "--author",
+                        author,
+                        "--state",
+                        "open",
+                        "--limit",
+                        "50",
+                        "--json",
+                        "repository,number,url,isDraft,author",
+                    ],
+                )
+                .await?;
+                for item in parse_search_results(forge_host, &out, TrackedPrKind::External)? {
+                    if seen.insert((item.repo.clone(), item.pr)) {
+                        found.push(item);
+                    }
+                }
+            }
+            Ok(found)
         })
     }
 }
 
 impl DaemonState {
-    /// Registers or updates a tracked pull or merge request on this host (any supported forge).
+    /// Registers or updates a tracked pull request on this host.
     pub fn track_pr(
         &self,
         req: RegisterTrackedPrRequest,
     ) -> Result<TrackedPrRecord, (StatusCode, String)> {
+        if !req.forge.is_github() {
+            return Err((StatusCode::BAD_REQUEST, GITHUB_ONLY.to_owned()));
+        }
         let (forge, forge_host, repo, pr, url) = if !req.url.trim().is_empty() {
             let parsed = parse_change_request_url(req.url.trim(), Some(req.forge))
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -638,14 +612,7 @@ impl DaemonState {
         }
 
         let discover_host = req.forge_host.as_deref().unwrap_or("");
-        let discover_forge = req
-            .forge
-            .or_else(|| {
-                (!discover_host.is_empty())
-                    .then(|| vapor_core::forge::infer_forge_from_host(discover_host))
-                    .flatten()
-            })
-            .unwrap_or_default();
+        let discover_forge = req.forge.unwrap_or_default();
         let mut response = SweepTrackedPrsResponse::default();
         if req.discover_owner.is_some() || req.discover_author.is_some() {
             let discovered = forge
@@ -704,7 +671,8 @@ impl DaemonState {
                         .followup
                         .as_ref()
                         .is_none_or(|f| f.triggered_at_secs.is_some());
-                record.state != "closed" && !done_merged
+                // A record stored for another host stays listed and is not read.
+                record.forge.is_github() && record.state != "closed" && !done_merged
             })
             .collect();
 
@@ -841,7 +809,7 @@ impl DaemonState {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate tick at startup so daemon boot stays instant.
             ticker.tick().await;
-            let forge = MultiForgeShepherd;
+            let forge = GhShepherd;
             loop {
                 ticker.tick().await;
                 if owners.is_empty() && authors.is_empty() {
@@ -975,7 +943,7 @@ pub(crate) async fn sweep_prs(
     State(state): State<DaemonState>,
     Json(body): Json<SweepTrackedPrsRequest>,
 ) -> Result<Json<SweepTrackedPrsResponse>, (StatusCode, String)> {
-    let forge = MultiForgeShepherd;
+    let forge = GhShepherd;
     let report = state.sweep_tracked_prs_with(&forge, body).await?;
     Ok(Json(report))
 }
@@ -1171,9 +1139,6 @@ mod tests {
 
     #[tokio::test]
     async fn ended_session_persists_durable_revival_and_discovery_preserves_internal_kind() {
-        use axum::{body::Body, http::Request};
-        use tower::ServiceExt;
-
         struct DiscoveringForge {
             discovered: Vec<DiscoveredPr>,
             observations: HashMap<(String, u64), PrLiveObservation>,
@@ -1207,14 +1172,6 @@ mod tests {
         }
 
         let state = DaemonState::new(Default::default(), None, None);
-        // Relay never serves /v1/prs*.
-        let relay = crate::http::relay_router(state.clone());
-        let resp = relay
-            .oneshot(Request::get("/v1/prs").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
         // Discovery returning the same owned-org PR as both External and Internal keeps Internal
         // and counts it once, and subsequent sweeps count 0 new discoveries.
         let mut observations = HashMap::new();

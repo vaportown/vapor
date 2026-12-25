@@ -5,9 +5,10 @@
 //! latest state per subject that reconciliation compares with.
 
 use super::VaporStore;
+use crate::locks::{Mutex, MutexGuard};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use std::collections::BTreeMap;
-use std::sync::{Arc, MutexGuard, TryLockError};
+use std::sync::{Arc, TryLockError};
 use std::time::{Duration, Instant};
 use vapor_events::{
     Append, Event, EventType, Page, Recorded, Refs, Retention, Subject, Timestamp, Trust, gap_after,
@@ -30,6 +31,16 @@ const KEPT_STATE: &str =
     "('harness.updated', 'harness.removed', 'session.updated', 'session.removed')";
 const COLUMNS: &str = "seq, id, source, type, time, received, host, subject, session, mission, \
     harness, project, cause, depth, trust, verified, data";
+
+/// A change of a harness, as the log has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessChange {
+    pub event_type: String,
+    pub at_secs: u64,
+    /// The session that made it, or nothing when it was the person. Empty for a session
+    /// without a record.
+    pub session: Option<String>,
+}
 
 /// The time a bounded wait reads, and how it pauses between tries. The daemon
 /// uses [`SystemClock`]; a test gives its own, so a deadline is checked without
@@ -225,8 +236,6 @@ impl VaporStore {
     /// Positions are assigned under the store's lock and committed in that order, so
     /// a reader that asks after any position never misses a later commit with a
     /// smaller position.
-    // spec[impl event.log.single]
-    // spec[impl event.envelope.identity]
     pub fn append_event(&self, append: &Append) -> Result<Option<Event>, String> {
         let mut appended = self.append_events(std::slice::from_ref(append), None)?;
         Ok(appended.pop().flatten())
@@ -248,7 +257,6 @@ impl VaporStore {
     }
 
     /// [`Self::append_events`], giving up at `deadline` when there is one.
-    // spec[impl event.log.order]
     pub fn append_events_until(
         &self,
         appends: &[Append],
@@ -284,7 +292,6 @@ impl VaporStore {
 
     /// Whether an event with this source and id was recorded, including one that
     /// retention has removed since.
-    // spec[impl event.envelope.identity]
     pub fn event_id_known(&self, source: &str, id: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(!guard
@@ -326,8 +333,6 @@ impl VaporStore {
     ///
     /// When retention removed positions after `after`, the page names that gap and
     /// starts after it.
-    // spec[impl event.log.single]
-    // spec[impl event.log.order]
     pub fn events_after(
         &self,
         host: &str,
@@ -443,6 +448,32 @@ impl VaporStore {
                 ))
             })
             .collect()
+    }
+
+    /// The newest event of these types about each harness, by the harness's ID.
+    pub fn newest_harness_changes(
+        &self,
+        types: &[&str],
+    ) -> Result<BTreeMap<String, HarnessChange>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let marks = vec!["?"; types.len()].join(",");
+        let params: Vec<SqlVal> = types.iter().map(|t| (*t).into()).collect();
+        let rows = guard.conn.query(
+            &format!(
+                "SELECT harness, type, time / 1000,
+                        CASE json_extract(data, '$.by') WHEN 'session'
+                        THEN COALESCE(session, '') END
+                 FROM events WHERE harness IS NOT NULL AND seq IN
+                 (SELECT MAX(seq) FROM events WHERE type IN ({marks}) GROUP BY harness)"
+            ),
+            &params,
+        )?;
+        let change = |row: &SqlRow| HarnessChange {
+            event_type: row.get_string(1),
+            at_secs: row.get_u64(2),
+            session: row.get_opt_string(3),
+        };
+        Ok(rows.iter().map(|r| (r.get_string(0), change(r))).collect())
     }
 
     /// Removes the oldest events beyond `policy` and returns how many it removed.
@@ -643,7 +674,7 @@ fn seq_of(row: &SqlRow) -> Option<u64> {
 
 /// Takes the store's lock, giving up at `deadline`.
 pub(crate) fn lock_until<'a, T>(
-    lock: &'a std::sync::Mutex<T>,
+    lock: &'a Mutex<T>,
     deadline: &Deadline,
 ) -> Result<MutexGuard<'a, T>, String> {
     loop {
@@ -723,7 +754,6 @@ mod tests {
         assert_eq!(page.events, vec![second]);
     }
 
-    // spec[verify event.envelope.identity]
     #[test]
     fn a_repeated_producer_id_is_recorded_once_even_after_pruning() {
         let store = VaporStore::open_in_memory("h").unwrap();
@@ -990,6 +1020,39 @@ mod tests {
             .unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest["harness/claude:work"].data, json!({ "n": 2 }));
+    }
+
+    #[test]
+    fn the_newest_change_of_a_harness_says_who_made_it() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let change = |event_type, id: &str, by: &str, session: Option<&str>| {
+            let mut draft = Draft {
+                event_type,
+                data: json!({ "by": by }),
+                ..draft(event_type, id, 0)
+            };
+            draft.refs.session = session.map(Into::into);
+            let at = Timestamp::from_millis(5_000);
+            let event = Append::built_in(draft, "h", Origin::INTERNAL, at).unwrap();
+            store.append_event(&event).unwrap();
+        };
+        change("harness.held", "claude:a", "person", None);
+        change("harness.held", "claude:b", "session", Some("s-1"));
+        change("harness.released", "claude:c", "session", None);
+        change("harness.released", "claude:a", "person", None);
+        append(&store, 1, 9);
+        let newest = store.newest_harness_changes(&["harness.held", "harness.released"]);
+        let is = |event_type: &str, session: Option<&str>| HarnessChange {
+            event_type: event_type.into(),
+            at_secs: 5,
+            session: session.map(Into::into),
+        };
+        let expected = BTreeMap::from([
+            ("claude:a".to_owned(), is("harness.released", None)),
+            ("claude:b".to_owned(), is("harness.held", Some("s-1"))),
+            ("claude:c".to_owned(), is("harness.released", Some(""))),
+        ]);
+        assert_eq!(newest.unwrap(), expected);
     }
 
     // Retention keeps the newest `updated` row of each subject below its watermark,
@@ -1262,7 +1325,6 @@ mod tests {
         // A reader that holds only its cursor, across daemon restarts (the store is
         // closed and reopened from the file) and retention, receives every retained
         // event once and in order, and learns of each removed one through a gap.
-        // spec[verify event.log.single]
         #[test]
         fn a_cursor_reader_survives_restarts_and_retention(steps in prop::collection::vec(step(), 1..40)) {
             let path = temp_db("cursor");

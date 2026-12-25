@@ -1,0 +1,157 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Small motion: the sign of whatever works, the ring around a new start, and the light behind
+//! words that have just changed.
+
+use crate::pictures::{Image, transmit};
+use crate::theme::Rgb;
+use std::fmt::Write;
+
+/// Frames, each shown for this many milliseconds.
+pub struct Film {
+    pub each: u16,
+    pub frames: Vec<Image>,
+}
+
+impl Film {
+    /// How long it plays, in milliseconds.
+    pub fn long(&self) -> u64 {
+        u64::from(self.each) * self.frames.len() as u64
+    }
+}
+
+/// Sends the frames under this number, and the terminal plays them once by itself. The picture
+/// under them is empty, so a terminal that can't move it shows nothing.
+pub fn play(out: &mut String, id: u32, film: &Film) {
+    let size = film.frames.first().map_or((1, 1), |f| f.size);
+    transmit(out, "a=t", &format!("i={id}"), &Image::empty(size));
+    for frame in &film.frames {
+        transmit(out, "a=f", &format!("i={id},z={}", film.each), frame);
+    }
+    let _ = write!(out, "\x1b_Ga=a,i={id},s=3,v=2,q=2\x1b\\");
+}
+
+/// Whatever works has this sign, a wisp of vapor that rises by one dot with each step. It always
+/// has four dots, so that a row doesn't flicker.
+const SIGN: [char; 4] = ['⢣', '⡱', '⡜', '⢎'];
+/// How long each step of it stands, in milliseconds.
+pub const STEP: u64 = 200;
+/// The same while the person works somewhere else.
+pub const SLOW: u64 = 1_000;
+
+/// The sign at this step. Each row is a step ahead of the one above it, so that a list never
+/// blinks as a whole.
+pub fn sign(step: usize, row: u16) -> char {
+    SIGN[(step % SIGN.len() + usize::from(row)) % SIGN.len()]
+}
+
+/// How long the ripple of a new session takes, in milliseconds.
+const RIPPLE: u16 = 440;
+const RINGS: u16 = 11;
+/// How far it goes, in cells to the left and right.
+pub const REACH: u16 = 26;
+/// Pixels for each cell of the ripple. It is soft and quick, so few are enough.
+const COARSE: (u16, u16) = (2, 4);
+
+/// A ring that leaves the text cursor and fades, over an area of this many cells. `from` is
+/// the cell that it starts at. The last frame is empty.
+pub fn ripple(color: Rgb, area: (u16, u16), from: (u16, u16)) -> Film {
+    let pixels = |cells: u16, each: u16| f32::from(cells) * f32::from(each);
+    let size = (
+        pixels(area.0, COARSE.0) as u32,
+        pixels(area.1, COARSE.1) as u32,
+    );
+    let start = (
+        pixels(from.0, COARSE.0),
+        pixels(from.1, COARSE.1) + f32::from(COARSE.1) / 2.0,
+    );
+    let far = pixels(REACH, COARSE.0);
+    let frame = |step: u16| {
+        let time = f32::from(step) / f32::from(RINGS);
+        // It leaves quickly and slows down.
+        let out = far * (1.0 - (1.0 - time).powi(2));
+        let thick = 3.0 + 5.0 * time;
+        Image::paint(size, |x, y| {
+            let off = ((x - start.0).hypot(y - start.1) - out).abs();
+            vec![(color, 0.3 * (1.0 - time) * (1.0 - off / thick).max(0.0))]
+        })
+    };
+    Film {
+        each: RIPPLE / RINGS,
+        frames: (1..=RINGS).map(frame).collect(),
+    }
+}
+
+/// A light behind words of this many cells. It is there at once and fades, and the last frame is
+/// empty.
+pub fn flash(color: Rgb, cells: u16) -> Film {
+    const FADES: u16 = 9;
+    let size = [cells * COARSE.0, COARSE.1].map(u32::from);
+    let frame = |step: u16| {
+        let light = 0.4 * f32::from(FADES - step) / f32::from(FADES);
+        Image::paint((size[0], size[1]), |_, _| vec![(color, light)])
+    };
+    Film {
+        each: 40,
+        frames: (0..=FADES).map(frame).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strongest(frame: &Image) -> f32 {
+        let (width, height) = (i64::from(frame.size.0), i64::from(frame.size.1));
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .map(|(x, y)| frame.solid(x, y))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_sign_of_what_works_rises_and_always_has_four_dots() {
+        // Which side the dot is on, from the upper row to the lower one.
+        let sides = |sign: char| {
+            let dots = u32::from(sign) - 0x2800;
+            [(0, 3), (1, 4), (2, 5), (6, 7)].map(|(left, right)| {
+                let on = |dot: u32| dots >> dot & 1 == 1;
+                assert_ne!(on(left), on(right), "{sign}");
+                on(right)
+            })
+        };
+        for step in 0..8 {
+            let [now, next] = [step, step + 1].map(|step| sides(sign(step, 3)));
+            assert_eq!(now[1..], next[..3]);
+        }
+        assert_ne!(sign(0, 0), sign(0, 1), "a list doesn't blink as a whole");
+    }
+
+    #[test]
+    fn a_ripple_is_short_and_leaves_nothing_behind() {
+        let film = ripple(Rgb([232, 93, 42]), (60, 14), (20, 1));
+        assert!(film.each * film.frames.len() as u16 <= 500);
+        assert!(strongest(&film.frames[film.frames.len() - 1]) < 0.01);
+        assert!(strongest(&film.frames[0]) > 0.1);
+        let mut out = String::new();
+        play(&mut out, 7, &film);
+        assert!(
+            out.ends_with("\x1b_Ga=a,i=7,s=3,v=2,q=2\x1b\\"),
+            "plays once"
+        );
+        assert!(out.len() < 24_000, "{} bytes", out.len());
+    }
+
+    #[test]
+    fn a_flash_is_there_at_once_and_fades() {
+        let film = flash(Rgb([232, 93, 42]), 10);
+        let light: Vec<_> = film.frames.iter().map(strongest).collect();
+        assert!(light[0] > 0.3 && light[light.len() - 1] < 0.01, "{light:?}");
+        assert!(light.windows(2).all(|pair| pair[1] < pair[0]), "{light:?}");
+        assert!(film.long() <= 400);
+        let mut out = String::new();
+        play(&mut out, 7, &film);
+        assert!(out.len() < 3_000, "{} bytes", out.len());
+    }
+}

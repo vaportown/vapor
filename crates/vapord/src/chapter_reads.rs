@@ -9,12 +9,13 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
+use std::future::Future;
 use std::sync::Arc;
-use std::{future::Future, sync::Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use vapor_proto::chapters::PendingTurn;
 use vapor_search::history::DigestSource;
-use vapor_store::mission_effects::digest::Reserved;
+use vapor_store::locks::Mutex;
+use vapor_store::summaries::digest::Reserved;
 
 /// Preparing the reservation does not spend anything. The worker that owns
 /// the live client is the only place the database write can run.
@@ -127,7 +128,6 @@ impl ChapterReads {
     /// Only the live process can request the grant. Neither a failed
     /// handshake nor an expired worker can commit it. Always join a refused
     /// client before the caller returns the lease to the pool.
-    // spec[impl helper.vendor-setting] spec[impl helper.leased+2]
     pub(crate) async fn call_subscription<T: Send + 'static>(
         &self,
         source: &DigestSource,
@@ -309,7 +309,6 @@ mod tests {
         }
     }
 
-    // spec[verify helper.vendor-setting] spec[verify helper.leased+2]
     #[tokio::test]
     async fn live_client_needs_a_fresh_reservation_before_any_input() {
         tokio::time::timeout(std::time::Duration::from_secs(5), exercise_grant())

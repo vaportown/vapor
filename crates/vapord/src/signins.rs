@@ -84,7 +84,6 @@ pub(crate) fn replace(
     }
 }
 
-// spec[impl harness.identity.not-fungible]
 pub(crate) fn present(
     logins: &Logins,
     codex: &[NativeCodexDisplay],
@@ -147,7 +146,6 @@ mod tests {
     use super::*;
     use vapor_proto::UsageSnapshot;
 
-    // spec[verify harness.identity.not-fungible]
     #[test]
     fn only_current_local_seats_share_a_login() {
         let root = tempfile::tempdir().unwrap();

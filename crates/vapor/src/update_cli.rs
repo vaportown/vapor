@@ -62,7 +62,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-// spec[impl update.install.package-manager]
 fn external_update(method: InstallMethod) {
     if method == InstallMethod::Unknown {
         println!("Check how this copy was installed before replacing it.");
@@ -79,7 +78,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let opts = parse(args)?;
     if opts.help {
         println!(
-            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Go back to the newest kept older release"
+            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Return to a previous release and pause automatic installs"
         );
         return Ok(0);
     }
@@ -99,9 +98,17 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let channel = opts.channel.unwrap_or(ctx.settings.channel);
     if opts.rollback {
         let blocked = blocked_releases(&ctx, channel).await;
-        let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
+        let (from, to, paused) =
+            blocking(ctx.clone(), move |u| u.manual_rollback(&blocked)).await?;
         record_switch(&from, &to, UpdateMethod::Manual);
-        println!("Rolled back from Vapor {from} to {to}.");
+        if paused {
+            println!("Vapor stays at {to} until you run `vapor update`.");
+        } else {
+            eprintln!(
+                "Vapor returned to {to} but couldn't pause automatic updates. Set `mode = \"notify\"` under `[update]` in {} and run `vapor daemon restart`.",
+                ctx.config_dir.join("config.toml").display()
+            );
+        }
         report_daemon(&to).await;
         return Ok(0);
     }
@@ -171,7 +178,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             if opts.check_only {
                 println!(
-                    "Run `vapor update --rollback` to go back to the newest kept older release."
+                    "Run `vapor update` to go back and keep your update settings. To pause automatic installs as well, run `vapor update --rollback`."
                 );
                 return Ok(0);
             }
@@ -295,8 +302,8 @@ async fn finish(ctx: &Context, version: &Version) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Says what the running daemon does next: it restarts into the new release once no
-/// session is running.
+/// Says what the running daemon does next: it restarts into the new release once its
+/// own jobs are done.
 async fn report_daemon(version: &Version) {
     let Some(daemon) = daemon_info().await else {
         return;
@@ -304,13 +311,13 @@ async fn report_daemon(version: &Version) {
     if Version::parse(&daemon.version).as_ref() == Some(version) {
         return;
     }
-    match daemon.live_sessions {
+    match daemon.running_jobs {
         Some(0) => println!(
-            "vapord {} restarts into {version} within a few minutes.",
+            "vapord {} restarts into {version} within a minute. Your sessions keep running.",
             daemon.version
         ),
-        Some(live) => println!(
-            "vapord {} keeps running while {live} session(s) are open, then restarts into {version}. Run `vapor daemon restart` to restart it sooner.",
+        Some(jobs) => println!(
+            "vapord {} restarts into {version} when {jobs} job(s) are done. Your sessions keep running.",
             daemon.version
         ),
         None => println!(
@@ -324,9 +331,7 @@ async fn report_daemon(version: &Version) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonInfo {
     pub version: String,
-    /// `None` for a daemon older than self-update.
-    pub live_sessions: Option<u32>,
-    /// Trigger runs and landings the daemon has in progress; `None` for an older daemon.
+    /// Turns of managers and landings in progress; `None` for a daemon older than self-update.
     pub running_jobs: Option<u32>,
     pub update_pending: Option<String>,
 }
@@ -353,7 +358,6 @@ pub(crate) async fn daemon_info() -> Option<DaemonInfo> {
     {
         return Some(DaemonInfo {
             version,
-            live_sessions: meta.live_sessions,
             running_jobs: meta.running_jobs,
             update_pending: meta.update_pending.flatten().map(|p| p.version),
         });
@@ -361,16 +365,9 @@ pub(crate) async fn daemon_info() -> Option<DaemonInfo> {
     let health = client.health_info().await.ok()??;
     Some(DaemonInfo {
         version: health.version,
-        live_sessions: None,
         running_jobs: None,
         update_pending: None,
     })
-}
-
-/// Whether a session in `state` is still running.
-pub(crate) fn is_live(state: vapor_proto::TaskState) -> bool {
-    use vapor_proto::TaskState::*;
-    matches!(state, Launching | Working | Waiting | Idle)
 }
 
 /// A session can start a sibling helper long after the next update. Keep its
@@ -434,7 +431,7 @@ pub fn daily_notice() {
     } else if let Some(v) = state.installed.as_deref().and_then(Version::parse) {
         state.installed = None;
         format!(
-            "Vapor {v} was installed in the background; vapord restarts into it when no session is running."
+            "Vapor {v} was installed in the background. vapord restarts into it by itself, and your sessions keep running."
         )
     } else {
         return;

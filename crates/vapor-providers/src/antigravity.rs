@@ -1,32 +1,28 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! First-class Antigravity (`agy`) provider adapter for Vapor.
-//!
-//! Handles model catalog parsing, `agy usage --json` quota snapshots,
-//! title-command status callbacks (storing only SHA-256 email digests),
-//! `transcript.jsonl` tail error classification, ACP public-turn extraction,
-//! and `ProviderAdapter` spawn/handoff construction.
+//! The adapter for Antigravity (`agy`): its model catalog, the quotas from
+//! `agy usage --json`, and how a session starts and is handed over.
 
 mod opus;
 pub use opus::OpusAllowance;
 
-use crate::stage::{HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path};
+use crate::stage::{
+    HandoffAction, HandoffHistory, HandoffSource, generate_handoff_id, handoff_json_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use vapor_core::typed_input;
-use vapor_core::{OscStatus, ProviderAdapter, SpawnSpec};
+use vapor_core::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{
-    AccountRecord, BasisPoints, HandoffBundle, ProviderKind, PublicTurn, QuotaGroup, QuotaWindow,
-    SessionId, UsageSnapshot,
+    AccountRecord, BasisPoints, HandoffBundle, ProviderKind, QuotaGroup, QuotaWindow, SessionId,
+    UsageSnapshot,
 };
 
 /// The meter and the catalog refer to the same host-wide login. Pass all
 /// local enrollments, including holds, before checking readiness.
-// spec[impl harness.slot.exclusive-switching]
 pub fn native_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
 ) -> Option<&'a AccountRecord> {
@@ -69,7 +65,6 @@ pub fn local_owner<'a>(
 /// Resolve the same login as the meter before a pause, preference or
 /// exclusion can change which name looks available. Only the local listener
 /// can treat another spelling of this installation as a matching pin.
-// spec[impl harness.slot.exclusive-switching]
 pub fn slot_admission(
     ledger: &vapor_core::PoolLedger,
     req: &vapor_proto::AcquireLeaseRequest,
@@ -122,8 +117,15 @@ pub const WEEKLY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
 const MAX_CONTINUATION_TAIL_CHARS: usize = 4_000;
 
+/// The refusals that the screen shows stand in `vapor-vt` too: a limit that only one of the
+/// two readers knows doesn't move the session.
 pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "individual quota reached",
+    "third-party quota reached",
+    "quota limit",
+    "credits balance is too low",
+    "prepaid balance is insufficient",
+    "spending limit was reached",
     "quota exceeded",
     "quota for this model",
     "exhausted your quota",
@@ -133,21 +135,16 @@ pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "resource_exhausted (code 429)",
 ];
 
-pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &[
-    "the stream was interrupted.",
-    "unavailable (code 503)",
-    "internal (code 500)",
-    "deadline exceeded",
-    "connection reset by peer",
-    "stream idle timeout",
-];
+const MAX_RECENT_TURNS: usize = 20;
 
-const PRIVATE_TRANSCRIPT_MARKERS: &[&str] = &[
-    ".gemini/antigravity-cli/brain",
+/// The folder of all conversations: their logs, and the documents that the agent writes.
+const PRIVATE_FOLDER: &str = ".gemini/antigravity-cli/brain";
+const LOG_PATHS: [&str; 3] = [
     ".system_generated/logs",
     "transcript_full.jsonl",
     "transcript.jsonl",
 ];
+const REDACTED_PATH: &str = "[redacted private transcript path]";
 
 /// A model entry parsed from tab-separated `agy models` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +257,12 @@ pub fn only_third_party_limit(account: &AccountRecord, now_secs: u64) -> bool {
 pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, String> {
     let root: Value =
         serde_json::from_str(json).map_err(|e| format!("invalid agy usage JSON: {e}"))?;
+
+    // A failed refresh may still show the previous buckets. It cannot
+    // establish that a blocked account is serving requests again.
+    if matches!(root["status"].as_str(), Some("ERROR" | "FAILED")) {
+        return Err("Antigravity could not refresh usage.".into());
+    }
 
     let payload = root
         .get("command")
@@ -732,314 +735,24 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Activity state reported by Antigravity's `--settings '{"title":{"type":"command",...}}'` callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgyActivityState {
-    ToolRunning,
-    Idle,
-    Working,
-    ToolConfirmationPending,
-    PendingInputs,
-}
-
-impl AgyActivityState {
-    pub fn to_osc_status(self) -> OscStatus {
-        match self {
-            Self::Idle => OscStatus::Idle,
-            Self::Working | Self::ToolRunning => OscStatus::Working,
-            Self::ToolConfirmationPending | Self::PendingInputs => OscStatus::Blocked,
-        }
-    }
-}
-
-/// Parsed payload from Antigravity's title-command callback.
-///
-/// Raw email addresses are never stored; only [`Self::email_sha256`] is kept.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgyTitleStatus {
-    pub state: AgyActivityState,
-    pub pending_inputs: usize,
-    pub email_sha256: Option<String>,
-    pub plan: Option<String>,
-}
-
-/// Computes the lowercased SHA-256 hex digest of an email address (trimmed and lowercased).
-pub fn email_digest_sha256(email: &str) -> String {
-    let normalized = email.trim().to_ascii_lowercase();
-    let digest = Sha256::digest(normalized.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
-/// Parses the JSON status payload delivered to Antigravity's title command hook.
-pub fn parse_title_callback(json: &str) -> Result<AgyTitleStatus, String> {
-    let root: Value =
-        serde_json::from_str(json).map_err(|e| format!("invalid agy title callback JSON: {e}"))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "agy title callback payload must be a JSON object".to_string())?;
-
-    let pending_inputs = obj
-        .get("pending_inputs")
-        .or_else(|| obj.get("pendingInputs"))
-        .map(parse_pending_inputs_count)
-        .unwrap_or(0);
-
-    let state = if let Some(raw_state) = obj
-        .get("status")
-        .or_else(|| obj.get("state"))
-        .and_then(Value::as_str)
-    {
-        parse_activity_state(raw_state)?
-    } else if obj
-        .get("tool_confirmation_pending")
-        .or_else(|| obj.get("toolConfirmationPending"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        AgyActivityState::ToolConfirmationPending
-    } else if pending_inputs > 0 {
-        AgyActivityState::PendingInputs
-    } else if obj
-        .get("tool_running")
-        .or_else(|| obj.get("toolRunning"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        AgyActivityState::ToolRunning
-    } else if obj.get("working").and_then(Value::as_bool).unwrap_or(false) {
-        AgyActivityState::Working
-    } else if obj.get("idle").and_then(Value::as_bool).unwrap_or(false) {
-        AgyActivityState::Idle
-    } else {
-        return Err("agy title callback missing recognizable activity state".to_string());
-    };
-
-    let account_obj = obj.get("account").and_then(Value::as_object);
-
-    let email_sha256 = obj
-        .get("email")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            account_obj
-                .and_then(|a| a.get("email"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(email_digest_sha256);
-
-    let plan = obj
-        .get("plan")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            account_obj
-                .and_then(|a| a.get("plan"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    Ok(AgyTitleStatus {
-        state,
-        pending_inputs,
-        email_sha256,
-        plan,
-    })
-}
-
-fn parse_pending_inputs_count(val: &Value) -> usize {
-    if let Some(n) = val.as_u64() {
-        return n as usize;
-    }
-    if let Some(arr) = val.as_array() {
-        return arr.len();
-    }
-    if let Some(b) = val.as_bool() {
-        return usize::from(b);
-    }
-    0
-}
-
-fn parse_activity_state(raw: &str) -> Result<AgyActivityState, String> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "idle" => Ok(AgyActivityState::Idle),
-        "working" => Ok(AgyActivityState::Working),
-        "tool_running" | "toolrunning" => Ok(AgyActivityState::ToolRunning),
-        "tool_confirmation_pending" | "toolconfirmationpending" => {
-            Ok(AgyActivityState::ToolConfirmationPending)
-        }
-        "pending_inputs" | "pendinginputs" => Ok(AgyActivityState::PendingInputs),
-        other => Err(format!("unknown agy activity state: {other}")),
-    }
-}
-
-/// Classification of the latest terminal error in Antigravity's `transcript.jsonl`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgyErrorCause {
-    Quota,
-    Transient,
-}
-
-/// Inspects the latest non-`CHECKPOINT` record in `transcript.jsonl` for
-/// `type == "ERROR_MESSAGE"`, `source == "SYSTEM"`, `status == "DONE"` and
-/// classifies quota vs transient failures.
-pub fn classify_transcript_tail(jsonl: &str) -> Option<AgyErrorCause> {
-    for raw_line in jsonl.lines().rev() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-            // A malformed/truncated tail line is not a completed system error.
-            return None;
-        };
-        let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
-        if record_type == "CHECKPOINT" {
-            continue;
-        }
-
-        let source = record.get("source").and_then(Value::as_str).unwrap_or("");
-        let status = record.get("status").and_then(Value::as_str).unwrap_or("");
-        if record_type != "ERROR_MESSAGE" || source != "SYSTEM" || status != "DONE" {
-            return None;
-        }
-
-        let mut text_buf = String::new();
-        collect_strings(&record, &mut text_buf);
-        let lower = text_buf.to_ascii_lowercase();
-
-        if QUOTA_ERROR_PATTERNS.iter().any(|pat| lower.contains(pat)) {
-            return Some(AgyErrorCause::Quota);
-        }
-        if TRANSIENT_ERROR_PATTERNS
-            .iter()
-            .any(|pat| lower.contains(pat))
-        {
-            return Some(AgyErrorCause::Transient);
-        }
-        return None;
-    }
-
-    None
-}
-
-fn collect_strings(val: &Value, out: &mut String) {
-    match val {
-        Value::String(s) => {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(s);
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                collect_strings(item, out);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values() {
-                collect_strings(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Extracts only public user/assistant turns (`user_message_chunk` and
-/// `agent_message_chunk`) from ACP messages, excluding thoughts and tool calls.
-pub fn extract_acp_public_turns(acp_messages: &[Value]) -> Vec<PublicTurn> {
-    let mut turns: Vec<PublicTurn> = Vec::new();
-
-    for msg in acp_messages {
-        let update = msg
-            .get("params")
-            .and_then(|p| p.get("update"))
-            .unwrap_or(msg);
-
-        let kind = update
-            .get("sessionUpdate")
-            .or_else(|| update.get("session_update"))
-            .or_else(|| update.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let role = match kind {
-            "user_message_chunk" => "user",
-            "agent_message_chunk" => "assistant",
-            _ => continue,
-        };
-
-        let text = extract_acp_chunk_text(update);
-        if text.is_empty() {
-            continue;
-        }
-
-        if let Some(last) = turns.last_mut()
-            && last.role == role
-        {
-            last.text.push_str(&text);
-        } else {
-            turns.push(PublicTurn {
-                role: role.to_string(),
-                text,
-            });
-        }
-    }
-
-    turns
-}
-
-fn extract_acp_chunk_text(update: &Value) -> String {
-    if let Some(content) = update.get("content") {
-        return extract_text_from_content(content);
-    }
-    update
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn extract_text_from_content(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Object(map) => {
-            if let Some(block_type) = map.get("type").and_then(Value::as_str)
-                && block_type != "text"
-            {
-                return String::new();
-            }
-            map.get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        }
-        Value::Array(items) => {
-            let mut joined = String::new();
-            for item in items {
-                joined.push_str(&extract_text_from_content(item));
-            }
-            joined
-        }
-        _ => String::new(),
-    }
-}
-
-/// Returns `true` if `value` references a private Antigravity transcript path.
-pub fn contains_private_transcript_path(value: &str) -> bool {
+fn names_a_log(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    PRIVATE_TRANSCRIPT_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
+    LOG_PATHS.iter().any(|path| lower.contains(path))
+}
+
+fn contains_private_transcript_path(value: &str) -> bool {
+    value.to_ascii_lowercase().contains(PRIVATE_FOLDER) || names_a_log(value)
+}
+
+/// Takes the paths of Antigravity's logs out of a request. All other words stay, also the path
+/// of a document in the same folder: the agent was asked to read it.
+pub fn without_log_paths(request: &str) -> String {
+    let words = request.split_inclusive(char::is_whitespace);
+    let public = words.map(|word| match word.trim_end() {
+        path if names_a_log(path) => word.replace(path, REDACTED_PATH),
+        _ => word.to_owned(),
+    });
+    public.collect()
 }
 
 /// Redacts lines referencing private Antigravity transcript paths from a screen tail.
@@ -1047,7 +760,7 @@ pub fn sanitize_public_screen_tail(screen_tail: &str) -> String {
     let mut lines = Vec::new();
     for line in screen_tail.lines() {
         if contains_private_transcript_path(line) {
-            lines.push("[redacted private transcript path]".to_string());
+            lines.push(REDACTED_PATH.to_string());
         } else {
             lines.push(line.to_string());
         }
@@ -1055,38 +768,17 @@ pub fn sanitize_public_screen_tail(screen_tail: &str) -> String {
     lines.join("\n")
 }
 
-/// First-class Vapor [`ProviderAdapter`] for Antigravity (`agy`).
-#[derive(Debug, Clone, Default)]
-pub struct AntigravityAdapter {
-    /// Optional binary path override (defaults to `VAPOR_AGY_BIN` -> `OH_AGY_BIN` -> `"agy"`).
-    pub bin_override: Option<String>,
-    /// Optional title-callback command wired via `--settings '{"title":{"type":"command","command":"..."}}'`.
-    pub title_command: Option<String>,
-}
+/// Starts Antigravity (`agy`) and hands its sessions over.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AntigravityAdapter;
 
 impl AntigravityAdapter {
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 
-    pub fn with_bin(bin: impl Into<String>) -> Self {
-        Self {
-            bin_override: Some(bin.into()),
-            title_command: None,
-        }
-    }
-
-    pub fn with_title_command(mut self, command: impl Into<String>) -> Self {
-        self.title_command = Some(command.into());
-        self
-    }
-
-    fn resolve_bin(&self) -> String {
-        resolve_agy_bin_with(self.bin_override.as_deref(), |key| std::env::var(key).ok())
-    }
-
-    /// A live PTY has the screen and the wrapper's resume or recap decision.
-    /// Antigravity's native transcript stays with the original harness.
+    /// The next client hears what the agent was asked and has not finished, and sees the last
+    /// screen. Antigravity's own answers, its steps, and the paths of its logs stay with it.
     pub fn build_session_handoff(
         session_id: &SessionId,
         cwd: &str,
@@ -1094,84 +786,7 @@ impl AntigravityAdapter {
         target_account: &AccountRecord,
         screen_tail: &str,
         handoff_dir: &Path,
-        source: HandoffSource<'_>,
-    ) -> Result<HandoffBundle, String> {
-        // An interrupted recap can retain the public request and answer it
-        // started with. Read the local log only to establish that association.
-        let previous = source.previous.filter(|prior| {
-            prior.session_id == *session_id
-                && prior.target_account == source_account.id
-                && !prior
-                    .active_prompt
-                    .as_deref()
-                    .is_some_and(contains_private_transcript_path)
-                && !prior
-                    .recent_turns
-                    .iter()
-                    .any(|turn| contains_private_transcript_path(&turn.text))
-                && source
-                    .path
-                    .and_then(|path| {
-                        crate::interrupted::read_tail(path, crate::interrupted::DEFAULT_TAIL_BYTES)
-                            .ok()
-                    })
-                    .is_some_and(|tail| {
-                        crate::interrupted::agy_continues_handoff(
-                            &tail,
-                            &typed_input::join_lines(&prior.continuation_prompt),
-                        )
-                    })
-        });
-        Self::build_public_handoff(
-            session_id,
-            cwd,
-            source_account,
-            target_account,
-            screen_tail,
-            previous.map_or_else(Vec::new, |prior| prior.recent_turns.clone()),
-            handoff_dir,
-            previous,
-            source.action,
-        )
-    }
-
-    /// Builds a public-only [`HandoffBundle`] including extracted ACP public turns,
-    /// writes the private handoff JSON to `handoff_dir`, and returns the bundle.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_handoff_with_turns(
-        &self,
-        session_id: &SessionId,
-        cwd: &str,
-        source_account: &AccountRecord,
-        target_account: &AccountRecord,
-        screen_tail: &str,
-        recent_turns: Vec<PublicTurn>,
-        handoff_dir: &Path,
-    ) -> Result<HandoffBundle, String> {
-        Self::build_public_handoff(
-            session_id,
-            cwd,
-            source_account,
-            target_account,
-            screen_tail,
-            recent_turns,
-            handoff_dir,
-            None,
-            HandoffAction::Resume,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_public_handoff(
-        session_id: &SessionId,
-        cwd: &str,
-        source_account: &AccountRecord,
-        target_account: &AccountRecord,
-        screen_tail: &str,
-        recent_turns: Vec<PublicTurn>,
-        handoff_dir: &Path,
-        previous: Option<&HandoffBundle>,
-        action: HandoffAction,
+        mut source: HandoffSource<'_>,
     ) -> Result<HandoffBundle, String> {
         let dir_str = handoff_dir.to_string_lossy();
         if contains_private_transcript_path(&dir_str) {
@@ -1179,26 +794,33 @@ impl AntigravityAdapter {
                 "refusing to write handoff into private transcript directory: {dir_str}"
             ));
         }
-        if recent_turns
-            .iter()
-            .any(|t| contains_private_transcript_path(&t.text))
-        {
-            return Err(
-                "refusing to include private transcript path in public handoff turns".into(),
-            );
+        let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
+        let mut unread = None;
+        if let Some(path) = source.path {
+            match crate::completed_turn::antigravity_asked(path, MAX_RECENT_TURNS) {
+                Ok(asked) => history = asked,
+                Err(_) => unread = Some(source.unread(&mut history)),
+            }
+        }
+        let mut active_prompt = history.last_request();
+        let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
+        let background_note = unread.or(inherited);
+        let (mut recent_turns, last_final_answer_index) = history.finish();
+        for turn in &mut recent_turns {
+            turn.text = without_log_paths(&turn.text);
         }
 
         let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);
         let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
         let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
-
+        let note = background_note.as_deref();
         // Codex can replace pasted text with a character count. Keep the
         // screen copy in the file so the editor can show the complete request.
-        // spec[impl typed-prompt.copied-data]
         let continuation_prompt = if target_account.provider == ProviderKind::Codex {
-            action.prompt(cwd, &handoff_path, &[])
+            source.action.prompt(cwd, &handoff_path, &[note])
         } else {
-            build_continuation_prompt(action, &handoff_path, cwd, &redacted_screen_tail)
+            let screen = &redacted_screen_tail;
+            build_continuation_prompt(source.action, &handoff_path, cwd, note, screen)
         };
 
         let bundle = HandoffBundle {
@@ -1209,29 +831,24 @@ impl AntigravityAdapter {
             source_account: source_account.id.clone(),
             target_provider: target_account.provider,
             target_account: target_account.id.clone(),
-            active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),
+            active_prompt: active_prompt.as_deref().map(without_log_paths),
             recent_turns,
-            last_final_answer_index: previous.and_then(|prior| prior.last_final_answer_index),
-            background_note: None,
+            last_final_answer_index,
+            background_note,
             redacted_screen_tail,
             staged_transcript_path: None,
             watermark: None,
             continuation_prompt,
         };
 
-        action
+        source
+            .action
             .save(handoff_dir, bundle)
             .map_err(|err| format!("failed to write Antigravity handoff JSON: {err}"))
     }
 }
 
-fn resolve_agy_bin_with<F>(override_bin: Option<&str>, lookup_env: F) -> String
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if let Some(bin) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
-        return bin.to_string();
-    }
+fn resolve_agy_bin_with(lookup_env: impl Fn(&str) -> Option<String>) -> String {
     for key in ["VAPOR_AGY_BIN", "OH_AGY_BIN"] {
         if let Some(val) = lookup_env(key) {
             let trimmed = val.trim();
@@ -1247,6 +864,7 @@ fn build_continuation_prompt(
     action: HandoffAction,
     handoff_path: &Path,
     cwd: &str,
+    note: Option<&str>,
     redacted_tail: &str,
 ) -> String {
     // The limit notice, error ID and editor borders alone can use most of
@@ -1257,7 +875,7 @@ fn build_continuation_prompt(
         .filter(|(work, footer)| !work.trim().is_empty() && footer.contains("\nError ID: "))
         .map_or(redacted_tail, |(work, _)| work.trim_end());
     let tail_excerpt = truncate_tail(preview, MAX_CONTINUATION_TAIL_CHARS);
-    let mut prompt = action.prompt(cwd, handoff_path, &[]);
+    let mut prompt = action.prompt(cwd, handoff_path, &[note]);
     if !tail_excerpt.trim().is_empty() {
         // The previous session's screen holds text from anywhere it showed (pages, files,
         // tool output). It goes in only as a quoted block that says it is data, with
@@ -1323,21 +941,6 @@ impl ProviderAdapter for AntigravityAdapter {
             argv.push("--model".to_string());
             argv.push(m.to_string());
         }
-        if let Some(cmd) = self
-            .title_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let settings = serde_json::json!({
-                "title": {
-                    "type": "command",
-                    "command": cmd,
-                }
-            });
-            argv.push("--settings".to_string());
-            argv.push(settings.to_string());
-        }
         argv.extend(extra_args.iter().cloned());
 
         let env = vec![
@@ -1349,7 +952,7 @@ impl ProviderAdapter for AntigravityAdapter {
         ];
 
         Ok(SpawnSpec {
-            program: self.resolve_bin(),
+            program: resolve_agy_bin_with(|key| std::env::var(key).ok()),
             argv,
             env,
             cwd: cwd.to_string(),
@@ -1366,14 +969,19 @@ impl ProviderAdapter for AntigravityAdapter {
         screen_tail: &str,
         handoff_dir: &Path,
     ) -> Result<HandoffBundle, String> {
-        self.build_handoff_with_turns(
+        let source = HandoffSource {
+            path: None,
+            action: HandoffAction::Resume,
+            previous: None,
+        };
+        Self::build_session_handoff(
             session_id,
             cwd,
             source_account,
             target_account,
             screen_tail,
-            Vec::new(),
             handoff_dir,
+            source,
         )
     }
 }
@@ -1381,9 +989,10 @@ impl ProviderAdapter for AntigravityAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completed_turn::antigravity_rows::{framed, shortened};
     use serde_json::json;
     use std::fs;
-    use vapor_proto::{AccountId, AccountReadiness};
+    use vapor_proto::{AccountId, AccountReadiness, PublicTurn};
 
     fn sample_account(id: &str, provider: ProviderKind) -> AccountRecord {
         AccountRecord {
@@ -1402,7 +1011,6 @@ mod tests {
         }
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[test]
     fn explicit_origin_selects_the_login_before_host_affinity() {
         use vapor_proto::{
@@ -1704,199 +1312,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_title_callback_and_hashes_email() {
-        let payload = r#"{
-            "status": "tool_confirmation_pending",
-            "pending_inputs": 2,
-            "email": "  Alice@Example.COM ",
-            "plan": "ultra"
-        }"#;
-        let parsed = parse_title_callback(payload).expect("valid title callback");
-        assert_eq!(parsed.state, AgyActivityState::ToolConfirmationPending);
-        assert_eq!(parsed.state.to_osc_status(), OscStatus::Blocked);
-        assert_eq!(parsed.pending_inputs, 2);
-        assert_eq!(parsed.plan.as_deref(), Some("ultra"));
-        assert_eq!(
-            parsed.email_sha256.as_deref(),
-            Some(email_digest_sha256("alice@example.com").as_str())
-        );
-
-        // Verify SHA-256 digest is lowercase 64-char hex and never leaks raw email.
-        let digest = email_digest_sha256("Alice@Example.com");
-        assert_eq!(digest.len(), 64);
-        assert!(digest.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
-        let serialized = serde_json::to_string(&parsed).unwrap();
-        assert!(
-            !serialized
-                .to_ascii_lowercase()
-                .contains("alice@example.com")
-        );
-
-        for (raw, expected) in [
-            ("idle", AgyActivityState::Idle),
-            ("working", AgyActivityState::Working),
-            ("tool_running", AgyActivityState::ToolRunning),
-            ("pending_inputs", AgyActivityState::PendingInputs),
-        ] {
-            let p = format!(r#"{{"status":"{raw}"}}"#);
-            assert_eq!(parse_title_callback(&p).unwrap().state, expected);
-        }
-    }
-
-    #[test]
-    fn classifies_transcript_tail_quota_vs_transient_ignoring_checkpoints() {
-        let quota_tail = concat!(
-            r#"{"type":"USER_MESSAGE","source":"USER","status":"DONE","text":"hi"}"#,
-            "\n",
-            r#"{"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"RESOURCE_EXHAUSTED (code 429): You have exhausted your quota"}"#,
-            "\n",
-            r#"{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}"#,
-            "\n"
-        );
-        assert_eq!(
-            classify_transcript_tail(quota_tail),
-            Some(AgyErrorCause::Quota)
-        );
-
-        let transient_tail = concat!(
-            r#"{"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","message":"UNAVAILABLE (code 503): upstream failed"}"#,
-            "\n",
-            r#"{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}"#,
-            "\n"
-        );
-        assert_eq!(
-            classify_transcript_tail(transient_tail),
-            Some(AgyErrorCause::Transient)
-        );
-
-        // Earlier error followed by a normal agent message must NOT trigger.
-        let recovered = concat!(
-            r#"{"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"quota exceeded"}"#,
-            "\n",
-            r#"{"type":"AGENT_MESSAGE","source":"AGENT","status":"DONE","text":"recovered"}"#,
-            "\n",
-            r#"{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}"#,
-            "\n"
-        );
-        assert_eq!(classify_transcript_tail(recovered), None);
-
-        // Non-DONE or non-SYSTEM errors must NOT trigger.
-        let wrong_source =
-            r#"{"type":"ERROR_MESSAGE","source":"AGENT","status":"DONE","error":"quota exceeded"}"#;
-        assert_eq!(classify_transcript_tail(wrong_source), None);
-
-        let wrong_status = r#"{"type":"ERROR_MESSAGE","source":"SYSTEM","status":"RUNNING","error":"quota exceeded"}"#;
-        assert_eq!(classify_transcript_tail(wrong_status), None);
-
-        // Every documented transient pattern matches.
-        for pat in TRANSIENT_ERROR_PATTERNS {
-            let line = json!({
-                "type": "ERROR_MESSAGE",
-                "source": "SYSTEM",
-                "status": "DONE",
-                "error": pat,
-            })
-            .to_string();
-            assert_eq!(
-                classify_transcript_tail(&line),
-                Some(AgyErrorCause::Transient),
-                "expected transient for pattern `{pat}`"
-            );
-        }
-
-        // Every documented quota pattern matches.
-        for pat in QUOTA_ERROR_PATTERNS {
-            let line = json!({
-                "type": "ERROR_MESSAGE",
-                "source": "SYSTEM",
-                "status": "DONE",
-                "error": pat,
-            })
-            .to_string();
-            assert_eq!(
-                classify_transcript_tail(&line),
-                Some(AgyErrorCause::Quota),
-                "expected quota for pattern `{pat}`"
-            );
-        }
-    }
-
-    #[test]
-    fn extracts_only_acp_public_turns() {
-        let messages = vec![
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "user_message_chunk",
-                        "content": { "type": "text", "text": "Fix the " }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "user_message_chunk",
-                        "content": { "type": "text", "text": "parser." }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": { "type": "text", "text": "secret internal reasoning" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "tc-1",
-                        "title": "read_file"
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Done!" }
-                    }
-                }
-            }),
-        ];
-
-        let turns = extract_acp_public_turns(&messages);
-        assert_eq!(
-            turns,
-            vec![
-                PublicTurn {
-                    role: "user".into(),
-                    text: "Fix the parser.".into(),
-                },
-                PublicTurn {
-                    role: "assistant".into(),
-                    text: "Done!".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn adapter_spawn_spec_and_bin_resolution() {
         assert_eq!(
-            resolve_agy_bin_with(None, |k| {
+            resolve_agy_bin_with(|k| {
                 if k == "VAPOR_AGY_BIN" {
                     Some("/opt/bin/vapor-agy".into())
                 } else if k == "OH_AGY_BIN" {
@@ -1908,7 +1326,7 @@ mod tests {
             "/opt/bin/vapor-agy"
         );
         assert_eq!(
-            resolve_agy_bin_with(None, |k| {
+            resolve_agy_bin_with(|k| {
                 if k == "OH_AGY_BIN" {
                     Some("/opt/bin/oh-agy".into())
                 } else {
@@ -1917,10 +1335,9 @@ mod tests {
             }),
             "/opt/bin/oh-agy"
         );
-        assert_eq!(resolve_agy_bin_with(None, |_| None), "agy");
+        assert_eq!(resolve_agy_bin_with(|_| None), "agy");
 
-        let adapter = AntigravityAdapter::with_bin("/usr/local/bin/agy")
-            .with_title_command("/usr/local/bin/vapor-title-hook");
+        let adapter = AntigravityAdapter::new();
         assert_eq!(adapter.kind(), ProviderKind::Antigravity);
         assert!(!adapter.supports_images());
 
@@ -1934,7 +1351,6 @@ mod tests {
             )
             .expect("spawn spec");
 
-        assert_eq!(spec.program, "/usr/local/bin/agy");
         assert_eq!(spec.cwd, "/tmp/work");
         assert!(spec.initial_prompt_via_queue);
         assert_eq!(
@@ -1942,15 +1358,7 @@ mod tests {
             ["--prompt-interactive=--flag-like\nsecond line"],
             "agy refuses a bare prompt argument"
         );
-        assert_eq!(&spec.argv[0..2], &["--model", "gemini-2.5-pro"]);
-        assert_eq!(spec.argv[2], "--settings");
-        let settings_val: Value = serde_json::from_str(&spec.argv[3]).unwrap();
-        assert_eq!(settings_val["title"]["type"], "command");
-        assert_eq!(
-            settings_val["title"]["command"],
-            "/usr/local/bin/vapor-title-hook"
-        );
-        assert_eq!(spec.argv[4], "--yolo");
+        assert_eq!(spec.argv, ["--model", "gemini-2.5-pro", "--yolo"]);
         assert!(
             spec.env
                 .contains(&("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()))
@@ -1985,6 +1393,7 @@ mod tests {
             HandoffAction::Resume,
             Path::new("/tmp/h.json"),
             "/tmp/repo",
+            None,
             tail,
         )
     }
@@ -2021,7 +1430,6 @@ mod tests {
         assert!(typed_line(&prompt, false).is_ok());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn the_typed_preview_keeps_progress_ahead_of_a_large_quota_footer() {
         let progress = "  Edited parser.rs\nTests passing ✓";
@@ -2032,7 +1440,7 @@ mod tests {
         let long_folder = format!("/tmp/{}", "界".repeat(150));
         let path = Path::new("/tmp/handoffs/abc.json");
         for action in [HandoffAction::Resume, HandoffAction::Recap] {
-            let prompt = build_continuation_prompt(action, path, &long_folder, &screen);
+            let prompt = build_continuation_prompt(action, path, &long_folder, None, &screen);
             let typed = typed_input::typed_line(&prompt, true).unwrap();
             assert!(typed.len() + b"\x1b[200~\x1b[201~\r".len() <= 1024);
             assert_eq!(quoted(&prompt).1, progress);
@@ -2048,14 +1456,13 @@ mod tests {
     fn the_continuation_quotes_the_folder_so_its_name_never_stops_the_prompt() {
         use vapor_core::typed_input::typed_line;
         let folder = format!("/tmp/re{}po", char::from_u32(0x1B).unwrap());
-        let prompt =
-            build_continuation_prompt(HandoffAction::Resume, Path::new("/tmp/h.json"), &folder, "");
+        let path = Path::new("/tmp/h.json");
+        let prompt = build_continuation_prompt(HandoffAction::Resume, path, &folder, None, "");
         assert!(prompt.contains("in `/tmp/re\\u{001B}po`"), "{prompt}");
         assert!(typed_line(&prompt, false).is_ok());
     }
 
     #[test]
-    // spec[verify typed-prompt.copied-data]
     fn codex_reads_antigravity_output_only_from_the_saved_handoff() {
         let src = sample_account("agy-a", ProviderKind::Antigravity);
         let dst = sample_account("codex-b", ProviderKind::Codex);
@@ -2100,6 +1507,161 @@ mod tests {
     }
 
     #[test]
+    fn the_next_client_hears_what_antigravity_was_asked_and_has_not_finished() {
+        use crate::interrupted::CONTINUE_PROMPT;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let (src, dst) = (
+            sample_account("agy-a", ProviderKind::Antigravity),
+            sample_account("codex-b", ProviderKind::Codex),
+        );
+        let write = |path: &Path, steps: &[Value]| {
+            let rows = steps.iter().enumerate().map(|(number, step)| {
+                let mut step = framed(step);
+                step["step_index"] = number.into();
+                step["created_at"] = "2026-12-23T09:00:00Z".into();
+                format!("{step}\n")
+            });
+            fs::write(path, rows.collect::<String>()).unwrap();
+        };
+        let after = |previous: Option<&HandoffBundle>| {
+            let source = HandoffSource {
+                path: Some(&path),
+                action: HandoffAction::Resume,
+                previous,
+            };
+            let id = SessionId("fixture".into());
+            let screen = "Error: quota";
+            AntigravityAdapter::build_session_handoff(
+                &id,
+                "/work/app",
+                &src,
+                &dst,
+                screen,
+                dir.path(),
+                source,
+            )
+            .unwrap()
+        };
+        let handoff = || after(None);
+        let step = |kind: &str, source: &str, content: &str| json!({"type":kind,"source":source,"status":"DONE","content":content});
+        let asked = |text: &str| step("USER_INPUT", "USER_EXPLICIT", text);
+        let tool = || step("GENERIC", "MODEL", "Edited parser.rs");
+        let said = || step("PLANNER_RESPONSE", "MODEL", "It runs.");
+        let news = || {
+            let text = "[Message] timestamp=now sender=one/task-1 content=\"It ended.\"";
+            step("SYSTEM_MESSAGE", "SYSTEM", text)
+        };
+        let failed = |error: &str| json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":error});
+        let stopped = || json!({"type":"GENERIC","source":"MODEL","status":"CANCELED"});
+        let build = || asked("Build it.");
+        let document = "Build what ~/.gemini/antigravity-cli/brain/1/plan.md says.";
+        for (work, open) in [
+            (vec![build(), tool()], "Build it."),
+            (
+                vec![asked("Check it."), said(), build(), tool()],
+                "Build it.",
+            ),
+            // The person added to the request while the agent worked on it.
+            (
+                vec![build(), tool(), asked("Test it, too."), tool()],
+                "Build it.\n\nTest it, too.",
+            ),
+            // Words are no end when the agent works on, or goes on after a server error.
+            (
+                vec![build(), said(), tool(), asked("Test it, too."), tool()],
+                "Build it.\n\nTest it, too.",
+            ),
+            (
+                vec![
+                    build(),
+                    said(),
+                    failed("Deadline exceeded"),
+                    asked(CONTINUE_PROMPT),
+                    asked("Test it, too."),
+                    tool(),
+                ],
+                "Build it.\n\nTest it, too.",
+            ),
+            // Nor when news of a task wakes the agent up again.
+            (vec![build(), tool(), said(), news()], "Build it."),
+            // The person stopped the agent and asked for something else.
+            (
+                vec![build(), tool(), stopped(), asked("Check it."), tool()],
+                "Check it.",
+            ),
+            (
+                vec![
+                    build(),
+                    tool(),
+                    failed("Deadline exceeded"),
+                    asked(CONTINUE_PROMPT),
+                    tool(),
+                ],
+                "Build it.",
+            ),
+            (
+                vec![build(), said(), asked("Vapor follow-up: Test it."), tool()],
+                "Vapor follow-up: Test it.",
+            ),
+            // Only the path of a log stays out of a request.
+            (
+                vec![asked("Read /work/transcript.jsonl, then\nbuild it.")],
+                "Read [redacted private transcript path] then\nbuild it.",
+            ),
+            (vec![asked(document)], document),
+        ] {
+            write(&path, &[work, vec![failed("quota exceeded")]].concat());
+            let bundle = handoff();
+            assert_eq!(bundle.active_prompt.as_deref(), Some(open));
+            assert!(bundle.recent_turns.iter().all(|turn| turn.role == "user"));
+            assert!(!crate::stage::is_recap_prompt(&bundle.continuation_prompt));
+        }
+
+        // A recap that was cut off stays one. Once somebody asked for more, that is the work.
+        let mut recap = handoff();
+        recap.continuation_prompt =
+            HandoffAction::Recap.prompt("/work/app", Path::new("/work/handoff.json"), &[]);
+        let typed = asked(&typed_input::join_lines(&recap.continuation_prompt));
+        write(&path, &[typed.clone(), tool(), failed("quota exceeded")]);
+        let next = after(Some(&recap));
+        assert!(crate::stage::is_recap_prompt(&next.continuation_prompt));
+        let more = "Vapor follow-up: Test it.";
+        let steps = [typed, said(), asked(more), tool(), failed("quota exceeded")];
+        write(&path, &steps);
+        let next = after(Some(&recap));
+        assert!(!crate::stage::is_recap_prompt(&next.continuation_prompt));
+        assert_eq!(next.active_prompt.as_deref(), Some(more));
+
+        // The short file leaves out the middle of a long request.
+        let long = asked("Build it. Do not publish it. Then stop.");
+        let short = shortened(&long, " Do not publish it.");
+        write(&path, &[short, tool()]);
+        let request = |bundle: HandoffBundle| bundle.active_prompt.unwrap();
+        assert_eq!(
+            request(handoff()),
+            "Build it.\n<truncated 19 bytes>\n Then stop."
+        );
+        let full = path.with_file_name("transcript_full.jsonl");
+        write(&full, &[long, tool()]);
+        assert_eq!(
+            request(handoff()),
+            "Build it. Do not publish it. Then stop."
+        );
+
+        // A row that the client is still writing takes nothing away.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"{\"type\":").unwrap();
+        assert_eq!(
+            request(handoff()),
+            "Build it. Do not publish it. Then stop."
+        );
+        // What nobody can read is left to the person.
+        fs::remove_file(&path).unwrap();
+        assert!(crate::stage::left_unread(&handoff()));
+    }
+
+    #[test]
     fn adapter_handoff_writes_private_json_and_blocks_transcript_leaks() {
         let adapter = AntigravityAdapter::new();
         let src = sample_account("agy-a", ProviderKind::Antigravity);
@@ -2134,7 +1696,7 @@ mod tests {
         // The screen copy sits inside a quoted block that says it is data.
         let prompt = &bundle.continuation_prompt;
         let written_path = tmp_dir.join(format!("{}.json", bundle.handoff_id));
-        let resume = crate::stage::build_continuation_prompt("/tmp/repo", &written_path, None);
+        let resume = HandoffAction::Resume.prompt("/tmp/repo", &written_path, &[]);
         assert!(prompt.starts_with(&resume));
         let open = prompt.rfind("\n<screen-copy-").expect("the block opens");
         assert!(prompt[..open].contains("copy of earlier screen output"));
@@ -2164,8 +1726,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&written_path).unwrap()).unwrap();
         assert_eq!(roundtrip, bundle);
 
-        // Only the exact handoff still in progress may preserve the public
-        // request and answer. Never copy the Antigravity step or a log path.
+        // An earlier handoff that is still in progress names the work with its public turns.
+        // Never copy Antigravity's own answer or step, or a log path.
         let mut prior = bundle.clone();
         prior.active_prompt = Some("Check the build.".into());
         prior.recent_turns = vec![
@@ -2182,10 +1744,78 @@ mod tests {
         prior.staged_transcript_path = Some("/private/original.jsonl".into());
         let path = tmp_dir.join("transcript.jsonl");
         let prompt = typed_input::join_lines(&prior.continuation_prompt);
-        for (request, keep) in [(&*prompt, true), ("A different request.", false)] {
-            let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request});
-            let tool = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-02T12:00:01Z","tool_calls":[{"name":"private call"}]});
-            fs::write(&path, format!("{user}\n{tool}\n")).unwrap();
+        let user = |request: &str| {
+            framed(
+                &json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request}),
+            )
+        };
+        let model = |step: serde_json::Value| {
+            let mut step = step;
+            step["source"] = "MODEL".into();
+            step["created_at"] = "2026-01-02T12:00:01Z".into();
+            step
+        };
+        let tool = model(
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"private call"}]}),
+        );
+        let said =
+            model(json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"The build runs."}));
+        let running = model(
+            json!({"type":"GENERIC","status":"RUNNING","content":"private output ".repeat(200_000)}),
+        );
+        let news = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","content":"[Message] timestamp=now sender=one/task-1 priority=high content=\"The build ended.\""});
+        let failed = json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","error":"Deadline exceeded"});
+        let (other, build) = ("A different request.", "Check the build.");
+        for (rows, asked, turns) in [
+            (vec![user(&prompt), tool.clone()], build, 2),
+            (vec![user(other), tool.clone()], other, 1),
+            // A job of three megabytes, and its end that woke the agent up again.
+            (
+                vec![
+                    user(&prompt),
+                    tool.clone(),
+                    running,
+                    said.clone(),
+                    news.clone(),
+                    tool.clone(),
+                ],
+                build,
+                2,
+            ),
+            // The limit can come before the agent does anything about the news.
+            (vec![user(&prompt), said.clone(), news], build, 2),
+            // After a server error Vapor types its word to go on.
+            (
+                vec![
+                    user(&prompt),
+                    tool.clone(),
+                    failed,
+                    user(crate::interrupted::CONTINUE_PROMPT),
+                    tool.clone(),
+                ],
+                build,
+                2,
+            ),
+            // The handoff was answered.
+            (
+                vec![user(&prompt), tool.clone(), said.clone()],
+                prompt.as_str(),
+                1,
+            ),
+            (
+                vec![user(&prompt), said, user(other), tool.clone()],
+                other,
+                2,
+            ),
+            // The person has asked for something else while the agent worked.
+            (
+                vec![user(&prompt), tool.clone(), user(other), tool.clone()],
+                "Check the build.\n\nA different request.",
+                3,
+            ),
+        ] {
+            let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            fs::write(&path, rows).unwrap();
             let next = AntigravityAdapter::build_session_handoff(
                 &sid,
                 "/tmp/repo",
@@ -2200,19 +1830,16 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(
-                next.active_prompt.as_ref(),
-                prior.active_prompt.as_ref().filter(|_| keep)
-            );
-            assert_eq!(next.last_final_answer_index, keep.then_some(1));
-            assert_eq!(next.recent_turns.len(), if keep { 2 } else { 0 });
+            assert_eq!(next.active_prompt.as_deref(), Some(asked));
+            let kept = asked.starts_with(build);
+            assert_eq!(next.last_final_answer_index, kept.then_some(1));
+            assert_eq!(next.recent_turns.len(), turns);
             assert!(next.redacted_screen_tail.contains("Visible progress."));
             assert!(next.staged_transcript_path.is_none() && next.watermark.is_none());
-            assert!(
-                !serde_json::to_string(&next)
-                    .unwrap()
-                    .contains("private call")
-            );
+            let written = serde_json::to_string(&next).unwrap();
+            for private in ["private call", "private output", "The build runs."] {
+                assert!(!written.contains(private), "{written}");
+            }
         }
 
         #[cfg(unix)]
@@ -2233,7 +1860,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn conflicting_windows_cannot_turn_a_full_meter_into_an_open_one() {
         for name in ["gemini", "3p"] {
@@ -2311,7 +1937,6 @@ mod tests {
         assert_eq!(fallback.five_hour.as_ref().unwrap().used, BasisPoints::FULL);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn only_third_party_limit_requires_open_gemini_and_exhausted_third_party() {
         let now = 1_797_613_200_u64;

@@ -11,8 +11,35 @@ use serde_json::{Value, json};
 pub const INVALID: &str = "Use text and a model selected in Vapor to continue this session.";
 pub const RESTRICTED: &str = "Vapor blocked a tool outside this model’s permissions.";
 
-/// This is a ceiling on what a *person* may approve in OpenCode. Both modes
-/// disable automatic decisions, delegated work, and saved authorizations.
+/// Session automation choices derived from Vapor's settings and flags.
+/// Every paid step reserves against the weekly allowance in the broker.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Automation {
+    /// Auto-approve tools permitted by [`Review`] (OpenCode `--auto`).
+    pub auto_approve: bool,
+    /// Permit OpenCode continuation across `length` finishes and synchronous
+    /// auto-compaction within the weekly allowance.
+    pub continue_turns: bool,
+}
+
+impl Default for Automation {
+    fn default() -> Self {
+        Self {
+            auto_approve: true,
+            continue_turns: true,
+        }
+    }
+}
+
+impl Automation {
+    pub const MANUAL: Self = Self {
+        auto_approve: false,
+        continue_turns: false,
+    };
+}
+
+/// Ceiling on what tools OpenCode may request for a model. Delegated subagents
+/// and saved authorizations stay disabled in both modes.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Review {
     ReadOnly,
@@ -29,6 +56,17 @@ impl Review {
         }
     }
 
+    pub fn steps_with(self, automation: Automation) -> u8 {
+        if automation.continue_turns {
+            match self {
+                Self::ReadOnly => 8,
+                Self::Supervised => 24,
+            }
+        } else {
+            self.steps()
+        }
+    }
+
     pub fn allows(self, name: &str) -> bool {
         matches!(name, "read" | "question" | "grep" | "glob")
             || self == Self::Supervised
@@ -36,6 +74,10 @@ impl Review {
     }
 
     pub fn permissions(self) -> Value {
+        self.permissions_with(false)
+    }
+
+    pub fn permissions_with(self, auto_approve: bool) -> Value {
         let mut p = vec![json!({"action":"*","resource":"*","effect":"deny"})];
         for name in [
             "read",
@@ -49,17 +91,26 @@ impl Review {
             "websearch",
         ] {
             if self.allows(name) {
-                p.push(json!({"action":name,"resource":"*","effect":"ask"}));
+                let effect = if auto_approve && name != "question" {
+                    "allow"
+                } else {
+                    "ask"
+                };
+                p.push(json!({"action":name,"resource":"*","effect":effect}));
             }
         }
         Value::Array(p)
     }
 
     pub fn check_delta(self, event: &Value) -> Result<(), &'static str> {
+        self.check_delta_with(event, false)
+    }
+
+    pub fn check_delta_with(self, event: &Value, continue_turns: bool) -> Result<(), &'static str> {
         for c in event["choices"].as_array().ok_or(INVALID)? {
-            // OpenCode 2.6.4 continues a length finish twice without a
-            // prompt. End the response and wait for the person's decision.
-            if c["finish_reason"] == "length" {
+            // OpenCode 2.6.4 continues a length finish up to twice without a
+            // prompt. Stop only when Vapor's continuation setting is off.
+            if !continue_turns && c["finish_reason"] == "length" {
                 return Err("Reached the output limit. Review the answer and ask to continue.");
             }
             if !c["error"].is_null() || !c["delta"]["function_call"].is_null() {
@@ -182,7 +233,8 @@ impl Prompt {
     }
 
     pub fn body(self, id: &str, offer: Option<&Offer>) -> Value {
-        let mut request = json!({"model":id,"messages":self.messages,"stream":true,"max_tokens":OUTPUT,
+        let max_tokens = offer.map_or(OUTPUT, |o| o.max_output);
+        let mut request = json!({"model":id,"messages":self.messages,"stream":true,"max_tokens":max_tokens,
             "stream_options":{"include_usage":true}});
         if self.tools.as_array().is_some_and(|a| !a.is_empty()) {
             request["tools"] = self.tools;
@@ -230,6 +282,54 @@ mod tests {
             );
             assert!(!level.allows("subagent"));
         }
+    }
+
+    #[test]
+    fn auto_mode_allows_only_permitted_non_question_tools_and_length_continuation() {
+        let auto = Automation::default();
+        assert!(auto.auto_approve && auto.continue_turns);
+        assert_eq!(Review::ReadOnly.steps_with(auto), 8);
+        assert_eq!(Review::Supervised.steps_with(auto), 24);
+        assert_eq!(Review::ReadOnly.steps_with(Automation::MANUAL), 2);
+        assert_eq!(Review::Supervised.steps_with(Automation::MANUAL), 8);
+
+        for level in [Review::ReadOnly, Review::Supervised] {
+            let perms = level.permissions_with(true);
+            let rows = perms.as_array().unwrap();
+            assert_eq!(rows[0]["action"], "*");
+            assert_eq!(rows[0]["effect"], "deny");
+            for row in &rows[1..] {
+                let name = row["action"].as_str().unwrap();
+                assert!(level.allows(name));
+                if name == "question" {
+                    assert_eq!(row["effect"], "ask");
+                } else {
+                    assert_eq!(row["effect"], "allow");
+                }
+            }
+        }
+        assert!(
+            Review::ReadOnly
+                .permissions_with(true)
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| !matches!(
+                    r["action"].as_str(),
+                    Some("edit" | "write" | "shell" | "webfetch" | "websearch")
+                ))
+        );
+
+        let length = json!({"choices":[{"finish_reason":"length"}]});
+        assert!(Review::Supervised.check_delta_with(&length, false).is_err());
+        assert_eq!(Review::Supervised.check_delta_with(&length, true), Ok(()));
+
+        let restricted =
+            json!({"choices":[{"delta":{"tool_calls":[{"function":{"name":"shell"}}]}}]} );
+        assert_eq!(
+            Review::ReadOnly.check_delta_with(&restricted, true),
+            Err(RESTRICTED)
+        );
     }
 
     #[test]

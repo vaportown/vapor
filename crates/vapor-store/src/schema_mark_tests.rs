@@ -1,13 +1,14 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! An open skips the schema scripts only on a store this build migrated whose schema
-//! nothing has changed since.
+//! An open skips the scripts only on a store this build migrated whose schema nothing has
+//! changed since.
 
-use crate::{AFTER_MIGRATION, SCHEMA_RUNS, TestDir, VaporStore, schema_mark};
+use super::{AFTER, RUNS, mark};
+use crate::{TestDir, VaporStore};
 
 fn runs() -> usize {
-    SCHEMA_RUNS.with(|runs| runs.get())
+    RUNS.with(|runs| runs.get())
 }
 
 /// Opens the store at `path` and returns how many times that ran the schema scripts.
@@ -92,29 +93,8 @@ fn a_store_another_build_migrated_is_migrated_again() {
 
     let (store, ran) = open_counting(&path);
     assert_eq!(ran, 1);
-    let mark = schema_mark(&store.inner.lock().unwrap().conn).unwrap();
-    assert_eq!(recorded(&store), mark);
-}
-
-#[test]
-fn a_daemon_store_with_its_search_log_skips_the_scripts_after_a_restart() {
-    let dir = TestDir::new("vapor-schema-daemon");
-    let path = dir.join("vapor.db");
-    // What the daemon does at each start: open with the search log, then enable it.
-    let start = || {
-        let before = runs();
-        let store = VaporStore::open_with_search_log(&path, "host").unwrap();
-        store.enable_search_log().unwrap();
-        runs() - before
-    };
-    start();
-    // A real install has no test template to record the mark for it.
-    let store = VaporStore::open(&path, "host").unwrap();
-    exec(&store, "DELETE FROM _vapor_meta WHERE key='schema_build';");
-    drop(store);
-    assert_eq!(start(), 1);
-    assert_eq!(start(), 0);
-    assert_eq!(start(), 0);
+    let expected = mark(&store.inner.lock().unwrap().conn).unwrap();
+    assert_eq!(recorded(&store), expected);
 }
 
 #[test]
@@ -127,7 +107,7 @@ fn another_builds_change_right_after_a_migration_is_not_recorded_as_this_builds(
 
     // Another build changes the schema after this open's migration commits and before
     // the open finishes.
-    AFTER_MIGRATION.with(|sql| sql.set(Some("CREATE VIEW other_build AS SELECT 1;")));
+    AFTER.with(|sql| sql.set(Some("CREATE VIEW other_build AS SELECT 1;")));
     let (store, ran) = open_counting(&path);
     assert_eq!(ran, 1);
     assert!(present(&store, "other_build"));
@@ -145,31 +125,6 @@ fn a_store_without_a_mark_is_migrated_and_then_skips() {
     exec(&store, "DELETE FROM _vapor_meta WHERE key='schema_build';");
     drop(store);
 
-    assert_eq!(open_counting(&path).1, 1);
-    assert_eq!(open_counting(&path).1, 0);
-}
-
-#[test]
-fn a_journal_filled_after_migration_gets_its_guards_on_a_skipping_open() {
-    let dir = TestDir::new("vapor-schema-journal");
-    let path = dir.join("vapor.db");
-    let (store, _) = open_counting(&path);
-    assert!(!present(&store, "idx_selection_listing"));
-    // An older build writes a selection without installing the guards. A row is not
-    // a schema change, so the next open skips the scripts.
-    exec(
-        &store,
-        "INSERT INTO _vapor_selection_effects VALUES('host','request','{}','project','',
-         'revision','task','incarnation','generation','wrapper',1,'destination','receipt',
-         'prepared',1,NULL,NULL,NULL);",
-    );
-    drop(store);
-
-    let (store, ran) = open_counting(&path);
-    assert_eq!(ran, 0);
-    assert!(present(&store, "idx_selection_listing"));
-    drop(store);
-    // Installing the guards changed the schema: the next open migrates once to record it.
     assert_eq!(open_counting(&path).1, 1);
     assert_eq!(open_counting(&path).1, 0);
 }

@@ -20,8 +20,11 @@ pub(super) struct CodexLimit {
 /// redraw can pass through screens that read as no state or even as a prompt.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct LimitLatch {
-    pub(super) checkpoint: Option<stage::SwitchCheckpoint>,
+    /// Only the next walk for this refusal and this input may use the reserve.
+    pub(super) reserve_at: Option<(u64, ScreenClassification)>,
     pub(super) startup_retry: StartupRetry,
+    /// The line about the wait that Vapor wrote last into the pane.
+    pub(super) said: String,
     /// A person who takes over a limit screen keeps the original editor.
     pub(super) codex_limit: Option<CodexLimit>,
     /// Staging again for the same refusal must not report or claim twice.
@@ -35,6 +38,127 @@ pub(super) struct LimitLatch {
     pub(super) redeemed: bool,
     /// The Enters sent to the client when the latch was set.
     pub(super) enters_at: u64,
+    /// Why the session did not move, as reported so far.
+    pub(super) missed: Vec<SwitchMissedWhy>,
+}
+
+impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// Reports that the session stays at a limit it has reported. It tries again until it
+    /// has moved, so each reason counts once per limit.
+    pub(super) fn switch_missed(
+        &self,
+        active: &LivePty,
+        limit: &mut LimitLatch,
+        why: SwitchMissedWhy,
+    ) {
+        if !limit.reported || limit.missed.contains(&why) {
+            return;
+        }
+        limit.missed.push(why);
+        self.emit_event(PoolEvent::SwitchMissed(SwitchMissed {
+            session_id: self.config.session_id.clone(),
+            account_id: active.account.id.clone(),
+            provider: active.provider,
+            to_account: self.tried.borrow().clone(),
+            why,
+            at_secs: now_secs(),
+        }));
+    }
+}
+
+/// Whether the person left nothing in the editor, and no draft beside it. Claude's menu hides
+/// the editor and takes every key, so only what was typed before the menu came can stand there.
+pub(super) fn nothing_typed(
+    active: &LivePty,
+    view: &ScreenView,
+    router: &InputRouter,
+    first: Option<LimitInput>,
+) -> bool {
+    !active.draft_aside
+        && match view.classification {
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
+                !router.has_draft() || first.is_some_and(|first| !first.drafted)
+            }
+            _ => active.editor_is_free(view),
+        }
+}
+
+/// The keys up to `generation` don't leave the limit to the person any more.
+pub(super) fn set_aside_keys(
+    generation: u64,
+    provider: ProviderKind,
+    first: &mut Option<LimitInput>,
+    limit: &mut LimitLatch,
+    agy: &mut AntigravityLimit,
+) {
+    if let Some(first) = first {
+        first.selection = generation;
+    }
+    if let Some(first) = &mut limit.codex_limit {
+        first.generation = generation;
+    }
+    if provider == ProviderKind::Antigravity {
+        agy.generation = Some(generation);
+    }
+}
+
+impl Park {
+    // Enter on a picker, including Claude's offer of paid usage, belongs to the client.
+    fn can_offer(view: &ScreenView, active: &LivePty) -> bool {
+        (matches!(
+            view.classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+                | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
+        ) || view.at_empty_prompt)
+            && !active.codex_model_offer()
+            && view.dialog.is_none()
+            && view.approval.is_none()
+            && view.account_copy.is_none()
+            && view.folder_question.is_none()
+            && !view.model_change
+            && active.output_current()
+            && !offers_paid_usage(&active.screen)
+            && !shows_draft(to_vt_provider(active.provider), &active.screen)
+    }
+
+    pub(super) fn offer_reserve(
+        &mut self,
+        view: &ScreenView,
+        active: &LivePty,
+        input: MenuSelection<'_>,
+    ) -> bool {
+        if !self.watch.reserve {
+            self.offered = None;
+            return false;
+        }
+        if let Some(offered) = self.offered {
+            return view.classification == offered;
+        }
+        if self.generation != input.generation
+            || !input.current()
+            || input.router.has_draft()
+            || !Self::can_offer(view, active)
+        {
+            return false;
+        }
+        self.offered = Some(view.classification);
+        true
+    }
+
+    pub(super) fn reserve_enter(
+        &self,
+        view: &ScreenView,
+        active: &LivePty,
+        input: MenuSelection<'_>,
+    ) -> bool {
+        self.watch.reserve
+            && input.generation == self.generation.wrapping_add(1)
+            && self.offered == Some(view.classification)
+            && input.router.keys.lock().is_ok_and(|keys| keys.lone_enter)
+            && input.current()
+            && Self::can_offer(view, active)
+    }
 }
 
 /// What a read of the screen does to the hold that tells the person a walk found no
@@ -50,33 +174,17 @@ pub(super) enum LimitHold {
 }
 
 impl LimitLatch {
-    // A redraw, failed start or parked pool can all cause another walk
-    // for this same refusal. Keep its original evidence until new work.
-    pub(super) fn check_request(&mut self, revision: Option<&stage::TranscriptRevision>) -> bool {
-        if let Some(before) = &self.checkpoint {
-            let Some(current) = revision else {
-                return false;
-            };
-            match before.compare(current) {
-                stage::TranscriptChange::Unchanged => return true,
-                stage::TranscriptChange::Appended => {}
-                stage::TranscriptChange::Rewritten => return false,
-            }
-        }
-        self.checkpoint = revision.map(stage::TranscriptRevision::for_switch);
-        true
-    }
-
-    pub(super) fn stop_on_rewrite(
+    pub(super) fn stop_switch(
         &mut self,
+        notice: &str,
         enters: u64,
         warning: bool,
         tracker: &mut StatusTracker,
         out: &mut impl Write,
     ) -> Result<(), String> {
         self.set_walked(enters, warning);
-        let notice = "The conversation changed during the switch. Check the original request before continuing.";
-        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
+        // Room on a login doesn't end this wait, so it isn't one for usage.
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Error, notice)));
         write!(out, "\r\n[vapor] {notice}\r\n")
             .and_then(|()| out.flush())
             .map_err(|e| format!("failed to write wait notice: {e}"))
@@ -122,6 +230,7 @@ impl LimitLatch {
 
 impl FailureReader {
     pub(super) fn read_with_len(&mut self, last_output: Instant) -> Option<(TurnFailure, u64)> {
+        self.reading = false;
         let path = self.resolve_path(last_output)?;
         let revision = stage::TranscriptRevision::read(&path).ok()?;
         let len = revision.watermark.byte_len;
@@ -130,12 +239,14 @@ impl FailureReader {
         {
             return failure.clone().map(|f| (f, len));
         }
-        let tail = read_turn_tail(self.provider, &path).ok()?;
+        let tail = read_turn_tail(self.provider, &path);
+        self.reading = tail.as_ref().is_err_and(needs_another_look);
+        let tail = tail.ok()?;
         let failure = tail
             .for_failure()
-            .and_then(|records| self.parse_failure(records))
+            .and_then(|records| self.parse_session_failure(records))
             .filter(|failure| {
-                failure.kind == FailureKind::UsageLimit || tail.for_automation().is_some()
+                failure.kind != FailureKind::Transient || tail.for_automation().is_some()
             });
         // A writer can replace or truncate and regrow the file while
         // preserving both length and mtime. Do not cache a moving read.
@@ -147,13 +258,24 @@ impl FailureReader {
     }
 
     pub(super) fn parse_failure(&self, tail: &str) -> Option<TurnFailure> {
-        if self.provider == ProviderKind::Claude {
-            let (id, _) = self.claude_session()?;
-            return claude_session_failure(tail, &id);
+        self.parse_session_failure(tail)
+            .filter(|f| f.kind != FailureKind::Unrecognized)
+    }
+
+    fn parse_session_failure(&self, tail: &str) -> Option<TurnFailure> {
+        let session = match self.provider {
+            ProviderKind::Claude => Some(self.claude_session()?.id),
+            _ => None,
+        };
+        let failure = session_failure(self.provider, tail, session.as_deref())?;
+        if self.provider == ProviderKind::Antigravity
+            && failure.kind.login_blocked()
+            && !tail.ends_with('\n')
+        {
+            return None;
         }
-        let failure = parse_provider_failure(self.provider, tail)?;
         if self.provider == ProviderKind::Codex
-            && failure.kind == FailureKind::Transient
+            && !failure.kind.can_move()
             && vapor_providers::codex::turn_status(tail).waiting()
         {
             return None;

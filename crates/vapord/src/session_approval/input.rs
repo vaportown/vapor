@@ -4,9 +4,6 @@
 //! Exchange a person's next turn only with the enrolled process. Keep this path
 //! separate from generic RPC, message and terminal interfaces.
 
-pub(crate) mod phone;
-use crate::relay::paired::input::Verified;
-
 use super::*;
 use axum::http::Uri;
 use vapor_proto::{
@@ -14,60 +11,18 @@ use vapor_proto::{
     selection_effects::{SelectionPresence, request_id},
     session_input::*,
 };
-use vapor_store::{VaporStore, selection_effects::Refusal};
-
-// Pending keys stay in the live recipient's memory. Losing that recipient
-// or receiving an ambiguous receipt cannot save a draft.
-struct Candidate {
-    request: String,
-    epoch: u64,
-    selection: vapor_library::capture::Selection,
-}
-
-impl Sessions {
-    pub(crate) fn reading_choices(
-        &self,
-        scope: &vapor_store::reading::Scope,
-        epoch: u64,
-    ) -> Vec<String> {
-        let Ok(sessions) = self.0.lock() else {
-            return vec![];
-        };
-        sessions
-            .values()
-            .find_map(|live| {
-                if scope.kind != "session"
-                    || live.subject.host_id != scope.host
-                    || live.subject.task_id != scope.id
-                    || live.seen.elapsed() >= FRESH
-                {
-                    return None;
-                }
-                let (version, urls) = live.input.as_ref()?.choices.as_ref()?;
-                (*version == epoch).then(|| urls.clone())
-            })
-            .unwrap_or_default()
-    }
-}
+use vapor_store::{VaporStore, session_input::Refusal};
 
 // A correction lives only in its current wrapper's handoff. One poll
 // consumes it, including a poll that reports a dialog or a different turn.
 struct Steering {
-    remote: bool,
     send: SendInput,
-    epoch: Option<u64>,
     started: Instant,
 }
 
 pub(super) struct Offer {
-    phone: Option<Box<phone::Grant>>,
     steer_turn: Option<String>,
     steering: Option<Steering>,
-    // Only IDs accepted under an active consent epoch. Abandoned offers
-    // drop this memory, and a new wrapper cannot inherit their queue.
-    link_epochs: Vec<(String, u64)>,
-    candidate: Option<Candidate>,
-    choices: Option<(u64, Vec<String>)>,
     target: Target,
     lease: LeaseToken,
     wrapper_generation: String,
@@ -86,7 +41,6 @@ pub(super) struct Offer {
     prompt_revision: u64,
 }
 
-// spec[impl summary.turn.automatic] spec[impl helper.headroom]
 // Only the enrolled terminal can report an empty prompt. The target changes
 // with the wrapper, child, or lease. A busy frame changes the prompt revision.
 #[derive(Clone, PartialEq, Eq)]
@@ -142,7 +96,7 @@ impl Sessions {
     ) -> Option<IdlePrompt> {
         if task.state != TaskState::Idle
             || task.attention.is_some()
-            || task.facets.contains_key("vapor.mission")
+            || task.id.starts_with("mission-")
         {
             return None;
         }
@@ -238,13 +192,7 @@ impl IdlePrompt {
 }
 
 pub(super) fn routes() -> Router<DaemonState> {
-    let mut router = Router::new();
-    if cfg!(feature = "paired-session-input") {
-        for op in ["selection", "prepare", "approve", "revoke"] {
-            router = router.route(&format!("/paired-session-input/{op}"), post(handle));
-        }
-    }
-    router
+    Router::new()
         .route("/session-input/read", post(handle))
         .route("/session-input/send", post(handle))
         .route("/session-input/status", post(handle))
@@ -268,9 +216,8 @@ fn decode<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<T, Error> {
 
 enum Action {
     Read(Subject),
-    Send(SendInput, Option<String>),
-    Phone(Box<phone::Command>),
-    Receive(ReceiveInput, Option<Box<phone::Delivery>>),
+    Send(SendInput),
+    Receive(ReceiveInput),
     Settle(SettleInput),
 }
 async fn handle(
@@ -282,7 +229,8 @@ async fn handle(
 ) -> Result<Response, Error> {
     let op = uri.path().rsplit('/').next().ok_or(Error::NOT_FOUND)?;
     let peer = peer.map(|v| v.0.0);
-    let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
+    let writer = guard.authenticated_writer(&headers, peer);
+    let writer = writer.map_err(|e| e.0)?;
     if matches!(op, "receive" | "settle") {
         if !matches!(writer, Writer::Wrapper { .. }) {
             return Err(Error::FORBIDDEN);
@@ -295,17 +243,6 @@ async fn handle(
             return Err(Error::FORBIDDEN);
         }
     }
-    if cfg!(feature = "paired-session-input") && uri.path().contains("/paired-session-input/") {
-        return phone::manage(state, op, body).await;
-    }
-    let proof = if cfg!(feature = "paired-session-input")
-        && op == "receive"
-        && let Writer::Wrapper { session } = &writer
-    {
-        phone::delivery_check(&state, session, &body).await
-    } else {
-        None
-    };
     let op = op.to_owned();
     crate::blocking::run(move || {
         let db = state
@@ -323,19 +260,6 @@ async fn handle(
                 let receipt = db
                     .input_status(&key, DaemonState::now_secs(), op == "cancel")
                     .map_err(storage)?;
-                if receipt.phase == Phase::Submitted {
-                    // Settle holds this lock across the receipt commit and the
-                    // optional Links write. After input_status has released the
-                    // database, wait for that write attempt before returning a
-                    // receipt that can trigger an immediate reading-list fetch.
-                    drop(
-                        state
-                            .approval_controls()
-                            .0
-                            .lock()
-                            .map_err(|_| Error::SERVICE_UNAVAILABLE)?,
-                    );
-                }
                 return Ok(answer(receipt));
             }
             "read" => {
@@ -353,10 +277,7 @@ async fn handle(
                 {
                     return Err(Error::BAD_REQUEST);
                 }
-                (
-                    send.target.subject.session_id.clone(),
-                    Action::Send(send, None),
-                )
+                (send.target.subject.session_id.clone(), Action::Send(send))
             }
             "receive" | "settle" => {
                 let Writer::Wrapper { session } = &writer else {
@@ -367,7 +288,7 @@ async fn handle(
                     if p.session_id != *session {
                         return Err(Error::FORBIDDEN);
                     }
-                    Action::Receive(p, proof)
+                    Action::Receive(p)
                 } else {
                     Action::Settle(decode(&body)?)
                 };
@@ -389,7 +310,7 @@ async fn handle(
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Error::FORBIDDEN)?;
         let result = dispatch(&state, &db, &id, wrapper, action, caller, bearer)?;
-        if guard.authenticated_writer(&headers).ok() != Some(writer)
+        if guard.authenticated_writer(&headers, peer).ok() != Some(writer)
             || state.event_log().is_closing()
         {
             return Err(Error::FORBIDDEN);
@@ -452,7 +373,7 @@ fn dispatch(
                         && l.seen.elapsed() < FRESH
                 })
                 .ok_or(Error::NOT_FOUND)?;
-            if let Action::Receive(p, _) = &action {
+            if let Action::Receive(p) = &action {
                 // Reject late polls before a stale child can change the registered
                 // recipient or spend a new turn.
                 if p.poll == 0
@@ -496,12 +417,8 @@ fn dispatch(
                     };
                     db.register_input_target(&target, now).map_err(storage)?;
                     live.input = Some(Offer {
-                        phone: None,
                         steer_turn: None,
                         steering: None,
-                        link_epochs: Vec::new(),
-                        candidate: None,
-                        choices: None,
                         target,
                         lease: lease.token,
                         wrapper_generation: generation,
@@ -521,10 +438,9 @@ fn dispatch(
             if !input.current(state, lease.token) {
                 return Err(Error::CONFLICT);
             }
-            let receive = matches!(action, Action::Receive(..));
-            let enqueue = matches!(action, Action::Send(_, _))
-                || matches!(&action,Action::Phone(cmd) if cmd.sending());
-            let response = input.exchange(state, db, task, action, now)?;
+            let receive = matches!(action, Action::Receive(_));
+            let enqueue = matches!(action, Action::Send(_));
+            let response = input.exchange(db, task, action, now)?;
             if receive {
                 live.prompt.send_replace(input.idle && !input.waiting);
             }
@@ -562,15 +478,11 @@ impl Offer {
 
     fn exchange(
         &mut self,
-        state: &DaemonState,
         db: &VaporStore,
         task: &TaskRecord,
         action: Action,
         now: u64,
     ) -> Result<Response, Error> {
-        if self.phone.as_ref().is_some_and(|grant| !grant.live(now)) {
-            self.withdraw(db, now)?;
-        }
         let available =
             task.attention.is_none() && matches!(task.state, TaskState::Working | TaskState::Idle);
         let fresh = self.fresh();
@@ -581,7 +493,7 @@ impl Offer {
         }
         if !prompt
             || !fresh
-            || matches!(&action, Action::Receive(p,_) if !p.idle || self.prompt_revision != p.prompt_revision)
+            || matches!(&action, Action::Receive(p) if !p.idle || self.prompt_revision != p.prompt_revision)
         {
             self.idle = false;
         }
@@ -593,7 +505,6 @@ impl Offer {
             self.reply = None;
         }
         match action {
-            Action::Phone(cmd) => self.phone_command(state, db, task, *cmd, now),
             Action::Read(subject) => {
                 if !available || !fresh || subject != self.target.subject {
                     return Err(Error::NOT_FOUND);
@@ -605,8 +516,7 @@ impl Offer {
                     steer_turn: self.steer_turn.clone(),
                 }))
             }
-            // spec[impl session.live.steer]
-            Action::Send(send, remote) if send.timing == Timing::Steer => {
+            Action::Send(send) if send.timing == Timing::Steer => {
                 if send.target.subject != self.target.subject {
                     return Err(Error::CONFLICT);
                 }
@@ -615,34 +525,17 @@ impl Offer {
                     && self.steer_turn.is_some()
                     && self.steer_turn == send.steer_turn
                     && self.prompt_revision == send.prompt_revision;
-                let epoch = db
-                    .reading_enabled(&self.target.subject.host_id)
-                    .ok()
-                    .flatten();
-                let (receipt, fresh) = state
-                    .with_forum_quote_check(|check| {
-                        let allowed = current && check(&send.text)?;
-                        Ok(if let Some(grant) = &remote {
-                            db.reserve_paired_input(&send, grant, now, allowed)
-                                .map(|(r, new)| (r, new.is_some()))
-                        } else {
-                            db.reserve_steer(&send, allowed, now)
-                        })
-                    })
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
-                    .map_err(storage)?;
+                let (receipt, fresh) = db.reserve_steer(&send, current, now).map_err(storage)?;
                 if fresh {
                     self.steering = Some(Steering {
-                        remote: remote.is_some(),
                         send,
-                        epoch,
                         started: Instant::now(),
                     });
                     self.steer_turn = None;
                 }
                 Ok(answer(receipt))
             }
-            Action::Send(send, remote) => {
+            Action::Send(send) => {
                 if !available
                     || !fresh
                     || send.target != self.target
@@ -651,36 +544,8 @@ impl Offer {
                 {
                     return Err(Error::CONFLICT);
                 }
-                let epoch = db
-                    .reading_enabled(&self.target.subject.host_id)
-                    .ok()
-                    .flatten();
-                let (receipt, previous) = state
-                    .with_forum_quote_check(|check| {
-                        if !check(&send.text)? {
-                            return Ok(Err(Refusal::Unavailable));
-                        }
-                        Ok(if let Some(grant) = &remote {
-                            db.reserve_paired_input(&send, grant, now, false)
-                        } else {
-                            db.queue_input_with_predecessors(&send, now)
-                        })
-                    })
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
-                    .map_err(storage)?;
+                let receipt = db.queue_input(&send, now).map_err(storage)?;
                 if receipt.phase == Phase::Queued {
-                    if let Some(previous) = previous {
-                        if let Some(phone) = self.phone.as_mut() {
-                            phone.keep(&previous);
-                            if remote.is_some() {
-                                phone.remember(&send);
-                            }
-                        }
-                        self.link_epochs.retain(|(id, _)| previous.contains(id));
-                        if let Some(epoch) = epoch {
-                            self.link_epochs.push((send.request_id.clone(), epoch));
-                        }
-                    }
                     self.waiting = true;
                     if send.timing == Timing::Reply {
                         self.reply = Some(send.request_id);
@@ -688,13 +553,12 @@ impl Offer {
                 }
                 Ok(answer(receipt))
             }
-            Action::Receive(p, proof) => {
+            Action::Receive(p) => {
                 // The serial wrapper finishes any previous turn in hand before it
                 // polls again. A lost settlement leaves that receipt uncertain.
                 self.last = Instant::now();
                 self.poll = p.poll;
                 self.prompt_revision = p.prompt_revision;
-                // spec[impl session.live.queue]
                 self.idle = p.idle
                     && prompt
                     && self
@@ -702,31 +566,12 @@ impl Offer {
                         .as_ref()
                         .is_none_or(|(revision, _)| p.prompt_revision > *revision);
                 self.steer_turn = p.steer_turn.filter(|_| working);
-                let Some(phone_ready) = self.checked_delivery(state, db, proof.as_deref(), now)
-                else {
-                    // A newly queued phone request must first have its own
-                    // delivery check. Never use an earlier issuer response.
-                    if self.steering.is_some() {
-                        self.steer_turn = None;
-                    }
-                    return Ok(answer(None::<ClaimedInput>));
-                };
-                let (claim, epoch) = if let Some(Steering {
-                    remote,
-                    send,
-                    epoch,
-                    started,
-                }) = self.steering.take()
-                {
-                    let permitted = (!remote || phone_ready)
-                        && fresh
+                if let Some(Steering { send, started }) = self.steering.take() {
+                    let permitted = fresh
                         && started.elapsed() < Duration::from_secs(8)
                         && self.steer_turn.is_some()
                         && self.steer_turn == send.steer_turn
-                        && self.prompt_revision == send.prompt_revision
-                        && state
-                            .with_forum_quote_check(|check| check(&send.text))
-                            .unwrap_or(false);
+                        && self.prompt_revision == send.prompt_revision;
                     if !permitted {
                         db.settle_input(
                             &self.target,
@@ -739,98 +584,29 @@ impl Offer {
                         .map_err(storage)?;
                         return Ok(answer(None::<ClaimedInput>));
                     }
-                    let correction = ClaimedInput {
+                    return Ok(answer(Some(ClaimedInput {
                         instance: self.target.instance.clone(),
                         binding: p.binding,
                         request_id: send.request_id,
                         text: send.text,
                         steer_turn: self.steer_turn.take(),
-                    };
-                    (Some(correction), epoch)
-                } else {
-                    if !self.idle || !self.waiting {
-                        return Ok(answer(None::<ClaimedInput>));
-                    }
-                    let claim = state
-                        .with_forum_quote_check(|check| {
-                            Ok(db.claim_input_with_paired(
-                                &self.target,
-                                &p.binding,
-                                now,
-                                check,
-                                &|id| {
-                                    if !phone_ready {
-                                        return None;
-                                    }
-                                    self.phone.as_ref()?.queued(id)
-                                },
-                            ))
-                        })
-                        .map_err(|_| Error::SERVICE_UNAVAILABLE)?
-                        .map_err(storage)?;
-                    if let Some(phone) = self.phone.as_mut() {
-                        phone.claimed(claim.as_ref());
-                    }
-                    self.reply = None;
-                    if let Some(turn) = &claim {
-                        self.claimed_prompt = Some((p.prompt_revision, turn.request_id.clone()));
-                    }
-                    self.waiting = claim.is_some();
-                    self.idle = claim.is_none();
-                    let epoch = claim.as_ref().and_then(|turn| {
-                        self.link_epochs
-                            .iter()
-                            .position(|(id, _)| *id == turn.request_id)
-                            .map(|i| self.link_epochs.swap_remove(i).1)
-                    });
-                    (claim, epoch)
-                };
-                // A read grant can be removed while the queue transaction is
-                // waiting for the store. Check the fresh snapshot after commit
-                // and before returning any text to the wrapper.
-                if let Some(turn) = &claim
-                    && !self.private_claim_valid(state, db, proof.as_deref(), turn)
-                {
-                    db.settle_input(
-                        &self.target,
-                        &SettleInput {
-                            request_id: turn.request_id.clone(),
-                            observation:
-                                vapor_proto::selection_effects::WrapperObservation::Untyped,
-                        },
-                    )
-                    .map_err(storage)?;
-                    if self
-                        .claimed_prompt
-                        .as_ref()
-                        .is_some_and(|(_, id)| id == &turn.request_id)
-                    {
-                        self.claimed_prompt = None;
-                    }
+                    })));
+                }
+                if !self.idle || !self.waiting {
                     return Ok(answer(None::<ClaimedInput>));
                 }
+                let claim = db
+                    .claim_input(&self.target, &p.binding, now)
+                    .map_err(storage)?;
+                self.reply = None;
                 if let Some(turn) = &claim {
-                    use vapor_library::capture::{self, Source};
-                    self.candidate = epoch
-                        .filter(|epoch| {
-                            db.reading_enabled(&self.target.subject.host_id)
-                                .ok()
-                                .flatten()
-                                == Some(*epoch)
-                        })
-                        .and_then(|epoch| {
-                            let selection = capture::select(&turn.text, Source::SentByPerson, true);
-                            (!selection.items.is_empty()).then(|| Candidate {
-                                request: turn.request_id.clone(),
-                                epoch,
-                                selection,
-                            })
-                        });
+                    self.claimed_prompt = Some((p.prompt_revision, turn.request_id.clone()));
                 }
+                self.waiting = claim.is_some();
+                self.idle = claim.is_none();
                 Ok(answer(claim))
             }
             Action::Settle(done) => {
-                use vapor_library::capture::Decision;
                 let receipt = db.settle_input(&self.target, &done).map_err(storage)?;
                 if receipt.phase == Phase::Refused
                     && self
@@ -839,40 +615,6 @@ impl Offer {
                         .is_some_and(|(_, id)| *id == receipt.request_id)
                 {
                     self.claimed_prompt = None;
-                }
-                if self
-                    .candidate
-                    .as_ref()
-                    .is_some_and(|v| v.request == receipt.request_id)
-                    && let Some(pending) = self.candidate.take()
-                    && receipt.phase == Phase::Submitted
-                {
-                    let subject = &self.target.subject;
-                    let scope = vapor_store::reading::Scope {
-                        host: subject.host_id.clone(),
-                        kind: "session".into(),
-                        id: subject.task_id.clone(),
-                    };
-                    // Capturing a URL is secondary. Never replay an accepted
-                    // prompt when the library is full or its policy changed.
-                    match pending.selection.decision {
-                        Decision::Save => {
-                            let _ =
-                                db.reading_capture(&scope, &pending.selection, pending.epoch, now);
-                        }
-                        Decision::Choose => {
-                            self.choices = Some((
-                                pending.epoch,
-                                pending
-                                    .selection
-                                    .items
-                                    .iter()
-                                    .map(|v| v.canonical_url().as_str().to_owned())
-                                    .collect(),
-                            ));
-                        }
-                        Decision::Ignore => {}
-                    }
                 }
                 Ok(answer(receipt))
             }
@@ -921,7 +663,7 @@ pub(crate) async fn test_prompt(
             &state.vapor_store().unwrap(),
             &id,
             session,
-            Action::Receive(claim, None),
+            Action::Receive(claim),
             Some(pid),
             &wrapper,
         )
@@ -941,7 +683,6 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn session_input_bound_to_the_selected_wrapper_until_one_submission() {
         use super::*;
@@ -1018,11 +759,7 @@ mod tests {
         let call = |op: &str, actor: &str, data: &Value| {
             let app = router.clone();
             let pointer = if actor == person { 1 } else { pid };
-            let path = if op.starts_with("/v1/links/") {
-                op.to_owned()
-            } else {
-                format!("/v2/session-input/{op}")
-            };
+            let path = format!("/v2/session-input/{op}");
             let request = Request::post(path)
                 .extension(ConnectInfo(Peer::Process(pointer)))
                 .header("host", "127.0.0.1:7845")
@@ -1060,7 +797,6 @@ mod tests {
         assert_eq!(offered["idle"], false);
         let id = "a".repeat(32);
         assert_eq!(offered["prompt_revision"], 1);
-        // spec[verify session.live.steer]
         let turn = "7".repeat(32);
         let advertised = |mut frame: Value| {
             frame["steer_turn"] = json!(turn);
@@ -1128,29 +864,6 @@ mod tests {
             call("receive", &second, &frame(false, 1)).await.1,
             Value::Null
         );
-        // spec[verify library.capture.prompt-links+2]
-        use vapor_store::reading::{Filter, Scope};
-        let db = state.vapor_store().unwrap();
-        let scope = Scope {
-            host: subject["host_id"].as_str().unwrap().into(),
-            kind: "session".into(),
-            id: subject["task_id"].as_str().unwrap().into(),
-        };
-        let policy = |revision: u64| json!({"host_id":scope.host,"revision":revision});
-        let on = "/v1/links/on";
-        let off = "/v1/links/off";
-        assert_eq!(call(on, &second, &policy(0)).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(
-            call("/v1/links/status", person, &json!({"host_id":scope.host}))
-                .await
-                .1,
-            json!({"host_id":scope.host,"enabled":false,"revision":0})
-        );
-        assert_eq!(
-            call(on, person, &policy(0)).await.1,
-            json!({"host_id":scope.host,"enabled":true,"revision":1})
-        );
-        let links = || db.reading_list(&scope, &Filter::default()).unwrap().len();
         let mut send = json!({"request_id":id,"target":offered["target"],
             "prompt_revision":offered["prompt_revision"],"text":"Keep  both examples https://example.org/a https://example.org/b","timing":"reply"});
         assert_eq!(call("send", person, &send).await.0, StatusCode::CONFLICT);
@@ -1198,27 +911,13 @@ mod tests {
             call("status", person, &key).await.1["phase"],
             "outcome_unknown"
         );
-        assert_eq!(links(), 0);
         let done = json!({"request_id":id,"observation":"submitted"});
         assert_eq!(call("settle", &first, &done).await.0, StatusCode::NOT_FOUND);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
         assert_eq!(call("status", person, &key).await.1["phase"], "submitted");
-        let tab = json!({"subject":{"host_id":scope.host,"kind":"session","id":scope.id}});
-        let (code, list) = call("/v1/links/list", person, &tab).await;
-        assert_eq!(code, StatusCode::OK);
-        assert_eq!(list["hits"].as_array().unwrap().len(), 2);
         assert_eq!(call("cancel", person, &key).await.1["phase"], "submitted");
-        assert_eq!(links(), 2);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
-        assert_eq!(links(), 2);
-        assert_eq!(
-            call(off, person, &policy(1)).await.1,
-            json!({"host_id":scope.host,"enabled":false,"revision":2})
-        );
-        assert_eq!(call(on, person, &policy(0)).await.0, StatusCode::CONFLICT);
-        let article = "https://example.org/seaside";
-        assert!(vapor_library::capture::eligible(article).is_some());
-        send["text"] = json!(article);
+        send["text"] = json!("Read the next part.");
         let mut revision = 4;
         assert_eq!(
             call("receive", &second, &frame(true, revision)).await,
@@ -1244,14 +943,9 @@ mod tests {
             send["prompt_revision"] = json!(1);
             send["request_id"] = json!(queued.repeat(32));
             assert_eq!(call("send", person, &send).await.1["phase"], "queued");
-            // Newly enabling saving must not reach back into the queue.
             // A duplicate request ID only reads the previous receipt.
             if interruption == "busy" {
-                assert_eq!(call(on, person, &policy(2)).await.0, StatusCode::OK);
                 assert_eq!(call("send", person, &send).await.1["phase"], "queued");
-            } else if interruption == "stale" {
-                assert_eq!(call(off, person, &policy(3)).await.0, StatusCode::OK);
-                assert_eq!(call(on, person, &policy(4)).await.0, StatusCode::OK);
             }
             match interruption {
                 "busy" => assert_eq!(
@@ -1287,18 +981,10 @@ mod tests {
             assert_eq!(code, StatusCode::OK);
             assert_eq!(claim["request_id"], send["request_id"], "{interruption}");
             assert_eq!(call("status", person, &reply).await.1["phase"], "refused");
-            if interruption == "between polls" {
-                assert_eq!(call(off, person, &policy(5)).await.0, StatusCode::OK);
-            }
             let settled = json!({"request_id":send["request_id"],"observation":"submitted"});
             assert_eq!(
                 call("settle", &second, &settled).await.1["phase"],
                 "submitted"
-            );
-            assert_eq!(
-                links(),
-                2,
-                "{interruption} must respect consent at both send and settlement"
             );
             revision += 2;
             assert_eq!(
@@ -1306,7 +992,6 @@ mod tests {
                 (StatusCode::OK, Value::Null)
             );
         }
-        // spec[verify session.live.queue]
         // The same idle prompt may appear in several polls, even after
         // successful submission. A second message waits for a new turn.
         let queued = |request: &str, text: &str| {
@@ -1416,8 +1101,7 @@ mod tests {
         let state = DaemonState::new(Default::default(), None, None);
         state.set_local_token("fixture-person".into());
         let (wrapper, agent) = state.tokens().issue("one", "first").unwrap().unwrap();
-        let local = http::router(state.clone());
-        let relay = http::relay_router(state);
+        let local = http::router(state);
         let req = |path: &str, who: &str| {
             Request::post(format!("/v2/session-input/{path}"))
                 .header("host", "127.0.0.1:7845")
@@ -1444,15 +1128,6 @@ mod tests {
                     "{path}"
                 );
             }
-            assert!(
-                !relay
-                    .clone()
-                    .oneshot(req(path, "fixture-person"))
-                    .await
-                    .unwrap()
-                    .status()
-                    .is_success()
-            );
         }
     }
 }

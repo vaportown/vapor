@@ -158,7 +158,7 @@ for test in \
   ledger_comparison_rejects_corrupt_fields \
   oracle_lease_handoff_and_deadline_boundaries \
   oracle_catches_planted_rust_disagreements \
-  wire_formatting_covers_all_rank_buckets_and_commands
+  wire_formatting_covers_rank_keys_and_commands
 do
   if ! grep -Fxq "test $test ... ok" "$TMP_AUDIT/oracle.log"; then
     echo "FAIL: missing successful oracle test $test" >&2

@@ -5,11 +5,14 @@
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vapor_proto::{AccountId, HandoffBundle, PublicTurn, SessionId, TranscriptWatermark};
+use vapor_core::messaging::is_notice;
+use vapor_proto::{
+    AccountId, HandoffBundle, ProviderKind, PublicTurn, SessionId, TranscriptWatermark,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -49,12 +52,18 @@ impl TranscriptRevision {
 
 /// Evidence for one switch only. A length change cannot distinguish a
 /// normal append from a request edited in place. Seal the original bytes
-/// once per refusal, including the time spent waiting for a retry.
+/// before the next client starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchCheckpoint {
     original: TranscriptRevision,
-    prefix: Option<[u8; 32]>,
+    end: Option<[u8; 32]>,
 }
+
+/// How much of the end of a conversation is sealed. An edit before it moves these bytes. One
+/// that keeps the length stays unseen: new times alone prove nothing, because Claude Code sets
+/// them when it opens a conversation, and a file shows them before a new row. The terminal
+/// waits for the digest, and that of 100 MB can take over half a second.
+const SEALED_END: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptChange {
@@ -67,28 +76,73 @@ impl TranscriptRevision {
     pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
             original: self.clone(),
-            prefix: self.digest_prefix(self.watermark.byte_len),
+            end: (self.digest_end(self.watermark.byte_len))
+                .filter(|_| self.only_grew(|| Self::read(&self.path))),
         }
     }
 
-    fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
-        use std::io::Read;
-        let file = vapor_os::private_file::open_regular(&self.path).ok()?;
+    /// Whether the client has done nothing to the file since, or only added rows. While it adds
+    /// one, the file has a new time and still its old length, so look again a moment later.
+    fn only_grew(&self, mut look: impl FnMut() -> io::Result<Self>) -> bool {
+        (0..8).any(|again| {
+            std::thread::sleep(std::time::Duration::from_millis(again));
+            look().is_ok_and(|now| {
+                let (before, after) = (&self.watermark, &now.watermark);
+                now == *self || (after.inode == before.inode && after.byte_len > before.byte_len)
+            })
+        })
+    }
+
+    /// The digest of the last bytes before `len`. The client can add rows during the read.
+    fn digest_end(&self, len: u64) -> Option<[u8; 32]> {
+        let from = len.saturating_sub(SEALED_END);
+        let mut file = vapor_os::private_file::open_regular(&self.path).ok()?;
+        file.seek(SeekFrom::Start(from)).ok()?;
         let mut digest = Sha256::new();
-        let read = io::copy(&mut file.take(len), &mut digest).ok()?;
-        (read == len && self.unchanged()).then(|| digest.finalize().into())
+        let read = io::copy(&mut file.take(len - from), &mut digest).ok()?;
+        (read == len - from).then(|| digest.finalize().into())
     }
 }
 
 impl SwitchCheckpoint {
-    /// Verify both sides of a possible append. A concurrent change during
-    /// either read, replacement, truncation or an unavailable prefix cannot
-    /// carry the previous refusal into another walk.
-    pub fn change(&self) -> TranscriptChange {
+    /// Verify both sides of a possible append. An edit during either read, replacement,
+    /// truncation or an unavailable end cannot carry the previous refusal into another walk.
+    pub fn change(&self, provider: ProviderKind) -> TranscriptChange {
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
         };
-        self.compare(&current)
+        let change = self.compare(&current);
+        // Claude writes rows of its own at any time. Only a new turn changes the conversation.
+        let only_its_own = change == TranscriptChange::Appended
+            && provider == ProviderKind::Claude
+            && (self.added(&current.path))
+                .is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
+        if only_its_own {
+            TranscriptChange::Unchanged
+        } else {
+            change
+        }
+    }
+
+    /// The messages that wait in the client, where `before` waited at the seal and the next
+    /// client opened `copy`.
+    pub fn waiting(
+        &self,
+        before: &[crate::claude::Waiting],
+        copy: Option<&Path>,
+    ) -> Vec<crate::claude::Waiting> {
+        let rows = self.added(&self.original.path).unwrap_or_default();
+        let copy = copy.and_then(|copy| self.added(copy).ok());
+        crate::claude::Inbox::after(before, &rows, &copy.unwrap_or_default())
+    }
+
+    /// What is in the conversation at `path` after the original's last byte.
+    fn added(&self, path: &Path) -> io::Result<String> {
+        let mut file = vapor_os::private_file::open_regular(path)?;
+        file.seek(SeekFrom::Start(self.original.watermark.byte_len))?;
+        let mut rows = String::new();
+        file.read_to_string(&mut rows)?;
+        Ok(rows)
     }
 
     pub fn compare(&self, current: &TranscriptRevision) -> TranscriptChange {
@@ -98,11 +152,15 @@ impl SwitchCheckpoint {
         let before = &self.original.watermark;
         if current.path == self.original.path
             && current.watermark.inode == before.inode
-            && current.watermark.byte_len > before.byte_len
-            && self.prefix.is_some()
-            && current.digest_prefix(before.byte_len) == self.prefix
+            && current.watermark.byte_len >= before.byte_len
+            && self.end.is_some()
+            && current.digest_end(before.byte_len) == self.end
         {
-            return TranscriptChange::Appended;
+            return if current.watermark.byte_len == before.byte_len {
+                TranscriptChange::Unchanged
+            } else {
+                TranscriptChange::Appended
+            };
         }
         TranscriptChange::Rewritten
     }
@@ -306,10 +364,53 @@ pub fn write_handoff_json(dir: &Path, bundle: &HandoffBundle) -> io::Result<Path
     Ok(final_path)
 }
 
-/// Keep the last request and final answer inside the message budget even
-/// when a long turn produces more progress messages than the budget.
+/// What a message means for the work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It gave the agent something to do.
+    Request,
+    /// A request whose turn came to its end without a word.
+    Done,
+    /// Vapor asked for a recap, and for nothing else.
+    Recap,
+    /// News that asks for nothing.
+    News,
+    /// The answer to a question. It belongs to the request that led to the question.
+    Reply,
+    /// The person stopped the agent.
+    Stop,
+    /// The agent's words before its final answer.
+    Progress,
+    Answer,
+}
+
+impl Kind {
+    fn of(turn: &PublicTurn, final_answer: bool) -> Self {
+        if turn.role != "user" {
+            return if final_answer && turn.role == "assistant" {
+                Self::Answer
+            } else {
+                Self::Progress
+            };
+        }
+        if vapor_core::followup::is_question_reply(&turn.text) {
+            Self::Reply
+        } else if turn.text.starts_with(STOPPED) {
+            Self::Stop
+        } else if is_recap_prompt(&turn.text) {
+            Self::Recap
+        } else if is_notice(&turn.text) {
+            Self::News
+        } else {
+            Self::Request
+        }
+    }
+}
+
+/// Keep what the agent was asked and its final answer inside the message budget
+/// even when a long turn produces more progress messages than the budget.
 pub(crate) struct HandoffHistory {
-    turns: Vec<(PublicTurn, bool)>,
+    turns: Vec<(PublicTurn, Kind)>,
     limit: usize,
 }
 
@@ -322,46 +423,61 @@ impl HandoffHistory {
     }
 
     pub fn push(&mut self, turn: PublicTurn, final_answer: bool) {
-        let complete = final_answer && turn.role == "assistant";
+        // Vapor's word to go on belongs to the request before it, and takes up
+        // again what a client noted as stopped when it was closed.
+        let go_on = crate::interrupted::CONTINUE_PROMPT;
+        if turn.role == "user" && turn.text.trim_start().starts_with(go_on) {
+            self.turns.pop_if(|(_, last)| *last == Kind::Stop);
+            // What came in meanwhile can stand after it. That is part of the work too.
+            if turn.text.trim() == go_on {
+                return;
+            }
+        }
+        let kind = Kind::of(&turn, final_answer);
         // Codex can repeat the final text on the completion event.
-        if complete
+        if kind == Kind::Answer
             && let Some((last, marked)) = self.turns.last_mut()
             && *last == turn
         {
-            *marked = true;
+            *marked = kind;
             return;
         }
-        self.turns.push((turn, complete));
-        if self.turns.len() > self.limit {
-            let request = self.request_index();
-            let answer = self.answer_index();
-            // Drop progress before an answer to the current request.
-            // Keep the request and final answer when even the form cannot fit.
-            let oldest = self
-                .turns
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
-                .min_by_key(|(i, (turn, _))| {
-                    self.limit >= 2 && request.is_some_and(|r| *i > r) && turn.role == "user"
-                })
-                .map_or(0, |(i, _)| i);
-            // Only the request, final answer and current choices remain.
-            // Group adjacent reply envelopes in order before losing a
-            // choice. Bound the extra space to one review of UTF-8 text.
-            if request.is_some_and(|r| oldest > r)
-                && let Some([(first, _), (next, _)]) = self.turns.get(oldest..oldest + 2)
-                && first.role == "user"
-                && next.role == "user"
-                && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
-            {
-                let (next, _) = self.turns.remove(oldest + 1);
-                let text = &mut self.turns[oldest].0.text;
-                text.push('\n');
-                text.push_str(&next.text);
-            } else {
-                self.turns.remove(oldest);
-            }
+        self.insert(turn, kind);
+    }
+
+    fn insert(&mut self, turn: PublicTurn, kind: Kind) {
+        self.turns.push((turn, kind));
+        if self.turns.len() <= self.limit {
+            return;
+        }
+        // Drop earlier messages and progress first, the oldest before the newest. Keep the
+        // final answer, and the first and the last thing that the agent was asked since,
+        // even when the form cannot fit.
+        let asked = self.asked();
+        let first = self.open().first().copied().or(asked);
+        let keep = [first, asked, self.newest(&[Kind::Answer])];
+        let last = self.turns.len() - 1;
+        let oldest = (0..=last)
+            .filter(|i| self.limit < 2 || !keep.contains(&Some(*i)))
+            .min_by_key(|i| {
+                let answers_it = self.turns[*i].0.role == "user" && Some(*i) > first;
+                (*i == last, self.limit >= 2 && answers_it)
+            })
+            .unwrap_or(0);
+        // Only the requests, final answer and current choices remain.
+        // Group adjacent reply envelopes in order before losing a
+        // choice. Bound the extra space to one review of UTF-8 text.
+        if Some(oldest) > first
+            && let Some([(first, Kind::Reply), (next, Kind::Reply)]) =
+                self.turns.get(oldest..oldest + 2)
+            && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
+        {
+            let (next, _) = self.turns.remove(oldest + 1);
+            let text = &mut self.turns[oldest].0.text;
+            text.push('\n');
+            text.push_str(&next.text);
+        } else {
+            self.turns.remove(oldest);
         }
     }
 
@@ -372,26 +488,26 @@ impl HandoffHistory {
         if replies.is_empty() {
             return;
         }
-        let at = self.request_index().map_or(0, |i| i + 1);
+        let at = self.asked().map_or(0, |i| i + 1);
         let rest = self.turns.split_off(at);
         for reply in replies {
             self.push(reply, false);
         }
-        for (turn, final_answer) in rest {
-            self.push(turn, final_answer);
+        for (turn, kind) in rest {
+            self.insert(turn, kind);
         }
     }
 
     // A completion can identify a message already in history. Preserve
     // its place, or restore it if later progress displaced it.
     pub fn mark_answer(&mut self, answer: PublicTurn) {
-        if let Some((_, marked)) = self
+        if let Some((_, kind)) = self
             .turns
             .iter_mut()
             .rev()
             .find(|(turn, _)| turn == &answer)
         {
-            *marked = true;
+            *kind = Kind::of(&answer, true);
         } else {
             self.push(answer, true);
         }
@@ -401,70 +517,169 @@ impl HandoffHistory {
         self.turns.last().is_some_and(|(last, _)| last == turn)
     }
 
-    fn request_index(&self) -> Option<usize> {
-        self.turns.iter().rposition(|(turn, _)| {
-            turn.role == "user" && !vapor_core::followup::is_question_reply(&turn.text)
-        })
+    /// The turn came to its end. Its requests are done, also if the agent said nothing.
+    pub fn close(&mut self) {
+        for i in self.open() {
+            self.turns[i].1 = Kind::Done;
+        }
     }
 
-    fn answer_index(&self) -> Option<usize> {
-        self.turns.iter().rposition(|(_, complete)| *complete)
+    /// The agent ran a tool. When nothing was left open before the news it was
+    /// told, that news has become its task. Returns whether this tool made it one.
+    pub fn ran_tool(&mut self) -> bool {
+        let ended = self.ended();
+        match self.newest(&[Kind::News]) {
+            Some(i) if self.asked() <= ended && Some(i) > ended => {
+                self.turns[i].1 = Kind::Request;
+                true
+            }
+            _ => false,
+        }
     }
 
+    fn newest(&self, kinds: &[Kind]) -> Option<usize> {
+        self.turns
+            .iter()
+            .rposition(|(_, kind)| kinds.contains(kind))
+    }
+
+    /// The newest message that asked for something, whether it is done or not.
+    fn asked(&self) -> Option<usize> {
+        self.newest(&[Kind::Request, Kind::Done, Kind::Recap])
+    }
+
+    /// Where the newest work came to its end: by an answer, or by the person.
+    fn ended(&self) -> Option<usize> {
+        self.newest(&[Kind::Answer, Kind::Stop, Kind::Done])
+    }
+
+    /// The requests since then. The person can add to a request while the agent works on it.
+    fn open(&self) -> Vec<usize> {
+        let from = self.ended().map_or(0, |i| i + 1);
+        (from..self.turns.len())
+            .filter(|i| self.turns[*i].1 == Kind::Request)
+            .collect()
+    }
+
+    pub fn has_open_request(&self) -> bool {
+        !self.open().is_empty()
+    }
+
+    /// A branch can continue an unfinished request. Completed exchanges belong
+    /// to its parent and remain available in the staged transcript.
+    pub fn begin_branch(&mut self) {
+        // The first row here can be Vapor's continuation. It reopens the
+        // interrupted request by removing the stop marker in push().
+        if let Some(end) = self.newest(&[Kind::Answer, Kind::Done]) {
+            self.turns.drain(..=end);
+        }
+    }
+
+    fn join(&self, requests: &[usize]) -> Option<String> {
+        let texts: Vec<_> = (requests.iter())
+            .map(|i| self.turns[*i].0.text.as_str())
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// Everything that the agent was asked and has not answered. With nothing left open, the
+    /// request that was answered last.
     pub fn last_request(&self) -> Option<String> {
-        self.request_index().map(|i| self.turns[i].0.text.clone())
+        self.join(&self.open())
+            .or_else(|| self.join(&[self.asked()?]))
     }
 
-    /// A replacement can start work and then hit a second limit. Splice its
-    /// public progress onto the history the person saw, only when the last
-    /// request is the exact handoff and no newer answer has superseded it.
+    /// The work the next client goes on with, or a recap when nothing is left.
+    ///
+    /// A replacement can start work and then hit a second limit. Name the work that its
+    /// handoff named, with what was asked since, and splice its public progress onto the
+    /// history the person saw. An answer that came after the handoff ends all of that.
     /// The job reminder belongs to the same request, never to its staged file.
     pub fn inherit(
         &mut self,
         source: &mut HandoffSource<'_>,
         request: &mut Option<String>,
+        dir: &Path,
     ) -> Option<String> {
-        // A delivery receipt or merge notice can itself hit a limit.
-        // Preserve it in the public turns without turning it into a task.
-        if request
-            .as_deref()
-            .is_some_and(|s| s.trim_start().starts_with("Vapor:"))
-        {
-            source.action = HandoffAction::Recap;
-            *request = None;
+        let open = self.open();
+        let from = self.ended().map_or(0, |i| i + 1);
+        let recap = open.is_empty() && self.newest(&[Kind::Recap]) >= Some(from);
+        if open.is_empty() && !recap {
+            // News that reaches a session with nothing left to do can itself hit a
+            // limit. Keep it in the public turns without making it a task.
+            if self.newest(&[Kind::News]) > self.asked() {
+                source.action = HandoffAction::Recap;
+                *request = None;
+            }
             return None;
         }
-        let prior = source.previous?;
-        let i = self.request_index()?;
-        let prompt = &self.turns[i].0.text;
-        if self.answer_index().is_some_and(|answer| answer > i)
-            || request.as_ref() != Some(prompt)
-            || *prompt != vapor_core::typed_input::join_lines(&prior.continuation_prompt)
-        {
+        if *request != self.last_request() {
             return None;
         }
-        if is_recap_prompt(prompt) {
+        if recap {
             source.action = HandoffAction::Recap;
         }
-        request.clone_from(&prior.active_prompt);
-        let progress = self.turns.split_off(i + 1);
+        let typed = (from..self.turns.len()).rev().find_map(|i| {
+            let line = &self.turns[i].0.text;
+            let known = source.previous.filter(|prior| typed_as(prior, line));
+            Some((i, known.cloned().or_else(|| saved_handoff(line, dir))?))
+        });
+        let Some((at, prior)) = typed else {
+            // A recap is no request, also when its own handoff is not known.
+            if recap {
+                *request = None;
+            }
+            return None;
+        };
+        let later: Vec<_> = open.into_iter().filter(|i| *i > at).collect();
+        *request = if self.turns[at].1 == Kind::Recap && !recap {
+            // The recap is overtaken. Only what was asked after it is left to do.
+            self.join(&later)
+        } else {
+            let named = prior.active_prompt.into_iter().chain(self.join(&later));
+            Some(named.collect::<Vec<_>>().join("\n\n")).filter(|names| !names.is_empty())
+        };
+        let progress = self.turns.split_off(at + 1);
         self.turns.clear();
-        for (j, turn) in prior.recent_turns.iter().enumerate() {
-            self.push(turn.clone(), prior.last_final_answer_index == Some(j));
+        for (j, turn) in prior.recent_turns.into_iter().enumerate() {
+            self.push(turn, prior.last_final_answer_index == Some(j));
         }
-        for (turn, complete) in progress {
-            self.push(turn, complete);
+        for (turn, kind) in progress {
+            self.insert(turn, kind);
         }
-        prior.background_note.clone()
+        prior.background_note
     }
 
     pub fn finish(self) -> (Vec<PublicTurn>, Option<usize>) {
-        let answer = self.answer_index();
+        let answer = self.newest(&[Kind::Answer]);
         (
             self.turns.into_iter().map(|(turn, _)| turn).collect(),
             answer,
         )
     }
+}
+
+/// Claude Code writes this when the person stops it. Codex has a record of its
+/// own, which becomes the same words.
+pub(crate) const STOPPED: &str = "[Request interrupted by user";
+
+fn typed_as(handoff: &HandoffBundle, line: &str) -> bool {
+    vapor_core::typed_input::join_lines(&handoff.continuation_prompt) == line
+}
+
+/// The handoff that Vapor typed as this line, from the file that the line names. The person
+/// can have typed since, and then the running session does not remember it.
+fn saved_handoff(line: &str, dir: &Path) -> Option<HandoffBundle> {
+    let (_, rest) = line.split_once("Read the handoff bundle at `")?;
+    let (path, _) = rest.split_once('`')?;
+    let id = path.rsplit('/').next()?.strip_suffix(".json")?;
+    let hex = id.strip_prefix("handoff-")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = fs::read(handoff_json_path(dir, id)).ok()?;
+    let handoff: HandoffBundle = serde_json::from_slice(&bytes).ok()?;
+    typed_as(&handoff, line).then_some(handoff)
 }
 
 /// The live wrapper identifies the conversation once, before staging.
@@ -474,6 +689,32 @@ pub struct HandoffSource<'a> {
     pub path: Option<&'a Path>,
     pub action: HandoffAction,
     pub previous: Option<&'a HandoffBundle>,
+}
+
+pub const UNREAD: &str = "Vapor could not read the earlier conversation. Only the last lines of its screen are in redacted_screen_tail.";
+
+impl HandoffSource<'_> {
+    /// The conversation can't be read. Who only gets the handoff could no more than guess at the
+    /// work, so it says what it sees and leaves the rest to the person. The line that an earlier
+    /// handoff typed into the conversation is still known, and with it what the work was. Returns
+    /// what the next agent is told about it.
+    pub(crate) fn unread(&mut self, history: &mut HandoffHistory) -> String {
+        self.action = HandoffAction::Recap;
+        if let Some(previous) = self.previous {
+            let text = vapor_core::typed_input::join_lines(&previous.continuation_prompt);
+            let role = "user".into();
+            history.push(PublicTurn { role, text }, false);
+        }
+        UNREAD.to_owned()
+    }
+}
+
+/// Whether the handoff leaves the next step to the person, because nobody could read what the
+/// work was. A client that opens the conversation itself knows it, and goes on.
+#[must_use]
+pub fn left_unread(bundle: &HandoffBundle) -> bool {
+    is_recap_prompt(&bundle.continuation_prompt)
+        && (bundle.background_note.as_deref()).is_some_and(|note| note.starts_with(UNREAD))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,15 +762,6 @@ pub fn is_recap_prompt(prompt: &str) -> bool {
             .is_some_and(|s| s.trim_start().starts_with(RECAP_REQUEST))
 }
 
-/// Builds the continuation prompt injected into a replacement provider session.
-pub fn build_continuation_prompt(
-    cwd: &str,
-    handoff_path: &Path,
-    extra_note: Option<&str>,
-) -> String {
-    HandoffAction::Resume.prompt(cwd, handoff_path, &[extra_note])
-}
-
 impl HandoffAction {
     /// An admitted client refused the handoff. Keep only the original public
     /// conversation. Native files belong to the client they were staged for.
@@ -569,7 +801,6 @@ impl HandoffAction {
     /// Keep the typed line and the stored prompt identical for the later receipt.
     /// When the full context would overrun the input queue, refer to the
     /// complete fields in the file. Never cut a path or a quoted screen block.
-    // spec[impl session.rotation.at-limit]
     pub(crate) fn save(self, dir: &Path, mut bundle: HandoffBundle) -> io::Result<HandoffBundle> {
         use vapor_core::typed_input::join_lines;
         if join_lines(&bundle.continuation_prompt).len() > MAX_HANDOFF_LINE {
@@ -600,7 +831,7 @@ impl HandoffAction {
     fn instruction(self) -> String {
         match self {
             Self::Resume => {
-                "Recap the previous final answer if available. Resume only the interrupted request from confirmed progress. Check before repeating work. A Vapor status notice adds no new request. If the request is unclear, ask the person. Stop if done or waiting for them.".to_owned()
+                "Recap the previous final answer if available. Resume only the interrupted request from confirmed progress. The field active_prompt names it. Check before repeating work. If the request is unclear, ask the person. Stop if done or waiting for them.".to_owned()
             }
             Self::Recap => {
                 format!("{RECAP_REQUEST} If the answer is missing, say what you can recover. Stop after the recap. Do no further work until a new request or a Vapor follow-up.")
@@ -732,7 +963,6 @@ fn encode_hex_prefix(bytes: &[u8], count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_proto::{ProviderKind, PublicTurn};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -767,34 +997,233 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_status_notice_alone_is_never_an_interrupted_request() {
+    /// What the next client goes on with after these lines, or `None` for a
+    /// recap. `+` is a final answer, `-` is progress, `$` is a tool, and `.` is
+    /// the end of a turn.
+    fn goes_on_with(lines: &[&str], previous: Option<&HandoffBundle>) -> Option<String> {
+        handed_over(lines, previous, Path::new("/nowhere")).0
+    }
+
+    fn handed_over(
+        lines: &[&str],
+        previous: Option<&HandoffBundle>,
+        dir: &Path,
+    ) -> (Option<String>, Vec<PublicTurn>) {
         let mut history = HandoffHistory::new(6);
-        for (role, text) in [
-            ("user", "Check both builds."),
-            ("assistant", "Both passed."),
-            ("user", "  Vapor: The change merged."),
-        ] {
-            history.push(
-                PublicTurn {
-                    role: role.into(),
-                    text: text.into(),
-                },
-                role == "assistant",
-            );
+        for line in lines {
+            let (role, text, complete) = match line.split_at(1) {
+                ("$", _) => {
+                    history.ran_tool();
+                    continue;
+                }
+                (".", _) => {
+                    history.close();
+                    continue;
+                }
+                ("+", text) => ("assistant", text, true),
+                ("-", text) => ("assistant", text, false),
+                _ => ("user", *line, false),
+            };
+            let (role, text) = (role.to_owned(), text.to_owned());
+            history.push(PublicTurn { role, text }, complete);
         }
         let mut active = history.last_request();
         let mut source = HandoffSource {
             path: None,
             action: HandoffAction::Resume,
-            previous: None,
+            previous,
         };
-        history.inherit(&mut source, &mut active);
-        assert_eq!(source.action, HandoffAction::Recap);
-        assert!(active.is_none());
-        let (turns, index) = history.finish();
-        assert_eq!(turns[index.unwrap()].text, "Both passed.");
+        history.inherit(&mut source, &mut active, dir);
+        if source.action == HandoffAction::Recap && previous.is_none() {
+            assert_eq!(active, None);
+        }
+        let goes_on = (source.action == HandoffAction::Resume).then(|| active.unwrap());
+        (goes_on, history.finish().0)
+    }
+
+    const MERGED: &str = "  Vapor: Pull request example/repo#7 merged.";
+
+    #[test]
+    fn news_alone_is_never_the_work_to_go_on_with() {
+        for lines in [
+            &["Check both builds.", "+Both passed.", MERGED][..],
+            &["Check both builds.", "+Both passed.", MERGED, "-Good."],
+            &[MERGED],
+            &[
+                "Check both.",
+                "+Passed.",
+                MERGED,
+                crate::interrupted::CONTINUE_PROMPT,
+            ],
+            // The person stopped the work, so news of something else doesn't start it again.
+            &[
+                "Check both builds.",
+                "$",
+                "[Request interrupted by user]",
+                MERGED,
+            ],
+            &[
+                "Check both.",
+                "[Request interrupted by user for tool use]",
+                MERGED,
+                "-Good.",
+            ],
+        ] {
+            assert_eq!(goes_on_with(lines, None), None, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn news_does_not_end_the_work_that_was_open_before_it() {
+        let open = [
+            "Check both builds.",
+            "-One passed.",
+            MERGED,
+            "$",
+            "-Next.",
+            "$",
+        ];
+        for lines in [&open[..3], &open] {
+            assert_eq!(goes_on_with(lines, None).unwrap(), "Check both builds.");
+        }
+        // Also when so much came in between that the oldest messages are gone.
+        let mut long = vec!["Check both builds."];
+        long.extend([MERGED, "-Still at it.", MERGED, "-Nearly."].repeat(9));
+        assert_eq!(goes_on_with(&long, None).unwrap(), "Check both builds.");
+    }
+
+    #[test]
+    fn news_that_the_agent_went_to_work_on_is_its_task() {
+        for before in ["+Both passed.", "[Request interrupted by user]"] {
+            let lines = ["Check both.", before, MERGED, "-I delete the branch.", "$"];
+            assert_eq!(goes_on_with(&lines, None).as_deref(), Some(MERGED));
+        }
+        // It answered the news. A tool after that has another reason.
+        let lines = ["Check both.", "+Both passed.", MERGED, "+Good.", "$"];
+        assert_eq!(goes_on_with(&lines, None), None);
+    }
+
+    #[test]
+    fn a_task_from_vapor_goes_on_like_one_from_the_person() {
+        for task in [
+            "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. No log was saved. Run `gh pr checks 7 -R example/repo` to find it. Fix it and push. Vapor watches the new commit.",
+            "Vapor: [from manager] Move the parser into its own module, then report back.",
+            "Vapor: No check ran on pull request example/repo#7 at commit 358e171 within five minutes, so Vapor did not merge it and stopped watching.",
+            "Vapor follow-up: Run the remaining tests.",
+        ] {
+            let lines = ["Check both builds.", "+Both passed.", task, "-I look."];
+            assert_eq!(goes_on_with(&lines, None).as_deref(), Some(task));
+        }
+    }
+
+    #[test]
+    fn work_that_vapor_told_to_go_on_keeps_its_own_name() {
+        let lines = [
+            "Check both builds.",
+            "[Request interrupted by user]",
+            crate::interrupted::CONTINUE_PROMPT,
+            "-The other one runs.",
+            MERGED,
+        ];
+        for lines in [&lines[..4], &lines] {
+            assert_eq!(goes_on_with(lines, None).unwrap(), "Check both builds.");
+        }
+        // Vapor can tell the agent in the same line what came in meanwhile.
+        let more = format!("{} Job b1 ended.", lines[2]);
+        let lines = [lines[0], lines[1], &more, lines[3]];
+        assert_eq!(
+            goes_on_with(&lines, None).unwrap(),
+            format!("Check both builds.\n\n{more}")
+        );
+    }
+
+    #[test]
+    fn a_recap_that_a_limit_cut_off_stays_a_recap() {
+        let mut prior = sample_bundle("a");
+        prior.continuation_prompt =
+            HandoffAction::Recap.prompt("/work", Path::new("/handoff.json"), &[]);
+        let typed = vapor_core::typed_input::join_lines(&prior.continuation_prompt);
+        for previous in [Some(&prior), None] {
+            assert_eq!(goes_on_with(&[&typed], previous), None);
+            assert_eq!(goes_on_with(&[&typed, "-You had"], previous), None);
+            // The recap is done, and the person asked for something new.
+            let next = [&*typed, "+You had one build left.", "Run it."];
+            assert_eq!(goes_on_with(&next, previous).as_deref(), Some("Run it."));
+        }
+    }
+
+    #[test]
+    fn everything_asked_since_the_last_answer_is_named() {
+        let lines = [
+            "Check both builds.",
+            "+Both passed.",
+            "Fix the parser.",
+            "-I look.",
+            "Also add a test.",
+            "$",
+            "Vapor: [from manager] Report back when it is done.",
+        ];
+        let both = "Fix the parser.\n\nAlso add a test.";
+        assert_eq!(goes_on_with(&lines[..6], None).unwrap(), both);
+        assert_eq!(
+            goes_on_with(&lines, None).unwrap(),
+            format!("{both}\n\n{}", lines[6])
+        );
+        // A turn that ended without a word is over. Its request is not open work.
+        let quiet = ["Delete the branch.", "$", ".", "Fix the parser."];
+        assert_eq!(goes_on_with(&quiet, None).unwrap(), quiet[3]);
+    }
+
+    #[test]
+    fn the_first_and_the_last_request_stay_named_through_any_amount_of_work() {
+        let mut lines = vec!["Fix the parser."];
+        lines.extend(["-Still at it.", "Look at this too."].repeat(30));
+        lines.push("Then push.");
+        lines.extend(["-Nearly."; 50]);
+        let (named, turns) = handed_over(&lines, None, Path::new("/nowhere"));
+        let named = named.unwrap();
+        assert!(named.starts_with("Fix the parser."), "{named}");
+        assert!(named.ends_with("Then push."), "{named}");
+        assert_eq!(turns.last().unwrap().text, "Nearly.");
+    }
+
+    #[test]
+    fn a_request_after_a_handoff_joins_the_work_that_the_handoff_named() {
+        let dir = unique_temp_dir("saved-handoff");
+        let mut prior = sample_bundle("handoff-0a1b");
+        prior.background_note = Some("Check the build.".into());
+        for (action, named) in [
+            (
+                HandoffAction::Resume,
+                "continue fixing tests\n\nAlso add a test.",
+            ),
+            // Nothing was left to do but the recap, and the new request overtakes it.
+            (HandoffAction::Recap, "Also add a test."),
+        ] {
+            let path = handoff_json_path(&dir, &prior.handoff_id);
+            prior.continuation_prompt = action.prompt("/work", &path, &[]);
+            write_handoff_json(&dir, &prior).unwrap();
+            let typed = vapor_core::typed_input::join_lines(&prior.continuation_prompt);
+            let lines = [&*typed, "-I read it.", "Also add a test.", "-On it."];
+            let (goes_on, turns) = handed_over(&lines, None, &dir);
+            assert_eq!(goes_on.as_deref(), Some(named));
+            assert_eq!(turns[0], prior.recent_turns[0]);
+            assert!(turns.iter().all(|turn| turn.text != typed));
+            // Another file, or a line that only looks like it, brings nothing back.
+            for (line, dir) in [
+                (typed.replace("handoff-0a1b", "../handoff-0a1b"), &*dir),
+                (typed.replace("Stop", "stop"), &*dir),
+                (typed.clone(), Path::new("/nowhere")),
+            ] {
+                let (goes_on, _) = handed_over(&[&line, "Also add a test."], None, dir);
+                assert_ne!(
+                    goes_on.as_deref(),
+                    Some("continue fixing tests\n\nAlso add a test.")
+                );
+                assert!(goes_on.unwrap().ends_with("Also add a test."));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -834,7 +1263,7 @@ mod tests {
                 );
             }
             let mut active = history.last_request();
-            let reminder = history.inherit(&mut source, &mut active);
+            let reminder = history.inherit(&mut source, &mut active, Path::new("/nowhere"));
             assert_eq!(reminder.is_some(), inherit);
             let (turns, index) = history.finish();
             assert_eq!(turns.len(), 4);
@@ -944,7 +1373,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn saved_handoff_fits_a_canonical_line_and_preserves_the_complete_context() {
         use vapor_core::typed_input::typed_line;
@@ -998,6 +1426,180 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    // Claude Code 2.1.357 sets a new modification time when it opens a conversation.
+    #[test]
+    fn opening_a_conversation_does_not_change_it() {
+        let dir = unique_temp_dir("touched");
+        let path = dir.join("log.jsonl");
+        // A long one is sealed only at its end.
+        for rows in [1, SEALED_END as usize / 3 + 1] {
+            fs::write(&path, "{}\n".repeat(rows)).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            let before = TranscriptRevision::read(&path).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before.modified + std::time::Duration::from_secs(1))
+                .unwrap();
+            let after = TranscriptRevision::read(&path).unwrap();
+            assert_eq!(after.watermark, before.watermark);
+            assert_eq!(checkpoint.compare(&after), TranscriptChange::Unchanged);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_that_is_being_added_gets_a_second_look() {
+        let dir = unique_temp_dir("half-added");
+        let path = dir.join("log.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        let seen = TranscriptRevision::read(&path).unwrap();
+        let mut newer = seen.clone();
+        newer.modified += std::time::Duration::from_secs(1);
+        let mut longer = newer.clone();
+        longer.watermark.byte_len += 3;
+        let mut looks = [newer.clone(), longer].into_iter();
+        assert!(seen.only_grew(|| Ok(looks.next().unwrap())));
+        // An edit that keeps the length stays one.
+        assert!(!seen.only_grew(|| Ok(newer.clone())));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The rows of the first half followed refusals in real conversations.
+    #[test]
+    fn only_a_new_turn_changes_a_claude_conversation() {
+        use serde_json::json;
+        const NOTICE: &str =
+            "<task-notification>\n<status>completed</status>\n</task-notification>";
+        let user = |words: &str| json!({"type":"user","message":{"role":"user","content":words}});
+        let queue = |operation: &str, words: &str| json!({"type":"queue-operation","operation":operation,"content":words});
+        let system = |subtype: &str| json!({"type":"system","subtype":subtype,"content":"6pm"});
+        let answer = json!({"type":"assistant","message":{"id":"m","role":"assistant",
+            "content":[{"type":"text","text":"Done."}]}});
+        // The client draws its refusal before it saves it.
+        let refusal = json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit",
+            "apiError":"usage_limit_reached","timestamp":"2026-12-23T19:43:43.593Z",
+            "message":{"id":"r","role":"assistant","model":"<synthetic>",
+                "content":[{"type":"text","text":"You've hit your weekly limit"}]}});
+        let dir = unique_temp_dir("own-rows");
+        let path = dir.join("log.jsonl");
+        let after = |added: &str, provider| {
+            fs::write(&path, format!("{}\n", user("Export it."))).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(added.as_bytes()).unwrap();
+            checkpoint.change(provider)
+        };
+        for row in [
+            json!({"type":"ai-title","aiTitle":"Export"}),
+            json!({"type":"permission-mode","permissionMode":"plan"}),
+            system("turn_duration"),
+            system("stop_hook_summary"),
+            system("informational"),
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            user(NOTICE),
+            user("<command-name>/rate-limit-options</command-name>"),
+            refusal.clone(),
+        ] {
+            let added = format!("{row}\n");
+            let change = after(&added, ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Unchanged, "{row}");
+            // Another client's added rows always count.
+            let change = after(&added, ProviderKind::Codex);
+            assert_eq!(change, TranscriptChange::Appended);
+        }
+        for added in [
+            format!("{}\n", user("Then test it.")),
+            format!("{answer}\n"),
+            format!("{}\n{answer}\n", user(NOTICE)),
+            format!("{answer}\n{refusal}\n"),
+            format!("{}\n{refusal}\n", user("Then test it.")),
+            format!("{}\n", system("compact_boundary")),
+            "{\"type\":\"ai-title\"".into(),
+            "torn\n".into(),
+        ] {
+            let change = after(&added, ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Appended, "{added}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Reading a long conversation takes a while, and the client adds rows meanwhile. They are
+    /// judged like those that come later. The rows before them have to be the same.
+    #[test]
+    fn rows_that_arrive_during_a_look_are_no_edit() {
+        let dir = unique_temp_dir("busy-log");
+        let path = dir.join("log.jsonl");
+        let request =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Build it.\"}}\n";
+        let title = "{\"type\":\"ai-title\",\"aiTitle\":\"Build\"}\n";
+        let add = |rows: &str| {
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(rows.as_bytes()).unwrap();
+        };
+        for (then, expected) in [
+            (title, TranscriptChange::Unchanged),
+            (request, TranscriptChange::Appended),
+        ] {
+            // While Vapor takes the checkpoint.
+            fs::write(&path, request).unwrap();
+            let seen = TranscriptRevision::read(&path).unwrap();
+            add(then);
+            let checkpoint = seen.for_switch();
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+            // While it compares.
+            fs::write(&path, request).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            add(title);
+            let seen = TranscriptRevision::read(&path).unwrap();
+            add(then);
+            assert_eq!(checkpoint.compare(&seen), TranscriptChange::Appended);
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+        }
+        // The person took the request back, and another one has the same length.
+        for edited in [request.replace("Build", "Clean"), title.into()] {
+            fs::write(&path, request).unwrap();
+            let seen = TranscriptRevision::read(&path).unwrap();
+            fs::write(&path, &edited).unwrap();
+            // Two quick writes can carry the same time.
+            let file = fs::File::options().append(true).open(&path).unwrap();
+            file.set_modified(seen.modified + std::time::Duration::from_secs(1))
+                .unwrap();
+            let checkpoint = seen.for_switch();
+            add(title);
+            let change = checkpoint.change(ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Rewritten, "{edited}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_sealed_end_of_a_long_conversation_shows_an_edit_before_it() {
+        let dir = unique_temp_dir("long-log");
+        let path = dir.join("log.jsonl");
+        let row = |n: usize| format!("{{\"type\":\"ai-title\",\"aiTitle\":\"{n:0>1000}\"}}\n");
+        let rows: Vec<_> = (0..6_000).map(row).collect();
+        let whole = rows.concat();
+        assert!(whole.len() as u64 > SEALED_END + 1_000_000);
+        let added = row(7_000).repeat(2);
+        for (now, expected) in [
+            (format!("{whole}{added}"), TranscriptChange::Unchanged),
+            (rows[1..].concat() + &added, TranscriptChange::Rewritten),
+            (
+                whole.replace(&row(5_999), &row(8_000)) + &added,
+                TranscriptChange::Rewritten,
+            ),
+        ] {
+            fs::write(&path, &whole).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            fs::write(&path, now).unwrap();
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn quoted_recap_text_cannot_change_the_handoff_action() {
         let fake =
@@ -1016,19 +1618,17 @@ mod tests {
     }
 
     #[test]
-    fn build_continuation_prompt_includes_cwd_path_and_optional_note() {
+    fn a_prompt_to_resume_names_the_folder_the_bundle_and_an_optional_note() {
         let p = Path::new("/tmp/handoffs/h1.json");
-        let without_note = build_continuation_prompt("/Users/dev/src/vapor", p, None);
+        let prompt =
+            |notes: &[Option<&str>]| HandoffAction::Resume.prompt("/Users/dev/src/vapor", p, notes);
+        let without_note = prompt(&[]);
         assert!(without_note.contains("/Users/dev/src/vapor"));
         assert!(without_note.contains("/tmp/handoffs/h1.json"));
         assert!(without_note.contains("If the request is unclear"));
         assert!(!without_note.contains("Note:"));
 
-        let with_note = build_continuation_prompt(
-            "/Users/dev/src/vapor",
-            p,
-            Some("Switched from Claude to Codex."),
-        );
+        let with_note = prompt(&[Some("Switched from Claude to Codex.")]);
         assert!(with_note.contains("Note: Switched from Claude to Codex."));
     }
 }

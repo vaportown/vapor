@@ -4,24 +4,21 @@
 //! The one place Vapor's host code asks the operating system a question.
 //!
 //! Every platform conditional the host needs lives in this crate, behind one portable
-//! interface per module. `scripts/check-platform-cfg.py` counts the conditionals left in
-//! other crates, and `platform-ledger.json` lets that count only fall.
+//! interface per module.
 //!
 //! - [`host`]: the operating system's version and the administrator's managed settings.
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
 //! - [`peer`]: which local process is on the other end of a connection, and whose
 //!   descendant it is.
-//! - `presence` (feature `presence`): whether the person at the console is away, typing,
-//!   on a call, sharing the screen, or watching video, as raw readings.
+//! - [`terminal`]: the terminal a full-screen program draws in, and the time on the wall.
 //! - [`terminal_input`]: waiting for keys and detecting a terminal hangup.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
 //! - `pty_handover` (feature `pty-handover`): handing a wrapped client's terminal to a
 //!   newer copy of this program across `exec`.
-//! - [`sandbox`]: confining a helper under a named profile before it runs.
-//! - `secrets` (feature `secrets`): the connection store and the type that holds a
-//!   secret in memory.
+//! - `secrets` (feature `secrets`): secrets in memory, random bytes, and the login that
+//!   Vapor keeps in the system's password store.
 //! - [`update`]: the release target of this build, links swapped in one step, and
 //!   replacing this process with a new program.
 //!
@@ -54,39 +51,27 @@ pub fn sqlite_files_current(
     Ok(true)
 }
 
-#[cfg(feature = "paired-browser")]
-pub mod browser_channel;
 #[cfg(feature = "local-reply")]
 pub mod codex;
 pub mod command_output;
 #[cfg(not(unix))]
 pub mod console;
-pub mod embedding_power;
 pub mod host;
-#[cfg(feature = "host-health")]
-pub mod host_health;
-pub mod import_file;
 pub mod keep_awake;
 #[cfg(feature = "local-reply")]
 pub mod local_reply;
-pub mod object_dir;
 pub mod paths;
 pub mod peer;
-#[cfg(feature = "presence")]
-pub mod presence;
 pub mod private_file;
 pub mod process;
 #[cfg(feature = "pty-handover")]
 pub mod pty_handover;
-pub mod sandbox;
 #[cfg(any(test, feature = "secrets"))]
 pub mod secrets;
 pub mod service;
+pub mod terminal;
 pub mod terminal_input;
-pub mod unix_http;
 pub mod update;
-#[cfg(feature = "vapor-view")]
-pub mod watch;
 
 /// Runs a descriptor ownership fixture without other tests forking while it owns
 /// a socket or a lock. A child can inherit both until exec closes its descriptors.

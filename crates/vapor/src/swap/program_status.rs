@@ -3,8 +3,8 @@
 
 use crate::autopilot::Status;
 use std::collections::VecDeque;
-use vapor_proto::SessionActivity;
-use vapor_vt::{ProgramStatus, StatusReport};
+use vapor_proto::{AttentionKind, SessionActivity};
+use vapor_vt::{BlockedKind, ProgramStatus, StatusReport};
 
 /// Whether `report` is Claude Code's top-level untyped `blocked` notice for an open modal
 /// dialog (`state=blocked`, `app=claude-code`, no `id`, no `kind`, no `title`, and message
@@ -21,16 +21,47 @@ pub(super) fn is_modal_dialog_report(report: &StatusReport) -> bool {
             .is_some_and(|msg| msg.trim().eq_ignore_ascii_case("dialog open"))
 }
 
+/// Whether the client says about itself that its sign-in is gone. Claude Code does so when a
+/// request failed for that reason.
+fn is_sign_in_report(report: &StatusReport) -> bool {
+    report.state == ProgramStatus::Blocked
+        && report.id.is_none()
+        && report.kind == Some(BlockedKind::Auth)
+}
+
 struct ReportedRecord {
     id: Option<String>,
     status: Status,
     modal_dialog: bool,
 }
 
+impl ReportedRecord {
+    /// Whether the client itself waits for the person, not its background work.
+    fn asks(&self) -> bool {
+        own(self.id.as_deref()) && self.status.activity == SessionActivity::NeedsYou
+    }
+
+    /// What [`is_sign_in_report`] left.
+    fn signed_out(&self) -> bool {
+        self.id.is_none() && matches!(self.status.attention, Some((AttentionKind::Auth, _)))
+    }
+}
+
+/// Codex names the questions of its start, such as `startup/trust`.
+fn own(id: Option<&str>) -> bool {
+    id.is_none_or(|id| id.starts_with("startup/"))
+}
+
 /// OSC 7501 records belong to this PTY. Keep them in update order for bounded eviction.
 #[derive(Default)]
 pub(super) struct ReportedStatuses {
     records: VecDeque<ReportedRecord>,
+    /// How often the client's own state changed. Its background work has records of its own.
+    pub(super) changes: u64,
+    /// How often the client itself said that it waits for the person.
+    asked: u64,
+    /// Whether the client itself has worked.
+    worked: bool,
 }
 
 impl ReportedStatuses {
@@ -39,7 +70,16 @@ impl ReportedStatuses {
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
         let modal_dialog = is_modal_dialog_report(&report);
-        if let Some(index) = self.records.iter().position(|r| r.id == report.id) {
+        let known = self.records.iter().position(|r| r.id == report.id);
+        let before = known.map(|index| self.records[index].status.activity);
+        if report.id.is_none() && before != Some(status.activity) {
+            self.changes += 1;
+        }
+        if own(report.id.as_deref()) && status.activity == SessionActivity::NeedsYou {
+            self.asked += 1;
+        }
+        self.worked |= report.id.is_none() && status.activity == SessionActivity::Working;
+        if let Some(index) = known {
             self.records.remove(index);
         } else if self.records.len() == Self::MAX_RECORDS {
             self.records.pop_front();
@@ -99,7 +139,59 @@ impl ReportedStatuses {
             .all(|record| record.status.activity != SessionActivity::NeedsYou)
     }
 
-    // spec[impl notification.needs-you.detected]
+    /// Whether `report` says that a turn lost its sign-in. The turn is over then, and the
+    /// client takes the next message.
+    pub(super) fn lost_sign_in(&self, report: &StatusReport) -> bool {
+        self.worked && is_sign_in_report(report)
+    }
+
+    /// Whether nothing runs and no question waits. A turn that lost its sign-in is over too:
+    /// it goes on at another login, or here once the person has signed in.
+    pub(super) fn turn_over(&self) -> bool {
+        self.records.iter().all(|record| {
+            record.status.activity == SessionActivity::Idle || self.worked && record.signed_out()
+        })
+    }
+
+    /// While the client itself waits for the person: how often it has said so.
+    pub(super) fn asked(&self) -> Option<u64> {
+        self.records
+            .iter()
+            .any(ReportedRecord::asks)
+            .then_some(self.asked)
+    }
+
+    /// The client's own question is over. Its background work asks for itself.
+    pub(super) fn end_question(&mut self) {
+        for record in self.records.iter_mut().filter(|record| record.asks()) {
+            record.status = Status::idle();
+            record.modal_dialog = false;
+        }
+    }
+
+    /// Whether the client waits for the person's answer to the question with this ID.
+    pub(super) fn asks(&self, id: &str) -> bool {
+        self.records.iter().any(|record| {
+            record.id.as_deref() == Some(id) && record.status.activity == SessionActivity::NeedsYou
+        })
+    }
+
+    /// How many agents, commands, and tasks run beside the turn, whose own report has no ID. A
+    /// workflow (`w…`) has a line of its own, which counts its agents.
+    pub(super) fn beside(&self) -> u32 {
+        let beside = |record: &&ReportedRecord| {
+            let id = record.id.as_deref();
+            record.status.activity == SessionActivity::Working
+                && id.is_some_and(|id| !id.starts_with('w'))
+        };
+        self.records.iter().filter(beside).count() as u32
+    }
+
+    /// What the client says it does, once it has said anything.
+    pub(super) fn activity(&self) -> Option<SessionActivity> {
+        (!self.records.is_empty()).then(|| self.current().activity)
+    }
+
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use
         // a stable ID order so an identical replay cannot move attention between questions.
@@ -120,7 +212,6 @@ impl ReportedStatuses {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_vt::BlockedKind;
 
     #[test]
     fn replay_keeps_the_same_question_visible_until_its_owner_clears_it() {
@@ -144,6 +235,61 @@ mod tests {
         pane.clear(None);
         assert_eq!(pane.current(), Status::idle());
         assert_eq!(other_pane.current(), first_status);
+    }
+
+    #[test]
+    fn a_lost_sign_in_ends_the_turn_and_a_question_or_other_work_does_not() {
+        use BlockedKind::{Auth, Permission, Question};
+        use ProgramStatus::{Blocked, Error, Working};
+        let mut pane = ReportedStatuses::default();
+        assert!(pane.turn_over());
+        for (state, kind, id, over) in [
+            // A client that starts without a sign-in can't take a message.
+            (Blocked, Some(Auth), None, false),
+            (Working, None, None, false),
+            (Blocked, Some(Auth), None, true),
+            (Blocked, Some(Permission), None, false),
+            (Blocked, Some(Question), None, false),
+            (Blocked, None, None, false),
+            (Error, None, None, true),
+            (Blocked, Some(Auth), None, true),
+            // A helper goes on, or asks for a sign-in of its own.
+            (Working, None, Some("a1"), false),
+            (Blocked, Some(Auth), Some("a1"), false),
+        ] {
+            let mut report = StatusReport::from_vapor(state, "Please run /login");
+            (report.kind, report.id) = (kind, id.map(str::to_owned));
+            pane.update(report);
+            assert_eq!(pane.turn_over(), over, "{state:?} {kind:?} {id:?}");
+        }
+        pane.clear(Some("a1"));
+        assert!(pane.turn_over());
+    }
+
+    /// The IDs have the forms that Claude Code 2.1.357 gives them.
+    #[test]
+    fn what_runs_beside_the_turn_counts_until_its_client_clears_it() {
+        let mut pane = ReportedStatuses::default();
+        let mut says = |state, id: Option<&str>| {
+            let mut report = StatusReport::from_vapor(state, "Sort the menu");
+            report.id = id.map(str::to_owned);
+            pane.update(report);
+            pane.beside()
+        };
+        use ProgramStatus::{Blocked, Idle, Working};
+        assert_eq!(says(Working, None), 0);
+        assert_eq!(says(Working, Some("aaa3d59624c1eac21")), 1);
+        assert_eq!(says(Working, Some("b6kwclo75")), 2);
+        assert_eq!(says(Working, Some("b6kwclo75")), 2);
+        // Its line of its own counts its agents.
+        assert_eq!(says(Working, Some("wfwn9zni3")), 2);
+        assert_eq!(says(Blocked, Some("b91tg8jdn")), 2);
+        // The turn ends, and they go on.
+        assert_eq!(says(Idle, None), 2);
+        pane.clear(Some("aaa3d59624c1eac21"));
+        assert_eq!(pane.beside(), 1);
+        pane.clear(None);
+        assert_eq!(pane.beside(), 0);
     }
 
     #[test]

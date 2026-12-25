@@ -6,28 +6,14 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
-[build-dependencies]
-miniz_oxide = "0.9.1"
-
 [dependencies]
-miniz_oxide = "0.9.1"
 vapor-proto = { workspace = true }
-vapor-kernel = { workspace = true }
-vapor-library = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-http = "1"
-base64 = { workspace = true }
-ring = { workspace = true }
-fips204 = { workspace = true }
 vapor-os = { workspace = true, features = ["sqlite"] }
-vapor-device = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
-# This draft suite stays outside default, release and mobile feature sets.
-x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"], optional = true }
 
 # The static Linux build gives SQLite its own allocator (see src/sqlite_alloc.rs).
 [target.'cfg(target_env = "musl")'.dependencies]
@@ -35,7 +21,6 @@ x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"], optional = t
 libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
 [features]
-sealed-sync = ["dep:vapor-device", "vapor-device/sealed-profile", "dep:x-wing", "dep:zeroize"]
 # Test builds only: every new store is a copy of one migrated database (see `template`).
 test-template = ["vapor-os/sqlite-backup"]
 

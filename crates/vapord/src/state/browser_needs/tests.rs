@@ -34,18 +34,21 @@ fn adoption(session: &str, host_id: Option<HostId>) -> AdoptSessionRequest {
 }
 
 async fn tasks(state: &DaemonState) -> Value {
-    let (status, rows) = crate::relay::execute_rpc(
-        &crate::http::relay_router(state.clone()),
-        "GET",
-        "/v1/tasks",
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
-    rows
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    state.set_local_token("person".into());
+    let request = axum::http::Request::get("/v1/tasks")
+        .header("authorization", "Bearer person")
+        .body(Body::empty())
+        .unwrap();
+    let reply = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    serde_json::from_slice(&to_bytes(reply.into_body(), usize::MAX).await.unwrap()).unwrap()
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn neither_a_stored_facet_nor_an_emitted_event_can_claim_a_shared_tab() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -59,7 +62,7 @@ async fn neither_a_stored_facet_nor_an_emitted_event_can_claim_a_shared_tab() {
     state.hold_tasks().upsert(forged.clone());
     assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
     let mut event = PoolEvent::TaskUpdated(forged);
-    state.populate_event_facets(&mut event).await;
+    state.present_event(&mut event);
     let PoolEvent::TaskUpdated(row) = event else {
         panic!()
     };
@@ -117,9 +120,6 @@ fn observe(state: &DaemonState, poll: &mut Poll, data: &[Value], at: u64) {
     poll.update(state, &active, Some(reply(data)), at);
 }
 
-// spec[verify notification.system.single]
-// spec[verify notification.needs-you.through-triggers]
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn one_open_only_request_reaches_live_events_and_snapshots_without_changing_the_session() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -130,7 +130,7 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     observe(&state, &mut poll, std::slice::from_ref(&request), 10);
 
     let mut event = rx.try_recv().unwrap();
-    state.populate_event_facets(&mut event).await;
+    state.present_event(&mut event);
     let PoolEvent::TaskUpdated(visible) = event else {
         panic!()
     };
@@ -151,10 +151,9 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
     let row = &active[0];
-    assert_eq!(row.content.need, Some(Need::Handoff));
+    assert_eq!(row.content.need, Need::Handoff);
     assert_eq!(row.content.origin.signal, "browser");
     assert_eq!(row.content.refs.session.as_deref(), Some(task.id.as_str()));
-    assert!(row.content.refs.browser_tab.is_none());
     assert_eq!(
         row.content.request.as_ref().unwrap().answer_path,
         AnswerPath::None
@@ -193,11 +192,11 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     assert_eq!(list[0]["facets"]["vapor.browser"]["since_secs"], 10);
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].content.need, Some(Need::Permission));
+    assert_eq!(active[0].content.need, Need::Permission);
     status(&state, None);
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].content.need, Some(Need::Handoff));
+    assert_eq!(active[0].content.need, Need::Handoff);
 
     observe(&state, &mut poll, &[], 15);
     let list = tasks(&state).await;
@@ -214,7 +213,6 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     }));
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -253,10 +251,9 @@ async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     assert!(list[0]["facets"]["vapor.browser"].is_null());
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].content.need, Some(Need::Question));
+    assert_eq!(active[0].content.need, Need::Question);
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn both_identifiers_must_agree_and_an_open_request_cannot_move_to_a_new_session() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -335,7 +332,6 @@ async fn both_identifiers_must_agree_and_an_open_request_cannot_move_to_a_new_se
     }
 }
 
-// spec[verify notification.browser.private]
 #[tokio::test]
 async fn a_daemon_stamp_does_not_make_a_remote_or_unidentified_wrapper_local() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -370,82 +366,44 @@ fn handoff(state: &DaemonState) {
     }));
 }
 
-// spec[verify notification.system.single]
 #[tokio::test]
-async fn a_committed_handoff_keeps_one_notification_and_the_first_observation() {
+async fn a_request_stays_on_its_session_through_a_switch_of_the_login() {
     let state = DaemonState::new(Default::default(), None, None);
     let task = adopted(&state, "wrapper").await;
     let mut poll = Poll::default();
     let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
     observe(&state, &mut poll, &request, 1);
     let first = rows(&state, false)[0].id.clone();
+    let shows = async || {
+        let need = &tasks(&state).await[0]["facets"]["vapor.browser"];
+        assert_eq!(need["since_secs"], 1);
+        let open = rows(&state, false);
+        assert_eq!((open.len(), &open[0].id), (1, &first));
+    };
     handoff(&state);
-    assert_eq!(state.get_task(&task.id).unwrap().pid, None);
-    let active = state.browser_targets();
-    assert!(active.is_empty());
-    assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
-    poll.update(&state, &active, None, 2);
+    shows().await;
+    observe(&state, &mut poll, &request, 2);
+    shows().await;
     let mut req = adoption("wrapper", Some(state.host_id().clone()));
     req.provider = ProviderKind::Codex;
     req.account_id = AccountId("codex:work".into());
-    let resumed = state.adopt_session(req).await.unwrap();
-    assert_eq!(resumed.id, task.id);
-    assert_eq!(resumed.pid, task.pid);
-    // An idle poll that sampled the gap finishes after registration.
-    poll.update(&state, &active, None, 3);
-    observe(&state, &mut poll, &request, 4);
-    assert_eq!(
-        tasks(&state).await[0]["facets"]["vapor.browser"]["since_secs"],
-        1
-    );
-    let open = rows(&state, false);
-    assert_eq!(open.len(), 1);
-    assert_eq!(open[0].id, first);
+    assert_eq!(state.adopt_session(req).await.unwrap().id, task.id);
+    shows().await;
+    observe(&state, &mut poll, &request, 3);
+    shows().await;
     assert_eq!(rows(&state, true).len(), 1);
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
-async fn an_interrupted_switch_cannot_leave_a_browser_notification_open() {
-    let state = DaemonState::new(Default::default(), None, None);
-    let task = adopted(&state, "wrapper").await;
-    let mut poll = Poll::default();
-    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
-    observe(&state, &mut poll, &request, 1);
-    handoff(&state);
-    assert_eq!(rows(&state, false).len(), 1);
-    {
-        let mut waiting = state.inner.runtime.browser.waiting.write().unwrap();
-        waiting
-            .iter_mut()
-            .find(|p| p.target.id == task.id)
-            .unwrap()
-            .switching_until = Some(std::time::Instant::now());
-    }
-    poll.update(&state, &[], None, 2);
-    assert!(rows(&state, false).is_empty());
-}
-
-// spec[verify notification.count.same-everywhere+3]
-#[tokio::test]
-async fn dismissing_a_switching_session_ends_the_notification_without_waiting_for_registration() {
-    let state = DaemonState::new(Default::default(), None, None);
-    let task = adopted(&state, "wrapper").await;
-    let mut poll = Poll::default();
-    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
-    observe(&state, &mut poll, &request, 1);
-    handoff(&state);
-    state.hold_tasks().remove(&task.id);
-    poll.update(&state, &[], None, 2);
-    assert!(rows(&state, false).is_empty());
-}
-
-// spec[verify notification.browser.private]
-#[tokio::test]
-async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_handoff() {
+async fn another_wrapper_does_not_inherit_a_request() {
+    use std::process::{Command, Stdio};
     for dispatched in [false, true] {
         let state = DaemonState::new(Default::default(), None, None);
-        let mut task = adopted(&state, "wrapper").await;
+        let mut first = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let next = adoption("wrapper", Some(state.host_id().clone()));
+        let mut req = next.clone();
+        req.pid = first.id();
+        let mut task = state.adopt_session(req).await.unwrap();
         if dispatched {
             task.origin = vapor_proto::TaskOrigin::Dispatch;
             state.hold_tasks().upsert(task.clone());
@@ -454,42 +412,34 @@ async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_hando
         let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
         observe(&state, &mut poll, &request, 1);
         let active = state.browser_targets();
-        handoff(&state);
-        let remote = adoption("wrapper", Some(HostId("elsewhere".into())));
-        let other = if dispatched {
-            state
-                .attach_task(
-                    &task.id,
-                    AttachTaskRequest {
-                        pid: remote.pid,
-                        host_id: remote.host_id,
-                        session_id: remote.session_id,
-                        account_id: remote.account_id,
-                        rex_block: None,
-                        native_session_id: None,
-                    },
-                )
-                .await
-                .unwrap()
-                .unwrap()
+        assert_eq!(rows(&state, false).len(), 1);
+
+        drop(first.stdin.take());
+        first.wait().unwrap();
+        if dispatched {
+            let attach = AttachTaskRequest {
+                pid: next.pid,
+                host_id: next.host_id,
+                session_id: next.session_id,
+                account_id: next.account_id,
+                rex_block: None,
+                native_session_id: None,
+            };
+            let attached = state.attach_task(&task.id, attach).await.unwrap();
+            assert!(attached.is_some());
         } else {
-            state.adopt_session(remote).await.unwrap()
-        };
-        assert!(other.pid.is_none());
-        assert!(state.browser_targets().is_empty());
-        assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
+            state.adopt_session(next).await.unwrap();
+        }
         assert!(rows(&state, false).is_empty());
+        // Neither a late reply nor the next one brings it back.
         poll.update(&state, &active, Some(reply(&request)), 3);
-        assert!(rows(&state, false).is_empty());
-        let mut replacement = adoption("wrapper", Some(state.host_id().clone()));
-        replacement.pid += 1;
-        state.adopt_session(replacement).await.unwrap();
         observe(&state, &mut poll, &request, 4);
-        assert!(tasks(&state).await[0]["attention"].is_null());
+        assert!(rows(&state, false).is_empty());
+        let row = &tasks(&state).await[0];
+        assert!(row["facets"]["vapor.browser"].is_null() && row["attention"].is_null());
     }
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
 async fn a_failed_write_is_retried_when_the_browser_snapshot_does_not_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -512,7 +462,6 @@ async fn a_failed_write_is_retried_when_the_browser_snapshot_does_not_change() {
     assert_eq!(rows(&state, true).len(), 1);
 }
 
-// spec[verify notification.count.same-everywhere+3]
 #[tokio::test]
 async fn a_failed_clearance_is_retried_after_the_session_disappears() {
     let dir = tempfile::tempdir().unwrap();
@@ -538,7 +487,6 @@ async fn a_failed_clearance_is_retried_after_the_session_disappears() {
     assert_eq!(rows(&state, true).len(), 1);
 }
 
-// spec[verify session.turn.pause-notification+3]
 #[tokio::test]
 async fn a_dropped_connection_clears_browser_actions_and_a_dismissal_cannot_revive_them() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -683,5 +631,13 @@ async fn a_query_reads_only_fixed_metadata_and_refuses_redirects_and_large_respo
             tokio::join!(query(port), tokio::time::timeout(super::PERIOD, respond));
         completed.expect("Browser fixture sent a complete response");
         assert_eq!(answer.is_some(), valid);
+    }
+}
+
+impl DaemonState {
+    /// Something on this port answers for Vapor Browser. Without it, a test has no browser.
+    pub(crate) fn browser_stand_in(&self, port: u16) {
+        let browser = &self.inner.runtime.browser;
+        browser.stand_in.set(port).expect("a test has one browser");
     }
 }

@@ -4,14 +4,10 @@
 //! A coding agent can prepare the client and request a view. Only the
 //! separate desktop terminal runs personal commands and receives replies.
 
-use super::{
-    AutoSelection, DEFAULTS, Wallet, account, checkout, install, profile, profile_path, root,
-    wallet::BUSY,
-};
+use super::{Wallet, account, checkout, install, profile, profile_path, root, wallet::BUSY};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -22,31 +18,25 @@ use vapor_os::{
     paths::{self, Platform},
     private_file, update,
 };
+use vapor_providers::opencode::routing::REVIEWED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::command) enum Page {
     Choose,
     Connect,
     Login,
-    Auto,
-    BenchmarkedAuto(u8),
     Credits,
     Local,
 }
 
 impl Page {
-    fn command(self) -> Cow<'static, str> {
-        let arg = match self {
+    fn command(self) -> &'static str {
+        match self {
             Self::Choose => "opencode",
             Self::Connect | Self::Login => "opencode login",
-            Self::Auto => "opencode --auto",
-            Self::BenchmarkedAuto(percent) => {
-                return format!("opencode --min-terminal-score {percent}").into();
-            }
             Self::Credits => "opencode credits",
             Self::Local => "opencode --local",
-        };
-        arg.into()
+        }
     }
 
     // The launcher acknowledges the terminal before it runs the command.
@@ -57,9 +47,6 @@ impl Page {
             Self::Local => "Choose an Ollama model and review the folder in that terminal.",
             Self::Connect | Self::Login => {
                 "Check vapor opencode status for a saved OpenRouter sign-in."
-            }
-            Self::Auto | Self::BenchmarkedAuto(_) => {
-                "Review the OpenRouter models and maximum holds before starting."
             }
             Self::Credits => "Check the OpenRouter account before approving a purchase.",
         }
@@ -86,7 +73,6 @@ pub(super) fn inspect_wallet(root: &Path) -> Result<Wallet, String> {
 }
 
 impl Snapshot {
-    // spec[impl harness.credentials.untouched]
     fn inspect(root: &Path) -> Result<Self, String> {
         let wallet = inspect_wallet(root)?;
         let installed = install::release()?.managed(root).is_some();
@@ -106,7 +92,7 @@ impl Snapshot {
             "openrouter":if self.connected { "saved" } else { "disconnected" },
             "weekly_limit_set":self.limit, "busy":self.busy,
             "review_required":self.review.is_some(),
-            "defaults": DEFAULTS.map(|m| json!({"id":m.id,"name":m.name,"tier":m.tier,"work":m.work})),
+            "suggested": REVIEWED.map(|m| json!({"id":m.id,"name":m.name})),
         })
     }
 }
@@ -142,9 +128,9 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
         } else if !state.installed || !state.connected {
             println!("Run vapor opencode setup to prepare OpenRouter.");
         }
-        println!("Open-weight defaults · availability depends on OpenRouter");
-        for m in DEFAULTS {
-            println!("  {:?} · {} · {}", m.tier, m.name, m.id);
+        println!("Suggested models · availability depends on OpenRouter");
+        for m in REVIEWED {
+            println!("  {} · {}", m.name, m.id);
         }
     }
     Ok(0)
@@ -205,7 +191,7 @@ fn request(
         Source::Choose => launch(Page::Choose).unwrap_or(Status::Blocked),
         Source::Ollama => launch(Page::Local).unwrap_or(Status::Blocked),
         Source::OpenRouter => match gate() {
-            Ok(Gate::Ready { .. }) => launch(Page::Auto).unwrap_or(Status::Blocked),
+            Ok(Gate::Ready { .. }) => launch(Page::Choose).unwrap_or(Status::Blocked),
             Ok(Gate::Busy) => Status::Busy,
             Ok(Gate::Review(_)) => Status::ReviewRequired,
             Err(_) => Status::Blocked,
@@ -251,9 +237,6 @@ pub(super) fn handoff(source: Source) -> Result<i32, String> {
 }
 
 pub(super) fn setup(page: Page) -> Result<i32, String> {
-    if let Page::BenchmarkedAuto(percent) = page {
-        AutoSelection::TerminalScore(percent).check()?;
-    }
     if !matches!(page, Page::Local | Page::Choose) {
         match paid_gate()? {
             Gate::Busy => {
@@ -472,7 +455,7 @@ mod tests {
             Source::OpenRouter,
             || Ok(Gate::Ready { connected: false }),
             |page| {
-                assert_eq!(page, Page::Auto);
+                assert_eq!(page, Page::Choose);
                 Ok(Status::Unconfirmed)
             },
         );
@@ -538,13 +521,7 @@ mod tests {
     #[test]
     fn only_login_handoffs_refer_to_saved_setup() {
         assert!(Page::Local.next_step().contains("Ollama"));
-        for page in [
-            Page::Choose,
-            Page::Local,
-            Page::Credits,
-            Page::Auto,
-            Page::BenchmarkedAuto(57),
-        ] {
+        for page in [Page::Choose, Page::Local, Page::Credits] {
             assert!(!page.next_step().contains("opencode status"));
         }
         for page in [Page::Connect, Page::Login] {
@@ -612,7 +589,7 @@ mod tests {
         }
         for (page, link) in [
             (Page::Local, false),
-            (Page::Auto, true),
+            (Page::Login, true),
             (Page::Choose, true),
             (Page::Choose, false),
         ] {
@@ -653,11 +630,6 @@ mod tests {
             (Page::Choose, "opencode"),
             (Page::Connect, "opencode\nlogin"),
             (Page::Login, "opencode\nlogin"),
-            (Page::Auto, "opencode\n--auto"),
-            (
-                Page::BenchmarkedAuto(55),
-                "opencode\n--min-terminal-score\n55",
-            ),
             (Page::Local, "opencode\n--local"),
             (Page::Credits, "opencode\ncredits"),
         ] {
@@ -701,7 +673,7 @@ mod tests {
             directory.path(),
             &exe,
             &vanished,
-            Page::Auto,
+            Page::Login,
             project_id(&project).unwrap(),
         )
         .unwrap();

@@ -1,0 +1,1949 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What Vapor's one screen shows, and what a person can ask it to do.
+//!
+//! `GET /v1/home/feed?format=6` answers with one JSON object per line: [`HomeEvent::All`]
+//! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
+//! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
+//! Only the person's own token may use either route. A session never can.
+//!
+//! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
+//! 426 and the screen restarts itself, so no type here needs to accept unknown values.
+
+use crate::settings::{Quality, Setting, Settings};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Raise this when an earlier screen could not read a new feed, and in each release that changes
+/// the screen: one that is open changes to the new program only when the daemon refuses its format.
+pub const FORMAT: u32 = 6;
+pub const FEED: &str = "/v1/home/feed";
+pub const ACT: &str = "/v1/home/act";
+/// A request may name the process that sends it, so that the daemon needn't search all of
+/// them. It is a hint: the daemon checks that this process holds the connection.
+pub const PROCESS: &str = "x-vapor-process";
+
+/// Unix time in seconds.
+pub type Secs = u64;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+// ---- What can be chosen ----
+
+/// A client that runs an agent, in the order the board lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Client {
+    Claude,
+    Codex,
+    Antigravity,
+    OpenCode,
+}
+
+impl Client {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::OpenCode];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+}
+
+/// A line of models. Vapor points each one at its newest release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    Fable,
+    Opus,
+    Sonnet,
+    Astra,
+    Sol,
+    Terra,
+    Carbon,
+    Neon,
+    Helium,
+    Kimi,
+    DeepSeek,
+    Glm,
+    Mistral,
+    /// Search any OpenRouter model in the pane.
+    OpenRouter,
+    /// A model that runs on this machine through OpenCode.
+    Local,
+}
+
+impl Family {
+    pub const ALL: [Self; 15] = [
+        Self::Fable,
+        Self::Opus,
+        Self::Sonnet,
+        Self::Astra,
+        Self::Sol,
+        Self::Terra,
+        Self::Carbon,
+        Self::Neon,
+        Self::Helium,
+        Self::Kimi,
+        Self::DeepSeek,
+        Self::Glm,
+        Self::Mistral,
+        Self::OpenRouter,
+        Self::Local,
+    ];
+
+    pub const fn client(self) -> Client {
+        match self {
+            Self::Fable | Self::Opus | Self::Sonnet => Client::Claude,
+            Self::Astra | Self::Sol | Self::Terra => Client::Codex,
+            Self::Carbon | Self::Neon | Self::Helium => Client::Antigravity,
+            Self::Kimi
+            | Self::DeepSeek
+            | Self::Glm
+            | Self::Mistral
+            | Self::OpenRouter
+            | Self::Local => Client::OpenCode,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fable => "Fable",
+            Self::Opus => "Opus",
+            Self::Sonnet => "Sonnet",
+            Self::Astra => "Astra",
+            Self::Sol => "Sol",
+            Self::Terra => "Terra",
+            Self::Carbon => "Carbon",
+            Self::Neon => "Neon",
+            Self::Helium => "Helium",
+            Self::Kimi => "Kimi",
+            Self::DeepSeek => "DeepSeek",
+            Self::Glm => "GLM",
+            Self::Mistral => "Mistral",
+            Self::OpenRouter => "OpenRouter",
+            Self::Local => "Local",
+        }
+    }
+}
+
+/// How long a model thinks, from least to most. No model offers every level.
+///
+/// `Persistent` and `Ultra` are no steps, although Codex keeps them in the same place: the first
+/// leaves a turn open, and the second lets the agent split its work among others. Nothing that
+/// raises, lowers, or compares levels may land on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Persistent,
+    Max,
+    Ultra,
+}
+
+impl Effort {
+    pub const ALL: [Self; 7] = [
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Persistent,
+        Self::Max,
+        Self::Ultra,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Persistent => "persistent",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub const fn is_step(self) -> bool {
+        !matches!(self, Self::Persistent | Self::Ultra)
+    }
+}
+
+/// What a prompt starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    /// A session with this model.
+    Model(Family),
+    /// A mission. Its manager chooses the models.
+    Mission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Choice {
+    pub target: Target,
+    /// Absent when the model sets its own effort, and for a mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// The agent splits large tasks among others without being asked. Only for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultra: bool,
+    /// An absolute path. Absent means the folder used last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The login to start on, and no other. Absent means that Vapor chooses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+}
+
+/// Whether some login can run a model now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Room {
+    Ready,
+    /// Every login that offers it is empty. The first one returns at this time.
+    UsedUp {
+        until: Option<Secs>,
+    },
+    /// No signed-in login offers it.
+    NoLogin,
+}
+
+/// How the person pays for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cost {
+    Included,
+    PerRequest,
+    Local,
+}
+
+impl Cost {
+    pub const fn for_family(family: Family) -> Self {
+        match (family, family.client()) {
+            (Family::Local, _) => Self::Local,
+            (_, Client::OpenCode) => Self::PerRequest,
+            _ => Self::Included,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    pub family: Family,
+    /// The name to show, such as `Opus 5.6`. Older daemons send neither name nor cost.
+    #[serde(
+        default,
+        deserialize_with = "decode_model_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+    /// The exact release that the family points to, such as `claude-opus-5-6`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// The model's newest release, when only logins without room offer that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
+    /// The logins that can run it, in the order in which Vapor would take them. Beside
+    /// [`Room::NoLogin`], the separate ones that have it, and a start has to name one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Only the levels that would change the order above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_effort: Vec<(Effort, Vec<String>)>,
+    /// The levels it offers, from least to most. Empty when the model sets its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<Effort>,
+    pub room: Room,
+}
+
+fn decode_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(Model::plain_name))
+}
+
+impl Model {
+    /// Keep the release ID separate. If a label contains instructions for the terminal
+    /// or markup, use the family instead of guessing which part was the name.
+    pub fn plain_name(mut name: String) -> Option<String> {
+        const LIMIT: usize = 40;
+        let mut used = 0;
+        let mut end = 0;
+        for (at, c) in name.char_indices() {
+            if !c.is_alphanumeric() && !" .-:/…".contains(c) {
+                return None;
+            }
+            // Catalog IDs are ASCII. Reserve two cells for other letters on a newer feed.
+            used += if c.is_ascii() || c == '…' { 1 } else { 2 };
+            if used > LIMIT {
+                name.truncate(end);
+                name.push('…');
+                break;
+            }
+            if used < LIMIT {
+                end = at + c.len_utf8();
+            }
+        }
+        name.chars().any(char::is_alphanumeric).then_some(name)
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or_else(|| self.family.name())
+    }
+
+    pub fn cost(&self) -> Cost {
+        self.cost.unwrap_or_else(|| Cost::for_family(self.family))
+    }
+
+    /// The logins that would take a start at this level, the first one first.
+    pub fn order_for(&self, effort: Option<Effort>, ultra: bool) -> &[String] {
+        let at = |wanted: Effort| self.by_effort.iter().find(|(level, _)| *level == wanted);
+        let ultra = ultra.then(|| at(Effort::Ultra)).flatten();
+        let found = ultra.or_else(|| effort.and_then(at));
+        found.map_or(&self.order, |(_, ids)| ids)
+    }
+}
+
+/// One row of the board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRow {
+    pub client: Client,
+    pub models: Vec<Model>,
+}
+
+/// What the board opens with. The person changes these with "Make default".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choices {
+    /// What Enter does with nothing chosen.
+    pub default: Choice,
+    /// What it does while the default has no room, if anything may take its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<Instead>,
+    /// The models that the person saved for a client's name. For the others Vapor chooses.
+    pub models: Vec<Family>,
+    /// The levels that the person saved. The other models start at the level of `quality`.
+    pub efforts: Vec<(Family, Effort)>,
+    /// What Vapor starts where the person saved nothing.
+    #[serde(default)]
+    pub quality: Quality,
+    /// The latest different choices, newest first.
+    pub recent: Vec<Choice>,
+    /// Folders to offer, most recently used first.
+    pub folders: Vec<String>,
+    /// Where the person typed `vapor` last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<TypedIn>,
+}
+
+/// What takes the place of the default for now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instead {
+    /// The model, its effort, and the login that would take the session. It names no folder.
+    pub choice: Choice,
+    /// Why, in a few words without a full stop, such as `Claude is full until 9:48pm`.
+    pub why: String,
+}
+
+/// The folder of a shell in which the person typed `vapor`, and when. It is never their own
+/// home folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedIn {
+    pub folder: String,
+    pub at: Secs,
+}
+
+// ---- Sessions ----
+
+/// A Rex session, which the person sees as a group in Rex's sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    /// Vapor made it, so Vapor may title it. It never renames any other group.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ours: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Working,
+    NeedsYou,
+    /// Every login it may use is empty.
+    WaitingForUsage {
+        until: Option<Secs>,
+    },
+    /// The turn ended and the pane is open.
+    Done,
+    Closed,
+}
+
+impl SessionState {
+    /// The count reads "9 working · 3 done". Anything unfinished counts as working.
+    pub const fn counts_as_working(self) -> bool {
+        matches!(
+            self,
+            Self::Working | Self::NeedsYou | Self::WaitingForUsage { .. }
+        )
+    }
+}
+
+/// Where a session's pane is. Rex decides, and Vapor follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "in", rename_all = "snake_case")]
+pub enum Place {
+    /// In a tab. `order` sorts a group: by tab, then top to bottom and left to right.
+    Rex {
+        group: String,
+        tab: String,
+        order: u32,
+    },
+    /// Running in another terminal.
+    Elsewhere,
+    /// Not running. Opening it brings the conversation back.
+    Nowhere,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The mission's conversation with the person.
+    Chat,
+    /// A session that the mission started for one piece of work.
+    Worker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub client: Client,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<Family>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// Its client started with Ultra. Nobody reports a change that the person makes there later.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ultra: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<crate::dispatch::Launched>,
+    pub folder: String,
+    pub state: SessionState,
+    /// Rex ended during work or a request, and nobody has visited or resumed work since.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_off: bool,
+    /// An older wrapper left no settings for this closed session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uses_current_settings: bool,
+    pub place: Place,
+    pub started: Secs,
+    pub updated: Secs,
+    /// One line: the newest summary, or what the session is doing until there is one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    /// The [`Login::id`] of the login that it runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// The branch that is checked out in its folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// One part of a session's work. A session's chapters are numbered from 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub session: String,
+    pub number: u32,
+    pub title: String,
+    pub summary: String,
+    pub at: Secs,
+}
+
+/// The most that summaries use in a day. One fuel is one US cent at the price of the API.
+pub const SUMMARY_FUEL: u32 = 20;
+
+// ---- What a session did last ----
+
+/// The most moments that travel for one session.
+pub const MOMENTS: usize = 40;
+
+/// What a session did last, from its client's own record of the conversation. The daemon sends
+/// it for the sessions that a screen looks at, and keeps it only in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recent {
+    pub session: String,
+    /// Rises with every change, so the same number means the same words.
+    pub seq: u64,
+    /// Oldest first, at most [`MOMENTS`]. Empty when the client recorded nothing yet.
+    pub moments: Vec<Moment>,
+    /// Older moments may follow soon and stand before these. The preview leaves them room.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub more: bool,
+}
+
+/// What goes on at this moment. The daemon sends it for what a screen shows, also for what has
+/// only a row there, and keeps it only in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Now {
+    /// The ID that the rest of the feed uses for the same row.
+    pub id: String,
+    /// The most important thing first. A row shows as many as fit. Empty when nothing is known,
+    /// and when it only waits.
+    #[serde(deserialize_with = "known")]
+    pub live: Vec<Live>,
+}
+
+/// A newer daemon can say what this screen doesn't know. That stays out, and the rest shows.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Live>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(d)?;
+    let known = |live| serde_json::from_value(live).ok();
+    Ok(all.into_iter().filter_map(known).collect())
+}
+
+/// One thing that goes on. Its words come from a client's own record or screen, so they go to a
+/// screen that shows its row and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Live {
+    /// The session itself changes. This one stands alone.
+    Changing(Changing),
+    /// A named piece of work with a count: a workflow, a list of steps, or a test run.
+    Steps { name: String, done: u32, of: u32 },
+    /// A pull request that `vapor land` watches.
+    Pull {
+        number: u64,
+        state: PullState,
+        passed: u32,
+        checks: u32,
+    },
+    /// What the client does now, such as `Editing usage.rs`.
+    Doing(String),
+    /// Agents, commands, and tasks that run beside the turn.
+    Beside(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Changing {
+    /// It moves to the login with this [`Login::id`].
+    Login(String),
+    /// The client shortens its conversation.
+    Compacting,
+    /// Vapor brings its pane and its conversation back.
+    Reopening,
+}
+
+/// Body of `PUT /v1/sessions/{id}/sight`: what a client says on its own terminal about its work
+/// and writes into no record. The wrapper sees it there. It is for the session's live line, and
+/// is never stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sight {
+    /// How many agents, commands, and tasks run beside the turn.
+    pub beside: u32,
+    /// The program that runs right now, such as `cargo test`, without what it was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullState {
+    Checking,
+    /// Its checks passed, and the merge or a review is still to come.
+    Ready,
+    Failed,
+    /// It can't merge into its branch as it is.
+    Conflicting,
+    Merged,
+    ClosedUnmerged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moment {
+    pub at: Secs,
+    pub kind: MomentKind,
+    /// The client has announced a command or edit and has yet to report its result.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open: bool,
+    /// The words, the command, or the file. For any other tool, its name and what it was given.
+    /// A line break is its only control character.
+    pub text: String,
+    /// The end of the output, or the lines that an edit changed. Empty while a command runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<MomentLine>,
+    /// How many lines an edit added in all. `lines` may hold fewer. Absent when the client
+    /// doesn't record it, and for anything else than an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentKind {
+    /// The person, or a mission, asked for something.
+    Asked,
+    /// The agent wrote something.
+    Said,
+    /// Progress the agent shared while working on the current request.
+    Update,
+    /// A reasoning summary the client shows. Never raw model reasoning.
+    ReasoningSummary,
+    /// A child agent's display name. `open` means the client reports it working.
+    Agent,
+    /// A command, still pending or running when open.
+    Ran,
+    /// It read a file.
+    Read,
+    /// A file edit, still pending or in progress when open.
+    Edited,
+    /// It used any other tool.
+    Used,
+}
+
+/// One line without its line break.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MomentLine {
+    pub kind: LineKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKind {
+    Plain,
+    Added,
+    Removed,
+    /// From a command or a tool that failed.
+    Failed,
+}
+
+// ---- Needs you ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedKind {
+    Question,
+    /// Leave to run a command or change a file.
+    Permission,
+    SignIn,
+    Usage,
+    /// Finished work to look at, or an error.
+    Review,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub id: String,
+    pub label: String,
+    /// What a lasting permission covers, in the client's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers: Option<String>,
+    /// It opens the window where the person goes on. The item stays until the step is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens: bool,
+}
+
+/// How the person can answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "with", rename_all = "snake_case")]
+pub enum Reply {
+    One {
+        answers: Vec<Answer>,
+    },
+    Several {
+        answers: Vec<Answer>,
+    },
+    Text,
+    /// Vapor can't read the prompt with certainty, so only the pane can answer it.
+    Pane,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Need {
+    pub id: String,
+    pub kind: NeedKind,
+    /// The title of the session, mission, or login that asks.
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<Client>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission: Option<String>,
+    /// The whole question or request, never shortened.
+    pub text: String,
+    /// What the client says about its own prompt, such as why it asks. It has less weight on
+    /// screen. The answers wait until all of both was shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Why Vapor left it to the person, in at most twelve words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// It is about money, secrets, or a delete that nothing brings back, so no answer may be
+    /// one key away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub care: bool,
+    /// An agent wrote this request for leave itself, so Vapor couldn't check what it allows. No
+    /// answer is chosen beforehand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+    /// It is about something that went wrong.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+    pub reply: Reply,
+    pub since: Secs,
+    /// When the asker stops waiting. Nothing else ends by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Secs>,
+    /// Names what the person saw. An answer to anything newer is refused.
+    pub seen: String,
+}
+
+// ---- Missions ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionState {
+    NeedsYou,
+    WaitingForUsage {
+        until: Option<Secs>,
+    },
+    Working,
+    /// The manager found the brief met. It still checks, less often.
+    Done,
+    /// Nothing is running. The manager looks again at `Mission::next_check`.
+    Resting,
+    Paused,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    Brief,
+    Result,
+    Decision,
+    Answer,
+    Message,
+    Problem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub at: Secs,
+    pub kind: LogKind,
+    /// Who wrote it: the person, the manager, or a session's title.
+    pub by: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mission {
+    pub id: String,
+    pub title: String,
+    pub brief: String,
+    pub folder: String,
+    pub state: MissionState,
+    /// The manager's latest line on how the work is going.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    /// Always present while a mission is active. That is what keeps it from stopping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check: Option<Secs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<String>,
+    /// Workers that aren't open so far, such as `w2 waits for w1: Add the tests`. At most twelve,
+    /// a short line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
+    /// The newest lines, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<LogLine>,
+    pub updated: Secs,
+    /// Three letters for its repository. Empty from an earlier daemon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// What it used. Absent until something was counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<MissionFuel>,
+    /// The most fuel it may use in seven days, once the person set a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The models it may use. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Family>,
+    /// It starts a worker this often, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<Secs>,
+}
+
+/// What a mission used: its chat, its manager, and all its workers, on every login. One fuel
+/// is one US cent at the price of the API, rounded up, so whatever was used is at least 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionFuel {
+    /// In the last seven days.
+    pub week: u32,
+    /// Since the mission began.
+    pub all: u32,
+    /// Where something is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Gap>,
+}
+
+/// Some of the use has no price, or was never counted, so a number is the least it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    /// In the last seven days, and so in both numbers.
+    Week,
+    /// Only before that.
+    All,
+}
+
+impl MissionFuel {
+    /// With a `week` of 0, nobody knows.
+    pub fn week_at_least(&self) -> bool {
+        self.gap == Some(Gap::Week)
+    }
+
+    pub fn all_at_least(&self) -> bool {
+        self.gap.is_some()
+    }
+}
+
+// ---- Usage ----
+
+/// The one line above the logins. The screen turns it into words, because they depend on
+/// the reader's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum Outlook {
+    /// No login is set up. The screen shows how to add one.
+    NotSetUp,
+    /// Every login is on hold or signed out.
+    NoneUsable,
+    /// A login is ready, and no usage has been read from it so far.
+    NotRead,
+    /// At the recent speed, every login is empty at `at` and stays so until `resets`.
+    Depleted {
+        at: Secs,
+        resets: Option<Secs>,
+        to_claim: u32,
+    },
+    OnPace {
+        resets: Secs,
+    },
+    Spare {
+        /// The percentage of the full weekly allowance that expires unused.
+        percent: u8,
+        expires: Secs,
+        several: bool,
+    },
+    Empty {
+        resets: Option<Secs>,
+        to_claim: u32,
+    },
+    Stale {
+        read: Secs,
+    },
+    /// Too little history for a forecast.
+    TooSoon {
+        left: u8,
+    },
+}
+
+/// The name of the limit that fills within hours.
+pub const FIVE_HOURS: &str = "5 hours";
+
+/// One limit of a login, such as its week.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    /// `Week`, [`FIVE_HOURS`], or `Fable week`.
+    pub name: String,
+    /// Percent left.
+    pub left: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<Secs>,
+    /// Limits one model, so it doesn't stop the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Family>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum LoginState {
+    Ready,
+    Empty,
+    SignedOut,
+    OnHold {
+        until: Option<Secs>,
+        reason: String,
+    },
+    /// This client allows one signed-in login at a time, and another one is active.
+    Parked,
+    /// A mission is active, and what is left is held for its manager. A session gets this
+    /// login only when a person allows it.
+    Kept,
+    /// Never read.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    /// The harness ID, as `vapor harness` names it.
+    pub id: String,
+    pub client: Client,
+    pub name: String,
+    /// Three letters that stand for the name where there is no room for it. No other login of
+    /// this client has them, and the same address has the same ones in every client. An
+    /// earlier daemon sends none.
+    #[serde(default)]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub state: LoginState,
+    /// The windows it has, the one that covers every model first.
+    pub windows: Vec<Window>,
+    /// Tenths of a percent used each hour, over the last three hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u32>,
+    /// The same, over the last two days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual_speed: Option<u32>,
+    /// Sessions running on it now.
+    pub sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<Secs>,
+    /// Why the last reading failed, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trouble: Option<String>,
+    /// Resets that can be claimed, and when the first one expires.
+    #[serde(default)]
+    pub to_claim: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_by: Option<Secs>,
+    /// Vapor claims them by itself when the login is empty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claims_itself: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_expires: Option<Secs>,
+    /// Whose instructions and tools its sessions have. Nothing for the only login of a client,
+    /// and for Antigravity, which has one set of files for all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<Uses>,
+    /// Each token can cost money there, and its client has another login. A session starts on it
+    /// only if the person names it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub by_name: bool,
+    /// What the person or a session did with it last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Change>,
+    /// The first window over the last days, and the last day of the five-hour limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week: Option<Curve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uses {
+    pub files: Files,
+    /// The login whose files the others can share, by its ID, or their folder while Vapor
+    /// doesn't have that login. Nothing on that login itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// It becomes so once no session runs on the login.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub waits: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Files {
+    /// Those of the first login.
+    Shared,
+    Own,
+    /// Its own, and no session comes to the login or leaves it by itself.
+    Separate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub what: Changed,
+    /// The ID of the session that did it, or nothing when it was the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub at: Secs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Changed {
+    Added,
+    Held,
+    Resumed,
+    SignedIn,
+}
+
+/// What was left over time, in tenths of a percent, and what a forecast leaves of it. The
+/// points are equally far apart, and between two of them a rise is a reset.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Curve {
+    /// The time of the last reading. `past` ends there, and `ahead` goes on from there.
+    pub read: Secs,
+    /// Seconds from one point to the next.
+    pub step: Secs,
+    pub past: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ahead: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub outlook: Outlook,
+    /// Grouped by client, the soonest reset first. That is the order Vapor uses them in.
+    pub logins: Vec<Login>,
+    /// What each client's logins have together, in the same order. An earlier daemon sends
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<ClientUse>,
+    /// All logins together that can take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUse {
+    pub client: Client,
+    /// The forecast for the logins of this client, with the work that moves there.
+    pub outlook: Outlook,
+    /// Percent left. 100 is a full week on every login that can take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
+    /// The login that takes over once the one in use is empty. While none is in use, it's the
+    /// one that the next session gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+// ---- The whole screen ----
+
+/// Whether Vapor can reach Rex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rex {
+    Connected,
+    Connecting,
+    NotRunning,
+    NotInstalled,
+    TooOld,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Home {
+    /// Rises by one with each change.
+    pub version: u64,
+    pub rex: Rex,
+    /// In the order of Rex's sidebar.
+    pub groups: Vec<Group>,
+    pub sessions: Vec<Session>,
+    /// Every chapter of the sessions above.
+    pub chapters: Vec<Chapter>,
+    /// Another number after each change to the closed sessions, or to what was written about
+    /// them. What [`HomeRequest::FindClosed`] found is out of date then.
+    #[serde(default)]
+    pub closed: u64,
+    /// Sessions closed by this person in the last seven days.
+    #[serde(default)]
+    pub recently_closed: u32,
+    /// What Vapor does by itself.
+    #[serde(default)]
+    pub settings: Settings,
+    /// The queue, in the order to answer it.
+    pub needs: Vec<Need>,
+    pub missions: Vec<Mission>,
+    pub usage: Usage,
+    pub models: Vec<ModelRow>,
+    pub choices: Choices,
+    /// What the sessions in view did last. Empty until this screen sends a
+    /// [`HomeRequest::Look`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<Recent>,
+    /// What goes on in the rows in view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<Now>,
+}
+
+/// Short lists travel whole. Sessions, chapters, what a session did last, and what goes on now
+/// travel one by one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeChange {
+    /// The version this change makes.
+    pub version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rex: Option<Rex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<Group>>,
+    /// New or changed sessions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<Session>,
+    /// Sessions that left the list. Their chapters leave with them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// New or changed chapters.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recently_closed: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Vec<Need>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missions: Option<Vec<Mission>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<ModelRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Choices>,
+    /// New words of the sessions in view. An earlier screen passes over them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<Recent>,
+    /// The rows in view where something else goes on since. An earlier screen passes over them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<Now>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeEvent {
+    /// Everything. Sent first, and again whenever a small change isn't possible.
+    All(Box<Home>),
+    Change(Box<HomeChange>),
+}
+
+/// A change arrived out of order. The reader opens the feed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Missed;
+
+impl Home {
+    /// The empty screen that a first run draws before the feed answers.
+    pub fn empty() -> Self {
+        Self {
+            version: 0,
+            rex: Rex::Connecting,
+            groups: Vec::new(),
+            sessions: Vec::new(),
+            chapters: Vec::new(),
+            closed: 0,
+            recently_closed: 0,
+            settings: Settings::default(),
+            needs: Vec::new(),
+            missions: Vec::new(),
+            usage: Usage {
+                outlook: Outlook::NotSetUp,
+                logins: Vec::new(),
+                clients: Vec::new(),
+                curve: None,
+            },
+            models: Vec::new(),
+            choices: Choices {
+                default: Choice {
+                    target: Target::Model(Family::Opus),
+                    effort: Some(Effort::Max),
+                    ultra: false,
+                    folder: None,
+                    login: None,
+                },
+                instead: None,
+                models: Vec::new(),
+                efforts: Vec::new(),
+                quality: Quality::Best,
+                recent: Vec::new(),
+                folders: Vec::new(),
+                typed: None,
+            },
+            recent: Vec::new(),
+            live: Vec::new(),
+        }
+    }
+
+    /// Applies the next change. Nothing is applied when one went missing.
+    pub fn apply(&mut self, change: HomeChange) -> Result<(), Missed> {
+        if change.version != self.version + 1 {
+            return Err(Missed);
+        }
+        self.version = change.version;
+        for session in change.sessions {
+            match self.sessions.iter_mut().find(|s| s.id == session.id) {
+                Some(old) => *old = session,
+                None => self.sessions.push(session),
+            }
+        }
+        if !change.gone.is_empty() {
+            self.sessions.retain(|s| !change.gone.contains(&s.id));
+            self.chapters.retain(|c| !change.gone.contains(&c.session));
+            self.recent.retain(|r| !change.gone.contains(&r.session));
+            self.live.retain(|n| !change.gone.contains(&n.id));
+        }
+        for chapter in change.chapters {
+            let same =
+                |c: &&mut Chapter| c.session == chapter.session && c.number == chapter.number;
+            match self.chapters.iter_mut().find(same) {
+                Some(old) => *old = chapter,
+                None => self.chapters.push(chapter),
+            }
+        }
+        for recent in change.recent {
+            match self.recent.iter_mut().find(|r| r.session == recent.session) {
+                Some(old) => *old = recent,
+                None => self.recent.push(recent),
+            }
+        }
+        for now in change.live {
+            self.live.retain(|n| n.id != now.id);
+            if !now.live.is_empty() {
+                self.live.push(now);
+            }
+        }
+        fn put<T>(old: &mut T, new: Option<T>) {
+            if let Some(new) = new {
+                *old = new;
+            }
+        }
+        put(&mut self.rex, change.rex);
+        put(&mut self.groups, change.groups);
+        put(&mut self.closed, change.closed);
+        put(&mut self.recently_closed, change.recently_closed);
+        put(&mut self.settings, change.settings);
+        put(&mut self.needs, change.needs);
+        put(&mut self.missions, change.missions);
+        put(&mut self.usage, change.usage);
+        put(&mut self.models, change.models);
+        put(&mut self.choices, change.choices);
+        Ok(())
+    }
+
+    /// The change that turns `self` into `next`, or nothing when only the version differs.
+    /// `next.version` is ignored: the change always makes the version after `self`.
+    pub fn change_to(&self, next: &Self) -> Option<HomeChange> {
+        fn new<T: Clone + PartialEq>(old: &T, next: &T) -> Option<T> {
+            (old != next).then(|| next.clone())
+        }
+        let old: std::collections::HashMap<_, _> =
+            self.sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+        let kept: std::collections::HashSet<_> =
+            next.sessions.iter().map(|s| s.id.as_str()).collect();
+        let read: std::collections::HashMap<_, _> = self
+            .chapters
+            .iter()
+            .map(|c| ((c.session.as_str(), c.number), c))
+            .collect();
+        let change = HomeChange {
+            version: self.version + 1,
+            rex: new(&self.rex, &next.rex),
+            groups: new(&self.groups, &next.groups),
+            sessions: next
+                .sessions
+                .iter()
+                .filter(|s| old.get(s.id.as_str()) != Some(s))
+                .cloned()
+                .collect(),
+            gone: self
+                .sessions
+                .iter()
+                .filter(|s| !kept.contains(s.id.as_str()))
+                .map(|s| s.id.clone())
+                .collect(),
+            chapters: next
+                .chapters
+                .iter()
+                .filter(|c| read.get(&(c.session.as_str(), c.number)) != Some(c))
+                .cloned()
+                .collect(),
+            closed: new(&self.closed, &next.closed),
+            recently_closed: new(&self.recently_closed, &next.recently_closed),
+            settings: new(&self.settings, &next.settings),
+            needs: new(&self.needs, &next.needs),
+            missions: new(&self.missions, &next.missions),
+            usage: new(&self.usage, &next.usage),
+            models: new(&self.models, &next.models),
+            choices: new(&self.choices, &next.choices),
+            recent: next
+                .recent
+                .iter()
+                .filter(|r| self.recent(&r.session).map(|old| old.seq) != Some(r.seq))
+                .cloned()
+                .collect(),
+            live: next
+                .live
+                .iter()
+                .filter(|n| self.live(&n.id) != n.live)
+                .cloned()
+                .collect(),
+        };
+        let nothing = HomeChange {
+            version: change.version,
+            ..HomeChange::default()
+        };
+        (change != nothing).then_some(change)
+    }
+
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// What this session did last, once a screen looked at it.
+    pub fn recent(&self, session: &str) -> Option<&Recent> {
+        self.recent.iter().find(|r| r.session == session)
+    }
+
+    /// What goes on in the row with this ID, while a screen shows it. Empty when nothing is known.
+    pub fn live(&self, id: &str) -> &[Live] {
+        let now = self.live.iter().find(|n| n.id == id);
+        now.map_or(&[], |now| &now.live)
+    }
+}
+
+// ---- What the person asks for ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Given {
+    One(String),
+    Several(Vec<String>),
+    Text(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionAct {
+    Pause,
+    Resume,
+    Archive,
+    Reopen,
+    /// The manager looks now, and not only at `Mission::next_check`.
+    CheckNow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginAct {
+    /// Keep Vapor from using it, until a time or until the person resumes it.
+    Hold {
+        until: Option<Secs>,
+    },
+    Resume,
+    ReadAgain,
+    ClaimReset,
+    /// Opens the client's own sign-in in a pane.
+    SignIn,
+    MakeActive,
+    /// Use the instructions and tools of the first login, and let sessions come and go.
+    Share,
+    /// Have its own again. No session comes here or leaves by itself.
+    KeepSeparate,
+    /// `anyway` removes it while sessions still use it.
+    Remove {
+        anyway: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum HomeRequest {
+    /// Starts a session or a mission. The same `key` never starts two.
+    Start {
+        key: String,
+        prompt: String,
+        choice: Choice,
+        /// Keep the limits of a closed session whose request came back to the prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The default, while `choice` stands in for it as [`Choices::instead`] said. The session
+        /// goes back to it later. When something else would start by then, nothing does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<Choice>,
+    },
+    /// Brings a session's pane forward, or reopens a closed session.
+    Open {
+        /// The ID of a session, or of a mission, which stands for its chat.
+        session: String,
+        /// The Rex block that shows this screen, so Rex switches the right window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    Answer {
+        need: String,
+        seen: String,
+        given: Given,
+    },
+    /// Moves an item to the end of the queue.
+    Later {
+        need: String,
+    },
+    SetDefault {
+        choice: Choice,
+    },
+    Mission {
+        id: String,
+        act: MissionAct,
+    },
+    Login {
+        id: String,
+        act: LoginAct,
+    },
+    /// Opens the sign-in that adds a login for this client.
+    AddLogin {
+        client: Client,
+    },
+    /// Searches closed sessions. The screen already holds the open ones.
+    FindClosed {
+        words: String,
+    },
+    /// Turns what Vapor does by itself on or off. Those that aren't named stay as they are.
+    Set {
+        to: BTreeMap<Setting, bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<Quality>,
+        /// The person saw the whole list, so nobody asks again.
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
+    /// The sessions that are in view, open or closed. It replaces the last one, and an empty one
+    /// stops the reading.
+    ///
+    /// The daemon forgets it with the feed, so a screen sends it again after each
+    /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
+    Look {
+        /// Their tile or preview is in view. The feed has a [`Recent`] and a [`Now`] for each.
+        sessions: Vec<String>,
+        /// Only their row is in view. The feed has a [`Now`] for each. An earlier daemon passes
+        /// over them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<String>,
+    },
+    /// Makes sure that Vapor's own screen is open in Rex.
+    Show {
+        /// The Rex block that asks. The app that shows it goes to the screen. Without one no
+        /// app moves, because Rex's own key brings the screen forward.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The folder of the shell that asks, for the next prompt. The person's own home folder
+        /// is none, and neither is Rex's key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        /// The person typed `vapor` in another terminal, so the apps on this computer go to the
+        /// screen. An earlier daemon passes over it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        front: bool,
+    },
+    /// Opens what the person typed in another terminal: the same command, in a tab of its own,
+    /// and the apps on this computer go there. An earlier daemon refuses it.
+    Run {
+        client: Client,
+        /// The words after the client's name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        folder: String,
+    },
+}
+
+/// Why nothing happened. `HomeReply::Refused` carries the words to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// Someone answered first, or the session or mission is gone.
+    Gone,
+    /// The prompt changed after the person read it.
+    Changed,
+    UsedUp,
+    SignedOut,
+    /// Rex isn't running, isn't installed, or didn't answer.
+    Rex,
+    /// Rex switches groups only with Remote Control turned on.
+    RemoteControl,
+    /// Sessions still use this login. Asking again with `anyway` removes it.
+    InUse,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum HomeReply {
+    Done,
+    /// The old request may already have run. Only a fresh Enter can send it again.
+    Draft {
+        prompt: String,
+        choice: Choice,
+    },
+    /// The ID of the session, or of the mission.
+    Started {
+        id: String,
+    },
+    Found {
+        sessions: Vec<Session>,
+        chapters: Vec<Chapter>,
+    },
+    /// Vapor's screen, or what the person typed, is open in this Rex group.
+    Shown {
+        group: String,
+        /// Why Rex still shows another group, in words for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        say: Option<String>,
+    },
+    Refused {
+        why: Refusal,
+        say: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The daemon and the screen can be of two releases for a while.
+    #[test]
+    fn an_item_reads_and_looks_as_before_without_the_newer_fields() {
+        let old = serde_json::json!({
+            "id": "n1",
+            "kind": "permission",
+            "from": "Rotate the keys",
+            "text": "Run make keys",
+            "reply": {
+                "with": "one",
+                "answers": [{"id": "allow_once", "label": "Allow once"}],
+            },
+            "since": 1,
+            "seen": "1",
+        });
+        let need: Need = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(
+            (need.held.as_ref(), need.care, need.until, need.failed),
+            (None, false, None, false)
+        );
+        assert!(matches!(&need.reply, Reply::One { answers } if !answers[0].opens));
+        assert_eq!(serde_json::to_value(&need).unwrap(), old);
+    }
+
+    #[test]
+    fn a_model_name_cannot_add_terminal_commands_markup_or_a_price() {
+        let read = |name: &str| {
+            serde_json::from_value::<Model>(serde_json::json!({
+                "family": "deepseek", "room": "ready", "name": name
+            }))
+            .unwrap()
+        };
+        for name in [
+            "",
+            "   ",
+            "A\nB",
+            "A\tB",
+            "\x1b[31mFree",
+            "\u{9b}2J",
+            "ABC\u{202e}123",
+            "A\u{200b}B",
+            "**Free**",
+            "<b>Free</b>",
+            "[Free](link)",
+            "DeepSeek$",
+        ] {
+            let model = read(name);
+            assert_eq!(model.name, None, "{name:?}");
+            assert_eq!(model.name(), "DeepSeek");
+            assert_eq!(model.cost(), Cost::PerRequest);
+        }
+        let wide = "界".repeat(20);
+        assert_eq!(read(&wide).name(), wide);
+        let longer = read(&format!("A{wide}"));
+        assert_eq!(longer.name(), format!("A{}…", "界".repeat(19)));
+        assert_eq!(read(longer.name()), longer);
+    }
+
+    #[test]
+    fn screens_and_daemons_can_update_in_either_order() {
+        #[derive(Deserialize)]
+        struct OldModel {
+            family: Family,
+            release: Option<String>,
+            room: Room,
+        }
+
+        let old = r#"{"family":"deepseek","release":"deepseek/example","room":"ready"}"#;
+        let mut model: Model = serde_json::from_str(old).unwrap();
+        assert_eq!(model.name(), "DeepSeek");
+        assert_eq!(model.cost(), Cost::PerRequest);
+
+        model.name = Some("DeepSeek V3.2".into());
+        model.cost = Some(Cost::PerRequest);
+        let new = serde_json::to_string(&model).unwrap();
+        let old_screen: OldModel = serde_json::from_str(&new).unwrap();
+        assert_eq!(old_screen.family, Family::DeepSeek);
+        assert_eq!(old_screen.release.as_deref(), Some("deepseek/example"));
+        assert_eq!(old_screen.room, Room::Ready);
+        let screen: Model = serde_json::from_str(&new).unwrap();
+        assert_eq!(screen, model);
+        assert_eq!(screen.name(), "DeepSeek V3.2");
+    }
+
+    fn session(id: &str, title: &str) -> Session {
+        Session {
+            id: id.into(),
+            title: title.into(),
+            client: Client::Claude,
+            family: Some(Family::Opus),
+            effort: Some(Effort::High),
+            folder: "/src/api".into(),
+            state: SessionState::Working,
+            place: Place::Rex {
+                group: "g".into(),
+                tab: "t".into(),
+                order: 0,
+            },
+            started: 1,
+            updated: 2,
+            summary: String::new(),
+            mission: None,
+            role: None,
+            login: None,
+            launch: None,
+            cut_off: false,
+            uses_current_settings: false,
+            ultra: false,
+            branch: None,
+        }
+    }
+
+    fn chapter(session: &str, number: u32, title: &str) -> Chapter {
+        Chapter {
+            session: session.into(),
+            number,
+            title: title.into(),
+            summary: "What happened.".into(),
+            at: 3,
+        }
+    }
+
+    #[test]
+    fn a_change_turns_one_screen_into_the_next() {
+        let mut old = Home::empty();
+        old.sessions = vec![session("a", "One"), session("b", "Two")];
+        old.chapters = vec![chapter("a", 1, "Start"), chapter("b", 1, "Start")];
+        let mut next = old.clone();
+        next.rex = Rex::Connected;
+        next.closed = 7;
+        next.recently_closed = 3;
+        next.settings.confirmed = false;
+        next.sessions = vec![session("a", "Renamed"), session("c", "Three")];
+        next.chapters = vec![chapter("a", 1, "Start"), chapter("a", 2, "More")];
+
+        let change = old.change_to(&next).expect("something changed");
+        assert_eq!(change.gone, ["b"]);
+        assert_eq!(change.sessions.len(), 2);
+        assert_eq!(change.chapters, [chapter("a", 2, "More")]);
+        assert!(change.usage.is_none());
+
+        let line = serde_json::to_string(&HomeEvent::Change(Box::new(change))).unwrap();
+        assert!(
+            !line.contains("usage"),
+            "an unchanged part must not travel: {line}"
+        );
+        let HomeEvent::Change(change) = serde_json::from_str(&line).unwrap() else {
+            panic!()
+        };
+        old.apply(*change).unwrap();
+        next.version = 1;
+        assert_eq!(old, next);
+        assert!(old.change_to(&next).is_none());
+    }
+
+    #[test]
+    fn a_missing_change_is_noticed_and_changes_nothing() {
+        let mut home = Home::empty();
+        let before = home.clone();
+        let late = HomeChange {
+            version: 2,
+            rex: Some(Rex::Connected),
+            ..Default::default()
+        };
+        assert_eq!(home.apply(late), Err(Missed));
+        assert_eq!(home, before);
+    }
+
+    #[test]
+    fn requests_keep_their_wire_names() {
+        let start = HomeRequest::Start {
+            from: None,
+            key: "k".into(),
+            prompt: "Fix it".into(),
+            choice: Choice {
+                target: Target::Model(Family::DeepSeek),
+                effort: None,
+                ultra: false,
+                folder: Some("/src/api".into()),
+                login: None,
+            },
+            instead_of: None,
+        };
+        let line = r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#;
+        assert_eq!(serde_json::to_string(&start).unwrap(), line);
+        // An earlier version saved choices like this one, without a login.
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
+        let mut wanted = start;
+        if let HomeRequest::Start { instead_of, .. } = &mut wanted {
+            *instead_of = Some(Home::empty().choices.default);
+        }
+        let default = r#","instead_of":{"target":{"model":"opus"},"effort":"max"}}"#;
+        let line = format!("{}{default}", line.strip_suffix('}').unwrap());
+        assert_eq!(serde_json::to_string(&wanted).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(&line).unwrap(), wanted);
+        let answer = HomeRequest::Answer {
+            need: "n".into(),
+            seen: "s".into(),
+            given: Given::One("allow_once".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&answer).unwrap(),
+            r#"{"do":"answer","need":"n","seen":"s","given":{"one":"allow_once"}}"#
+        );
+        let set = HomeRequest::Set {
+            to: BTreeMap::from([(Setting::SwitchLogins, true), (Setting::ClaimResets, false)]),
+            quality: None,
+            confirm: true,
+        };
+        let line =
+            r#"{"do":"set","to":{"claim-resets":false,"switch-logins":true},"confirm":true}"#;
+        assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), set);
+        let set = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(Quality::Balanced),
+            confirm: false,
+        };
+        let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
+        assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        let run = HomeRequest::Run {
+            client: Client::OpenCode,
+            args: vec!["--model".into(), "a/b".into()],
+            folder: "/src/api".into(),
+        };
+        let line =
+            r#"{"do":"run","client":"opencode","args":["--model","a/b"],"folder":"/src/api"}"#;
+        assert_eq!(serde_json::to_string(&run).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), run);
+        // An earlier screen names no app, and an earlier daemon sees nothing new without one.
+        let show = |front| HomeRequest::Show {
+            from: None,
+            folder: None,
+            front,
+        };
+        for (line, front) in [
+            (r#"{"do":"show"}"#, false),
+            (r#"{"do":"show","front":true}"#, true),
+        ] {
+            assert_eq!(serde_json::to_string(&show(front)).unwrap(), line);
+            assert_eq!(
+                serde_json::from_str::<HomeRequest>(line).unwrap(),
+                show(front)
+            );
+        }
+        let check = HomeRequest::Mission {
+            id: "m".into(),
+            act: MissionAct::CheckNow,
+        };
+        let line = r#"{"do":"mission","id":"m","act":"check_now"}"#;
+        assert_eq!(serde_json::to_string(&check).unwrap(), line);
+    }
+
+    #[test]
+    fn what_a_session_did_travels_by_itself_and_leaves_with_it() {
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/home-recent-v1.json")).unwrap();
+        let look: HomeRequest = serde_json::from_value(wire["look"].clone()).unwrap();
+        let sessions = vec!["s0".into(), "s13".into()];
+        let rows = vec!["s5".into()];
+        assert_eq!(look, HomeRequest::Look { sessions, rows });
+        assert_eq!(serde_json::to_value(&look).unwrap(), wire["look"]);
+        let event: HomeEvent = serde_json::from_value(wire["event"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire["event"]);
+
+        let mut home = Home::empty();
+        home.version = 1;
+        home.sessions = vec![session("s0", "Fix the flaky upload test")];
+        let HomeEvent::Change(change) = event else {
+            panic!()
+        };
+        home.apply(*change).unwrap();
+        let first = home.recent("s0").unwrap();
+        let mut step = first.moments.last().unwrap().clone();
+        assert!(!step.open);
+        step.open = true;
+        let marked = serde_json::to_value(&step).unwrap();
+        assert_eq!(marked["open"], true);
+        assert_eq!(serde_json::from_value::<Moment>(marked).unwrap(), step);
+        for kind in [
+            MomentKind::Asked,
+            MomentKind::Said,
+            MomentKind::Ran,
+            MomentKind::Read,
+            MomentKind::Edited,
+            MomentKind::Used,
+        ] {
+            assert!(first.moments.iter().any(|m| m.kind == kind), "{kind:?}");
+        }
+
+        // Only the words that changed travel, and they replace the last ones.
+        let mut next = home.clone();
+        next.recent[0].seq += 1;
+        next.recent[0].moments.pop();
+        let change = home.change_to(&next).expect("something changed");
+        assert_eq!(change.recent, next.recent[..1]);
+        home.apply(change).unwrap();
+        next.version += 1;
+        assert_eq!(home, next);
+
+        // A closed session isn't in the list, and keeps its words until the feed ends.
+        next.sessions.clear();
+        next.recent.remove(0);
+        home.apply(home.change_to(&next).unwrap()).unwrap();
+        assert!(home.recent("s0").is_none() && home.recent("s13").is_some());
+    }
+
+    #[test]
+    fn what_a_session_is_doing_travels_apart_from_what_it_did() {
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/home-recent-v1.json")).unwrap();
+        let event: HomeEvent = serde_json::from_value(wire["live"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire["live"]);
+        let HomeEvent::Change(change) = event else {
+            panic!()
+        };
+        let mut home = Home::empty();
+        home.sessions = vec![session("s0", "Fix the flaky upload test")];
+        home.apply(*change).unwrap();
+        let pull = |state, passed| Live::Pull {
+            number: 596,
+            state,
+            passed,
+            checks: 7,
+        };
+        let lines = [
+            Live::Steps {
+                name: "review-sdk-plan".into(),
+                done: 4,
+                of: 8,
+            },
+            pull(PullState::Checking, 2),
+            Live::Doing("Editing usage.rs".into()),
+            Live::Beside(12),
+        ];
+        assert_eq!(home.live("s0"), lines);
+        let moves = [Live::Changing(Changing::Login("claude:work".into()))];
+        assert_eq!(home.live("s5"), moves);
+        assert_eq!(home.live("s6"), [Live::Changing(Changing::Compacting)]);
+        assert_eq!(home.live("s7"), [Live::Changing(Changing::Reopening)]);
+        assert_eq!(home.live("s8"), []);
+
+        // A line replaces the last one whole, and an empty one takes it away.
+        let mut next = home.clone();
+        next.live[0].live = vec![pull(PullState::Merged, 7)];
+        next.live[1].live.clear();
+        let change = home.change_to(&next).unwrap();
+        assert_eq!(change.live, next.live[..2]);
+        home.apply(change).unwrap();
+        assert_eq!(home.live("s0"), [pull(PullState::Merged, 7)]);
+        assert_eq!((home.live("s5"), home.live.len()), (&[][..], 3));
+
+        // It leaves with its session.
+        next = home.clone();
+        next.sessions.clear();
+        home.apply(home.change_to(&next).unwrap()).unwrap();
+        assert_eq!(home.live("s0"), []);
+    }
+
+    /// An open screen stays with its old program when Vapor is updated.
+    #[test]
+    fn a_screen_passes_over_what_only_a_newer_daemon_knows() {
+        let newer = serde_json::json!({"id": "s0", "live": [
+            {"changing": "sleeping"},
+            {"pull": {"number": 7, "state": "in_a_queue", "passed": 1, "checks": 2}},
+            "resting",
+            {"doing": "cargo test"},
+        ]});
+        let now: Now = serde_json::from_value(newer).unwrap();
+        assert_eq!(now.live, [Live::Doing("cargo test".into())]);
+    }
+
+    #[test]
+    fn a_mission_from_an_earlier_daemon_reads_and_one_without_fuel_says_nothing_of_it() {
+        let earlier = r#"{"id":"m","title":"Docs","brief":"Write them.","folder":"/src/api","state":"resting","updated":9}"#;
+        let mut mission: Mission = serde_json::from_str(earlier).unwrap();
+        assert_eq!(mission.code, "");
+        assert_eq!(
+            (mission.fuel, mission.limit, mission.every),
+            (None, None, None)
+        );
+        assert!(mission.models.is_empty());
+        assert_eq!(serde_json::to_string(&mission).unwrap(), earlier);
+
+        // Every change sends all missions, so what a mission used has to stay short.
+        mission.fuel = Some(MissionFuel {
+            week: 1_840,
+            all: 12_690,
+            ..MissionFuel::default()
+        });
+        mission.code = "api".into();
+        let line = serde_json::to_string(&mission).unwrap();
+        let added = r#","code":"api","fuel":{"week":1840,"all":12690}"#;
+        assert_eq!(line.len(), earlier.len() + added.len());
+        assert!(line.contains(added), "{line}");
+        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
+        mission.fuel.as_mut().unwrap().gap = Some(Gap::Week);
+        let line = serde_json::to_string(&mission).unwrap();
+        assert!(line.contains(r#","gap":"week"}"#), "{line}");
+        assert!(line.len() <= earlier.len() + 60, "{line}");
+        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
+    }
+
+    #[test]
+    fn a_screen_passes_over_what_a_newer_daemon_adds() {
+        let line = r#"{"change":{"version":1,"later":[{"session":"a","seq":1}],"gone":["b"]}}"#;
+        let HomeEvent::Change(change) = serde_json::from_str(line).unwrap() else {
+            panic!()
+        };
+        let mut home = Home::empty();
+        home.sessions = vec![session("a", "One"), session("b", "Two")];
+        home.apply(*change).unwrap();
+        assert_eq!((home.version, home.sessions.len()), (1, 1));
+    }
+
+    #[test]
+    fn every_client_has_a_family() {
+        for client in Client::ALL {
+            assert!(Family::ALL.iter().any(|f| f.client() == client));
+        }
+    }
+}

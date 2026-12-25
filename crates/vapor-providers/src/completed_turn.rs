@@ -3,7 +3,7 @@
 
 //! Reading the latest completed assistant turn from a wrapped client's transcript.
 //!
-//! Pure parsers over the tail of Claude Code JSONL, Codex rollout JSONL, and Antigravity
+//! Pure parsers over Claude Code JSONL, and over the tail of Codex rollout JSONL and Antigravity
 //! `transcript.jsonl` files. Each parser fails closed (`None`) whenever the conversation
 //! ended on an error, a usage limit, an aborted turn, an unfinished JSON line, a pending
 //! tool call, or a user message with no assistant reply yet.
@@ -14,7 +14,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use crate::interrupted::{DEFAULT_TAIL_BYTES, claude_turn_failure, codex_turn_failure, record_ms};
+use crate::interrupted::{
+    CONTINUE_PROMPT, DEFAULT_TAIL_BYTES, TurnFailure, codex_turn_failure, record_ms,
+};
 
 /// Read more only when a large tool result can have pushed a request or
 /// turn boundary past [`DEFAULT_TAIL_BYTES`].
@@ -30,7 +32,8 @@ pub struct CompletedTurn {
     pub id: String,
     /// When the response was recorded, in Unix milliseconds (`0` when absent).
     pub at_ms: u64,
-    /// Earlier requests and corrections within this same turn, oldest first.
+    /// Earlier requests and corrections within this same turn, oldest first. The request of a
+    /// failed turn is one of them while only Vapor has typed since.
     /// They are required review input, even if prior history must be clipped.
     pub earlier_requests: Vec<String>,
     /// The latest request in this turn, kept separate to match the handoff.
@@ -43,6 +46,15 @@ pub struct CompletedTurn {
     pub has_active_background: bool,
     /// At least one explicit question in this turn still needs a reply.
     pub has_pending_question: bool,
+}
+
+/// Whether an answer from `at_ms` can have come after a line that Vapor typed at `since_ms`.
+/// Antigravity writes whole seconds, and most of its answers have the second of their request.
+/// Ask this only about an answer to that very line. What came before it can have its second, too.
+#[must_use]
+pub fn can_follow(at_ms: u64, since_ms: u64) -> bool {
+    let rest_of_its_second = if at_ms.is_multiple_of(1000) { 999 } else { 0 };
+    at_ms + rest_of_its_second >= since_ms
 }
 
 fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
@@ -62,142 +74,26 @@ fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
     out
 }
 
+/// Whether the request before the one at `line` of `text` still waits for an answer. Vapor
+/// `typed` a word to go on with it, or something else after its turn had failed.
+fn leaves_open(
+    failure: fn(&str) -> Option<TurnFailure>,
+    text: &str,
+    line: &str,
+    typed: &str,
+) -> bool {
+    vapor_core::followup::is_vapor_automated_prompt(typed)
+        && !crate::stage::is_recap_prompt(typed)
+        && (typed.starts_with(CONTINUE_PROMPT)
+            || (text.rfind(line)).is_some_and(|at| failure(&text[..at]).is_some()))
+}
+
 pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("<local-command-stdout>")
         || trimmed.starts_with("<local-command-caveat>")
         || trimmed.starts_with("<command-name>")
         || trimmed.starts_with("<task-notification>")
-}
-
-/// Extracts the latest completed assistant turn from the tail of a Claude JSONL transcript.
-///
-/// Fails closed if the last line is incomplete, a transient or quota failure is unresolved,
-/// a non-assistant row trails the response, or the final assistant message contains a
-/// pending `tool_use` block.
-#[must_use]
-pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
-    if claude_turn_failure(transcript_tail).is_some() {
-        return None;
-    }
-    let body = transcript_tail.strip_suffix('\n')?;
-    let mut rows: Vec<(&str, Value)> = Vec::new();
-    for line in body.rsplit('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            break;
-        };
-        if !crate::claude::main_record(&row) {
-            continue;
-        }
-        rows.push((line, row));
-    }
-    // `rows` is newest-first. Locate the final completed assistant message.
-    let mut idx = 0;
-    while idx < rows.len() {
-        let (_, row) = &rows[idx];
-        match row["type"].as_str() {
-            Some("system")
-                if matches!(
-                    row["subtype"].as_str(),
-                    Some("turn_duration" | "stop_hook_summary" | "away_summary")
-                ) =>
-            {
-                idx += 1;
-            }
-            Some("assistant") => break,
-            Some("user" | "attachment" | "system" | "queue-operation") => return None,
-            _ => idx += 1,
-        }
-    }
-    let (final_line, final_row) = rows.get(idx)?;
-    let final_msg_id = final_row["message"]["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let at_ms = record_ms(&final_row["timestamp"]).unwrap_or(0);
-    let key = final_msg_id
-        .as_deref()
-        .or_else(|| final_row["uuid"].as_str())
-        .or_else(|| final_row["timestamp"].as_str())
-        .unwrap_or_default();
-    let id = turn_id("claude", key, final_line);
-
-    let mut end_group = idx + 1;
-    while end_group < rows.len()
-        && crate::claude::same_answer(final_msg_id.as_deref(), &rows[end_group].1)
-    {
-        end_group += 1;
-    }
-    let mut message = crate::claude::AssistantMessage::default();
-    for (_, row) in rows[idx..end_group].iter().rev() {
-        message.append(row);
-    }
-    let assistant_response = message.final_text()?;
-
-    // Walk backward from `end_group` to find this turn's `user_prompt` and prior turns.
-    let mut user_prompt: Option<String> = None;
-    let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    for (_, row) in &rows[end_group..] {
-        match row["type"].as_str() {
-            Some("user") => {
-                let Some(text) = crate::claude::request_text(row) else {
-                    continue;
-                };
-                if user_prompt.is_none() {
-                    user_prompt = Some(text);
-                } else if prior_rev.len() < MAX_PRIOR_TURNS {
-                    prior_rev.push(PublicTurn {
-                        role: "user".into(),
-                        text,
-                    });
-                }
-            }
-            Some("assistant") => {
-                if user_prompt.is_none()
-                    || row["isApiErrorMessage"] == true
-                    || row["message"]["model"] == "<synthetic>"
-                {
-                    continue;
-                }
-                if prior_rev.len() < MAX_PRIOR_TURNS
-                    && let Some(text) =
-                        crate::claude::extract_text_content(&row["message"]["content"])
-                {
-                    if let Some(last) = prior_rev.last_mut()
-                        && last.role == "assistant"
-                    {
-                        last.text = format!("{text}\n{}", last.text);
-                    } else {
-                        prior_rev.push(PublicTurn {
-                            role: "assistant".into(),
-                            text,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
-            break;
-        }
-    }
-    prior_rev.reverse();
-    let (has_pending_question, answers) = crate::claude::question_context(transcript_tail);
-    prior_rev.extend(answers);
-
-    Some(CompletedTurn {
-        id,
-        at_ms,
-        earlier_requests: Vec::new(),
-        user_prompt,
-        assistant_response,
-        recent_turns: prior_rev,
-        has_active_background: !crate::claude::interrupted_background(transcript_tail).is_empty(),
-        has_pending_question,
-    })
 }
 
 /// Extracts the latest completed assistant turn from the tail of a Codex rollout JSONL.
@@ -231,7 +127,6 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
-        // spec[impl session.rotation.at-limit]
         // A request, reply, pending question or tool can arrive without a new
         // turn-start event. Use the same activity fence as the failure reader.
         if !found_end {
@@ -291,8 +186,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     let mut earlier_requests: Vec<String> = Vec::new();
     let mut in_current_turn = true;
+    let mut still_open = false;
     let prior = &events[idx + 1..];
-    for (i, (_, row)) in prior.iter().enumerate() {
+    for (i, (line, row)) in prior.iter().enumerate() {
         let ev = &row["payload"];
         match ev["type"].as_str() {
             Some("agent_message") => {
@@ -330,7 +226,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 // request behind that form. Count physical input records
                 // before coalescing duplicates. A later correction still
                 // belongs after the instructions that opened the form.
-                if in_current_turn || resumed_inputs > 0 {
+                if in_current_turn || still_open || resumed_inputs > 0 {
                     resumed_inputs = resumed_inputs.saturating_sub(1);
                     // Steering a running turn does not supersede every earlier
                     // condition. Only fold adjacent copies of the same input
@@ -412,6 +308,12 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 }
                 assistant_response.as_ref()?;
                 in_current_turn = false;
+                if matches!(ev["type"].as_str(), Some("task_started" | "turn_started")) {
+                    still_open =
+                        (earlier_requests.last().or(user_prompt.as_ref())).is_some_and(|typed| {
+                            leaves_open(codex_turn_failure, &records, line, typed)
+                        });
+                }
             }
             Some("error" | "turn_aborted" | "task_aborted") if in_current_turn => {
                 return None;
@@ -419,6 +321,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             _ => {}
         }
         if !in_current_turn
+            && !still_open
             && resumed_inputs == 0
             && user_prompt.is_some()
             && prior_rev.len() >= MAX_PRIOR_TURNS
@@ -461,15 +364,27 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
 }
 
 mod antigravity;
+mod claude;
+mod follow;
+mod steps;
+#[cfg(test)]
+pub(crate) use antigravity::written as antigravity_rows;
 pub use antigravity::{
     AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
 };
-pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+pub(crate) use antigravity::{
+    agy_has_tool_calls, agy_news, agy_step_text, asked as antigravity_asked,
+};
+pub use claude::claude_completed_turn;
+pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
 
-/// A terminal refusal can remain visible after a long result pushes the
-/// request, open questions and earlier work beyond both read windows.
-/// Keep the evidence for switching. Do not infer consent to continue.
+/// The end of a conversation. Claude's and Antigravity's hold the whole exchange, however long
+/// it is. A long result in Codex's file can push the request, open questions, and earlier work
+/// out of both windows. The refusal at the end still counts then. The handoff reads the whole
+/// file and names the request.
 pub struct TurnTail {
+    provider: ProviderKind,
+    revision: crate::stage::TranscriptRevision,
     records: String,
     start_known: bool,
     clipped_codex: Option<crate::stage::TranscriptRevision>,
@@ -477,6 +392,12 @@ pub struct TurnTail {
 }
 
 impl TurnTail {
+    /// The state of the file that all of this was read from. Whoever counts on from here has
+    /// to begin at its end.
+    pub fn revision(&self) -> &crate::stage::TranscriptRevision {
+        &self.revision
+    }
+
     /// Inspect the latest records for a refusal or progress after it.
     pub fn records(&self) -> &str {
         &self.records
@@ -515,6 +436,39 @@ impl TurnTail {
         Some(self.for_automation().unwrap_or_else(|| self.records()))
     }
 
+    /// Whether the agent can go on only after the person has said something: a question is open,
+    /// or Codex's file disputes its own last answer.
+    pub fn asks_person(&self) -> bool {
+        match self.provider {
+            ProviderKind::Claude => crate::claude::question_pending(&self.records),
+            // The question can lie far before these records.
+            ProviderKind::Codex => (self.clipped_codex.as_ref())
+                .and_then(|revision| self.local_check().waiting(revision))
+                .unwrap_or_else(|| crate::codex::turn_status(&self.records).waiting()),
+            ProviderKind::Antigravity => false,
+        }
+    }
+
+    /// Whether the last answer waits for other agents. They end with their client, and what they
+    /// were doing is then cut off.
+    pub fn waits_for_agents(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && (crate::claude::interrupted_background(&self.records).iter())
+                .any(crate::claude::BackgroundWork::is_agent)
+    }
+
+    /// When Claude's newest answer began, by its own clock, and the model that gives it.
+    /// Nothing while a tool works for it.
+    pub fn answer_without_tool(&self) -> Option<(u64, String)> {
+        claude::answer_without_tool(&self.records).filter(|_| self.provider == ProviderKind::Claude)
+    }
+
+    /// The messages that the client still holds back from the agent, oldest first. Only Claude
+    /// Code writes them down.
+    pub fn waiting(&self) -> Vec<crate::claude::Waiting> {
+        crate::claude::Inbox::held(&self.records)
+    }
+
     fn local_check(&self) -> &crate::codex::RolloutCheck {
         self.local.get_or_init(|| {
             let mut check = crate::codex::RolloutCheck::default();
@@ -542,7 +496,6 @@ impl TurnTail {
 
 /// Widen only when a turn boundary is missing. Never splice two reads
 /// of a changing conversation.
-// spec[impl session.rotation.at-limit]
 pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
     read_window(provider, path, false)
 }
@@ -556,28 +509,35 @@ pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<T
 
 fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
+    if provider != ProviderKind::Codex {
+        let (records, revision) = follow::read_at(provider, path, false)?;
+        return Ok(TurnTail {
+            provider,
+            revision,
+            records,
+            start_known: true,
+            clipped_codex: None,
+            local: std::sync::OnceLock::new(),
+        });
+    }
     let read = |size| -> std::io::Result<TurnTail> {
-        let original = if provider == ProviderKind::Codex {
-            Some(crate::stage::TranscriptRevision::read(path)?)
-        } else {
-            None
-        };
+        let original = crate::stage::TranscriptRevision::read(path)?;
         let (records, from_start) = read_tail_window(path, size)?;
-        let start_known = from_start || tail_has_boundary(provider, &records);
-        if let Some(revision) = &original
-            && crate::stage::TranscriptRevision::read(path)? != *revision
-        {
+        let start_known = from_start || tail_has_boundary(&records);
+        if crate::stage::TranscriptRevision::read(path)? != original {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "Codex is still writing",
             ));
         }
         Ok(TurnTail {
+            provider,
+            revision: original.clone(),
             records,
             start_known,
             // Keep the same validation when the second read happened
             // to reach the start. A delayed end can still be replayed.
-            clipped_codex: original.filter(|_| !from_start || size == EXPANDED_TAIL_BYTES),
+            clipped_codex: (!from_start || size == EXPANDED_TAIL_BYTES).then_some(original),
             local: std::sync::OnceLock::new(),
         })
     };
@@ -590,10 +550,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
         // A complete, very large tool result and a partial row both
         // leave the raw tail empty. Only the checked reader can tell
         // them apart and preserve the activity timestamp for a limit.
-        if at_limit
-            && provider == ProviderKind::Codex
-            && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty())
-        {
+        if at_limit && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty()) {
             wider.records = checked.to_owned();
             return Ok(wider);
         }
@@ -605,23 +562,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     Ok(wider)
 }
 
-fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
-    if provider == ProviderKind::Antigravity {
-        return tail.lines().rev().any(|line| {
-            line.contains("USER_INPUT")
-                && serde_json::from_str::<Value>(line)
-                    .is_ok_and(|step| step["type"] == "USER_INPUT")
-        });
-    }
-    if provider == ProviderKind::Claude {
-        return tail.lines().rev().any(|line| {
-            line.contains("user")
-                && serde_json::from_str::<Value>(line)
-                    .ok()
-                    .and_then(|row| crate::claude::request_text(&row))
-                    .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
-        });
-    }
+fn tail_has_boundary(tail: &str) -> bool {
     // A client may replay the same start (or end) after the original
     // request and form have scrolled out of this read. A clipped window
     // needs a start for the current turn and evidence of a previous
@@ -664,16 +605,31 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
     false
 }
 
-/// Reads the latest completed turn from a verified conversation file `path` on disk.
+/// Reads the latest completed turn from a verified conversation file `path` on disk. The first
+/// read of a long conversation takes a moment. A caller who can't wait uses
+/// [`poll_completed_turn`].
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
+    match provider {
+        ProviderKind::Claude => claude_completed_turn(&follow::read(provider, path, true).ok()?),
+        ProviderKind::Codex => poll_completed_turn(provider, path).ok()?,
+        ProviderKind::Antigravity => antigravity::read(path, true).ok()?,
+    }
+}
+
+/// As [`read_completed_turn`], without waiting for a long read or for a client that is
+/// writing. `WouldBlock` asks for a later look.
+pub fn poll_completed_turn(
+    provider: ProviderKind,
+    path: &Path,
+) -> std::io::Result<Option<CompletedTurn>> {
     let parse = match provider {
         ProviderKind::Claude => claude_completed_turn,
         ProviderKind::Codex => codex_completed_turn,
-        ProviderKind::Antigravity => return antigravity::read(path),
+        ProviderKind::Antigravity => return antigravity::read(path, false),
     };
-    let window = read_turn_tail(provider, path).ok()?;
-    parse(window.for_automation()?)
+    let window = read_turn_tail(provider, path)?;
+    Ok(window.for_automation().and_then(parse))
 }
 
 #[cfg(test)]
@@ -686,10 +642,44 @@ mod tests {
     fn lines(rows: &[Value]) -> String {
         let mut out = String::new();
         for row in rows {
-            out.push_str(&row.to_string());
+            out.push_str(&antigravity_rows::framed(row).to_string());
             out.push('\n');
         }
         out
+    }
+
+    /// Claude Code can write between two looks at its file. The next client gets each message
+    /// once, so the seal has to be of the state that the window has read.
+    #[test]
+    fn a_message_that_came_between_two_looks_waits_once() {
+        use crate::stage::TranscriptRevision;
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let queued = |text: &str| {
+            let row = json!({"type": "queue-operation", "operation": "enqueue", "content": text});
+            format!("{row}\n")
+        };
+        let add = |rows: &str| {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(rows.as_bytes()).unwrap();
+        };
+        let asked = json!({"type": "user", "message": {"role": "user", "content": "Build it."}});
+        fs::write(&path, format!("{asked}\n{}", queued("One"))).unwrap();
+        let earlier = TranscriptRevision::read(&path).unwrap();
+        add(&queued("Two"));
+        let window = read_limit_tail(ProviderKind::Claude, &path).unwrap();
+        add(&queued("Three"));
+        let left = |look: &TranscriptRevision| -> Vec<String> {
+            (look
+                .for_switch()
+                .waiting(&window.waiting(), None)
+                .into_iter())
+            .map(|message| message.text)
+            .collect()
+        };
+        assert_eq!(left(&earlier), ["One", "Two", "Two", "Three"]);
+        assert_eq!(left(window.revision()), ["One", "Two", "Three"]);
     }
 
     fn assert_form_context(turns: &[PublicTurn]) {
@@ -708,7 +698,6 @@ mod tests {
         assert!(!texts.contains("not public"), "{texts}");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn native_form_context_binds_visible_answers_only_once() {
         let q = json!([{"id":"first","question":"Which target?"},{"id":"second","question":"Which tests?"}]);
@@ -743,7 +732,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn native_form_context_never_accepts_a_failed_or_ambiguous_result() {
         let ask = |q: Value| json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":q}});
@@ -767,7 +755,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn claude_form_context_requires_answers_to_all_declared_questions() {
         let start =
@@ -851,7 +838,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn native_questions_need_answers_for_the_same_call_and_every_item() {
         let args = json!({"questions":[{"id":"first"},{"id":"second"}]});
@@ -877,7 +863,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn marked_or_unbound_answers_stay_out_of_both_readers() {
         let done = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ready."}});
@@ -955,7 +940,6 @@ mod tests {
         check(vec![ask, completion]);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_marked_copy_cannot_be_republished_by_a_second_record() {
         let user =
@@ -990,7 +974,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_public_block_cannot_expose_a_marked_reply_or_its_echo() {
         let user =
@@ -1034,7 +1017,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn recovery_keeps_only_matched_choices_across_replayed_messages() {
         let mut rows = vec![
@@ -1092,7 +1074,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_async_answer_preserves_the_instructions_that_opened_the_form() {
         let start =
@@ -1163,7 +1144,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn an_async_reply_on_the_next_turn_must_retain_its_request_or_wait() {
         let start =
@@ -1249,7 +1229,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn accepting_a_question_is_not_a_persons_reply() {
         let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"choice","arguments":
@@ -1302,7 +1281,6 @@ mod tests {
         ]));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn malformed_input_after_an_answer_blocks_fallback_to_that_answer() {
         for message in [Value::Null, json!(" "), json!({"unexpected":true})] {
@@ -1316,7 +1294,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn stale_completion_cannot_outrank_new_work_or_an_unanswered_question() {
         let completed = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Should I run the tests?"}});
@@ -1339,8 +1316,6 @@ mod tests {
         assert!(codex_completed_turn(&lines(&[completed, usage])).is_some());
     }
 
-    // spec[verify session.rotation.at-limit]
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn claude_question_waits_for_a_matching_result_or_a_new_persons_turn() {
         for name in ["AskUserQuestion", "ExitPlanMode"] {
@@ -1445,7 +1420,6 @@ mod tests {
         assert!(claude_completed_turn(&bg).unwrap().has_active_background);
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_replay_cannot_replace_a_final_stored_outside_the_completion() {
         let end = |answer: Option<&str>| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":answer}});
@@ -1472,7 +1446,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn delayed_records_do_not_change_a_completed_request_or_its_recap() {
         let event = |payload: Value| json!({"type":"event_msg","payload":payload});
@@ -1513,7 +1486,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_new_submission_after_abort_does_not_inherit_the_cancelled_question() {
         let event = |payload: Value| json!({"type":"event_msg","payload":payload});
@@ -1535,7 +1507,6 @@ mod tests {
         assert!(!crate::codex::turn_status(&raw).waiting());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_delayed_replay_cannot_replace_a_more_recent_turn_or_claim_new_input() {
         let end = |id: &str, text: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":text}});
@@ -1605,7 +1576,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_disputed_completion_holds_automatic_resume_and_keeps_the_proven_answer() {
         let end = |message: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"abc","last_agent_message":message}});
@@ -1620,7 +1590,6 @@ mod tests {
         assert!(!crate::codex::turn_status(&log).waiting());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_completion_replay_does_not_refresh_the_turn_or_lose_its_answer() {
         let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}});
@@ -1675,7 +1644,6 @@ mod tests {
         assert_eq!(turns.last().unwrap().text, "New result.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_replayed_answer_cannot_turn_an_unrelated_completion_into_a_persons_request() {
         let start =
@@ -1720,7 +1688,6 @@ mod tests {
         assert!(!turn.recent_turns.iter().any(|t| t.text.contains("Desktop")));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_marked_restatement_of_the_question_blocks_the_native_result() {
         let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"Build passed."}});
@@ -1750,7 +1717,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn unrelated_completion_cannot_borrow_an_answer_or_request_from_a_different_turn() {
         let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}});
@@ -1760,14 +1726,13 @@ mod tests {
         assert!(codex_completed_turn(&lines(&[start, user, answer, end])).is_none());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_replayed_marker_in_a_clipped_tail_does_not_prove_the_turn_start() {
         let start =
             |id: &str| json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":id}});
         let end =
             |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id}});
-        let known = |events: &[Value]| tail_has_boundary(ProviderKind::Codex, &lines(events));
+        let known = |events: &[Value]| tail_has_boundary(&lines(events));
         // The unseen prefix can include another start with the same
         // ID, the original request and unanswered questions.
         assert!(!known(&[start("b"), end("b")]));
@@ -1782,7 +1747,6 @@ mod tests {
         assert!(known(&[end("a"), start("b")]));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn large_outputs_preserve_the_whole_exchange_for_review() {
         let path =
@@ -1857,7 +1821,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_rejected_end_retracts_its_answer_from_the_review_too() {
         let path =
@@ -1902,7 +1865,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_large_last_tool_result_can_finish_writing_before_a_visible_limit() {
         let path =
@@ -1940,7 +1902,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_long_rollout_cannot_make_an_evicted_completion_new_again() {
         use std::io::Write;
@@ -1985,7 +1946,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_clipped_replay_cannot_attach_to_a_newer_request() {
         let path =
@@ -2046,7 +2006,6 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_wide_turn_still_pairs_the_question_and_the_request_with_its_answer() {
         let path = std::env::temp_dir().join(format!("vapor-wide-{}.jsonl", rand::random::<u64>()));
@@ -2076,6 +2035,29 @@ mod tests {
         log.push_str(&"x".repeat(DEFAULT_TAIL_BYTES + 1));
         fs::write(&path, log).unwrap();
         assert!(read_completed_turn(ProviderKind::Codex, &path).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn at_a_limit_an_open_question_waits_for_the_person_and_a_running_agent_does_not() {
+        let path = std::env::temp_dir().join(format!("vapor-asks-{}.jsonl", rand::random::<u64>()));
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"c","arguments":{"questions":[{"title":"Which target?"}]}}});
+        let agent = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"one":{"status":"running"}}}}});
+        for (event, waits) in [(ask, true), (agent, false)] {
+            // The second length puts the event before both windows.
+            for length in [10, EXPANDED_TAIL_BYTES + 1] {
+                let log = lines(&[
+                    json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the build"}}),
+                    event.clone(),
+                    json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"build","output":"x".repeat(length)}}),
+                    json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}),
+                ]);
+                fs::write(&path, log).unwrap();
+                let window = read_limit_tail(ProviderKind::Codex, &path).unwrap();
+                assert_eq!(window.asks_person(), waits, "{length}");
+            }
+        }
         fs::remove_file(path).unwrap();
     }
 
@@ -2113,7 +2095,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn codex_completion_binds_a_request_recorded_only_in_response_items() {
         let mut data = lines(&[
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the build."}]}}),
@@ -2128,7 +2109,6 @@ mod tests {
         assert!(codex_completed_turn(&data).is_none());
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_completion_never_borrows_a_request_from_an_earlier_turn() {
         let rows = [
@@ -2142,7 +2122,6 @@ mod tests {
         assert_eq!(turn.assistant_response, "Current result.");
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_completion_accepts_a_final_response_item_without_an_agent_event() {
         let mut rows = [
@@ -2228,7 +2207,6 @@ mod tests {
 
     mod antigravity;
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn corrections_retain_the_current_requests_in_order_outside_the_history_limit() {
         let start =
@@ -2266,7 +2244,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        // spec[verify session.rotation.at-limit]
         #[test]
         fn a_rejected_form_cannot_be_reopened_by_a_replayed_reply(
             cancelled in any::<bool>(), delayed in any::<bool>(),

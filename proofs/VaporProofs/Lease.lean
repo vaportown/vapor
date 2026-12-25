@@ -3,15 +3,16 @@ import VaporProofs.Ranking
 /-!
 # Vapor Pool Lease & Fencing Formalization
 
-Formalizes `PoolState` (`accounts`, `leases`, `nextToken`), exact three-pass
-ranked pool acquisition (`acquirePool`), direct lease issuance (`acquire`),
-TTL renewal (`renew`), release (`release`), and expiry (`expire`), matching
-`crates/vapor-core/src/lease.rs`.
+Formalizes `PoolState` (`accounts`, `leases`, `nextToken`), the choice of a login for a
+session (`selectCandidate`, `acquirePool`), what work leaves for mission managers
+(`leavesReserve`), direct lease issuance (`acquire`), TTL renewal (`renew`), release
+(`release`), and expiry (`expire`), matching `crates/vapor-core/src/lease.rs` and the
+reserve in `crates/vapor-core/src/ranking.rs`.
 
-Proves monotonic fencing tokens, token uniqueness, lease count conservation and
-idempotency on release, `activeFrontier ≤ activeSessions`, renewal safety, and
-end-to-end preservation of per-account frontier session caps across all three
-`acquirePool` routing passes.
+Proves monotonic fencing tokens, token uniqueness, exact session counts for each account,
+lease count conservation and idempotency on release, and renewal safety. A session gets
+the first login in order among those that can take it, on the tier it asked for, and
+waits only when none can.
 -/
 
 namespace VaporProofs
@@ -30,6 +31,14 @@ inductive ModelTier where
   | Hydrogen
 deriving DecidableEq, Repr
 
+/-- Where a login stands that shares its host's one login slot, matching
+`vapor_proto::ExclusiveSlotState`. -/
+inductive SlotState where
+  | Active
+  | Parked
+  | Switching
+deriving DecidableEq, Repr
+
 /-- The five-hour and weekly windows of one quota pool. -/
 abbrev QuotaGroup := Option QuotaWindow × Option QuotaWindow
 
@@ -38,6 +47,7 @@ structure AccountEntry where
   id             : String
   provider       : ProviderKind := .Claude
   ready          : Bool := true
+  slot           : Option SlotState := none
   pinnedHost     : Option String := none
   supportsImages : Bool := true
   observedAtSecs : Nat := 0
@@ -58,11 +68,9 @@ structure Lease where
   expiresAtSecs  : Nat
 deriving DecidableEq, Repr
 
-/-- Routing policy controlling fallback and per-account frontier concurrency caps. -/
+/-- Routing policy: whether a session may move to another provider. -/
 structure RoutingPolicy where
-  allowModelFallback         : Bool := true
-  allowCrossProvider         : Bool := true
-  frontierSessionsPerAccount : Nat := 1
+  allowCrossProvider : Bool := true
 deriving DecidableEq, Repr
 
 /-- Lease acquisition request matching `vapor_proto::AcquireLeaseRequest`. -/
@@ -74,7 +82,6 @@ structure AcquireRequest where
   ttlSecs            : Nat
   hasQueuedImages    : Bool := false
   excludeAccounts    : List String := []
-  allowModelFallback : Bool := true
   allowCrossProvider : Bool := true
 deriving DecidableEq, Repr
 
@@ -104,10 +111,6 @@ def activeSessions (s : PoolState) (accountId : String) : Nat :=
 /-- Number of active `Frontier`-tier leases currently held for `accountId`. -/
 def activeFrontier (s : PoolState) (accountId : String) : Nat :=
   (s.leases.filter fun l => l.accountId == accountId && l.tier == ModelTier.Frontier).length
-
-/-- Frontier concurrency cap invariant for a given account. -/
-def frontierCap (s : PoolState) (accountId : String) (cap : Nat) : Prop :=
-  activeFrontier s accountId ≤ cap
 
 /-- Freshness horizon (15 minutes) for resetless full quota windows. -/
 def freshWindowSecs : Nat := 900
@@ -203,37 +206,61 @@ def isAccountEligible (acc : AccountEntry) (hostId : String)
     (exclude : List String) (hasQueuedImages : Bool) (nowSecs : Nat) : Bool :=
   acc.ready &&
   !accountLimited acc nowSecs &&
+  acc.slot.all (· == .Active) &&
   !(exclude.contains acc.id) &&
   (match acc.pinnedHost with | none => true | some p => p == hostId) &&
   !(hasQueuedImages && !acc.supportsImages)
 
-/-- Whether `acc` may accept an additional `Frontier` session under `policy`,
-matching `ranking.rs::can_use_frontier`. -/
-def canUseFrontier (s : PoolState) (acc : AccountEntry) (policy : RoutingPolicy) : Bool :=
-  decide (activeFrontier s acc.id < policy.frontierSessionsPerAccount) &&
-  match acc.weekly with
-  | none => true
-  | some w => decide (w.used.val < bpEightyPercent)
+/-- What work leaves for mission managers in the last login with room: a tenth, matching
+`ranking.rs::RESERVE`. -/
+def reserveBps : Nat := 1000
 
-/-- Selects fallback tier for a cross-provider account,
-matching `ranking.rs::select_cross_provider_tier`. -/
-def selectCrossProviderTier (s : PoolState) (acc : AccountEntry)
-    (requestedTier : ModelTier) (policy : RoutingPolicy) : ModelTier :=
-  if requestedTier == .Frontier && canUseFrontier s acc policy then
-    .Frontier
-  else if acc.provider == .Antigravity then
-    .Hydrogen
-  else
-    .Standard
+/-- The reserve of a login ends this long before its reset, which would waste it, matching
+`ranking.rs::RESERVE_ENDS_SECS`. -/
+def reserveEndsSecs : Nat := 3600
 
-/-- Computes `RankKey` for an enrolled account in `PoolState` at `nowSecs`. -/
-def accountRankKey (s : PoolState) (acc : AccountEntry) (nowSecs : Nat) : RankKey :=
-  computeRankKey acc.fiveHour acc.weekly nowSecs (activeSessions s acc.id) acc.id
+/-- What is left in a window at `atSecs`. A window that resets by then says nothing. -/
+def windowLeft (atSecs : Nat) : Option QuotaWindow → Option Nat
+  | none => none
+  | some w =>
+    match w.resetsAtSecs with
+    | none => some w.used.remaining
+    | some reset => if atSecs < reset then some w.used.remaining else none
 
-/-- Ranks enrolled accounts from best to worst using the verified `rankLeBool` order. -/
+/-- What is left in the tighter of an account's shared windows, matching
+`ranking.rs::left_at`. -/
+def leftAt (acc : AccountEntry) (atSecs : Nat) : Option Nat :=
+  match windowLeft atSecs acc.fiveHour, windowLeft atSecs acc.weekly with
+  | some five, some week => some (min five week)
+  | some five, none => some five
+  | none, week => week
+
+/-- Whether an account holds the reserve: signed in, with at least a tenth left, matching
+`ranking.rs::reserve_holders`. -/
+def holdsReserve (acc : AccountEntry) (nowSecs : Nat) : Bool :=
+  acc.ready && (leftAt acc nowSecs).any fun left => decide (reserveBps ≤ left)
+
+/-- Whether work may use an account, matching `ranking.rs::leaves_reserve`: more than a
+tenth is left, the account resets within the hour, or another account holds the reserve. -/
+def leavesReserve (s : PoolState) (acc : AccountEntry) (nowSecs : Nat) : Bool :=
+  ((leftAt acc (nowSecs + reserveEndsSecs)).all fun left => decide (reserveBps < left)) ||
+  s.accounts.any fun other => other.id != acc.id && holdsReserve other nowSecs
+
+/-- Whether `acc` can take the session of `req`. With `reserve` on, which is while a mission
+is active, it also has to leave the reserve. -/
+def mayServe (s : PoolState) (req : AcquireRequest) (reserve : Bool) (nowSecs : Nat)
+    (acc : AccountEntry) : Bool :=
+  isAccountEligible acc req.hostId req.excludeAccounts req.hasQueuedImages nowSecs &&
+  (!reserve || leavesReserve s acc nowSecs)
+
+/-- Computes `RankKey` for an enrolled account at `nowSecs`. -/
+def accountRankKey (acc : AccountEntry) (nowSecs : Nat) : RankKey :=
+  computeRankKey acc.fiveHour acc.weekly nowSecs acc.id
+
+/-- Ranks enrolled accounts from first to last using the verified `rankLeBool` order. -/
 def rankAccounts (s : PoolState) (nowSecs : Nat) : List AccountEntry :=
   s.accounts.mergeSort fun a b =>
-    rankLeBool (accountRankKey s a nowSecs) (accountRankKey s b nowSecs)
+    rankLeBool (accountRankKey a nowSecs) (accountRankKey b nowSecs)
 
 /-- Inserts or updates an account record in deterministic `AccountId` order. -/
 def upsertAccount (s : PoolState) (acc : AccountEntry) : PoolState :=
@@ -262,53 +289,44 @@ def acquire (s : PoolState) (sessionId hostId accountId : String)
       expiresAtSecs := leaseDeadline nowSecs ttlSecs }
   ({ s with leases := lease :: s.leases, nextToken := s.nextToken + 1 }, lease)
 
-/-- Three-pass candidate selection matching `PoolLedger::acquire`:
-1. Same provider, requested tier (requiring `canUseFrontier` when `Frontier`).
-2. Same provider model fallback (`Frontier -> Standard`) when allowed.
-3. Cross-provider fallback (`selectCrossProviderTier`) when allowed. -/
-def selectCandidate (s : PoolState) (ranked : List AccountEntry)
-    (req : AcquireRequest) (effPolicy : RoutingPolicy) (nowSecs : Nat) :
-    Option (AccountEntry × ModelTier) :=
-  let pass1 := ranked.find? fun acc =>
-    acc.provider == req.provider &&
-    isAccountEligible acc req.hostId req.excludeAccounts req.hasQueuedImages nowSecs &&
-    (req.tier != .Frontier || canUseFrontier s acc effPolicy)
-  match pass1 with
-  | some acc => some (acc, req.tier)
-  | none =>
-    let pass2 : Option (AccountEntry × ModelTier) :=
-      if effPolicy.allowModelFallback && req.tier == .Frontier then
-        (ranked.find? fun acc =>
-          acc.provider == req.provider &&
-          isAccountEligible acc req.hostId req.excludeAccounts req.hasQueuedImages nowSecs).map
-          fun acc => (acc, .Standard)
-      else
-        none
-    match pass2 with
-    | some pair => some pair
-    | none =>
-      if effPolicy.allowCrossProvider then
-        (ranked.find? fun acc =>
-          acc.provider != req.provider &&
-          isAccountEligible acc req.hostId req.excludeAccounts req.hasQueuedImages nowSecs).map
-          fun acc => (acc, selectCrossProviderTier s acc req.tier effPolicy)
-      else
-        none
+/-- The first account in the order. -/
+def firstInOrder (nowSecs : Nat) : List AccountEntry → Option AccountEntry
+  | [] => none
+  | a :: rest =>
+    match firstInOrder nowSecs rest with
+    | none => some a
+    | some b =>
+      if rankLeBool (accountRankKey a nowSecs) (accountRankKey b nowSecs) then some a else some b
 
-/-- Full ranked pool acquisition matching `PoolLedger::acquire`. -/
-def acquirePool (s : PoolState) (req : AcquireRequest)
-    (nowSecs : Nat) (policy : RoutingPolicy) : PoolState × Option Lease :=
-  let effPolicy : RoutingPolicy :=
-    { allowModelFallback := policy.allowModelFallback && req.allowModelFallback
-      allowCrossProvider := policy.allowCrossProvider && req.allowCrossProvider
-      frontierSessionsPerAccount := policy.frontierSessionsPerAccount }
-  let ranked := rankAccounts s nowSecs
-  match selectCandidate s ranked req effPolicy nowSecs with
+/-- The accounts that can take the session: with `own`, those of the provider it asked for,
+and otherwise those of the others. -/
+def candidates (s : PoolState) (req : AcquireRequest) (reserve : Bool) (nowSecs : Nat)
+    (own : Bool) : List AccountEntry :=
+  s.accounts.filter fun acc =>
+    ((acc.provider == req.provider) == own) && mayServe s req reserve nowSecs acc
+
+/-- The account a session gets, matching `PoolLedger::acquire_with_selection`: the first in
+the order of its own provider, or, where allowed, the first of another provider. -/
+def selectCandidate (s : PoolState) (req : AcquireRequest) (policy : RoutingPolicy)
+    (reserve : Bool) (nowSecs : Nat) : Option AccountEntry :=
+  match firstInOrder nowSecs (candidates s req reserve nowSecs true) with
+  | some acc => some acc
+  | none =>
+    if policy.allowCrossProvider && req.allowCrossProvider then
+      firstInOrder nowSecs (candidates s req reserve nowSecs false)
+    else
+      none
+
+/-- Pool acquisition matching `PoolLedger::acquire_with_selection`. The lease keeps the
+tier that the session asked for. -/
+def acquirePool (s : PoolState) (req : AcquireRequest) (nowSecs : Nat)
+    (policy : RoutingPolicy) (reserve : Bool) : PoolState × Option Lease :=
+  match selectCandidate s req policy reserve nowSecs with
   | none => (s, none)
-  | some (acc, tier) =>
-    let (s', lease) :=
-      acquire s req.sessionId req.hostId acc.id tier nowSecs req.ttlSecs acc.provider
-    (s', some lease)
+  | some acc =>
+    let issued :=
+      acquire s req.sessionId req.hostId acc.id req.tier nowSecs req.ttlSecs acc.provider
+    (issued.1, some issued.2)
 
 /-- Renews a live, unexpired lease (`nowSecs < expiresAtSecs`), matching `PoolLedger::renew`. -/
 def renew (s : PoolState) (token nowSecs ttlSecs : Nat) : PoolState × Bool :=
@@ -424,16 +442,46 @@ private theorem filter_neq_eq_self_of_not_mem {ls : List Lease} {tok : Nat}
   intro l hl
   simp [bne, hNone l hl]
 
-/-- `emptyPoolState` satisfies all pool fencing, uniqueness, and frontier cap invariants. -/
+/-- `emptyPoolState` satisfies the fencing invariants and counts no sessions. -/
 theorem emptyPoolState_invariants :
     allTokensBelowNext emptyPoolState ∧
     tokensUnique emptyPoolState ∧
-    ∀ accountId cap, frontierCap emptyPoolState accountId cap := by
+    ∀ accountId, activeSessions emptyPoolState accountId = 0 := by
   refine ⟨?_, ?_, ?_⟩
   · intro l hl; cases hl
   · simp [tokensUnique, emptyPoolState]
-  · intro accountId cap
-    simp [frontierCap, activeFrontier, emptyPoolState]
+  · intro accountId
+    simp [activeSessions, emptyPoolState]
+
+private theorem holdsReserve_iff (acc : AccountEntry) (nowSecs : Nat) :
+    holdsReserve acc nowSecs = true ↔
+      acc.ready = true ∧ ∃ left, leftAt acc nowSecs = some left ∧ reserveBps ≤ left := by
+  unfold holdsReserve
+  cases leftAt acc nowSecs <;> simp
+
+private theorem roomPastReserve_iff (acc : AccountEntry) (atSecs : Nat) :
+    ((leftAt acc atSecs).all fun left => decide (reserveBps < left)) = true ↔
+      ∀ left, leftAt acc atSecs = some left → reserveBps < left := by
+  cases leftAt acc atSecs <;> simp
+
+/-- Work may use an account exactly when more than a tenth is left for the coming hour, or
+when another signed-in account has at least a tenth. -/
+theorem leavesReserve_iff (s : PoolState) (acc : AccountEntry) (nowSecs : Nat) :
+    leavesReserve s acc nowSecs = true ↔
+      (∀ left, leftAt acc (nowSecs + reserveEndsSecs) = some left → reserveBps < left) ∨
+      ∃ other ∈ s.accounts, other.id ≠ acc.id ∧ other.ready = true ∧
+        ∃ left, leftAt other nowSecs = some left ∧ reserveBps ≤ left := by
+  rw [leavesReserve, Bool.or_eq_true, List.any_eq_true, roomPastReserve_iff]
+  constructor
+  · rintro (h | ⟨other, hMem, h⟩)
+    · exact Or.inl h
+    · simp only [Bool.and_eq_true, holdsReserve_iff] at h
+      exact Or.inr ⟨other, hMem, by simpa using h.1, h.2⟩
+  · rintro (h | ⟨other, hMem, hNe, hHolds⟩)
+    · exact Or.inl h
+    · refine Or.inr ⟨other, hMem, ?_⟩
+      simp only [Bool.and_eq_true, holdsReserve_iff]
+      exact ⟨by simpa using hNe, hHolds⟩
 
 /-- Active frontier session count never exceeds total active session count for any account. -/
 theorem activeFrontier_le_activeSessions (s : PoolState) (accountId : String) :
@@ -476,162 +524,237 @@ theorem acquire_preserves_tokensUnique
   rw [hEq] at hLt
   exact Nat.lt_irrefl _ hLt
 
-/-- Acquiring a `Frontier` lease when `activeFrontier s accountId < cap` preserves
-`frontierCap s' accountId cap`. -/
-theorem frontier_cap_preserved
+/-- A lease adds one session to its own account, and one `Frontier` session when it has that
+tier. The counts of every other account stay as they were. -/
+theorem acquire_counts
     (s : PoolState) (sessionId hostId accountId : String)
-    (nowSecs ttlSecs cap : Nat)
-    (provider : ProviderKind := .Claude)
-    (hBelowCap : activeFrontier s accountId < cap) :
-    let res := acquire s sessionId hostId accountId ModelTier.Frontier nowSecs ttlSecs provider
-    frontierCap res.1 accountId cap := by
-  simp only [frontierCap, activeFrontier, acquire, List.filter_cons, beq_self_eq_true,
-    Bool.and_self]
-  exact hBelowCap
+    (tier : ModelTier) (nowSecs ttlSecs : Nat) (provider : ProviderKind) (id : String) :
+    activeSessions (acquire s sessionId hostId accountId tier nowSecs ttlSecs provider).1 id =
+      activeSessions s id + (if accountId = id then 1 else 0) ∧
+    activeFrontier (acquire s sessionId hostId accountId tier nowSecs ttlSecs provider).1 id =
+      activeFrontier s id + (if accountId = id ∧ tier = .Frontier then 1 else 0) := by
+  simp only [activeSessions, activeFrontier, acquire, List.filter_cons]
+  by_cases hId : accountId = id <;> by_cases hTier : tier = .Frontier <;> simp [hId, hTier]
 
-private theorem acquire_frontier_cap_any_account
-    (s : PoolState) (sessionId hostId targetId checkId : String)
-    (tier : ModelTier) (nowSecs ttlSecs cap : Nat) (provider : ProviderKind)
-    (hPrior : frontierCap s checkId cap)
-    (hAllowed : tier = .Frontier → activeFrontier s targetId < cap) :
-    frontierCap
-      (acquire s sessionId hostId targetId tier nowSecs ttlSecs provider).1
-      checkId cap := by
-  unfold frontierCap activeFrontier at hPrior ⊢
-  unfold acquire
-  simp only [List.filter_cons]
-  by_cases hId : (targetId == checkId) = true
-  · have hEqId : targetId = checkId := eq_of_beq hId
-    subst hEqId
-    by_cases hTier : (tier == ModelTier.Frontier) = true
-    · have hEqTier : tier = .Frontier := eq_of_beq hTier
-      have hLt : activeFrontier s targetId < cap := hAllowed hEqTier
-      simp only [hId, hTier, Bool.and_self, ↓reduceIte, List.length_cons]
-      exact hLt
-    · simp only [hId, hTier, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
-      exact hPrior
-  · simp only [hId, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-    exact hPrior
+private theorem firstInOrder_none {nowSecs : Nat} {ls : List AccountEntry}
+    (h : firstInOrder nowSecs ls = none) : ls = [] := by
+  cases ls with
+  | nil => rfl
+  | cons a rest =>
+    cases hRest : firstInOrder nowSecs rest with
+    | none =>
+      simp only [firstInOrder, hRest] at h
+      cases h
+    | some b =>
+      simp only [firstInOrder, hRest] at h
+      split at h <;> cases h
 
-private theorem canUseFrontier_implies_lt
-    (s : PoolState) (acc : AccountEntry) (policy : RoutingPolicy)
-    (h : canUseFrontier s acc policy = true) :
-    activeFrontier s acc.id < policy.frontierSessionsPerAccount := by
-  unfold canUseFrontier at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  exact h.1
+private theorem firstInOrder_mem {nowSecs : Nat} {ls : List AccountEntry} {acc : AccountEntry}
+    (h : firstInOrder nowSecs ls = some acc) : acc ∈ ls := by
+  induction ls generalizing acc with
+  | nil => simp [firstInOrder] at h
+  | cons a rest ih =>
+    cases hRest : firstInOrder nowSecs rest with
+    | none =>
+      simp only [firstInOrder, hRest, Option.some.injEq] at h
+      exact List.mem_cons.mpr (Or.inl h.symm)
+    | some b =>
+      simp only [firstInOrder, hRest] at h
+      split at h
+      · exact List.mem_cons.mpr (Or.inl (Option.some.inj h).symm)
+      · rw [← Option.some.inj h]
+        exact List.mem_cons.mpr (Or.inr (ih hRest))
 
-private theorem selectCrossProviderTier_frontier_guarded
-    (s : PoolState) (acc : AccountEntry) (requestedTier : ModelTier)
-    (effPolicy : RoutingPolicy)
-    (hCross : selectCrossProviderTier s acc requestedTier effPolicy = .Frontier) :
-    activeFrontier s acc.id < effPolicy.frontierSessionsPerAccount := by
-  unfold selectCrossProviderTier at hCross
-  by_cases hC1 : (requestedTier == .Frontier && canUseFrontier s acc effPolicy) = true
-  · simp only [Bool.and_eq_true] at hC1
-    exact canUseFrontier_implies_lt s acc effPolicy hC1.2
-  · simp only [hC1, Bool.false_eq_true, ↓reduceIte] at hCross
-    by_cases hAgy : (acc.provider == .Antigravity) = true
-    · simp only [hAgy, ↓reduceIte] at hCross; cases hCross
-    · simp only [hAgy, Bool.false_eq_true, ↓reduceIte] at hCross; cases hCross
+private theorem firstInOrder_least {nowSecs : Nat} {ls : List AccountEntry} {acc : AccountEntry}
+    (h : firstInOrder nowSecs ls = some acc) :
+    ∀ other ∈ ls, rankLe (accountRankKey acc nowSecs) (accountRankKey other nowSecs) := by
+  induction ls generalizing acc with
+  | nil => simp [firstInOrder] at h
+  | cons a rest ih =>
+    intro other hOther
+    have hCases := List.mem_cons.mp hOther
+    cases hRest : firstInOrder nowSecs rest with
+    | none =>
+      simp only [firstInOrder, hRest, Option.some.injEq] at h
+      rw [firstInOrder_none hRest] at hCases
+      rcases hCases with hIs | hIn
+      · rw [← h, hIs]
+        exact rankLe_refl _
+      · cases hIn
+    | some b =>
+      by_cases hLe : rankLeBool (accountRankKey a nowSecs) (accountRankKey b nowSecs) = true
+      · simp only [firstInOrder, hRest, hLe, ↓reduceIte, Option.some.injEq] at h
+        rw [← h]
+        rcases hCases with hIs | hIn
+        · rw [hIs]
+          exact rankLe_refl _
+        · exact rankLe_trans ((rankLeBool_iff _ _).mp hLe) (ih hRest other hIn)
+      · simp only [firstInOrder, hRest, hLe, Bool.false_eq_true, ↓reduceIte,
+          Option.some.injEq] at h
+        rw [← h]
+        rcases hCases with hIs | hIn
+        · rw [hIs]
+          rcases rankLe_total (accountRankKey a nowSecs) (accountRankKey b nowSecs) with hAb | hBa
+          · exact absurd ((rankLeBool_iff _ _).mpr hAb) hLe
+          · exact hBa
+        · exact ih hRest other hIn
 
-private theorem selectCandidate_frontier_guarded
-    (s : PoolState) (ranked : List AccountEntry) (req : AcquireRequest)
-    (effPolicy : RoutingPolicy) (nowSecs : Nat)
-    (acc : AccountEntry) (tier : ModelTier)
-    (hSel : selectCandidate s ranked req effPolicy nowSecs = some (acc, tier))
-    (hFr : tier = .Frontier) :
-    activeFrontier s acc.id < effPolicy.frontierSessionsPerAccount := by
-  unfold selectCandidate at hSel
-  cases hP1 : ranked.find? (fun a =>
-      a.provider == req.provider &&
-      isAccountEligible a req.hostId req.excludeAccounts req.hasQueuedImages nowSecs &&
-      (req.tier != .Frontier || canUseFrontier s a effPolicy)) with
-  | some a1 =>
-    rw [hP1] at hSel
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSel
-    rcases hSel with ⟨hAcc, hReqTier⟩
-    have hPred := (List.find?_eq_some_iff_append.mp hP1).1
-    simp only [Bool.and_eq_true, Bool.or_eq_true] at hPred
-    rcases hPred.2 with hNotFr | hCan
-    · rw [hReqTier, hFr] at hNotFr
-      simp at hNotFr
-    · rw [← hAcc]
-      exact canUseFrontier_implies_lt s a1 effPolicy hCan
+private theorem mem_candidates {s : PoolState} {req : AcquireRequest} {reserve own : Bool}
+    {nowSecs : Nat} {acc : AccountEntry} :
+    acc ∈ candidates s req reserve nowSecs own ↔
+      acc ∈ s.accounts ∧ (acc.provider == req.provider) = own ∧
+        mayServe s req reserve nowSecs acc = true := by
+  simp only [candidates, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
+
+private theorem no_own_candidate {s : PoolState} {req : AcquireRequest} {reserve : Bool}
+    {nowSecs : Nat} (h : firstInOrder nowSecs (candidates s req reserve nowSecs true) = none) :
+    ∀ own ∈ s.accounts, own.provider = req.provider →
+      mayServe s req reserve nowSecs own = false := by
+  intro own hMem hProvider
+  cases hServes : mayServe s req reserve nowSecs own with
+  | false => rfl
+  | true =>
+    have hIn : own ∈ candidates s req reserve nowSecs true :=
+      mem_candidates.mpr ⟨hMem, beq_iff_eq.mpr hProvider, hServes⟩
+    rw [firstInOrder_none h] at hIn
+    cases hIn
+
+private theorem selectCandidate_spec {s : PoolState} {req : AcquireRequest}
+    {policy : RoutingPolicy} {reserve : Bool} {nowSecs : Nat} {acc : AccountEntry}
+    (h : selectCandidate s req policy reserve nowSecs = some acc) :
+    acc ∈ s.accounts ∧ mayServe s req reserve nowSecs acc = true ∧
+    (acc.provider = req.provider ∨
+      (policy.allowCrossProvider = true ∧ req.allowCrossProvider = true ∧
+        ∀ own ∈ s.accounts, own.provider = req.provider →
+          mayServe s req reserve nowSecs own = false)) ∧
+    ∀ other ∈ s.accounts, mayServe s req reserve nowSecs other = true →
+      (other.provider = req.provider ↔ acc.provider = req.provider) →
+      rankLe (accountRankKey acc nowSecs) (accountRankKey other nowSecs) := by
+  unfold selectCandidate at h
+  cases hOwn : firstInOrder nowSecs (candidates s req reserve nowSecs true) with
+  | some first =>
+    simp only [hOwn, Option.some.injEq] at h
+    rw [h] at hOwn
+    have hAcc := mem_candidates.mp (firstInOrder_mem hOwn)
+    have hSame : acc.provider = req.provider := beq_iff_eq.mp hAcc.2.1
+    refine ⟨hAcc.1, hAcc.2.2, Or.inl hSame, ?_⟩
+    intro other hMem hServes hKind
+    exact firstInOrder_least hOwn other
+      (mem_candidates.mpr ⟨hMem, beq_iff_eq.mpr (hKind.mpr hSame), hServes⟩)
   | none =>
-    rw [hP1] at hSel
-    simp only at hSel
-    by_cases hCond2 : (effPolicy.allowModelFallback && req.tier == .Frontier) = true
-    · simp only [hCond2, ↓reduceIte] at hSel
-      cases hFind2 : ranked.find? (fun a =>
-          a.provider == req.provider &&
-          isAccountEligible a req.hostId req.excludeAccounts req.hasQueuedImages nowSecs) with
-      | some a2 =>
-        rw [hFind2] at hSel
-        simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hSel
-        rcases hSel with ⟨_, hStd⟩
-        rw [hFr] at hStd
-        cases hStd
-      | none =>
-        rw [hFind2] at hSel
-        simp only [Option.map_none] at hSel
-        by_cases hCond3 : effPolicy.allowCrossProvider = true
-        · simp only [hCond3, ↓reduceIte, Option.map_eq_some_iff] at hSel
-          rcases hSel with ⟨a3, _, hPair⟩
-          rcases Prod.mk.inj hPair with ⟨hAcc, hCross⟩
-          rw [← hAcc]
-          rw [hFr] at hCross
-          exact selectCrossProviderTier_frontier_guarded s a3 req.tier effPolicy hCross
-        · simp only [hCond3, Bool.false_eq_true, ↓reduceIte] at hSel
-          cases hSel
-    · simp only [hCond2, Bool.false_eq_true, ↓reduceIte] at hSel
-      by_cases hCond3 : effPolicy.allowCrossProvider = true
-      · simp only [hCond3, ↓reduceIte, Option.map_eq_some_iff] at hSel
-        rcases hSel with ⟨a3, _, hPair⟩
-        rcases Prod.mk.inj hPair with ⟨hAcc, hCross⟩
-        rw [← hAcc]
-        rw [hFr] at hCross
-        exact selectCrossProviderTier_frontier_guarded s a3 req.tier effPolicy hCross
-      · simp only [hCond3, Bool.false_eq_true, ↓reduceIte] at hSel
-        cases hSel
+    simp only [hOwn] at h
+    by_cases hCross : (policy.allowCrossProvider && req.allowCrossProvider) = true
+    · simp only [hCross, ↓reduceIte] at h
+      have hAcc := mem_candidates.mp (firstInOrder_mem h)
+      have hOther : acc.provider ≠ req.provider := by simpa using hAcc.2.1
+      rw [Bool.and_eq_true] at hCross
+      refine ⟨hAcc.1, hAcc.2.2, Or.inr ⟨hCross.1, hCross.2, no_own_candidate hOwn⟩, ?_⟩
+      intro other hMem hServes hKind
+      have hNe : other.provider ≠ req.provider := fun hSame => hOther (hKind.mp hSame)
+      exact firstInOrder_least h other
+        (mem_candidates.mpr ⟨hMem, by simpa using hNe, hServes⟩)
+    · simp only [hCross, Bool.false_eq_true, ↓reduceIte] at h
+      cases h
 
-/-- End-to-end invariant theorem for `acquirePool`: across all three routing passes
-(same-provider direct, same-provider `Frontier -> Standard` fallback, and cross-provider
-fallback), `acquirePool` preserves monotonic fencing tokens, token uniqueness, and
-every account's frontier session cap. -/
+private theorem acquirePool_none {s : PoolState} {req : AcquireRequest} {policy : RoutingPolicy}
+    {reserve : Bool} {nowSecs : Nat} (h : selectCandidate s req policy reserve nowSecs = none) :
+    acquirePool s req nowSecs policy reserve = (s, none) := by
+  simp only [acquirePool, h]
+
+private theorem acquirePool_some {s : PoolState} {req : AcquireRequest} {policy : RoutingPolicy}
+    {reserve : Bool} {nowSecs : Nat} {acc : AccountEntry}
+    (h : selectCandidate s req policy reserve nowSecs = some acc) :
+    acquirePool s req nowSecs policy reserve =
+      ((acquire s req.sessionId req.hostId acc.id req.tier nowSecs req.ttlSecs acc.provider).1,
+        some (acquire s req.sessionId req.hostId acc.id req.tier nowSecs req.ttlSecs
+          acc.provider).2) := by
+  simp only [acquirePool, h]
+
+/-- Whatever a session asks for, `acquirePool` adds at most the one lease it returns, leaves
+the accounts and every other lease alone, and keeps the fencing tokens unique and below the
+next one. -/
 theorem acquirePool_preserves_invariants
     (s : PoolState) (req : AcquireRequest) (nowSecs : Nat) (policy : RoutingPolicy)
-    (hBelow : allTokensBelowNext s)
-    (hUniq : tokensUnique s)
-    (hCaps : ∀ id, frontierCap s id policy.frontierSessionsPerAccount) :
-    let res := acquirePool s req nowSecs policy
-    allTokensBelowNext res.1 ∧
-    tokensUnique res.1 ∧
-    (∀ id, frontierCap res.1 id policy.frontierSessionsPerAccount) := by
-  dsimp only [acquirePool]
-  cases hSel : selectCandidate s (rankAccounts s nowSecs) req
-      { allowModelFallback := policy.allowModelFallback && req.allowModelFallback
-        allowCrossProvider := policy.allowCrossProvider && req.allowCrossProvider
-        frontierSessionsPerAccount := policy.frontierSessionsPerAccount } nowSecs with
+    (reserve : Bool) (hBelow : allTokensBelowNext s) (hUniq : tokensUnique s) :
+    allTokensBelowNext (acquirePool s req nowSecs policy reserve).1 ∧
+    tokensUnique (acquirePool s req nowSecs policy reserve).1 ∧
+    (acquirePool s req nowSecs policy reserve).1.accounts = s.accounts ∧
+    (acquirePool s req nowSecs policy reserve).1.leases =
+      (acquirePool s req nowSecs policy reserve).2.toList ++ s.leases := by
+  cases hSel : selectCandidate s req policy reserve nowSecs with
   | none =>
-    exact ⟨hBelow, hUniq, hCaps⟩
-  | some pair =>
-    rcases pair with ⟨acc, tier⟩
-    dsimp only
-    refine ⟨?_, ?_, ?_⟩
-    · exact (acquire_preserves_fencing_monotonic s req.sessionId req.hostId acc.id
-        tier nowSecs req.ttlSecs acc.provider hBelow).2.2
-    · exact acquire_preserves_tokensUnique s req.sessionId req.hostId acc.id
-        tier nowSecs req.ttlSecs acc.provider hBelow hUniq
-    · intro checkId
-      apply acquire_frontier_cap_any_account s req.sessionId req.hostId acc.id checkId
-        tier nowSecs req.ttlSecs policy.frontierSessionsPerAccount acc.provider (hCaps checkId)
-      intro hFr
-      exact selectCandidate_frontier_guarded s (rankAccounts s nowSecs) req
-        { allowModelFallback := policy.allowModelFallback && req.allowModelFallback
-          allowCrossProvider := policy.allowCrossProvider && req.allowCrossProvider
-          frontierSessionsPerAccount := policy.frontierSessionsPerAccount }
-        nowSecs acc tier hSel hFr
+    rw [acquirePool_none hSel]
+    exact ⟨hBelow, hUniq, rfl, rfl⟩
+  | some acc =>
+    rw [acquirePool_some hSel]
+    exact ⟨(acquire_preserves_fencing_monotonic s req.sessionId req.hostId acc.id
+        req.tier nowSecs req.ttlSecs acc.provider hBelow).2.2,
+      acquire_preserves_tokensUnique s req.sessionId req.hostId acc.id
+        req.tier nowSecs req.ttlSecs acc.provider hBelow hUniq, rfl, rfl⟩
+
+/-- A session gets the tier it asked for, on a login that can take it, before every other
+login of the same kind that could. The login belongs to another provider only when the
+request and the policy allow that and no login of the session's own provider can take it. -/
+theorem acquirePool_spec
+    (s : PoolState) (req : AcquireRequest) (nowSecs : Nat) (policy : RoutingPolicy)
+    (reserve : Bool) (l : Lease)
+    (h : (acquirePool s req nowSecs policy reserve).2 = some l) :
+    l.tier = req.tier ∧
+    ∃ acc ∈ s.accounts, acc.id = l.accountId ∧ acc.provider = l.provider ∧
+      mayServe s req reserve nowSecs acc = true ∧
+      (acc.provider = req.provider ∨
+        (policy.allowCrossProvider = true ∧ req.allowCrossProvider = true ∧
+          ∀ own ∈ s.accounts, own.provider = req.provider →
+            mayServe s req reserve nowSecs own = false)) ∧
+      ∀ other ∈ s.accounts, mayServe s req reserve nowSecs other = true →
+        (other.provider = req.provider ↔ acc.provider = req.provider) →
+        rankLe (accountRankKey acc nowSecs) (accountRankKey other nowSecs) := by
+  cases hSel : selectCandidate s req policy reserve nowSecs with
+  | none =>
+    rw [acquirePool_none hSel] at h
+    simp at h
+  | some acc =>
+    rw [acquirePool_some hSel] at h
+    rcases selectCandidate_spec hSel with ⟨hMem, hServes, hProvider, hFirst⟩
+    rw [← Option.some.inj h]
+    exact ⟨rfl, acc, hMem, rfl, rfl, hServes, hProvider, hFirst⟩
+
+/-- A session waits only when no login of its own provider can take it, and those of other
+providers can't either or aren't allowed. Asking changes nothing then. -/
+theorem acquirePool_waits
+    (s : PoolState) (req : AcquireRequest) (nowSecs : Nat) (policy : RoutingPolicy)
+    (reserve : Bool) (h : (acquirePool s req nowSecs policy reserve).2 = none) :
+    (acquirePool s req nowSecs policy reserve).1 = s ∧
+    ∀ acc ∈ s.accounts, mayServe s req reserve nowSecs acc = true →
+      acc.provider ≠ req.provider ∧
+      (policy.allowCrossProvider && req.allowCrossProvider) = false := by
+  cases hSel : selectCandidate s req policy reserve nowSecs with
+  | some acc =>
+    rw [acquirePool_some hSel] at h
+    simp at h
+  | none =>
+    rw [acquirePool_none hSel]
+    refine ⟨rfl, ?_⟩
+    intro acc hMem hServes
+    unfold selectCandidate at hSel
+    cases hOwn : firstInOrder nowSecs (candidates s req reserve nowSecs true) with
+    | some first =>
+      simp only [hOwn] at hSel
+      cases hSel
+    | none =>
+      have hNe : acc.provider ≠ req.provider := by
+        intro hSame
+        rw [no_own_candidate hOwn acc hMem hSame] at hServes
+        cases hServes
+      refine ⟨hNe, ?_⟩
+      cases hCross : policy.allowCrossProvider && req.allowCrossProvider with
+      | false => rfl
+      | true =>
+        simp only [hOwn, hCross, ↓reduceIte] at hSel
+        have hIn : acc ∈ candidates s req reserve nowSecs false :=
+          mem_candidates.mpr ⟨hMem, by simpa using hNe, hServes⟩
+        rw [firstInOrder_none hSel] at hIn
+        cases hIn
 
 /-- `renew` preserves `allTokensBelowNext` (tokens themselves never change on renewal). -/
 theorem renew_preserves_fencing_monotonic
@@ -682,40 +805,42 @@ theorem renew_preserves_tokensUnique
     · simp only [hLive, Bool.false_eq_true, ↓reduceIte]
       exact hUniq
 
-private theorem renew_filter_frontier_len (ls : List Lease) (token newExp : Nat)
-    (accountId : String) :
+private theorem renew_filter_len (ls : List Lease) (token newExp : Nat) (p : Lease → Bool)
+    (hp : ∀ l : Lease, p { l with expiresAtSecs := newExp } = p l) :
     ((ls.map fun cur =>
-        if cur.token == token then { cur with expiresAtSecs := newExp } else cur).filter
-      fun l => l.accountId == accountId && l.tier == ModelTier.Frontier).length =
-    (ls.filter fun l => l.accountId == accountId && l.tier == ModelTier.Frontier).length := by
+        if cur.token == token then { cur with expiresAtSecs := newExp } else cur).filter p).length =
+    (ls.filter p).length := by
   induction ls with
   | nil => rfl
   | cons hd tl ih =>
+    have hSame := hp hd
     simp only [List.map_cons]
     by_cases hTok : (hd.token == token) = true
-    · simp only [hTok, ↓reduceIte, List.filter_cons]
-      by_cases hPred : (hd.accountId == accountId && hd.tier == ModelTier.Frontier) = true <;>
+    · simp only [hTok, ↓reduceIte, List.filter_cons, hSame]
+      by_cases hPred : p hd = true <;>
         simp only [hPred, ↓reduceIte, Bool.false_eq_true, List.length_cons, ih]
     · simp only [hTok, Bool.false_eq_true, ↓reduceIte, List.filter_cons]
-      by_cases hPred : (hd.accountId == accountId && hd.tier == ModelTier.Frontier) = true <;>
+      by_cases hPred : p hd = true <;>
         simp only [hPred, ↓reduceIte, Bool.false_eq_true, List.length_cons, ih]
 
-/-- `renew` leaves `activeFrontier` unchanged and therefore preserves `frontierCap`. -/
-theorem renew_preserves_frontier_cap
-    (s : PoolState) (accountId : String) (token nowSecs ttlSecs cap : Nat)
-    (hCap : frontierCap s accountId cap) :
-    frontierCap (renew s token nowSecs ttlSecs).1 accountId cap := by
+/-- `renew` leaves both counts of every account unchanged. -/
+theorem renew_preserves_counts
+    (s : PoolState) (accountId : String) (token nowSecs ttlSecs : Nat) :
+    activeSessions (renew s token nowSecs ttlSecs).1 accountId = activeSessions s accountId ∧
+    activeFrontier (renew s token nowSecs ttlSecs).1 accountId = activeFrontier s accountId := by
   unfold renew
   cases hFind : s.leases.find? (fun l => l.token == token) with
-  | none => exact hCap
+  | none => exact ⟨rfl, rfl⟩
   | some l =>
     dsimp only
     by_cases hLive : decide (nowSecs < l.expiresAtSecs) = true
-    · simp only [hLive, ↓reduceIte, frontierCap, activeFrontier]
-      rw [renew_filter_frontier_len]
-      exact hCap
-    · simp only [hLive, Bool.false_eq_true, ↓reduceIte]
-      exact hCap
+    · rw [ite_eq_left hLive]
+      exact ⟨renew_filter_len s.leases token (leaseDeadline nowSecs ttlSecs)
+          (fun l => l.accountId == accountId) (fun _ => rfl),
+        renew_filter_len s.leases token (leaseDeadline nowSecs ttlSecs)
+          (fun l => l.accountId == accountId && l.tier == ModelTier.Frontier) (fun _ => rfl)⟩
+    · rw [ite_eq_right hLive]
+      exact ⟨rfl, rfl⟩
 
 /-- Renewing an expired lease (`expiresAtSecs ≤ nowSecs`) fails without mutating `PoolState`. -/
 theorem renew_rejects_expired
@@ -757,13 +882,12 @@ theorem release_preserves_tokensUnique
     tokensUnique (release s token) :=
   map_nodup_filter _ hUniq
 
-/-- `release` never increases active frontier count, preserving `frontierCap`. -/
-theorem release_preserves_frontier_cap
-    (s : PoolState) (accountId : String) (token cap : Nat)
-    (hCap : frontierCap s accountId cap) :
-    frontierCap (release s token) accountId cap := by
-  simp only [frontierCap, activeFrontier, release] at hCap ⊢
-  exact Nat.le_trans (filter_filter_le s.leases _ _) hCap
+/-- `release` never raises an account's counts. -/
+theorem release_never_adds (s : PoolState) (accountId : String) (token : Nat) :
+    activeSessions (release s token) accountId ≤ activeSessions s accountId ∧
+    activeFrontier (release s token) accountId ≤ activeFrontier s accountId := by
+  simp only [activeSessions, activeFrontier, release]
+  exact ⟨filter_filter_le s.leases _ _, filter_filter_le s.leases _ _⟩
 
 /-- `expire` preserves monotonic fencing tokens (`allTokensBelowNext`). -/
 theorem expire_preserves_fencing_monotonic
@@ -778,12 +902,11 @@ theorem expire_preserves_tokensUnique
     tokensUnique (expire s nowSecs) :=
   map_nodup_filter _ hUniq
 
-/-- `expire` never increases the active frontier count, preserving `frontierCap`. -/
-theorem expire_preserves_frontier_cap
-    (s : PoolState) (accountId : String) (nowSecs cap : Nat)
-    (hCap : frontierCap s accountId cap) :
-    frontierCap (expire s nowSecs) accountId cap := by
-  simp only [frontierCap, activeFrontier, expire] at hCap ⊢
-  exact Nat.le_trans (filter_filter_le s.leases _ _) hCap
+/-- `expire` never raises an account's counts. -/
+theorem expire_never_adds (s : PoolState) (accountId : String) (nowSecs : Nat) :
+    activeSessions (expire s nowSecs) accountId ≤ activeSessions s accountId ∧
+    activeFrontier (expire s nowSecs) accountId ≤ activeFrontier s accountId := by
+  simp only [activeSessions, activeFrontier, expire]
+  exact ⟨filter_filter_le s.leases _ _, filter_filter_le s.leases _ _⟩
 
 end VaporProofs

@@ -1,0 +1,1226 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::http::Peer;
+use axum::{Extension, extract::ConnectInfo};
+use serde_json::{Value, json};
+use vapor_core::RoutingPolicy;
+use vapor_proto::home::Effort;
+use vapor_proto::{
+    AccountId, AttentionKind, HandoffReceipt, PoolEvent, ProviderKind, SessionActivity, SessionId,
+    SwapEpoch, TaskAttention, missions,
+};
+use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
+
+/// A session that works in a terminal outside Rex.
+pub(crate) fn task(id: &str) -> TaskRecord {
+    TaskRecord {
+        id: id.into(),
+        prompt: "Fix the upload test".into(),
+        title: id.into(),
+        provider: ProviderKind::Claude,
+        cwd: "/work/api".into(),
+        project: "api".into(),
+        rex_session: String::new(),
+        rex_window: None,
+        rex_block: None,
+        account_id: None,
+        session_id: None,
+        pid: None,
+        state: TaskState::Working,
+        headline: String::new(),
+        created_at_secs: 10,
+        updated_at_secs: 20,
+        host_id: None,
+        tier: None,
+        model: None,
+        attention: None,
+        origin: Default::default(),
+        facets: Default::default(),
+    }
+}
+
+pub(crate) fn shown(id: &str) -> Session {
+    session(&task(id), &Panes::of(None))
+}
+
+fn daemon() -> DaemonState {
+    DaemonState::new(RoutingPolicy::default(), None, None)
+}
+
+fn put(state: &DaemonState, task: &TaskRecord) {
+    state.hold_tasks().upsert(task.clone());
+}
+
+// ---- Places and states ----
+
+fn layout() -> Layout {
+    let group = |id: &str| Group {
+        id: id.into(),
+        name: id.to_uppercase(),
+        ours: false,
+    };
+    let pane = |block: &str, group: &str, tab: &str| Pane {
+        block: block.into(),
+        group: group.into(),
+        tab: tab.into(),
+        order: 0,
+        named: None,
+    };
+    Layout {
+        groups: ["web", "api", "notes"].map(group).into(),
+        panes: vec![pane("b1", "api", "t1"), pane("b3", "web", "t2")],
+    }
+}
+
+fn in_block(id: &str, block: &str) -> TaskRecord {
+    let mut task = task(id);
+    task.rex_block = Some(block.into());
+    task
+}
+
+#[test]
+fn a_session_stands_where_rex_shows_its_pane() {
+    let layout = layout();
+    let tab = |group: &str, tab: &str, order| Place::Rex {
+        group: group.into(),
+        tab: tab.into(),
+        order,
+    };
+    for (layout, block, place) in [
+        (Some(&layout), Some("b1"), tab("api", "t1", 0)),
+        // Another Rex server shows it, or it runs in a terminal without Rex.
+        (Some(&layout), Some("b9"), Place::Elsewhere),
+        (Some(&layout), None, Place::Elsewhere),
+        (None, None, Place::Elsewhere),
+        // Rex hasn't reported anything so far.
+        (None, Some("b1"), tab(SOMEWHERE, "b1", u32::MAX)),
+    ] {
+        let mut task = task("a");
+        task.rex_block = block.map(Into::into);
+        assert_eq!(Panes::of(layout).place(&task), place, "{block:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_shows_its_login_and_the_branch_in_its_folder() {
+    let (state, folder) = (daemon(), tempfile::tempdir().unwrap());
+    let head = folder.path().join(".git/HEAD");
+    std::fs::create_dir(folder.path().join(".git")).unwrap();
+    // Reading a pipe waits until somebody writes, as a drive does that is slow to answer.
+    let pipe = std::process::Command::new("mkfifo").arg(&head).status();
+    assert!(pipe.unwrap().success());
+    let mut task = task("a");
+    task.cwd = folder.path().to_str().unwrap().into();
+    task.account_id = Some(AccountId("claude:work".into()));
+    put(&state, &task);
+    let mut changes = state.home_signal().subscribe();
+    let shown = || open(&state, None).1.remove(0);
+    for _ in 0..3 {
+        let session = shown();
+        assert_eq!(session.login.as_deref(), Some("claude:work"));
+        assert_eq!(session.branch, None);
+    }
+    std::fs::write(&head, "ref: refs/heads/fix-upload\n").unwrap();
+    changes.changed().await.unwrap();
+    assert_eq!(shown().branch.as_deref(), Some("fix-upload"));
+
+    // The session switches, and then reports something.
+    std::fs::remove_file(&head).unwrap();
+    std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    assert_eq!(shown().branch.as_deref(), Some("fix-upload"));
+    assert!(!changes.has_changed().unwrap());
+    note(&state, &task);
+    assert_eq!(shown().branch.as_deref(), Some("fix-upload"));
+    changes.changed().await.unwrap();
+    assert_eq!(shown().branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn only_groups_with_a_session_are_listed_in_rexs_order() {
+    let state = daemon();
+    put(&state, &in_block("a", "b1"));
+    put(&state, &in_block("b", "b3"));
+    let names = |layout: Option<&Layout>| -> Vec<_> {
+        let (groups, ..) = open(&state, layout);
+        groups.into_iter().map(|group| group.name).collect()
+    };
+    assert_eq!(names(Some(&layout())), ["WEB", "API"]);
+    assert_eq!(names(None), ["Rex"]);
+}
+
+#[test]
+fn what_a_session_does_decides_where_it_counts() {
+    use {AttentionKind as Asks, SessionState as Is, TaskState as Was};
+    for (was, asks, is) in [
+        (Was::Launching, None, Is::Working),
+        (Was::Working, None, Is::Working),
+        (Was::Idle, None, Is::Done),
+        (Was::Waiting, None, Is::NeedsYou),
+        (Was::Working, Some(Asks::Permission), Is::NeedsYou),
+        (Was::Idle, Some(Asks::Question), Is::NeedsYou),
+        (Was::Working, Some(Asks::Limit), WAITS),
+        (Was::Exited, Some(Asks::Permission), Is::Closed),
+        (Was::Failed, None, Is::Closed),
+    ] {
+        let mut task = task("a");
+        task.state = was;
+        task.attention = asks.map(|kind| TaskAttention {
+            kind,
+            message: String::new(),
+            since_secs: 1,
+        });
+        assert_eq!(state_of(&task), is, "{was:?}, {asks:?}");
+    }
+    let mut kept = task("a");
+    kept.attention = Some(TaskAttention {
+        kind: Asks::Limit,
+        message: format!("Usage limit reached. {}", vapor_proto::KEPT_BY_TEXT),
+        since_secs: 1,
+    });
+    assert_eq!(state_of(&kept), Is::NeedsYou);
+    // Rex can bring a closed pane back for a minute, and its program runs on until then.
+    let mut closed = task("a");
+    closed.facets.insert("vapor.ended".into(), json!("closed"));
+    assert_eq!(state_of(&closed), Is::Closed);
+    let state = daemon();
+    put(&state, &closed);
+    assert!(open(&state, None).1.is_empty());
+}
+
+#[test]
+fn a_session_says_only_what_its_mark_does_not() {
+    let state = daemon();
+    let mut task = task("a");
+    let switches = "Switching harness: Codex usage limit reached";
+    for (headline, says) in [
+        ("Working", ""),
+        ("Reading files", ""),
+        ("Compacting the conversation", ""),
+        ("Ready", ""),
+        ("Running on claude:one", ""),
+        (switches, "Looking for a login with room"),
+        ("Allow Bash: cargo test", "Allow Bash: cargo test"),
+        ("", ""),
+    ] {
+        task.headline = headline.into();
+        put(&state, &task);
+        assert_eq!(open(&state, None).1[0].summary, says);
+    }
+}
+
+/// A wrapper can be newer than its daemon.
+#[test]
+fn a_status_that_the_daemon_does_not_know_is_work() {
+    let state = daemon();
+    let mut task = task("a");
+    task.session_id = Some(SessionId("wrapper".into()));
+    task.state = TaskState::Idle;
+    put(&state, &task);
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("wrapper".into()),
+        activity: SessionActivity::Working,
+        attention: None,
+        detail: Some("Sleeping".into()),
+    });
+    let session = &open(&state, None).1[0];
+    assert_eq!(session.state, SessionState::Working);
+    assert_eq!(session.summary, "Sleeping");
+}
+
+#[test]
+fn a_session_in_the_queue_waits_for_the_person() {
+    use {NeedKind as Asks, SessionState as Is};
+    let after = |kind, was| {
+        let need = |session: &str, since| Need {
+            id: session.into(),
+            kind,
+            from: String::new(),
+            client: None,
+            session: Some(session.into()),
+            mission: None,
+            text: String::new(),
+            detail: None,
+            held: None,
+            care: false,
+            unchecked: false,
+            failed: false,
+            reply: vapor_proto::home::Reply::Text,
+            since,
+            until: None,
+            seen: String::new(),
+        };
+        let mut sessions = [shown("a")];
+        sessions[0].state = was;
+        wait_for_answers(&[need("b", 90), need("a", 50), need("a", 5)], &mut sessions);
+        (sessions[0].state, sessions[0].updated)
+    };
+    // It ran `vapor ask`, and its own record only says that it works since 20.
+    assert_eq!(after(Asks::Question, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::SignIn, Is::Working), (Is::NeedsYou, 50));
+    // Finished work can wait.
+    assert_eq!(after(Asks::Review, Is::Done), (Is::Done, 20));
+    assert_eq!(after(Asks::Usage, WAITS), (WAITS, 20));
+}
+
+#[test]
+fn the_time_moves_only_when_the_state_does() {
+    let state = daemon();
+    let report = |doing: TaskState, at: Secs| {
+        let mut task = task("a");
+        (task.state, task.updated_at_secs) = (doing, at);
+        put(&state, &task);
+        note(&state, &task);
+        open(&state, None).1[0].updated
+    };
+    assert_eq!(report(TaskState::Working, 100), 100);
+    assert_eq!(report(TaskState::Working, 160), 100);
+    assert_eq!(report(TaskState::Idle, 200), 200);
+    assert_eq!(report(TaskState::Idle, 900), 200);
+    assert_eq!(report(TaskState::Working, 950), 950);
+}
+
+/// After a restart of the daemon, so also after every update, each wrapper registers again.
+#[tokio::test]
+async fn a_restart_of_the_daemon_does_not_make_a_resting_session_new() {
+    // What the last daemon wrote down is all that this one knows.
+    let book = Book::new();
+    let (state, pid) = (&book.state, std::process::id());
+    let login = AccountId("claude:one".into());
+    let saved = |id: &str, origin: TaskOrigin, number: u32| {
+        let mut task = task(id);
+        (task.state, task.headline, task.origin) = (TaskState::Idle, "Ready".into(), origin);
+        (task.pid, task.account_id) = (Some(pid), Some(login.clone()));
+        task.host_id = Some(state.host_id().clone());
+        task.session_id = Some(SessionId(id.into()));
+        let facet = json!({"provider": "claude", "id": native(number), "account_id": login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
+        put(state, &task);
+    };
+    saved("one", TaskOrigin::Terminal, 1);
+    saved("two", TaskOrigin::Dispatch, 2);
+    let adopted = vapor_proto::AdoptSessionRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("one".into()),
+        account_id: login.clone(),
+        provider: ProviderKind::Claude,
+        cwd: "/work/api".into(),
+        rex_session: None,
+        rex_block: None,
+        native_session_id: Some(native(1)),
+    };
+    state.adopt_session(adopted).await.unwrap();
+    let attached = vapor_proto::AttachTaskRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("two".into()),
+        account_id: login.clone(),
+        rex_block: None,
+        native_session_id: Some(native(2)),
+    };
+    state.attach_task("two", attached).await.unwrap().unwrap();
+
+    let shown = open(state, None).1.into_iter();
+    let mut shown: Vec<_> = shown.map(|s| (s.id, s.state, s.updated)).collect();
+    shown.sort_by(|a, b| a.0.cmp(&b.0));
+    let rests = |id: &str| (id.to_owned(), SessionState::Done, 20);
+    assert_eq!(shown, [rests("one"), rests("two")]);
+}
+
+/// A lease runs out while the computer sleeps, and the wrapper takes a new one for the same login.
+/// The next update of Vapor starts the daemon again.
+#[tokio::test]
+async fn a_night_does_not_make_a_resting_session_new_at_the_next_restart() {
+    let book = Book::new();
+    let (state, login) = (&book.state, AccountId("claude:one".into()));
+    let account = json!({
+        "id": login, "provider": "claude", "label": "One", "readiness": "ready",
+        "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+        "usage": {"observed_at_secs": DaemonState::now_secs(), "groups": [],
+            "earned_reset_available": false},
+    });
+    let account = serde_json::from_value(account).unwrap();
+    state.upsert_account(account).await.unwrap();
+    let mut rests = task("one");
+    (rests.state, rests.headline) = (TaskState::Idle, "Ready".into());
+    (rests.account_id, rests.pid) = (Some(login.clone()), Some(std::process::id()));
+    rests.host_id = Some(state.host_id().clone());
+    rests.session_id = Some(SessionId("one".into()));
+    put(state, &rests);
+    assert_eq!(open(state, None).1[0].updated, 20);
+
+    let morning = vapor_proto::AcquireLeaseRequest {
+        session_id: SessionId("one".into()),
+        host_id: state.host_id().clone(),
+        provider: ProviderKind::Claude,
+        tier: vapor_proto::ModelTier::Standard,
+        exclude_accounts: Vec::new(),
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 300,
+    };
+    let lease = state.acquire_lease(morning).await.unwrap().unwrap();
+    assert_eq!(lease.account_id, login);
+    // Automatic summaries need proof that this task holds the new lease.
+    assert!(state.get_task("one").unwrap().updated_at_secs >= lease.acquired_at_secs);
+    // This daemon knows since when the session rests.
+    assert_eq!(open(state, None).1[0].updated, 20);
+
+    state.persist_tasks().await.unwrap();
+    let next = state.restarted();
+    next.reload_tasks();
+    let shown = &open(&next, None).1[0];
+    assert_eq!((shown.state, shown.updated), (SessionState::Done, 20));
+    assert!(next.get_task("one").unwrap().updated_at_secs >= lease.acquired_at_secs);
+}
+
+#[tokio::test]
+async fn a_changed_status_line_keeps_the_start_of_the_current_state_on_disk() {
+    use vapor_proto::SessionActivity;
+    let book = Book::new();
+    let state = &book.state;
+    let mut row = task("one");
+    row.session_id = Some(SessionId("one".into()));
+    put(state, &row);
+    let report = |activity, text: &str, at| {
+        let event = PoolEvent::SessionStatus {
+            session_id: SessionId("one".into()),
+            activity,
+            attention: None,
+            detail: Some(text.into()),
+        };
+        state.hold_tasks().apply_pool_event(&event, at).unwrap();
+    };
+    report(SessionActivity::Working, "Checking", 40);
+    report(SessionActivity::Idle, "Checked", 60);
+    report(SessionActivity::Idle, "Ready", 80);
+    report(SessionActivity::Idle, "Ready for work", 100);
+    state.persist_tasks().await.unwrap();
+    let next = state.restarted();
+    next.reload_tasks();
+    assert_eq!(open(&next, None).1[0].updated, 60);
+    assert_eq!(next.get_task("one").unwrap().updated_at_secs, 100);
+}
+
+// [prompt.newest]
+#[test]
+fn a_registration_shows_what_ran_without_changing_the_request() {
+    use vapor_proto::dispatch::Launched;
+    let mut task = task("one");
+    let wanted = Started::new(Family::Opus, Some(Effort::Max));
+    task.facets.insert(Started::FACET.into(), json!(wanted));
+    let mut store = crate::tasks::TaskStore::new();
+    store.upsert(task);
+    let request = vapor_proto::AttachTaskRequest {
+        pid: 1,
+        host_id: None,
+        session_id: SessionId("first".into()),
+        account_id: AccountId("claude:b".into()),
+        rex_block: None,
+        native_session_id: None,
+    };
+    let ran = Launched {
+        client: Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(Effort::High),
+        changed: true,
+    };
+    store
+        .attach_registered("one", &request, None, None, 30, Some(&ran))
+        .unwrap();
+    // The wrapper learns its conversation later. A second launch report must keep it.
+    let mut native = request.clone();
+    native.native_session_id = Some("conversation".into());
+    let attached = store
+        .attach_registered("one", &native, None, None, 31, None)
+        .unwrap();
+    let retried = store
+        .attach_registered("one", &request, None, None, 32, Some(&ran))
+        .unwrap();
+    assert_eq!(
+        retried.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
+        "conversation"
+    );
+    assert_eq!(Started::of(&attached), Some(wanted));
+    let row = session(&attached, &Panes::of(None));
+    assert_eq!(row.effort, Some(Effort::High));
+    assert_eq!(row.login.as_deref(), Some("claude:b"));
+    assert_eq!(row.launch, Some(ran));
+}
+
+// [sessions.options]
+#[test]
+fn a_resumed_session_does_not_show_a_level_the_client_did_not_get() {
+    use vapor_proto::dispatch::Launched;
+    let mut row = task("one");
+    row.facets.insert(
+        Started::FACET.into(),
+        json!({"family":"opus", "effort":"xhigh"}),
+    );
+    row.facets.insert(
+        Launched::FACET.into(),
+        json!(Launched {
+            client: Client::Claude,
+            model: String::new(),
+            effort: None,
+            changed: true,
+        }),
+    );
+    let shown = session(&row, &Panes::of(None));
+    assert_eq!((shown.family, shown.effort), (None, None));
+}
+
+#[test]
+fn a_session_says_that_it_started_with_ultra() {
+    use vapor_proto::dispatch::Launched;
+    let (opus, astra) = (Family::Opus, Family::Astra);
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    let shows = |provider, family, level, got: Option<(Effort, bool)>| {
+        let mut task = task("one");
+        task.provider = provider;
+        let wanted = Started::new(family, Some(level));
+        task.facets.insert(Started::FACET.into(), json!(wanted));
+        if let Some((effort, changed)) = got {
+            let ran = Launched {
+                client: vapor_providers::model_cache::client(provider),
+                model: String::new(),
+                effort: Some(effort),
+                changed,
+            };
+            task.facets.insert(Launched::FACET.into(), json!(ran));
+        }
+        session(&task, &Panes::of(None)).ultra
+    };
+    let (max, ultra) = (Effort::Max, Effort::Ultra);
+    assert!(shows(claude, opus, ultra, None));
+    assert!(shows(claude, opus, ultra, Some((max, false))));
+    assert!(!shows(claude, opus, max, Some((max, false))));
+    // Its login offers less, and the report doesn't say whether that has Ultra.
+    let less = Some((Effort::High, true));
+    assert!(!shows(claude, opus, ultra, less));
+
+    assert!(shows(codex, astra, ultra, None));
+    assert!(shows(codex, astra, ultra, Some((ultra, false))));
+    assert!(!shows(codex, astra, ultra, less));
+    // It carried on in another client since.
+    assert!(!shows(codex, opus, ultra, None));
+}
+
+/// Its choice has every change of the person, whichever client the session began in.
+#[test]
+fn a_session_away_from_home_says_whether_it_runs_with_ultra() {
+    use vapor_proto::dispatch::Launched;
+    let shows = |ultra| {
+        let mut task = task("one");
+        let choice = Started {
+            ultra,
+            ..Started::new(Family::Sol, Some(Effort::Max))
+        };
+        let ran = Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Max),
+            changed: true,
+        };
+        task.facets.insert(Started::FACET.into(), choice.kept_up());
+        task.facets.insert(Launched::FACET.into(), json!(ran));
+        session(&task, &Panes::of(None)).ultra
+    };
+    assert_eq!(
+        [Some(true), Some(false), None].map(shows),
+        [true, false, false]
+    );
+}
+
+#[test]
+fn a_session_names_the_model_it_runs() {
+    let runs = |provider, model: &str, choice: Value| {
+        let mut task = task("a");
+        task.provider = provider;
+        task.model = Some(model.into());
+        task.facets.insert("vapor.choice".into(), choice);
+        let session = session(&task, &Panes::of(None));
+        (session.client, session.family, session.effort)
+    };
+    let choice = |family, effort| serde_json::to_value(Started::new(family, effort)).unwrap();
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    assert_eq!(
+        runs(claude, "claude-opus-5-6", Value::Null),
+        (Client::Claude, Some(Family::Opus), None)
+    );
+    assert_eq!(
+        runs(claude, "", choice(Family::Sonnet, Some(Effort::High))),
+        (Client::Claude, Some(Family::Sonnet), Some(Effort::High))
+    );
+    // The record of an OpenCode session names the client that Vapor wraps it as.
+    assert_eq!(
+        runs(claude, "", choice(Family::DeepSeek, None)),
+        (Client::OpenCode, Some(Family::DeepSeek), None)
+    );
+    // It ran out of usage on Claude and carried on with Codex.
+    assert_eq!(
+        runs(codex, "", choice(Family::Opus, Some(Effort::High))),
+        (Client::Codex, None, None)
+    );
+}
+
+#[test]
+fn a_session_started_by_hand_in_opencode_says_so() {
+    for (model, family) in [
+        ("gemma:2b", Some(Family::Local)),
+        ("moonshotai/kimi-k3", Some(Family::Kimi)),
+        ("z-ai/glm-5.4", Some(Family::Glm)),
+        ("qwen/qwen4-coder", None),
+        ("vendor/local-coder", None),
+    ] {
+        let mut task = task("a");
+        task.account_id = Some(AccountId("opencode".into()));
+        let options = json!({"model": model, "permissions": "off"});
+        let facet = vapor_providers::session_options::FACET;
+        task.facets.insert(facet.into(), options);
+        let session = session(&task, &Panes::of(None));
+        assert_eq!(
+            (session.client, session.family),
+            (Client::OpenCode, family),
+            "{model}"
+        );
+    }
+}
+
+// ---- Chapters ----
+
+/// The ID that a client gives a conversation.
+fn native(number: u32) -> String {
+    format!("{number:08}-1111-1111-1111-111111111111")
+}
+
+/// A daemon whose conversations have summaries.
+struct Book {
+    state: DaemonState,
+    index: SearchIndex,
+    _dir: tempfile::TempDir,
+}
+
+impl Book {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = dir.path().join("pool.json");
+        let state = DaemonState::new(RoutingPolicy::default(), Some(pool), None);
+        let path = history::path(&state.database_path().unwrap());
+        Self {
+            index: SearchIndex::open_history(&path, true).unwrap(),
+            state,
+            _dir: dir,
+        }
+    }
+
+    /// Adds a session and returns the ID of its conversation.
+    fn talk(&self, task: &mut TaskRecord, number: u32) -> String {
+        let facet = json!({"provider": "claude", "id": native(number)});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
+        put(&self.state, task);
+        conversation(task).unwrap()
+    }
+
+    /// Registers a session the way its wrapper does, and returns the ID of its conversation.
+    async fn register(
+        &self,
+        task: &mut TaskRecord,
+        (client, login): (ProviderKind, &str),
+        number: u32,
+    ) -> String {
+        let facet = json!({"provider": client, "id": native(number), "account_id": login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
+        (task.provider, task.account_id) = (client, Some(AccountId(login.into())));
+        task.host_id = Some(self.state.host_id().clone());
+        task.pid = Some(std::process::id());
+        put(&self.state, task);
+        self.state.persist_tasks().await.unwrap();
+        let wrapper = Some(Extension(ConnectInfo(Peer::Process(std::process::id()))));
+        crate::prompt_history::registration(&self.state, task, wrapper).await;
+        conversation(task).unwrap()
+    }
+
+    /// The wrapper of the session "a" reports that it goes on with another login.
+    fn switch(&self, number: u32, from: &str, (client, login): (ProviderKind, &str)) {
+        let event = PoolEvent::HandoffCommitted(HandoffReceipt {
+            session_id: SessionId("wrapper".into()),
+            swap_epoch: SwapEpoch(1),
+            from_account: AccountId(from.into()),
+            to_account: AccountId(login.into()),
+            to_provider: client,
+            committed_at_secs: 3,
+            reason: None,
+        });
+        let id = format!("report/wrapper/{number}");
+        self.state.record_report(&event, Some("a"), &id).unwrap();
+    }
+
+    /// Writes the summary of a conversation's next turn, which started that many seconds in.
+    /// `ends` gives the chapter before this turn its last title, and starts a new one.
+    fn write(&self, conversation: &str, turn: u64, title: &str, ends: Option<&str>) {
+        self.write_at(conversation, turn, turn, title, ends);
+    }
+
+    fn write_at(&self, conversation: &str, turn: u64, at: Secs, title: &str, ends: Option<&str>) {
+        let host = &self.state.host_id().0;
+        let exchange = |turn: u64| format!("e_{turn:024x}");
+        let source = DigestSource {
+            session_id: conversation.into(),
+            exchange_id: exchange(turn),
+            source_revision: format!("{turn:064x}"),
+            turn,
+            previous_exchange_id: (turn > 1).then(|| exchange(turn - 1)),
+            member_exchange_ids: vec![exchange(turn)],
+            local_status: None,
+            started_at_secs: at,
+            project: None,
+        };
+        let DigestState::Ready {
+            generation,
+            expected_previous_revision,
+            ..
+        } = self.index.prepare_digest(host, &source).unwrap()
+        else {
+            panic!("turn {turn} isn't the next one");
+        };
+        let text = |title: &str| ChapterText {
+            title: title.into(),
+            summary: format!("{title}, in full."),
+        };
+        let digest = DigestText {
+            short_turn: format!("Turn {turn} ended."),
+            chapter: text(title),
+            finalized: ends.map(text),
+        };
+        let done = self
+            .index
+            .commit_digest(
+                host,
+                &source,
+                generation,
+                expected_previous_revision,
+                digest,
+            )
+            .unwrap();
+        assert!(matches!(done, DigestCommit::Applied { .. }));
+    }
+
+    fn chapters(&self) -> Vec<(String, u32, String)> {
+        let (_, _, chapters, ..) = open(&self.state, None);
+        let named = chapters.into_iter().map(|c| (c.session, c.number, c.title));
+        let mut chapters: Vec<_> = named.collect();
+        chapters.sort();
+        chapters
+    }
+}
+
+#[test]
+fn a_chapter_is_read_from_the_database_once() {
+    let book = Book::new();
+    let first = book.talk(&mut task("a"), 1);
+    let second = book.talk(&mut task("b"), 2);
+    book.write(&first, 1, "Find the race", None);
+    book.write(&second, 1, "Name the page", None);
+    let reads = || lock(&book.state.home_kept().shelf).reads;
+    for _ in 0..10 {
+        assert_eq!(book.chapters().len(), 2);
+    }
+    assert_eq!(reads(), 2);
+    // Only the conversation that changed is read again.
+    book.write(&first, 2, "Fix the race", None);
+    for _ in 0..10 {
+        assert_eq!(book.chapters()[0].2, "Fix the race");
+    }
+    assert_eq!(reads(), 3);
+}
+
+#[tokio::test]
+async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
+    let claude = (ProviderKind::Claude, "claude:one");
+    let codex = (ProviderKind::Codex, "codex:one");
+    let book = Book::new();
+    let state = &book.state;
+    let mut task = task("a");
+    task.session_id = Some(SessionId("wrapper".into()));
+    let first = book.register(&mut task, claude, 1).await;
+    book.write(&first, 1, "Find the race", None);
+    book.write(&first, 2, "Fix it", Some("Found the race"));
+    let shown = || {
+        let (_, sessions, ..) = open(state, None);
+        (book.chapters(), sessions[0].summary.clone())
+    };
+    let chapter = |number, title: &str| ("a".to_owned(), number, title.to_owned());
+    let of_claude = [chapter(1, "Found the race"), chapter(2, "Fix it")];
+    assert_eq!(shown(), (of_claude.to_vec(), "Turn 2 ended.".into()));
+
+    // Until the next client starts, the session has no conversation.
+    task.facets.remove(NATIVE_SESSION_FACET);
+    put(state, &task);
+    assert_eq!(book.chapters(), of_claude);
+
+    book.switch(1, "claude:one", codex);
+    let second = book.register(&mut task, codex, 2).await;
+    assert_eq!(shown(), (of_claude.to_vec(), "Turn 2 ended.".into()));
+    for turn in 1..=4 {
+        book.write_at(&second, turn, 10 + turn, "Release it", None);
+    }
+    let mut all = of_claude.to_vec();
+    all.push(chapter(3, "Release it"));
+    assert_eq!(shown(), (all.clone(), "Turn 4 ended.".into()));
+    // The first chapter of the next client doesn't rename the session.
+    assert_eq!(better_title(state, None, "a"), None);
+
+    // Back at the first client, it goes on with the first conversation.
+    book.switch(2, "codex:one", claude);
+    let back = book.register(&mut task, claude, 1).await;
+    assert_eq!(back, first);
+    book.write_at(&first, 3, 20, "Test it", Some("Fix it"));
+    all.push(chapter(4, "Test it"));
+    assert_eq!(shown(), (all, "Turn 3 ended.".into()));
+
+    // The search finds what the other client did, also after the session was closed.
+    let found = |words: &str, open_too: bool| -> Vec<_> {
+        let (sessions, chapters) = matching(state, words, open_too);
+        let ids = sessions.into_iter().map(|session| session.id);
+        ids.zip([chapters.len()]).collect()
+    };
+    let the_session = [("a".to_owned(), 4)];
+    assert_eq!(found("release", true), the_session);
+    task.state = TaskState::Exited;
+    put(state, &task);
+    state.persist_tasks().await.unwrap();
+    // A daemon that has just started reads it all from the database.
+    lock(&state.home_kept().past).clear();
+    assert_eq!(found("release", false), the_session);
+    assert_eq!(chapters_of(state, &[task]).len(), 4);
+}
+
+#[test]
+fn a_chapter_shows_what_was_written_last() {
+    let book = Book::new();
+    let mut task = task("a");
+    task.headline = "Reads the queue code.".into();
+    let id = book.talk(&mut task, 1);
+    assert_eq!(
+        open(&book.state, None).1[0].summary,
+        "Reads the queue code."
+    );
+
+    book.write(&id, 1, "Find the race", None);
+    book.write(&id, 2, "Fix the race", None);
+    book.write(&id, 3, "Release it", Some("Fixed the race"));
+    let (_, sessions, chapters, ..) = open(&book.state, None);
+    assert_eq!(sessions[0].summary, "Turn 3 ended.");
+    let chapter = |number, title: &str, at| Chapter {
+        session: "a".into(),
+        number,
+        title: title.into(),
+        summary: format!("{title}, in full."),
+        at,
+    };
+    assert_eq!(
+        chapters,
+        [chapter(1, "Fixed the race", 2), chapter(2, "Release it", 3)]
+    );
+}
+
+#[test]
+fn withdrawn_text_is_gone_at_the_next_read() {
+    let book = Book::new();
+    let id = book.talk(&mut task("a"), 1);
+    book.write(&id, 1, "Private", None);
+    assert_eq!(book.chapters().len(), 1);
+    let host = &book.state.host_id().0;
+    book.index.history_forget(host, &id).unwrap();
+    let (_, sessions, chapters, ..) = open(&book.state, None);
+    assert!(chapters.is_empty());
+    assert_eq!(sessions[0].summary, "");
+}
+
+// ---- Closed sessions ----
+
+// [sessions.reopen]
+#[test]
+fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
+    let book = Book::new();
+    let mut old = task("old");
+    let summary = || matching(&book.state, "", false).0.remove(0).summary;
+    for (state, headline, expected) in [
+        (TaskState::Exited, "Exited with status 0", ""),
+        (
+            TaskState::Failed,
+            "Exited with status 130",
+            "Ended with an error",
+        ),
+        (
+            TaskState::Failed,
+            "Exited with status unknown",
+            "Exited with status unknown",
+        ),
+        (
+            TaskState::Failed,
+            "Interrupted: resume with `vapor sessions resume old`",
+            "Cut off",
+        ),
+    ] {
+        old.state = state;
+        old.headline = headline.into();
+        put(&book.state, &old);
+        assert_eq!(summary(), expected);
+    }
+    old.rex_block = Some("block".into());
+    old.facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"working": true}));
+    for headline in [old.headline.clone(), "Cut off".into()] {
+        old.headline = headline;
+        put(&book.state, &old);
+        let (rows, _) = matching(&book.state, "", false);
+        assert!(rows[0].cut_off);
+        assert!(rows[0].summary.is_empty());
+    }
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert_eq!(summary(), "Turn 1 ended.");
+}
+
+// [sessions.reopen] Only interrupted work or a pending request gets a mark.
+#[test]
+fn second_look_a_finished_session_does_not_read_cut_off_after_a_restart_of_rex() {
+    let book = Book::new();
+    for (id, state, number) in [
+        ("busy", TaskState::Working, 1),
+        ("idle", TaskState::Idle, 2),
+        ("waiting", TaskState::Waiting, 3),
+    ] {
+        let mut own = task(id);
+        let session = SessionId(id.into());
+        own.state = state;
+        own.rex_block = Some(id.into());
+        own.session_id = Some(session.clone());
+        own.account_id = Some(AccountId("claude:a".into()));
+        put(&book.state, &own);
+        let mut tasks = book.state.hold_tasks();
+        let conversation = native(number);
+        let lost = tasks.lost_with_recovery(&session, 30, Some(&conversation));
+        assert_eq!(lost.unwrap().state, TaskState::Failed);
+    }
+    let (mut rows, _) = matching(&book.state, "", false);
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| (&*r.id, r.cut_off, &*r.summary))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("busy", true, ""),
+            ("idle", false, ""),
+            ("waiting", true, "")
+        ]
+    );
+}
+
+#[test]
+fn the_chapters_of_a_closed_session_can_be_read() {
+    let book = Book::new();
+    let mut worker = task("worker");
+    worker.state = TaskState::Exited;
+    let id = book.talk(&mut worker, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert!(book.chapters().is_empty());
+
+    // The first one has no conversation so far.
+    let chapters = chapters_of(&book.state, &[task("new"), worker]);
+    let of: Vec<_> = chapters.iter().map(|c| (&*c.session, &*c.title)).collect();
+    assert_eq!(of, [("worker", "Find the race")]);
+}
+
+#[test]
+fn search_can_read_an_old_conversation_without_offering_to_reopen_it() {
+    let book = Book::new();
+    let mut old = task("pager");
+    old.state = TaskState::Exited;
+    old.prompt.clear();
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Rebuild index", None);
+
+    assert_eq!(search(&book.state, "rebuild").0[0].id, old.id);
+    assert!(matching(&book.state, "", false).0.is_empty());
+    assert_eq!(open_at(&book.state, None, old.updated_at_secs).4, 0);
+}
+
+#[test]
+fn closed_sessions_are_found_by_title_and_chapter() {
+    let book = Book::new();
+    let add = |id: &str, title: &str, talk: u32, at: Secs, doing: TaskState| {
+        let mut task = task(id);
+        (task.title, task.updated_at_secs, task.state) = (title.into(), at, doing);
+        book.talk(&mut task, talk)
+    };
+    let gone = TaskState::Exited;
+    add("uploads", "Make uploads resumable", 1, 100, gone);
+    add("uploads before", "Make uploads resumable", 1, 50, gone);
+    let pager = add("pager", "Tune the pager", 2, 200, gone);
+    book.write(&pager, 1, "Locking", None);
+    // Its conversation carries on in another session.
+    add("moved", "Name the page", 3, 300, gone);
+    add("moved here", "Name the page", 3, 10, TaskState::Idle);
+    // A session without a conversation can still give its request back.
+    let mut lost = task("lost");
+    lost.state = gone;
+    put(&book.state, &lost);
+    // A mission lists its workers. Its chat may be all that leads to an archived one.
+    for (id, role) in [("worker", Role::Worker), ("chat", Role::Chat)] {
+        let mut task = task(id);
+        (task.state, task.updated_at_secs) = (gone, 90);
+        let mission = missions::facet("one", role);
+        task.facets.insert(missions::FACET.into(), mission);
+        put(&book.state, &task);
+    }
+
+    let find = |words: &str| -> Vec<_> {
+        let (sessions, _) = matching(&book.state, words, false);
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    assert_eq!(find(""), ["pager", "uploads", "chat", "lost"]);
+    assert_eq!(find("chat"), ["chat"]);
+    assert_eq!(find("worker"), [""; 0]);
+    assert_eq!(find("RESUM"), ["uploads"]);
+    assert_eq!(find("full lock"), ["pager"]);
+    assert_eq!(find("full uploads"), [""; 0]);
+    // The first letters of two words find a title too.
+    assert_eq!(find("tp"), ["pager"]);
+    let (sessions, chapters) = matching(&book.state, "pager", false);
+    assert_eq!(sessions[0].place, Place::Nowhere);
+    assert_eq!(chapters[0].title, "Locking");
+
+    // The command line searches the open ones too, also before they have a conversation.
+    let mut new = task("new");
+    new.title = "Rename the pager".into();
+    put(&book.state, &new);
+    let all = |words: &str| -> Vec<_> {
+        let (sessions, _) = search(&book.state, words);
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    assert_eq!(all("page"), ["new", "moved here", "pager"]);
+    assert_eq!(all("resum"), ["uploads"]);
+}
+
+// [screen.way-back]
+#[test]
+fn the_snapshot_counts_a_week_of_closed_sessions_without_their_contents() {
+    let state = daemon();
+    let now = 2 * WEEK;
+    for (id, age) in [
+        ("yesterday", 86400),
+        ("old", WEEK),
+        ("last", WEEK - 1),
+        ("worker", 1),
+        ("empty", 1),
+    ] {
+        let mut row = task(id);
+        row.state = TaskState::Exited;
+        row.updated_at_secs = now - age;
+        if id == "empty" {
+            row.prompt = " \n".into();
+        }
+        if id == "worker" {
+            row.facets.insert(
+                missions::FACET.into(),
+                missions::facet("mission", Role::Worker),
+            );
+        }
+        put(&state, &row);
+    }
+    let (_, rows, chapters, _, count) = open_at(&state, None, now);
+    assert_eq!(count, 2);
+    assert!(rows.is_empty() && chapters.is_empty());
+    assert_eq!(open_at(&state, None, now + WEEK).4, 0);
+}
+
+#[test]
+fn a_change_among_the_closed_sessions_gives_them_another_number() {
+    let state = daemon();
+    let number = |state: &DaemonState| open(state, None).3;
+    let report = |id: &str, doing: TaskState, title: &str, at: Secs| {
+        let mut task = task(id);
+        (task.state, task.title, task.updated_at_secs) = (doing, title.into(), at);
+        put(&state, &task);
+        number(&state)
+    };
+    let (works, gone) = (TaskState::Working, TaskState::Exited);
+    // What the open ones do changes nothing.
+    let none = report("a", works, "a", 20);
+    assert_eq!(report("a", TaskState::Idle, "Find the race", 30), none);
+    let mut seen = vec![none];
+    for (id, doing, title, at) in [
+        ("a", gone, "Find the race", 40),
+        ("b", gone, "Name the page", 40),
+        ("b", gone, "Name the new page", 40),
+        ("b", gone, "Name the new page", 50),
+    ] {
+        let now = report(id, doing, title, at);
+        assert!(!seen.contains(&now), "{id}, {title}, {at}");
+        seen.push(now);
+    }
+    // One of them is opened again, and then ends as before.
+    assert_ne!(report("a", works, "Find the race", 60), seen[4]);
+    assert_eq!(report("a", gone, "Find the race", 40), seen[4]);
+
+    // The next daemon can't know what a screen asked this one.
+    let next = daemon();
+    let tasks = state.with_tasks(|tasks| tasks.records().cloned().collect::<Vec<_>>());
+    for task in tasks.unwrap() {
+        put(&next, &task);
+    }
+    assert_ne!(number(&next), seen[4]);
+}
+
+#[tokio::test]
+async fn a_change_in_what_is_written_about_closed_sessions_gives_them_another_number() {
+    let book = Book::new();
+    let number = || open(&book.state, None).3;
+    book.talk(&mut task("open"), 1);
+    let mut closed = task("closed");
+    closed.state = TaskState::Exited;
+    let id = book.talk(&mut closed, 2);
+    let first = number();
+    // The chapters of an open one are in the feed themselves.
+    summarized(&book.state, "open").await;
+    assert_eq!(number(), first);
+    summarized(&book.state, "closed").await;
+    let second = number();
+    assert_ne!(second, first);
+    withdraw(&book.state, id, None).await.unwrap();
+    assert!(![first, second].contains(&number()));
+}
+
+#[test]
+fn a_search_returns_the_best_fifty() {
+    let book = Book::new();
+    for number in 0..80 {
+        let mut task = task(&format!("session {number}"));
+        (task.state, task.updated_at_secs) = (TaskState::Exited, number.into());
+        // The oldest one matches best.
+        task.title = if number == 0 {
+            "Lock it".into()
+        } else {
+            "Unlock it".into()
+        };
+        book.talk(&mut task, number);
+    }
+    let find = |words| -> Vec<_> {
+        let (sessions, _) = matching(&book.state, words, false);
+        sessions
+            .into_iter()
+            .map(|session| session.updated)
+            .collect()
+    };
+    let newest: Vec<_> = (30..80).rev().collect();
+    assert_eq!(newest.len(), CLOSED);
+    assert_eq!(find(""), newest);
+    let best: Vec<_> = [0].into_iter().chain((31..80).rev()).collect();
+    assert_eq!(find("lock"), best);
+}
+
+// ---- Titles ----
+
+// [sessions.chapters]
+#[tokio::test]
+async fn the_first_chapter_names_a_session() {
+    let book = Book::new();
+    let id = book.talk(&mut task("a"), 1);
+    let title = async || {
+        summarized(&book.state, "a").await;
+        book.state.get_task("a").unwrap().title
+    };
+    assert_eq!(title().await, "a");
+    book.write(&id, 1, "Summary unavailable", None);
+    assert_eq!(title().await, "a");
+    book.write(&id, 2, "Find the race", None);
+    assert_eq!(title().await, "Find the race");
+    // It follows the first chapter until a second one starts.
+    book.write(&id, 3, "Fix the race", None);
+    assert_eq!(title().await, "Fix the race");
+    book.write(&id, 4, "Release it", Some("Fixed the upload race"));
+    assert_eq!(title().await, "Fix the race");
+}
+
+#[test]
+fn a_name_from_a_person_or_a_mission_stays() {
+    let book = Book::new();
+    let mut task = in_block("a", "b1");
+    let id = book.talk(&mut task, 1);
+    book.write(&id, 1, "Find the race", None);
+    let mut layout = layout();
+    let better = |layout: &Layout| better_title(&book.state, Some(layout), "a");
+    let found = Some(("a".to_owned(), "Find the race".to_owned()));
+    assert_eq!(better(&layout), found);
+    // An empty label is no name.
+    layout.panes[0].named = Some(" ".into());
+    assert_eq!(better(&layout), found);
+    layout.panes[0].named = Some("My upload fix".into());
+    assert_eq!(better(&layout), None);
+    assert_eq!(Panes::of(Some(&layout)).title(&task), "My upload fix");
+
+    layout.panes[0].named = None;
+    // Its earlier tab had a name.
+    let mut again = task.clone();
+    again.facets.insert(NAMED.into(), true.into());
+    put(&book.state, &again);
+    assert_eq!(better(&layout), None);
+
+    let mission = missions::facet("one", Role::Worker);
+    task.facets.insert(missions::FACET.into(), mission);
+    put(&book.state, &task);
+    assert_eq!(better(&layout), None);
+}
+
+#[tokio::test]
+async fn a_title_that_changed_meanwhile_stays() {
+    let state = daemon();
+    put(&state, &task("a"));
+    assert!(!state.retitle("a", "An older title", "New".into()).await);
+    assert!(!state.retitle("gone", "a", "New".into()).await);
+    assert_eq!(state.get_task("a").unwrap().title, "a");
+    assert!(state.retitle("a", "a", "New".into()).await);
+    let task = state.get_task("a").unwrap();
+    assert_eq!((task.title.as_str(), task.updated_at_secs), ("New", 20));
+}
+
+// ---- The answer about summaries ----
+
+#[tokio::test]
+async fn a_no_to_summaries_is_an_answer_and_a_yes_has_a_daily_limit() {
+    let state = daemon();
+    assert_eq!(summary_choice(&state), Ok(None));
+    assert_eq!(set_summaries(&state, false).await, Ok(HomeReply::Done));
+    assert_eq!(summary_choice(&state), Ok(Some(false)));
+
+    assert_eq!(set_summaries(&state, true).await, Ok(HomeReply::Done));
+    assert_eq!(summary_choice(&state), Ok(Some(true)));
+    let db = state.vapor_store().unwrap();
+    let stored = db.auto_summary_status(&state.host_id().0, 0).unwrap();
+    assert_eq!(stored.source, "all");
+    assert_eq!(stored.daily_microfuel, u64::from(SUMMARY_FUEL) * 1_000_000);
+}
+
+#[tokio::test]
+async fn a_second_yes_keeps_the_limits_a_person_chose() {
+    let state = daemon();
+    let db = state.vapor_store().unwrap();
+    let host = &state.host_id().0;
+    let own = db.set_auto_summary(host, "claude", 50, 5, 1).unwrap();
+    assert_eq!(set_summaries(&state, true).await, Ok(HomeReply::Done));
+    let now = db.auto_summary_status(host, 1).unwrap();
+    assert_eq!(now.revision(), own.revision());
+    assert_eq!(
+        (now.source.as_str(), now.daily_microfuel),
+        ("claude", 50_000_000)
+    );
+}

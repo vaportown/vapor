@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Cache account catalogs for previews. A launch asks the account's own CLI again.
+//! Cache account catalogs for the picker. A summary asks the account's own CLI again.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
@@ -29,7 +29,6 @@ impl Program {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     program: Program,
-    cwd: PathBuf,
     profile: String,
     profile_key: String,
     account: AccountId,
@@ -49,20 +48,18 @@ type Answer<'a> = (PathBuf, &'a AccountRecord, Read);
 type Cache = BTreeMap<Key, (Instant, Vec<Offer>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 const PARALLEL: usize = 4;
-pub(super) const MAX_JOBS: usize = 256;
+const MAX_JOBS: usize = 256;
 const TTL: Duration = Duration::from_secs(60);
 
 fn read(
     home: &Path,
-    cwd: &Path,
     bin: &Path,
     a: &AccountRecord,
-    discovery: Discovery,
+    check: SummaryCheck,
     deadline: Instant,
 ) -> Read {
     let mut key = Key {
         program: Program::inspect(bin)?,
-        cwd: cwd.into(),
         profile: a.config_dir.clone().unwrap_or_default(),
         profile_key: binding_key(a).ok_or("Cannot identify the harness configuration folder")?,
         account: a.id.clone(),
@@ -74,7 +71,7 @@ fn read(
         if stamp >= deadline {
             break;
         }
-        if matches!(discovery, Discovery::Preview | Discovery::SummaryPreview)
+        if check == SummaryCheck::Preview
             && attempt == 0
             && let Ok(cache) = CACHE.lock()
             && let Some((time, offers)) = cache.get(&key)
@@ -88,7 +85,7 @@ fn read(
                 profile_key: key.profile_key,
             });
         }
-        let result = probe(bin, home, cwd, a, deadline, discovery);
+        let result = probe(bin, home, a, deadline);
         if binding_key(a).as_ref() != Some(&key.profile_key) {
             return Err("The harness configuration folder changed during discovery".into());
         }
@@ -134,9 +131,8 @@ fn read(
 
 pub(super) fn probe_all<'a>(
     home: &Path,
-    cwd: &Path,
     jobs: Vec<Job<'a>>,
-    discovery: Discovery,
+    check: SummaryCheck,
 ) -> Result<Vec<Answer<'a>>, String> {
     if jobs.len() > MAX_JOBS {
         return Err(format!(
@@ -155,7 +151,7 @@ pub(super) fn probe_all<'a>(
                     q.pop_front()
                 } {
                     let value = if Instant::now() < deadline {
-                        read(home, cwd, &bin, acct, discovery, deadline)
+                        read(home, &bin, acct, check, deadline)
                     } else {
                         Err("Model discovery deadline reached".into())
                     };

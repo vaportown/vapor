@@ -17,7 +17,7 @@ use vapor_os::local_reply::Listener;
 use vapor_os::secrets::{Zeroizing, fill_random};
 
 pub(crate) const LINK_ENV: &str = "VAPOR_SESSION_LINK_CREDENTIAL";
-pub(crate) const PENDING: &str = "The session is waiting for a session credential. Keep this session open and run 'vapor files ls' after the host connects.";
+pub(crate) const PENDING: &str = "The session is waiting for a session credential. Keep this session open and run the command again after the host connects.";
 pub(crate) const MISSING: &str = "This session started without access to the host. Delivery needs a session credential. Keep your work open and use a new Vapor session on this host for delivery.";
 const MISMATCH: &str = "Vapor could not verify this session’s connection to the host. Run the command from the original session on its host.";
 const MAX_PACKET: u64 = 256;
@@ -73,24 +73,12 @@ impl Link {
         ep: &DaemonEndpoint,
         wrapper: u32,
     ) -> Option<Self> {
-        if !ep.is_local() || ep.is_tls() || session.is_empty() || session.len() > 256 {
+        if session.is_empty() || session.len() > 256 {
             return None;
         }
-        let target = ep.surface_target().ok()?.0;
-        if target
-            .strip_prefix("unix://")
-            .is_some_and(|path| !std::path::Path::new(path).is_absolute())
-        {
-            return None;
-        }
-        let context = serde_json::to_vec(&(
-            "vapor-session-link-1",
-            session,
-            wrapper,
-            target,
-            ep.full_path(""),
-        ))
-        .ok()?;
+        // Both ends must make the same bytes, also when the wrapper is an older Vapor.
+        let context =
+            serde_json::to_vec(&("vapor-session-link-1", session, wrapper, ep.url(), "")).ok()?;
         let hash = Sha256::new()
             .chain_update(secret.0.as_slice())
             .chain_update(&context)
@@ -171,7 +159,6 @@ pub(crate) struct Prepared {
     secret: LaunchKey,
 }
 
-// spec[impl files.agents.scoped-access] spec[impl forum.compat.v1-routes]
 impl Prepared {
     pub(crate) fn prepare(session: &str, ep: &DaemonEndpoint) -> Option<(Self, Zeroizing<String>)> {
         tokio::runtime::Handle::try_current().ok()?;
@@ -240,9 +227,6 @@ impl Drop for Active {
 /// The Files, Forum, panel and Links clients consult this link. An explicitly
 /// empty credential stays a refusal. A missing link keeps old clients working.
 pub(crate) async fn for_delivery(ep: &DaemonEndpoint) -> Result<Zeroizing<String>, String> {
-    if !ep.is_local() {
-        return Err(MISMATCH.into());
-    }
     let Some(value) = std::env::var_os(LINK_ENV) else {
         return super::local_actor_token(None).map(Zeroizing::new);
     };
@@ -296,7 +280,6 @@ mod tests {
         DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap()
     }
 
-    // spec[verify files.agents.scoped-access]
     #[test]
     fn session_host_and_launch_must_all_match() {
         let secret = LaunchKey::random().unwrap();
@@ -304,9 +287,17 @@ mod tests {
         let mut link = Link::new(&secret, "session", &ep).unwrap();
         let value = secret.marker(&link.address).unwrap();
         let client = Link::from_env_value(&value, "session", &ep).unwrap();
-        if let Ok(relative) = DaemonEndpoint::parse("unix://relative.sock") {
-            assert!(Link::new(&secret, "session", &relative).is_none());
-        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&link.context).unwrap(),
+            serde_json::json!([
+                "vapor-session-link-1",
+                "session",
+                std::process::id(),
+                "http://127.0.0.1:7845",
+                ""
+            ]),
+            "sessions that an older Vapor started seal with this"
+        );
         let token = fixture("a");
         let packet = link.seal(token.clone()).unwrap();
         let second = link.seal(token.clone()).unwrap();
@@ -328,14 +319,6 @@ mod tests {
         let replacement =
             Link::for_wrapper(&secret, "session", &ep, std::process::id() + 1).unwrap();
         assert!(replacement.open(packet).is_none());
-        for host in [
-            "https://127.0.0.1",
-            "http://192.0.2.1:7845",
-            "http://127.0.0.1:7845/local",
-        ] {
-            let remote = DaemonEndpoint::parse(host).unwrap();
-            assert!(Link::new(&secret, "session", &remote).is_none());
-        }
     }
 
     #[test]
@@ -370,7 +353,6 @@ mod tests {
         assert!(link.open([packet, vec![0]].concat()).is_none());
     }
 
-    // spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
     #[tokio::test]
     async fn a_running_client_can_enroll_late_and_replace_a_refused_credential() {
         let dir = tempfile::tempdir().unwrap();

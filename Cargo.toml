@@ -3,64 +3,46 @@ resolver = "2"
 members = [
     "crates/vapor-proto",
     "crates/vapor-events",
-    "crates/vapor-triggers",
-    "crates/vapor-kernel",
-    "crates/vapor-vocab",
-    "crates/vapor-client",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
     "crates/vapor-providers",
     "crates/vapor-store",
-    "crates/vapor-files",
-    "crates/vapor-library",
     "crates/vapor-search",
-    "crates/vapor-app-core",
-    "crates/vapor-tui",
+    "crates/vapor-home",
     "crates/vapord",
     "crates/vapor",
     "crates/vapor-sim",
     "crates/vapor-runtime",
-    "crates/vapor-view",
-    "crates/vapor-view-peers",
     "crates/vapor-os",
-    "crates/vapor-device",
-    "crates/vapor-relay-verifier",
     "crates/vapor-tls",
     "crates/vapor-telemetry",
     "crates/vapor-update",
-    "crates/vapor-program",
     "crates/vapor-test-support",
 ]
 
 [workspace.package]
-version = "0.7.85"
+version = "0.8.5"
 edition = "2024"
 license = "FSL-1.1-MIT"
-homepage = "https://vapor.town/harness"
+homepage = "https://vapor.town"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.7.85", path = "crates/vapor-proto" }
-vapor-events = { version = "0.7.85", path = "crates/vapor-events" }
-vapor-triggers = { version = "0.7.85", path = "crates/vapor-triggers" }
-vapor-kernel = { version = "0.7.85", path = "crates/vapor-kernel" }
-vapor-notify = { version = "0.7.85", path = "crates/vapor-notify" }
-vapor-core = { version = "0.7.85", path = "crates/vapor-core" }
-vapor-library = { version = "0.7.85", path = "crates/vapor-library" }
-vapor-vt = { version = "0.7.85", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.7.85", path = "crates/vapor-providers" }
-vapor-store = { version = "0.7.85", path = "crates/vapor-store" }
-vapor-device = { version = "0.7.85", path = "crates/vapor-device" }
-vapor-files = { version = "0.7.85", path = "crates/vapor-files" }
-vapor-search = { version = "0.7.85", path = "crates/vapor-search" }
-vapor-app-core = { version = "0.7.85", path = "crates/vapor-app-core" }
-vapor-tui = { version = "0.7.85", path = "crates/vapor-tui" }
-vapor-view = { version = "0.7.85", path = "crates/vapor-view" }
-vapor-os = { version = "0.7.85", path = "crates/vapor-os" }
-vapor-tls = { version = "0.7.85", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.7.85", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.7.85", path = "crates/vapor-update" }
+vapor = { version = "0.8.5", path = "crates/vapor" }
+vapor-proto = { version = "0.8.5", path = "crates/vapor-proto" }
+vapor-events = { version = "0.8.5", path = "crates/vapor-events" }
+vapor-notify = { version = "0.8.5", path = "crates/vapor-notify" }
+vapor-core = { version = "0.8.5", path = "crates/vapor-core" }
+vapor-vt = { version = "0.8.5", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.8.5", path = "crates/vapor-providers" }
+vapor-store = { version = "0.8.5", path = "crates/vapor-store" }
+vapor-search = { version = "0.8.5", path = "crates/vapor-search" }
+vapor-home = { version = "0.8.5", path = "crates/vapor-home" }
+vapor-os = { version = "0.8.5", path = "crates/vapor-os" }
+vapor-tls = { version = "0.8.5", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.8.5", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.8.5", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
@@ -69,12 +51,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 base64 = "0.22"
-ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
-crossterm = "0.28"
-tiny-skia = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "ws", "tokio"] }
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "0.26"
@@ -107,40 +86,14 @@ opt-level = 2
 [profile.dev.package.serde_json]
 opt-level = 2
 
-[profile.dev.package.ratatui]
-opt-level = 2
-
-[profile.dev.package.vapor-tui]
-opt-level = 2
-
 [profile.dev.package.vapor-store]
 opt-level = 2
 
 [profile.dev.package.vapor-sim]
 opt-level = 2
 
-# The mission actor's mutation check runs every scenario once per rule turned off, and
-# the kernel simulation in vapor-sim drives the same transactions; unoptimized, the
-# crate's map and JSON work dominated both. Debug assertions and overflow checks stay.
-[profile.dev.package.vapor-kernel]
-opt-level = 2
-
-# The group record decoder runs once per byte position in its mutation tests, and the
-# group fixture verifies Ed25519 signatures, whose C code ring builds at this level.
-[profile.dev.package.vapor-device]
-opt-level = 2
-
 [profile.dev.package.ring]
 opt-level = 2
-
-# QuickJS-NG's C sources build with the same flags in every profile, the release
-# image's own: how deep a program can recurse within its C stack limit depends on the
-# optimisation level, and debug info would also add frame pointers. vapor-program
-# reports the level in its build id (ENGINE_OPT_LEVEL). Unoptimized, a 256 KiB stack
-# held only about twenty levels of recursion. The engine's assertions stay compiled in.
-[profile.dev.package.rquickjs-sys]
-opt-level = "z"
-debug = false
 
 # Property tests spend most of their time in proptest's own random source and value
 # trees, which are not generic and so build at this crate's level. Every case count,
@@ -148,22 +101,20 @@ debug = false
 [profile.dev.package.proptest]
 opt-level = 2
 
-# The terminal user interface lays out every frame with ratatui's constraint solver
-# and draws its graphics with tiny-skia. Neither is generic, so both build at their own
-# level: unoptimized, they dominated the TUI chaos, property, and render tests.
-[profile.dev.package.cassowary]
+# Proptest uses chacha20. The seeded simulations use rand_chacha and ppv-lite86.
+[profile.test.package.chacha20]
 opt-level = 2
 
-[profile.dev.package.tiny-skia]
+[profile.test.package.rand_chacha]
 opt-level = 2
 
-[profile.dev.package.tiny-skia-path]
+[profile.test.package.ppv-lite86]
 opt-level = 2
 
 # Post-quantum lattice math (ML-KEM-768, ML-DSA-65), SHA-2/SHA-3 digests, provider
-# transcript property parsers, and trigram/vector search indexing are pure CPU work across
-# vapord, vapor-store, vapor-files, vapor-providers, and vapor-search tests. Debug
-# assertions and overflow checks remain enabled.
+# transcript property parsers, and the search index are pure CPU work across the tests of
+# vapord, vapor-store, vapor-providers, and vapor-search. Debug assertions and overflow
+# checks remain enabled.
 [profile.dev.package.fips203]
 opt-level = 2
 
@@ -222,10 +173,34 @@ opt-level = 1
 [profile.test.package.vapor-os]
 opt-level = 1
 
-[profile.test.package.vapor-app-core]
-opt-level = 1
+# The screen properties draw whole frames and measure each grapheme in cells.
+[profile.test.package.vapor-home]
+opt-level = 2
 
-[profile.test.package.regex-automata]
+[profile.test.package.unicode-segmentation]
+opt-level = 2
+
+[profile.test.package.unicode-width]
+opt-level = 2
+
+# Each generated picture also goes through the terminal's PNG encoder.
+[profile.test.package.png]
+opt-level = 2
+
+[profile.test.package.fdeflate]
+opt-level = 2
+
+[profile.test.package."miniz_oxide@0.8"]
+opt-level = 2
+
+# PNG decoding uses 0.8 directly. Compression goes through flate2 and its backend.
+[profile.test.package.flate2]
+opt-level = 2
+
+[profile.test.package."miniz_oxide@0.9"]
+opt-level = 2
+
+[profile.test.package.zlib-rs]
 opt-level = 2
 
 [profile.release]
@@ -240,10 +215,10 @@ strip = "symbols"
 [profile.release.package.vapor-core]
 opt-level = 2
 
-# The same flags as dev, written out so both profiles pin them (see the dev entry).
-[profile.release.package.rquickjs-sys]
-opt-level = "z"
-debug = false
-
 [profile.release.package.vapor-vt]
+opt-level = "s"
+
+# With "z", a key in a full prompt took 5.6 to 8.1 ms in the static builds, and with "s" 3.7
+# to 5.0 ms. The programs grow by 0.23 to 0.38 MiB.
+[profile.release.package.vapor-home]
 opt-level = "s"

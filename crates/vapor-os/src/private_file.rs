@@ -4,16 +4,13 @@
 //! Files and folders only the person running Vapor can read.
 //!
 //! On Unix a private folder is created with mode 0700 and a private file with mode 0600.
-//! On Windows the app library inherits the user's local app data permissions.
 //! Private files and directories on Windows use an explicit per-user ACL.
 
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
-mod app_database;
 pub mod profile;
-pub use app_database::{app_test_parent, open_app_record, prepare_app_database};
 
 #[cfg(unix)]
 mod copy_tree;
@@ -207,6 +204,20 @@ pub fn create_dir(path: &Path, recursive: bool) -> io::Result<()> {
     }
 }
 
+/// Makes a link at `at` that leads to `target`, whether or not something is there. A name that
+/// is taken keeps what it has, and the call fails with `AlreadyExists`.
+pub fn link(target: &Path, at: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, at);
+        Err(crate::unsupported("making a link"))
+    }
+}
+
 /// Opens `path` as a file readable only by this user, as `how` says. A file this call
 /// creates gets the private mode; a file that is already there keeps its own.
 pub fn open(path: &Path, how: Create) -> io::Result<File> {
@@ -241,14 +252,58 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     }
 }
 
+/// Opens a named pipe to write to it. Neither this nor a write waits for a reader: a full pipe
+/// answers [`io::ErrorKind::WouldBlock`].
+pub fn open_pipe(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without a reader of its own, the open would fail until another one is there.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(crate::unsupported("opening a named pipe"))
+    }
+}
+
+#[cfg(unix)]
+fn owned_regular(m: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
+    m.is_file() && m.uid() == unsafe { libc::geteuid() }
+}
+
+/// Inspect a file for cleanup without following links or reading its contents.
+/// Leave files with another owner or another name alone.
+pub fn owned_single_file(path: &Path) -> io::Result<Option<Metadata>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        Ok((owned_regular(&m) && m.nlink() == 1).then_some(m))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = open_regular(path)?;
+        if !owned_private_regular(&file)? {
+            return Ok(None);
+        }
+        file.metadata().map(Some)
+    }
+}
+
 /// Check a credential file on its open descriptor before writing or consuming a secret.
 pub fn owned_private_regular(file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let m = file.metadata()?;
-        // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
-        Ok(m.is_file() && is_private(&m) == Some(true) && m.uid() == unsafe { libc::geteuid() })
+        Ok(owned_regular(&m) && is_private(&m) == Some(true))
     }
     #[cfg(windows)]
     {
@@ -475,6 +530,22 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn a_named_pipe_never_keeps_its_writer_waiting() {
+        let root = temp("pipe");
+        let path = root.0.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let mut pipe = open_pipe(&path).unwrap();
+        // Nobody reads. A pipe holds a few pages at most.
+        let full = (0..1024).find_map(|_| pipe.write(&[0; 4096]).err());
+        assert_eq!(full.unwrap().kind(), io::ErrorKind::WouldBlock);
+        // It opens no link that somebody else left there.
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_pipe(&link).is_err());
     }
 
     #[test]

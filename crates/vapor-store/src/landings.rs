@@ -6,7 +6,7 @@
 //! A landing is one pull request `vapord` watches until it merges: the row keeps
 //! the reducer's state as JSON and when to read the forge next. The inbox holds
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
-//! settles. Both are host-local: neither feeds the replication outbox.
+//! settles.
 
 use std::sync::{
     Arc,
@@ -34,16 +34,17 @@ pub const INBOX_COALESCED: &str = "coalesced";
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
-    merge_sha, state_json, created, updated, next_poll, cancel_requested";
+    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started, recall_failures";
 
-/// Adds the `cancel_requested` and `merge_method` columns to a `landings` table,
-/// the `carrier` column to a `session_inbox` table, and the `muted` column to a
-/// `landing_sessions` table made before them.
+/// Bring existing landing and inbox tables up to date without rebuilding them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     for column in [
         "ALTER TABLE landings ADD COLUMN cancel_requested INTEGER",
+        "ALTER TABLE landings ADD COLUMN merge_event TEXT DEFAULT NULL",
+        "ALTER TABLE landings ADD COLUMN recall_started INTEGER DEFAULT NULL",
+        "ALTER TABLE landings ADD COLUMN recall_failures INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE landings ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'squash'",
         // The message whose typed line carries this one's news: set while both
         // are claimed, so settling that message settles this one.
@@ -51,13 +52,38 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
         // Set when a wrapper resets its conversation (/new or /clear) so earlier
         // in-flight landings keep running without messaging the new conversation.
         "ALTER TABLE landing_sessions ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+        // A session can leave without withdrawing another caller's request.
+        "ALTER TABLE landing_sessions ADD COLUMN wants_merge INTEGER NOT NULL DEFAULT 0",
+        // A person waiting outside any session also owns a watch.
+        "ALTER TABLE landings ADD COLUMN person_watch INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE landings ADD COLUMN person_merge INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE landings ADD COLUMN withdrawals INTEGER NOT NULL DEFAULT 0",
     ] {
         match conn.exec_batch(column) {
             Err(err) if err.contains("duplicate column") => {}
             other => other?,
         }
     }
-    Ok(())
+    // 0.7.85 writes only the shared merge bit. After a rollback, an off
+    // bit revokes every request but leaves the watches intact. For an
+    // enabled merge, infer owners only if none were recorded.
+    conn.exec_batch(
+        "UPDATE landings SET person_merge = 0 WHERE NOT merge AND person_merge;
+         UPDATE landing_sessions SET wants_merge = 0 WHERE wants_merge AND landing_id IN (
+             SELECT id FROM landings WHERE NOT merge
+         );
+         UPDATE landings SET person_watch = 1, person_merge = merge
+         WHERE next_poll IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM landing_sessions WHERE landing_id = landings.id
+         );
+         UPDATE landing_sessions SET wants_merge = 1 WHERE landing_id IN (
+             SELECT id FROM landings WHERE next_poll IS NOT NULL AND merge
+             AND NOT person_merge AND NOT EXISTS (
+                 SELECT 1 FROM landing_sessions AS owner
+                 WHERE owner.landing_id = landings.id AND owner.wants_merge
+             )
+         );",
+    )
 }
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
@@ -72,10 +98,23 @@ pub struct LandingRecipient {
 }
 
 impl LandingRecipient {
+    /// Both the task and the wrapper must still belong to this conversation.
+    pub fn matches(&self, record: &str, wrapper: &str) -> bool {
+        self.current_record() == Some(record) && self.wrapper.as_deref() == Some(wrapper)
+    }
+
     /// A waiter can finish after reset, but it cannot speak for the reader.
     pub fn current_record(&self) -> Option<&str> {
         (!self.retired.load(Ordering::Acquire)).then_some(self.record.as_str())
     }
+}
+
+/// One fallback line saved with the landing step that produced it.
+pub struct LandingWaitMessage<'a> {
+    pub recipient: &'a LandingRecipient,
+    pub key: &'a str,
+    pub text: &'a str,
+    pub merge_only: bool,
 }
 
 /// The unmuted conversations that were registered when a notice was published.
@@ -109,8 +148,7 @@ pub struct LandingRow {
     pub repo: String,
     pub pr: u64,
     pub url: String,
-    /// Whether to queue the merge. `false` once any registration asked to only watch,
-    /// unless a later registration explicitly upgrades it with `upgrade_merge`.
+    /// Whether a caller still authorizes a merge.
     pub merge: bool,
     /// Wire name of the merge strategy (`squash`, `merge`, or `rebase`).
     pub merge_method: String,
@@ -119,6 +157,11 @@ pub struct LandingRow {
     pub head_sha: Option<String>,
     /// The head commit a merge was last queued for.
     pub merge_sha: Option<String>,
+    /// Only the answer to a successful enable mutation can establish ownership.
+    pub merge_event: Option<String>,
+    /// The first failed attempt to withdraw the current request.
+    pub recall_started: Option<u64>,
+    pub recall_failures: u64,
     /// The reducer's state.
     pub state_json: String,
     pub created: u64,
@@ -128,6 +171,8 @@ pub struct LandingRow {
     /// When a cancel was accepted that the daemon has yet to carry out. Kept
     /// here and not in memory, so a daemon started again carries it out.
     pub cancel_requested: Option<u64>,
+    /// Changes when a caller leaves an otherwise active landing.
+    pub withdrawals: u64,
     /// The registered session records, the newest last.
     pub sessions: Vec<LandingSession>,
 }
@@ -164,8 +209,18 @@ pub enum LandingJoin {
     Joined(Box<LandingRow>, bool),
     /// The pull request's running landing has a pending cancellation.
     Cancelling,
-    /// Another session owns the pull request's running landing.
+    /// The same repository and number are active under a different canonical URL.
+    DifferentUrl,
+    /// A session cannot implicitly upgrade another caller’s watch to a merge.
     ForeignSession,
+}
+
+/// Whether a session could leave, and whether to finish cancelling the landing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandingLeave {
+    Forbidden,
+    Left,
+    Last,
 }
 
 /// What one step of a landing leaves to store.
@@ -295,6 +350,10 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         updated: row.get_u64(12),
         next_poll: opt_u64(row, 13),
         cancel_requested: opt_u64(row, 14),
+        merge_event: row.get_opt_string(15),
+        withdrawals: row.get_u64(16),
+        recall_started: opt_u64(row, 17),
+        recall_failures: row.get_u64(18),
         sessions,
     })
 }
@@ -337,8 +396,8 @@ impl VaporStore {
     /// landing with whether it was created.
     ///
     /// A pull request that is being landed keeps its landing: the session joins it,
-    /// and it is due at once. It queues the merge only while every registration
-    /// asked for that: one that asks to only watch makes it watch only for good.
+    /// and it is due at once. A merge needs a request from a current watcher.
+    /// The person can turn merging off for everyone without ending the watch.
     /// A landing that is over is replaced by a new one under `new.id`, with only
     /// this session. Messages the old one queued stay, as [`Self::landing_remove`]
     /// leaves them.
@@ -365,20 +424,23 @@ impl VaporStore {
     ) -> Result<Option<(LandingRow, bool)>, String> {
         match self.landing_join_checked(new, false, now)? {
             LandingJoin::Joined(row, created) => Ok(Some((*row, created))),
+            LandingJoin::DifferentUrl => {
+                Err("the active landing has a different pull request URL".into())
+            }
             LandingJoin::Cancelling | LandingJoin::ForeignSession => Ok(None),
         }
     }
 
-    /// Like [`Self::landing_join`], and when `forbid_foreign_session` is `true`,
-    /// refuses to join or mutate a running landing that already lists at least one
-    /// session record unless `new.session` names one of those records.
+    /// Session callers can join another watch with their own merge request.
+    /// Only the person can withdraw everyone's permission at once.
     pub fn landing_join_checked(
         &self,
         new: &NewLanding<'_>,
-        forbid_foreign_session: bool,
+        session_scoped: bool,
         now: u64,
     ) -> Result<LandingJoin, String> {
-        self.landing_join_after_lookup(new, forbid_foreign_session, now, None)
+        let before = self.landing_for_pr(new.host, new.repo, new.pr)?;
+        self.landing_join_after_lookup(new, session_scoped, now, None, before.as_ref())
     }
 
     /// Capture the conversation before waiting on the forge. The pending
@@ -392,7 +454,6 @@ impl VaporStore {
     /// Snapshot the row and the identities together, before publishing the
     /// notice. Read wrapper IDs from a session table already locked by the
     /// caller. The wrapper saved at registration can predate recovery.
-    // spec[impl session.commands.durable+2]
     pub fn landing_with_readers<'a>(
         &self,
         id: &str,
@@ -442,13 +503,13 @@ impl VaporStore {
 
     /// A reset while the forge was reading the pull request mutes the
     /// registration. A late reply must also leave a fresh registration alone.
-    // spec[impl session.commands.durable+2]
     pub fn landing_join_after_lookup(
         &self,
         new: &NewLanding<'_>,
-        forbid_foreign_session: bool,
+        session_scoped: bool,
         now: u64,
         recipient: Option<Arc<LandingRecipient>>,
+        before: Option<&LandingRow>,
     ) -> Result<LandingJoin, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let muted = recipient.is_some_and(|reader| {
@@ -462,32 +523,58 @@ impl VaporStore {
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
-                "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL FROM landings \
+                "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL, url, merge, person_watch, withdrawals FROM landings \
                  WHERE host = ?1 AND repo = ?2 AND pr = ?3",
                 &key,
             )?;
             let running = existing.first().filter(|row| row.get_i64(1) != 0);
+            // A registration may join another fresh registration, but must
+            // never replace a watch cancelled during its forge lookup.
+            let changed = match (before, existing.first()) {
+                (Some(old), Some(row)) if old.id == row.text(0) => {
+                    old.next_poll.is_some() != running.is_some()
+                        || old.withdrawals != row.get_u64(6)
+                }
+                (Some(old), _) if old.next_poll.is_some() => true,
+                (_, Some(row)) => running.is_none() || row.get_u64(6) != 0,
+                (_, None) => false,
+            };
+            if changed {
+                return Ok(LandingJoin::Cancelling);
+            }
+            // The key's host identifies the local machine. Keep that key for
+            // rollback, and check the forge here before changing any row.
+            if running.is_some_and(|row| row.get_string(3) != new.url) {
+                return Ok(LandingJoin::DifferentUrl);
+            }
             if running.is_some_and(|row| row.get_i64(2) != 0) {
                 return Ok(LandingJoin::Cancelling);
             }
             let (id, created) = match running {
                 Some(row) => {
                     let id = row.get_string(0);
-                    if forbid_foreign_session {
+                    let mut shared = false;
+                    if session_scoped {
+                        let Some((caller, _)) = new.session else {
+                            return Ok(LandingJoin::ForeignSession);
+                        };
                         let owners = conn.query(
                             "SELECT session FROM landing_sessions WHERE landing_id = ?1",
                             &[id.as_str().into()],
                         )?;
-                        if !owners.is_empty() {
-                            let allowed = new.session.is_some_and(|(caller, _)| {
-                                owners.iter().any(|r| r.get_string(0) == caller)
-                            });
-                            if !allowed {
-                                return Ok(LandingJoin::ForeignSession);
-                            }
+                        let owns = owners.iter().any(|s| s.get_string(0) == caller);
+                        // Everyone may watch. Changing another caller's watch
+                        // to a merge requires an explicit request.
+                        if !owns && new.merge && row.get_i64(4) == 0 && !new.upgrade_merge {
+                            return Ok(LandingJoin::ForeignSession);
                         }
+                        shared = row.get_i64(5) != 0 || owners.iter().any(|s| s.get_string(0) != caller);
                     }
-                    if new.upgrade_merge && new.merge {
+                    if shared && row.get_i64(4) != 0 {
+                        // A co-owner cannot change the chosen strategy or turn off another merge.
+                        conn.execute("UPDATE landings SET updated = ?2, next_poll = ?2 WHERE id = ?1",
+                            &[id.as_str().into(), now.into()])?;
+                    } else if new.upgrade_merge && new.merge {
                         conn.execute(
                             "UPDATE landings SET merge = 1, merge_method = ?2, updated = ?3, \
                              next_poll = ?3 WHERE id = ?1",
@@ -549,25 +636,60 @@ impl VaporStore {
                     (new.id.to_owned(), true)
                 }
             };
+            let params = [id.as_str().into()];
+            if !new.merge && !new.preserve_merge && !session_scoped {
+                conn.execute("UPDATE landing_sessions SET wants_merge = 0 WHERE landing_id = ?1", &params)?;
+                conn.execute("UPDATE landings SET person_merge = 0 WHERE id = ?1", &params)?;
+            }
             if let Some((session, wrapper)) = new.session {
                 conn.execute(
-                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(landing_id, session) DO UPDATE SET \
-                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0 \
+                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted, wants_merge)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6 AND (SELECT merge FROM landings WHERE id = ?1))
+                     ON CONFLICT(landing_id, session) DO UPDATE SET
+                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0,
+                     wants_merge = CASE WHEN ?7 THEN wants_merge ELSE excluded.wants_merge END
                      WHERE excluded.muted = 0",
-                    &[
-                        id.as_str().into(),
-                        session.into(),
-                        opt_text(wrapper),
-                        now.into(),
-                        muted.into(),
-                    ],
+                    &[id.as_str().into(), session.into(), opt_text(wrapper), now.into(), muted.into(),
+                        new.merge.into(), new.preserve_merge.into()],
                 )?;
+                if session_scoped && !new.merge && !new.preserve_merge {
+                    Self::retain_merge(conn, &id, now)?;
+                }
+            } else {
+                conn.execute("UPDATE landings SET person_watch = 1,
+                    person_merge = person_merge OR (merge AND ?2) WHERE id = ?1",
+                    &[id.as_str().into(), new.merge.into()])?;
             }
             let row = landing_rows(conn, "WHERE id = ?1", &[id.into()])?
                 .pop()
                 .ok_or("the registered landing is missing")?;
             Ok(LandingJoin::Joined(Box::new(row), created))
+        })
+    }
+
+    /// On startup, bring forward watches this build can no longer poll.
+    /// Leave the retry schedules of all other watches alone.
+    pub fn landing_wake_where(
+        &self,
+        host: &str,
+        now: u64,
+        wake: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            let future = conn.query(
+                "SELECT id, url FROM landings WHERE host = ?1 AND next_poll > ?2",
+                &[host.into(), now.into()],
+            )?;
+            for row in future {
+                if wake(row.text(1)) {
+                    conn.execute(
+                        "UPDATE landings SET next_poll = ?2 WHERE id = ?1",
+                        &[row.text(0).into(), now.into()],
+                    )?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -590,21 +712,215 @@ impl VaporStore {
 
     /// Stores what a step left. Returns `false` when the landing is gone.
     pub fn landing_save(&self, save: &LandingSave<'_>, now: u64) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = guard.conn.execute(
-            "UPDATE landings SET phase = ?2, head_sha = ?3, merge_sha = ?4, state_json = ?5, \
-             next_poll = ?6, updated = ?7 WHERE id = ?1",
-            &[
-                save.id.into(),
-                save.phase.into(),
-                opt_text(save.head_sha),
-                opt_text(save.merge_sha),
-                save.state_json.into(),
-                opt(save.next_poll),
-                now.into(),
-            ],
+        self.landing_save_with_waiters(save, now, 0, &[])
+    }
+
+    /// A step that remembers a notification must also leave its fallback
+    /// somewhere durable. A reset and a session leaving use this same lock.
+    pub fn landing_save_with_waiters(
+        &self,
+        save: &LandingSave<'_>,
+        now: u64,
+        seq: u64,
+        waiting: &[LandingWaitMessage<'_>],
+    ) -> Result<bool, String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            // A withdrawal can arrive while GitHub is enabling auto-merge.
+            // Do not postpone it when the in-flight step saves its receipt.
+            let changed = conn.execute(
+                "UPDATE landings SET phase = ?2, head_sha = ?3, merge_sha = ?4, state_json = ?5, \
+                 next_poll = CASE WHEN ?6 IS NOT NULL AND NOT merge AND ?4 IS NOT NULL
+                                  THEN ?7 ELSE ?6 END, updated = ?7,
+                 merge_event = CASE WHEN merge_sha = ?4 THEN merge_event END,
+                 recall_started = CASE WHEN merge_sha IS ?4 THEN recall_started END,
+                 recall_failures = CASE WHEN merge_sha IS ?4 THEN recall_failures ELSE 0 END WHERE id = ?1",
+                &[
+                    save.id.into(),
+                    save.phase.into(),
+                    opt_text(save.head_sha),
+                    opt_text(save.merge_sha),
+                    save.state_json.into(),
+                    opt(save.next_poll),
+                    now.into(),
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            for message in waiting {
+                let reader = message.recipient;
+                let (Some(record), Some(wrapper)) =
+                    (reader.current_record(), reader.wrapper.as_deref())
+                else {
+                    continue;
+                };
+                conn.execute(
+                    "INSERT INTO landing_wait_messages
+                     (host, landing_id, session, wrapper_session, message_id, text, seq, merge_only, created)
+                     SELECT host, id, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM landings
+                     WHERE id = ?1 AND EXISTS (SELECT 1 FROM landing_sessions
+                         WHERE landing_id = ?1 AND session = ?2 AND muted = 0)
+                     ON CONFLICT(landing_id, session, message_id) DO NOTHING",
+                    &[
+                        save.id.into(),
+                        record.into(),
+                        wrapper.into(),
+                        message.key.into(),
+                        message.text.into(),
+                        seq.into(),
+                        message.merge_only.into(),
+                        now.into(),
+                    ],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Retire only the lines covered by this recipient's reply.
+    pub fn landing_ack_waiter(
+        &self,
+        id: &str,
+        recipient: &LandingRecipient,
+        seq: u64,
+        want_merge: bool,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        if let (Some(record), Some(wrapper)) =
+            (recipient.current_record(), recipient.wrapper.as_deref())
+        {
+            guard.conn.execute(
+                "DELETE FROM landing_wait_messages WHERE landing_id = ?1 AND session = ?2
+                 AND wrapper_session = ?3 AND seq <= ?4 AND (merge_only = 0 OR ?5)",
+                &[
+                    id.into(),
+                    record.into(),
+                    wrapper.into(),
+                    seq.into(),
+                    want_merge.into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Move unclaimed lines to the ordinary inbox atomically. The caller
+    /// holds the waiter lock, so a concurrent acknowledgment cannot race this.
+    pub fn landing_release_waiters(
+        &self,
+        host: &str,
+        mut held: impl FnMut(&str, &str, &str, u64) -> bool,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            let pending = conn.query(
+                "SELECT rowid, landing_id, session, wrapper_session, seq, message_id
+                 FROM landing_wait_messages WHERE host = ?1 ORDER BY rowid",
+                &[host.into()],
+            )?;
+            for row in pending {
+                let record = row.text(2);
+                if held(row.text(1), record, row.text(3), row.get_u64(4)) {
+                    continue;
+                }
+                let key = Self::landing_message_id(conn, row.text(5), record)?;
+                let rowid = row.get_u64(0);
+                conn.execute(
+                    "INSERT INTO session_inbox
+                     (id, session, wrapper_session, text, source, state, created)
+                     SELECT ?2, session, wrapper_session, text, 'landing', 'queued', created
+                     FROM landing_wait_messages WHERE rowid = ?1 ON CONFLICT(id) DO NOTHING",
+                    &[rowid.into(), key.into()],
+                )?;
+                conn.execute(
+                    "DELETE FROM landing_wait_messages WHERE rowid = ?1",
+                    &[rowid.into()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn retain_merge(conn: &SqliteConn, id: &str, now: u64) -> Result<(), String> {
+        conn.execute(
+            "UPDATE landings SET updated = ?2, next_poll = ?2, merge = 0
+            WHERE id = ?1 AND next_poll IS NOT NULL AND merge AND NOT person_merge AND NOT EXISTS (
+                SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND wants_merge
+            )",
+            &[id.into(), now.into()],
         )?;
-        Ok(changed > 0)
+        Ok(())
+    }
+
+    /// Check membership and decide whether this is the last caller in one
+    /// transaction. A reset mutes messages but leaves the session free to cancel.
+    /// A join racing the last cancellation sees the cancel.
+    pub fn landing_leave(&self, id: &str, record: &str, now: u64) -> Result<LandingLeave, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let key = [id.into(), record.into()];
+            let rows = conn.query(
+                "SELECT next_poll IS NOT NULL AND (person_watch OR EXISTS (
+                SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session != ?2
+            )) FROM landings WHERE id = ?1 AND EXISTS (
+                SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2
+            )",
+                &key,
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(LandingLeave::Forbidden);
+            };
+            if row.get_i64(0) == 0 {
+                conn.execute(
+                    "UPDATE landings SET cancel_requested = COALESCE(cancel_requested, ?2),
+                    next_poll = ?2 WHERE id = ?1 AND next_poll IS NOT NULL",
+                    &[id.into(), now.into()],
+                )?;
+                return Ok(LandingLeave::Last);
+            }
+            conn.execute(
+                "DELETE FROM landing_wait_messages WHERE landing_id = ?1 AND session = ?2",
+                &key,
+            )?;
+            conn.execute(
+                "DELETE FROM landing_sessions WHERE landing_id = ?1 AND session = ?2",
+                &key,
+            )?;
+            conn.execute(
+                "UPDATE landings SET withdrawals = withdrawals + 1 WHERE id = ?1",
+                &[id.into()],
+            )?;
+            conn.execute(
+                "UPDATE session_inbox SET state = 'failed', outcome = ?4, settled_at = ?3
+                WHERE session = ?2 AND source = 'landing' AND state = 'queued'
+                AND id >= 'landing/' || ?1 || '/' AND id < 'landing/' || ?1 || '0'",
+                &[id.into(), record.into(), now.into(), INBOX_STALE.into()],
+            )?;
+            Self::retain_merge(conn, id, now)?;
+            Ok(LandingLeave::Left)
+        })
+    }
+
+    /// A session can withdraw its request after the last read of the forge.
+    pub fn landing_begin_merge(&self, id: &str, sha: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.conn.execute(
+            "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1
+            AND merge = 1 AND next_poll IS NOT NULL AND cancel_requested IS NULL",
+            &[id.into(), sha.into()],
+        )? != 0)
+    }
+
+    /// Save the receipt before the rest of the step, including when a
+    /// cancellation arrived while the forge was answering.
+    pub fn landing_confirm_merge(&self, id: &str, sha: &str, event: &str) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.execute(
+            "UPDATE landings SET merge_event = ?3 WHERE id = ?1 AND merge_sha = ?2 AND next_poll IS NOT NULL",
+            &[id.into(), sha.into(), event.into()],
+        )?;
+        Ok(())
     }
 
     /// Records a cancel of a running landing for the daemon to carry out, and
@@ -626,10 +942,31 @@ impl VaporStore {
     pub fn landing_merge_sha(&self, id: &str, merge_sha: Option<&str>) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.conn.execute(
-            "UPDATE landings SET merge_sha = ?2 WHERE id = ?1",
+            "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1",
             &[id.into(), opt_text(merge_sha)],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Count only failed attempts, including those before a restart.
+    pub fn landing_recall_failed(&self, id: &str, now: u64) -> Result<(), String> {
+        self.lock().conn.execute(
+            "UPDATE landings SET recall_started = COALESCE(recall_started, ?2),
+             recall_failures = recall_failures + 1 WHERE id = ?1
+             AND next_poll IS NOT NULL",
+            &[id.into(), now.into()],
+        )?;
+        Ok(())
+    }
+
+    /// Back off after an error without rewriting the receipt or a
+    /// cancellation that arrived while the forge was answering.
+    pub fn landing_retry(&self, id: &str, at: u64) -> Result<(), String> {
+        self.lock().conn.execute(
+            "UPDATE landings SET next_poll = ?2 WHERE id = ?1 AND next_poll IS NOT NULL",
+            &[id.into(), at.into()],
+        )?;
+        Ok(())
     }
 
     /// When the next landing of `host` is due, or `None` when none is running.
@@ -642,6 +979,21 @@ impl VaporStore {
         Ok(rows.first().and_then(|row| opt_u64(row, 0)))
     }
 
+    /// All running watches the old CLI could select by repository and number.
+    pub fn landing_urls_for_pr(
+        &self,
+        host: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Vec<String>, String> {
+        let rows = self.lock().conn.query(
+            "SELECT url FROM landings WHERE host = ?1 AND repo = ?2 COLLATE NOCASE
+             AND pr = ?3 AND next_poll IS NOT NULL",
+            &[host.into(), repo.into(), pr.into()],
+        )?;
+        Ok(rows.iter().map(|row| row.get_string(0)).collect())
+    }
+
     /// The landings of `host`, running or over, the newest first, at most `limit`.
     pub fn landings(&self, host: &str, limit: usize) -> Result<Vec<LandingRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,6 +1001,24 @@ impl VaporStore {
             &guard.conn,
             "WHERE host = ?1 ORDER BY created DESC, id LIMIT ?2",
             &[host.into(), (limit as u64).into()],
+        )
+    }
+
+    /// The landings of `host` that a session's conversation asked for, running or over, the
+    /// newest first, at most `limit`.
+    pub fn landings_of(
+        &self,
+        host: &str,
+        session: &str,
+        limit: usize,
+    ) -> Result<Vec<LandingRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        landing_rows(
+            &guard.conn,
+            "WHERE host = ?1 AND id IN (
+                 SELECT landing_id FROM landing_sessions WHERE session = ?2 AND NOT muted
+             ) ORDER BY created DESC, id LIMIT ?3",
+            &[host.into(), session.into(), (limit as u64).into()],
         )
     }
 
@@ -739,6 +1109,16 @@ impl VaporStore {
         })
     }
 
+    /// A correlation id identifies a message, but only the session it was
+    /// addressed to can send a reply.
+    pub fn inbox_recipient(&self, id: &str, session: &str, wrapper: &str) -> Result<bool, String> {
+        let rows = self.lock().conn.query(
+            "SELECT 1 FROM session_inbox WHERE id = ?1 AND session = ?2 AND wrapper_session = ?3",
+            &[id.into(), session.into(), wrapper.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// Queues a message. Returns `false`, storing nothing, when a message was
     /// already stored under `put.id`, whatever became of it. Also deletes messages
     /// older than [`INBOX_KEEP_SECS`].
@@ -748,7 +1128,6 @@ impl VaporStore {
 
     /// Store the line and its delivery mode together. A duplicate keeps both
     /// the original line and its original routing.
-    // spec[impl session.commands.durable+2]
     pub fn inbox_put_with_meta(
         &self,
         put: &InboxPut<'_>,
@@ -758,10 +1137,23 @@ impl VaporStore {
         Ok(self.inbox_put_checked(put, meta, None, now)? == Queued::Queued)
     }
 
+    // Inbox IDs are global. Keep the original key for the first reader
+    // and give each other record its own stable copy.
+    fn landing_message_id(conn: &SqliteConn, key: &str, session: &str) -> Result<String, String> {
+        let other = conn.query_cached(
+            "SELECT 1 FROM session_inbox WHERE id = ?1 AND session != ?2",
+            &[key.into(), session.into()],
+        )?;
+        Ok(if other.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{key}/to/{session}")
+        })
+    }
+
     /// A conversation reset can mute the recipient while the host is
     /// publishing the result. Serialize the registration check and insert
     /// with the reset so neither ordering can leave a stale notice queued.
-    // spec[impl session.commands.durable+2]
     pub fn inbox_put_checked(
         &self,
         put: &InboxPut<'_>,
@@ -771,13 +1163,14 @@ impl VaporStore {
     ) -> Result<Queued, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
+            if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id)? {
+                return Ok(Queued::NoSession);
+            }
+            let mut message_id = put.id.to_owned();
             if let Some(notice) = landing {
-                // A fresh registration can unmute the same record while an old
-                // fallback moves from the waiter list to the inbox.
-                if !notice.readers.iter().any(|r| {
-                    r.current_record() == Some(put.session)
-                        && r.wrapper.as_deref() == Some(put.wrapper_session)
-                })
+                // A fresh registration can unmute the same record while
+                // a notice from the old conversation is being published.
+                if !notice.readers.iter().any(|r| r.matches(put.session, put.wrapper_session))
                     || conn.query_cached(
                         "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",
                         &[notice.id.into(), put.session.into()],
@@ -785,8 +1178,8 @@ impl VaporStore {
                 {
                     return Ok(Queued::NoSession);
                 }
+                message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
-            super::selection_effects::prune_listings(conn, now)?;
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
             conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
             conn.execute("DELETE FROM session_inbox_meta WHERE created < ?1", &cutoff)?;
@@ -794,7 +1187,7 @@ impl VaporStore {
                 "INSERT OR IGNORE INTO session_inbox (id, session, wrapper_session, text, source, \
                  state, created) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6)",
                 &[
-                    put.id.into(),
+                    message_id.as_str().into(),
                     put.session.into(),
                     put.wrapper_session.into(),
                     put.text.into(),
@@ -805,7 +1198,7 @@ impl VaporStore {
             if added > 0
                 && let Some(meta) = meta
             {
-                crate::shepherd::put_inbox_meta(conn, put.id, meta, now)?;
+                crate::shepherd::put_inbox_meta(conn, &message_id, meta, now)?;
             }
             Ok(if added > 0 { Queued::Queued } else { Queued::AlreadyQueued })
         })
@@ -909,11 +1302,27 @@ impl VaporStore {
             if waiting.is_empty() {
                 return Ok(None);
             }
+            // What a mission that waits has for its workers stays queued under its key. Other
+            // senders can still reach the wrapper.
+            let mut withheld = std::collections::BTreeSet::new();
+            for row in &waiting {
+                let told = match row.source.as_str() {
+                    "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
+                    // A check that failed gives a worker something to do too.
+                    "landing" => !crate::missions::rests(conn, &row.session)?,
+                    _ => true,
+                };
+                if !told {
+                    withheld.insert(row.id.clone());
+                }
+            }
             // Expire before choosing a carrier, including after a lost claim.
             // The original row stays available with its delivery outcome.
-            // spec[impl session.commands.durable+2]
             let mut expired = Vec::new();
             waiting.retain(|row| {
+                if withheld.contains(&row.id) {
+                    return false;
+                }
                 if InboxMessage::live_deadline(&row.id, row.delivery_mode, row.created)
                     .is_some_and(|until| now >= until)
                 {
@@ -932,6 +1341,9 @@ impl VaporStore {
             };
             decided.drop.extend(expired);
             for (id, outcome) in &decided.drop {
+                if withheld.contains(id) {
+                    continue;
+                }
                 conn.execute(
                     "UPDATE session_inbox SET state = 'failed', outcome = ?3, settled_at = ?4 \
                      WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",
@@ -946,6 +1358,10 @@ impl VaporStore {
             let Some(claim) = decided.claim else {
                 return Ok(None);
             };
+            if withheld.contains(&claim.id) || claim.carries.iter().any(|id| withheld.contains(id))
+            {
+                return Ok(None);
+            }
             let claimed = conn.execute(
                 "UPDATE session_inbox SET state = 'claimed', claimed_at = ?3, carrier = NULL \
                  WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",
@@ -967,7 +1383,10 @@ impl VaporStore {
                 )?;
             }
             let meta = crate::shepherd::get_inbox_meta(conn, &claim.id)?.unwrap_or_default();
+            // A claim that ran out leaves its time.
+            let offered = |row: &InboxRow| row.id == claim.id && row.claimed_at.is_some();
             Ok(Some(InboxMessage {
+                offered_before: waiting.iter().any(offered),
                 expires_at_secs: InboxMessage::live_deadline(
                     &claim.id,
                     meta.delivery_mode,
@@ -1042,10 +1461,8 @@ impl VaporStore {
     /// started in the same terminal (`/new` or `/clear`) does not receive notifications
     /// from the previous conversation.
     ///
-    /// Provably untyped `requeue = 0` mission-effect prompts transition to `cancelled`;
-    /// remaining waiting or claimed rows transition to `failed`/`stale`. Running
-    /// landings keep polling and merging, and re-registering a landing from the new
-    /// conversation clears `muted`.
+    /// Running landings keep polling and merging, and re-registering a landing from the
+    /// new conversation clears `muted`.
     pub fn inbox_reset(
         &self,
         wrapper_session: &str,
@@ -1054,33 +1471,21 @@ impl VaporStore {
     ) -> Result<usize, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.conn.with_tx(|conn| {
-            let has_requeue = !conn
-                .query_cached(
-                    "SELECT 1 FROM pragma_table_info('session_inbox') WHERE name = 'requeue'",
-                    &[],
-                )?
-                .is_empty();
-            let cancelled = if has_requeue {
-                conn.execute(
-                    "UPDATE session_inbox SET state = 'cancelled', outcome = 'cancelled', \
-                     settled_at = ?2, carrier = NULL \
-                     WHERE wrapper_session = ?1 AND state = 'queued' AND requeue = 0",
-                    &[wrapper_session.into(), now.into()],
-                )?
-            } else {
-                0
-            };
             let retired = conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
                  carrier = NULL WHERE wrapper_session = ?1 AND state IN ('queued', 'claimed')",
                 &[wrapper_session.into(), INBOX_STALE.into(), now.into()],
             )?;
             conn.execute(
+                "DELETE FROM landing_wait_messages WHERE wrapper_session = ?1 OR session = ?2",
+                &[wrapper_session.into(), opt_text(session_record)],
+            )?;
+            conn.execute(
                 "UPDATE landing_sessions SET muted = 1 \
                  WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
                 &[wrapper_session.into(), opt_text(session_record)],
             )?;
-            Ok(cancelled + retired)
+            Ok(retired)
         })?;
         // The same lock covers the join and the successful reset. Match
         // either identity, as for registrations already stored above.
@@ -1132,15 +1537,8 @@ impl VaporStore {
             .conn
             .query(
                 &format!(
-                    "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM (
-                       SELECT {INBOX_COLUMNS},rowid AS tie FROM session_inbox WHERE session=?1
-                       UNION ALL
-                       SELECT 'selection/'||request,task,'','','selection',
-                         CASE phase WHEN 'queued' THEN 'queued' WHEN 'delivered' THEN 'delivered'
-                           WHEN 'refused' THEN 'failed' ELSE 'claimed' END,
-                         listed_at,started,settled,phase,0
-                       FROM _vapor_selection_effects WHERE task=?1 AND listed_at IS NOT NULL
-                     ) AS i ORDER BY created,tie,id"
+                    "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i
+                     WHERE session=?1 ORDER BY created,rowid"
                 ),
                 &[session.into()],
             )?
@@ -1191,6 +1589,152 @@ mod tests {
             wrapper_session: "wrapper-1",
             text,
             source: "landing",
+        }
+    }
+
+    #[test]
+    fn a_failed_waiter_save_or_inbox_transfer_can_be_retried() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let (before, _) = db.landing_register(&new("l1", 84, "first"), 100).unwrap();
+        let recipient = db.landing_recipient("first", Some("wrapper-1"));
+        let waiting = [LandingWaitMessage {
+            recipient: &recipient,
+            key: "landing/l1/merged",
+            text: "Pull request o/r#84 merged.",
+            merge_only: false,
+        }];
+        let step = save("l1", "merged", None);
+        let commit = || db.landing_save_with_waiters(&step, 110, 1, &waiting);
+        let release = || db.landing_release_waiters(HOST, |_, _, _, _| false);
+        let sql = |stmt: &str| db.lock().conn.exec_batch(stmt).unwrap();
+
+        sql(
+            "CREATE TEMP TRIGGER fail_save BEFORE INSERT ON landing_wait_messages
+             BEGIN SELECT RAISE(ABORT, 'interrupted save'); END;",
+        );
+        assert!(commit().is_err());
+        assert_eq!(db.landing("l1").unwrap().unwrap(), before);
+        sql("DROP TRIGGER fail_save");
+        assert!(commit().unwrap());
+        assert!(db.inbox("first").unwrap().is_empty());
+
+        // Fail between inserting the line and retiring the saved copy.
+        sql(
+            "CREATE TEMP TRIGGER fail_transfer BEFORE DELETE ON landing_wait_messages
+             BEGIN SELECT RAISE(ABORT, 'interrupted transfer'); END;",
+        );
+        assert!(release().is_err());
+        assert!(db.inbox("first").unwrap().is_empty());
+        sql("DROP TRIGGER fail_transfer");
+        release().unwrap();
+        release().unwrap();
+        let rows = db.inbox("first").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, waiting[0].key);
+    }
+
+    #[test]
+    fn a_session_has_the_landings_that_its_own_conversation_asked_for() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let elsewhere = NewLanding {
+            host: "another",
+            ..new("l5", 5, "first")
+        };
+        for (landing, at) in [
+            (new("l1", 1, "first"), 100),
+            (new("l2", 2, "first"), 110),
+            (new("l2", 2, "second"), 120),
+            (new("l3", 3, "second"), 130),
+            (elsewhere, 140),
+        ] {
+            db.landing_register(&landing, at).unwrap();
+        }
+        let of = |session: &str| -> Vec<String> {
+            let rows = db.landings_of(HOST, session, 8).unwrap();
+            rows.into_iter().map(|row| row.id).collect()
+        };
+        assert_eq!(of("first"), ["l2", "l1"]);
+        assert_eq!(of("second"), ["l3", "l2"]);
+        assert!(of("third").is_empty());
+        assert_eq!(db.landings_of(HOST, "first", 1).unwrap()[0].id, "l2");
+
+        // `/new` in the terminal begins another conversation.
+        db.inbox_reset("elsewhere", Some("first"), 150).unwrap();
+        assert!(of("first").is_empty());
+        assert_eq!(of("second"), ["l3", "l2"]);
+    }
+
+    #[test]
+    fn a_waiter_confirms_only_its_sequence_and_the_kind_it_requested() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("l1", 84, "first"), 100).unwrap();
+        let recipient = db.landing_recipient("first", Some("wrapper-1"));
+        let step = save("l1", "checking", Some(120));
+        for (seq, key, merge_only) in [
+            (1, "landing/l1/failed/one", false),
+            (2, "landing/l1/merge_failed/two", true),
+            (3, "landing/l1/failed/three", false),
+        ] {
+            let message = LandingWaitMessage {
+                recipient: &recipient,
+                key,
+                text: "Check failed.",
+                merge_only,
+            };
+            db.landing_save_with_waiters(&step, 100 + seq, seq, &[message])
+                .unwrap();
+        }
+        db.landing_ack_waiter("l1", &recipient, 2, false).unwrap();
+        db.landing_release_waiters("other", |_, _, _, _| false)
+            .unwrap();
+        assert!(db.inbox("first").unwrap().is_empty());
+        db.landing_release_waiters(HOST, |_, _, _, _| false)
+            .unwrap();
+        let rows = db.inbox("first").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "landing/l1/merge_failed/two");
+        assert_eq!(rows[1].id, "landing/l1/failed/three");
+    }
+
+    #[test]
+    fn a_registration_cannot_change_a_running_watch_on_another_forge() {
+        for url in [
+            "https://git.example/o/r/pull/84",
+            "https://gitlab.com/o/r/-/merge_requests/84",
+        ] {
+            let store = VaporStore::open_in_memory(HOST).unwrap();
+            let watch = NewLanding {
+                url,
+                merge: false,
+                ..new("old", 84, "first")
+            };
+            let (before, _) = store.landing_register(&watch, 100).unwrap();
+            let request = NewLanding {
+                upgrade_merge: true,
+                merge_method: "rebase",
+                ..new("fresh", 84, "second")
+            };
+            // Another registration can win the race during the forge lookup.
+            assert_eq!(
+                store.landing_join_checked(&request, false, 110).unwrap(),
+                LandingJoin::DifferentUrl
+            );
+            let watch_only = NewLanding {
+                merge: false,
+                upgrade_merge: false,
+                ..request
+            };
+            assert!(store.landing_register(&watch_only, 120).is_err());
+            assert_eq!(store.landing("old").unwrap().unwrap(), before);
+
+            // Once the watch ends, the old key can serve a fresh landing.
+            store
+                .landing_save(&save("old", "abandoned", None), 130)
+                .unwrap();
+            let (after, created) = store.landing_register(&request, 140).unwrap();
+            assert!(created && after.merge);
+            assert_eq!(after.url, request.url);
+            assert!(store.landing("old").unwrap().is_none());
         }
     }
 
@@ -1355,7 +1899,6 @@ mod tests {
         assert!(left.contains(&"a".to_owned()) && left.contains(&"d".to_owned()));
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn late_session_messages_stay_in_history_without_blocking_the_next_claim() {
         use MessageDeliveryMode::{BtwSideChat, MainTurn, UrgentInterrupt};
@@ -1386,7 +1929,31 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_message_that_is_offered_again_says_so() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let meta = InboxMessageMeta::default();
+        store
+            .inbox_put_with_meta(&put("msg/q", "Status?"), Some(&meta), 100)
+            .unwrap();
+        let offered = |now| {
+            let message = store.inbox_claim_message("wrapper-1", now, |waiting, _| {
+                let claim = waiting.first().map(|first| InboxClaim {
+                    id: first.id.clone(),
+                    text: first.text.clone(),
+                    carries: Vec::new(),
+                });
+                let drop = Vec::new();
+                Ok(InboxPlan { drop, claim })
+            });
+            message.unwrap().map(|message| message.offered_before)
+        };
+        assert_eq!(offered(101), Some(false));
+        // The session can still have it.
+        assert_eq!(offered(102), None);
+        assert_eq!(offered(101 + INBOX_CLAIM_SECS), Some(true));
+    }
+
     #[test]
     fn a_lost_claim_cannot_extend_an_urgent_messages_lifetime() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1409,7 +1976,6 @@ mod tests {
         assert_eq!(rows[0].outcome.as_deref(), Some("expired"));
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_failed_side_message_cannot_reappear_as_a_main_turn() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1872,7 +2438,190 @@ mod tests {
     }
 
     #[test]
-    fn preserve_merge_and_foreign_session_policy_keep_running_landings_isolated() {
+    fn a_new_attempt_cannot_reuse_an_old_enable_event() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("watch", 84, "session"), 100)
+            .unwrap();
+        assert!(db.landing_begin_merge("watch", "aaa1").unwrap());
+        db.landing_confirm_merge("watch", "aaa1", "event-1")
+            .unwrap();
+        let read = || db.landing("watch").unwrap().unwrap().merge_event;
+        assert_eq!(read().as_deref(), Some("event-1"));
+        assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
+        db.landing_confirm_merge("watch", "aaa1", "late").unwrap();
+        assert_eq!(read(), None);
+        db.landing_confirm_merge("watch", "bbb2", "event-2")
+            .unwrap();
+        assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
+        assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn leaving_a_finished_watch_preserves_the_record_of_who_landed_it() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("done", 84, "a"), 100).unwrap();
+        db.landing_register(&new("done", 84, "b"), 101).unwrap();
+        db.landing_save(&save("done", "merged", None), 102).unwrap();
+        let before = db.landing("done").unwrap();
+        db.landing_leave("done", "a", 103).unwrap();
+        assert_eq!(db.landing("done").unwrap(), before);
+    }
+
+    #[test]
+    fn migration_keeps_each_old_merge_with_its_sessions_or_the_person() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("shared", 84, "a"), 10).unwrap();
+        db.landing_register(&new("shared", 84, "b"), 10).unwrap();
+        db.landing_register(
+            &NewLanding {
+                session: None,
+                ..new("person", 85, "")
+            },
+            10,
+        )
+        .unwrap();
+        db.landing_register(
+            &NewLanding {
+                merge: false,
+                ..new("watch", 86, "c")
+            },
+            10,
+        )
+        .unwrap();
+        {
+            let guard = db.lock();
+            // Reproduce the schema before ownership was recorded.
+            guard
+                .conn
+                .exec_batch(
+                    "ALTER TABLE landing_sessions DROP COLUMN wants_merge;
+                 ALTER TABLE landings DROP COLUMN person_merge;
+                 ALTER TABLE landings DROP COLUMN person_watch;",
+                )
+                .unwrap();
+            migrate(&guard.conn).unwrap();
+        }
+        for (id, pr) in [("shared", 84), ("person", 85), ("watch", 86)] {
+            let join = NewLanding {
+                upgrade_merge: true,
+                ..new("new", pr, "later")
+            };
+            db.landing_join_checked(&join, true, 11).unwrap();
+            // Another open must not turn the watch-only session into an owner.
+            migrate(&db.lock().conn).unwrap();
+            assert_eq!(
+                db.landing_leave(id, "later", 12).unwrap(),
+                LandingLeave::Left
+            );
+            assert_eq!(db.landing(id).unwrap().unwrap().merge, id != "watch");
+        }
+        db.landing_leave("shared", "a", 13).unwrap();
+        assert!(db.landing("shared").unwrap().unwrap().merge);
+    }
+
+    #[test]
+    fn a_merge_turned_off_by_0_7_85_stays_off_after_a_later_requester_leaves() {
+        let dir = crate::TestDir::new("landing-rollback");
+        let path = dir.join("vapor.db");
+        {
+            let db = VaporStore::open(&path, HOST).unwrap();
+            let session = new("shared", 84, "a");
+            db.landing_register(&session, 10).unwrap();
+            let person = NewLanding {
+                session: None,
+                ..session
+            };
+            assert!(db.landing_register(&person, 11).unwrap().0.merge);
+
+            // The older build records its own schema mark. Its --no-merge
+            // write knows nothing about either caller's individual request.
+            db.lock()
+                .conn
+                .exec_batch(
+                    "UPDATE _vapor_meta SET value = '0.7.85' WHERE key = 'schema_build';
+                     UPDATE landings SET merge = 0, updated = 12, next_poll = 12 WHERE id = 'shared';",
+                )
+                .unwrap();
+        }
+
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let later = NewLanding {
+            upgrade_merge: true,
+            ..new("ignored", 84, "later")
+        };
+        assert!(matches!(
+            db.landing_join_checked(&later, true, 13).unwrap(),
+            LandingJoin::Joined(row, false) if row.merge
+        ));
+        assert_eq!(
+            db.landing_leave("shared", "later", 14).unwrap(),
+            LandingLeave::Left
+        );
+        assert!(!db.landing("shared").unwrap().unwrap().merge);
+        assert!(!db.landing_begin_merge("shared", "head").unwrap());
+        // Both original watchers remain, even though neither wants a merge.
+        assert_eq!(
+            db.landing_leave("shared", "a", 15).unwrap(),
+            LandingLeave::Left
+        );
+    }
+
+    #[test]
+    fn leaving_a_shared_landing_withdraws_only_the_callers_merge_request() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let watch = NewLanding {
+            merge: false,
+            ..new("watch", 84, "a")
+        };
+        db.landing_register(&watch, 100).unwrap();
+        assert_eq!(
+            db.landing_leave("watch", "b", 101).unwrap(),
+            LandingLeave::Forbidden
+        );
+        for caller in ["b", "c"] {
+            let request = NewLanding {
+                upgrade_merge: true,
+                ..new("ignored", 84, caller)
+            };
+            assert!(matches!(
+                db.landing_join_checked(&request, true, 102).unwrap(),
+                LandingJoin::Joined(_, false)
+            ));
+        }
+        assert_eq!(
+            db.landing_leave("watch", "b", 103).unwrap(),
+            LandingLeave::Left
+        );
+        assert!(db.landing("watch").unwrap().unwrap().merge);
+        let before = db.landing("watch").unwrap().unwrap();
+        assert_eq!(
+            db.landing_leave("watch", "c", 104).unwrap(),
+            LandingLeave::Left
+        );
+        let upgrade = NewLanding {
+            upgrade_merge: true,
+            ..new("late", 84, "c")
+        };
+        assert_eq!(
+            db.landing_join_after_lookup(&upgrade, true, 104, None, Some(&before))
+                .unwrap(),
+            LandingJoin::Cancelling
+        );
+        let row = db.landing("watch").unwrap().unwrap();
+        assert!(!row.merge && row.cancel_requested.is_none());
+        assert!(!db.landing_begin_merge("watch", "head").unwrap());
+        assert_eq!(
+            db.landing_leave("watch", "a", 105).unwrap(),
+            LandingLeave::Last
+        );
+        assert_eq!(
+            db.landing_join_checked(&watch, true, 106).unwrap(),
+            LandingJoin::Cancelling
+        );
+    }
+
+    #[test]
+    fn a_new_watcher_neither_owns_nor_cancels_another_sessions_merge() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
 
         // When no landing is running, `preserve_merge: true` with `merge: false` still creates watch-only.
@@ -1890,8 +2639,13 @@ mod tests {
             "l-watch"
         );
 
-        // On a running `--merge` landing owned by `record-1`, a foreign session is refused
-        // when `forbid_foreign_session` is true, and `preserve_merge` keeps `merge == true`.
+        // Joining to watch does not authorize a merge on someone else's watch.
+        assert_eq!(
+            store
+                .landing_join_checked(&new("ignored", 90, "record-2"), true, 101)
+                .unwrap(),
+            LandingJoin::ForeignSession
+        );
         let (owner_row, created) = store
             .landing_register(&new("l-merge", 91, "record-1"), 100)
             .unwrap();
@@ -1903,15 +2657,13 @@ mod tests {
             session: Some(("record-2", Some("wrapper-2"))),
             ..new("ignored", 91, "")
         };
-        assert_eq!(
+        assert!(matches!(
             store.landing_join_checked(&foreign, true, 110).unwrap(),
-            LandingJoin::ForeignSession
-        );
-        let untouched = store.landing_for_pr(HOST, "o/r", 91).unwrap().unwrap();
-        assert!(untouched.merge);
-        assert_eq!(untouched.updated, 100);
-        assert_eq!(untouched.sessions.len(), 1);
-        assert_eq!(untouched.sessions[0].session, "record-1");
+            LandingJoin::Joined(_, false)
+        ));
+        let shared = store.landing_for_pr(HOST, "o/r", 91).unwrap().unwrap();
+        assert!(shared.merge);
+        assert_eq!(shared.sessions.len(), 2);
 
         // The owning session (or an unconstrained join with `preserve_merge: true`) keeps `merge == true`.
         let same_owner_watch = NewLanding {
@@ -1930,9 +2682,15 @@ mod tests {
             }
             other => panic!("unexpected join outcome: {other:?}"),
         }
+        assert_eq!(
+            store.landing_leave("l-merge", "record-1", 130).unwrap(),
+            LandingLeave::Left
+        );
+        let remaining = store.landing("l-merge").unwrap().unwrap();
+        assert!(!remaining.merge);
+        assert_eq!(remaining.sessions[0].session, "record-2");
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_landing_notice_must_match_its_recipient() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1961,7 +2719,6 @@ mod tests {
         assert!(store.inbox("record-1").unwrap().is_empty());
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_detached_fallback_cannot_enter_a_new_conversation_with_the_same_record() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -1995,7 +2752,6 @@ mod tests {
         assert_eq!(queue(&fresh), Queued::AlreadyQueued);
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_late_forge_reply_cannot_overwrite_a_new_readers_registration() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
@@ -2011,7 +2767,7 @@ mod tests {
         let (row, _) = store.landing_register(&current, 111).unwrap();
         let late = new("old", 84, "record-1");
         let LandingJoin::Joined(after, false) = store
-            .landing_join_after_lookup(&late, false, 112, Some(stale))
+            .landing_join_after_lookup(&late, false, 112, Some(stale), None)
             .unwrap()
         else {
             panic!("the watch should continue")
@@ -2022,7 +2778,7 @@ mod tests {
             ..new("other", 85, "record-2")
         };
         let LandingJoin::Joined(row, true) = store
-            .landing_join_after_lookup(&unrelated, false, 113, Some(other))
+            .landing_join_after_lookup(&unrelated, false, 113, Some(other), None)
             .unwrap()
         else {
             panic!("the second watch should start")
@@ -2130,37 +2886,5 @@ mod tests {
             .inbox_reset("wrapper-reattached", Some("record-1"), 150)
             .unwrap();
         assert!(store.landing("l-1").unwrap().unwrap().sessions[0].muted);
-
-        // A never-claimed `requeue = 0` mission-effect row cancels cleanly rather than `stale`.
-        store.enable_mission_shadow(HOST).unwrap();
-        store.enable_mission_effects().unwrap();
-        {
-            let guard = store.inner.lock().unwrap();
-            guard
-                .conn
-                .execute(
-                    "INSERT INTO session_inbox \
-                     (id, session, wrapper_session, text, source, state, created, requeue) \
-                     VALUES ('mission/m1#fx=k1', 'record-1', 'wrapper-1', 'hi', 'mission', 'queued', 160, 0)",
-                    &[],
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            store
-                .inbox_reset("wrapper-1", Some("record-1"), 165)
-                .unwrap(),
-            1
-        );
-        let cancelled = store
-            .inbox("record-1")
-            .unwrap()
-            .into_iter()
-            .find(|r| r.id == "mission/m1#fx=k1")
-            .unwrap();
-        assert_eq!(
-            (cancelled.state.as_str(), cancelled.outcome.as_deref()),
-            ("cancelled", Some("cancelled"))
-        );
     }
 }

@@ -3,8 +3,8 @@
 
 //! Notification records over the daemon's own HTTP: an agent asks with its session
 //! token and cannot answer; the person answers once and a second answer is refused
-//! with the first; an answer from a page, through a name that resolved to loopback,
-//! or through Cloud Relay changes nothing; and the count is one query.
+//! with the first; an answer from a page or through a name that resolved to loopback
+//! changes nothing; and the count is one query.
 //!
 //! These run inside the `daemon_api` test binary, as the trigger tests do.
 
@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt as _;
 use vapor_events::Meta;
 use vapor_proto::{AccountId, AdoptSessionRequest, PoolEvent, ProviderKind, SessionId};
 use vapord::http::serve_tcp;
@@ -46,7 +47,8 @@ async fn raw(addr: SocketAddr, head: &str, body: &str) -> (u16, Value) {
 }
 
 async fn get(addr: SocketAddr, path: &str) -> Value {
-    let (status, body) = raw(addr, &format!("GET {path} HTTP/1.1\r\nHost: {addr}"), "").await;
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}");
+    let (status, body) = raw(addr, &head, "").await;
     assert_eq!(status, 200, "GET {path}: {body}");
     body
 }
@@ -58,64 +60,93 @@ async fn post_as(addr: SocketAddr, token: &str, path: &str, body: Value) -> (u16
     raw(addr, &head, &body.to_string()).await
 }
 
-/// A session the person started, reported with the local token, as the wrapper
-/// does: its session token.
-async fn session_token(state: &DaemonState, addr: SocketAddr, session: &str) -> String {
-    state
-        .adopt_session(AdoptSessionRequest {
-            pid: std::process::id(),
-            host_id: None,
+/// Hands a request to the daemon without a connection. The test process is the person, so
+/// what a session sends goes this way.
+async fn post_inside(state: &DaemonState, token: &str, path: &str, body: Value) -> (u16, Value) {
+    let request = axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let router = vapord::http::router(state.clone());
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+    let body = serde_json::from_slice(&bytes.unwrap());
+    (status, body.unwrap_or(Value::Null))
+}
+
+/// A session that the person started, and what its agent sends with its session token.
+struct Agent {
+    state: DaemonState,
+    token: String,
+    _wrapper: tokio::process::Child,
+}
+
+impl Agent {
+    async fn start(state: &DaemonState, session: &str) -> Self {
+        let wrapper = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        state
+            .adopt_session(AdoptSessionRequest {
+                pid: wrapper.id().unwrap(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let event = PoolEvent::SessionStarted {
             session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
             cwd: "/w".into(),
-            rex_session: None,
-            rex_block: None,
-            native_session_id: None,
-        })
-        .await
-        .unwrap();
-    let event = PoolEvent::SessionStarted {
-        session_id: SessionId(session.into()),
-        account_id: AccountId("claude:work".into()),
-        provider: ProviderKind::Claude,
-        cwd: "/w".into(),
-        started_at_secs: 1_765_000_000,
-    };
-    let body = json!({"id": "r1", "type": "session.started", "event": event});
-    let (status, pair) = post_as(addr, TOKEN, "/v2/events/reports", body).await;
-    assert_eq!(status, 200, "{pair}");
-    pair["session_token"].as_str().unwrap().to_owned()
+            started_at_secs: 1_765_000_000,
+        };
+        let report = json!({"id": "r1", "type": "session.started", "event": event});
+        let (status, pair) = post_inside(state, TOKEN, "/v2/events/reports", report).await;
+        assert_eq!(status, 200, "{pair}");
+        Self {
+            state: state.clone(),
+            token: pair["session_token"].as_str().unwrap().to_owned(),
+            _wrapper: wrapper,
+        }
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        post_inside(&self.state, &self.token, path, body).await
+    }
 }
 
 // An agent asks with its session token; it cannot answer, acknowledge, or snooze,
 // nor take back another session's request. The person answers; the asker's wait
 // returns the answer; a second answer is refused and names the first; an answer to
 // a version the person did not see is refused.
-// spec[verify notification.answer.not-agent]
-// spec[verify notification.answer.first-wins]
-// spec[verify notification.answer.seen-version]
-// spec[verify notification.answer.reaches-asker]
-// spec[verify notification.needs-you.declared]
-// spec[ref notification.count.same-everywhere+3]
 #[tokio::test]
 async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("notifications"));
-    assert!(meta.has_feature("local-notification-answer-v1"));
-    let session = session_token(&state, addr, "s1").await;
+    let agent = Agent::start(&state, "s1").await;
 
     let ask = json!({
         "request_id": "a1", "title": "Which database?",
         "request": {
             "answer": {"kind": "choice", "options": ["Postgres", "SQLite"]},
-            "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss", "surfaces": ["ios"]}],
+            "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss"}],
             "answer_path": "mailbox"
         }
     });
-    let (status, record) = post_as(addr, &session, "/v2/notifications", ask.clone()).await;
+    let (status, record) = agent.post("/v2/notifications", ask.clone()).await;
     assert_eq!(status, 200, "{record}");
     let record = record["notification"].clone();
     let id = record["id"].as_str().unwrap().to_owned();
@@ -123,7 +154,7 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     assert!(record["key"].as_str().unwrap().starts_with("session/"));
     // The same request again is the same record.
     assert_eq!(
-        post_as(addr, &session, "/v2/notifications", ask).await.1["notification"]["id"],
+        agent.post("/v2/notifications", ask).await.1["notification"]["id"],
         record["id"]
     );
     assert_eq!(
@@ -134,22 +165,20 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
 
     let answer = json!({"request_id": "x1", "action": "choose", "value": "SQLite"});
     for verb in ["answer", "acknowledge", "snooze"] {
-        let (status, body) = post_as(
-            addr,
-            &session,
-            &format!("/v2/notifications/{id}/{verb}"),
-            json!({"request_id": "x1", "action": "choose", "value": "SQLite", "seconds": 60}),
-        )
-        .await;
+        let (status, body) = agent
+            .post(
+                &format!("/v2/notifications/{id}/{verb}"),
+                json!({"request_id": "x1", "action": "choose", "value": "SQLite", "seconds": 60}),
+            )
+            .await;
         assert_eq!(status, 403, "a session token cannot {verb}: {body}");
     }
-    let (status, _) = post_as(
-        addr,
-        &session,
-        &format!("/v2/notifications/{id}/resolve"),
-        json!({"request_id": "x2", "reason": "answered"}),
-    )
-    .await;
+    let (status, _) = agent
+        .post(
+            &format!("/v2/notifications/{id}/resolve"),
+            json!({"request_id": "x2", "reason": "answered"}),
+        )
+        .await;
     assert_eq!(status, 403);
 
     // An answer to an earlier version than the record's is refused.
@@ -162,22 +191,6 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     .await;
     assert_eq!(status, 409, "{stale}");
     let seen = record["updated"].clone();
-    let route = format!("/v2/notifications/{id}/answer");
-    let bound = json!({"request_id":"bound", "action":"choose", "value":"SQLite",
-                       "host_id":state.host_id().0, "seen_updated":seen});
-    let mut foreign = bound.clone();
-    foreign["host_id"] = json!("different-host");
-    let (status, denied) = post_as(addr, TOKEN, &route, foreign).await;
-    assert_eq!(status, 403);
-    assert!(denied.get("notification").is_none());
-    let mut other_surface = bound.clone();
-    other_surface["request_id"] = json!("different-surface");
-    other_surface["action"] = json!("dismiss");
-    other_surface.as_object_mut().unwrap().remove("value");
-    assert_eq!(post_as(addr, TOKEN, &route, other_surface).await.0, 400);
-    let mut unversioned = bound.clone();
-    unversioned.as_object_mut().unwrap().remove("seen_updated");
-    assert_eq!(post_as(addr, TOKEN, &route, unversioned).await.0, 400);
 
     let asker = {
         let id = id.clone();
@@ -188,7 +201,6 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     let mut first = answer.clone();
     first["request_id"] = json!("p1");
     first["seen_updated"] = seen;
-    first["host_id"] = json!(state.host_id().0);
     let (status, applied) = post_as(
         addr,
         TOKEN,
@@ -229,23 +241,21 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
 
     // The agent takes back a request it asked; it cannot open records as another
     // session, and a wrapper token opens none.
-    let (_, second) = post_as(
-        addr,
-        &session,
-        "/v2/notifications",
-        json!({"request_id": "a2", "title": "Still there?"}),
-    )
-    .await;
-    let (status, body) = post_as(
-        addr,
-        &session,
-        &format!(
-            "/v2/notifications/{}/resolve",
-            second["notification"]["id"].as_str().unwrap()
-        ),
-        json!({"request_id": "w1", "reason": "withdrawn"}),
-    )
-    .await;
+    let (_, second) = agent
+        .post(
+            "/v2/notifications",
+            json!({"request_id": "a2", "title": "Still there?"}),
+        )
+        .await;
+    let (status, body) = agent
+        .post(
+            &format!(
+                "/v2/notifications/{}/resolve",
+                second["notification"]["id"].as_str().unwrap()
+            ),
+            json!({"request_id": "w1", "reason": "withdrawn"}),
+        )
+        .await;
     assert_eq!(
         (status, &body["notification"]["state"]),
         (200, &json!("resolved")),
@@ -295,23 +305,22 @@ async fn pages_and_rebound_names_cannot_answer() {
     );
 }
 
-// A report and a follow-up are listed and never counted; a question with no request
-// is answered with text; the session's detected pause and the agent's question are
-// one list and one count.
-// spec[verify notification.report.declared]
-// spec[verify notification.inbox.always]
-// spec[verify notification.needs-you.question]
-// spec[verify notification.system.single]
+// A follow-up is listed and never counted; a question with no request is answered with
+// text; the session's detected pause and the agent's question are one list and one count.
 #[tokio::test]
-async fn reports_are_listed_and_never_counted() {
+async fn a_followup_is_listed_and_never_counted() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
-    let session = session_token(&state, addr, "s1").await;
-    let open = |body: Value| post_as(addr, &session, "/v2/notifications", body);
-    let (status, report) =
-        open(json!({"request_id": "r1", "kind": "report", "title": "Tests pass"})).await;
-    assert_eq!(status, 200, "{report}");
-    assert_eq!(report["notification"]["urgency"], "passive");
+    let agent = Agent::start(&state, "s1").await;
+    let open = |body: Value| agent.post("/v2/notifications", body);
+    // As the `vapor report` of 0.7.84 sends it, which ends the sentence itself.
+    for kind in ["report", "problem"] {
+        let sent = json!({"request_id": kind, "kind": kind, "title": "Tests pass"});
+        let (status, refused) = open(sent).await;
+        assert_eq!(status, 400, "{refused}");
+        let words = refused["error"].as_str().unwrap();
+        assert_eq!(format!("{words}."), vapor_notify::REPORT_GONE);
+    }
     let (_, followup) = open(
         json!({"request_id": "r2", "need": "followup", "title": "Look at the flaky test later"}),
     )
@@ -338,10 +347,10 @@ async fn reports_are_listed_and_never_counted() {
         detail: None,
     });
     let listed = get(addr, "/v2/notifications").await;
-    assert_eq!(listed["notifications"].as_array().unwrap().len(), 4);
+    assert_eq!(listed["notifications"].as_array().unwrap().len(), 3);
     assert_eq!(
         listed["needs_you"], 2,
-        "the question and the pause; not the report or follow-up"
+        "the question and the pause; not the follow-up"
     );
     let id = question["notification"]["id"].as_str().unwrap();
     let (status, answered) = post_as(
@@ -355,6 +364,28 @@ async fn reports_are_listed_and_never_counted() {
     assert_eq!(answered["notification"]["resolution"]["text"], "main");
 }
 
+// 0.7.85 waits by id without comparing the version of the question.
+#[tokio::test]
+async fn waiting_by_id_returns_replaced_even_after_the_new_answer() {
+    let state = crate::refusing_state();
+    let addr = serve(state.clone()).await;
+    let agent = Agent::start(&state, "s1").await;
+    let mut paths = Vec::new();
+    for (id, title) in [("a", "Deploy staging?"), ("b", "Deploy production?")] {
+        let ask = json!({"request_id":id, "key":"deploy", "title":title});
+        let (status, opened) = agent.post("/v2/notifications", ask).await;
+        assert_eq!(status, 200, "{opened}");
+        let id = opened["notification"]["id"].as_str().unwrap();
+        paths.push(format!("/v2/notifications/{id}/answer"));
+    }
+    let reply = json!({"request_id":"answer", "action":"reply", "text":"Yes"});
+    assert_eq!(post_as(addr, TOKEN, &paths[1], reply).await.0, 200);
+    let old = get(addr, &format!("{}?wait=0", paths[0])).await;
+    assert_eq!(old["state"], "resolved");
+    assert_eq!(old["resolution"]["reason"], "superseded");
+    assert!(old["resolution"]["text"].is_null());
+}
+
 // A request id belongs to its writer, and the key alone decides which question is
 // still open: two sessions asking with the same key each get their own record and
 // their own answer; another session's repeat of a request id opens and learns
@@ -363,14 +394,14 @@ async fn reports_are_listed_and_never_counted() {
 async fn each_session_gets_its_own_question_and_its_own_answer() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
-    let a = session_token(&state, addr, "sa").await;
-    let b = session_token(&state, addr, "sb").await;
+    let a = Agent::start(&state, "sa").await;
+    let b = Agent::start(&state, "sb").await;
     let ask = |id: &str, title: &str| json!({"request_id": id, "key": "deploy", "title": title});
-    let (_, first) = post_as(addr, &a, "/v2/notifications", ask("ra1", "Deploy?")).await;
-    let (status, refused) = post_as(addr, &b, "/v2/notifications", ask("ra1", "Merge?")).await;
+    let (_, first) = a.post("/v2/notifications", ask("ra1", "Deploy?")).await;
+    let (status, refused) = b.post("/v2/notifications", ask("ra1", "Merge?")).await;
     assert_eq!(status, 400, "another writer's request id: {refused}");
     assert!(refused.get("notification").is_none());
-    let (_, second) = post_as(addr, &b, "/v2/notifications", ask("rb1", "Merge?")).await;
+    let (_, second) = b.post("/v2/notifications", ask("rb1", "Merge?")).await;
     let (id_a, id_b) = (
         first["notification"]["id"].as_str().unwrap().to_owned(),
         second["notification"]["id"].as_str().unwrap().to_owned(),
@@ -393,28 +424,26 @@ async fn each_session_gets_its_own_question_and_its_own_answer() {
     );
 
     // A asks again with the same key after the answer: a new, open question.
-    let (_, again) = post_as(addr, &a, "/v2/notifications", ask("ra2", "Deploy now?")).await;
+    let (_, again) = a.post("/v2/notifications", ask("ra2", "Deploy now?")).await;
     assert_eq!(again["opened"], true);
     assert_ne!(again["notification"]["id"], json!(id_a));
     assert_eq!(again["notification"]["state"], "open");
 
     // B cannot withdraw A's question; a session token's `session` field is ignored.
     let a_open = again["notification"]["id"].as_str().unwrap();
-    let (status, _) = post_as(
-        addr,
-        &b,
-        &format!("/v2/notifications/{a_open}/resolve"),
-        json!({"request_id": "w1", "reason": "withdrawn"}),
-    )
-    .await;
+    let (status, _) = b
+        .post(
+            &format!("/v2/notifications/{a_open}/resolve"),
+            json!({"request_id": "w1", "reason": "withdrawn"}),
+        )
+        .await;
     assert_eq!(status, 403);
-    let (_, posed) = post_as(
-        addr,
-        &b,
-        "/v2/notifications",
-        json!({"request_id": "rb2", "title": "As someone else?", "session": "sa"}),
-    )
-    .await;
+    let (_, posed) = b
+        .post(
+            "/v2/notifications",
+            json!({"request_id": "rb2", "title": "As someone else?", "session": "sa"}),
+        )
+        .await;
     assert_eq!(
         posed["notification"]["refs"]["session"],
         second["notification"]["refs"]["session"]
@@ -427,9 +456,9 @@ async fn each_session_gets_its_own_question_and_its_own_answer() {
 async fn a_write_naming_a_session_is_recorded_as_that_sessions() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
-    session_token(&state, addr, "s1").await;
-    let (status, opened) = post_as(
-        addr,
+    let _agent = Agent::start(&state, "s1").await;
+    let (status, opened) = post_inside(
+        &state,
         TOKEN,
         "/v2/notifications",
         json!({"request_id": "o1", "title": "Ready?", "session": "s1"}),
@@ -446,64 +475,6 @@ async fn a_write_naming_a_session_is_recorded_as_that_sessions() {
     assert!(
         event["source"].as_str().unwrap().starts_with("session/"),
         "{event}"
-    );
-}
-
-// A built-in trigger keeps its name and definition: no route edits, renames, or
-// removes one, and no trigger takes a `core.` name.
-#[tokio::test]
-async fn built_in_triggers_cannot_be_edited_renamed_or_removed() {
-    let state = crate::refusing_state();
-    let addr = serve(state.clone()).await;
-    state.start_notifications().abort();
-    let definition = |name: &str| json!({"name": name, "on": [{"event": "session.ended"}], "do": [{"emit": "x"}]});
-    let command = |rid: &str, command: &str, target: Option<&str>, definition: Option<Value>| {
-        let mut body = json!({"request_id": rid, "command": command});
-        if let Some(target) = target {
-            body["trigger"] = json!(target);
-        }
-        if let Some(definition) = definition {
-            body["definition"] = definition;
-        }
-        body
-    };
-    let send = |body: Value| post_as(addr, TOKEN, "/v2/triggers/commands", body);
-    assert_eq!(
-        send(command("c1", "create", None, Some(definition("core.mine"))))
-            .await
-            .0,
-        403
-    );
-    assert_eq!(
-        send(command("c2", "create", None, Some(definition("mine"))))
-            .await
-            .0,
-        200
-    );
-    for (rid, cmd, target, def) in [
-        ("c3", "update", "mine", Some(definition("core.mine"))),
-        (
-            "c4",
-            "update",
-            "core.needs-you-here",
-            Some(definition("core.needs-you-here")),
-        ),
-        (
-            "c5",
-            "update",
-            "core.needs-you-here",
-            Some(definition("renamed")),
-        ),
-        ("c6", "remove", "core.problem", None),
-    ] {
-        let (status, body) = send(command(rid, cmd, Some(target), def)).await;
-        assert_eq!(status, 403, "{cmd} {target}: {body}");
-    }
-    assert_eq!(
-        send(command("c7", "disable", Some("core.problem"), None))
-            .await
-            .0,
-        200
     );
 }
 
@@ -569,15 +540,15 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     let selection = json!({"action": "archive", "host_id": task.host_id, "session_id": task.session_id, "pid":task.pid,
         "created_at_secs": task.created_at_secs, "updated_at_secs":task.updated_at_secs,
         "rex_session":task.rex_session, "rex_window":task.rex_window, "rex_block":task.rex_block});
-    let ask = |key: &str, kind: &str| {
+    let ask = |key: &str| {
         post_as(
             addr,
             TOKEN,
             "/v2/notifications",
-            json!({"request_id":key, "session":task.id, "title":"fixture", "kind":kind}),
+            json!({"request_id":key, "session":task.id, "title":"fixture", "kind":"needs_you"}),
         )
     };
-    let (status, question) = ask("before", "needs_you").await;
+    let (status, question) = ask("before").await;
     assert_eq!(status, 200, "{question}");
     assert_eq!(post_as(addr, TOKEN, &path, selection.clone()).await.0, 409);
     let record = question["notification"]["id"].as_str().unwrap();
@@ -589,7 +560,6 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     )
     .await;
     assert_eq!(status, 200, "{resolved}");
-    assert_eq!(ask("report", "report").await.0, 200);
 
     let (started, begun) = tokio::sync::oneshot::channel();
     let (release, finish) = std::sync::mpsc::channel();
@@ -601,7 +571,7 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     }
     let receipt = question_during_archive(
         post_as(addr, TOKEN, &path, selection.clone()),
-        ask("during", "needs_you"),
+        ask("during"),
         begun,
         release,
     )
@@ -617,7 +587,7 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     historical["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
     question_during_archive(
         post_as(addr, TOKEN, &path, historical),
-        ask("during-history", "needs_you"),
+        ask("during-history"),
         begun,
         release,
     )
@@ -628,36 +598,4 @@ async fn archive_and_actionable_question_admission_have_one_order() {
         .expect("the synthetic wrapper did not exit after EOF")
         .unwrap();
     assert!(status.success());
-}
-
-#[tokio::test]
-async fn mac_mailbox_pages_find_older_questions_among_unrelated_open_records() {
-    let addr = serve(crate::refusing_state()).await;
-    async fn create(addr: SocketAddr, index: usize, kind: &str, surfaces: Vec<&str>) -> String {
-        let mut ask =
-            json!({"request_id":format!("mixed-{index}"),"kind":kind,"title":"Synthetic item"});
-        if kind == "needs_you" {
-            ask["request"] = json!({"answer":{"kind":"text"},"actions":[{"id":"reply","label":"Reply","surfaces":surfaces}],"answer_path":"mailbox"});
-        }
-        let (status, body) = post_as(addr, TOKEN, "/v2/notifications", ask).await;
-        assert_eq!(status, 200);
-        body["notification"]["id"].as_str().unwrap().to_owned()
-    }
-    let original = create(addr, 0, "needs_you", vec!["mac"]).await;
-    for i in 1..37 {
-        create(addr, i, "report", vec![]).await;
-    }
-    let phone_only = create(addr, 37, "needs_you", vec!["ios"]).await;
-    let second = create(addr, 38, "needs_you", vec![]).await;
-    let stem = "/v2/notifications?mailbox_for=mac&limit=1";
-    let first = get(addr, stem).await;
-    let visible = first["notifications"][0]["id"].as_str().unwrap();
-    assert_ne!(visible, phone_only);
-    assert!(visible == original || visible == second);
-    assert_eq!(first["next_before"], visible);
-    let page = get(addr, &format!("{stem}&before={visible}")).await;
-    let older = page["notifications"][0]["id"].as_str().unwrap();
-    assert_ne!(older, visible);
-    assert!(older == original || older == second);
-    assert!(page["next_before"].is_null());
 }

@@ -7,7 +7,6 @@
 use super::*;
 use vapor_proto::session_approval::ReportEnrollment;
 
-// spec[impl files.agents.scoped-access]
 pub(super) async fn enroll(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -92,7 +91,6 @@ mod tests {
         AccountId, AdoptSessionRequest, ProviderKind, SessionId, session_approval::PermissionMode,
     };
 
-    // spec[verify files.agents.scoped-access]
     #[tokio::test]
     async fn enrollment_checks_the_live_wrapper_and_never_replaces_a_pair_or_an_off_choice() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);

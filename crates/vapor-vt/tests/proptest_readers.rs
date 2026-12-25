@@ -7,9 +7,9 @@ use proptest::prelude::*;
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind, VtScreen, classify,
     classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    claude_limited_model_lines, read_account_copy_question, read_account_copy_question_lines,
-    read_approval_request, read_approval_request_lines, read_folder_question,
-    read_folder_question_lines,
+    claude_limited_model_lines, menu_waits, read_account_copy_question,
+    read_account_copy_question_lines, read_approval_request, read_approval_request_lines,
+    read_folder_question, read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -515,11 +515,12 @@ proptest! {
         }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
+            let _ = menu_waits(provider, &lines, cols);
             if let Some(question) = read_folder_question_lines(provider, &lines, cols) {
                 prop_assert!(question.selected < question.choice_count);
                 prop_assert!(question.accept < question.choice_count);
                 let _ = question.next_step().key_bytes();
-                let _ = question.names_only(&lines);
+                let _ = question.names_only(&lines, &lines);
                 // Width only ever takes a reading away.
                 let wide = read_folder_question_lines(provider, &lines, usize::MAX);
                 prop_assert_eq!(wide.as_ref(), Some(&question));
@@ -544,6 +545,7 @@ proptest! {
         let mut screen = VtScreen::new(rows, cols, 0);
         screen.feed(&bytes);
         for provider in PROVIDERS {
+            let _ = menu_waits(provider, &screen.visible_lines(), cols);
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }
@@ -582,6 +584,7 @@ proptest! {
             prop_assert!(!dialog_or_limit, "{:?} {:?}: {:#?}", provider, live, lines);
             prop_assert!(!(live == Live::Draft && empty), "{:?}: {:#?}", provider, lines);
             prop_assert_eq!(read_account_copy_question_lines(&lines, 200), None);
+            prop_assert!(!menu_waits(provider, &lines, 200), "{:?}: {:#?}", provider, lines);
             for reader in PROVIDERS {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);
                 prop_assert_eq!(read_approval_request_lines(reader, &lines, 200), None);
@@ -590,12 +593,19 @@ proptest! {
             // The same rows drawn on a terminal, where long ones wrap.
             let mut screen = VtScreen::new(lines.len() + 8, 100, 0);
             screen.feed(lines.join("\r\n").as_bytes());
-            let (dialog_or_limit, empty) = read(provider, &screen.visible_lines());
+            let shown = screen.visible_lines();
+            let (dialog_or_limit, empty) = read(provider, &shown);
             prop_assert!(!dialog_or_limit, "{:?} {:?} drawn: {:#?}", provider, live, lines);
             prop_assert!(!(live == Live::Draft && empty), "{:?} drawn: {:#?}", provider, lines);
+            prop_assert!(!menu_waits(provider, &shown, 100), "{:?} drawn: {:#?}", provider, lines);
             prop_assert_eq!(read_folder_question(provider, &screen), None);
             prop_assert_eq!(read_approval_request(provider, &screen), None);
             prop_assert_eq!(read_account_copy_question(&screen), None);
+            if provider == ProviderKind::ClaudeCode {
+                prop_assert_eq!(vapor_vt::read_resume_question(&screen), None);
+                prop_assert_eq!(vapor_vt::read_imports_question(&screen), None);
+                prop_assert_eq!(vapor_vt::read_added_folder(&screen), None);
+            }
             prop_assert_eq!(claude_limited_model_lines(&lines), None);
             let _ = classify(provider, &screen);
         }

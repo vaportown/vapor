@@ -6,10 +6,8 @@
 //! retention, and reconciliation at start. `vapor-store` keeps the rows and `vapord`
 //! serves them.
 
-pub mod attention;
 pub mod envelope;
 pub mod map;
-pub mod presence;
 pub mod query;
 pub mod registry;
 
@@ -435,7 +433,7 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub daemon_protocol: Option<ProtocolRange>,
-    /// A release the daemon has installed and restarts into once no session is running,
+    /// A release the daemon has installed and restarts into once no manager is thinking,
     /// or `null`. Absent from a daemon older than self-update.
     #[serde(
         default,
@@ -443,30 +441,21 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub update_pending: Option<Option<PendingUpdate>>,
-    /// Sessions the daemon knows are running; it never restarts for an update while
-    /// this is above zero.
+    /// Sessions the daemon knows are running. A restart doesn't end them.
     #[serde(
         default,
         rename = "liveSessions",
         skip_serializing_if = "Option::is_none"
     )]
     pub live_sessions: Option<u32>,
-    /// Work the daemon itself is doing, such as trigger runs and landings in progress;
-    /// it never restarts for an update while this is above zero either.
+    /// Work that a restart would cut short: turns of managers, and landings that are
+    /// being advanced. An update waits until this is zero.
     #[serde(
         default,
         rename = "runningJobs",
         skip_serializing_if = "Option::is_none"
     )]
     pub running_jobs: Option<u32>,
-    /// While the `routing.scoped` switch is on and its last read fell back to the
-    /// settings files: why, naming the file or the cause and no value. Absent otherwise.
-    #[serde(
-        default,
-        rename = "routingScopedFallback",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub routing_scoped_fallback: Option<String>,
 }
 
 /// The range of daemon protocol versions a release speaks.
@@ -536,7 +525,6 @@ impl Meta {
             update_pending: None,
             live_sessions: None,
             running_jobs: None,
-            routing_scoped_fallback: None,
         }
     }
 

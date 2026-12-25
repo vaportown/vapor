@@ -2,49 +2,57 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Notification records on the daemon: records from what sessions report, the
-//! `/v2/notifications` routes and who may use each, the clock that ends snoozes,
-//! sends reminders, and expires requests, the built-in triggers that deliver
-//! records, and their `deliver` action.
+//! `/v2/notifications` routes and who may use each, and the clock that ends snoozes and
+//! expires requests.
 //!
 //! | Route | The person's token | A session's token | A wrapper's token |
 //! | --- | --- | --- | --- |
-//! | `GET` list, count, read, wait for an answer | Yes, as every `/v2` read | Yes | Yes |
+//! | `GET` list, read, wait for an answer | Yes | What its session asked | What its session asked |
 //! | `POST /v2/notifications` (open) | Yes | Yes, for its own session | No |
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //!
-//! Every write is refused unless it was made on this host: through Cloud Relay or a
-//! listener on another interface, nothing here changes. The token rules keep a
-//! session's own token from answering; a program running as the same user can still
-//! read the person's local token, so they are one layer, not confinement. A client
-//! without a session token (for example, after a late first report) writes
-//! with the local token:
-//! `open` naming a session is recorded as that session's, while any other change
-//! sent with the local token is recorded as the person's.
+//! A question and its answer can hold a password. A session needs no token to read its own,
+//! because the daemon forgets them when it restarts and 0.7.85 sends none: the program that
+//! asks has to run in that session. A program can outlive the terminal or the client that it
+//! began in, and then the daemon can't place it there. So `vapor ask` can also read what it
+//! asked with the ID of its request. Everybody can read the count.
+//!
+//! Every write is refused unless it was made on this host: through a listener on
+//! another interface, nothing here changes. The person's token counts as the
+//! person's only from a program outside every session. Inside one, it opens a request in that
+//! session's own name and nothing else, for a session that has no token of its own (for
+//! example, after a late first report). A session's programs run as the same user as the
+//! person's, so these rules are one layer, not confinement.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex as StdMutex;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, RawQuery, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
-    AnswerPath, Content, Given, How, Kind, Need, Origin, Reason, Refs, Refusal, Request, Urgency,
+    AnswerPath, Content, Given, How, Need, Origin, REPORT_GONE, Reason, Refs, Refusal, Request,
+    Urgency,
 };
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
-use vapor_store::notifications::{ListQuery, NotificationRow, Step, Write, fresh_id};
-use vapor_store::triggers::FiringRow;
+use vapor_store::locks::Mutex as StdMutex;
+use vapor_store::notifications::{ListQuery, NotificationRow, Step, StepReceipt, Write, fresh_id};
 
-use crate::events_v2::HostRule;
+use crate::connections::{from_session, outside_sessions};
+use crate::events_v2::{Guard, HostRule};
+use crate::home::needs;
+use crate::http::Peer;
 use crate::state::DaemonState;
 use crate::tokens::Writer;
 
@@ -76,9 +84,28 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 pub(crate) struct NotificationNotes {
     seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
     browser_retries: StdMutex<BTreeSet<String>>,
+    // A long poll and the clock can find the same answer at once.
+    ask_delivery: StdMutex<HashMap<String, usize>>,
+    pub(crate) menus: needs::Menus,
 }
 
 impl NotificationNotes {
+    fn ask_readers(&self) -> BTreeSet<String> {
+        self.ask_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// A session that starts again may ask for the same thing.
+    fn forget(&self, id: &str) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.remove(id);
+        self.menus.forget(id);
+    }
+
     fn retry_browser(&self, id: &str) {
         self.browser_retries
             .lock()
@@ -131,8 +158,7 @@ fn body_text(message: &str) -> Option<String> {
 /// prompt it saw on a terminal.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
     Content {
-        kind: Kind::NeedsYou,
-        need: Some(need),
+        need,
         origin: Origin {
             how: How::Detected,
             signal: if need == Need::Handoff {
@@ -165,8 +191,6 @@ fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
 /// same call that applies the report, before the change is broadcast, so a reader
 /// that hears of the session finds its record. A pending terminal request
 /// takes priority while the Browser action stays available in the session.
-// spec[impl notification.needs-you.detected]
-// spec[impl notification.system.single]
 pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     if task
         .host_id
@@ -228,21 +252,18 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     }
     // Cache only committed records. A dismissal after a failed write must
     // still find the Browser notification that is open in the database.
-    let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
     if ended {
-        seen.remove(&task.id);
+        notes.forget(&task.id);
     } else {
+        let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.insert(task.id.clone(), current);
     }
-    drop(seen);
     wake_readers(state, &db);
 }
 
 /// Serialize with wrapper reports. A Browser poll may finish after the
 /// person has answered a terminal request or the session has ended.
 /// The tab is the only place that accepts the browser action.
-// spec[impl session.turn.pause-notification+3]
-// spec[impl notification.needs-you.through-triggers]
 pub(crate) fn browser_changed(state: &DaemonState, id: &str) {
     let _reports = state.report_lock();
     if let Some(task) = state.get_task(id)
@@ -294,11 +315,50 @@ pub(crate) fn note_written(state: &DaemonState, db: &VaporStore) {
     wake_readers(state, db);
 }
 
-/// Tells log readers, the trigger evaluator among them, that the log grew.
+/// Tells log readers that the log grew, and the person's screen that the queue changed.
 pub(crate) fn wake_readers(state: &DaemonState, db: &VaporStore) {
     if let Ok(head) = db.event_head() {
         state.event_log().note_head(head);
     }
+    crate::home::touch(state);
+}
+
+/// Takes a step for the person, from Vapor's own screen.
+pub(crate) fn person_step(
+    state: &DaemonState,
+    db: &VaporStore,
+    row: &NotificationRow,
+    step: &Step,
+) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+    let w = write(state, None, PERSON, Trust::Internal);
+    take_step(state, db, w, row, step, Some(vapor_notify::TERMINAL))
+}
+
+/// Records a step, and passes an answer on to what waits for it.
+fn take_step(
+    state: &DaemonState,
+    db: &VaporStore,
+    w: Write<'_>,
+    row: &NotificationRow,
+    step: &Step,
+    surface: Option<&str>,
+) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+    let done = db.notification_step_receipt(w, &row.id, step, surface)?;
+    wake_readers(state, db);
+    if let Ok(Some(receipt)) = &done {
+        if row.life.resolution.is_none() {
+            note_mailbox_disposition(state, &receipt.response);
+        }
+        if let Step::Answer { given, .. } = step
+            && receipt.applied
+        {
+            crate::claude_login::answered(state, &row.key, &given.action);
+            crate::resets::answered(state, &row.key, &given.action);
+            needs::lost::answered(state, &row.key, &given.action);
+            crate::home::usage::items::answered(state, &row.key, &given.action);
+        }
+    }
+    Ok(done)
 }
 
 // Dispositions are durable. Notify the scheduler only for a Mission mailbox
@@ -315,8 +375,19 @@ pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
     }
 }
 
-/// One clock tick at `at`: every record whose expiry, snooze end, or reminder has
-/// come takes its step. Returns how many changed.
+pub(crate) fn reset_asks(
+    state: &DaemonState,
+    db: &VaporStore,
+    session: &str,
+) -> Result<(), String> {
+    let readers = state.notifications().ask_readers();
+    db.reset_session_asks(write(state, None, "", Trust::Internal), session, &readers)?;
+    wake_readers(state, db);
+    Ok(())
+}
+
+/// One clock tick at `at`: every record whose expiry or snooze end has come takes its
+/// step. Withdraw requests that ended with their session. Return how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let mut changed = 0;
@@ -330,73 +401,55 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
             changed += 1;
         }
     }
+    changed += withdraw_ended(state, &db)?;
+    // Let the waiting command read the answer first, including when it
+    // reconnects after an update. A stopped command leaves no reader.
+    let pending = db.pending_ask_answers(at.millis().saturating_sub(2_000))?;
+    let waiting = db.asks_waiting_after_reset()?;
+    let readers = state.notifications().ask_readers();
+    for id in waiting {
+        if !readers.contains(&id) {
+            let w = write(state, None, "", Trust::Internal);
+            if let Ok(Some(_)) = db.notification_step(w, &id, &Step::Resolve(Reason::Withdrawn))? {
+                changed += 1;
+            }
+        }
+    }
+    for row in pending {
+        if !readers.contains(&row.id) {
+            state.queue_ask_answer(&row).map_err(|e| e.to_string())?;
+        }
+    }
     if changed > 0 {
         wake_readers(state, &db);
     }
     Ok(changed)
 }
 
-/// Writes each built-in trigger that delivers records with owner `core` when it is
-/// missing, at every start. A person can disable one, which is kept; no route
-/// renames, edits, or removes one.
-// spec[impl notification.interrupt.built-in-trigger]
-pub(crate) fn seed_built_in_triggers(state: &DaemonState) -> Result<usize, String> {
-    use vapor_store::triggers::{CORE, TriggerChange, TriggerCommand};
-    let db = state.vapor_store().map_err(|e| e.to_string())?;
-    let mut written = 0;
-    for spec in vapor_notify::built_in_triggers() {
-        let name = spec["name"].as_str().unwrap_or_default().to_owned();
-        match db.trigger(&name)? {
-            Some(row) if row.owner == CORE => continue,
-            Some(_) => {
-                eprintln!(
-                    "vapord: a trigger that is not built in holds the name {name}; the built-in trigger was not written"
-                );
-                continue;
-            }
-            None => {}
+/// A killed wrapper never reports its exit. Apply the same session-end rules here.
+fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String> {
+    let mut changed = 0;
+    for session in db.sessions_with_open_notifications()? {
+        // A report from a session that starts again waits until this one is done.
+        let _reports = state.report_lock();
+        let task = state.get_task(&session);
+        if task.is_none_or(|t| matches!(t.state, TaskState::Exited | TaskState::Failed)) {
+            let w = write(state, None, "", Trust::Internal);
+            changed += db.sync_session_needs(w, &session, None, true)?;
+            state.notifications().forget(&session);
         }
-        let cmd = TriggerCommand {
-            request_id: format!("built-in/{name}/{}", now().millis()),
-            owner: CORE.into(),
-            target: None,
-            expected_revision: None,
-            change: TriggerChange::Create {
-                name: name.clone(),
-                spec: spec.clone(),
-                enabled: true,
-            },
-            body: spec.to_string(),
-        };
-        let done = db
-            .trigger_command(&state.host_id().0, &cmd, now())
-            .map_err(|e| format!("built-in trigger {name}: {e:?}"))?;
-        if let Some(seq) = done.head {
-            state.event_log().note_head(seq);
-        }
-        written += 1;
     }
-    Ok(written)
+    Ok(changed)
 }
 
 /// Brings every session's records up to date with the session table at start, and
-/// withdraws records of sessions the table no longer holds.
+/// applies session-end rules to records whose session the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
-    let tasks = state.list_tasks();
-    for task in &tasks {
+    for task in &state.list_tasks() {
         session_changed(state, task);
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
-    for session in db.sessions_with_open_notifications()? {
-        if !tasks.iter().any(|t| t.id == session) {
-            db.sync_session_needs(
-                write(state, None, "", Trust::Internal),
-                &session,
-                None,
-                true,
-            )?;
-        }
-    }
+    withdraw_ended(state, &db)?;
     wake_readers(state, &db);
     Ok(())
 }
@@ -417,12 +470,9 @@ pub(crate) fn prune_text(db: &VaporStore, at: u64, stop: &dyn Fn() -> bool) -> R
 }
 
 impl DaemonState {
-    /// Starts the notification records: the built-in triggers, records brought up to
-    /// date with the session table, and the clock, until shutdown.
+    /// Starts the notification records: brings them up to date with the session table,
+    /// then runs the clock until shutdown.
     pub fn start_notifications(&self) -> tokio::task::JoinHandle<()> {
-        if let Err(err) = seed_built_in_triggers(self) {
-            eprintln!("vapord: the built-in notification triggers were not written: {err}");
-        }
         if let Err(err) = reconcile_at_start(self) {
             eprintln!("vapord: notification records were not brought up to date: {err}");
         }
@@ -451,108 +501,17 @@ impl DaemonState {
     }
 }
 
-/// Runs a `deliver` action of a firing: one delivery row per surface for the round
-/// of the record the firing's event is about. Writing it again writes nothing.
-/// Nothing shows these rows yet: the surfaces that read them come later.
-pub(crate) fn deliver(
-    state: &DaemonState,
-    db: &VaporStore,
-    firing: &FiringRow,
-    surfaces: &[String],
-) -> Result<Value, String> {
-    let surfaces: Vec<&'static str> = surfaces
-        .iter()
-        .filter_map(|s| {
-            vapor_triggers::definition::SURFACES
-                .iter()
-                .copied()
-                .find(|k| k == s)
-        })
-        .collect();
-    let event = match firing.first_event {
-        Some(seq) => db
-            .events_after(
-                &state.host_id().0,
-                seq.saturating_sub(1),
-                1,
-                &vapor_store::EventFilter::default(),
-            )?
-            .events
-            .into_iter()
-            .find(|e| e.seq == seq),
-        None => None,
-    };
-    let Some(event) = event.filter(|e| e.subject.kind() == "notification") else {
-        return Ok(json!({ "deliver": surfaces, "written": 0 }));
-    };
-    let round = u32::try_from(event.data["round"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
-    let asker = asker_session(event.subject.id(), db);
-    let busy = state.attention().lock().busy_for(asker.as_deref());
-    let routes = route_by_presence(&surfaces, state.presence().follow().borrow().state, busy);
-    let written = db.deliver_notification(
-        &state.host_id().0,
-        &firing.id,
-        event.subject.id(),
-        round,
-        &routes,
-        now(),
-    )?;
-    if written > 0 {
-        wake_readers(state, db);
-    }
-    Ok(json!({ "deliver": surfaces, "round": round, "written": written }))
-}
-
-/// Resolves `present`, wherever the person is, by the presence reading: the phone
-/// while the person is away, and this host marked `quiet` during a call or a screen
-/// share, so no window or sound appears on a screen others may see. Only the choice
-/// of the phone says anything about presence, and it stays in this host's log until
-/// a phone surface reads it.
-// spec[impl person.ask.away-to-phone]
-// spec[impl person.ask.quiet]
-// spec[impl person.ask.away-bit]
-// spec[impl person.ask.away-bit-by-surface]
-/// The session that opened a record, from its key (`session/<id>/...`), or `None`
-/// for the person's own programs.
-fn asker_session(id: &str, db: &VaporStore) -> Option<String> {
-    let key = db.notification(id).ok().flatten()?.key;
-    key.strip_prefix("session/")?
-        .split('/')
-        .next()
-        .map(str::to_owned)
-}
-
-/// Where a delivery goes. `present` follows the person: away sends it to the phone,
-/// and a call, a share, or another program holding the person's attention (`busy`)
-/// keeps it on the host without sound or focus. Only the surface and the word
-/// `quiet` are recorded, never the presence state.
-pub(crate) fn route_by_presence(
-    surfaces: &[&'static str],
-    presence: vapor_events::presence::State,
-    busy: bool,
-) -> Vec<(&'static str, Option<&'static str>)> {
-    use vapor_events::presence::State as P;
-    let mut routes: Vec<(&'static str, Option<&'static str>)> = Vec::new();
-    for &surface in surfaces {
-        let route = match (surface, presence) {
-            ("present", P::Away) => ("ios", None),
-            ("present", P::OnCall | P::Sharing) => ("present", Some("quiet")),
-            ("present", _) if busy => ("present", Some("quiet")),
-            (surface, _) => (surface, None),
-        };
-        if !routes.iter().any(|(s, _)| *s == route.0) {
-            routes.push(route);
-        }
-    }
-    routes
-}
-
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/notifications", get(list).post(open))
         .route("/notifications/{id}", get(show))
         .route("/notifications/{id}/{verb}", get(wait).post(change))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        .merge(
+            Router::new()
+                .route("/permission-menu/timed", post(needs::report))
+                .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
+        )
 }
 
 /// A refused request: its status and the body it carries.
@@ -564,6 +523,13 @@ impl IntoResponse for Refused {
     }
 }
 
+impl From<crate::connections::Refused> for Refused {
+    fn from(refused: crate::connections::Refused) -> Self {
+        let (status, message): (_, String) = refused.into();
+        refuse(status, message)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn refuse(status: StatusCode, message: impl Into<String>) -> Refused {
@@ -572,6 +538,65 @@ fn refuse(status: StatusCode, message: impl Into<String>) -> Refused {
 
 fn unavailable(err: impl ToString) -> Refused {
     refuse(StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+}
+
+/// Who reads.
+#[derive(Clone)]
+struct Reader {
+    guard: Arc<Guard>,
+    headers: HeaderMap,
+    peer: Option<Peer>,
+}
+
+impl FromRequestParts<DaemonState> for Reader {
+    type Rejection = axum::extract::rejection::ExtensionRejection;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &DaemonState,
+    ) -> Result<Self, Self::Rejection> {
+        let Extension(guard) = Extension::from_request_parts(parts, state).await?;
+        let peer = parts.extensions.get::<ConnectInfo<Peer>>();
+        Ok(Self {
+            guard,
+            headers: parts.headers.clone(),
+            peer: peer.map(|peer| peer.0),
+        })
+    }
+}
+
+impl Reader {
+    /// Whether `session` reads what it asked, and not the person. Refuses everybody else.
+    fn is_session(&self, state: &DaemonState, session: Option<&str>) -> Result<bool, Refused> {
+        if crate::http::local_person_refusal(state, &self.guard, &self.headers, self.peer).is_none()
+        {
+            return Ok(false);
+        }
+        match session {
+            Some(session) if from_session(state, self.peer, session).is_ok() => Ok(true),
+            _ => Err(refuse(
+                StatusCode::FORBIDDEN,
+                "read a question in the session that asked it, or run `vapor notification` in a \
+                 terminal outside every session",
+            )),
+        }
+    }
+
+    /// Whether the reader shows the ID of the request that asked the question `id`. `vapor ask`
+    /// makes 32 random digits, so only the command that asked knows them. A shorter ID could be
+    /// guessed.
+    fn asked(&self, db: &VaporStore, id: &str) -> Result<bool, Refused> {
+        let shown = self
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        match shown.and_then(|v| v.strip_prefix("Bearer ")) {
+            Some(request) if request.len() >= 32 => {
+                db.notification_asked_by(id, request).map_err(unavailable)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 /// Runs store work on the blocking pool and answers with its JSON.
@@ -607,10 +632,12 @@ fn query_pairs(raw: Option<&str>) -> Result<Vec<(&str, &str)>, Refused> {
 }
 
 /// `GET /v2/notifications`: the records and the needs-you count, or with
-/// `count_only` the count alone.
-// spec[impl notification.inbox.always]
-// spec[ref notification.count.same-everywhere+3]
-async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
+/// `count_only` the count alone. A session names itself, and gets its own records.
+async fn list(
+    State(state): State<DaemonState>,
+    reader: Reader,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let mut query = ListQuery {
         limit: 100,
         ..ListQuery::default()
@@ -622,10 +649,6 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
     };
     for (key, value) in pairs {
         match key {
-            "mailbox_for" if value == "mac" => query.mac_mailbox = true,
-            "before" if vapor_notify::form::record_id(value) => {
-                query.before = Some(value.to_owned())
-            }
             "all" if matches!(value, "" | "1" | "true") => query.all = true,
             "count_only" if matches!(value, "" | "1" | "true") => count_only = true,
             "session" if !value.is_empty() && value.len() <= 256 => {
@@ -644,35 +667,16 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
             }
         }
     }
-    if (query.before.is_some() && !query.mac_mailbox)
-        || (query.mac_mailbox
-            && (query.all || count_only || query.limit > vapor_notify::form::LIST_LIMIT))
-    {
-        return bad_request(
-            "mailbox pages use a limit of 1 to 32 with an optional previous notification",
-        )
-        .into_response();
-    }
-    on_pool(state, move |_, db| {
+    on_pool(state, move |state, db| {
         let count = db.needs_you_count().map_err(unavailable)?;
         if count_only {
             return Ok(json!({ "needs_you": count }));
         }
-        // Fetch one extra eligible row to determine whether another page exists.
-        let page_size = query.limit;
-        if query.mac_mailbox {
-            query.limit += 1;
-        }
-        let mut rows = db.notifications(&query).map_err(unavailable)?;
-        let has_more = rows.len() > page_size;
-        rows.truncate(page_size);
+        reader.is_session(state, query.session.as_deref())?;
+        let named = query.session.take();
+        query.session = named.map(|named| session_record(state, &named).unwrap_or(named));
+        let rows = db.notifications(&query).map_err(unavailable)?;
         let views: Vec<_> = rows.iter().map(NotificationRow::view).collect();
-        if query.mac_mailbox {
-            let next_before = rows.last().filter(|_| has_more).map(|row| &row.id);
-            return Ok(
-                json!({ "notifications": views, "needs_you": count, "next_before": next_before }),
-            );
-        }
         Ok(json!({ "notifications": views, "needs_you": count }))
     })
     .await
@@ -686,36 +690,58 @@ fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
 
 async fn show(
     State(state): State<DaemonState>,
-    rule: Option<Extension<HostRule>>,
+    method: axum::http::Method,
+    reader: Reader,
     Path(id): Path<String>,
 ) -> Response {
-    let local = rule.is_some_and(|Extension(rule)| on_this_host(rule).is_ok());
-    on_pool(state, move |_, db| {
-        let row = found(db, &id)?;
-        let mut shown = row.to_json();
-        let mut deliveries = db.notification_deliveries(&id).map_err(unavailable)?;
-        // A quiet delivery says the person is on a call, sharing, or busy with another
-        // program. That stays on this host.
-        // spec[impl person.ask.away-bit]
-        if !local {
-            for delivery in &mut deliveries {
-                if delivery["reason"] == "quiet" {
-                    delivery["reason"] = Value::Null;
-                }
+    read_record(state, method, reader, id, None).await
+}
+
+// Dropping a cancelled request leaves the answer for its session.
+struct AskReader {
+    state: DaemonState,
+    id: String,
+}
+
+impl AskReader {
+    fn received(self) {
+        // The clock skips this question until the receipt is stored or
+        // this reader drops. A failed write leaves delivery pending.
+        let result = self
+            .state
+            .vapor_store()
+            .map_err(|e| e.to_string())
+            .and_then(|db| db.finish_ask_answer(&self.id));
+        if let Err(e) = result {
+            eprintln!("vapord: could not record delivery of an answer: {e}");
+        }
+    }
+}
+
+impl Drop for AskReader {
+    fn drop(&mut self) {
+        let mut readers = self
+            .state
+            .notifications()
+            .ask_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = readers.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                readers.remove(&self.id);
             }
         }
-        shown["deliveries"] = json!(deliveries);
-        Ok(shown)
-    })
-    .await
+    }
 }
 
 /// `GET /v2/notifications/<id>/answer?wait=<secs>`: the asker's long poll. Answers
 /// at once when the record is resolved, else when it resolves or the wait ends. It
-/// only reads: the clock expires requests.
-// spec[impl notification.answer.reaches-asker]
+/// records receipt only for a long poll from the session that asked.
 async fn wait(
     State(state): State<DaemonState>,
+    method: axum::http::Method,
+    reader: Reader,
     Path((id, verb)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -740,31 +766,87 @@ async fn wait(
         }
         Err(refused) => return refused.into_response(),
     }
+    read_record(state, method, reader, id, Some(wait)).await
+}
+
+/// A direct read and a long poll both give the asking session the answer.
+/// A status probe with wait=0, a HEAD, or a read by the person never does.
+async fn read_record(
+    state: DaemonState,
+    method: axum::http::Method,
+    reader: Reader,
+    id: String,
+    wait: Option<u64>,
+) -> Response {
+    let show = wait.is_none();
+    let wait = wait.unwrap_or(0);
+    let mut is_session = None;
+    let mut waiter = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     let mut head = state.event_log().follow();
     loop {
         head.mark_unchanged();
         let read = {
-            let (state, id) = (state.clone(), id.clone());
-            crate::blocking::run(move || -> Result<Value, Refused> {
+            let (state, id, reader) = (state.clone(), id.clone(), reader.clone());
+            let get = method == axum::http::Method::GET;
+            crate::blocking::run(move || -> Result<_, Refused> {
                 let db = state.vapor_store().map_err(unavailable)?;
                 let row = found(&db, &id)?;
-                Ok(json!({
-                    "id": row.id,
-                    "state": row.life.state,
-                    "resolution": row.life.resolution,
-                    "updated": row.life.updated,
-                }))
+                let session = row.content.refs.session.as_deref();
+                // Asked once, so that a wait goes on whatever becomes of the session.
+                let is_session = match is_session {
+                    Some(known) => known,
+                    None => match reader.is_session(&state, session) {
+                        // A command can wait longer than the terminal that it began in. Its
+                        // session gets the answer too, because what it prints may go nowhere.
+                        Err(_) if reader.asked(&db, &id)? => false,
+                        known => known?,
+                    },
+                };
+                let takes = is_session
+                    && get
+                    && (wait > 0 || (show && row.life.resolution.is_some()))
+                    && session.is_some_and(|session| {
+                        row.key.starts_with(&format!("session/{session}/ask/"))
+                            || row.key == format!("session/{session}/waiting/{id}")
+                    });
+                let value = if show {
+                    row.to_json()
+                } else {
+                    json!({
+                        "id": row.id,
+                        "state": row.life.state,
+                        "resolution": row.life.resolution,
+                        "updated": row.life.updated,
+                    })
+                };
+                Ok((is_session, takes, value))
             })
             .await
             .map_err(unavailable)
             .and_then(|r| r)
         };
-        let value = match read {
+        let (known, takes, value) = match read {
             Ok(value) => value,
             Err(refused) => return refused.into_response(),
         };
-        if value["state"] == "resolved" || state.event_log().is_closing() {
+        is_session = Some(known);
+        if takes && waiter.is_none() {
+            let mut readers = state
+                .notifications()
+                .ask_delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *readers.entry(id.clone()).or_default() += 1;
+            waiter = Some(AskReader {
+                state: state.clone(),
+                id: id.clone(),
+            });
+        }
+        if show || value["state"] == "resolved" || state.event_log().is_closing() {
+            if let Some(waiter) = waiter {
+                return crate::inbox::ask_answer_response(value, move || waiter.received());
+            }
             return Json(value).into_response();
         }
         match tokio::time::timeout_at(deadline, head.changed()).await {
@@ -802,12 +884,12 @@ fn body<T: serde::de::DeserializeOwned>(
 }
 
 /// Refuses a write that did not come from this host: notifications change only
-/// through a loopback listener or the daemon's socket, never through Cloud Relay or
-/// a listener on another interface.
+/// through a loopback listener or the daemon's socket, never through a listener on
+/// another interface.
 fn on_this_host(rule: HostRule) -> Result<(), Refused> {
     match rule {
         HostRule::Loopback(_) | HostRule::Socket => Ok(()),
-        HostRule::Remote | HostRule::Relay => Err(refuse(
+        HostRule::Remote => Err(refuse(
             StatusCode::FORBIDDEN,
             "notifications change only through a request made on this host",
         )),
@@ -828,7 +910,8 @@ fn session_record(state: &DaemonState, named: &str) -> Option<String> {
 struct OpenBody {
     request_id: String,
     key: Option<String>,
-    kind: Option<Kind>,
+    /// Only `needs_you` is left. The `vapor report` of 0.7.84 names another one.
+    kind: Option<String>,
     need: Option<Need>,
     urgency: Option<Urgency>,
     #[serde(default)]
@@ -841,18 +924,16 @@ struct OpenBody {
     session: Option<String>,
 }
 
-/// `POST /v2/notifications`: an agent or the person declares a need, a report, or a
-/// problem. A session token's record names its own session, whatever the body
-/// says, and its key sits under that session. A write with the local token that
-/// names a session is that session's, recorded as declared with the session as its
-/// source, never as the person's.
-// spec[impl notification.needs-you.declared]
-// spec[impl notification.needs-you.question]
-// spec[impl notification.report.declared]
+/// `POST /v2/notifications`: an agent or the person declares a need. A session token's
+/// record names its own session, whatever the body says, and its key sits under that
+/// session. A write with the local token that names a session is that session's,
+/// recorded as declared with the session as its source, never as the person's. From
+/// inside a session, it can name only that one.
 async fn open(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
     bytes: Bytes,
 ) -> Response {
     if let Err(refused) = on_this_host(rule) {
@@ -862,7 +943,15 @@ async fn open(
         let b: OpenBody = body(&bytes, |b: &OpenBody| &b.request_id)?;
         let named = match &writer {
             Writer::Session { session } => Some(session.as_str()),
-            Writer::Person => b.session.as_deref(),
+            Writer::Person => {
+                let peer = peer.map(|p| p.0.0);
+                let named = b.session.as_deref();
+                let own = named.is_some_and(|session| from_session(state, peer, session).is_ok());
+                if !own {
+                    outside_sessions(state, peer, "a session asks only in its own name")?;
+                }
+                named
+            }
             Writer::Wrapper { .. } => {
                 return Err(refuse(
                     StatusCode::FORBIDDEN,
@@ -876,22 +965,21 @@ async fn open(
                     .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such session on this host"))
             })
             .transpose()?;
-        let kind = b.kind.unwrap_or(Kind::NeedsYou);
-        let need = b.need.or((kind == Kind::NeedsYou).then_some(Need::Question));
+        if b.kind.is_some_and(|kind| kind != "needs_you") {
+            // The command ends the sentence itself.
+            return Err(bad_request(REPORT_GONE.trim_end_matches('.')));
+        }
+        let need = b.need.unwrap_or(Need::Question);
         let urgency = match b.urgency {
             // Time-sensitive is a Mission's choice, not an agent's.
             Some(Urgency::TimeSensitive) if session.is_some() => {
                 return Err(bad_request("a session cannot mark a notification time_sensitive"));
             }
             Some(urgency) => urgency,
-            None if kind == Kind::Report || need == Some(Need::Followup) => Urgency::Passive,
+            None if need == Need::Followup => Urgency::Passive,
             None => Urgency::Active,
         };
-        let request = match b.request {
-            Some(request) => Some(request),
-            None if kind == Kind::NeedsYou => serde_json::from_str(TEXT_REQUEST).ok(),
-            None => None,
-        };
+        let request = b.request.or_else(|| serde_json::from_str(TEXT_REQUEST).ok());
         if request
             .as_ref()
             .is_some_and(|r| !matches!(r.answer_path, AnswerPath::Mailbox | AnswerPath::None))
@@ -913,7 +1001,6 @@ async fn open(
             None => (format!("ask/{suffix}"), PERSON.to_owned(), "person"),
         };
         let content = Content {
-            kind,
             need,
             origin: Origin {
                 how: How::Declared,
@@ -970,8 +1057,6 @@ fn refusal(refusal: Refusal) -> Refused {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangeBody {
-    /// Versioned person submissions name the host that showed this request.
-    host_id: Option<String>,
     request_id: String,
     /// `snooze`: for how long.
     seconds: Option<u64>,
@@ -985,12 +1070,11 @@ struct ChangeBody {
 }
 
 /// `POST /v2/notifications/<id>/<verb>`: answer, acknowledge, snooze, or resolve.
-// spec[impl notification.answer.not-agent]
 pub(crate) async fn change(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
-    peer: Option<Extension<axum::extract::ConnectInfo<crate::http::Peer>>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
     Path((id, verb)): Path<(String, String)>,
     bytes: Bytes,
 ) -> Response {
@@ -1018,24 +1102,13 @@ pub(crate) async fn change(
         }
     };
     on_pool(state, move |state, db| {
-        // Every answer uses the person's local authority, including older clients.
-        if verb == "answer"
-            && let Err(denied) = crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
-        {
-            return Err(refuse(denied.into_response().status(), "answer from the local person's app"));
+        // The person's token alone doesn't show that the person sent this.
+        if session.is_none() {
+            let why = "only the person does this, from outside a session";
+            outside_sessions(state, peer.map(|p| p.0.0), why)?;
         }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
-        if let Some(host) = &b.host_id {
-            if host != &state.host_id().0 {
-                return Err(refuse(StatusCode::FORBIDDEN, "the request belongs to another host"));
-            }
-            if verb != "answer" || b.seen_updated.is_none() {
-                return Err(bad_request("a host-bound answer names the version shown"));
-            }
-
-        }
         let row = found(db, &id)?;
-        let mut answered: Option<String> = None;
         let mut writer_id = PERSON.to_owned();
         let step = match verb.as_str() {
             "acknowledge" => Step::Acknowledge,
@@ -1065,32 +1138,17 @@ pub(crate) async fn change(
                 Step::Resolve(reason)
             }
             _ => {
-                answered = b.action.clone();
                 let given = Given {
                     action: b.action.ok_or_else(|| bad_request("an answer names its action"))?,
                     value: b.value,
                     text: b.text,
                 };
                 let path = row.content.request.as_ref().map(|r| r.answer_path);
-                if row.life.resolution.is_none() {
-                    match path {
-                        Some(AnswerPath::Mailbox) => {}
-                        Some(AnswerPath::None) | None => {
-                            return Err(refuse(
-                                StatusCode::CONFLICT,
-                                "Vapor has no safe way to deliver an answer to this request; open the session",
-                            ));
-                        }
-                        Some(other) => {
-                            return Err(refuse(
-                                StatusCode::CONFLICT,
-                                format!(
-                                    "this daemon cannot deliver an answer by {} yet; open the session",
-                                    other.as_str()
-                                ),
-                            ));
-                        }
-                    }
+                if row.life.resolution.is_none() && path != Some(AnswerPath::Mailbox) {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "Vapor has no safe way to deliver an answer to this request; open the session",
+                    ));
                 }
                 Step::Answer {
                     given,
@@ -1104,21 +1162,8 @@ pub(crate) async fn change(
             Trust::Internal
         };
         let w = write(state, Some(&b.request_id), &writer_id, trust);
-        let surface = b.host_id.as_ref().map(|_| "mac");
-        let done = db.notification_step_receipt(w, &id, &step, surface).map_err(unavailable)?;
-        wake_readers(state, db);
-        match done {
-            Ok(Some(receipt)) => {
-                if row.life.resolution.is_none() {
-                    note_mailbox_disposition(state, &receipt.response);
-                }
-                if let Some(action) = &answered
-                    && receipt.applied
-                {
-                    crate::claude_login::answered(state, &row.key, action);
-                }
-                Ok(receipt.response)
-            }
+        match take_step(state, db, w, &row, &step, None).map_err(unavailable)? {
+            Ok(Some(receipt)) => Ok(receipt.response),
             Ok(None) => Err(refuse(StatusCode::NOT_FOUND, "no such notification")),
             Err(other) => {
                 let mut refused = refusal(other);
@@ -1160,24 +1205,6 @@ mod tests {
         (state, task.id)
     }
 
-    #[tokio::test]
-    async fn local_answer_requires_an_attributable_person_before_reading_the_form() {
-        let (state, task) = adopted("peer-check").await;
-        assert_eq!(state.get_task(&task).unwrap().pid, Some(std::process::id()));
-        let response = change(
-            State(state),
-            Extension(Writer::Person),
-            Extension(HostRule::Socket),
-            Some(Extension(axum::extract::ConnectInfo(
-                crate::http::Peer::Unknown,
-            ))),
-            Path(("unused".into(), "answer".into())),
-            Bytes::new(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
-
     fn status(state: &DaemonState, session: &str, attention: Option<(AttentionKind, &str)>) {
         state.emit_event(PoolEvent::SessionStatus {
             session_id: SessionId(session.into()),
@@ -1207,10 +1234,49 @@ mod tests {
             .unwrap()
     }
 
+    // [queue.next] A full page of newer questions used to hide the oldest one.
+    #[tokio::test]
+    async fn the_queue_keeps_every_question_in_order_past_a_thousand() {
+        let (state, id) = adopted("s1").await;
+        let task = state.get_task(&id).unwrap();
+        let db = state.vapor_store().unwrap();
+        let question = detected(&task, Need::Question, "Continue?");
+        let question_id = |n: usize| format!("ntf_{}_{n:04}", n % 2);
+        for n in (0..1002).rev() {
+            let id = question_id(n);
+            // Two at the same instant, inserted in reverse ID order.
+            let w = Write {
+                now: Timestamp::from_millis(n as u64 / 2),
+                ..write(&state, None, PERSON, Trust::Internal)
+            };
+            db.open_notification(w, &id, &id, question.clone())
+                .unwrap()
+                .unwrap();
+        }
+        for first in 0..=2 {
+            if first > 0 {
+                let w = write(&state, None, PERSON, Trust::Internal);
+                db.notification_step(
+                    w,
+                    &question_id(first - 1),
+                    &Step::Resolve(Reason::Withdrawn),
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            }
+            let queue = needs::read(&state);
+            assert_eq!(queue.len(), 1002 - first);
+            assert_eq!(queue.len() as u64, db.needs_you_count().unwrap());
+            for (n, need) in queue.iter().enumerate() {
+                assert_eq!(need.id, question_id(first + n));
+            }
+        }
+    }
+
     // The wrapper reports a permission prompt: the record is there when the report
     // call returns, before any later report, and the session's v1 attention is as it
     // always was. The person answers in the terminal: the record resolves as cleared.
-    // spec[verify notification.needs-you.detected]
     #[tokio::test]
     async fn a_permission_report_opens_a_record_and_the_terminal_answer_clears_it() {
         let (state, task) = adopted("s1").await;
@@ -1267,8 +1333,7 @@ mod tests {
 
     fn declared(db: &VaporStore, state: &DaemonState, key: &str, urgency: Urgency) -> String {
         let content = Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
@@ -1287,180 +1352,6 @@ mod tests {
             .unwrap();
         wake_readers(state, db);
         id
-    }
-
-    fn deliveries(db: &VaporStore, id: &str) -> Vec<(u64, String)> {
-        db.notification_deliveries(id)
-            .unwrap()
-            .iter()
-            .map(|d| {
-                assert_eq!(d["surface"], "present");
-                (
-                    d["round"].as_u64().unwrap(),
-                    d["state"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect()
-    }
-
-    fn rounds(pairs: &[(u64, &str)]) -> Vec<(u64, String)> {
-        pairs.iter().map(|(r, s)| (*r, (*s).to_owned())).collect()
-    }
-
-    // The delivery rules are built-in triggers a person can list and disable. A
-    // declared request is delivered where the person is; a detected one is listed and
-    // counted and delivers nothing. A reminder, a snooze that ends, and a rise in
-    // urgency each deliver it again, acknowledged or not, until it resolves.
-    // spec[verify notification.interrupt.built-in-trigger]
-    // spec[verify notification.needs-you.reminds+2]
-    // spec[verify notification.needs-you.through-triggers]
-    #[tokio::test]
-    async fn built_in_triggers_deliver_declared_records_and_their_reminders() {
-        let (state, task) = adopted("s1").await;
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 3);
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 0, "written once");
-        state.run_triggers().await.unwrap();
-        let db = state.vapor_store().unwrap();
-        let listed = db.triggers().unwrap().1;
-        assert!(
-            listed
-                .iter()
-                .filter(|t| t.name.starts_with("core."))
-                .all(|t| t.owner == "core" && t.enabled)
-        );
-
-        status(&state, "s1", Some((AttentionKind::Question, "Pick one")));
-        let asked = declared(&db, &state, "session/x/ask/q1", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        let detected = rows(&state, false)
-            .into_iter()
-            .find(|r| r.key.starts_with(&format!("session/{task}/pause/")))
-            .unwrap();
-        assert!(
-            deliveries(&db, &detected.id).is_empty(),
-            "a detected record never interrupts"
-        );
-        assert_eq!(deliveries(&db, &asked), rounds(&[(0, "pending")]));
-        // Running the evaluator again delivers nothing twice.
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &asked).len(), 1);
-
-        let w = |at: Timestamp| Write {
-            now: at,
-            ..write(&state, None, "", Trust::Internal)
-        };
-        let at = |ms: u64| Timestamp::from_millis(now().millis() + ms);
-        // Acknowledged, it is still reminded: the first reminder is due five minutes on.
-        db.notification_step(w(at(0)), &asked, &Step::Acknowledge)
-            .unwrap()
-            .unwrap();
-        assert!(tick(&state, at(vapor_notify::machine::REMIND_FIRST_MS)).unwrap() >= 1);
-        state.run_triggers().await.unwrap();
-        // Snoozed, it is silent, and it comes back when the snooze ends.
-        let snooze_at = at(vapor_notify::machine::REMIND_FIRST_MS + 1);
-        let until = at(vapor_notify::machine::REMIND_FIRST_MS + 1000);
-        db.notification_step(w(snooze_at), &asked, &Step::Snooze(until))
-            .unwrap()
-            .unwrap();
-        tick(&state, until).unwrap();
-        state.run_triggers().await.unwrap();
-        assert_eq!(
-            deliveries(&db, &asked),
-            rounds(&[(0, "pending"), (1, "pending"), (2, "pending")]),
-            "the reminder of an acknowledged record and the snooze's end each deliver"
-        );
-
-        // A passive request that turns active is delivered for the rise.
-        let quiet = declared(&db, &state, "session/x/ask/q2", Urgency::Passive);
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &quiet), rounds(&[(0, "suppressed")]));
-        declared(&db, &state, "session/x/ask/q2", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        assert_eq!(
-            deliveries(&db, &quiet),
-            rounds(&[(0, "suppressed"), (1, "pending")])
-        );
-
-        // A person disables the reminder rule: no more deliveries for reminders.
-        let other = declared(&db, &state, "session/x/ask/q3", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &other).len(), 1);
-        let reminder = db.trigger("core.needs-you-remind").unwrap().unwrap();
-        db.trigger_command(
-            &state.host_id().0,
-            &vapor_store::triggers::TriggerCommand {
-                request_id: "off".into(),
-                owner: vapor_store::triggers::PERSON.into(),
-                target: Some(reminder.id.clone()),
-                expected_revision: None,
-                change: vapor_store::triggers::TriggerChange::Disable,
-                body: "off".into(),
-            },
-            now(),
-        )
-        .unwrap();
-        tick(&state, at(vapor_notify::machine::REMIND_MAX_MS * 3)).unwrap();
-        state.run_triggers().await.unwrap();
-        assert_eq!(deliveries(&db, &other).len(), 1);
-        // A disabled built-in stays as the person left it after a restart's seed.
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 0);
-        assert!(
-            !db.trigger("core.needs-you-remind")
-                .unwrap()
-                .unwrap()
-                .enabled
-        );
-    }
-
-    // A person's trigger that took a built-in name on a daemon that allowed it is
-    // never replaced: the seed leaves it, and once the person removes it, the
-    // next start writes the built-in trigger.
-    #[tokio::test]
-    async fn a_persons_trigger_with_a_built_in_name_is_kept_until_removed() {
-        use vapor_store::triggers::{PERSON, TriggerChange, TriggerCommand};
-        let (state, _) = adopted("s1").await;
-        let db = state.vapor_store().unwrap();
-        let spec = json!({"name": "core.problem", "on": [{"event": "session.ended"}],
-                          "do": [{"emit": "mine"}]});
-        db.trigger_command(
-            &state.host_id().0,
-            &TriggerCommand {
-                request_id: "old".into(),
-                owner: PERSON.into(),
-                target: None,
-                expected_revision: None,
-                change: TriggerChange::Create {
-                    name: "core.problem".into(),
-                    spec: spec.clone(),
-                    enabled: true,
-                },
-                body: spec.to_string(),
-            },
-            now(),
-        )
-        .unwrap();
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 2);
-        let mine = db.trigger("core.problem").unwrap().unwrap();
-        assert_eq!(mine.owner, PERSON, "never silently replaced");
-        let edit = json!({"request_id": "e1", "command": "update", "trigger": "core.problem",
-                          "definition": spec});
-        let refused =
-            crate::triggers_v2::command(&state, &db, &Writer::Person, &edit.to_string().into());
-        assert!(refused.is_err(), "still not edited under a built-in name");
-        let remove = json!({"request_id": "r1", "command": "remove", "trigger": "core.problem"});
-        assert!(
-            crate::triggers_v2::command(&state, &db, &Writer::Person, &remove.to_string().into())
-                .is_ok(),
-            "a person's trigger under a built-in name is removed"
-        );
-        assert_eq!(seed_built_in_triggers(&state).unwrap(), 1);
-        assert_eq!(db.trigger("core.problem").unwrap().unwrap().owner, "core");
-        let built_in = json!({"request_id": "r2", "command": "remove", "trigger": "core.problem"});
-        assert!(
-            crate::triggers_v2::command(&state, &db, &Writer::Person, &built_in.to_string().into())
-                .is_err(),
-            "the built-in trigger is not removed"
-        );
     }
 
     #[tokio::test]
@@ -1495,8 +1386,13 @@ mod tests {
             1,
             "the live session's record stays"
         );
+        end_session(&state, "s1");
+        assert!(rows(&state, false).is_empty());
+    }
+
+    fn end_session(state: &DaemonState, session: &str) {
         state.emit_event(PoolEvent::SessionEnded {
-            session_id: SessionId("s1".into()),
+            session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
             cwd: "/w".into(),
@@ -1504,40 +1400,412 @@ mod tests {
             transcript_path: None,
             duration_secs: 3,
         });
-        assert!(rows(&state, false).is_empty());
     }
 
-    // Cloud Relay forwards no notification route, and the routes refuse a change
-    // through the relay or a listener on another interface even if one were forwarded.
+    // [queue.answer-once]
     #[tokio::test]
-    async fn relay_and_other_hosts_change_nothing() {
+    async fn retrying_a_lost_ask_shares_the_question_and_only_an_absent_reader_needs_inbox() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let router = ask_routes(&state);
+        let ask = async |req: &str, choices: &[&str]| {
+            let mut body = json!({"request_id":req, "title":"Which branch?", "session":"s1"});
+            if !choices.is_empty() {
+                body["request"] = json!({
+                    "answer":{"kind":"choice","options":choices},
+                    "actions":[{"id":"choose","label":"Choose"}],
+                    "answer_path":"mailbox",
+                });
+            }
+            post_ask(&state, body).await.id
+        };
+        let answer = |id: &str| {
+            let row = db.notification(id).unwrap().unwrap();
+            reply_to(&state, &row, Some("Use staging."));
+        };
+        let poll = async |id: &str| {
+            let request = axum::http::Request::get(format!("/notifications/{id}/answer?wait=60"))
+                .body(Body::empty())
+                .unwrap();
+            let reply = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            reply.into_body()
+        };
+        let readers = |id: &str| {
+            state
+                .notifications()
+                .ask_delivery
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+        };
+        let first = ask("a", &[]).await;
+        {
+            let pending = poll(&first);
+            tokio::pin!(pending);
+            while readers(&first) == 0 {
+                tokio::select! {
+                    _ = &mut pending => panic!("the question is still open"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            // The old command loses its connection here.
+        }
+        assert_eq!(readers(&first), 0);
+        reconcile_at_start(&state).unwrap();
+        assert_eq!(ask("b", &[]).await, first);
+        answer(&first);
+        // The read completes but nobody collects the response body.
+        drop(poll(&first).await);
+        tick(&state, later()).unwrap();
+        tick(&state, later()).unwrap();
+        let lines = db.inbox(&record).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.contains("Which branch?"));
+        assert!(lines[0].text.contains("Use staging."));
+
+        // Two processes ask again together. Both must be waiting when the person answers.
+        let (left, right) = tokio::join!(ask("c", &[]), ask("d", &[]));
+        assert_ne!(first, left);
+        assert_eq!(left, right);
+        assert_eq!(db.needs_you_count().unwrap(), 1);
+        let replies = async { tokio::join!(poll(&left), poll(&right)) };
+        tokio::pin!(replies);
+        while readers(&left) < 2 {
+            tokio::select! {
+                _ = &mut replies => panic!("the question is still open"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        answer(&left);
+        tick(&state, later()).unwrap();
+        let (one, two) = replies.await;
+        for body in [one, two] {
+            let bytes = to_bytes(body, 65536).await.unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["id"], left);
+            assert_eq!(reply["resolution"]["text"], "Use staging.");
+        }
+        while readers(&left) != 0 {
+            tokio::task::yield_now().await;
+        }
+        tick(&state, later()).unwrap();
+        assert_eq!(db.inbox(&record).unwrap().len(), 1);
+
+        // The same words can offer different decisions.
+        let (one, two) = tokio::join!(
+            ask("e", &["main", "staging"]),
+            ask("f", &["main", "release"])
+        );
+        assert_ne!(one, two);
+        assert_eq!(db.needs_you_count().unwrap(), 2);
+    }
+
+    fn ask_routes(state: &DaemonState) -> Router {
+        routes()
+            .layer(Extension(Writer::Person))
+            .layer(Extension(HostRule::Socket))
+            .layer(Extension(Guard::new(state.clone(), HostRule::Socket, None)))
+            .with_state(state.clone())
+    }
+
+    async fn open_ask(state: &DaemonState, id: &str) -> NotificationRow {
+        let mut options: Value = serde_json::from_str(TEXT_REQUEST).unwrap();
+        options["expires"] = json!(Timestamp::from_millis(now().millis() + 600_000));
+        post_ask(
+            state,
+            json!({
+                "request_id":id, "key":format!("branch-{id}"), "title":"Which branch?",
+                "session":"s1", "request":options
+            }),
+        )
+        .await
+    }
+
+    async fn post_ask(state: &DaemonState, ask: Value) -> NotificationRow {
+        use tower::ServiceExt;
+        let request = axum::http::Request::post("/notifications")
+            .body(axum::body::Body::from(ask.to_string()))
+            .unwrap();
+        let reply = ask_routes(state).oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap();
+        let opened: Value = serde_json::from_slice(&bytes).unwrap();
+        state
+            .vapor_store()
+            .unwrap()
+            .notification(opened["notification"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn reply_to(state: &DaemonState, row: &NotificationRow, text: Option<&str>) {
+        let given = Given {
+            action: if text.is_some() { "reply" } else { "dismiss" }.into(),
+            value: None,
+            text: text.map(str::to_owned),
+        };
+        let step = Step::Answer {
+            given,
+            seen: Some(row.life.updated),
+        };
+        person_step(state, &state.vapor_store().unwrap(), row, &step)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn read_ask(state: &DaemonState, path: String) -> Value {
+        use tower::ServiceExt;
+        let request = axum::http::Request::get(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let reply = ask_routes(state).oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn later() -> Timestamp {
+        Timestamp::from_millis(now().millis() + 30_000)
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn second_look_a_fresh_conversation_is_not_told_an_answer_to_the_one_before() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let row = post_ask(
+            &state,
+            json!({
+                "request_id":"a", "title":"Delete the old branch?", "session":"s1"
+            }),
+        )
+        .await;
+        // The clock may already have picked up a different answer when /clear arrives.
+        let other = open_ask(&state, "b").await;
+        reply_to(&state, &other, Some("Yes."));
+        let pending = db.pending_ask_answers(later().millis()).unwrap().remove(0);
+        state.reset_session_inbox("s1").unwrap();
+        assert_eq!(
+            db.notification(&row.id)
+                .unwrap()
+                .unwrap()
+                .life
+                .resolution
+                .unwrap()
+                .reason,
+            Reason::Withdrawn
+        );
+        let given = Given {
+            action: "reply".into(),
+            value: None,
+            text: Some("Yes, delete it.".into()),
+        };
+        let step = Step::Answer { given, seen: None };
+        assert!(person_step(&state, &db, &row, &step).unwrap().is_err());
+        assert_eq!(
+            state.queue_ask_answer(&pending).unwrap(),
+            crate::inbox::Queued::NoSession
+        );
+        tick(&state, later()).unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn after_reset_only_the_waiting_caller_gets_the_answer() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        for (id, answer) in [("reply", Some("Yes.")), ("dismiss", None), ("lost", None)] {
+            let row = open_ask(&state, id).await;
+            {
+                let waiting = read_ask(&state, format!("/notifications/{}/answer?wait=60", row.id));
+                tokio::pin!(waiting);
+                while !state.notifications().ask_readers().contains(&row.id) {
+                    tokio::select! {
+                        _ = &mut waiting => panic!("still waiting for the person"),
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+                state.reset_session_inbox("s1").unwrap();
+                tick(&state, later()).unwrap();
+                assert_eq!(db.needs_you_count().unwrap(), 1);
+                if id != "lost" {
+                    reply_to(&state, &row, answer);
+                    assert!(db.pending_ask_answers(later().millis()).unwrap().is_empty());
+                    let reply = waiting.await;
+                    assert_eq!(reply["resolution"]["text"].as_str(), answer);
+                    if answer.is_none() {
+                        assert_eq!(reply["resolution"]["action"], "dismiss");
+                    }
+                }
+            }
+            tick(&state, later()).unwrap();
+            assert_eq!(db.needs_you_count().unwrap(), 0);
+            assert!(db.inbox(&record).unwrap().is_empty());
+        }
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn dismissing_a_workers_question_wakes_its_manager_even_after_the_worker_exits() {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{Author, EntryKind, FACET, facet};
+        use vapor_store::missions::NewMission;
+
+        for ended in [false, true] {
+            let (state, record) = adopted("s1").await;
+            let db = state.vapor_store().unwrap();
+            let new = NewMission {
+                key: "news".into(),
+                title: "News".into(),
+                brief: "Write the news.".into(),
+                folder: "/work".into(),
+                by: Author::Person,
+            };
+            let (mission, _) = db.create_mission(&new, 0).unwrap();
+            let mut worker = state.get_task(&record).unwrap();
+            worker.origin = vapor_proto::TaskOrigin::Dispatch;
+            worker
+                .facets
+                .insert(FACET.into(), facet(&mission.id, Role::Worker));
+            db.upsert_task(&worker).unwrap();
+            state.reload_tasks();
+            let row = post_ask(
+                &state,
+                json!({"request_id":"a", "title":"Which branch?", "session":"s1"}),
+            )
+            .await;
+            assert_eq!(
+                row.content.refs.mission.as_deref(),
+                Some(mission.id.as_str())
+            );
+            if ended {
+                end_session(&state, "s1");
+            }
+            assert_eq!(
+                state.get_task(&record).unwrap().state == TaskState::Exited,
+                ended
+            );
+            // Consume any wake from the exit before checking the dismissal.
+            let take_wake = || std::pin::pin!(state.mission_wake().notified()).enable();
+            let _ = take_wake();
+            reply_to(&state, &row, None);
+            assert!(take_wake());
+            let mut unread = db.managed_mission(&mission.id).unwrap().unwrap().unread;
+            unread.retain(|e| e.kind == EntryKind::Answer);
+            assert_eq!(unread.len(), 1);
+            assert_eq!(unread[0].author, Author::Person);
+            assert_eq!(unread[0].session.as_deref(), Some(record.as_str()));
+            assert_eq!(
+                unread[0].text,
+                "Which branch?\n\nThe person closed this question without an answer."
+            );
+            assert!(db.pending_ask_answers(later().millis()).unwrap().is_empty());
+            tick(&state, later()).unwrap();
+            assert!(db.inbox(&record).unwrap().is_empty());
+        }
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn a_dismissal_or_a_direct_read_never_starts_an_inbox_turn() {
+        let (state, record) = adopted("s1").await;
+        state.set_local_token("person".into());
+        let db = state.vapor_store().unwrap();
+        let dismissed = open_ask(&state, "dismiss").await;
+        reply_to(&state, &dismissed, None);
+        assert!(db.pending_ask_answers(later().millis()).unwrap().is_empty());
+        for (id, queued) in [("early", false), ("late", true)] {
+            let row = open_ask(&state, id).await;
+            reply_to(&state, &row, Some("Yes."));
+            if queued {
+                tick(&state, later()).unwrap();
+                assert_eq!(db.inbox(&record).unwrap().len(), 1);
+            }
+            // The person can read it too, and that gives no receipt.
+            let path = format!("/notifications/{}", row.id);
+            let bearer = "Bearer person".parse().unwrap();
+            let outside = show(
+                State(state.clone()),
+                axum::http::Method::GET,
+                Reader {
+                    guard: Guard::new(state.clone(), HostRule::Socket, None),
+                    headers: HeaderMap::from_iter([(axum::http::header::AUTHORIZATION, bearer)]),
+                    peer: None,
+                },
+                Path(row.id.clone()),
+            )
+            .await;
+            let bytes = axum::body::to_bytes(outside.into_body(), 65536)
+                .await
+                .unwrap();
+            let viewed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(viewed["resolution"]["text"], "Yes.");
+            assert_eq!(
+                db.pending_ask_answers(later().millis()).unwrap().is_empty(),
+                queued
+            );
+            assert_eq!(db.inbox(&record).unwrap().is_empty(), !queued);
+            let shown = read_ask(&state, path).await;
+            assert_eq!(shown["resolution"]["text"], "Yes.");
+            while state.notifications().ask_readers().contains(&row.id) {
+                tokio::task::yield_now().await;
+            }
+            tick(&state, later()).unwrap();
+            assert!(db.inbox(&record).unwrap().is_empty());
+        }
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn a_closed_session_gets_its_answer_on_reopening() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let row = open_ask(&state, "closed").await;
+        let mut task = state.get_task(&record).unwrap();
+        let mut closed = task.clone();
+        closed.state = TaskState::Exited;
+        state.hold_tasks().upsert(closed);
+        tick(&state, later()).unwrap();
+        reply_to(&state, &row, Some("Yes."));
+        tick(&state, later()).unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+        assert_eq!(db.pending_ask_answers(later().millis()).unwrap().len(), 1);
+        task.session_id = Some(SessionId("s2".into()));
+        state.hold_tasks().upsert(task);
+        tick(&state, later()).unwrap();
+        tick(&state, later()).unwrap();
+        let lines = db.inbox(&record).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].wrapper_session, "s2");
+        assert!(lines[0].text.contains("Yes."));
+    }
+
+    #[tokio::test]
+    async fn a_request_from_another_host_answers_nothing() {
         use tower::ServiceExt;
         let (state, _) = adopted("s1").await;
-        state.set_local_token("t".into());
         let db = state.vapor_store().unwrap();
         let id = declared(&db, &state, "ask/q1", Urgency::Active);
-        let relay = crate::http::relay_router(state.clone());
         let answer = json!({"request_id": "p1", "action": "reply", "text": "yes"});
-        for path in [
-            format!("/v2/notifications/{id}/answer"),
-            "/v2/notifications".to_owned(),
-            format!("/v2/notifications/{id}"),
-        ] {
-            let (status, _) =
-                crate::relay::execute_rpc(&relay, "POST", &path, Some(answer.clone())).await;
-            assert_eq!(status, 403, "{path}");
-            let (status, _) = crate::relay::execute_rpc(&relay, "GET", &path, None).await;
-            assert_eq!(status, 403, "{path}");
-        }
-        let direct = axum::http::Request::post(format!("/v2/notifications/{id}/answer"))
+        let request = axum::http::Request::post(format!("/notifications/{id}/answer"))
             .header("content-type", "application/json")
             .header("authorization", "Bearer t")
             .body(axum::body::Body::from(answer.to_string()))
             .unwrap();
-        let status = relay.oneshot(direct).await.unwrap().status();
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(on_this_host(HostRule::Remote).is_err());
-        assert!(on_this_host(HostRule::Relay).is_err());
+        let outside = crate::events_v2::routes(state.clone(), HostRule::Remote, Some("t".into()));
+        let status = outside.with_state(state.clone()).oneshot(request).await;
+        assert_eq!(status.unwrap().status(), StatusCode::FORBIDDEN);
         assert!(on_this_host(HostRule::Socket).is_ok());
         assert!(on_this_host(HostRule::Loopback(1)).is_ok());
         assert_eq!(
@@ -1552,115 +1820,11 @@ mod tests {
     async fn tests_reach_no_real_path() {
         let (state, _) = adopted("s1").await;
         assert!(state.state_path().is_none());
-        seed_built_in_triggers(&state).unwrap();
         tick(&state, now()).unwrap();
         assert!(
             state.state_path().is_none(),
             "nothing opened a database file"
         );
-    }
-
-    // A question delivered to wherever the person is follows presence: to the phone
-    // while the person is away, and quiet on this host during a call or a share.
-    // spec[verify person.ask.away-to-phone]
-    // spec[verify person.ask.quiet]
-    // spec[verify person.ask.away-bit-by-surface]
-    // spec[verify person.ask.away-bit]
-    // spec[verify person.ask.quiet-when-held]
-    #[tokio::test]
-    async fn present_deliveries_follow_presence() {
-        use vapor_events::presence::{Reading, State as P};
-        assert_eq!(
-            route_by_presence(&["present", "ios"], P::Away, false),
-            [("ios", None)],
-            "one phone delivery, and the surface alone says away"
-        );
-        assert_eq!(route_by_presence(&["mac"], P::Away, false), [("mac", None)]);
-        assert_eq!(
-            route_by_presence(&["present"], P::Available, true),
-            [("present", Some("quiet"))],
-            "another program holds the turn"
-        );
-        assert_eq!(
-            route_by_presence(&["present"], P::Away, true),
-            [("ios", None)]
-        );
-        let (state, _) = adopted("s1").await;
-        seed_built_in_triggers(&state).unwrap();
-        // The first run starts the evaluator after the events already written.
-        state.run_triggers().await.unwrap();
-        let db = state.vapor_store().unwrap();
-        for (presence, key, surface, reason) in [
-            (P::Away, "ask/away", "ios", None),
-            (P::OnCall, "ask/call", "present", Some("quiet")),
-            (P::Sharing, "ask/share", "present", Some("quiet")),
-            (P::Available, "ask/here", "present", None),
-            (P::Typing, "ask/typing", "present", None),
-        ] {
-            state.presence().publish(Reading {
-                state: presence,
-                since: now(),
-                sampled_at: now(),
-                unread: vec![],
-            });
-            let id = declared(&db, &state, key, Urgency::Active);
-            state.run_triggers().await.unwrap();
-            let shown = db.notification_deliveries(&id).unwrap();
-            assert_eq!(shown.len(), 1, "{presence}");
-            assert_eq!(shown[0]["surface"], surface, "{presence}");
-            assert_eq!(shown[0]["state"], "pending", "{presence}");
-            assert_eq!(shown[0]["reason"].as_str(), reason, "{presence}");
-        }
-
-        // While another program holds the person's attention, a question from someone
-        // else opens quietly; the holder's own question does not.
-        state.presence().publish(Reading {
-            state: P::Available,
-            since: now(),
-            sampled_at: now(),
-            unread: vec![],
-        });
-        let holder = crate::attention::Holder {
-            pid: None,
-            session: Some("task-x".into()),
-        };
-        state
-            .attention()
-            .lock()
-            .ask(
-                &vapor_events::attention::Ask {
-                    purpose: Some(vapor_events::attention::Purpose::Window),
-                    ..Default::default()
-                },
-                holder,
-                || "att_busy".into(),
-                0,
-            )
-            .unwrap();
-        state.attention().lock().step(0, P::Available, &|_| true);
-        let other = declared(&db, &state, "ask/other", Urgency::Active);
-        let own = declared(&db, &state, "session/task-x/ask/own", Urgency::Active);
-        state.run_triggers().await.unwrap();
-        let reason = |id: &str| db.notification_deliveries(id).unwrap()[0]["reason"].clone();
-        assert_eq!(reason(&other), "quiet");
-        assert_eq!(reason(&own), Value::Null);
-
-        // The word stays on this host.
-        let read = |rule: Option<HostRule>| {
-            let state = state.clone();
-            let other = other.clone();
-            async move {
-                let response = show(State(state), rule.map(Extension), Path(other)).await;
-                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<Value>(&bytes).unwrap()["deliveries"][0]["reason"].clone()
-            }
-        };
-        assert_eq!(read(Some(HostRule::Socket)).await, "quiet");
-        assert_eq!(read(Some(HostRule::Loopback(7845))).await, "quiet");
-        assert_eq!(read(Some(HostRule::Remote)).await, Value::Null);
-        assert_eq!(read(None).await, Value::Null);
     }
 
     mod parsers {

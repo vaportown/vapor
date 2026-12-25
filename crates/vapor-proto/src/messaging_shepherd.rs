@@ -152,7 +152,8 @@ fn default_reply_mode() -> MessageDeliveryMode {
     MessageDeliveryMode::BtwSideChat
 }
 
-/// Supported version-control / git forge platforms for pull request landing and shepherding.
+/// The host of a pull request. Vapor watches GitHub. The other names stay so
+/// that records stored for them load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ForgeKind {
     #[default]
@@ -230,25 +231,6 @@ impl ForgeKind {
             Self::Phabricator => "reviews.freebsd.org",
             Self::Tangled => "tangled.org",
             Self::CodeCommit => "console.aws.amazon.com",
-        }
-    }
-
-    /// Noun this forge uses for a change request (`merge request` on GitLab,
-    /// `patchset` on SourceHut, `change` on Gerrit, `revision` on Phabricator,
-    /// `pull request` elsewhere).
-    #[must_use]
-    pub const fn request_noun(self) -> &'static str {
-        match self {
-            Self::GitLab => "merge request",
-            Self::SourceHut => "patchset",
-            Self::Gerrit => "change",
-            Self::Phabricator => "revision",
-            Self::GitHub
-            | Self::Bitbucket
-            | Self::Forgejo
-            | Self::AzureDevOps
-            | Self::Tangled
-            | Self::CodeCommit => "pull request",
         }
     }
 }

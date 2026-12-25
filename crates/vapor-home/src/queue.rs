@@ -1,0 +1,2018 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What needs you. The item with the highlight is open, with its request and its answers. The
+//! ones after it have a row each, and the heading has the count of them all. A wide pane has all
+//! of a request in the preview.
+//!
+//! Only Enter and a tap answer, and only what this screen shows. A request that is too long to
+//! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
+//! page by page, with the answers after the last row. They count once every row was in view.
+
+use crate::cursor::{Field, Typed};
+use crate::dictation::{Dictation, End, Taps};
+use crate::fit::{self, Token};
+use crate::tiles;
+use crate::view::{
+    CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Key, Line, Part, Piece, Stick,
+    Tap, Then, Tone, Which, age, wrap,
+};
+use crate::voice::{State, Voice};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use vapor_proto::home::{
+    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal, Reply,
+    Secs, Session, SessionState,
+};
+
+/// The daemon's name for an answer in the person's own words.
+const OTHER: &str = "other";
+/// A request with more rows than this shows only its first ones in the queue.
+const SHORT: usize = 6;
+/// So many of them, and a row that says how many follow.
+const START: usize = 2;
+/// Rows of what the agent said last, in the preview of a request that came without a reason.
+const WHY: usize = 6;
+/// The sign before a title and the space after it. What belongs to the item stands under the
+/// title.
+const INDENT: u16 = 2;
+/// Cells that a title keeps before the words beside it give way.
+const TITLE: usize = 24;
+/// The seconds before an asker stops waiting in which the time has a warm color.
+const LAST: Secs = 10;
+/// With fewer rows than this for the queue, the other parts need them more than its next items.
+const LOW: u16 = 12;
+/// What an empty field for an answer says.
+const HINT: &str = "Write an answer";
+const FULL: &str = "The field is full, and the last words aren't in it.";
+pub(crate) const FINISHED: &str = "finished";
+pub(crate) const NOTICE: &str = "It no longer waits for an answer. Esc closes this.";
+const CLOSE_FINISHED: &str = "close-finished";
+/// A tap on one of the voice's keys is that key.
+const KEYS: [(&str, Code); 3] = [("F2", Code::F2), ("Esc", Code::Esc), ("Enter", Code::Enter)];
+/// Rows of a written answer that show at once.
+const WRITTEN: u16 = 4;
+/// An answer that went out hides its item for this many seconds at most. The daemon takes the
+/// item away long before, and an item must never stay hidden when it still waits.
+const HIDE: Secs = 10;
+/// "All clear" stands for one second and what was left of the one before.
+const CLEAR: Secs = 2;
+/// After an answer that opened a window. Without it, the item looks as if nothing had happened.
+const GOES_ON: &str = "The item goes away when it's done.";
+/// For an item that no single key may answer.
+const CHOOSE: &str = "Press ← or → to choose an answer first.";
+
+#[derive(Debug, Default)]
+pub struct Queue {
+    /// Shows every item.
+    open: bool,
+    /// The item with the highlight and its version, and its place, in case it goes away.
+    at: Option<(String, String)>,
+    index: usize,
+    /// Which of the item's choices is highlighted, once the person has moved.
+    on: Option<Choice>,
+    /// The ticked answers of each version of an item.
+    ticked: HashMap<(String, String), Vec<usize>>,
+    /// The person reads the item by itself. This is the row with the highlight, or the number
+    /// of rows for the answers, and the width that gave these rows.
+    page: Option<(usize, u16)>,
+    /// The rows of a request that were in view while the person read it by itself. Another
+    /// version of it has other words, and another width has other rows.
+    read: HashMap<String, HashSet<usize>>,
+    /// What is typed goes to the answer.
+    writing: bool,
+    written: HashMap<(String, String), Field>,
+    /// Titles of refused answers that can still be tried again. The update
+    /// that removes the question may be waiting for a pause in the typing.
+    refused: HashMap<(String, String), String>,
+    from: String,
+    /// An open field or a refused answer stays with its old title. More than one
+    /// answer can come back while the person is still reading the first.
+    finished: VecDeque<(String, Field)>,
+    sent: Vec<Sent>,
+    /// Items that the person put off here, in this order, and their versions.
+    later: Vec<(String, String)>,
+    /// When the askers stop waiting that have an end.
+    ends: Vec<Secs>,
+    /// The last item was answered here. Until this time the heading says so, above as many
+    /// empty rows as the item had.
+    clear: Option<(Secs, usize)>,
+    voice: Dictation,
+    /// The version of the item whose answer the person speaks. It stays until the last words
+    /// have come.
+    spoken: Option<(String, String)>,
+    /// Why nothing listens any more, until the next key.
+    unheard: Option<String>,
+    /// The field has words that nobody confirmed, and the screen doesn't know it so far.
+    misheard: bool,
+    /// An answer that goes out by itself, because Enter was pressed before its last words came.
+    wish: Option<HomeRequest>,
+}
+
+/// The place in an answer survives even if the next program cannot read the old feed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Place {
+    version: (String, String),
+    from: String,
+    choice: Option<Choice>,
+    page: Option<(usize, u16)>,
+    writing: bool,
+    open: bool,
+}
+
+/// An item that was answered here.
+#[derive(Debug)]
+struct Sent {
+    version: (String, String),
+    from: String,
+    until: Secs,
+    /// It opens the window where the person goes on, and the item stays.
+    opens: bool,
+    /// If the question disappears before the reply, keep the original field
+    /// here. The outgoing text can also contain labels of ticked choices.
+    awaiting_text_reply: bool,
+    field: Option<Field>,
+}
+
+/// What the person can do with an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Choice {
+    /// Reads the request by itself. It has so many rows.
+    ShowAll(usize),
+    /// The answer at this place.
+    Answer(usize),
+    /// An answer in their own words.
+    Write,
+    /// Sends the ticked answers.
+    Send,
+    Later,
+    Open,
+}
+
+impl Choice {
+    /// Another width gives a request another number of rows.
+    fn is(self, other: Self) -> bool {
+        self == other || matches!((self, other), (Self::ShowAll(_), Self::ShowAll(_)))
+    }
+}
+
+/// An item as it is on screen.
+struct Shown<'a> {
+    need: &'a Need,
+    /// The rows of the request, and under them what its client says about it.
+    text: Vec<Piece>,
+    /// Only the first rows of it stand here.
+    cut: bool,
+    choices: Vec<Choice>,
+    /// The highlighted choice. An item that needs care has none until the person moves, and so
+    /// has one that Vapor couldn't check.
+    on: Option<usize>,
+}
+
+impl Shown<'_> {
+    fn choice(&self) -> Option<Choice> {
+        self.on.map(|on| self.choices[on])
+    }
+
+    /// Its rows in the queue, without what the person types.
+    fn height(&self, home: &Home, cx: &Cx) -> usize {
+        let text = self.text.len();
+        let text = if self.cut { text.min(START + 1) } else { text };
+        let answers = pills(self.need, &self.choices, None, &[], cx).len();
+        open_title(self.need, home, cx, 2).len() + held(self.need, cx).len() + text + answers
+    }
+}
+
+/// Names the rows of an item, here and in the preview. A request that changed has new ones.
+pub fn key(need: &Need) -> String {
+    format!("{} {}", need.id, need.seen)
+}
+
+/// Names the rows of a request at this width.
+fn rows(need: &Need, cx: &Cx) -> String {
+    format!("{} {}", key(need), cx.width)
+}
+
+/// Whether the rows with this name belong to the item. Each page of a long request has a name
+/// of its own, which starts with the item's.
+fn has(need: &Need, name: &str) -> bool {
+    let rest = name.strip_prefix(need.id.as_str());
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+fn is(need: &Need, version: &(String, String)) -> bool {
+    (&need.id, &need.seen) == (&version.0, &version.1)
+}
+
+fn version(need: &Need) -> (String, String) {
+    (need.id.clone(), need.seen.clone())
+}
+
+/// What to open for an item. The ID of a mission opens its chat.
+fn session(need: &Need) -> Option<&String> {
+    need.session.as_ref().or(need.mission.as_ref())
+}
+
+/// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
+/// goes on further in, so that nobody takes the rest of it for a line of its own.
+fn request(need: &Need, width: usize) -> Vec<Piece> {
+    let mut rows = Vec::new();
+    let asks = need.kind == NeedKind::Permission;
+    for line in need.text.lines() {
+        let line = line.replace('\t', "    ");
+        let tone = if asks { changed(&line) } else { Tone::Text };
+        let mut add = |text: &str, hang| {
+            let parts = wrap(text, width, hang).into_iter();
+            rows.extend(parts.map(|part| Piece::new(tone, part)));
+        };
+        if !asks || line.width() <= width {
+            add(&line, 0);
+            continue;
+        }
+        let mut text = line.trim_start_matches(' ').to_owned();
+        let own = (line.len() - text.len()).min(width / 2);
+        for sign in ["&&", "||", "|"] {
+            text = text.replace(&format!(" {sign} "), &format!("\n{sign} "));
+        }
+        for (n, part) in text.lines().enumerate() {
+            let own = if n == 0 { own } else { own + 4 };
+            add(&format!("{:own$}{part}", ""), own + 4);
+        }
+    }
+    rows
+}
+
+/// The tone for a line of an edit, which has its number before the sign. Without a number, the
+/// sign can belong to an option of a command.
+fn changed(line: &str) -> Tone {
+    let line = line.trim_start();
+    let text = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    match text.trim_start().chars().next() {
+        Some('+') if text.len() < line.len() => Tone::Added,
+        Some('-') if text.len() < line.len() => Tone::Removed,
+        _ => Tone::Text,
+    }
+}
+
+/// What the person can do. A request with too many rows for its place is read first.
+fn choices(need: &Need, long: Option<usize>) -> Vec<Choice> {
+    let mut choices = match (long, &need.reply) {
+        (Some(rows), _) => vec![Choice::ShowAll(rows)],
+        (None, Reply::Pane) => session(need).map(|_| Choice::Open).into_iter().collect(),
+        (None, Reply::Text) => vec![Choice::Write],
+        (None, Reply::One { answers } | Reply::Several { answers }) => {
+            let own = |id: &str| (id == OTHER).then_some(Choice::Write);
+            let answers = answers.iter().enumerate();
+            answers
+                .map(|(n, answer)| own(&answer.id).unwrap_or(Choice::Answer(n)))
+                .collect()
+        }
+    };
+    if long.is_none() && matches!(need.reply, Reply::Several { .. }) {
+        choices.push(Choice::Send);
+    }
+    let opens = session(need).is_some() && !choices.contains(&Choice::Open);
+    choices.push(Choice::Later);
+    choices.extend(opens.then_some(Choice::Open));
+    choices
+}
+
+/// Whether this is one of several answers that go together. Others answer alone.
+fn ticks(need: &Need, answer: usize) -> bool {
+    matches!(&need.reply, Reply::Several { answers }
+        if answers.get(answer).is_some_and(|a| a.id.parse::<usize>().is_ok()))
+}
+
+/// Names the item's version too, so that a tap never answers words that were not there.
+fn target(choice: Choice, need: &Need) -> String {
+    format!("{choice:?} {}", key(need))
+}
+
+/// Whether this answer opens the window where the person goes on.
+fn opens(need: &Need, given: &Given) -> bool {
+    matches!((&need.reply, given), (Reply::One { answers }, Given::One(id))
+        if answers.iter().any(|answer| answer.opens && answer.id == *id))
+}
+
+fn answers(need: &Need) -> &[Answer] {
+    match &need.reply {
+        Reply::One { answers } | Reply::Several { answers } => answers,
+        Reply::Text | Reply::Pane => &[],
+    }
+}
+
+/// What the answer at this place says.
+fn words(need: &Need, answer: usize) -> &str {
+    &answers(need)[answer].label
+}
+
+fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
+    let word = match choice {
+        Choice::Answer(n) => {
+            let tick = match ticks(need, n) {
+                true if ticked.contains(&n) => "✓ ",
+                true => "· ",
+                false => "",
+            };
+            return format!("{tick}{}", words(need, n));
+        }
+        Choice::ShowAll(rows) => return format!("Show all ({rows} lines)"),
+        Choice::Write => "Other…",
+        Choice::Send => "Send",
+        Choice::Later => "Later",
+        Choice::Open => "Open",
+    };
+    word.into()
+}
+
+fn pill(choice: Choice, need: &Need, words: &str, on: bool) -> Piece {
+    let tone = if on { Tone::On } else { Tone::Dim };
+    Piece::tap(tone, format!(" {words} "), target(choice, need))
+}
+
+/// A phone has blank rows for a thumb. A column of a wide pane can be as narrow.
+fn thumbs(cx: &Cx) -> bool {
+    cx.narrow() && cx.room.is_none()
+}
+
+/// The cells under a title.
+fn under(cx: &Cx) -> Cx {
+    Cx {
+        width: cx.width.saturating_sub(INDENT),
+        ..*cx
+    }
+}
+
+/// The same for the preview. It is in a wide pane, whatever its own width is.
+fn beside(width: u16, rows: u16, cx: &Cx) -> Cx {
+    under(&Cx {
+        width,
+        rows,
+        room: Some(rows),
+        ..*cx
+    })
+}
+
+/// The choices in rows. Many stand closer together when that saves a row.
+fn pills(
+    need: &Need,
+    choices: &[Choice],
+    on: Option<usize>,
+    ticked: &[usize],
+    cx: &Cx,
+) -> Vec<Line> {
+    let apart = |gap| spread(need, choices, on, ticked, gap, cx);
+    let (rows, closer) = (apart("  "), apart(" "));
+    if closer.len() < rows.len() {
+        closer
+    } else {
+        rows
+    }
+}
+
+/// The choices, with this gap between them. On a phone, a blank row above each row leaves room
+/// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
+fn spread(
+    need: &Need,
+    choices: &[Choice],
+    on: Option<usize>,
+    ticked: &[usize],
+    gap: &str,
+    cx: &Cx,
+) -> Vec<Line> {
+    // The space before the first word and the one after the last stand in the margins.
+    let width = usize::from(cx.width) + 2;
+    let (mut rows, mut row, mut used) = (Vec::new(), Line::default(), 0);
+    for (n, choice) in choices.iter().copied().enumerate() {
+        if choice == Choice::Write && need.reply == Reply::Text {
+            continue;
+        }
+        let words = label(choice, need, ticked);
+        let parts = wrap(&words, width - 2, 2);
+        for (part, words) in parts.iter().enumerate() {
+            let pill = pill(choice, need, words, on == Some(n));
+            if used > 0 && (parts.len() > 1 || used + gap.len() + pill.width() > width) {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            if thumbs(cx) && used == 0 && part == 0 {
+                rows.push(Line::blank());
+            }
+            if used > 0 {
+                row.left.push(Piece::new(Tone::Text, gap));
+                used += gap.len();
+            }
+            used += pill.width();
+            if parts.len() > 1 {
+                used = width;
+            }
+            row.left.push(pill);
+        }
+    }
+    rows.push(row);
+    rows
+}
+
+/// Puts an empty field on the row of the other choices. It gets rows of its own once there is
+/// something in it.
+fn hint(rows: &mut [Line], need: &Need) {
+    let hint = Piece::tap(Tone::Dim, format!("{HINT} "), target(Choice::Write, need));
+    let gap = Piece::new(Tone::Text, "  ");
+    rows[0].left.splice(0..0, [hint, gap]);
+}
+
+/// How many rows of a long request to show at once. The loop keeps two rows in view above and
+/// under them, and the title stays.
+fn page(cx: &Cx) -> usize {
+    usize::from(cx.rows).saturating_sub(5).max(1)
+}
+
+/// What an item is. Each sign says one thing, and its session has the same one.
+pub(crate) fn sign(need: &Need) -> Piece {
+    let (tone, sign) = match need.kind {
+        _ if need.failed => (Tone::NeedsYou, "✗"),
+        NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
+        NeedKind::Permission => (Tone::Caution, "!"),
+        NeedKind::Question => (Tone::Text, "?"),
+        NeedKind::SignIn => (Tone::Text, "◇"),
+        NeedKind::Usage => (Tone::Text, "%"),
+        NeedKind::Review => (Tone::Good, "✓"),
+    };
+    Piece::new(tone, sign)
+}
+
+/// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
+/// well, and can come first there.
+pub(crate) const fn stops(need: &Need) -> bool {
+    use NeedKind::{Permission, Question, SignIn};
+    matches!(need.kind, Permission | Question | SignIn)
+}
+
+/// The same in words, and in fewer letters.
+const fn name(kind: NeedKind) -> (&'static str, &'static str) {
+    match kind {
+        NeedKind::Permission => ("permission", "perm"),
+        NeedKind::Question => ("question", "ask"),
+        NeedKind::SignIn => ("sign-in", "sign-in"),
+        NeedKind::Usage => ("usage", "usage"),
+        NeedKind::Review => ("to look at", "to look at"),
+    }
+}
+
+/// The same for the foot, which has more room.
+pub(crate) const fn called(need: &Need) -> &'static str {
+    match need.kind {
+        _ if need.failed => "Problem",
+        NeedKind::Permission if need.care => "High-risk permission",
+        NeedKind::Permission => "Permission",
+        NeedKind::Question => "Question",
+        NeedKind::SignIn => "Sign-in",
+        NeedKind::Usage => "Usage",
+        NeedKind::Review => "To look at",
+    }
+}
+
+/// How many of each kind there are, such as `1 permission · 2 questions`. After this many
+/// kinds, the others count together, such as `3 more`.
+fn kinds(items: &[&Need], short: bool, most: usize) -> String {
+    let all = [
+        NeedKind::Permission,
+        NeedKind::Question,
+        NeedKind::SignIn,
+        NeedKind::Usage,
+        NeedKind::Review,
+    ];
+    let mut rest = items.len();
+    let counts = all.into_iter().filter_map(|kind| {
+        let count = items.iter().filter(|need| need.kind == kind).count();
+        let word = if short { name(kind).1 } else { name(kind).0 };
+        let many = count > 1 && !matches!(kind, NeedKind::Usage | NeedKind::Review);
+        (count > 0).then(|| {
+            (
+                count,
+                format!("{count} {word}{}", if many { "s" } else { "" }),
+            )
+        })
+    });
+    let counts = counts.take(most).map(|(count, words)| {
+        rest -= count;
+        words
+    });
+    let mut words: Vec<_> = counts.collect();
+    if rest > 0 {
+        words.push(format!("{rest} more"));
+    }
+    words.join(" · ")
+}
+
+fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
+    let session = home.session(need.session.as_ref()?)?;
+    let mut logins = home.usage.logins.iter();
+    logins.find(|login| session.login.as_ref() == Some(&login.id))
+}
+
+/// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
+fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
+    let account = |client| tiles::account(client, login(need, home), cx);
+    let nobody = || [Token::none(), Token::none()];
+    need.client.map_or_else(nobody, account)
+}
+
+/// How long an item has waited, or when its asker stops waiting. The cells are those of the
+/// longest form, so that no row changes while the person reads.
+fn wait(need: &Need, now: Secs) -> (Piece, usize) {
+    let Some(left) = need.until.map(|until| until.saturating_sub(now)) else {
+        return (Piece::new(Tone::Dim, age(now, need.since)), 3);
+    };
+    let tone = if left < LAST { Tone::Soon } else { Tone::Dim };
+    let left = match left {
+        0..60 => format!("{left} s"),
+        60..3600 => format!("{} min", left / 60),
+        _ => format!("{} h", left / 3600),
+    };
+    (Piece::new(tone, format!("ends in {left}")), 14)
+}
+
+/// The first row of an item: its sign, these words, and at the right who asks and for how long.
+fn title(need: &Need, words: Vec<Token>, who: [Token; 2], cx: &Cx) -> Line {
+    let (wait, most) = wait(need, cx.now);
+    let spare = most.saturating_sub(wait.width());
+    let width = usize::from(cx.width + INDENT).saturating_sub(spare);
+    let left = std::iter::once(Token::of(sign(need))).chain(words);
+    let right = who.into_iter().chain([Token::of(wait)]);
+    Line {
+        key: key(need),
+        tap: Some(item(need)),
+        ..fit::line(left.collect(), right.collect(), width as u16)
+    }
+}
+
+/// The cells that a title keeps while other words give way. The sign, the wait, and the space
+/// around them are always there.
+fn least(need: &Need, cx: &Cx) -> usize {
+    let room = usize::from(cx.width + INDENT).saturating_sub(wait(need, cx.now).1 + 4);
+    need.from.width().min(TITLE).min(room)
+}
+
+/// The title of the open item, in one row or two. The preview has all of a long one.
+fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
+    let words = Token::title(Tone::Title, &need.from, least(need, cx)).gap(" ");
+    let mut lines = vec![Line {
+        asks: true,
+        ..title(need, vec![words], who(need, home, cx), cx)
+    }];
+    let cut = lines[0].left.iter_mut().find_map(|piece| match piece {
+        Piece::Text { text, tone, .. } if *tone == Tone::Title => Some(text),
+        _ => None,
+    });
+    let cut = cut.filter(|text| text.width() < need.from.width());
+    if let Some(first) = cut.filter(|_| most > 1 && cx.beside.is_none())
+        && let Some(begin) = wrap(&need.from, first.width(), 0).into_iter().next()
+        && let Some(rest) = need.from.strip_prefix(&*begin)
+        && let Some(rest) = tiles::start(rest.trim_start(), cx.width.into(), 1).pop()
+    {
+        *first = begin;
+        lines.push(row(need, Piece::new(Tone::Title, rest)));
+    }
+    lines
+}
+
+/// An item that isn't open: its title, and its first words where there is room.
+fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
+    let first = need.text.lines().next().unwrap_or_default();
+    // A sentence about a login begins with its name, which stands there already.
+    let rest = first.strip_prefix(&*need.from);
+    let rest = rest.filter(|rest| need.session.is_none() && rest.starts_with(' '));
+    let first = rest.map_or(first, str::trim_start);
+    let words = vec![
+        Token::title(Tone::Text, &need.from, least(need, cx)).gap(" "),
+        Token::title(Tone::Dim, first, first.width().min(8)).or(1, ""),
+    ];
+    title(need, words, who(need, home, cx), cx)
+}
+
+/// A row of what an item says.
+fn row(need: &Need, text: Piece) -> Line {
+    Line {
+        tap: Some(item(need)),
+        asks: true,
+        indent: INDENT,
+        ..Line::new(key(need), vec![text])
+    }
+}
+
+/// Why Vapor left it to the person.
+fn held(need: &Need, cx: &Cx) -> Vec<Line> {
+    let why = need.held.iter();
+    let why = why.flat_map(|why| wrap(&format!("held: {why}"), cx.width.into(), 2));
+    why.map(|why| row(need, Piece::new(Tone::Caution, why)))
+        .collect()
+}
+
+/// The cells for a title in the heading above a preview of this width, however long the wait
+/// gets.
+fn headroom(need: &Need, width: u16, now: Secs) -> usize {
+    usize::from(Head::room(width)).saturating_sub(wait(need, now).1 + 2)
+}
+
+/// An item in the preview: everything that stands between its heading and its answers, what
+/// happened before it, and whether the answers fit under all of it.
+fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
+    let width = usize::from(cx.width);
+    let mut lines = Vec::new();
+    // The queue and the heading cut a long title, so here is the place to read it.
+    if need.from.width() > headroom(need, cx.width + INDENT, cx.now) {
+        let names = tiles::start(&need.from, width, 3).into_iter();
+        lines.extend(names.map(|name| Line {
+            stick: Stick::Top,
+            ..row(need, Piece::new(Tone::Title, name))
+        }));
+    }
+    let mut past: &[Moment] = &[];
+    let session = need.session.as_ref().and_then(|id| home.session(id));
+    if let Some(session) = session {
+        lines.extend(tiles::facts(session, home, width));
+        past = tiles::past(session, home.recent(&session.id));
+    }
+    if !lines.is_empty() {
+        lines.push(Line::blank());
+    }
+    let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
+    let about = about.map(|text| row(need, Piece::new(Tone::Text, text)));
+    let mut why: Vec<_> = about.collect();
+    if !why.is_empty() {
+        why.push(Line::blank());
+    }
+    // Two cells stay free at the right end of the ground.
+    let ground = Cx {
+        width: cx.width.saturating_sub(2),
+        ..*cx
+    };
+    let request = request(need, ground.width.into()).into_iter();
+    let request = request.map(|text| row(need, text));
+    let edge = || std::iter::once(Line::blank());
+    let request = held(need, &ground).into_iter().chain(request);
+    let request = edge().chain(request).chain(edge());
+    let answers = 1 + pills(need, &choices(need, None), None, &[], cx).len();
+    let request = request.map(|line| Line {
+        ground: Ground::Alarm,
+        ..line
+    });
+    let request: Vec<_> = request.collect();
+    let used = lines.len() + why.len() + request.len() + answers;
+    let free = usize::from(cx.rows).checked_sub(used);
+    let mut before = Cow::Borrowed(past);
+    // What the agent said last can arrive after its request, so it only takes what is left.
+    if let Some(free @ 2..) = free.filter(|_| why.is_empty()) {
+        (why, before) = tiles::last_words(past, width, WHY.min(free - 1));
+        if !why.is_empty() {
+            why.push(Line::blank());
+        }
+    }
+    lines.extend(why);
+    lines.extend(request);
+    lines.push(Line::blank());
+    (lines, before, free.is_some())
+}
+
+fn item(need: &Need) -> Tap {
+    Tap(format!("item {}", need.id))
+}
+
+/// The heading above the items after the open one.
+fn next(count: usize, cx: &Cx) -> Line {
+    let words = [String::from("Up next"), count.to_string()];
+    let words = words.map(|word| Token::new(Tone::Name, word));
+    let keys = Token::new(Tone::Dim, "↑↓ switch · L later").or(1, "");
+    Line {
+        form: Form::Rule,
+        key: "next".into(),
+        ..fit::line(words.into(), vec![keys], Head::room(cx.width + INDENT))
+    }
+}
+
+fn ask(request: HomeRequest) -> Did {
+    Did::And(Then::Ask(request))
+}
+
+impl Queue {
+    /// The same queue with a voice, which nothing else may use. `motion` is off for somebody who
+    /// wants a screen that keeps still.
+    #[must_use]
+    pub fn with_voice(self, voice: Voice, motion: bool) -> Self {
+        Self {
+            voice: Dictation::new(voice, motion),
+            ..self
+        }
+    }
+
+    /// Whether what somebody says goes into the answer to this item.
+    fn hears(&self, need: &Need) -> bool {
+        self.spoken.as_ref().is_some_and(|spoken| is(need, spoken))
+    }
+
+    /// The place of the item when this is "Send" for an answer whose last words haven't come
+    /// yet, or whose failure nobody has seen. It waits for them, as Enter does. It says nothing
+    /// about a download.
+    fn sends_spoken(&self, tap: &Tap, home: &Home, cx: &Cx) -> Option<usize> {
+        let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
+        let items = self.items(home, &under(cx));
+        items.iter().position(send).filter(|_| !self.asks())
+    }
+
+    /// Ends the recording, because the person goes on in another way. The words stay.
+    fn stop(&mut self) {
+        let spoken = self.spoken.as_ref();
+        if let Some(field) = spoken.and_then(|spoken| self.written.get_mut(spoken)) {
+            self.voice.stop(field);
+        }
+    }
+
+    /// Takes in what was said since the last look. After an Enter, the answer goes out with it,
+    /// unless its item has changed or gone away. True when the highlight has moved on.
+    fn hear(&mut self, home: &Home, cx: &Cx) -> bool {
+        let Some(spoken) = self.spoken.clone() else {
+            return false;
+        };
+        // An item that goes away takes its field with it, and keeps what the person has read.
+        let mut gone = Field::default();
+        let field = self.written.get_mut(&spoken).unwrap_or(&mut gone);
+        let Some(end) = self.voice.hear(field) else {
+            return false;
+        };
+        self.spoken = None;
+        match end {
+            End::Over => {}
+            End::Failed(why) => (self.unheard, self.misheard) = (Some(why), true),
+            End::Full(_) => (self.unheard, self.misheard) = (Some(FULL.into()), true),
+            End::Send(_) => {
+                let at = self.at.clone();
+                let mut items = self.items(home, cx).into_iter();
+                let did = items.find(|need| is(need, &spoken)).map(|need| {
+                    let shown = self.shown(need, home, cx);
+                    self.write(&shown, false, home, cx)
+                });
+                match did {
+                    Some(Did::And(Then::Ask(request))) => self.wish = Some(request),
+                    Some(Did::And(Then::Say(why))) => self.unheard = Some(why),
+                    _ => {}
+                }
+                return self.at != at;
+            }
+        }
+        false
+    }
+
+    /// Before the first feed, the answer can take more words but cannot go out.
+    fn waiting(&self, home: &Home) -> Option<&(String, String)> {
+        self.at
+            .as_ref()
+            .filter(|_| self.writing && home.needs.is_empty())
+    }
+
+    fn waiting_field(&mut self, home: &Home) -> Option<&mut Field> {
+        let at = self.waiting(home)?.clone();
+        Some(self.written.entry(at).or_default())
+    }
+
+    /// A late refusal waits its turn behind the field that has the cursor.
+    fn finished(&self) -> Option<&(String, Field)> {
+        self.finished.front().filter(|_| !self.writing)
+    }
+
+    fn finished_field(&mut self) -> Option<&mut Field> {
+        self.finished()?;
+        self.finished.front_mut().map(|(_, field)| field)
+    }
+
+    /// The empty rows under "All clear", while it stands.
+    fn clear(&self, cx: &Cx) -> Option<usize> {
+        let (until, rows) = self.clear?;
+        // The clock of the machine can be set back.
+        (cx.now < until && cx.now + CLEAR >= until).then_some(rows)
+    }
+
+    /// Whether the daemon has an answer to this item that `opens` a window, or one that doesn't.
+    fn is_sent(&self, need: &Need, opens: bool, cx: &Cx) -> bool {
+        let mut sent = self.sent.iter();
+        sent.any(|s| s.opens == opens && is(need, &s.version) && cx.now < s.until)
+    }
+
+    fn items<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Need> {
+        let hidden = |need: &Need| self.is_sent(need, false, cx);
+        let mut items: Vec<_> = home.needs.iter().filter(|need| !hidden(need)).collect();
+        // Those that nobody put off have no place there, and that comes first.
+        items.sort_by_key(|need| self.later.iter().position(|v| is(need, v)));
+        items
+    }
+
+    /// The place of the item with the highlight, or else of the first one.
+    fn current(&self, items: &[&Need]) -> usize {
+        let at = self.at.as_ref();
+        at.and_then(|(id, _)| items.iter().position(|need| need.id == *id))
+            .unwrap_or_else(|| self.index.min(items.len().saturating_sub(1)))
+    }
+
+    fn is_at(&self, need: &Need) -> bool {
+        self.at.as_ref().is_some_and(|at| is(need, at))
+    }
+
+    /// Moves the highlight to the item at this place.
+    fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
+        let items = self.items(home, cx);
+        self.index = index.min(items.len().saturating_sub(1));
+        let item = items.get(self.index);
+        self.at = item.map(|need| version(need));
+        self.from = item.map_or_else(String::new, |need| need.from.clone());
+        self.writing = item.is_some_and(|need| need.reply == Reply::Text);
+        self.open &= item.is_some();
+        (self.on, self.page, self.unheard) = (None, None, None);
+    }
+
+    fn ticks(&self, need: &Need) -> &[usize] {
+        self.ticked
+            .get(&version(need))
+            .filter(|picks| picks.iter().all(|&n| ticks(need, n)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
+        let width = usize::from(cx.width);
+        let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
+        let about = about.map(|row| Piece::new(Tone::Dim, row));
+        let mut shown = Shown {
+            need,
+            text: request(need, width).into_iter().chain(about).collect(),
+            cut: false,
+            choices: choices(need, None),
+            on: None,
+        };
+        if self.page.is_none() {
+            let long = shown.text.len();
+            let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
+            if long > START + 1 && cx.beside.is_some_and(in_preview) {
+                shown.cut = true;
+            } else if long > SHORT || shown.height(home, cx) > cx.rows.into() {
+                shown.cut = true;
+                shown.choices = choices(need, Some(long));
+            }
+        }
+        let free = !need.care && !need.unchecked;
+        let first = (free || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
+        // Another width can offer other choices, and then the same place is another answer.
+        let mut places = shown.choices.iter();
+        let on = self.on.and_then(|on| places.position(|c| c.is(on)));
+        shown.on = on.or(first);
+        shown
+    }
+
+    /// The places of the items on screen. The one at `at` takes this many rows, and each of the
+    /// others takes one.
+    fn view(&self, count: usize, at: usize, rows: usize, cx: &Cx) -> Range<usize> {
+        if self.open {
+            return 0..count;
+        }
+        let few = match cx.tall {
+            true => 3,
+            false if thumbs(cx) || cx.rows < LOW => 0,
+            false => 2,
+        };
+        // A large pane keeps rows for the queue, also while nothing stands on them.
+        let free = cx
+            .room
+            .map_or(0, |room| usize::from(room).saturating_sub(rows));
+        let most = 1 + free.saturating_sub(cx.tall.into()).max(few);
+        // The one after it stays in view, as long as there is one.
+        let last = at + 1 + usize::from(most > 1);
+        let end = count.min(last.max(most));
+        end.saturating_sub(most)..end
+    }
+
+    /// How many items are in view while the first one is open.
+    fn in_view(&self, items: &[&Need], home: &Home, cx: &Cx) -> usize {
+        let first = items.first().map(|need| self.shown(need, home, cx));
+        let rows = first.map_or(0, |shown| self.full(&shown, false, home, cx).len());
+        self.view(items.len(), 0, rows, cx).len()
+    }
+
+    /// Where the person reads. Another width has other rows, so they start again.
+    fn reads(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
+        let (row, width) = self.page?;
+        Some(if width == cx.width {
+            row.min(shown.text.len())
+        } else {
+            0
+        })
+    }
+
+    /// The highlight is on one of the choices.
+    fn can_choose(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
+        self.reads(shown, cx)
+            .is_none_or(|row| row == shown.text.len())
+    }
+
+    /// Enter sends what the person wrote or said, and the last row says so.
+    fn is_on_words(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
+        let words = match shown.choice() {
+            Some(Choice::Write) => self.writing,
+            choice => choice == Some(Choice::Send),
+        };
+        words && self.can_choose(shown, cx)
+    }
+
+    /// Enter is a yes to a download, which has nothing to do with the request.
+    fn asks(&self) -> bool {
+        let now = self.voice.now();
+        now.is_some_and(|now| now.state == State::Asking)
+    }
+
+    /// The first row that was never in view, while the person reads a request by itself.
+    fn unread(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
+        self.page?;
+        let read = self.read.get(&rows(shown.need, cx));
+        (0..shown.text.len()).find(|row| read.is_none_or(|read| !read.contains(row)))
+    }
+
+    fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
+        if let Some(row) = self.unread(shown, cx) {
+            self.page = Some((row, cx.width));
+            return Did::And(Then::Say("Read these rows first.".into()));
+        }
+        let need = shown.need;
+        let opens = opens(need, &given);
+        if opens && self.is_sent(need, true, cx) {
+            return Did::Done;
+        }
+        let version = version(need);
+        self.refused.remove(&version);
+        let rows = match self.open || self.page.is_some() {
+            true => 0,
+            false => self.full(shown, true, home, cx).len(),
+        };
+        self.sent.push(Sent {
+            version,
+            from: need.from.clone(),
+            until: cx.now + HIDE,
+            opens,
+            awaiting_text_reply: matches!(given, Given::Text(_)),
+            field: None,
+        });
+        if !opens {
+            let last = self.items(home, cx).is_empty();
+            self.clear = last.then_some((cx.now + CLEAR, rows));
+            // Spoken words go out a moment after Enter, and the person can be elsewhere by then.
+            if self.is_at(need) {
+                self.stand(self.index, home, cx);
+            }
+        }
+        ask(HomeRequest::Answer {
+            need: need.id.clone(),
+            seen: need.seen.clone(),
+            given,
+        })
+    }
+
+    fn act(&mut self, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
+        let need = shown.need;
+        let Some(choice) = shown.choice() else {
+            return Did::And(Then::Say(CHOOSE.into()));
+        };
+        match choice {
+            Choice::ShowAll(_) => {
+                let all = Shown {
+                    need,
+                    text: shown.text.clone(),
+                    cut: false,
+                    choices: choices(need, None),
+                    on: None,
+                };
+                let fits = all.height(home, cx) <= usize::from(cx.rows);
+                self.page = Some((if fits { shown.text.len() } else { 0 }, cx.width));
+                // Someone who has words in the field comes back to them.
+                self.on = self.writing.then_some(Choice::Write);
+            }
+            Choice::Answer(n) if ticks(need, n) => {
+                let ticked = self.ticked.entry(version(need)).or_default();
+                match ticked.binary_search(&n) {
+                    Ok(at) => _ = ticked.remove(at),
+                    Err(at) => ticked.insert(at, n),
+                }
+            }
+            Choice::Answer(n) => {
+                if let Reply::One { answers } | Reply::Several { answers } = &need.reply {
+                    return self.send(shown, Given::One(answers[n].id.clone()), home, cx);
+                }
+            }
+            Choice::Write if !self.writing => self.writing = true,
+            Choice::Write => return self.write(shown, false, home, cx),
+            Choice::Send => return self.write(shown, true, home, cx),
+            Choice::Later => return Did::And(self.put_off(need, home, cx)),
+            Choice::Open => {
+                if let Some(session) = session(need) {
+                    return ask(HomeRequest::Open {
+                        session: session.clone(),
+                        from: None,
+                    });
+                }
+            }
+        }
+        Did::Done
+    }
+
+    /// Sends what the person wrote, behind the answers that they ticked. `ticks` is whether
+    /// these alone are an answer, too.
+    fn write(&mut self, shown: &Shown<'_>, ticks: bool, home: &Home, cx: &Cx) -> Did {
+        let need = shown.need;
+        let ticked = self.ticks(need);
+        // It stays until the item is gone, because the daemon may refuse the answer.
+        let own = self.written.get(&version(need));
+        let own = own.map_or("", Field::text).trim();
+        let given = if !own.is_empty() {
+            let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
+            said.push(own);
+            Given::Text(said.join("\n"))
+        } else if !ticks {
+            return Did::Done;
+        } else if ticked.is_empty() {
+            return Did::And(Then::Say("Choose at least one answer.".into()));
+        } else {
+            Given::Several(ticked.iter().map(usize::to_string).collect())
+        };
+        self.send(shown, given, home, cx)
+    }
+
+    /// The item goes behind all the others.
+    fn put_off(&mut self, need: &Need, home: &Home, cx: &Cx) -> Then {
+        let count = self.items(home, cx).len();
+        if count < 2 {
+            return Then::Say("Nothing else needs you.".into());
+        }
+        self.later.retain(|(id, _)| *id != need.id);
+        self.later.push(version(need));
+        // The next one takes its place. Behind the last one, the others begin again.
+        let next = if self.index + 1 < count {
+            self.index
+        } else {
+            0
+        };
+        self.stand(next, home, cx);
+        let need = need.id.clone();
+        Then::Ask(HomeRequest::Later { need })
+    }
+
+    /// The choices of an item, and the field for a written answer. `here` is whether the
+    /// highlight is on them.
+    fn answers(&self, shown: &Shown<'_>, name: &str, here: bool, cx: &Cx) -> Vec<Line> {
+        let need = shown.need;
+        let text = need.reply == Reply::Text;
+        let writes = here && self.writing && shown.choice() == Some(Choice::Write);
+        let empty = Field::default();
+        let field = self.written.get(&version(need)).unwrap_or(&empty);
+        let hears = self.hears(need);
+        let spoken = self.voice.shown(field).filter(|_| hears);
+        let field = spoken.as_ref().unwrap_or(field);
+        // What the voice waits for, what it asks, or why it stopped.
+        let note = self.voice.now().filter(|_| hears).and_then(|now| now.note);
+        let note = note.or_else(|| self.unheard.clone()).filter(|_| writes);
+        let note = note
+            .iter()
+            .flat_map(|note| wrap(note, usize::from(cx.width), 0));
+        let note = note.map(|words| row(need, Piece::new(Tone::Text, words)));
+        let on = shown.on.filter(|_| here);
+        let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
+        let takes = shown.choices.contains(&Choice::Write);
+        if takes && text && field.is_empty() && !thumbs(cx) {
+            hint(&mut lines, need);
+            (lines[0].cursor, lines[0].marked) = (writes.then_some(0), writes);
+            lines.splice(1..1, note);
+        } else if takes && (text || writes || !field.is_empty()) {
+            let cx = Cx {
+                rows: WRITTEN,
+                focused: writes,
+                ..*cx
+            };
+            let mut field = field.lines(name, HINT, &cx);
+            // Several items can have a field, so each tap names its own.
+            for line in &mut field {
+                let pieces = line.left.iter_mut().filter_map(|piece| match piece {
+                    Piece::Text { tap, .. } => tap.as_mut(),
+                    Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => None,
+                });
+                for tap in line.tap.iter_mut().chain(pieces) {
+                    tap.0 = format!("{} {}", tap.0, key(need));
+                }
+            }
+            let blank = thumbs(&cx).then(Line::blank);
+            let at = if text { 0 } else { lines.len() };
+            lines.splice(at..at, blank.into_iter().chain(field).chain(note));
+        }
+        for line in &mut lines {
+            line.key = name.into();
+            line.indent = INDENT;
+        }
+        lines
+    }
+
+    /// The open item, with its choices. `here` is whether it has the highlight.
+    fn full(&self, shown: &Shown<'_>, here: bool, home: &Home, cx: &Cx) -> Vec<Line> {
+        let need = shown.need;
+        let mut lines = open_title(need, home, cx, 2);
+        lines[0].marked = here;
+        lines.extend(held(need, cx));
+        let all = shown.text.len();
+        let alone = matches!(shown.choices[0], Choice::ShowAll(_));
+        let shows = match (shown.cut, alone) {
+            (false, _) => all,
+            (true, true) => all.min(START + 1),
+            (true, false) => START,
+        };
+        let text = shown.text[..shows].iter().cloned();
+        let mut text: Vec<_> = text.map(|text| row(need, text)).collect();
+        if shown.cut && !alone {
+            // They are in the preview.
+            let more = format!("{} more lines", all - shows);
+            text.push(Line {
+                more: true,
+                ..row(need, Piece::new(Tone::Dim, more))
+            });
+        }
+        let mut answers = self.answers(shown, &key(need), here, cx);
+        // A short question stands on the row of its answers. A request never does, because it
+        // has to stand out.
+        if let [text] = &mut *text
+            && need.kind != NeedKind::Permission
+            && need.reply != Reply::Text
+            && pills(need, &shown.choices, None, self.ticks(need), cx).len() == 1
+        {
+            let words = text.left.iter().chain(&answers[0].left);
+            if words.map(Piece::width).sum::<usize>() < usize::from(cx.width) {
+                text.left.push(Piece::new(Tone::Text, "  "));
+                text.left.append(&mut answers.remove(0).left);
+            }
+        }
+        if !thumbs(cx) {
+            // A tap that isn't about an answer brings the item into the preview.
+            for line in &mut answers {
+                line.tap.get_or_insert_with(|| item(need));
+            }
+        }
+        lines.extend(text);
+        lines.extend(answers);
+        lines
+    }
+
+    /// An item by itself, with all of its request. The loop shows rows with the same key
+    /// together, so each page has a key of its own, which ends with the number of its first row.
+    /// The last row of the request belongs to the answers.
+    fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
+        let shown = self.shown(need, home, cx);
+        let at = self.reads(&shown, cx).unwrap_or(0);
+        let mut lines = open_title(need, home, cx, 1);
+        lines[0].stick = Stick::Top;
+        let name = rows(need, cx);
+        lines.extend(held(need, cx).into_iter().map(|line| Line {
+            key: format!("{name} held"),
+            ..line
+        }));
+        let last = shown.text.len().saturating_sub(1);
+        let end = format!("{name}/{last}");
+        for (n, text) in shown.text.iter().enumerate() {
+            let key = match n == last {
+                true => end.clone(),
+                false => format!("{name}/{}", n / page(cx) * page(cx)),
+            };
+            lines.push(Line {
+                key,
+                marked: cx.focused && n == at,
+                tap: None,
+                ..row(need, text.clone())
+            });
+        }
+        let here = cx.focused && at == shown.text.len();
+        let mut answers = self.answers(&shown, &end, here, cx);
+        if here {
+            let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
+            let on = answers.iter().position(|line| line.left.iter().any(lit));
+            // Without a chosen answer, the last row still has to come into view.
+            answers[on.unwrap_or(0)].marked = true;
+        }
+        lines.extend(answers);
+        lines
+    }
+}
+
+impl Part for Queue {
+    fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let cx = &under(cx);
+        if let Some(at) = self.waiting(home) {
+            let mut lines = vec![Line::new(
+                "waiting",
+                vec![Piece::new(Tone::Title, &self.from)],
+            )];
+            let empty = Field::default();
+            let field = self.written.get(at).unwrap_or(&empty);
+            lines.extend(field.lines(
+                "waiting",
+                HINT,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            ));
+            return lines;
+        }
+        if let Some((from, field)) = self.finished() {
+            let close = |key: &str, piece| Line {
+                tap: Some(Tap(CLOSE_FINISHED.into())),
+                ..Line::new(key, vec![piece])
+            };
+            let mut lines = vec![close(FINISHED, Piece::new(Tone::Title, from))];
+            for text in wrap(NOTICE, cx.width.into(), 0) {
+                lines.push(close(FINISHED, Piece::new(Tone::Dim, text)));
+            }
+            // The last row tells the person what Esc does.
+            lines.last_mut().unwrap().asks = true;
+            lines.extend(field.lines(
+                FINISHED,
+                HINT,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            ));
+            for line in &mut lines {
+                line.indent = INDENT;
+            }
+            return lines;
+        }
+        let items = self.items(home, cx);
+        let at = self.current(&items);
+        let Some(need) = items.get(at) else {
+            // What stands below moves up only once, together with these words.
+            let row = Line {
+                key: HEAD.into(),
+                form: Form::Title,
+                ..Line::blank()
+            };
+            return vec![row; self.clear(cx).unwrap_or(0)];
+        };
+        if self.page.is_some() {
+            return self.alone(need, home, cx);
+        }
+        let mut open = self.full(&self.shown(need, home, cx), cx.focused, home, cx);
+        let view = self.view(items.len(), at, open.len(), cx);
+        let mut lines = Vec::new();
+        for n in view.clone() {
+            // On a phone, the row above belongs to the thumb as well.
+            if thumbs(cx) && n > view.start {
+                lines.push(Line::blank());
+            }
+            if n != at {
+                lines.push(peek(items[n], home, cx));
+                continue;
+            }
+            lines.append(&mut open);
+            if cx.tall && at + 1 < view.end {
+                lines.push(next(items.len() - at - 1, cx));
+            }
+        }
+        lines
+    }
+
+    fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        let items = self.items(home, cx);
+        let head = Head::of(Which::Queue);
+        // An answer to an earlier question is still there, and closes before anything else.
+        let ended = self.finished().is_some();
+        if items.is_empty() {
+            if ended || self.waiting(home).is_some() {
+                return Some(head);
+            }
+            self.clear(cx)?;
+            let working = |session: &&Session| session.state == SessionState::Working;
+            let working = home.sessions.iter().filter(working).count();
+            let words = |words| Token::new(Tone::Dim, format!("{working} {words}"));
+            let working = match working {
+                0 => Token::none(),
+                1 => words("session working"),
+                _ => words("sessions working"),
+            };
+            let clear = Token::new(Tone::Good, "All clear");
+            let sign = Piece::new(Tone::Good, "✓");
+            return Some(Head::about(sign, vec![clear, working.or(1, "")]));
+        }
+        let count = Token::new(Tone::Name, items.len().to_string());
+        let kinds = |short, most| kinds(&items, short, most);
+        let all = usize::MAX;
+        let kinds = Token::new(Tone::Dim, kinds(false, all))
+            .or(1, kinds(true, all))
+            .or(3, kinds(true, 2))
+            .or(4, "");
+        if let Some(now) = self.voice.now() {
+            let head = head.left(self.voice.head(&now)).right(vec![kinds]);
+            return Some(head.tap(KEYS[0].0));
+        }
+        let keys = Token::new(Tone::Dim, "←→ · ↵").or(2, "");
+        let head = head.left(vec![count]).right(vec![kinds, keys]);
+        Some(head.tap(if ended { CLOSE_FINISHED } else { "rest" }))
+    }
+
+    fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        let cx = &under(cx);
+        let dim = |text: &str| Token::new(Tone::Dim, text);
+        let items = self.items(home, cx);
+        let ends = |words| Foot {
+            left: Vec::new(),
+            right: vec![dim(words)],
+        };
+        if self.waiting(home).is_some() {
+            return ends("Esc back");
+        } else if self.finished().is_some() {
+            return ends("Esc close");
+        }
+        let Some(need) = items.get(self.current(&items)) else {
+            return Foot::default();
+        };
+        let shown = self.shown(need, home, cx);
+        let all = shown.text.len();
+        let (does, enter) = match shown.choice() {
+            _ if !self.can_choose(&shown, cx) => {
+                let to = self.reads(&shown, cx).unwrap_or(0) + page(cx);
+                (
+                    format!("{} of {all} lines", to.min(all)),
+                    "↓ more · Esc back",
+                )
+            }
+            Some(Choice::ShowAll(rows)) => (format!("{rows} lines"), "↵ show all"),
+            Some(Choice::Answer(n)) => {
+                let answer = &answers(need)[n];
+                let covers = answer.covers.iter().map(|covers| format!(": {covers}"));
+                let enter = match answer.opens {
+                    true => "↵ open",
+                    false if ticks(need, n) => "↵ choose",
+                    false => "↵ send",
+                };
+                (answer.label.clone() + &covers.collect::<String>(), enter)
+            }
+            Some(Choice::Write) if self.writing => ("Your own words".into(), "↵ send · Esc back"),
+            Some(Choice::Write) => ("Your own words".into(), "↵ write"),
+            Some(Choice::Send) => {
+                let ticked = self.ticks(need).iter().map(|n| words(need, *n));
+                (ticked.collect::<Vec<_>>().join(", "), "↵ send")
+            }
+            Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
+            Some(Choice::Open) if need.session.is_none() => ("The chat".into(), "↵ open"),
+            Some(Choice::Open) => ("The session".into(), "↵ open"),
+            None => ("Choose an answer".into(), "←→ choose"),
+        };
+        let least = does.width().min(TITLE);
+        let mut left = vec![
+            dim(called(need)).or(1, ""),
+            Token::title(Tone::Text, does, least),
+        ];
+        left.extend(login(need, home).map(|login| dim(&login.name).or(2, "")));
+        let [speak, cancel, send] = KEYS.map(|(name, _)| name.to_owned());
+        let right = match self.voice.now().filter(|_| self.hears(need)) {
+            Some(now) => {
+                // In a low pane the heading with this sign can be out of view.
+                left = self.voice.head(&now);
+                let taps = Taps {
+                    speak,
+                    cancel,
+                    enter: send,
+                };
+                let sends = self.voice.sends() || self.is_on_words(&shown, cx);
+                let does = if sends { "send" } else { "show all" };
+                self.voice.keys(&now, "↵", does, taps)
+            }
+            None if self.writing && self.voice.hears() => {
+                let key = dim("F2 voice").or(1, "F2").tap(speak);
+                vec![key, dim(enter)]
+            }
+            None => vec![dim(enter)],
+        };
+        Foot { left, right }
+    }
+
+    /// What led to a request is in the session that asks.
+    fn looks_at(&self, name: &str, home: &Home) -> Vec<String> {
+        let need = home.needs.iter().find(|need| has(need, name));
+        need.and_then(|need| need.session.clone())
+            .into_iter()
+            .collect()
+    }
+
+    fn preview_head(&self, name: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        let need = home.needs.iter().find(|need| has(need, name))?;
+        let least = need.from.width().min(headroom(need, cx.width, cx.now));
+        let title = Token::title(Tone::Title, &need.from, least);
+        let wait = Token::of(wait(need, cx.now).0);
+        let head = Head::about(sign(need), vec![title]);
+        let right = who(need, home, cx).into_iter().chain([wait]);
+        Some(head.right(right.collect()))
+    }
+
+    fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        let mut items = self.items(home, cx).into_iter();
+        let Some(need) = items.find(|need| has(need, name)) else {
+            return Vec::new();
+        };
+        let cx = beside(cx.width, cx.rows, cx);
+        let (mut lines, before, fits) = whole(need, home, &cx);
+        // The answers come after the last word of the request, and both are in view together.
+        // Otherwise the person reads it in the queue, page by page.
+        let mut choices = choices(need, (!fits).then_some(0));
+        choices.retain(|choice| !matches!(choice, Choice::ShowAll(_)));
+        let mut answers = pills(need, &choices, None, self.ticks(need), &cx);
+        if need.reply == Reply::Text && choices.contains(&Choice::Write) {
+            hint(&mut answers, need);
+        }
+        for line in &mut answers {
+            line.indent = INDENT;
+        }
+        lines.extend(answers);
+        let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
+        let recent = need.session.as_ref().and_then(|id| home.recent(id));
+        let more = recent.is_some_and(|recent| recent.more);
+        let record = tiles::record(&before, cx.width + INDENT, left, more);
+        if !record.is_empty() {
+            lines.push(Line::blank());
+            lines.extend(record);
+        }
+        for line in &mut lines {
+            line.key = key(need);
+        }
+        lines
+    }
+
+    fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let cx = &under(cx);
+        if let Some(field) = self.waiting_field(home) {
+            if key == Key::plain(Code::Esc) {
+                return Did::Pass;
+            }
+            field.key(
+                key,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            );
+            return Did::Done;
+        }
+        if let Some(field) = self.finished_field() {
+            if key == Key::plain(Code::Esc) {
+                self.finished.pop_front();
+                if self.finished.is_empty() {
+                    self.stand(self.index, home, cx);
+                    // Esc from the prompt leaves the cursor there.
+                    self.writing &= cx.focused;
+                }
+            } else {
+                field.key(
+                    key,
+                    &Cx {
+                        rows: WRITTEN,
+                        ..*cx
+                    },
+                );
+            }
+            return Did::Done;
+        }
+        let spoke = self.spoken.is_some();
+        if self.hear(home, cx) {
+            // The answer has just gone out, and the key was meant for what stood here before.
+            return match key.letter() {
+                Some(_) => Did::Pass,
+                None => Did::Done,
+            };
+        }
+        // Nobody confirmed the last words, and the person hasn't seen that yet.
+        if spoke && self.unheard.is_some() && key.code == Code::Enter {
+            return Did::Done;
+        }
+        let items = self.items(home, cx);
+        let index = self.current(&items);
+        let Some(need) = items.get(index).copied() else {
+            return Did::Pass;
+        };
+        if !cx.focused {
+            // The prompt has nothing to close, and passed on its Esc.
+            let close = self.open && key.code == Code::Esc;
+            self.open &= !close;
+            return if close { Did::Done } else { Did::Pass };
+        }
+        if !self.is_at(need) {
+            self.stand(index, home, cx);
+        }
+        self.unheard = None;
+        let sends = self.hears(need) && self.voice.sends();
+        if self.hears(need) {
+            // After Enter only the last words are missing, so a letter isn't one of them.
+            if sends && key.letter().is_some() {
+                return Did::Pass;
+            }
+            let moves = sends && matches!(key.code, Code::Up | Code::Down);
+            // The last words can be on their way while another answer has the highlight, or only
+            // the start of the request fits by now.
+            let shown = self.shown(need, home, cx);
+            let other = key == Key::plain(Code::Enter)
+                && !sends
+                && !self.asks()
+                && !self.is_on_words(&shown, cx);
+            if other {
+                self.stop();
+            }
+            let field = self.written.entry(version(need)).or_default();
+            if !moves && !other && self.voice.key(key, field) {
+                if !self.voice.is_open() {
+                    self.spoken = None;
+                }
+                return Did::Done;
+            }
+        }
+        let shown = self.shown(need, home, cx);
+        let chooses = self.can_choose(&shown, cx);
+        if chooses && shown.choice() == Some(Choice::Write) && !sends {
+            // Someone who moved to "Other…" and types means the answer, and so does a voice.
+            let speaks = key == Key::plain(Code::F2) && self.voice.hears();
+            let starts = need.reply != Reply::Text && (key.letter().is_some() || speaks);
+            if self.writing || starts {
+                let field = self.written.entry(version(need)).or_default();
+                if speaks {
+                    self.writing = true;
+                    // The last words for another item can still be on their way.
+                    if !self.voice.is_open() {
+                        self.voice.speak(field);
+                        self.spoken = Some(version(need));
+                    }
+                    return Did::Done;
+                }
+                let cx = Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                };
+                if field.key(key, &cx) != Typed::Pass {
+                    self.writing = true;
+                    return Did::Done;
+                }
+                // The answers stand above the field, and the words stay in it.
+                let back = matches!(key.code, Code::Up | Code::Esc);
+                if self.writing && back && need.reply != Reply::Text {
+                    self.writing = false;
+                    return Did::Done;
+                }
+            }
+        }
+        if key.ctrl || key.alt {
+            return Did::Pass;
+        }
+        if let Code::Char('l' | 'L') = key.code {
+            let then = self.put_off(need, home, cx);
+            // The next letter can be part of the same word, so it can't go into a field.
+            self.writing = false;
+            return Did::Letter(Some(then));
+        }
+        let last = shown.choices.len() - 1;
+        let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
+        let before = shown.on.map_or(0, |on| on.saturating_sub(1));
+        match (key.code, self.reads(&shown, cx)) {
+            // The loop holds back Enter alone while an item is new, so no other key may do this.
+            (Code::Enter, _) if chooses && !key.shift => return self.act(&shown, home, cx),
+            (Code::Tab, _) if chooses && key.shift => (self.on, self.writing) = to(before),
+            (Code::Left, _) if chooses => (self.on, self.writing) = to(before),
+            (Code::Tab | Code::Right, _) if chooses => {
+                (self.on, self.writing) = to(shown.on.map_or(0, |on| on + 1));
+            }
+            (Code::Enter | Code::Tab | Code::Left | Code::Right, _) => {}
+            (Code::Up | Code::PageUp, Some(row)) => {
+                let before = row.saturating_sub(1) / page(cx) * page(cx);
+                self.page = Some((before, cx.width));
+            }
+            (Code::Down | Code::PageDown, Some(row)) => {
+                let next = ((row / page(cx) + 1) * page(cx)).min(shown.text.len());
+                self.page = Some((next, cx.width));
+            }
+            (Code::Esc, Some(_)) => (self.page, self.on) = (None, None),
+            (Code::Esc, None) if self.open => self.open = false,
+            (Code::Up, None) if index > 0 => self.stand(index - 1, home, cx),
+            (Code::Down, None) if index + 1 < items.len() => self.stand(index + 1, home, cx),
+            _ => return Did::Pass,
+        }
+        Did::Done
+    }
+
+    fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        if let Some(HomeRequest::Later { need }) = asked {
+            self.later.retain(|(id, _)| id != need);
+        }
+    }
+
+    fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
+            // A key in the same moment can have moved the highlight to an item that nobody read.
+            let items = self.items(home, &under(cx));
+            let here = items.get(self.current(&items));
+            if *code == Code::Enter && !here.is_some_and(|need| self.hears(need)) {
+                return Did::Done;
+            }
+            return self.key(Key::plain(*code), home, cx);
+        }
+        if let Some(index) = self.sends_spoken(tap, home, cx) {
+            if !self.is_at(self.items(home, &under(cx))[index]) {
+                self.stand(index, home, &under(cx));
+            }
+            self.on = Some(Choice::Send);
+            return self.key(Key::plain(Code::Enter), home, cx);
+        }
+        self.stop();
+        if self.finished().is_some() {
+            if tap.0 == CLOSE_FINISHED {
+                return self.key(Key::plain(Code::Esc), home, cx);
+            }
+            return Did::Done;
+        }
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        if tap.0 == "rest" {
+            let open = std::mem::take(&mut self.open);
+            self.stand(0, home, cx);
+            // With all of them in view, there is nothing to open.
+            self.open = !open && self.in_view(&items, home, cx) < items.len();
+            return Did::Done;
+        }
+        if let Some(index) = items.iter().position(|need| *tap == item(need)) {
+            if !self.is_at(items[index]) {
+                self.stand(index, home, cx);
+            }
+            // The title of an item that stands by itself leads back.
+            self.page = None;
+            return Did::Done;
+        }
+        for (index, need) in items.iter().enumerate() {
+            let shown = self.shown(need, home, cx);
+            let hit = |choice: &Choice| target(*choice, need) == tap.0;
+            let Some(on) = shown.choices.iter().position(hit) else {
+                continue;
+            };
+            if !self.is_at(need) {
+                self.stand(index, home, cx);
+            }
+            if self.page.is_some() {
+                self.page = Some((shown.text.len(), cx.width));
+            }
+            self.on = Some(shown.choices[on]);
+            // A tap opens the field, and only Enter sends what is in it.
+            self.writing = shown.choices[on] == Choice::Write;
+            if self.writing {
+                return Did::Done;
+            }
+            let on = Some(on);
+            return self.act(&Shown { on, ..shown }, home, cx);
+        }
+        Did::Done
+    }
+
+    fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        // These do what a key does, and the recording may go on.
+        if KEYS.iter().any(|(name, _)| tap.0 == *name) || self.sends_spoken(tap, home, cx).is_some()
+        {
+            return self.tap(tap, home, cx);
+        }
+        self.stop();
+        let drawn = Cx {
+            rows: WRITTEN,
+            ..under(cx)
+        };
+        if let Some(field) = self.waiting_field(home) {
+            field.tap(tap, cell, &drawn);
+            return Did::Done;
+        }
+        if let Some(field) = self.finished_field() {
+            if field.tap(tap, cell, &drawn) {
+                return Did::Done;
+            }
+            return self.tap(tap, home, cx);
+        }
+        for (index, need) in self.items(home, cx).into_iter().enumerate() {
+            let own = format!(" {}", key(need));
+            let Some(place) = tap.0.strip_suffix(&own) else {
+                continue;
+            };
+            if self.hears(need) && self.voice.sends() {
+                return Did::Done;
+            }
+            let field = self.written.entry(version(need)).or_default();
+            if field.tap(&Tap(place.into()), cell, &drawn) {
+                if !self.is_at(need) {
+                    self.stand(index, home, cx);
+                }
+                self.on = Some(Choice::Write);
+                self.writing = true;
+                return Did::Done;
+            }
+        }
+        self.tap(tap, home, cx)
+    }
+
+    fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        if let Some(field) = self.waiting_field(home) {
+            field.paste(text);
+            return Did::Done;
+        }
+        if let Some(field) = self.finished_field() {
+            field.paste(text);
+            return Did::Done;
+        }
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let Some(need) = items.get(self.current(&items)) else {
+            return Did::Pass;
+        };
+        let shown = self.shown(need, home, cx);
+        let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
+        let takes = self.writing || need.reply != Reply::Text;
+        if !on || !takes || self.voice.sends() {
+            return Did::Pass;
+        }
+        self.stop();
+        self.writing = true;
+        self.written.entry(version(need)).or_default().paste(text);
+        Did::Done
+    }
+
+    fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
+        if self.finished().is_some() {
+            return;
+        }
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let last = self.in_view(&items, home, cx).saturating_sub(1);
+        self.stand(if from == From::Below { last } else { 0 }, home, cx);
+    }
+
+    fn leave(&mut self) {
+        self.stop();
+        (self.at, self.index, self.on, self.page) = (None, 0, None, None);
+        self.writing = false;
+    }
+
+    fn open(&self) -> bool {
+        self.open || self.page.is_some() || self.finished().is_some()
+    }
+
+    fn was_in_view(&mut self, key: &str, nth: usize) {
+        if let Some((rows, first)) = key.rsplit_once('/')
+            && let Ok(first) = first.parse::<usize>()
+        {
+            let read = self.read.entry(rows.to_owned()).or_default();
+            read.insert(first + nth);
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.voice.is_open()
+    }
+
+    fn hush(&mut self) -> bool {
+        let spoken = self.spoken.as_ref();
+        let field = spoken.and_then(|spoken| self.written.get_mut(spoken));
+        field.is_some_and(|field| self.voice.hush(field))
+    }
+
+    fn interrupt(&mut self, key: Key) -> bool {
+        let spoken = self.spoken.as_ref();
+        let field = spoken.and_then(|spoken| self.written.get_mut(spoken));
+        let taken = field.is_some_and(|field| self.voice.key(key, field));
+        if !self.voice.is_open() {
+            self.spoken = None;
+        }
+        taken
+    }
+
+    fn misheard(&mut self) -> bool {
+        std::mem::take(&mut self.misheard)
+    }
+
+    fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
+        self.wish.take()
+    }
+
+    fn changed(&mut self, home: &Home, cx: &Cx) {
+        self.hear(home, &under(cx));
+        // The highlight went on before the microphone was open.
+        if !cx.focused {
+            self.hush();
+        }
+        let needs = &home.needs;
+        self.ends = needs.iter().filter_map(|need| need.until).collect();
+        // Once the daemon has them last too, its order counts, with what other screens put off.
+        let here = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        let last: Vec<_> = needs.iter().rev().take_while(here).map(version).collect();
+        self.later
+            .retain(|v| !last.contains(v) && needs.iter().any(|n| is(n, v)));
+        self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        let is_of = |need: &Need, rows: &str| {
+            let width = rows.strip_prefix(&key(need));
+            width.is_some_and(|width| width.starts_with(' '))
+        };
+        self.read
+            .retain(|rows, _| needs.iter().any(|n| is_of(n, rows)));
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let selected = self
+            .at
+            .as_ref()
+            .and_then(|(id, _)| items.iter().position(|need| need.id == *id));
+        // A replacement can keep the ID and still offer a field of its own.
+        let same = selected.filter(|&index| self.is_at(items[index]));
+        if self.writing
+            && let Some(at) = &self.at
+            && !same.is_some_and(|i| choices(items[i], None).contains(&Choice::Write))
+        {
+            self.writing = false;
+            let mut field = self.written.remove(at).unwrap_or_default();
+            if self.spoken.as_ref() == Some(at) {
+                self.voice.stop(&mut field);
+            }
+            self.finished
+                .push_front((std::mem::take(&mut self.from), field));
+        }
+        self.sent.retain_mut(|sent| {
+            if needs.iter().any(|n| is(n, &sent.version)) {
+                return true;
+            }
+            if sent.awaiting_text_reply && sent.field.is_none() {
+                sent.field = self.written.remove(&sent.version);
+            }
+            sent.field.is_some()
+        });
+        self.refused.retain(|v, from| {
+            if needs.iter().any(|n| is(n, v)) {
+                return true;
+            }
+            if let Some(field) = self.written.remove(v)
+                && !field.is_empty()
+            {
+                self.finished.push_back((std::mem::take(from), field));
+            }
+            false
+        });
+        self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        if self.finished().is_some() {
+            return;
+        }
+        if let Some(index) = same {
+            self.index = index;
+            self.from.clone_from(&items[index].from);
+        } else if self.at.is_some() {
+            self.stand(selected.unwrap_or(self.index), home, cx);
+            // What the person types was not meant for this item.
+            self.writing = false;
+        } else {
+            self.open &= !items.is_empty();
+        }
+    }
+
+    /// An answered item comes back when the daemon has kept it until then. The time until an
+    /// asker stops waiting shows minutes, and seconds once less than one is left.
+    fn changes_at(&self, now: Secs) -> Option<Secs> {
+        let back = self.sent.iter().map(|sent| sent.until);
+        let ends = self.ends.iter().filter(|end| **end > now);
+        let ends = ends.map(|end| match end - now {
+            0..60 => now + 1,
+            left => now + left % 60 + 1,
+        });
+        let clear = self.clear.map(|(until, _)| until);
+        back.chain(ends).chain(clear).filter(|at| *at > now).min()
+    }
+
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
+        let sent = match to {
+            HomeRequest::Answer { need, seen, given } => self.sent.iter().position(|sent| {
+                (&sent.version.0, &sent.version.1) == (need, seen)
+                    && sent.awaiting_text_reply == matches!(given, Given::Text(_))
+            }),
+            _ => None,
+        };
+        let HomeReply::Refused { why, say } = reply else {
+            if let Some(index) = sent {
+                if self.sent[index].opens {
+                    self.sent.remove(index);
+                    return Did::And(Then::Say(GOES_ON.into()));
+                }
+                if self.sent[index].field.is_some() {
+                    self.sent.remove(index);
+                } else {
+                    self.sent[index].awaiting_text_reply = false;
+                }
+            }
+            return Did::Done;
+        };
+        self.clear = None;
+        // A refusal belongs to the version we sent, even if its ID has been reused.
+        let say = if let Some(index) = sent {
+            let sent = self.sent.remove(index);
+            let message = format!("{}: {say}", sent.from);
+            if sent.awaiting_text_reply {
+                let ended = matches!(why, Refusal::Gone | Refusal::Changed);
+                // A field already taken out of the list stays with the old question.
+                if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
+                {
+                    self.refused.insert(sent.version, sent.from);
+                } else if let Some(field) =
+                    sent.field.or_else(|| self.written.remove(&sent.version))
+                {
+                    if self.at.as_ref() == Some(&sent.version) {
+                        self.writing = false;
+                    }
+                    self.finished.push_back((sent.from, field));
+                }
+            }
+            message
+        } else if let HomeRequest::Later { need } = to {
+            self.later.retain(|(id, _)| id != need);
+            match home.needs.iter().find(|n| n.id == *need) {
+                Some(n) => format!("{}: {say}", n.from),
+                None => say,
+            }
+        } else {
+            say
+        };
+        Did::And(Then::Say(say))
+    }
+
+    /// Keep the field and its title. The body of a request can contain a secret.
+    fn save(&self) -> Value {
+        let written = self.written.iter().filter(|(_, field)| !field.is_empty());
+        let written: Value = written
+            .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
+            .collect();
+        let place = self
+            .at
+            .as_ref()
+            .filter(|_| self.finished().is_none())
+            .map(|at| Place {
+                version: at.clone(),
+                from: self.from.clone(),
+                choice: self.on,
+                page: self.page,
+                writing: self.writing,
+                open: self.open,
+            });
+        if place.is_none() && self.finished.is_empty() && self.ticked.is_empty() {
+            return written;
+        }
+        let finished: Vec<_> = self
+            .finished
+            .iter()
+            .map(|(title, field)| (title, field.save()))
+            .collect();
+        let ticked: Vec<_> = self.ticked.iter().collect();
+        serde_json::json!({ "written": written, "place": place, "finished": finished, "ticked": ticked })
+    }
+
+    fn restore(&mut self, mut saved: Value) {
+        // Older screens saved just the map of drafts, with a pair for each ID.
+        if saved["written"].is_object() {
+            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
+                self.at = Some(place.version);
+                self.from = place.from;
+                self.on = place.choice;
+                self.page = place.page;
+                self.writing = place.writing;
+                self.open = place.open;
+            }
+            if let Ok(fields) =
+                serde_json::from_value::<Vec<(String, Value)>>(saved["finished"].take())
+            {
+                for (title, saved) in fields {
+                    let mut field = Field::default();
+                    field.restore(saved);
+                    self.finished.push_back((title, field));
+                }
+            }
+            if let Ok(ticked) = serde_json::from_value::<Vec<_>>(saved["ticked"].take()) {
+                for (version, picks) in ticked {
+                    self.ticked.insert(version, picks);
+                }
+            }
+            saved = saved["written"].take();
+        }
+        let Value::Object(saved) = saved else {
+            return;
+        };
+        for (id, value) in saved {
+            // Older saves have only the ID. We cannot tell which question they answered.
+            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value) {
+                self.written.entry((id, seen)).or_default().restore(field);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "queue_tests.rs"]
+mod tests;

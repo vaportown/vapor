@@ -45,11 +45,7 @@ impl VaporClient {
         wants_hook: bool,
         initial: Option<std::sync::mpsc::SyncSender<Policy>>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
-        let Some(endpoint) = self
-            .endpoint
-            .clone()
-            .filter(|e| e.is_local() && !e.is_tls())
-        else {
+        let Some(endpoint) = self.endpoint.clone() else {
             return (SessionApproval::unavailable(true), None);
         };
         let mut random = [0u8; 16];
@@ -73,6 +69,16 @@ impl VaporClient {
                 observations,
                 offer,
                 offered_on.clone(),
+            ),
+        );
+        super::spawn_session_task(
+            &runtime,
+            super::permission_menu::watch(
+                self.clone(),
+                endpoint.clone(),
+                session.clone(),
+                instance.clone(),
+                gate.answers.clone(),
             ),
         );
         let sub = Subscription {
@@ -139,7 +145,7 @@ async fn watch(
                     return;
                 }
                 Offer::Retry => {
-                    gate.set_enabled(false);
+                    gate.disconnected();
                     sub.applied_revision = None;
                     tokio::time::sleep(RETRY).await;
                     continue;
@@ -200,10 +206,9 @@ async fn watch(
                 }
             }
             None => {
-                gate.set_enabled(false);
+                gate.disconnected();
                 sub.confirm_audit(&gate, None);
                 sub.applied_revision = None;
-                // spec[impl approval-request.policy.scoped]
                 // Registration can precede enrollment. Keep answers off while
                 // this wrapper waits for its own session setting.
                 client.reports.wait_for_wrapper(generation, RETRY).await;
@@ -286,68 +291,6 @@ enum Offer {
     Native,
 }
 
-impl VaporClient {
-    /// Only the enrolled local wrapper may claim its pass's single checkpoint reminder.
-    pub(crate) async fn checkpoint_reminder(
-        &self,
-        request: vapor_proto::session_approval::CheckpointReminder,
-    ) -> super::super::checkpoint_reminder::Verdict {
-        use super::super::checkpoint_reminder::Verdict;
-        use vapor_proto::session_approval::CHECKPOINT_FEATURE;
-        let Some(endpoint) = self
-            .endpoint
-            .as_ref()
-            .filter(|e| e.is_local() && !e.is_tls())
-        else {
-            return Verdict::Stop;
-        };
-        let meta = self
-            .req_async(endpoint, "GET", "/v2/meta", None)
-            .await
-            .ok()
-            .filter(|r| r.status == 200 && r.body.len() <= 256 * 1024)
-            .and_then(|r| serde_json::from_slice::<vapor_events::Meta>(&r.body).ok());
-        if !meta.is_some_and(|meta| {
-            meta.features
-                .iter()
-                .any(|feature| feature.name == CHECKPOINT_FEATURE)
-        }) {
-            return Verdict::Stop;
-        }
-        let Some(token) = self.reports.session_approval_token(&request.run).await else {
-            return Verdict::Stop;
-        };
-        let Ok(body) = serde_json::to_vec(&request) else {
-            return Verdict::Stop;
-        };
-        let response = http_request_async_with_auth(
-            endpoint,
-            "POST",
-            "/v2/session-approval/mission-checkpoint",
-            Some(&body),
-            Some(&token),
-            CONNECT,
-            RETURN,
-        )
-        .await;
-        match response {
-            Ok(r) if r.status == 200 && request.witness.is_none() => {
-                match String::from_utf8(r.body) {
-                    Ok(stamp)
-                        if vapor_proto::session_approval::valid_checkpoint_witness(&stamp) =>
-                    {
-                        Verdict::Ready(stamp)
-                    }
-                    _ => Verdict::Stop,
-                }
-            }
-            Ok(r) if r.status == 201 && r.body.is_empty() => Verdict::Admitted,
-            Ok(r) if r.status == 204 && r.body.is_empty() => Verdict::NotReady,
-            _ => Verdict::Stop,
-        }
-    }
-}
-
 impl Subscription {
     fn first_terminal(&mut self, role: Option<Role>, subject: &Subject) -> bool {
         // A managed or stale reply can pin the subject before enrollment.
@@ -399,7 +342,6 @@ impl Subscription {
                 Offer::Retry
             };
         };
-        // spec[impl naming.compat.features]
         self.launch_events = Some(
             approval
                 .levels
@@ -608,30 +550,23 @@ mod tests {
         }
     }
 
-    // spec[verify naming.compat.features]
     #[tokio::test(start_paused = true)]
-    async fn hook_capability_requires_a_local_subscription_in_the_cli() {
-        for url in ["https://127.0.0.1:7845", "https://remote.invalid"] {
-            let mut client = VaporClient::new(url, None).unwrap();
-            for connected in [true, false] {
-                if !connected {
-                    client.endpoint = None;
-                }
-                let (gate, task) = client
-                    .watch_session_approval(
-                        "wrapper".into(),
-                        None,
-                        subscription().limits,
-                        Arc::default(),
-                        true,
-                        None,
-                    )
-                    .await;
-                assert!(task.is_none());
-                assert!(gate.current().enabled, "keep unrelated launch choices");
-                assert_eq!(gate.hook_route(), ReviewRoute::Person);
-            }
-        }
+    async fn without_a_daemon_the_person_answers_each_request() {
+        let mut client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        client.endpoint = None;
+        let (gate, task) = client
+            .watch_session_approval(
+                "wrapper".into(),
+                None,
+                subscription().limits,
+                Arc::default(),
+                true,
+                None,
+            )
+            .await;
+        assert!(task.is_none());
+        assert!(gate.current().enabled, "keep unrelated launch choices");
+        assert_eq!(gate.hook_route(), ReviewRoute::Person);
     }
 
     #[test]
@@ -712,7 +647,6 @@ mod tests {
         Some(meta)
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn hook_capability_expires_before_the_next_wrapper_offer() {
         let generation = Arc::new(AtomicU64::new(1));
@@ -747,7 +681,6 @@ mod tests {
         assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn hook_capability_expires_on_lost_enrollment_and_recovers_with_a_new_offer() {
         for role in [Some(Role::Managed), None] {
@@ -776,7 +709,6 @@ mod tests {
         }
     }
 
-    // spec[verify naming.compat.features]
     #[tokio::test(start_paused = true)]
     async fn hook_capability_is_local_to_the_approval_feature_and_independent_of_the_switch() {
         let gate = SessionApproval::watched("wrapper", Arc::default());
@@ -836,7 +768,6 @@ mod tests {
         assert!(!gate.current().enabled);
     }
 
-    // spec[verify naming.compat.features]
     #[test]
     fn the_event_registry_alone_cannot_enable_launch_receipts_on_reconnect() {
         let (audit, _rx) = crate::launch_choice::Audit::new();

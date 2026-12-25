@@ -1,62 +1,73 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Give a recovered local login a chance before a session changes providers.
+//! Give a recovered local login a chance before a session changes providers, and read a login
+//! that nobody has read yet before a session goes there.
 
 use super::*;
 use vapor_core::lease::provider_readiness;
-use vapor_core::ranking::{account_limit, can_use_frontier, lifts_at, operator_hold};
+use vapor_core::ranking::{account_limit, lifts_at, operator_hold};
 use vapor_providers::onboarding::{is_retired_managed_codex, rechecking_seat};
 
-// Leave two seconds in the wrapper's five-second request for the selection
-// plugin (at most one second) and persistence, even on the longer path.
+// Leave two seconds of the wrapper's five-second request for saving the pool,
+// even on the longer path.
 const ROTATION_WAIT: Duration = Duration::from_secs(2);
 const SEAT_CHECK_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) type Candidates = BTreeMap<AccountId, u64>;
 
+/// Whether a first reading would be about this login. One without a folder of its own shares the
+/// client's, and that can be anybody's.
+fn unread(row: &AccountRecord) -> bool {
+    vapor_core::ranking::unread(row) && row.config_dir.is_some()
+}
+
 impl DaemonState {
-    // spec[impl session.rotation.at-limit]
     async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> Candidates {
         let now = Self::now_secs();
-        let mut preview = {
+        let (moves, mut preview) = {
             let ledger = self.inner.ledger.read().await;
-            if !ledger.leases().any(|lease| {
+            let moves = ledger.leases().any(|lease| {
                 lease.session_id == req.session_id
                     && lease.host_id == req.host_id
                     && lease.provider == req.provider
                     && lease.expires_at_secs > now
                     && req.exclude_accounts.contains(&lease.account_id)
                     && self.local_leases().includes(lease)
-            }) {
-                return Candidates::new();
-            }
-            ledger.clone()
+            });
+            (moves, ledger.clone())
         };
-        // The same provider and tier passes apply regardless of health or
-        // plugin preference. Never reserve a fallback in the live pool.
-        let policy = &self.inner.policy;
+        // Ask a copy. The live pool must not lease the fallback.
         let slot = vapor_providers::antigravity::slot_admission(&preview, req, true, || {
             Some(self.host_id().clone())
         });
-        if preview
-            .acquire_with_selection(
-                req,
-                now,
-                policy,
-                vapor_core::lease::LeaseSelection {
-                    slot: &slot,
-                    ..Default::default()
-                },
-            )
-            .is_none_or(|next| next.provider == req.provider)
-        {
+        let reserve = crate::home::usage::reserve(self, preview.accounts(), now);
+        let next = preview.acquire_with_selection(
+            req,
+            now,
+            &self.inner.policy,
+            vapor_core::lease::LeaseSelection {
+                slot: &slot,
+                reserve: reserve.as_deref(),
+            },
+        );
+        let Some(next) = next else {
+            return Candidates::new();
+        };
+        // A start asks only about a login that nobody has read yet.
+        let leaves = moves && next.provider != req.provider;
+        if !leaves && !preview.get_account(&next.account_id).is_some_and(unread) {
             return Candidates::new();
         }
         preview
             .accounts()
             .filter(|row| {
-                if row.provider != req.provider
+                let asked = if leaves {
+                    row.provider == req.provider || unread(row)
+                } else {
+                    row.provider == next.provider && unread(row)
+                };
+                if !asked
                     || operator_hold(&row.readiness)
                     || is_retired_managed_codex(row)
                     || !crate::trail::local_enrollment(row, self.host_id())
@@ -68,7 +79,9 @@ impl DaemonState {
                     row.provider == ProviderKind::Codex && rechecking_seat(&underlying);
                 if !rechecking
                     && (*underlying != AccountReadiness::Ready
-                        || (lifts_at(&row.readiness).is_none() && !account_limit(row, now)))
+                        || (!unread(row)
+                            && lifts_at(&row.readiness).is_none()
+                            && !account_limit(row, now)))
                 {
                     return false;
                 }
@@ -77,16 +90,12 @@ impl DaemonState {
                 candidate.readiness = AccountReadiness::Ready;
                 candidate.usage = None;
                 slot.eligible(&candidate, req, now)
-                    && (req.tier != vapor_proto::ModelTier::Frontier
-                        || (req.allow_model_fallback && policy.allow_model_fallback)
-                        || can_use_frontier(&candidate, policy))
             })
             .filter_map(|row| Some((row.id.clone(), preview.account_revision(&row.id)?)))
             .collect()
     }
 
-    // spec[impl session.rotation.at-limit]
-    pub(super) async fn probe_before_cross_provider(&self, req: &AcquireLeaseRequest) {
+    pub(super) async fn probe_before_lease(&self, req: &AcquireLeaseRequest) {
         let refresh = async {
             let mut ids = self.rotation_candidates(req).await;
             if ids.is_empty() {
@@ -185,8 +194,7 @@ mod tests {
     }
 
     async fn fixture() -> (DaemonState, AcquireLeaseRequest, AccountId) {
-        let state = DaemonState::new(Default::default(), None, None)
-            .with_plugins(PluginRegistry::from_manifests(Vec::new()));
+        let state = DaemonState::new(Default::default(), None, None);
         let mut req = AcquireLeaseRequest {
             session_id: SessionId("test".into()),
             host_id: state.host_id().clone(),
@@ -213,7 +221,6 @@ mod tests {
         (state, req, id)
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn a_legacy_alias_cannot_reopen_an_exclusive_login() {
         use vapor_core::ranking::hold_readiness;
@@ -246,7 +253,7 @@ mod tests {
             ..direct.clone()
         };
         let other = state
-            .acquire_from(away.clone(), false)
+            .acquire_from(away.clone(), false, false)
             .await
             .unwrap()
             .unwrap();
@@ -273,19 +280,12 @@ mod tests {
             );
             owner.readiness = readiness;
             state.ledger().write().await.upsert_account(owner.clone());
-            assert!(
-                state
-                    .ready_catalog_accounts()
-                    .await
-                    .iter()
-                    .all(|a| a.provider != Antigravity)
-            );
             assert!(state.acquire_lease(direct.clone()).await.unwrap().is_none());
             assert!(state.acquire_lease(away.clone()).await.unwrap().is_none());
             assert!(state.rotation_candidates(&fallback).await.is_empty());
             assert!(
                 state
-                    .acquire_from(fallback.clone(), false)
+                    .acquire_from(fallback.clone(), false, false)
                     .await
                     .unwrap()
                     .is_none()
@@ -304,13 +304,18 @@ mod tests {
                 .contains_key(&peer)
         );
         fallback.exclude_accounts.push(owner.id.clone());
-        assert!(state.acquire_from(fallback, false).await.unwrap().is_none());
+        assert!(
+            state
+                .acquire_from(fallback, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let lease = state.acquire_lease(direct).await.unwrap().unwrap();
         assert_eq!(lease.account_id, owner.id);
         state.ledger().read().await.verify_invariants().unwrap();
     }
 
-    // spec[verify harness.slot.exclusive-switching]
     #[tokio::test]
     async fn slot_placement_keeps_the_wrappers_host_and_other_providers_pins() {
         use vapor_proto::{EXCLUSIVE_SLOT_FACET, HostId, ProviderKind::Antigravity};
@@ -338,7 +343,7 @@ mod tests {
         // for this installation's pin.
         assert!(
             state
-                .acquire_from(req.clone(), false)
+                .acquire_from(req.clone(), false, false)
                 .await
                 .unwrap()
                 .is_none()
@@ -365,7 +370,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_replacement_joins_the_running_probe_without_reserving_a_fallback() {
         for scoped in [false, true] {
@@ -404,12 +408,11 @@ mod tests {
         ));
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_recovered_login_can_finish_its_seat_check_before_the_switch() {
         let (state, req, id) = fixture().await;
         let probe = state.inner.probe_lock.lock().await;
-        let mut wait = std::pin::pin!(state.probe_before_cross_provider(&req));
+        let mut wait = std::pin::pin!(state.probe_before_lease(&req));
         assert!(futures_util::poll!(&mut wait).is_pending());
         tokio::time::advance(Duration::from_millis(300)).await;
         restored_meter(&state, &req, &id).await;
@@ -433,13 +436,12 @@ mod tests {
         state.ledger().read().await.verify_invariants().unwrap();
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn only_an_eligible_seat_check_gets_extra_time_and_timeout_cannot_approve_it() {
         for held in [false, true] {
             let (state, req, id) = fixture().await;
             let _busy = state.inner.probe_lock.lock().await;
-            let mut wait = std::pin::pin!(state.probe_before_cross_provider(&req));
+            let mut wait = std::pin::pin!(state.probe_before_lease(&req));
             assert!(futures_util::poll!(&mut wait).is_pending());
             restored_meter(&state, &req, &id).await;
             if held {
@@ -472,14 +474,17 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[tokio::test(start_paused = true)]
     async fn a_busy_probe_cannot_block_fallback_or_delay_a_remote_caller() {
         for local in [false, true] {
             let (state, req, _) = fixture().await;
             let _busy = state.inner.probe_lock.lock().await;
             let start = tokio::time::Instant::now();
-            let next = state.acquire_from(req, local).await.unwrap().unwrap();
+            let next = state
+                .acquire_from(req, local, false)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(next.provider, ProviderKind::Claude);
             assert_eq!(start.elapsed() >= ROTATION_WAIT, local);
             assert!(start.elapsed() < ROTATION_WAIT + SEAT_CHECK_GRACE);
@@ -549,6 +554,48 @@ mod tests {
                 .set_account_readiness(&id, readiness)
                 .unwrap();
             assert!(state.rotation_candidates(&req).await.is_empty());
+        }
+    }
+
+    // [limit.switch] Nobody knows yet what a login has left that has just been added.
+    #[tokio::test]
+    async fn a_login_that_nobody_has_read_is_read_before_a_session_goes_there() {
+        let (state, req, peer) = fixture().await;
+        let mut new = state.account(&peer).await.unwrap();
+        new.readiness = AccountReadiness::Ready;
+        new.config_dir = Some("/fixture/new".into());
+        let mut from_claude = req.clone();
+        from_claude.provider = ProviderKind::Claude;
+        from_claude.exclude_accounts = vec![AccountId("claude:other".into())];
+        from_claude.session_id = SessionId("other".into());
+        let now = DaemonState::now_secs();
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(new.clone());
+            ledger.confirm_account_quota_reset(&peer);
+            let mut first = from_claude.clone();
+            first.exclude_accounts.clear();
+            first.allow_cross_provider = false;
+            let lease = ledger.acquire(&first, now, &state.inner.policy).unwrap();
+            state.local_leases().acquired(&ledger, &lease, true);
+        }
+        let own = AccountId("codex:source".into());
+        let mut stays = req.clone();
+        stays.allow_cross_provider = false;
+        from_claude.exclude_accounts.push(own);
+        let mut starts = stays.clone();
+        starts.session_id = SessionId("new".into());
+        for request in [&stays, &from_claude, &starts] {
+            let asked = state.rotation_candidates(request).await;
+            assert!(asked.into_keys().eq([peer.clone()]));
+        }
+        new.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: now,
+            ..Default::default()
+        });
+        state.ledger().write().await.upsert_account(new);
+        for request in [&stays, &from_claude, &starts] {
+            assert!(state.rotation_candidates(request).await.is_empty());
         }
     }
 

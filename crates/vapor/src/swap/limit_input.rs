@@ -12,6 +12,8 @@ pub(super) struct LimitTurns {
     seen: u64,
     /// Last successfully delivered draft submitted at a client prompt.
     submitted: u64,
+    /// The menu on screen, by the input before it, and the keys among that.
+    menu: Option<(u64, u64)>,
     /// A shortcut delivered to the visible Codex menu. Retire its draft
     /// only when the client has confirmed an empty editor on a reread.
     shortcut: Option<Box<ApprovalShortcut>>,
@@ -33,7 +35,6 @@ impl LimitTurns {
         self.shortcut = None;
     }
 
-    // spec[impl approval-request.reread]
     pub(super) fn observe_screen(
         &mut self,
         before: MenuSelection<'_>,
@@ -46,6 +47,7 @@ impl LimitTurns {
             if !already_answered
                 && before.generation == self.seen.wrapping_add(1)
                 && let Some(menu) = &view.approval
+                && !view.remembered
                 && active.provider == ProviderKind::Codex
                 && let Some(key) = before
                     .router
@@ -70,7 +72,6 @@ impl LimitTurns {
         self.observe(before, || view.accepts_request(active))
     }
 
-    // spec[impl session.rotation.at-limit]
     /// A completed draft or picker can be erased in the same read, or a
     /// second read can already be queued. Either can veto a shortcut. Only
     /// finish_approval can confirm one after output catches up.
@@ -79,16 +80,17 @@ impl LimitTurns {
         active: &mut LivePty,
         chunk: &[u8],
         answer_query: bool,
+        approver: &mut Approver,
     ) -> bool {
-        if self.shortcut.is_none() {
+        if self.shortcut.is_none() && approver.offered_menu().is_none() {
             return active.absorb(chunk, answer_query);
         }
         let mut frames = 128;
         let mut last = None;
         let mut observe = |pty: &LivePty| {
-            let Some(shortcut) = &mut self.shortcut else {
+            if self.shortcut.is_none() && approver.offered_menu().is_none() {
                 return;
-            };
+            }
             let screen = &pty.screen;
             if !screen.frame_complete()
                 || !screen.drawn_since_resize()
@@ -97,20 +99,42 @@ impl LimitTurns {
                 return;
             }
             last = Some(screen.screen_epoch());
-            if frames == 0 || shortcut.displaced(screen) {
+            if frames == 0 {
                 self.shortcut = None;
-            } else {
-                frames -= 1;
+                approver.withdraw_offer();
+                return;
+            }
+            frames -= 1;
+            // A complete frame can displace a menu even when another copy of
+            // the same request is all that remains at the end of the read.
+            if let Some(offered) = approver.offered_menu() {
+                let menu = vapor_vt::read_approval_request(to_vt_provider(pty.provider), screen);
+                let menu = menu.map(|menu| pty.looks.whole(&menu).unwrap_or(menu));
+                let same = match &menu {
+                    Some(menu) => {
+                        offered.same_menu(menu) || (pty.looks.on() && offered.could_be(menu))
+                    }
+                    // The client draws the menu again for another size.
+                    None => pty.looks.on(),
+                };
+                if !same {
+                    approver.withdraw_offer();
+                }
+            }
+            if self
+                .shortcut
+                .as_mut()
+                .is_some_and(|shortcut| shortcut.displaced(screen))
+            {
+                self.shortcut = None;
             }
         };
-        // A cursor move, line erase, or backspace can overwrite the key
-        // without clearing the display.
+        // A cursor move can replace a command and restore it without clearing the screen.
         let reported = active.absorb_before(chunk, answer_query, Boundary::Edit, &mut observe);
         observe(active);
         reported
     }
 
-    // spec[impl approval-request.reread] spec[impl session.rotation.at-limit]
     pub(super) fn finish_approval(
         &mut self,
         frame: ApprovalFrame<'_>,
@@ -150,9 +174,8 @@ impl LimitTurns {
         };
         let pressed = shortcut.generation;
         self.shortcut = None;
-        let flushed = router.input_generation();
-        if empty && router.selection().generation == pressed {
-            router.forget_draft_at(flushed);
+        if empty {
+            router.forget_draft_at(pressed);
         }
     }
 
@@ -164,11 +187,7 @@ impl LimitTurns {
         editor: impl FnOnce() -> bool,
     ) -> bool {
         let previous = std::mem::replace(&mut self.seen, before.read);
-        let submit = before
-            .router
-            .input
-            .submitted_selection
-            .load(Ordering::SeqCst);
+        let submit = before.router.input.submitted();
         if submit <= previous || submit > before.generation || !editor() {
             return false;
         }
@@ -176,10 +195,15 @@ impl LimitTurns {
         true
     }
 
-    pub(super) fn first(&self, before: MenuSelection<'_>, menu_start: Option<u64>) -> u64 {
-        menu_start
-            .unwrap_or(before.generation)
-            .max(self.submitted.min(before.generation))
+    /// The keys from before the limit, or from before the menu that it replaced. A menu
+    /// counts the pointer too, so its start says only that it is the same menu.
+    pub(super) fn first(&mut self, before: MenuSelection<'_>, menu_start: Option<u64>) -> u64 {
+        self.menu = menu_start.map(|start| match self.menu {
+            Some(menu) if menu.0 == start => menu,
+            _ => (start, before.generation),
+        });
+        let keys = self.menu.map_or(before.generation, |(_, keys)| keys);
+        keys.max(self.submitted.min(before.generation))
     }
 }
 
@@ -376,6 +400,9 @@ impl LivePty {
             if sent {
                 if bytes == b"\r" {
                     self.enters_written.set(self.enters_written.get() + 1);
+                } else {
+                    // Delivery can consume a welcome redraw before returning.
+                    self.paste_screen = Some(self.last_change);
                 }
                 return Ok(true);
             }

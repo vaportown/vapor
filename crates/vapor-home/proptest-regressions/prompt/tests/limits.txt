@@ -1,0 +1,3 @@
+# Seeds of walks that failed once. Each run plays them first.
+# A prompt that didn't start came back, was cleared, and Vapor started again.
+cc 0a623839c42a0ccca0fe8fa687401716fb5ef5d21d6b6f8108d31893a32cf797

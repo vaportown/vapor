@@ -9,7 +9,6 @@ use super::{DaemonState, Path, Turn, pipe, redact};
 use crate::trail::revisions::verify_turn;
 use serde::Deserialize;
 use serde_json::json;
-use vapor_proto::chapters::AttachmentRef;
 
 #[derive(Deserialize)]
 struct Reply {
@@ -27,6 +26,27 @@ struct Segment {
     final_reply: Option<String>,
     #[serde(default)]
     attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentRef {
+    id: String,
+    kind: String,
+    label: String,
+}
+
+impl AttachmentRef {
+    fn valid(&self) -> bool {
+        vapor_proto::session_approval::valid_checkpoint_witness(&self.id)
+            && matches!(
+                self.kind.as_str(),
+                "image" | "video" | "audio" | "diagram" | "document"
+            )
+            && !self.label.trim().is_empty()
+            && self.label.len() <= 384
+            && !self.label.chars().any(char::is_control)
+    }
 }
 
 /// Never serialize this witness. Retain it until the entire batch is ready.
@@ -96,7 +116,6 @@ impl Reply {
     }
 }
 
-// spec[impl summary.final.fallback] spec[impl session.timeline.from-trail]
 pub(super) async fn read(
     state: &DaemonState,
     bin: &Path,
@@ -142,7 +161,6 @@ pub(super) async fn shorten(state: &DaemonState, mut full: String) -> Option<Str
 mod tests {
     use super::*;
 
-    // spec[verify summary.final.fallback]
     #[test]
     fn select_only_the_last_reply_of_the_same_completed_turn() {
         let sid = "codex:22635b11502532f4bbc60355";

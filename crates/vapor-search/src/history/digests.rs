@@ -5,7 +5,12 @@
 //! digest in one local transaction. Privacy-sensitive text stays in its search copy.
 
 use super::*;
+use serde::Serialize;
 use vapor_store::sqlite_ffi::SqlRow;
+
+/// Older versions stored a long text in rows of 640 characters. Each one after the first
+/// repeats this many characters of the one before it.
+const PASSAGE_OVERLAP: usize = 110;
 
 #[derive(Clone, Debug)]
 pub struct DigestSource {
@@ -93,7 +98,7 @@ fn next_revision(conn: &SqliteConn) -> Result<u64, String> {
         .ok_or_else(|| "Digest revision unavailable".into())
 }
 
-fn validate_source(s: &DigestSource) -> Result<(), SearchError> {
+fn validate_source(s: &DigestSource) -> Result<(), String> {
     // Codex can group follow-up prompts under one native turn. A local
     // receipt needs every ID for withdrawal but never grants a text read.
     let status = s.local_status.is_some();
@@ -106,7 +111,7 @@ fn validate_source(s: &DigestSource) -> Result<(), SearchError> {
         || s.local_status
             .is_some_and(vapor_proto::chapters::has_original)
     {
-        return Err(invalid("Invalid digest source"));
+        return Err("Invalid digest source".into());
     }
     let unique: std::collections::HashSet<_> = s.member_exchange_ids.iter().collect();
     if !valid_session(&s.session_id)
@@ -129,7 +134,7 @@ fn validate_source(s: &DigestSource) -> Result<(), SearchError> {
         || s.member_exchange_ids.first() != Some(&s.exchange_id)
         || s.member_exchange_ids.iter().any(|id| !valid_exchange(id))
     {
-        Err(invalid("Invalid digest source"))
+        Err("Invalid digest source".into())
     } else {
         Ok(())
     }
@@ -218,6 +223,8 @@ fn chapter(
     read_text(conn, host, session, id, Kind::ChapterSummary)
 }
 
+const READ_TEXT: &str = "SELECT text FROM docs WHERE source_kind=?1 ORDER BY id";
+
 fn read_text(
     conn: &SqliteConn,
     host: &str,
@@ -226,10 +233,7 @@ fn read_text(
     kind: Kind,
 ) -> Result<Option<String>, String> {
     let root = key(kind, session, id, host);
-    let rows = conn.query_cached(
-        "SELECT text FROM docs WHERE source_kind=?1 ORDER BY id",
-        &[root.into()],
-    )?;
+    let rows = conn.query_cached(READ_TEXT, &[root.into()])?;
     let mut text = String::new();
     for (n, row) in rows.iter().enumerate() {
         let passage = row.get_string(0);
@@ -242,14 +246,7 @@ fn read_text(
     Ok((!text.is_empty()).then_some(text))
 }
 
-fn remove_suffix(
-    conn: &SqliteConn,
-    host: &str,
-    session: &str,
-    first: u64,
-    direct: Option<&str>,
-    persist: bool,
-) -> Result<usize, String> {
+fn remove_suffix(conn: &SqliteConn, host: &str, session: &str, first: u64) -> Result<(), String> {
     let params = [host.into(), session.into(), first.into()];
     let rows = conn.query_cached(
         "SELECT exchange,turn FROM digest_source WHERE host=?1 AND session=?2 AND
@@ -257,37 +254,20 @@ fn remove_suffix(
            SELECT 1 FROM digest_source WHERE host=?1 AND session=?2 AND turn=?3 AND chapter_first=?3)))",
         &params,
     )?;
-    let mut removed = 0;
     for row in &rows {
         let id = row.get_string(0);
-        if Some(id.as_str()) == direct {
-            continue;
-        }
-        for kind in [Kind::TurnSummary, Kind::ChapterSummary] {
-            // The boundary call wrote the prior chapter's final pair as well.
-            // Its last turn summary belongs to the retained prefix.
-            if row.get_u64(1) < first && kind == Kind::TurnSummary {
-                continue;
-            }
-            let root = key(kind, session, &id, host);
-            if persist {
-                removed += usize::from(remove_item(conn, &root)?);
-            } else {
-                removed += usize::from(
-                    !conn
-                        .query_cached("SELECT 1 FROM docs WHERE doc=?1", &[root.into()])?
-                        .is_empty(),
-                );
-            }
+        remove_item(conn, &key(Kind::ChapterSummary, session, &id, host))?;
+        // The boundary call wrote the prior chapter's final pair as well.
+        // Its last turn summary belongs to the retained prefix.
+        if row.get_u64(1) >= first {
+            remove_item(conn, &key(Kind::TurnSummary, session, &id, host))?;
         }
     }
-    if persist && !rows.is_empty() {
-        conn.execute_cached(
-            "DELETE FROM digest_source WHERE host=?1 AND session=?2 AND turn>=?3",
-            &params,
-        )?;
-    }
-    Ok(removed)
+    conn.execute_cached(
+        "DELETE FROM digest_source WHERE host=?1 AND session=?2 AND turn>=?3",
+        &params,
+    )
+    .map(drop)
 }
 
 pub(super) fn withdraw(
@@ -295,23 +275,22 @@ pub(super) fn withdraw(
     host: &str,
     session: &str,
     member: &str,
-    persist: bool,
-) -> Result<usize, String> {
+) -> Result<(), String> {
     if !initialized(conn)? {
-        return Ok(0);
+        return Ok(());
     }
-    let result = conn.query_cached(
+    let turns = conn.query_cached(
         "SELECT turn FROM digest_member WHERE host=?1 AND session=?2 AND exchange=?3",
         &[host.into(), session.into(), member.into()],
     )?;
-    match result.first() {
-        Some(r) => remove_suffix(conn, host, session, r.get_u64(0), Some(member), persist),
-        None => Ok(0),
+    match turns.first() {
+        Some(row) => remove_suffix(conn, host, session, row.get_u64(0)),
+        None => Ok(()),
     }
 }
 
 impl SearchIndex {
-    pub fn prepare_digest(&self, host: &str, s: &DigestSource) -> Result<DigestState, SearchError> {
+    pub fn prepare_digest(&self, host: &str, s: &DigestSource) -> Result<DigestState, String> {
         validate_source(s)?;
         self.conn.with_tx(|conn| {
             conn.exec_batch(include_str!("digests.sql"))?;
@@ -322,9 +301,8 @@ impl SearchIndex {
                 matches_source(row, s) && Some(row.get_u64(6)) == expected
             });
             let blocked = withheld(conn, host, s)?;
-            if current.is_some() && (reusable.is_none() || blocked)
-                && remove_suffix(conn, host, &s.session_id, s.turn, None, true)? > 0
-            {
+            if current.is_some() && (reusable.is_none() || blocked) {
+                remove_suffix(conn, host, &s.session_id, s.turn)?;
                 bump(conn)?;
             }
             if blocked {
@@ -340,6 +318,7 @@ impl SearchIndex {
                 row.get_u64(3)
             } else {
                 let generation = next_revision(conn)?;
+                // An older version won't replace these summaries with imported ones.
                 conn.execute_cached(
                     "INSERT OR IGNORE INTO meta(key,value) VALUES(?1,'1')",
                     &[format!("digest_managed:{host}/{}", s.session_id).into()])?;
@@ -378,11 +357,9 @@ impl SearchIndex {
                 current_chapter_summary,
                 previous_chapter_summary,
             })
-        }).map_err(SearchError::from_index)
+        })
     }
 
-    // spec[impl summary.chapter.latest] spec[impl summary.chapter.boundary-commit]
-    // spec[impl session.title.not-redundant]
     pub fn commit_digest(
         &self,
         host: &str,
@@ -390,7 +367,7 @@ impl SearchIndex {
         generation: u64,
         expected_previous_revision: u64,
         digest: DigestText,
-    ) -> Result<DigestCommit, SearchError> {
+    ) -> Result<DigestCommit, String> {
         validate_source(s)?;
         let admissible = |text: &str, limit: usize| {
             !text.trim().is_empty()
@@ -421,7 +398,7 @@ impl SearchIndex {
             )
             || !digest.finalized.as_ref().is_none_or(valid_pair)
         {
-            return Err(invalid("Invalid chapter digest"));
+            return Err("Invalid chapter digest".into());
         }
         self.conn.with_tx(|conn| {
             if withheld(conn, host, s)? {
@@ -454,13 +431,15 @@ impl SearchIndex {
                     if !distinct(&finalized.title, &project, &turn) {
                         return Err("Invalid final chapter title".into());
                     }
-                    let update = Change::Upsert {
-                        exchange_id: exchange,
-                        started_at_secs: prev.get_u64(8),
-                        text: finalized.summary,
+                    put(conn, host, &Document {
+                        session: &s.session_id,
+                        exchange,
                         kind: Kind::ChapterSummary,
-                    };
-                    apply_change(conn, host, &s.session_id, &project, update, &finalized.title, true)?;
+                        project: &project,
+                        started_at_secs: prev.get_u64(8),
+                        title: &finalized.title,
+                        text: &finalized.summary,
+                    })?;
                     s.turn
                 }
                 (Some(prev), None) => {
@@ -471,15 +450,18 @@ impl SearchIndex {
                 (None, _) => s.turn,
             };
             for (kind, text, title) in [
-                (Kind::TurnSummary, digest.short_turn, ""),
-                (Kind::ChapterSummary, digest.chapter.summary, digest.chapter.title.as_str())
+                (Kind::TurnSummary, &digest.short_turn, ""),
+                (Kind::ChapterSummary, &digest.chapter.summary, digest.chapter.title.as_str())
             ] {
-                let update = Change::Upsert {
-                    exchange_id: s.exchange_id.clone(),
+                put(conn, host, &Document {
+                    session: &s.session_id,
+                    exchange: s.exchange_id.clone(),
+                    kind,
+                    project: s.project.as_deref().unwrap_or(""),
                     started_at_secs: s.started_at_secs,
-                    text,kind,
-                };
-                apply_change(conn,host,&s.session_id,s.project.as_deref().unwrap_or(""),update,title,true)?;
+                    title,
+                    text,
+                })?;
             }
             let revision = next_revision(conn)?;
             conn.execute_cached(
@@ -487,7 +469,7 @@ impl SearchIndex {
                 &[host.into(),s.session_id.as_str().into(),s.turn.into(),revision.into(),first.into()])?;
             bump(conn)?;
             Ok(DigestCommit::Applied {revision})
-        }).map_err(SearchError::from_index)
+        })
     }
 }
 
@@ -505,7 +487,6 @@ pub struct DigestTurn {
     pub chapter_so_far: String,
 }
 
-// spec[impl search.content.forget]
 // The primary key uses binary order. The byte after '/' is '0', so
 // this range selects exactly the keys below one session's trailing slash.
 // Both lookups share one snapshot even outside a digest transaction.
@@ -526,56 +507,49 @@ impl SearchIndex {
         &self,
         host: &str,
         session: &str,
-    ) -> Result<bool, SearchError> {
+    ) -> Result<bool, String> {
         if !valid_session(session) {
-            return Err(invalid("Invalid history session"));
+            return Err("Invalid history session".into());
         }
-        excluded_session(&self.conn, host, session).map_err(SearchError::from_index)
+        excluded_session(&self.conn, host, session)
     }
 
-    // spec[impl summary.turn.automatic] spec[impl search.content.forget]
     /// Serialize the final admission with forget and native suppression.
     /// Hold this guard only through the local reservation, never through inference.
     pub fn hold_summary_source<'a>(
         &'a self,
         host: &str,
         session: &str,
-    ) -> Result<Option<impl Drop + use<'a>>, SearchError> {
-        let hold = self.conn.try_immediate().map_err(SearchError::from_index)?;
+    ) -> Result<Option<impl Drop + use<'a>>, String> {
+        let hold = self.conn.try_immediate()?;
         Ok((!self.history_session_has_exclusions(host, session)?).then_some(hold))
     }
 
     /// Invalidation key for a verified local chapter. Revisions come from the
     /// index's monotonic digest clock. Don't read any retained prose to decide
     /// whether the host needs another verification.
-    pub fn digest_tip(&self, host: &str, session: &str) -> Result<Option<u64>, SearchError> {
-        if !initialized(&self.conn).map_err(SearchError::from_index)?
-            || self.history_session_has_exclusions(host, session)?
-        {
+    pub fn digest_tip(&self, host: &str, session: &str) -> Result<Option<u64>, String> {
+        if !initialized(&self.conn)? || self.history_session_has_exclusions(host, session)? {
             return Ok(None);
         }
-        self.conn
-            .query_cached(
-                "SELECT digest_revision FROM digest_source
+        let rows = self.conn.query_cached(
+            "SELECT digest_revision FROM digest_source
              WHERE host=?1 AND session=?2 AND digest_revision IS NOT NULL
              ORDER BY turn DESC LIMIT 1",
-                &[host.into(), session.into()],
-            )
-            .map(|rows| rows.first().map(|row| row.get_u64(0)))
-            .map_err(SearchError::from_index)
+            &[host.into(), session.into()],
+        )?;
+        Ok(rows.first().map(|row| row.get_u64(0)))
     }
 
     pub fn digest_lane(
         &self,
         host: &str,
         session: &str,
-    ) -> Result<Option<Vec<DigestTurn>>, SearchError> {
+    ) -> Result<Option<Vec<DigestTurn>>, String> {
         if !valid_session(session) {
-            return Err(invalid("Invalid history session"));
+            return Err("Invalid history session".into());
         }
-        self.conn
-            .exec_batch("BEGIN")
-            .map_err(SearchError::from_index)?;
+        self.conn.exec_batch("BEGIN")?;
         let result = (|| -> Result<Option<Vec<DigestTurn>>, String> {
             let forgotten = format!("forgotten:{session}");
             if !self
@@ -647,10 +621,8 @@ impl SearchIndex {
             }
             Ok(Some(turns))
         })();
-        self.conn
-            .exec_batch("ROLLBACK")
-            .map_err(SearchError::from_index)?;
-        result.map_err(SearchError::from_index)
+        self.conn.exec_batch("ROLLBACK")?;
+        result
     }
 }
 
@@ -724,19 +696,16 @@ mod tests {
         revision
     }
 
-    fn apply(db: &SearchIndex, change: Change) -> usize {
-        db.history_apply(
-            HOST,
-            Batch {
-                session_id: SESSION.into(),
-                project: None,
-                changes: vec![change],
-            },
-        )
-        .unwrap()
+    fn withhold(db: &SearchIndex, n: u64) {
+        db.history_withhold(HOST, SESSION, &id(n)).unwrap();
     }
 
-    // spec[verify session.title.not-redundant] spec[verify summary.chapter.boundary-commit]
+    /// How many stored texts the word search of older versions finds.
+    fn found(db: &SearchIndex, word: &str) -> usize {
+        let sql = "SELECT rowid FROM fts WHERE fts MATCH ?1";
+        db.conn.query(sql, &[word.into()]).unwrap().len()
+    }
+
     #[test]
     fn a_final_title_belongs_to_the_chapter_it_closes() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -771,7 +740,6 @@ mod tests {
         assert_eq!(turns[1].chapter_title.as_deref(), Some("Observatory notes"));
     }
 
-    // spec[verify summary.chapter.title-pair] spec[verify summary.chapter.boundary-commit]
     #[test]
     fn a_boundary_finalizes_the_preceding_pair_and_withdraws_both_changes_together() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -785,14 +753,12 @@ mod tests {
         assert_eq!(turns[0].chapter_so_far, "Two final observations");
         assert_eq!(turns[1].chapter_title.as_deref(), Some("Observatory notes"));
         assert_eq!(turns[1].chapter_so_far, "New chapter");
-        apply(&db, Change::Suppress { exchange_id: id(2) });
+        withhold(&db, 2);
         let turns = db.digest_lane(HOST, SESSION).unwrap().unwrap();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].short_turn, "First turn");
         assert!(turns[0].chapter_title.is_none());
-        assert!(db.conn.query_cached(
-            "SELECT rowid FROM fts WHERE fts MATCH 'Constellation OR Original OR observations'", &[]
-        ).unwrap().is_empty());
+        assert_eq!(found(&db, "Constellation OR Original OR observations"), 0);
     }
 
     #[test]
@@ -814,7 +780,30 @@ mod tests {
         );
     }
 
-    // spec[verify summary.chapter.latest]
+    #[test]
+    fn a_long_text_of_an_older_version_is_read_and_forgotten_with_all_its_parts() {
+        let db = SearchIndex::open_in_memory().unwrap();
+        publish(&db, &source(1), true, "First turn", "To be replaced");
+        let text: String = ('a'..='z').cycle().take(1500).collect();
+        let root = key(Kind::ChapterSummary, SESSION, &id(1), HOST);
+        remove_item(&db.conn, &root).unwrap();
+        for (part, name) in [
+            (&text[..640], root.clone()),
+            (&text[530..1170], format!("{root}/1")),
+            (&text[1060..], format!("{root}/2")),
+        ] {
+            let sql = "INSERT INTO docs(doc,kind,parent,host,class,project,at_ms,title,text,ident,basis,source_kind)
+                       VALUES(?1,'turn',?2,?3,'derived','',0,'',?4,'','',?5)";
+            let row = [name.as_str(), SESSION, HOST, part, root.as_str()].map(Into::into);
+            db.conn.execute(sql, &row).unwrap();
+        }
+        let turns = db.digest_lane(HOST, SESSION).unwrap().unwrap();
+        assert_eq!(turns[0].chapter_so_far, text);
+        assert_eq!(db.history_forget(HOST, SESSION).unwrap(), 2);
+        let left = db.conn.query("SELECT 1 FROM docs", &[]).unwrap();
+        assert!(left.is_empty());
+    }
+
     #[test]
     fn superseded_chapter_text_is_removed_from_storage_and_its_index() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -827,19 +816,51 @@ mod tests {
         );
         publish(&db, &source(2), false, "Second turn", "Two observations");
         assert!(chapter(&db.conn, HOST, SESSION, &id(1)).unwrap().is_none());
-        assert!(
-            db.conn
-                .query_cached("SELECT rowid FROM fts WHERE fts MATCH 'Superseded'", &[])
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(found(&db, "Superseded"), 0);
         let turns = db.digest_lane(HOST, SESSION).unwrap().unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].short_turn, "First turn");
         assert_eq!(turns[1].chapter_so_far, "Two observations");
     }
 
-    // spec[verify search.content.forget] spec[verify summary.turn.automatic]
+    #[test]
+    fn reopening_an_old_history_seeks_passages_in_order_without_scanning_or_sorting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&dir.path().join("vapor.db"));
+        let db = SearchIndex::open_history(&file, true).unwrap();
+        publish(&db, &source(1), true, "First turn", "Saved chapter");
+        db.conn
+            .exec_batch("DROP INDEX IF EXISTS docs_source_kind_id")
+            .unwrap();
+        let before = db.history_revision().unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let db = SearchIndex::open_history(&file, false).unwrap();
+            let plan = db
+                .conn
+                .query(
+                    &format!("EXPLAIN QUERY PLAN {READ_TEXT}"),
+                    &[key(Kind::ChapterSummary, SESSION, &id(1), HOST).into()],
+                )
+                .unwrap();
+            let steps: Vec<_> = plan.iter().map(|row| row.get_string(3)).collect();
+            assert!(
+                steps.iter().any(|step| step.contains("SEARCH docs")),
+                "{steps:?}"
+            );
+            assert!(
+                !steps.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{steps:?}"
+            );
+            assert_eq!(db.history_revision().unwrap(), before);
+            assert_eq!(
+                chapter(&db.conn, HOST, SESSION, &id(1)).unwrap().as_deref(),
+                Some("Saved chapter")
+            );
+        }
+    }
+
     #[test]
     fn session_exclusions_seek_only_the_matching_history_keys() {
         let db = SearchIndex::open_in_memory().unwrap();
@@ -870,7 +891,7 @@ mod tests {
                 .unwrap();
         }
         assert!(!suppressed(HOST, SESSION));
-        apply(&db, Change::Suppress { exchange_id: id(1) });
+        withhold(&db, 1);
         assert!(!suppressed("digest-%", SESSION));
         assert!(!suppressed(HOST, session));
         assert!(suppressed(HOST, SESSION));
@@ -880,7 +901,6 @@ mod tests {
         assert!(suppressed("other", session));
     }
 
-    // spec[verify summary.turn.automatic] spec[verify search.content.forget]
     #[test]
     fn reservation_cannot_cross_a_forget_or_suppression() {
         for forget in [true, false] {
@@ -911,7 +931,7 @@ mod tests {
             if forget {
                 writer.history_forget(HOST, SESSION).unwrap();
             } else {
-                apply(&writer, Change::Suppress { exchange_id: id(1) });
+                withhold(&writer, 1);
             }
             assert!(check().unwrap().is_none());
             assert!(index.hold_summary_source(HOST, "invalid").is_err());
@@ -934,7 +954,7 @@ mod tests {
         let next = publish(&db, &source(2), false, "Second topic", "Second observation");
         assert_ne!(first, next);
         assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), Some(next));
-        apply(&db, Change::Suppress { exchange_id: id(2) });
+        withhold(&db, 2);
         assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), None);
         db.history_forget(HOST, SESSION).unwrap();
         assert_eq!(db.digest_tip(HOST, SESSION).unwrap(), None);
@@ -990,32 +1010,8 @@ mod tests {
         assert!(lane[0].chapter_title.is_none());
         assert_eq!(lane[1].previous_revision, ra);
         assert_eq!(lane[2].previous_revision, rb);
-        assert_eq!(
-            db.history_page(
-                HOST,
-                &Query {
-                    q: "étoile".into(),
-                    ..Default::default()
-                }
-            )
-            .unwrap()
-            .items
-            .len(),
-            0
-        );
-        assert_eq!(
-            db.history_page(
-                HOST,
-                &Query {
-                    q: "observations".into(),
-                    ..Default::default()
-                }
-            )
-            .unwrap()
-            .items
-            .len(),
-            1
-        );
+        assert_eq!(found(&db, "étoile"), 0);
+        assert_eq!(found(&db, "observations"), 1);
 
         a.source_revision = format!("{:064x}", 33);
         let (ga, pa, _, _) = ready(&db, &a);
@@ -1046,23 +1042,11 @@ mod tests {
             DigestState::PendingPredecessor
         ));
         assert_eq!(db.digest_lane(HOST, SESSION).unwrap().unwrap().len(), 1);
-        assert_eq!(
-            db.history_page(
-                HOST,
-                &Query {
-                    q: "Changed".into(),
-                    ..Default::default()
-                }
-            )
-            .unwrap()
-            .items
-            .len(),
-            0
-        );
+        assert_eq!(found(&db, "Changed"), 0);
     }
 
     #[test]
-    fn digest_text_is_admissible_to_the_trail_reader_and_cannot_be_overwritten_by_batch() {
+    fn digest_text_is_admissible_to_the_trail_reader() {
         let db = SearchIndex::open_in_memory().unwrap();
         let a = source(1);
         let (generation, previous, _, _) = ready(&db, &a);
@@ -1082,20 +1066,6 @@ mod tests {
             .commit_digest(HOST, &a, generation, previous, text(&turn, &chapter))
             .unwrap();
         assert!(matches!(result, DigestCommit::Applied { .. }));
-        for kind in [Kind::TurnSummary, Kind::ChapterSummary] {
-            assert_eq!(
-                apply(
-                    &db,
-                    Change::Upsert {
-                        exchange_id: a.exchange_id.clone(),
-                        started_at_secs: 1,
-                        text: "Overwrite published provenance".into(),
-                        kind
-                    }
-                ),
-                0
-            );
-        }
         let lane = db.digest_lane(HOST, SESSION).unwrap().unwrap();
         assert_eq!(lane[0].short_turn, turn);
         assert_eq!(lane[0].chapter_so_far, chapter);
@@ -1142,14 +1112,7 @@ mod tests {
         publish(&db, &first, true, OVERSIZED_TURN, "Summary pending");
         publish(&db, &source(2), false, "Finished", "Result available");
         assert_eq!(db.digest_lane(HOST, SESSION).unwrap().unwrap().len(), 2);
-        assert!(
-            apply(
-                &db,
-                Change::Suppress {
-                    exchange_id: id(2049)
-                }
-            ) > 0
-        );
+        withhold(&db, 2049);
         assert!(matches!(
             db.prepare_digest(HOST, &first).unwrap(),
             DigestState::Withheld
@@ -1171,16 +1134,17 @@ mod tests {
         publish(&db, &a, true, "Orbit one", "First snapshot");
         publish(&db, &b, false, "Orbit two", "Second snapshot");
         let (gen_id, prev, _, _) = ready(&db, &c);
-        apply(
-            &db,
-            Change::Upsert {
-                exchange_id: id(90),
-                started_at_secs: 2,
-                text: "Independent retained human request".into(),
-                kind: Kind::Prompt,
-            },
-        );
-        assert!(apply(&db, Change::Suppress { exchange_id: id(8) }) > 0);
+        let prompt = Document {
+            session: SESSION,
+            exchange: id(90),
+            kind: Kind::Prompt,
+            project: "",
+            started_at_secs: 2,
+            title: "",
+            text: "Independent retained human request",
+        };
+        put(&db.conn, HOST, &prompt).unwrap();
+        withhold(&db, 8);
         assert!(db.history_session_has_exclusions(HOST, SESSION).unwrap());
         assert_eq!(
             db.commit_digest(HOST, &c, gen_id, prev, text("Late", "Stale"))
@@ -1191,36 +1155,10 @@ mod tests {
             db.prepare_digest(HOST, &b).unwrap(),
             DigestState::Withheld
         ));
-        for kind in [Kind::ChapterSummary, Kind::TurnSummary] {
-            assert_eq!(
-                apply(
-                    &db,
-                    Change::Upsert {
-                        exchange_id: b.exchange_id.clone(),
-                        started_at_secs: 2,
-                        text: "An obsolete batch attempted to restore a derived document".into(),
-                        kind
-                    }
-                ),
-                0
-            );
-        }
         let prefix = db.digest_lane(HOST, SESSION).unwrap().unwrap();
         assert_eq!(prefix.len(), 1);
         assert_eq!(prefix[0].chapter_so_far, "Orbit one");
-        assert_eq!(
-            db.history_page(
-                HOST,
-                &Query {
-                    q: "Independent".into(),
-                    ..Default::default()
-                }
-            )
-            .unwrap()
-            .items
-            .len(),
-            1
-        );
+        assert_eq!(found(&db, "Independent"), 1);
         let mut replacement = source(2);
         replacement.exchange_id = id(12);
         replacement.member_exchange_ids = vec![id(12)];
@@ -1234,7 +1172,7 @@ mod tests {
         assert!(db.digest_lane(HOST, SESSION).unwrap().is_none());
 
         let fresh = SearchIndex::open_in_memory().unwrap();
-        apply(&fresh, Change::Suppress { exchange_id: id(1) });
+        withhold(&fresh, 1);
         assert!(fresh.digest_lane(HOST, SESSION).unwrap().is_none());
         assert!(matches!(
             fresh.prepare_digest(HOST, &a).unwrap(),

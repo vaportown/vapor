@@ -36,6 +36,9 @@ def fixture_command(name, args):
     run = os.environ["TEST_RUN"]
     if name == "curl":
         url = next(arg for arg in args if arg.startswith("https://"))
+        if url.startswith("https://vapor.town/api/update/check?"):
+            Path(args[args.index("-o") + 1]).write_text('{"blocked":[]}')
+            return
         version, asset = url.split("/")[-2:]
         shutil.copyfile(root / "releases" / version / asset, args[args.index("-o") + 1])
         return
@@ -146,7 +149,7 @@ def check(installer, pair):
               ("Linux", "aarch64"): "aarch64-unknown-linux-musl"}[(system, machine)]
     with tempfile.TemporaryDirectory(prefix="vapor-race-", dir="/tmp") as temp:
         root = Path(temp).resolve()
-        for name in ("tools", "home", "tmp", "plugins", "home/bin"):
+        for name in ("tools", "home", "tmp", "home/bin"):
             (root / name).mkdir()
         initial = make_release(root, version, target, pair)
         first, second = (make_release(root, v, target) for v in newer)
@@ -175,7 +178,7 @@ def check(installer, pair):
             finish(install(version, "initial"))
             assert_installed(directory, initial, version)
             daemon = subprocess.Popen([str(directory / "vapord"), "--socket", str(endpoint),
-                                      "--state", str(root / "pool.json"), "--plugins-dir", str(root / "plugins"),
+                                      "--state", str(root / "pool.json"),
                                       "--probe-interval-secs", "0"], env=environment,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             wait_for(endpoint, daemon)

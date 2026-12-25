@@ -499,7 +499,7 @@ pub(super) struct Completions {
     closed: ClosedTurns,
     current: ClosedTurn,
     expected: Option<Fingerprint>,
-    aborted: bool,
+    pub(super) aborted: bool,
     bare_error: ErrorOwner,
     replay: Option<Replay>,
     id: Option<String>,
@@ -792,13 +792,14 @@ pub struct TurnStatus {
 }
 
 impl TurnStatus {
+    /// Only the person can say how it goes on: a question is open, or two answers to the same
+    /// request contradict each other. Agents that still run don't keep their parent waiting.
     #[must_use]
     pub fn waiting(&self) -> bool {
-        self.has_pending_question || self.has_active_background || self.disputed_completion
+        self.has_pending_question || self.disputed_completion
     }
 }
 
-// spec[impl session.rotation.at-limit]
 /// Only a top-level user reply resolves an asynchronous form. A synchronous
 /// tool has to return the corresponding answers, not just an acknowledgement.
 #[must_use]

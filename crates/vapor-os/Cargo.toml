@@ -1,6 +1,6 @@
 [package]
 name = "vapor-os"
-description = "The one place Vapor's host code asks the operating system: folders, private files, processes, and the sandbox."
+description = "The one place Vapor's host code asks the operating system: folders, private files, and processes."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,39 +10,24 @@ repository.workspace = true
 [features]
 # Socket peer identification for a local wrapper and its child commands.
 local-reply = ["dep:tokio"]
-# Private, single-message channel to the native Browser on a paired Mac.
-paired-browser = ["dep:tokio"]
-# On-demand desktop host measurements, linked only by clients that read them.
-host-health = [
-    "dep:serde",
-    "windows-sys/Win32_System_LibraryLoader",
-    "windows-sys/Win32_System_Power",
-    "windows-sys/Win32_System_WindowsProgramming",
-]
-# What the host can read about the person at its console, for the daemon's presence.
-presence = []
 # The store selects the native SQLite implementation through this interface.
 sqlite = ["dep:rusqlite"]
 sqlite-backup = ["sqlite", "rusqlite/backup"]
-# The connection store: SecretBytes, the store trait, and reading a value without echo.
-secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
+# Secrets in memory, random bytes, and a login in the system's password store.
+secrets = ["dep:rand", "dep:zeroize"]
 # Handing a wrapped client's terminal to a newer copy of the wrapper across exec.
 pty-handover = ["dep:portable-pty", "dep:anyhow"]
 # One-shot desktop commands can remove their private files before terminating.
 termination-cleanup = ["dep:signal-hook"]
-# Test builds only: the connection store is the in-memory one, and opening a platform
-# store panics. The daemon's dev-dependencies turn it on for every workspace test build.
+# The terminal that a full-screen program draws in: keys, sizes, and signals in one wait.
+terminal = ["dep:signal-hook"]
+# For the dev-dependencies of the programs: a test never opens the system's password store.
 test-store = ["secrets"]
 
 [dependencies]
-# Only the private Apple view bridge needs the system WebRTC provider.
-vapor-view = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }
-base64 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 portable-pty = { workspace = true, optional = true }
 anyhow = { version = "1.0.105", optional = true }
@@ -64,10 +49,6 @@ socket2 = "0.6.5"
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.8"
-seccompiler = "0.5"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -80,7 +61,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Power",
     "Win32_System_Threading",
@@ -89,9 +69,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
-base64 = { workspace = true }
 rand = { workspace = true }
-sha2 = { workspace = true }
 zeroize = { workspace = true }
 
 [build-dependencies]

@@ -12,6 +12,42 @@ use vapor_proto::{AccountRecord, ProviderKind, QuotaWindow};
 use vapor_providers::claude_usage::SummaryWindows;
 use vapor_providers::trail::{account_key, claude_plan, executable_path, provider};
 
+/// The ID that Trail gives a conversation. A session keeps its own when the conversation
+/// changes.
+pub(crate) fn trail_session_id(provider: &str, native: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !matches!(provider, "claude" | "codex" | "antigravity")
+        || !vapor_proto::is_conversation_id(native)
+    {
+        return None;
+    }
+    let hash = format!("{:x}", Sha256::digest(format!("{provider}:{native}")));
+    Some(format!("{provider}:{}", &hash[..24]))
+}
+
+#[test]
+fn a_conversation_has_the_id_that_trail_gives_it() {
+    let native = "11111111-1111-1111-1111-111111111111";
+    for (provider, native, id) in [
+        ("codex", native, Some("codex:22635b11502532f4bbc60355")),
+        ("claude", native, Some("claude:82ad9c90e8efc1122ff0194a")),
+        (
+            "antigravity",
+            native,
+            Some("antigravity:ae0a806e592265ccb592c316"),
+        ),
+        (
+            "codex",
+            "22222222-2222-2222-2222-222222222222",
+            Some("codex:be091036101ef54cb90cfb22"),
+        ),
+        ("other", native, None),
+        ("codex", "bad", None),
+    ] {
+        assert_eq!(trail_session_id(provider, native).as_deref(), id);
+    }
+}
+
 /// Only for excerpts from a verified exchange. Preserve the original reply
 /// and the summary helper input, even when a terminal cannot show the media.
 pub(crate) fn prefer_attachment_caption(sid: &str, reply: &str, has_attachments: bool) -> bool {
@@ -60,53 +96,31 @@ pub(crate) fn codex_identity(
     Identity::new(ProviderKind::Codex, &subject, reading.plan.as_deref())
 }
 
+/// `claude auth status` takes a second, and up to seven on a Mac that builds and tests in
+/// other windows.
+const STATUS_WITHIN: Duration = Duration::from_secs(15);
+
 pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
     let bin = bin.to_owned();
     let path = profile.to_owned();
-    crate::blocking::run(move || {
-        vapor_providers::claude_auth::status(&bin, &path, Duration::from_secs(3))
-    })
-    .await
-    .ok()
-    .flatten()
+    crate::blocking::run(move || vapor_providers::claude_auth::status(&bin, &path, STATUS_WITHIN))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The sign-in of the profile a Claude harness with no directory uses.
 pub(crate) async fn claude_default_status(bin: &str) -> Option<Value> {
     let bin = bin.to_owned();
-    crate::blocking::run(move || {
-        vapor_providers::claude_auth::default_status(&bin, Duration::from_secs(3))
-    })
-    .await
-    .ok()
-    .flatten()
+    crate::blocking::run(move || vapor_providers::claude_auth::default_status(&bin, STATUS_WITHIN))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity> {
     let seat = vapor_providers::trail::claude_subject(status, profile)?;
     Identity::new(ProviderKind::Claude, &seat, claude_plan(status))
-}
-
-#[cfg(test)]
-mod plan_tests {
-    use super::*;
-    #[test]
-    fn native_max_tiers_refine_only_the_matching_subscription_family() {
-        for tier in ["max_5x", "max_20x"] {
-            let status = serde_json::json!({"subscriptionType":"max","planTier":tier});
-            assert_eq!(claude_plan(&status), Some(tier));
-        }
-        for status in [
-            serde_json::json!({"subscriptionType":"pro","planTier":"max_20x"}),
-            serde_json::json!({"subscriptionType":"pro"}),
-        ] {
-            assert_eq!(claude_plan(&status), Some("pro"));
-        }
-        assert_eq!(
-            claude_plan(&serde_json::json!({"planTier":"max_20x"})),
-            None
-        );
-    }
 }
 
 pub(crate) fn agy_identity(raw: &str) -> Option<Identity> {
@@ -212,7 +226,6 @@ pub(crate) struct Binding {
     pub plan: Option<String>,
     pub summary_windows: Option<SummaryWindows>,
     pub originating_host: Option<vapor_proto::HostId>,
-    pub runway: Option<Value>,
     pub key: String,
     pub profile_key: Option<String>,
     pub at: u64,
@@ -243,7 +256,6 @@ impl Binding {
             summary_windows: None,
             at: account.usage.as_ref()?.observed_at_secs,
             revision,
-            runway: None,
             profile_key: account
                 .config_dir
                 .as_deref()
@@ -306,7 +318,8 @@ pub(crate) async fn advise(
     let executable = executable();
     let mut seen = std::collections::BTreeSet::new();
     let mut keys = Vec::new();
-    for account in vapor_core::rank_accounts(accounts, now) {
+    let ranked = vapor_core::rank_accounts(accounts, now);
+    for account in vapor_core::ranking::for_new_work(ranked) {
         if account.provider != kind
             || !local_enrollment(account, host)
             || !vapor_core::ranking::is_account_eligible(
@@ -395,41 +408,24 @@ pub(crate) async fn forecast_with_timeout(
     (value.get("account")?.as_str()? == key).then_some(value)
 }
 
-/// The account-granularity UI reports only the earliest measurable ordinary meter.
-/// Model-scoped allocations remain in the full local forecast.
-pub(crate) fn runway(report: &Value) -> Option<Value> {
-    let mut candidates = Vec::new();
-    for row in report["buckets"].as_array()? {
-        if row["stale"] != false || row["historical_plan"] == true {
-            continue;
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    #[test]
+    fn native_max_tiers_refine_only_the_matching_subscription_family() {
+        for tier in ["max_5x", "max_20x"] {
+            let status = serde_json::json!({"subscriptionType":"max","planTier":tier});
+            assert_eq!(claude_plan(&status), Some(tier));
         }
-        let bucket = row["bucket"].as_str()?;
-        if !matches!(bucket, "primary" | "weekly") {
-            continue;
+        for status in [
+            serde_json::json!({"subscriptionType":"pro","planTier":"max_20x"}),
+            serde_json::json!({"subscriptionType":"pro"}),
+        ] {
+            assert_eq!(claude_plan(&status), Some("pro"));
         }
-        let Some(range) = row["clock_hours_range"].as_array() else {
-            continue;
-        };
-        let (Some(low), Some(high)) = (
-            range.first().and_then(Value::as_f64),
-            range.get(1).and_then(Value::as_f64),
-        ) else {
-            continue;
-        };
-        let (Some(at), Some(reset)) = (row["observed_at"].as_u64(), row["resets_at"].as_u64())
-        else {
-            continue;
-        };
-        if !(0.0..=high).contains(&low) || reset <= at {
-            continue;
-        }
-        let resets_first = low * 3600.0 >= (reset - at) as f64;
-        candidates.push((resets_first,low,serde_json::json!({
-            "bucket":bucket, "hours":[low,high], "observed_at":at, "resets_at":reset, "reset_first":resets_first
-        })));
+        assert_eq!(
+            claude_plan(&serde_json::json!({"planTier":"max_20x"})),
+            None
+        );
     }
-    candidates
-        .into_iter()
-        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
-        .map(|r| r.2)
 }

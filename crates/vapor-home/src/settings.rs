@@ -1,0 +1,582 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The list of what Vapor does by itself. The first run shows the part of it that a careful
+//! person may not want, and Settings under the logins shows all of it.
+//!
+//! Each item has a mark, a name, and a short sentence that says what Vapor does. The sentence
+//! stands beside the name, or under it in a narrower pane. Nobody has to look for it, because
+//! one of them says where text goes and what that costs. The rest about the highlighted item
+//! stands in the last row of the screen, so that the list itself stays short.
+//!
+//! The quality of new sessions stands above them. Each of its values has a row of its own with
+//! the models that it means, and a round mark, because choosing one lets go of the other.
+
+use crate::fit::Token;
+use crate::view::{CellWidth, Cx, Foot, Head, Line, Piece, Tap, Tone, Which, wrap};
+use std::cmp::Ordering::{Equal, Greater, Less};
+use std::collections::BTreeMap;
+use vapor_proto::home::HomeRequest;
+use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
+
+/// All of them. What belongs to another one stands under it.
+pub const ALL: [Setting; 7] = [
+    Setting::ClaimResets,
+    Setting::ApprovePermissions,
+    Setting::ContinueTurns,
+    Setting::SwitchLogins,
+    Setting::OtherClients,
+    Setting::SummarizeSessions,
+    Setting::RenewSignIns,
+];
+
+/// What the summaries are for. The list itself says who reads the text, and the price.
+const PURPOSE: &str = "Titles and chapters, covered by your plans.";
+/// What approvals say while they are off, because their own sentence is about what goes through.
+const WAITS: &str = "While it's off, each request waits for you.";
+/// What a switch says while the one that it belongs to is off.
+const IDLE: &str = "Only while the switch above is on.";
+/// What the last row says about something that this screen can't change. The list says why.
+const FIXED: &str = "You can't change this here.";
+/// What stands above the switches.
+const SWITCHES: &str = "Vapor does these without asking.";
+
+/// Cells between the names and the sentences beside them.
+const GAP: usize = 2;
+/// Cells of a mark and the space after it.
+const MARK: usize = 4;
+/// A sentence stands beside its name when it has this many cells there. That is one row for
+/// all but the two that nobody may miss.
+const LEAST: usize = 38;
+/// A wide pane gives a sentence no more than this. Two short rows are quicker to read than one
+/// long row, and they are the same in every pane that has room for them.
+const MOST: usize = 44;
+/// From this width on, the last row of the screen writes the key as a word.
+const WORDS: u16 = 63;
+
+/// What an item is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    /// One of the values that the quality can have.
+    Quality(Quality),
+    Switch(Setting),
+}
+
+impl What {
+    /// Names the item in a tap and for the highlight.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Quality(quality) => quality.name(),
+            Self::Switch(setting) => setting.name(),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Quality(quality) => quality.label(),
+            Self::Switch(setting) => setting.label(),
+        }
+    }
+}
+
+/// What the person chose on this screen. It goes before what the daemon says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub quality: Option<Quality>,
+    pub to: BTreeMap<Setting, bool>,
+}
+
+impl Chosen {
+    /// Chooses this quality, or gives the switch its other value. One that the person can't
+    /// change keeps its own.
+    pub fn turn(&mut self, item: &Item) {
+        match item.what {
+            What::Quality(quality) if !item.fixed && !item.on => self.quality = Some(quality),
+            What::Switch(setting) if !item.fixed => {
+                self.to.insert(setting, !item.on);
+            }
+            _ => {}
+        }
+    }
+
+    /// First run sends the whole list. Settings sends one item. Each answer goes with the
+    /// sentence the person saw. Leave their quality default alone unless they changed it.
+    #[must_use]
+    pub fn ask(&self, items: &[Item], confirm: bool) -> HomeRequest {
+        let mut to = BTreeMap::new();
+        let mut quality = None;
+        for item in items.iter().filter(|item| !item.fixed) {
+            match item.what {
+                What::Quality(_) => quality = self.quality,
+                What::Switch(setting) => {
+                    let on = self.to.get(&setting).copied().unwrap_or(item.on);
+                    to.insert(setting.answer(on, &item.says), on);
+                }
+            }
+        }
+        HomeRequest::Set {
+            to,
+            quality,
+            confirm,
+        }
+    }
+
+    /// Both answers about summaries belong to the same switch.
+    pub fn join(&mut self, mut later: Self) {
+        self.quality = later.quality.or(self.quality);
+        if let Some(on) = later
+            .to
+            .remove(&Setting::SummarizeWithClaudeCodexAntigravity)
+        {
+            later.to.insert(Setting::SummarizeSessions, on);
+        }
+        self.to.extend(later.to);
+    }
+}
+
+/// One item as the person sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub what: What,
+    /// The switch is on, or this is the chosen quality.
+    pub on: bool,
+    /// The person can't change it here, and the list says why.
+    fixed: bool,
+    /// What stands in the list, and what the last row of the screen adds to it.
+    says: String,
+    more: String,
+    /// Nobody may miss what it says, so the list always has it.
+    must: bool,
+    /// Most people don't expect it, so it's as bright as the name.
+    loud: bool,
+    /// It has no effect while the one above it is off.
+    idle: bool,
+}
+
+/// The list as the person sees it.
+#[derive(Debug)]
+pub struct List {
+    /// The values of the quality come first.
+    pub items: Vec<Item>,
+    /// What stands beside the name of the quality, and then what else can stand there on this
+    /// screen. It has the rows of the longest one, so that nothing moves when somebody chooses.
+    about: Vec<String>,
+}
+
+/// How much of the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// A phone. The last row of the screen has no room for more words there, so the list also
+    /// says what the summaries are for. Everything to press has space under it for a thumb.
+    Whole,
+    /// With space between the switches.
+    Airy,
+    Close,
+    /// Without the sentences that the last row of the screen can say one at a time.
+    Short,
+}
+
+/// The rows of the list.
+#[derive(Debug)]
+pub struct Rows {
+    pub lines: Vec<Line>,
+    /// The first row of each item.
+    pub at: Vec<usize>,
+    /// Some sentences had no room. The last row of the screen says them.
+    pub short: bool,
+}
+
+/// What stands above the values of the quality.
+fn quality_heading() -> String {
+    format!("{} for new sessions", Quality::LABEL)
+}
+
+/// What the stronger one costs, or what goes before both of them until the person has `chosen`
+/// one. What nobody can change here says only why.
+fn about(row: &QualityRow, chosen: bool) -> Vec<String> {
+    if let Some(why) = &row.fixed {
+        return vec![why.clone()];
+    }
+    let [best, balanced] = Quality::ALL.map(Quality::label);
+    let mut says = vec![format!("{best} uses up your limits sooner.")];
+    let saved = row
+        .saved
+        .as_ref()
+        .map(|saved| format!("You saved {saved}. {best} or {balanced} replaces it."));
+    says.extend(row.note.clone().or(saved));
+    if !chosen {
+        says.reverse();
+    }
+    says
+}
+
+/// The first sentence, and the rest.
+fn halves(says: &str) -> (&str, &str) {
+    let end = says.find(". ").map_or(says.len(), |at| at + 1);
+    let (first, rest) = says.split_at(end);
+    (first, rest.trim_start())
+}
+
+/// The heading of this page, and what Esc does. A tap on those words does the same.
+pub fn head(name: &'static str, esc: &str) -> Head {
+    let close = Token::new(Tone::Dim, esc).tap("close");
+    Head {
+        name,
+        ..Head::of(Which::Setup)
+    }
+    .right(vec![close])
+}
+
+/// What Enter does, for the last row of the screen: in words, or beside its sign.
+pub fn enter(words: &str, short: &str, cx: &Cx) -> Vec<Token> {
+    let says = if cx.width < WORDS {
+        format!("↵ {short}")
+    } else {
+        format!("Enter {words}")
+    };
+    vec![Token::new(Tone::Dim, says).or(30, "↵")]
+}
+
+impl List {
+    /// The quality and these switches as they are, with what the person chose. One that the
+    /// daemon doesn't name is left out.
+    pub fn of(which: &[Setting], settings: &Settings, chosen: &Chosen) -> Self {
+        let (mut items, mut says) = (Vec::new(), Vec::new());
+        if let Some(row) = &settings.quality {
+            let mine = chosen.quality.filter(|_| row.fixed.is_none());
+            // A default that the person saved goes before both words.
+            let value = mine.or(row.saved.is_none().then_some(row.value));
+            says = about(row, mine.is_some());
+            let fixed = row.fixed.is_some();
+            items.extend(Quality::ALL.map(|quality| {
+                let more = match quality {
+                    _ if fixed => FIXED,
+                    Quality::Best => "The models think as long as they can.",
+                    Quality::Balanced => "The models think less. Limits last longer.",
+                };
+                Item {
+                    what: What::Quality(quality),
+                    on: value == Some(quality),
+                    fixed,
+                    // Without a client there are no models to name.
+                    says: match row.means(quality) {
+                        "" => String::new(),
+                        models => format!("{models}."),
+                    },
+                    more: more.into(),
+                    must: true,
+                    loud: false,
+                    idle: false,
+                }
+            }));
+        }
+        let on = |setting: Setting| {
+            let row = settings.row(setting)?;
+            let mine = chosen.to.get(&setting).filter(|_| row.fixed.is_none());
+            Some(*mine.unwrap_or(&row.on))
+        };
+        items.extend(which.iter().filter_map(|&setting| {
+            let row = settings.row(setting)?;
+            let on_now = on(setting)?;
+            let idle = setting == Setting::OtherClients && on(Setting::SwitchLogins) == Some(false);
+            let (says, more) = match setting {
+                _ if idle => (IDLE, ""),
+                // Whoever presses Enter at once has to know where that ends.
+                Setting::ApprovePermissions if on_now => (setting.says(), ""),
+                Setting::ApprovePermissions => (setting.says(), WAITS),
+                Setting::SwitchLogins => {
+                    let others = on(Setting::OtherClients) != Some(false);
+                    let says = match others {
+                        // Settings has a switch of its own for other clients, below this one.
+                        _ if which.contains(&Setting::OtherClients) => {
+                            "The conversation goes along."
+                        }
+                        true => "The conversation can go to any client.",
+                        false => "The conversation stays in its client.",
+                    };
+                    let more = if others {
+                        "The same client's logins come first."
+                    } else {
+                        "Only the login changes."
+                    };
+                    (says, more)
+                }
+                Setting::SummarizeSessions => {
+                    (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
+                }
+                setting => halves(setting.says()),
+            };
+            // The first run asks for a yes to the sentence, so nothing takes its place there.
+            // A reply can beat the feed. The old readers no longer describe the switch then.
+            let note = row.note.as_deref().filter(|_| {
+                settings.confirmed
+                    && (setting != Setting::SummarizeSessions
+                        || row.on && !chosen.to.contains_key(&setting))
+            });
+            let told = row.fixed.as_deref().or(note);
+            let approve = setting == Setting::ApprovePermissions;
+            Some(Item {
+                what: What::Switch(setting),
+                on: on_now,
+                fixed: row.fixed.is_some(),
+                says: told.unwrap_or(says).into(),
+                more: if row.fixed.is_some() { FIXED } else { more }.into(),
+                must: told.is_some() || approve || setting == Setting::SummarizeSessions,
+                loud: told.is_none() && approve && on_now,
+                idle,
+            })
+        }));
+        Self { items, about: says }
+    }
+
+    /// The cell where the sentences begin, when they have room beside the names.
+    pub fn beside(&self, width: u16) -> Option<usize> {
+        let heading = self.about.first().map(|_| quality_heading().width());
+        let names = self.items.iter().map(Item::ends).chain(heading).max()?;
+        Some(names + GAP).filter(|at| usize::from(width) >= at + LEAST)
+    }
+
+    /// The list in this much `room`. Beside the names, the sentences take no rows of their own,
+    /// so the list is the same in every pane that is wide enough. Under the names, it uses the
+    /// room there is, and leaves some of them to the last row of the screen when it `may`. A
+    /// pane that is too low even then scrolls.
+    pub fn rows(&self, cx: &Cx, room: usize, may: bool) -> Rows {
+        let beside = self.beside(cx.width);
+        let looks: &[Look] = match beside {
+            _ if cx.narrow() => &[Look::Whole],
+            Some(_) => &[Look::Close],
+            None if may => &[Look::Airy, Look::Close, Look::Short],
+            None => &[Look::Airy, Look::Close],
+        };
+        let mut rows = self.draw(cx, beside, looks[0]);
+        for look in &looks[1..] {
+            if rows.lines.len() > room {
+                rows = self.draw(cx, beside, *look);
+            }
+        }
+        rows
+    }
+
+    fn draw(&self, cx: &Cx, beside: Option<usize>, look: Look) -> Rows {
+        let width = usize::from(cx.width);
+        let is_value = |item: &&Item| matches!(item.what, What::Quality(_));
+        let values = self.items.iter().take_while(is_value).count();
+        // The values are short words, so their models have room beside them in more panes.
+        let models = beside.or_else(|| {
+            let values = &self.items[..values];
+            let at = values.iter().map(Item::ends).max()? + GAP;
+            let fit = values.iter().all(|item| at + item.says.width() <= width);
+            fit.then_some(at)
+        });
+        let airy = matches!(look, Look::Whole | Look::Airy);
+        let mut lines = self.heading(beside, width, look);
+        let mut at = Vec::new();
+        for (n, item) in self.items.iter().enumerate() {
+            let space = match n.cmp(&values) {
+                Less => look == Look::Whole,
+                Equal => n > 0,
+                Greater => airy,
+            };
+            if space {
+                lines.push(Line::blank());
+            }
+            if n == values {
+                let rows = wrap(SWITCHES, width, 0).into_iter();
+                lines.extend(rows.map(|row| Line::new("list", vec![Piece::new(Tone::Text, row)])));
+                if airy {
+                    lines.push(Line::blank());
+                }
+            }
+            at.push(lines.len());
+            lines.extend(item.lines(if n < values { models } else { beside }, width, look));
+        }
+        Rows {
+            lines,
+            at,
+            short: look == Look::Short,
+        }
+    }
+
+    /// The name of the quality, and what stands beside it or under it.
+    fn heading(&self, beside: Option<usize>, width: usize, look: Look) -> Vec<Line> {
+        let Some(says) = self.about.first() else {
+            return Vec::new();
+        };
+        let words = |tone| move |row: String| vec![Piece::new(tone, row)];
+        let room = width.saturating_sub(beside.unwrap_or(0)).min(MOST);
+        let rows = self.about.iter().map(|says| wrap(says, room, 0).len());
+        let says = sentence(says, room).into_iter();
+        let mut says: Vec<_> = says.map(words(Tone::Dim)).collect();
+        says.resize(rows.max().unwrap_or(0), Vec::new());
+        // The last row of the screen says as much about each value.
+        let fixed = self.items.first().is_some_and(|item| item.fixed);
+        if look == Look::Short && self.about.len() == 1 && !fixed {
+            says.clear();
+        }
+        let name = wrap(&quality_heading(), width, 0).into_iter();
+        let name = name.map(words(Tone::Text)).collect();
+        rows_of("list", (0, name), says, beside, 0)
+    }
+}
+
+impl Item {
+    /// What the last row of the screen says while it has the highlight: what the list leaves out,
+    /// or else its name, and what Enter does. It never leaves an end empty, because the screen
+    /// would then look for words in the item, where a dim one has its mark first, and would say
+    /// that Enter opens it.
+    pub fn foot(&self, short: bool, cx: &Cx) -> Foot {
+        let says = if short && !self.must {
+            &self.says
+        } else {
+            &self.more
+        };
+        // A phone has no room for a sentence beside the key. What can't change has no key.
+        let fits = self.fixed || !cx.narrow();
+        let says = Some(says).filter(|says| !says.is_empty() && fits);
+        let does = match self.what {
+            _ if self.fixed => None,
+            What::Quality(_) if self.on => None,
+            What::Quality(_) => Some(("choose", "choose")),
+            What::Switch(_) if self.on => Some(("turn off", "off")),
+            What::Switch(_) => Some(("turn on", "on")),
+        };
+        Foot {
+            left: vec![says.map_or_else(
+                || Token::title(Tone::Dim, self.what.label(), 8),
+                |says| Token::new(Tone::Dim, says),
+            )],
+            right: does.map_or_else(
+                || vec![Token::none()],
+                |(words, short)| enter(words, short, cx),
+            ),
+        }
+    }
+
+    const fn indent(&self) -> usize {
+        match self.what {
+            What::Switch(Setting::OtherClients) => 2,
+            _ => 0,
+        }
+    }
+
+    /// Its mark and its name. The narrowest phone has no room for the longest in one row.
+    fn name(&self, width: usize) -> Vec<Vec<Piece>> {
+        // A tick means that something is chosen, as in the queue. The box says that it can
+        // change, also without color. Green is on, and amber isn't the default.
+        let (mark, tone) = match (self.what, self.on) {
+            (What::Quality(Quality::Best), true) => ("(•)", Tone::Good),
+            (What::Quality(_), true) => ("(•)", Tone::Changed),
+            (What::Quality(_), false) => ("( )", Tone::Dim),
+            (What::Switch(_), true) => ("[✓]", Tone::Good),
+            (What::Switch(_), false) => ("[ ]", Tone::Changed),
+        };
+        let quiet = self.fixed || self.idle;
+        let (tone, words) = if quiet {
+            (Tone::Dim, Tone::Dim)
+        } else {
+            (tone, Tone::Text)
+        };
+        let rows = wrap(&format!("{mark} {}", self.what.label()), width, MARK);
+        rows.into_iter()
+            .map(|row| match row.strip_prefix(mark) {
+                Some(name) => vec![Piece::new(tone, mark), Piece::new(words, name)],
+                None => vec![Piece::new(words, row)],
+            })
+            .collect()
+    }
+
+    /// The cell after its name, when that has one row.
+    fn ends(&self) -> usize {
+        self.indent() + cells(&self.name(usize::MAX).concat())
+    }
+
+    /// What it says in this look, in rows of this many cells.
+    fn says(&self, room: usize, look: Look) -> Vec<Vec<Piece>> {
+        let more = !self.fixed && self.what == What::Switch(Setting::SummarizeSessions);
+        let says = match look {
+            Look::Short if !self.must => String::new(),
+            Look::Whole if more => format!("{} {}", self.says, self.more),
+            _ => self.says.clone(),
+        };
+        let says = says.trim();
+        if says.is_empty() {
+            return Vec::new();
+        }
+        let mut loud = self.loud;
+        let rows = sentence(says, room).into_iter();
+        rows.map(|row| {
+            let end = row.find('.').map(|at| at + 1);
+            let at = if loud { end.unwrap_or(row.len()) } else { 0 };
+            loud &= end.is_none();
+            let (first, rest) = row.split_at(at);
+            let words = [(Tone::Text, first), (Tone::Dim, rest)].into_iter();
+            let words = words.filter(|(_, words)| !words.is_empty());
+            words.map(|(tone, words)| Piece::new(tone, words)).collect()
+        })
+        .collect()
+    }
+
+    /// The sentence begins at the cell `beside` of the row with the name, or else under the name.
+    /// A tap on any of the rows is a tap on the item.
+    fn lines(&self, beside: Option<usize>, width: usize, look: Look) -> Vec<Line> {
+        let under = self.indent() + MARK;
+        let room = width.saturating_sub(beside.unwrap_or(under)).min(MOST);
+        let name = self.name(width.saturating_sub(self.indent()));
+        let key = self.what.name();
+        let says = self.says(room, look);
+        let mut lines = rows_of(key, (self.indent(), name), says, beside, under);
+        for line in &mut lines {
+            line.tap = Some(Tap(key.into()));
+            // Turning summaries on is a yes to their readers and price.
+            line.asks = !self.on && self.what == What::Switch(Setting::SummarizeSessions);
+        }
+        lines
+    }
+}
+
+fn cells(pieces: &[Piece]) -> usize {
+    pieces.iter().map(Piece::width).sum()
+}
+
+/// A name with its indent, and its sentence: from the cell `beside` of the same row on, or from
+/// the cell `under` of the next one.
+fn rows_of(
+    key: &str,
+    (indent, mut name): (usize, Vec<Vec<Piece>>),
+    says: Vec<Vec<Piece>>,
+    beside: Option<usize>,
+    under: usize,
+) -> Vec<Line> {
+    let mut says = says.into_iter();
+    if let (Some(at), Some(row)) = (beside, name.first_mut())
+        && let Some(first) = says.next()
+    {
+        let space = at.saturating_sub(indent + cells(row));
+        row.push(Piece::new(Tone::Dim, " ".repeat(space)));
+        row.extend(first);
+    }
+    let name = name.into_iter().map(|row| (indent, row));
+    let says = says.map(|row| (beside.unwrap_or(under), row));
+    name.chain(says)
+        .map(|(indent, left)| Line {
+            indent: u16::try_from(indent).unwrap_or(u16::MAX),
+            ..Line::new(key, left)
+        })
+        .collect()
+}
+
+/// The text in as few rows as it needs. A single word in the last row looks left over, so the
+/// rows above it get shorter, as long as that takes no row more.
+fn sentence(text: &str, room: usize) -> Vec<String> {
+    let rows = wrap(text, room, 0);
+    let count = rows.len();
+    (1..=room)
+        .rev()
+        .map(|room| wrap(text, room, 0))
+        .take_while(|rows| rows.len() == count)
+        .find(|rows| count == 1 || rows[count - 1].contains(' '))
+        .unwrap_or(rows)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

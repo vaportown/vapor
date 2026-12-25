@@ -110,6 +110,10 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ "$url" = 'https://vapor.town/api/update/check?product=vapor&version=0.7.7&channel=stable&os=linux&arch=x86_64&install=script' ]; then
+    printf '%s\n' '{"blocked":[]}' > "$out"
+    exit 0
+fi
 name="${url##*/}"
 echo "$name" >> "$TEST_CURL_LOG"
 if [ "$name" = "$TEST_FAIL" ]; then
@@ -213,7 +217,6 @@ FAILURES = [
 
 with tempfile.TemporaryDirectory(prefix="vapor-release-choice-") as temp:
     base = Path(temp).resolve()
-    # spec[verify onboarding.commands.never-delayed]
     root = base / "new host"
     root.mkdir()
     release(root / "release", [STATIC], cli=b"""#!/bin/sh
@@ -233,7 +236,6 @@ exit 42
     for args, terminal in ((["--open"], False), (["--opne"], True), (["--open", "extra"], True)):
         done, fetched = run(root, root / "release", args=args, terminal=terminal)
         assert done.returncode != 0 and not fetched and not (root / "bin").exists(), (args, done)
-    # spec[ref onboarding.first-run.cli]
     launches = root / "launches"
     for attempt in (1, 2):
         done, _ = run(root, root / "release", args=["--open"], terminal=True)

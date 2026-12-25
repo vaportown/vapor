@@ -1,7 +1,5 @@
 -- Definitions: content-addressed documents, the append-only history of each owner's
--- versions, and each owner's newest version. Host-local: nothing here feeds the
--- replication outbox. The columns are the kernel's, so its store adopts these rows.
--- Additive only: an older daemon that opens this file ignores these tables.
+-- versions, and each owner's newest version.
 CREATE TABLE IF NOT EXISTS definitions (
     -- sha256: and 64 lowercase hex digits over `body`.
     hash TEXT PRIMARY KEY,

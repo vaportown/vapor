@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The local model path from Vapor's OpenCode integration. Never start an
-//! agent, inspect its project, send tools, or use OpenRouter for a summary.
+//! agent, inspect its project, or send tools. Paid inference has its own grant.
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, header};
@@ -82,7 +82,6 @@ async fn exchange(
     }
 }
 
-// spec[impl helper.small-tier+2]
 async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
     // The settlement identity also contains the "ollama:" prefix.
     if item.id.len() > 128 {
@@ -241,7 +240,6 @@ fn completion(
             cache_creation_input_tokens: 0,
             cache_creation: None,
         }),
-        api_ms: None,
         digest,
         turn_only,
     })
@@ -276,7 +274,6 @@ pub(crate) async fn prepare<'a>(
     prepare_at(PORT, model, max_microfuel, input).await
 }
 
-// spec[impl helper.no-tools+3] spec[impl summary.final.harness-model+2]
 async fn prepare_at<'a>(
     port: u16,
     model: &'a LocalModel,

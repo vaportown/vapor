@@ -6,19 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::Notify;
 use vapor_store::VaporStore;
 
+use crate::home::needs::lost::{BEGAN, RETRY};
+use crate::home::sessions::state_of;
+use vapor_proto::home::SessionState;
 use vapor_proto::{
-    AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
-    NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
-    TaskRecord, TaskState,
+    AccountId, AdoptSessionRequest, AttachTaskRequest, AttentionKind, HostId, LOST_FACET,
+    ModelTier, NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId,
+    TaskOrigin, TaskRecord, TaskState,
 };
-
-/// The facet a session record a trigger started carries: the trigger, the firing,
-/// the action's index, and the event the session's own events name as their cause.
-pub const TRIGGER_FACET: &str = "vapor.trigger";
 
 /// Tracks dispatched Rex tasks and updates their lifecycle from `PoolEvent`s.
 #[derive(Debug, Default)]
@@ -29,9 +26,127 @@ pub struct TaskStore {
     /// Archive has accepted these sessions for confirmed closure. A new question
     /// must be admitted before that decision, or get an explicit conflict.
     pub(crate) archiving_sessions: BTreeSet<String>,
-    /// The running sessions a trigger started, by record id.
-    started: BTreeSet<String>,
-    freed: Option<Arc<Notify>>,
+}
+
+/// Opening the pane again does not mean that the person has seen it.
+const CUT_OFF: &str = "vapor.cut_off";
+const EXIT_CODE: &str = "vapor.exit_code";
+const STATE_SINCE: &str = "vapor.state_since_secs";
+
+/// The two times agree at a state change and on records from earlier releases.
+pub(crate) fn state_since(task: &TaskRecord) -> u64 {
+    task.facets
+        .get(STATE_SINCE)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(task.updated_at_secs)
+}
+
+/// A fresh lease must advance the record's time for automatic summaries. Save
+/// the start of the state the first time an update would overwrite it.
+fn record_update(task: &mut TaskRecord, before: SessionState, at: u64) {
+    if before == SessionState::Closed || before != state_of(task) {
+        task.facets.remove(STATE_SINCE);
+    } else if at != task.updated_at_secs {
+        task.facets
+            .entry(STATE_SINCE.into())
+            .or_insert_with(|| task.updated_at_secs.into());
+    }
+    task.updated_at_secs = at;
+}
+
+/// Older records kept the exit code only in the headline.
+pub(crate) fn exit_code(task: &TaskRecord) -> Option<i32> {
+    match task.facets.get(EXIT_CODE) {
+        Some(code) => code.as_i64()?.try_into().ok(),
+        None => task
+            .headline
+            .strip_prefix("Exited with status ")?
+            .parse()
+            .ok(),
+    }
+}
+
+/// A session that a person started has no request to put back in the prompt. Without its
+/// conversation there is nothing to reopen, so its row goes when it ends.
+pub(crate) fn leaves_nothing(task: &TaskRecord) -> bool {
+    task.origin == TaskOrigin::Terminal && !task.facets.contains_key(NATIVE_SESSION_FACET)
+}
+
+pub(crate) fn cut_off(task: &TaskRecord) -> bool {
+    task.facets.contains_key(CUT_OFF)
+        || task.rex_block.is_some()
+            && task
+                .facets
+                .get(LOST_FACET)
+                .is_some_and(|lost| lost["working"] == true || lost["waiting"] == true)
+}
+
+/// Keep this separate from the loss record. Recovery can act on "working", but
+/// neither an open request nor a mark on the list authorizes another turn.
+pub(crate) fn back_in_rex(task: &mut TaskRecord) {
+    if task.state == TaskState::Launching || state_of(task) == SessionState::Closed {
+        task.facets.remove(STATE_SINCE);
+    }
+    task.facets.remove(EXIT_CODE);
+    if task.facets.contains_key(LOST_FACET) && cut_off(task) {
+        task.facets.insert(CUT_OFF.into(), true.into());
+    }
+    task.facets.remove(LOST_FACET);
+}
+
+pub(crate) fn seen(task: &mut TaskRecord, block: &str) {
+    if task.rex_block.as_deref() == Some(block) && !task.facets.contains_key(LOST_FACET) {
+        task.facets.remove(CUT_OFF);
+    }
+}
+
+/// A wrapper repeats its registration after a daemon restart. Compare the
+/// stored values so an omitted pane or a refreshed tier won't reset the age.
+fn registration(task: &TaskRecord) -> impl PartialEq + use<> {
+    (
+        task.session_id.clone(),
+        task.pid,
+        task.rex_block.clone(),
+        task.account_id.clone(),
+        task.provider,
+        task.facets.get(NATIVE_SESSION_FACET).cloned(),
+    )
+}
+
+/// Either the registration or the handoff can arrive first. Clear the
+/// previous login's question and tier only once.
+fn continued_on(task: &mut TaskRecord, account: &AccountId) {
+    if task.account_id.as_ref() == Some(account) {
+        return;
+    }
+    task.account_id = Some(account.clone());
+    task.tier = None;
+    if !matches!(task.state, TaskState::Exited | TaskState::Failed) {
+        task.state = TaskState::Working;
+        task.attention = None;
+        task.headline = format!("Continued on {}", account.0);
+    }
+}
+
+/// The conversations that a mission's session had before its present one, each as
+/// [`NATIVE_SESSION_FACET`] named it. What they used counts for the mission, also when it moved
+/// on before anybody looked at them.
+pub(crate) const EARLIER: &str = "vapor.earlier_sessions";
+const MOST_EARLIER: usize = 16;
+
+fn keep_earlier(task: &mut TaskRecord, new: Option<&serde_json::Value>) {
+    let old = task.facets.get(NATIVE_SESSION_FACET);
+    let old = old.filter(|old| new != Some(*old)).cloned();
+    let Some(old) = old.filter(|_| vapor_proto::missions::mission_of(task).is_some()) else {
+        return;
+    };
+    let earlier = task.facets.entry(EARLIER.to_owned());
+    let earlier = earlier.or_insert_with(|| serde_json::json!([]));
+    if let Some(earlier) = earlier.as_array_mut() {
+        earlier.retain(|one| *one != old);
+        earlier.push(old);
+        earlier.drain(..earlier.len().saturating_sub(MOST_EARLIER));
+    }
 }
 
 /// Records which native conversation `task` runs now, or forgets it when the wrapper
@@ -42,14 +157,13 @@ pub(crate) fn note_conversation(
     account: &AccountId,
     id: Option<&str>,
 ) {
-    // A wrapper that registers is running: whatever was lost has come back.
-    task.facets.remove(LOST_FACET);
-    match id {
-        Some(id) => {
-            task.facets.insert(
-                NATIVE_SESSION_FACET.to_owned(),
-                serde_json::json!({"provider": provider, "id": id, "account_id": account}),
-            );
+    back_in_rex(task);
+    let named = |id| serde_json::json!({"provider": provider, "id": id, "account_id": account});
+    let new = id.map(named);
+    keep_earlier(task, new.as_ref());
+    match id.zip(new) {
+        Some((id, new)) => {
+            task.facets.insert(NATIVE_SESSION_FACET.to_owned(), new);
             // A session opened to resume a conversation resumes the copy the client made
             // of it from here on, so the record names the copy and the harness it is on.
             if provider == ProviderKind::Claude
@@ -66,41 +180,6 @@ pub(crate) fn note_conversation(
         None => {
             task.facets.remove(NATIVE_SESSION_FACET);
         }
-    }
-}
-
-/// What a lost session says it is: how to resume it, when it can be.
-fn lost_headline(task: &TaskRecord) -> String {
-    if task.resumable_conversation().is_some() {
-        format!(
-            "Interrupted: resume with `vapor sessions resume {}`",
-            task.id
-        )
-    } else {
-        "Session ended unexpectedly".to_string()
-    }
-}
-
-/// Whether `task` is a session a trigger started that has not ended.
-fn started_running(task: &TaskRecord) -> bool {
-    task.facets.contains_key(TRIGGER_FACET)
-        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-}
-
-/// Records whether `id`, now `task`, is a running session a trigger started, and
-/// wakes `freed` when it was one and has stopped running.
-fn note(
-    started: &mut BTreeSet<String>,
-    freed: Option<&Notify>,
-    id: &str,
-    task: Option<&TaskRecord>,
-) {
-    if task.is_some_and(started_running) {
-        started.insert(id.to_owned());
-    } else if started.remove(id)
-        && let Some(freed) = freed
-    {
-        freed.notify_one();
     }
 }
 
@@ -125,18 +204,11 @@ impl TaskStore {
             .into_iter()
             .map(|t| (t.id.clone(), t))
             .collect();
-        let started = tasks
-            .values()
-            .filter(|t| started_running(t))
-            .map(|t| t.id.clone())
-            .collect();
         Ok(Self {
             tasks,
             dirty: BTreeSet::new(),
             controlling_panes: BTreeSet::new(),
             archiving_sessions: BTreeSet::new(),
-            started,
-            freed: None,
         })
     }
 
@@ -149,25 +221,6 @@ impl TaskStore {
                 self.tasks.remove(key);
             }
         }
-        self.track(key);
-    }
-
-    /// Wakes `freed` each time a session a trigger started leaves the running
-    /// states (it ends, fails, or leaves the table), so a firing waiting for it
-    /// is admitted without waiting for anything else to happen.
-    pub fn set_wake(&mut self, freed: Arc<Notify>) {
-        self.freed = Some(freed);
-    }
-
-    /// Notes whether record `id` is, as the table holds it now, a running session
-    /// a trigger started.
-    fn track(&mut self, id: &str) {
-        note(
-            &mut self.started,
-            self.freed.as_deref(),
-            id,
-            self.tasks.get(id),
-        );
     }
 
     /// Writes only pending mutations. Unrelated rows inserted by other clients are preserved.
@@ -227,49 +280,6 @@ impl TaskStore {
             .map(|t| t.id.clone())
     }
 
-    /// The sessions on `host` a trigger started that still run (neither exited nor
-    /// failed), as the firing that started each, by trigger. Read from the
-    /// `vapor.trigger` facet each such record carries from its first write.
-    pub fn started_by_triggers(
-        &self,
-        host: &HostId,
-    ) -> std::collections::HashMap<String, Vec<String>> {
-        let mut out: std::collections::HashMap<String, Vec<String>> = Default::default();
-        for task in self.tasks.values() {
-            if task.host_id.as_ref() != Some(host)
-                || matches!(task.state, TaskState::Exited | TaskState::Failed)
-            {
-                continue;
-            }
-            let Some(facet) = task.facets.get(TRIGGER_FACET) else {
-                continue;
-            };
-            if let (Some(trigger), Some(firing)) =
-                (facet["trigger"].as_str(), facet["firing"].as_str())
-            {
-                out.entry(trigger.to_owned())
-                    .or_default()
-                    .push(firing.to_owned());
-            }
-        }
-        out
-    }
-
-    /// The sessions on `host` a trigger started whose records are launching,
-    /// with no session attached.
-    pub fn started_launching(&self, host: &HostId) -> Vec<TaskRecord> {
-        self.started
-            .iter()
-            .filter_map(|id| self.tasks.get(id))
-            .filter(|t| {
-                t.host_id.as_ref() == Some(host)
-                    && t.state == TaskState::Launching
-                    && t.session_id.is_none()
-            })
-            .cloned()
-            .collect()
-    }
-
     /// Looks up a task by ID.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
         self.by_id(id).cloned()
@@ -277,18 +287,6 @@ impl TaskStore {
 
     pub(crate) fn by_id(&self, id: &str) -> Option<&TaskRecord> {
         self.tasks.get(id)
-    }
-
-    /// The record ID is also the Rex request key. Skip every occupied ID,
-    /// including ended sessions. The database verifies the choice at insertion.
-    pub(crate) fn available_id(&self, prefix: &str, mut suffix: u64) -> String {
-        loop {
-            let id = format!("{prefix}-{suffix}");
-            if !self.tasks.contains_key(&id) {
-                return id;
-            }
-            suffix = suffix.wrapping_add(1);
-        }
     }
 
     /// Matches the local wrapper and pane that a control request observed. A
@@ -352,7 +350,6 @@ impl TaskStore {
         self.dirty.insert(task.id.clone());
         let id = task.id.clone();
         self.tasks.insert(id.clone(), task);
-        self.track(&id);
     }
 
     /// Attaches a live PTY process/session/account to an existing task. The wrapper's
@@ -366,7 +363,14 @@ impl TaskStore {
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let provider = self.tasks.get(id)?.provider;
-        self.attach_registered(id, req, host, tier.map(|tier| (provider, tier)), now_secs)
+        self.attach_registered(
+            id,
+            req,
+            host,
+            tier.map(|tier| (provider, Some(tier))),
+            now_secs,
+            None,
+        )
     }
 
     pub(crate) fn attach_registered(
@@ -374,9 +378,11 @@ impl TaskStore {
         id: &str,
         req: &AttachTaskRequest,
         host: Option<&HostId>,
-        route: Option<(ProviderKind, ModelTier)>,
+        route: Option<(ProviderKind, Option<ModelTier>)>,
         now_secs: u64,
+        launch: Option<&vapor_proto::dispatch::Launched>,
     ) -> Option<TaskRecord> {
+        use vapor_proto::dispatch::Launched;
         let task = self.tasks.get_mut(id)?;
         // A native resume registers before starting Claude. The first wrapper
         // owns the intent, and a retired intent must refuse a delayed wrapper.
@@ -390,25 +396,40 @@ impl TaskStore {
             return None;
         }
 
-        // The same session registering again (after an account switch) changes whose
-        // process and account it is, not what the task was last doing.
+        // Repeating a registration for the current login preserves newer activity.
+        let before = state_of(task);
+        let previous = registration(task);
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
+        let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
+        if registering_again {
+            continued_on(task, &req.account_id);
+        } else {
+            task.account_id = Some(req.account_id.clone());
+        }
+        if let Some(ran) = launch {
+            task.facets
+                .insert(Launched::FACET.into(), serde_json::json!(ran));
+        } else if !same_login {
+            task.facets.remove(Launched::FACET);
+        }
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
-        task.account_id = Some(req.account_id.clone());
-        // Registration can reach us even when the handoff receipt did not.
-        // The matching lease identifies the client that owns the native ID.
+        // Only registration proves the wrapper started in the new pane.
+        task.facets.remove(RETRY);
         if let Some((provider, tier)) = route {
             task.provider = provider;
-            task.tier = Some(tier);
+            task.tier = tier.or(task.tier);
         }
-        let provider = task.provider;
-        note_conversation(
-            task,
-            provider,
-            &req.account_id,
-            req.native_session_id.as_deref(),
-        );
+        // A resume may already have registered its conversation before the child ran.
+        if launch.is_none() || !same_login || req.native_session_id.is_some() {
+            let provider = task.provider;
+            note_conversation(
+                task,
+                provider,
+                &req.account_id,
+                req.native_session_id.as_deref(),
+            );
+        }
         if let Some(block) = req
             .rex_block
             .as_deref()
@@ -422,15 +443,38 @@ impl TaskStore {
             task.attention = None;
             task.headline = format!("Running on {}", req.account_id.0);
         }
-        task.updated_at_secs = now_secs;
+        if registration(task) != previous {
+            record_update(task, before, now_secs);
+        }
         self.dirty.insert(task.id.clone());
-        note(
-            &mut self.started,
-            self.freed.as_deref(),
-            &task.id,
-            Some(&*task),
-        );
         Some(task.clone())
+    }
+
+    /// Update the same record under the registration lock. A claim before the first
+    /// spawn, or a wrapper that predates this field, leaves the last settings intact.
+    pub(crate) fn keep_options(
+        &mut self,
+        mut task: TaskRecord,
+        choices: vapor_providers::session_options::Choices,
+    ) -> TaskRecord {
+        use vapor_proto::dispatch::Started;
+        use vapor_providers::session_options::{FACET, LEFT_OUT};
+        let left_out = Some(choices.left_out).filter(|names| !names.is_empty());
+        let said = [
+            (LEFT_OUT, left_out.map(Into::into)),
+            (
+                Started::FACET,
+                choices.choice.map(|choice| choice.kept_up()),
+            ),
+            (FACET, choices.options.map(|all| serde_json::json!(all))),
+        ];
+        for (facet, value) in said {
+            if let Some(value) = value {
+                task.facets.insert(facet.into(), value);
+            }
+        }
+        self.upsert(task.clone());
+        task
     }
 
     /// Adoption keeps the automatic topic of the same wrapper.
@@ -475,9 +519,11 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            let before = state_of(task);
+            let previous = registration(task);
             task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
-            task.account_id = Some(req.account_id.clone());
+            continued_on(task, &req.account_id);
             task.provider = req.provider;
             note_conversation(
                 task,
@@ -491,14 +537,10 @@ impl TaskStore {
             if let Some(block) = clean(&req.rex_block) {
                 task.rex_block = Some(block);
             }
-            task.updated_at_secs = now_secs;
+            if registration(task) != previous {
+                record_update(task, before, now_secs);
+            }
             self.dirty.insert(task.id.clone());
-            note(
-                &mut self.started,
-                self.freed.as_deref(),
-                &task.id,
-                Some(&*task),
-            );
             return task.clone();
         }
 
@@ -537,11 +579,8 @@ impl TaskStore {
         task
     }
 
-    /// Settles the task of a session whose wrapper vanished without reporting an exit
-    /// (its lease expired, or the machine went down). It is marked failed so it does not
-    /// show as working forever, and says how to resume it when it can be. A terminal
-    /// session is forgotten unless it ran in Rex and can be resumed. Returns the affected
-    /// task.
+    /// Marks a session failed when its wrapper vanished without reporting an exit.
+    /// One that [`leaves_nothing`] is forgotten.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
         self.lost_with_recovery(session_id, now_secs, None)
     }
@@ -562,37 +601,43 @@ impl TaskStore {
             .map(|t| t.id.clone())?;
         let task = self.tasks.get_mut(&id)?;
         let working = task.state == TaskState::Working && task.attention.is_none();
+        let waiting = task.state == TaskState::Waiting || task.attention.is_some();
+        let limited = task
+            .attention
+            .as_ref()
+            .is_some_and(|attention| attention.kind == AttentionKind::Limit);
         if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
             note_conversation(task, task.provider, &account, Some(id));
+            // Its pane went away because its program had ended. The person closed nothing.
+            task.facets.remove(crate::home::actions::ENDED);
         }
         task.state = TaskState::Failed;
+        task.facets.remove(STATE_SINCE);
         task.attention = None;
-        task.facets.insert(
-            LOST_FACET.to_owned(),
-            serde_json::json!({
-                "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
-            }),
-        );
-        task.headline = lost_headline(task);
+        let mut lost = serde_json::json!({
+            "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
+        });
+        if waiting {
+            lost["waiting"] = true.into();
+        }
+        // It has a turn to finish. The recovery goes on with it.
+        if limited {
+            lost["limit"] = true.into();
+        }
+        // The recovery decides about the others, and compares their whole record.
+        if saved.is_none() {
+            lost[BEGAN] = session_id.began().into();
+        }
+        task.facets.insert(LOST_FACET.to_owned(), lost);
+        task.headline = if task.resumable_conversation().is_some() {
+            "Cut off".into()
+        } else {
+            "Session ended unexpectedly".into()
+        };
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
-        note(
-            &mut self.started,
-            self.freed.as_deref(),
-            &task.id,
-            Some(&*task),
-        );
         let task = task.clone();
-        // A terminal session outside Rex also ends this way when its tab is closed, so
-        // only one Rex hosted (whose closed pane says so instead) is kept to be resumed.
-        let hosted = task
-            .rex_block
-            .as_deref()
-            .is_some_and(|b| !b.trim().is_empty());
-        // Rex recovery also records Codex and Antigravity conversations.
-        // Only Claude accepts the separate manual resume command.
-        let known = saved.is_some() || task.resumable_conversation().is_some();
-        if task.origin == TaskOrigin::Terminal && !(hosted && known) {
+        if leaves_nothing(&task) {
             self.tasks.remove(&id);
         }
         Some(task)
@@ -607,16 +652,11 @@ impl TaskStore {
             return None;
         }
         task.state = TaskState::Exited;
+        task.facets.remove(STATE_SINCE);
         task.attention = None;
         task.headline = headline.to_string();
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
-        note(
-            &mut self.started,
-            self.freed.as_deref(),
-            &task.id,
-            Some(&*task),
-        );
         Some(task.clone())
     }
 
@@ -625,9 +665,34 @@ impl TaskStore {
         let removed = self.tasks.remove(id).is_some();
         if removed {
             self.dirty.insert(id.to_owned());
-            self.track(id);
         }
         removed
+    }
+
+    /// Apply the wrapper's exit, whether reported live or found after a daemon outage.
+    pub(crate) fn session_ended(
+        &mut self,
+        id: &str,
+        exit_code: i32,
+        now_secs: u64,
+    ) -> Option<TaskRecord> {
+        let task = self.tasks.get_mut(id)?;
+        // Closing the pane can cause the hangup. Keep the person's action in that case.
+        if is_closed(task) {
+            return None;
+        }
+        task.state = if exit_code == 0 {
+            TaskState::Exited
+        } else {
+            TaskState::Failed
+        };
+        task.attention = None;
+        task.facets.remove(STATE_SINCE);
+        task.facets.insert(EXIT_CODE.into(), exit_code.into());
+        task.headline = vapor_proto::dispatch::exit_message(exit_code).into();
+        task.updated_at_secs = now_secs;
+        self.dirty.insert(task.id.clone());
+        Some(task.clone())
     }
 
     /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`,
@@ -640,7 +705,6 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&lease.session_id))?;
-                // spec[impl session.switch.same-session]
                 // A replacement reserves capacity before it can accept the
                 // handoff. If admission fails the original client keeps running.
                 if task.account_id.as_ref().is_some_and(|active| {
@@ -648,17 +712,12 @@ impl TaskStore {
                 }) {
                     return None;
                 }
+                let before = state_of(task);
                 task.account_id = Some(lease.account_id.clone());
                 task.provider = lease.provider;
                 task.tier = Some(lease.tier);
-                task.updated_at_secs = lease.acquired_at_secs.max(now_secs);
+                record_update(task, before, lease.acquired_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
-                note(
-                    &mut self.started,
-                    self.freed.as_deref(),
-                    &task.id,
-                    Some(&*task),
-                );
                 Some(task.clone())
             }
             PoolEvent::SessionStarted {
@@ -672,19 +731,15 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                let before = state_of(task);
                 task.account_id = Some(account_id.clone());
                 task.provider = *provider;
+                task.facets.remove(EXIT_CODE);
                 task.state = TaskState::Working;
                 task.attention = None;
                 task.headline = format!("Running on {}", account_id.0);
-                task.updated_at_secs = (*started_at_secs).max(now_secs);
+                record_update(task, before, (*started_at_secs).max(now_secs));
                 self.dirty.insert(task.id.clone());
-                note(
-                    &mut self.started,
-                    self.freed.as_deref(),
-                    &task.id,
-                    Some(&*task),
-                );
                 Some(task.clone())
             }
             PoolEvent::LimitHit {
@@ -699,15 +754,10 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                let before = state_of(task);
                 task.headline = format!("Switching harness: {reason}");
-                task.updated_at_secs = now_secs;
+                record_update(task, before, now_secs);
                 self.dirty.insert(task.id.clone());
-                note(
-                    &mut self.started,
-                    self.freed.as_deref(),
-                    &task.id,
-                    Some(&*task),
-                );
                 Some(task.clone())
             }
             PoolEvent::SessionStatus {
@@ -741,20 +791,24 @@ impl TaskStore {
                         _ => task.headline.clone(),
                     },
                 };
-                if task.state == state && task.attention == attention && task.headline == headline {
+                // Registration and SessionStarted also set Working. Only a report
+                // from the client means the session has actually worked again.
+                let resumed = state == TaskState::Working
+                    && detail.as_deref() != Some(vapor_proto::AWAITING_CLIENT)
+                    && task.facets.remove(CUT_OFF).is_some();
+                if !resumed
+                    && task.state == state
+                    && task.attention == attention
+                    && task.headline == headline
+                {
                     return None;
                 }
+                let before = state_of(task);
                 task.state = state;
                 task.attention = attention;
                 task.headline = headline;
-                task.updated_at_secs = now_secs;
+                record_update(task, before, now_secs);
                 self.dirty.insert(task.id.clone());
-                note(
-                    &mut self.started,
-                    self.freed.as_deref(),
-                    &task.id,
-                    Some(&*task),
-                );
                 Some(task.clone())
             }
             PoolEvent::HandoffCommitted(receipt) => {
@@ -762,30 +816,11 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
-                // The receipt names the new harness. Registration supplies
-                // its tier, which can differ from the original client's.
-                if task.account_id.as_ref() != Some(&receipt.to_account) {
-                    task.tier = None;
-                }
-                task.account_id = Some(receipt.to_account.clone());
+                let before = state_of(task);
+                continued_on(task, &receipt.to_account);
                 task.provider = receipt.to_provider;
-                task.state = TaskState::Working;
-                task.attention = None;
-                // Wrappers before 0.4 registered the client's pid, which an account switch
-                // replaces, and never registered again; such a pid may also have been
-                // loaded from disk after an upgrade. Forget it so the liveness sweep
-                // cannot take the old client's death for the session's. Current wrappers
-                // register their own pid again right after sending this event.
-                task.pid = None;
-                task.headline = format!("Continued on {}", receipt.to_account.0);
-                task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
+                record_update(task, before, receipt.committed_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
-                note(
-                    &mut self.started,
-                    self.freed.as_deref(),
-                    &task.id,
-                    Some(&*task),
-                );
                 Some(task.clone())
             }
             PoolEvent::SessionEnded {
@@ -793,32 +828,8 @@ impl TaskStore {
                 exit_code,
                 ..
             } => {
-                let task = self
-                    .tasks
-                    .values_mut()
-                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
-                // Closed (from Vapor or in Rex), then the wrapper reported the hangup that
-                // closing sent it: keep what the person did, not the signal's status. Any
-                // other settled state may still be corrected by the real exit.
-                if is_closed(task) {
-                    return None;
-                }
-                task.state = if *exit_code == 0 {
-                    TaskState::Exited
-                } else {
-                    TaskState::Failed
-                };
-                task.attention = None;
-                task.headline = format!("Exited with status {exit_code}");
-                task.updated_at_secs = now_secs;
-                self.dirty.insert(task.id.clone());
-                note(
-                    &mut self.started,
-                    self.freed.as_deref(),
-                    &task.id,
-                    Some(&*task),
-                );
-                Some(task.clone())
+                let id = self.id_for_session(&session_id.0)?;
+                self.session_ended(&id, *exit_code, now_secs)
             }
             _ => None,
         }
@@ -828,6 +839,8 @@ impl TaskStore {
 /// The lines a closed session shows, from `DaemonState`.
 pub const CLOSED_IN_REX: &str = "Closed in Rex";
 pub const CLOSED_FROM_VAPOR: &str = "Closed from Vapor";
+/// Rex started the program of a session again, and its client isn't there yet.
+pub(crate) const REOPENING: &str = "Reopening in Rex";
 
 /// Whether a person closed this session's pane (in Rex or from Vapor).
 pub fn is_closed(task: &TaskRecord) -> bool {
@@ -922,38 +935,6 @@ mod tests {
     }
 
     #[test]
-    fn restarting_within_a_second_does_not_reuse_a_session_or_rex_key() {
-        // spec[ref writing.send.once-per-request]
-        let db = VaporStore::open_in_memory("restart").unwrap();
-        let now = 1_800_000_000;
-        let old = [
-            ("task-1800000000-1", TaskState::Launching),
-            ("task-1800000000-2", TaskState::Exited),
-            ("task-1800000000-18446744073709551615", TaskState::Failed),
-            ("resume-chat-42-1800000000-1", TaskState::Failed),
-        ];
-        for (id, state) in old {
-            db.upsert_task(&sample_task(id, now, state)).unwrap();
-        }
-        let restarted = TaskStore::from_database(&db).unwrap();
-        for (base, suffix, expected) in [
-            ("task", 1, "task-1800000000-3"),
-            ("task", u64::MAX, "task-1800000000-0"),
-            ("resume-chat-42", 1, "resume-chat-42-1800000000-2"),
-        ] {
-            let fresh = restarted.available_id(&format!("{base}-{now}"), suffix);
-            assert_eq!(fresh, expected);
-            db.upsert_task(&sample_task(&fresh, now, TaskState::Launching))
-                .unwrap();
-        }
-        let reloaded = TaskStore::from_database(&db).unwrap();
-        assert_eq!(reloaded.list().len(), 7);
-        for (id, state) in old {
-            assert_eq!(reloaded.get(id).unwrap().state, state);
-        }
-    }
-
-    #[test]
     fn a_resumed_session_follows_the_copy_its_client_made() {
         let (from, copy) = (
             "0f8e6c1a-1111-4222-8333-444455556666",
@@ -984,55 +965,8 @@ mod tests {
         let mut plain = sample_task("p", 1, TaskState::Launching);
         note_conversation(&mut plain, ProviderKind::Claude, &b, Some(copy));
         assert!(!plain.facets.contains_key(vapor_proto::RESUME_FACET));
-    }
-
-    // The table itself says when a session a trigger started stops running: once
-    // as it ends, fails, or leaves the table, and never for a change that keeps it
-    // running or for a session no trigger started.
-    #[test]
-    fn the_table_wakes_its_waiter_when_a_started_session_stops_running() {
-        use futures_util::FutureExt;
-        let freed = Arc::new(Notify::new());
-        let woke = || freed.notified().now_or_never().is_some();
-        let mut store = TaskStore::new();
-        store.set_wake(Arc::clone(&freed));
-        let started = |id: &str| {
-            let mut task = sample_task(id, 1, TaskState::Launching);
-            task.facets.insert(
-                TRIGGER_FACET.into(),
-                serde_json::json!({"trigger": "t", "firing": id}),
-            );
-            task
-        };
-        store.upsert(started("a"));
-        store.upsert(sample_task("plain", 1, TaskState::Working));
-        assert!(!woke());
-        let mut working = started("a");
-        working.state = TaskState::Working;
-        store.upsert(working);
-        assert!(!woke(), "it runs");
-        store.close("plain", "closed", 2);
-        assert!(!woke(), "no trigger started it");
-        store.close("a", "closed", 2);
-        assert!(woke(), "it ended");
-        assert!(!woke(), "once");
-        store.refresh_synced("b", Some(started("b")));
-        let mut failed = started("b");
-        failed.state = TaskState::Failed;
-        store.refresh_synced("b", Some(failed));
-        assert!(woke(), "it failed");
-        store.upsert(started("c"));
-        assert!(store.remove("c"));
-        assert!(woke(), "it left the table");
-        let loaded = {
-            let db = VaporStore::open_in_memory("wake").unwrap();
-            db.upsert_task(&started("d")).unwrap();
-            TaskStore::from_database(&db).unwrap()
-        };
-        let mut loaded = loaded;
-        loaded.set_wake(Arc::clone(&freed));
-        loaded.close("d", "closed", 2);
-        assert!(woke(), "one it loaded");
+        // Only a mission needs to know what its sessions ran before.
+        assert!(!task.facets.contains_key(EARLIER));
     }
 
     #[test]
@@ -1058,6 +992,7 @@ mod tests {
             .expect("attached");
         assert_eq!(attached.tier, Some(ModelTier::Frontier));
         assert_eq!(attached.state, TaskState::Working);
+        assert_eq!(attached.updated_at_secs, 105);
         assert_eq!(attached.pid, Some(1234));
         assert_eq!(attached.rex_block.as_deref(), Some("blk-9"));
 
@@ -1134,7 +1069,8 @@ mod tests {
                 110,
             )
             .expect("switched");
-        assert_eq!(store.get("task-1").unwrap().pid, None);
+        // The same wrapper starts the next client.
+        assert_eq!(store.get("task-1").unwrap().pid, Some(1234));
 
         let again = store
             .attach(
@@ -1195,6 +1131,72 @@ mod tests {
     }
 
     #[test]
+    fn registration_time_tracks_the_wrapper_pane_login_and_conversation() {
+        let mut store = TaskStore::new();
+        let mut req = adopt_request("sess-1", "claude:a");
+        let mut register = |req: &AdoptSessionRequest, at| {
+            store
+                .adopt(req, Some(this_host()), None, at)
+                .updated_at_secs
+        };
+        assert_eq!(register(&req, 100), 100);
+        req.pid += 1;
+        assert_eq!(register(&req, 101), 101);
+        req.rex_block = Some("blk-8".into());
+        assert_eq!(register(&req, 102), 102);
+        req.account_id = AccountId("claude:b".into());
+        assert_eq!(register(&req, 103), 103);
+        req.native_session_id = Some("conversation".into());
+        assert_eq!(register(&req, 104), 104);
+        // An omitted pane keeps the last known location.
+        req.rex_block = None;
+        assert_eq!(register(&req, 105), 104);
+        assert_eq!(state_since(&store.get("session-sess-1").unwrap()), 100);
+    }
+
+    #[test]
+    fn a_late_handoff_preserves_the_new_clients_question() {
+        let mut store = TaskStore::new();
+        let first = adopt_request("sess-1", "claude:a");
+        let next = adopt_request("sess-1", "claude:b");
+        store.adopt(&first, Some(this_host()), Some(ModelTier::Frontier), 110);
+        let wait = status(
+            SessionActivity::NeedsYou,
+            Some((AttentionKind::Question, "Which file?")),
+            None,
+        );
+        store.apply_pool_event(&wait, 111).unwrap();
+        let moved = store.adopt(&next, Some(this_host()), None, 112);
+        assert_eq!(moved.state, TaskState::Working);
+        assert_eq!(moved.tier, None);
+        assert_eq!(moved.attention, None);
+        let current = store.apply_pool_event(&wait, 113).unwrap();
+        let late = PoolEvent::HandoffCommitted(HandoffReceipt {
+            session_id: next.session_id,
+            swap_epoch: SwapEpoch(1),
+            from_account: first.account_id,
+            to_account: next.account_id,
+            to_provider: next.provider,
+            committed_at_secs: 112,
+            reason: None,
+        });
+        let after = store.apply_pool_event(&late, 114).unwrap();
+        assert_eq!(after.attention, current.attention);
+        assert_eq!(after.state, TaskState::Waiting);
+        assert_eq!(state_since(&after), 113);
+        assert_eq!(after.updated_at_secs, 114);
+
+        // Both are Waiting in the record, but the screen now shows a usage wait.
+        let limit = status(
+            SessionActivity::NeedsYou,
+            Some((AttentionKind::Limit, "No room")),
+            None,
+        );
+        let waiting = store.apply_pool_event(&limit, 115).unwrap();
+        assert_eq!(state_since(&waiting), 115);
+    }
+
+    #[test]
     fn adopting_a_terminal_session_creates_one_task_and_tracks_needs_you() {
         let mut store = TaskStore::new();
         let task = store.adopt(
@@ -1211,9 +1213,8 @@ mod tests {
         assert_eq!(task.origin, TaskOrigin::Terminal);
         assert_eq!(task.state, TaskState::Working);
 
-        // An account switch: the daemon hears of the handoff, which forgets the process,
-        // and then the wrapper registers the same session again. Still one task, on the
-        // new account, with a process the liveness sweep can check.
+        // An account switch: the daemon hears of the handoff, and then the wrapper registers
+        // the same session again. Still one task, on the new account, with its process.
         let switched = store
             .apply_pool_event(
                 &PoolEvent::HandoffCommitted(HandoffReceipt {
@@ -1228,10 +1229,7 @@ mod tests {
                 108,
             )
             .expect("switched");
-        assert_eq!(
-            switched.pid, None,
-            "a wrapper from before 0.4 registered its client's pid, which the switch replaced"
-        );
+        assert_eq!(switched.pid, Some(4321));
         let again = store.adopt(
             &adopt_request("sess-1", "claude:b"),
             Some(this_host()),
@@ -1240,6 +1238,8 @@ mod tests {
         );
         assert_eq!(again.id, task.id);
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(again.tier, Some(ModelTier::Frontier));
+        assert_eq!(again.updated_at_secs, switched.updated_at_secs);
         assert_eq!(again.pid, Some(4321));
         assert_eq!(again.headline, "Continued on claude:b");
         assert_eq!(store.list().len(), 1);
@@ -1301,10 +1301,7 @@ mod tests {
             .session_lost(&SessionId("sess-1".into()), 200)
             .expect("lost");
         assert_eq!(lost.origin, TaskOrigin::Terminal);
-        assert!(
-            store.list().is_empty(),
-            "terminal sessions leave no history"
-        );
+        assert!(store.list().is_empty(), "nobody knows its conversation");
         assert!(
             store
                 .session_lost(&SessionId("sess-1".into()), 201)
@@ -1329,7 +1326,7 @@ mod tests {
     #[test]
     fn lost_session_records_whether_it_was_waiting_before_the_sweep() {
         let mut store = TaskStore::new();
-        let request = adopt_request("lost-working", "current");
+        let request = adopt_request("vapor-4321-10", "current");
         let mut task = store.adopt(&request, Some(this_host()), None, 10);
         for before in [
             TaskState::Working,
@@ -1340,11 +1337,23 @@ mod tests {
             task.state = before;
             store.upsert(task.clone());
             let lost = store.session_lost(&request.session_id, 20).unwrap();
-            assert_eq!(
-                lost.facets[LOST_FACET]["working"],
-                before == TaskState::Working
-            );
+            let words = &lost.facets[LOST_FACET];
+            assert_eq!(words["working"], before == TaskState::Working);
+            assert_eq!(words["at"], 20);
+            assert_eq!(words[BEGAN], 10);
+            assert!(words.get("limit").is_none());
         }
+        // A limit cut its turn off, and the sweep takes the attention away.
+        task.state = TaskState::Waiting;
+        task.attention = Some(vapor_proto::TaskAttention {
+            kind: AttentionKind::Limit,
+            message: "No login has room.".into(),
+            since_secs: 15,
+        });
+        store.upsert(task);
+        let lost = store.session_lost(&request.session_id, 20).unwrap();
+        assert_eq!(lost.facets[LOST_FACET]["limit"], true);
+        assert!(lost.attention.is_none());
     }
 
     #[test]
@@ -1368,18 +1377,19 @@ mod tests {
             assert_eq!(lost.state, TaskState::Failed);
             assert_eq!(lost.resumable_conversation(), None);
             assert_eq!(lost.facets[LOST_FACET]["rex_recovery"], true);
+            assert!(lost.facets[LOST_FACET].get(BEGAN).is_none());
 
-            // Without opt-in the same terminal exit follows its usual lifecycle.
+            // Without opt-in it waits for the person to open it again.
             store.upsert(task.clone());
-            store.session_lost(&request.session_id, 20).unwrap();
-            assert!(store.get(&task.id).is_none());
+            let lost = store.session_lost(&request.session_id, 20);
+            assert_eq!(store.get(&task.id), lost);
         }
     }
 
     #[test]
     fn a_lost_session_whose_conversation_is_known_can_be_resumed() {
         let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
-        // A dispatched session that reported its conversation says how to resume it.
+        // Closed can open the conversation directly.
         let mut store = TaskStore::new();
         store.upsert(sample_task("task-1", 100, TaskState::Launching));
         let mut attach = AttachTaskRequest {
@@ -1415,10 +1425,7 @@ mod tests {
             Some("1f8e6c1a-1111-4222-8333-444455556666")
         );
         assert_eq!(lost.account_id, Some(AccountId("claude:b".into())));
-        assert_eq!(
-            lost.headline,
-            "Interrupted: resume with `vapor sessions resume task-1`"
-        );
+        assert_eq!(lost.headline, "Cut off");
 
         // A switch to a client that reported no conversation forgets the old one.
         let mut store = TaskStore::new();
@@ -1446,14 +1453,14 @@ mod tests {
         let back = store.adopt(&adopt, Some(this_host()), None, 300);
         assert_eq!(back.resumable_conversation(), None);
 
-        // Outside Rex the same end means its tab was closed: it is forgotten.
+        // Its terminal can be another one than Rex. Vapor reopens it in Rex.
         let mut store = TaskStore::new();
         let mut adopt = adopt_request("sess-3", "claude:a");
         adopt.native_session_id = Some(conversation.into());
         adopt.rex_block = None;
         store.adopt(&adopt, Some(this_host()), None, 100);
         store.session_lost(&SessionId("sess-3".into()), 200);
-        assert!(store.list().is_empty());
+        assert_eq!(store.list().len(), 1);
     }
 
     fn attached_store() -> TaskStore {
@@ -1550,6 +1557,31 @@ mod tests {
             .expect("idle");
         assert_eq!(vague.state, TaskState::Idle);
         assert_eq!(vague.attention, None);
+    }
+
+    #[test]
+    fn the_exit_code_survives_without_a_status_line_in_closed() {
+        for (code, headline) in [
+            (0, ""),
+            (1, "Ended with an error"),
+            (130, "Ended with an error"),
+        ] {
+            let mut store = attached_store();
+            let event = PoolEvent::SessionEnded {
+                session_id: SessionId("sess-1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work".into(),
+                exit_code: code,
+                transcript_path: None,
+                duration_secs: 20,
+            };
+            let mut ended = store.apply_pool_event(&event, 240).unwrap();
+            assert_eq!(ended.headline, headline);
+            assert_eq!(exit_code(&ended), Some(code));
+            back_in_rex(&mut ended);
+            assert_eq!(exit_code(&ended), None);
+        }
     }
 
     #[test]

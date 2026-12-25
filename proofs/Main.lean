@@ -56,18 +56,20 @@ private def formatLease (l : Lease) : String :=
       formatProvider l.provider, formatTier l.tier,
       toString l.acquiredAtSecs, toString l.expiresAtSecs ]
 
-private def formatBand : QuotaBand → String
-  | .Spare => "Spare"
-  | .Unknown => "Unknown"
-  | .Even => "Even"
-  | .Short => "Short"
-
 private def formatBool (b : Bool) : String :=
   if b then "1" else "0"
 
 private def parseOptStr (s : String) : Option String :=
   let t := trimStr s
   if t == "-" || t.isEmpty then none else some t
+
+private def parseSlot? (s : String) : Option (Option SlotState) :=
+  match trimStr s with
+  | "-" => some none
+  | "active" => some (some .Active)
+  | "parked" => some (some .Parked)
+  | "switching" => some (some .Switching)
+  | _ => none
 
 private def parseCsvList (s : String) : List String :=
   let t := trimStr s
@@ -115,19 +117,19 @@ private def handleCommand (state : PoolState) (parts : List String) :
   match parts with
   | ["RESET"] =>
     return (emptyPoolState, "OK\tRESET")
-  | ["RANK_KEY", nowStr, activeStr, accountId, fiveStr, weekStr] =>
+  | ["RANK_KEY", nowStr, accountId, fiveStr, weekStr] =>
     let some nowSecs := parseNat? nowStr | throw "BAD_NOW"
-    let some active := parseNat? activeStr | throw "BAD_ACTIVE"
     let five ← parseWindow? fiveStr
     let week ← parseWindow? weekStr
-    let rk := computeRankKey five week nowSecs active accountId
+    let rk := computeRankKey five week nowSecs accountId
     let out :=
-      s!"OK\tRANK_KEY\t{formatBool rk.demoted}\t{formatBand rk.band}\t{rk.score}\t{rk.activeSessions}\t{rk.remainingBps}\t{rk.accountId}"
+      s!"OK\tRANK_KEY\t{formatBool rk.demoted}\t{formatBool rk.unscheduled}\t{rk.resetsAtSecs}\t{rk.accountId}"
     return (state, out)
-  | "UPSERT" :: id :: provStr :: readyStr :: pinnedStr :: imgStr :: obsStr ::
+  | "UPSERT" :: id :: provStr :: readyStr :: slotStr :: pinnedStr :: imgStr :: obsStr ::
       fiveStr :: weekStr :: fields =>
     let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
     let some ready := parseBool? readyStr | throw "BAD_READY"
+    let some slot := parseSlot? slotStr | throw "BAD_SLOT"
     let some supportsImages := parseBool? imgStr | throw "BAD_IMAGES"
     let some observedAt := parseSeconds? obsStr | throw "BAD_OBSERVED"
     let five ← parseWindow? fiveStr
@@ -137,6 +139,7 @@ private def handleCommand (state : PoolState) (parts : List String) :
       { id := id
         provider := provider
         ready := ready
+        slot := slot
         pinnedHost := parseOptStr pinnedStr
         supportsImages := supportsImages
         observedAtSecs := observedAt
@@ -163,17 +166,15 @@ private def handleCommand (state : PoolState) (parts : List String) :
     let ids := String.intercalate "," (ranked.map AccountEntry.id)
     return (state, s!"OK\tRANK_POOL\t{ids}")
   | [ "ACQUIRE", nowStr, sessionId, hostId, provStr, tierStr, ttlStr
-    , imgStr, exclStr, reqFbStr, reqCrossStr, polFbStr, polCrossStr, capStr ] =>
+    , imgStr, exclStr, reqCrossStr, polCrossStr, reserveStr ] =>
     let some nowSecs := parseNat? nowStr | throw "BAD_NOW"
     let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
     let some tier := parseTier? tierStr | throw "BAD_TIER"
     let some ttlSecs := parseNat? ttlStr | throw "BAD_TTL"
     let some hasImages := parseBool? imgStr | throw "BAD_IMAGES"
-    let some reqFb := parseBool? reqFbStr | throw "BAD_REQ_FB"
     let some reqCross := parseBool? reqCrossStr | throw "BAD_REQ_CROSS"
-    let some polFb := parseBool? polFbStr | throw "BAD_POL_FB"
     let some polCross := parseBool? polCrossStr | throw "BAD_POL_CROSS"
-    let some cap := parseNat? capStr | throw "BAD_CAP"
+    let some reserve := parseBool? reserveStr | throw "BAD_RESERVE"
     let req : AcquireRequest :=
       { sessionId := sessionId
         hostId := hostId
@@ -182,13 +183,9 @@ private def handleCommand (state : PoolState) (parts : List String) :
         ttlSecs := ttlSecs
         hasQueuedImages := hasImages
         excludeAccounts := parseCsvList exclStr
-        allowModelFallback := reqFb
         allowCrossProvider := reqCross }
-    let policy : RoutingPolicy :=
-      { allowModelFallback := polFb
-        allowCrossProvider := polCross
-        frontierSessionsPerAccount := cap }
-    let (state', leaseOpt) := acquirePool state req nowSecs policy
+    let policy : RoutingPolicy := { allowCrossProvider := polCross }
+    let (state', leaseOpt) := acquirePool state req nowSecs policy reserve
     match leaseOpt with
     | none =>
       return (state', "OK\tNONE")

@@ -8,14 +8,19 @@
 //! it took. Nothing is sent while telemetry is off or the first-run notice is unshown.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::http::Uri;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use vapor_proto::{PoolEvent, ProviderKind};
+use vapor_store::locks::Mutex;
 use vapor_telemetry::{self as telemetry, App, Event, Harness, Off, Recorder, State};
 
 /// How long after start the first send waits.
@@ -87,23 +92,6 @@ pub(crate) fn note_pool_event(event: &PoolEvent) {
     }
 }
 
-/// vapor.town rejected the device token `token`: while `cloud.json` still holds it,
-/// telemetry forgets the user id, so events stop arriving under a revoked device or a
-/// deleted account.
-pub(crate) fn device_rejected(token: &str) {
-    if let Some(recorder) = telemetry::global() {
-        recorder.device_rejected(token);
-    }
-}
-
-/// vapor.town accepted the device token `token`: an earlier rejection of it was
-/// transient.
-pub(crate) fn device_accepted(token: &str) {
-    if let Some(recorder) = telemetry::global() {
-        recorder.device_accepted(token);
-    }
-}
-
 /// Starts the sender, unless an override or debug mode turned sending off for this
 /// process.
 pub(crate) fn spawn_flusher(
@@ -164,12 +152,60 @@ async fn exchange(
     path: &str,
     body: Vec<u8>,
 ) -> Result<(u16, Bytes), String> {
-    let uri: axum::http::Uri = base.parse().map_err(|_| "invalid telemetry URL")?;
-    let authority = uri
-        .authority()
-        .ok_or("telemetry URL needs a host")?
-        .to_string();
-    let (io, _helper) = crate::relay::relay_transport(base).await?;
+    let uri: Uri = base.parse().map_err(|_| "invalid telemetry URL")?;
+    let authority = uri.authority().ok_or("telemetry URL needs a host")?;
+    if authority.as_str().contains('@') || uri.query().is_some() || uri.path() != "/" {
+        return Err("telemetry URL must name only a server".into());
+    }
+    send(connect(&uri).await?, authority.as_str(), method, path, body).await
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// Connects to the server in `uri` over TLS. Plain HTTP reaches only this machine.
+async fn connect(uri: &Uri) -> Result<Box<dyn Stream>, String> {
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let (tls, port) = match uri.scheme_str() {
+        Some("https") => (true, 443),
+        Some("http") if loopback => (false, 80),
+        _ => return Err("telemetry requires TLS outside this machine".into()),
+    };
+    let socket = TcpStream::connect((host, uri.port_u16().unwrap_or(port)))
+        .await
+        .map_err(|e| e.to_string())?;
+    if tls {
+        let trusted = vapor_tls::client_config().map_err(|e| e.to_string())?;
+        secure(socket, host, trusted).await
+    } else {
+        Ok(Box::new(socket))
+    }
+}
+
+async fn secure(
+    socket: TcpStream,
+    host: &str,
+    trusted: Arc<rustls::ClientConfig>,
+) -> Result<Box<dyn Stream>, String> {
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+    let stream = tokio_rustls::TlsConnector::from(trusted)
+        .connect(name, socket)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Box::new(stream))
+}
+
+async fn send(
+    io: Box<dyn Stream>,
+    authority: &str,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(u16, Bytes), String> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|e| e.to_string())?;
@@ -202,7 +238,6 @@ async fn exchange(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use vapor_proto::{AccountId, HandoffReceipt, SessionId, SwapEpoch};
     use vapor_telemetry::{Context, Paths};
@@ -231,7 +266,6 @@ mod tests {
         let paths = Paths {
             consent: dir.join("config/telemetry.json"),
             state_dir: dir.join("state"),
-            cloud: dir.join("config/cloud.json"),
         };
         Recorder::new(context, paths, Vec::new(), false)
     }
@@ -264,55 +298,128 @@ mod tests {
         );
     }
 
-    /// Serves one loopback client: `/t/config` answers `config`, `/t/batch` records
-    /// the body.
-    async fn serve(config: &'static str) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// Answers one request: `/t/config` answers `config`, and every body is recorded.
+    async fn answer(mut sock: impl Stream, config: &str, log: &Seen) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len || n == 0 {
+                    break;
+                }
+            } else if n == 0 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let line = text.lines().next().unwrap_or_default().to_string();
+        let body = text
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let reply = if line.starts_with("GET /t/config") {
+            config
+        } else {
+            r#"{"status":1}"#
+        };
+        log.lock().unwrap().push((line, body));
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.flush().await;
+    }
+
+    async fn serve(config: &'static str) -> (String, Seen) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Seen::default();
         let log = seen.clone();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end]
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length: "))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len || n == 0 {
-                            break;
-                        }
-                    } else if n == 0 {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let line = text.lines().next().unwrap_or_default().to_string();
-                let body = text
-                    .split("\r\n\r\n")
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_string();
-                let reply = if line.starts_with("GET /t/config") {
-                    config
-                } else {
-                    r#"{"status":1}"#
-                };
-                log.lock().unwrap().push((line, body));
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                    reply.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
+            while let Ok((sock, _)) = listener.accept().await {
+                answer(sock, config, &log).await;
             }
         });
         (base, seen)
+    }
+
+    /// The daemon opens TLS itself, with no helper program, and sends nothing to a server
+    /// whose certificate it doesn't trust.
+    #[tokio::test]
+    async fn a_batch_goes_over_tls_to_a_trusted_server_only() {
+        let provider = || Arc::new(vapor_tls::crypto_provider());
+        let leaf = include_bytes!("../../vapor-tls/tests/fixtures/turn-test-leaf.der");
+        let key = include_bytes!("../../vapor-tls/tests/fixtures/turn-test-leaf.key.der");
+        let server = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.to_vec().into()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.to_vec().into()),
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = include_bytes!("../../vapor-tls/tests/fixtures/turn-test-ca.der");
+        roots.add(ca.to_vec().into()).unwrap();
+        let trusting = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            while let Ok((sock, _)) = listener.accept().await {
+                if let Ok(sock) = acceptor.accept(sock).await {
+                    answer(sock, "", &log).await;
+                }
+            }
+        });
+
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let release = vapor_tls::client_config().unwrap();
+        assert!(secure(socket, "turn.test", release).await.is_err());
+
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let io = secure(socket, "turn.test", Arc::new(trusting))
+            .await
+            .unwrap();
+        let reply = send(io, "turn.test", "POST", "/t/batch", b"events".to_vec()).await;
+        assert_eq!(reply.unwrap().0, 200);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("POST /t/batch HTTP/1.1".to_owned(), "events".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_http_and_anything_but_a_server_name_are_refused_before_connecting() {
+        for base in [
+            "http://telemetry.example",
+            "ftp://127.0.0.1",
+            "https://person:word@127.0.0.1:1",
+            "https://127.0.0.1:1/elsewhere",
+        ] {
+            let refused = exchange(base, "POST", "/t/batch", Vec::new()).await;
+            assert!(refused.unwrap_err().starts_with("telemetry"), "{base}");
+        }
     }
 
     #[tokio::test]

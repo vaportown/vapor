@@ -1,0 +1,2457 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What the screen shows, and what each key, tap, and daemon event does to it.
+//!
+//! It never waits, writes, or reads a clock. The loop in `run.rs` tells it the time, carries
+//! out its [`Effect`]s, and draws its [`Frame`]s.
+
+use crate::columns::{Columns, HIGH, Height, Wall};
+use crate::fit::{self, Token};
+use crate::keys::Input;
+use crate::layout::{self, Frame, Margins, Region, Row, Scroll, Stack};
+use crate::link::FromDaemon;
+use crate::run::Exit;
+use crate::saved::{Saved, SavedLook};
+use crate::targets::{self, HOLD, Hit, Since, Targets};
+use crate::view::{
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
+    Tone, Which, cut, wrap,
+};
+use crate::{first_run, missions, prompt, queue, sessions, usage};
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use vapor_proto::home::{
+    Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
+    SessionState, Target,
+};
+
+mod help;
+mod letters;
+
+/// The parts from top to bottom. Each stands at the number of its [`Which`].
+pub type Parts = [Box<dyn Part>; 6];
+
+const NAMES: [&str; 6] = [
+    "prompt",
+    "queue",
+    "sessions",
+    "missions",
+    "first_run",
+    "usage",
+];
+const ALL: [Which; 6] = [
+    Which::Prompt,
+    Which::Queue,
+    Which::Sessions,
+    Which::Missions,
+    Which::Setup,
+    Which::Usage,
+];
+/// Words that a reply brought stay this long, also while the person types on.
+const READ: u64 = 1_000;
+/// What sessions say changes all the time. Nobody reads faster than this.
+const WORDS: u64 = 250;
+/// While the person works somewhere else, the screen may be hidden, or on a second display.
+const GLANCE: u64 = 2_000;
+/// The daemon hears which sessions are in view once that has stayed the same for so long.
+const LOOK: u64 = 100;
+/// From this height on, a line stands above the last row, and from the other one on, the
+/// screen has a last row for the words of the [`Foot`].
+const FOOT: [u16; 2] = [12, 6];
+/// From this height on, headings can take three rows.
+const TALL: u16 = 38;
+/// The rows of most requests.
+const ASKED: usize = 5;
+/// From this width on, a row has room for the names of keys, such as `Shift+Tab`.
+const KEY_NAMES: u16 = 63;
+/// Rows that the sessions keep while the others want more: four of them, and the count of the
+/// rest.
+const SOME: usize = 5;
+/// From [`HIGH`] rows on, this many of them stay free for a request.
+const REQUEST: usize = 7;
+/// The count at the foot of a list leads out of it to the first request.
+const HIDDEN_COUNT: &str = "needs-you";
+const END_PASTE: &str = "end-paste";
+
+/// A carriage return arrives as Enter and a line feed as Ctrl+J.
+fn pasted_letter(input: &Input) -> Option<char> {
+    let Input::Key(key) = input else {
+        return None;
+    };
+    match key.code {
+        Code::Enter => Some('\r'),
+        Code::Tab => Some('\t'),
+        Code::Char('j') if key.ctrl => Some('\n'),
+        _ => key.letter(),
+    }
+}
+
+/// The parts that ship.
+pub fn parts() -> Parts {
+    with_prompt(prompt::Prompt::default())
+}
+
+pub(crate) fn with_prompt(prompt: prompt::Prompt) -> Parts {
+    [
+        Box::new(prompt),
+        Box::<queue::Queue>::default(),
+        Box::<sessions::Sessions>::default(),
+        Box::<missions::Missions>::default(),
+        Box::<first_run::FirstRun>::default(),
+        Box::<usage::Usage>::default(),
+    ]
+}
+
+/// What the loop has to do outside the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Send this request. The reply carries the number.
+    Ask(u64, HomeRequest),
+    /// Open this text in the person's editor for this part.
+    Edit(Which, String),
+    /// A change of the daemon's state went missing, so the feed has to start again.
+    Reopen,
+    /// Something started from the prompt.
+    Started,
+    /// The words from this cell on have just changed, this many cells wide.
+    Flash((u16, u16), u16),
+    End(Exit),
+}
+
+/// A daemon that restarts is back before this, and then nothing has to move.
+const PATIENCE: u64 = 3_000;
+
+/// Why the daemon doesn't answer.
+#[derive(Debug)]
+struct Away {
+    words: String,
+    stuck: bool,
+    /// When to say so. Nothing once the words are on screen.
+    say_at: Option<u64>,
+}
+
+/// A part, and the key of the lines that belong to one of its items.
+type Item = (Which, String);
+
+/// The column beside the list. It shows more about one item.
+#[derive(Debug, Default)]
+struct Side {
+    /// The item that the pointer came to last, of those that have more. A key forgets it.
+    pointed: Option<Item>,
+    shown: Option<Item>,
+    /// The same, but for the choice of a model, which has the column only while it is open.
+    kept: Option<Item>,
+    /// The session started from the prompt, until the feed lists it or the person moves on.
+    start: Option<String>,
+    scroll: Scroll,
+}
+
+/// The sessions in columns of their own.
+#[derive(Debug, Default)]
+struct Sessions {
+    wall: Wall,
+    scroll: Scroll,
+    /// The tile with the highlight, with its column and its row. If it goes away, the highlight
+    /// goes to what stands there then.
+    at: Option<(String, u16, usize)>,
+    /// The part that had the highlight before. It keeps its place until the highlight goes
+    /// somewhere else.
+    back: Option<Which>,
+}
+
+/// The sessions whose words the daemon sends.
+#[derive(Debug, Default)]
+struct Look {
+    wanted: InView,
+    /// What this feed was asked for.
+    sent: Option<InView>,
+    /// A full refresh on the same feed may need to stop the previous look.
+    reset: bool,
+    due: Option<u64>,
+}
+
+/// The sessions in view, each one in one of the lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct InView {
+    /// Those whose last words are in view, too, in a tile or in the preview.
+    sessions: Vec<String>,
+    rows: Vec<String>,
+}
+
+impl InView {
+    const fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.rows.is_empty()
+    }
+}
+
+/// Words in the place of the choice line.
+#[derive(Debug)]
+struct Said {
+    key: &'static str,
+    words: String,
+    /// A reply needs time to read. Other words go with the next key.
+    reply: Option<Since>,
+}
+
+struct PasteNotice {
+    stopped: bool,
+    // A late tap can still be aimed at the warning. The last lines of the
+    // paste can move it, and the confirmation can take fewer rows.
+    rows: Vec<(u16, std::ops::Range<u16>)>,
+}
+
+pub struct Screen {
+    parts: Parts,
+    home: Home,
+    /// `home` came from the daemon or from the last run. Before that, only setup knows
+    /// anything.
+    known: bool,
+    focus: Which,
+    /// When the prompt got the highlight back without the person asking for it.
+    prompt_returned: Option<Since>,
+    /// Since when words are on screen that nobody may send unread. See [`Part::misheard`].
+    unread: Option<Since>,
+    /// The open list, where it began, and whether it needed the whole column.
+    open: Option<Which>,
+    list_at: Option<usize>,
+    alone: bool,
+    board: bool,
+    /// The Rex block that shows this screen.
+    block: Option<String>,
+    cols: u16,
+    rows: u16,
+    now: Secs,
+    utc_offset: i32,
+    /// The terminal shows pictures.
+    pictures: bool,
+    ms: u64,
+
+    said: Option<Said>,
+    paste_notice: Option<PasteNotice>,
+    away: Option<Away>,
+    /// Ctrl+C was the last key, on an empty prompt.
+    quitting: bool,
+    /// The person has done something since the highlight last moved by itself, so it stays
+    /// where it is.
+    touched: bool,
+    /// When Enter or a tap was the last thing the person did.
+    pressed: Option<u64>,
+    /// The last tap, for a second one on the same spot.
+    tapped: Option<(u64, Hit)>,
+    /// Until then, events of the daemon wait here.
+    still_until: u64,
+    last_key: u64,
+    /// Letters that may still be the start of a sentence.
+    letters: letters::Letters,
+    searching: bool,
+    held: VecDeque<FromDaemon>,
+    /// A change went missing. Later ones don't fit until the feed starts again.
+    missed: bool,
+    asked: HashMap<u64, Asked>,
+    asked_so_far: u64,
+    effects: Vec<Effect>,
+
+    columns: Columns,
+    scroll: Scroll,
+    side: Side,
+    tiles: Sessions,
+    /// The cell under the pointer. A key forgets it, because it means the highlight.
+    pointer: Option<(u16, u16)>,
+    /// Rows of text that the prompt may show, and rows that the parts under it have.
+    prompt_rows: u16,
+    room: u16,
+    /// The last rows of the pane, which belong to no part.
+    foot_rows: u16,
+    /// Headings take three rows.
+    tall: bool,
+    /// What each closed part may take.
+    rooms: [Option<u16>; 6],
+    /// Keep the other parts in their usual form while one list changes length.
+    closed: Option<[Option<u16>; 6]>,
+    frame: Frame,
+    targets: Targets,
+    /// The frame that the person saw before this one, and what a tap on it was about.
+    before: Option<(Frame, Targets)>,
+    /// When the terminal took this frame.
+    shown_at: Option<u64>,
+    /// Something changed since the last frame, and whether the daemon was the cause.
+    stale: bool,
+    /// The page with all keys is open, and this is how far it is scrolled.
+    help: Option<Scroll>,
+    by_daemon: bool,
+    /// A new second has begun since the last frame, and that alone can move rows.
+    ticked: bool,
+    look: Look,
+    /// When words of sessions were drawn last, and when the newest ones are.
+    words_at: u64,
+    words_due: Option<u64>,
+    /// The terminal lost the focus, and nothing that the person did has come since.
+    elsewhere: bool,
+}
+
+#[derive(Debug)]
+struct Asked {
+    part: Which,
+    request: HomeRequest,
+}
+
+impl Screen {
+    pub fn new(mut parts: Parts, saved: Option<Saved>, block: Option<String>) -> Self {
+        let mut home = None;
+        let mut resume = None;
+        let mut focus = Which::Prompt;
+        if let Some(saved) = saved {
+            if let Some(name) = saved.parts.get("focus").and_then(|v| v.as_str())
+                && let Some(i) = NAMES.iter().position(|n| *n == name)
+            {
+                focus = ALL[i];
+            }
+            home = saved.home;
+            for (name, value) in saved.parts {
+                if let Some(i) = NAMES.iter().position(|n| *n == name) {
+                    if i == Which::Prompt as usize {
+                        resume = prompt::resume(&value);
+                    }
+                    parts[i].restore(value);
+                }
+            }
+        }
+        let mut screen = Self {
+            parts,
+            known: home.is_some(),
+            home: home.unwrap_or_else(Home::empty),
+            focus,
+            prompt_returned: None,
+            unread: None,
+            open: None,
+            list_at: None,
+            alone: false,
+            board: false,
+            block,
+            cols: 80,
+            rows: 24,
+            now: 0,
+            utc_offset: 0,
+            pictures: false,
+            ms: 0,
+            said: None,
+            paste_notice: None,
+            away: None,
+            quitting: false,
+            touched: focus != Which::Prompt,
+            pressed: None,
+            tapped: None,
+            still_until: 0,
+            last_key: 0,
+            letters: letters::Letters::default(),
+            searching: false,
+            held: VecDeque::new(),
+            missed: false,
+            asked: HashMap::new(),
+            asked_so_far: 0,
+            effects: Vec::new(),
+            columns: Columns::one(80),
+            scroll: Scroll::default(),
+            side: Side::default(),
+            tiles: Sessions::default(),
+            pointer: None,
+            prompt_rows: 1,
+            room: 1,
+            rooms: [None; 6],
+            foot_rows: 0,
+            tall: false,
+            closed: None,
+            frame: Frame::empty(80),
+            targets: Targets::default(),
+            before: None,
+            shown_at: None,
+            stale: true,
+            help: None,
+            by_daemon: false,
+            ticked: false,
+            look: Look::default(),
+            words_at: 0,
+            words_due: None,
+            elsewhere: false,
+        };
+        if screen.known && focus == Which::Queue {
+            // Check the version before the first key, even before a fresh feed arrives.
+            let cx = screen.cx(focus);
+            screen.parts[focus as usize].changed(&screen.home, &cx);
+        }
+        if let Some(request) = resume {
+            screen.ask(Which::Prompt, request);
+        }
+        screen
+    }
+
+    /// The terminal shows pictures. That is known before the first frame, unless this is the
+    /// first start in it.
+    pub fn show_pictures(&mut self, on: bool) {
+        self.stale |= on != self.pictures;
+        self.pictures = on;
+    }
+
+    /// The time on the wall. The parts count in seconds with it, so the loop tells it before
+    /// anything else.
+    pub fn clock(&mut self, now: Secs, utc_offset: i32) {
+        if (now, utc_offset) != (self.now, self.utc_offset) {
+            (self.now, self.utc_offset) = (now, utc_offset);
+            self.ticked = true;
+        }
+    }
+
+    /// The second in which the rows change by themselves: the next full minute, or before that
+    /// when a part says so.
+    pub fn changes_at(&self) -> Secs {
+        let parts = self.parts.iter();
+        let next = parts.filter_map(|part| part.changes_at(self.now));
+        let next = next.filter(|at| *at > self.now);
+        next.fold(self.now + 60 - self.now % 60, Secs::min)
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        // Text has other rows on another width, so the place where the person read is gone. The
+        // list in setup is still read from its top.
+        let top = self.open == Some(Which::Setup) && self.scroll.offset == 0;
+        self.scroll.free &= cols == self.cols || top;
+        self.scroll.tapped = None;
+        if (self.cols, self.rows) != (cols, rows) {
+            self.list_at = None;
+            self.closed = None;
+        }
+        self.tiles.scroll.free &= cols == self.cols;
+        (self.cols, self.rows) = (cols, rows);
+        self.keep_focus();
+        self.stale = true;
+    }
+
+    /// The person works in another window or pane, as far as the terminal says.
+    pub(crate) const fn elsewhere(&self) -> bool {
+        self.elsewhere
+    }
+
+    /// When something that waits may change the screen, or has to be asked for. What the daemon
+    /// says waits while the person types.
+    pub fn wake_at(&self) -> Option<u64> {
+        if !self.effects.is_empty() {
+            return Some(0);
+        }
+        let held = self.held.front().map(|_| 0);
+        let away = self.away.as_ref().and_then(|away| away.say_at);
+        let daemon = held.or(away).map(|at| at.max(self.still_until));
+        let all = [
+            daemon,
+            self.words_due,
+            self.look.due,
+            self.letters.wake_at(),
+        ]
+        .into_iter();
+        all.flatten().min()
+    }
+
+    pub fn effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub(crate) fn saved_parts(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut parts: serde_json::Map<_, _> = NAMES
+            .iter()
+            .zip(&self.parts)
+            .map(|(name, part)| ((*name).to_owned(), part.save()))
+            .filter(|(_, value)| !value.is_null())
+            .collect();
+        if self.focus != Which::Prompt {
+            parts.insert("focus".into(), NAMES[self.focus as usize].into());
+        }
+        parts
+    }
+
+    pub(crate) fn paste_stopped(&self) -> bool {
+        self.paste_notice.as_ref().is_some_and(|n| n.stopped)
+    }
+
+    /// A restart loses these fields. Allow a minute after the last key to
+    /// finish using them, since the old feed has already stopped.
+    pub(crate) fn restart_at(&self) -> u64 {
+        if self.is_busy() {
+            return self.ms + 1_000;
+        }
+        let editing = match self.focus {
+            Which::Sessions => self.searching && self.parts[Which::Sessions as usize].open(),
+            Which::Prompt if self.board => self
+                .lines(Which::Prompt)
+                .iter()
+                .any(|l| l.key == "folder" && l.cursor.is_some()),
+            _ => false,
+        };
+        if editing { self.last_key + 60_000 } else { 0 }
+    }
+
+    pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
+        let parts = self.saved_parts();
+        // What people and agents said to each other stays out of Vapor's files.
+        let recent = std::mem::take(&mut self.home.recent);
+        let live = std::mem::take(&mut self.home.live);
+        let mut home = self.known.then(|| self.home.clone());
+        (self.home.recent, self.home.live) = (recent, live);
+        // So does a command that a client wants to run, because it can hold a password. The
+        // line of the session that waits may say it, too. The daemon sends both again.
+        for need in home.iter_mut().flat_map(|home| &mut home.needs) {
+            if need.kind == NeedKind::Permission {
+                (need.text, need.detail) = (String::new(), None);
+                (need.held, need.reply) = (None, Reply::Pane);
+            }
+        }
+        for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
+            if session.state == SessionState::NeedsYou {
+                session.summary.clear();
+            }
+        }
+        Saved::new(home, parts, look)
+    }
+
+    // ---- The parts ----
+
+    /// No login is set up, so there is nothing to choose and no usage to show.
+    fn first_run(&self) -> bool {
+        self.home.usage.outlook == Outlook::NotSetUp
+            && (self.known || !self.lines(Which::Setup).is_empty())
+    }
+
+    /// Setup asks what comes before the first session: a login, or what Vapor may do by itself.
+    fn starting(&self) -> bool {
+        self.first_run() || self.parts[Which::Setup as usize].open()
+    }
+
+    /// The sessions stand in columns of their own.
+    const fn has_tiles(&self) -> bool {
+        self.columns.tiles.is_some()
+    }
+
+    fn cx(&self, which: Which) -> Cx {
+        let Columns { main, side, tiles } = self.columns;
+        let own = tiles.filter(|_| which == Which::Sessions);
+        Cx {
+            width: own.map_or(main, |(first, _)| first).width,
+            rows: match which {
+                Which::Prompt => self.prompt_rows,
+                _ if own.is_some() => self.tile_rows().len() as u16,
+                _ => self.room,
+            },
+            room: self.rooms[which as usize],
+            tall: self.tall,
+            tiles: tiles.is_some(),
+            // Its heading stands above it, and an empty row under it.
+            beside: side.map(|side| {
+                let rows = self.high().saturating_sub(self.head_rows() + 1);
+                (side.width, rows)
+            }),
+            focused: self.focus == which,
+            now: self.now,
+            utc_offset: self.utc_offset,
+            pictures: self.pictures,
+        }
+    }
+
+    /// The rows of a part in the column of the prompt.
+    fn lines(&self, which: Which) -> Vec<Line> {
+        self.lines_in(which, &self.cx(which))
+    }
+
+    fn lines_in(&self, which: Which, cx: &Cx) -> Vec<Line> {
+        let hidden = match which {
+            Which::Prompt | Which::Setup => false,
+            Which::Queue if self.focus == Which::Queue => false,
+            Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
+            Which::Sessions if self.has_tiles() => true,
+            _ => !self.known,
+        };
+        if hidden {
+            return Vec::new();
+        }
+        let part = &self.parts[which as usize];
+        let mut lines = part.lines(&self.home, cx);
+        let head = part.head(&self.home, cx).or_else(|| {
+            let head = Head::of(which);
+            match which {
+                // Before there is a model to choose, Vapor says its name here.
+                Which::Prompt => self.first_run().then_some(Head {
+                    name: "Vapor",
+                    ..head
+                }),
+                Which::Setup => None,
+                // A part that says nothing about its heading gets one with its name.
+                _ => (!lines.is_empty()).then_some(head),
+            }
+        });
+        if let Some(head) = head {
+            let mut head = head.rows(cx.width, cx.tall, cx.focused);
+            // Of one row, and of three, this one has the words.
+            let words = head.len() / 2;
+            head[words].marked =
+                cx.focused && !lines.iter().any(|l| l.marked || l.cursor.is_some());
+            lines.splice(0..0, head);
+        }
+        lines
+    }
+
+    /// The rows above the foot.
+    const fn high(&self) -> u16 {
+        self.rows.saturating_sub(self.foot_rows)
+    }
+
+    /// The rows in which the tiles scroll. Above them stand their heading and one row for the
+    /// search, and the last row above the foot stays empty.
+    const fn tile_rows(&self) -> Range<u16> {
+        self.head_rows() + 1..self.high().saturating_sub(1)
+    }
+
+    /// The rows of each heading.
+    const fn head_rows(&self) -> u16 {
+        if self.tall { 3 } else { 1 }
+    }
+
+    fn sessions(&self) -> Tiles {
+        if !(self.known && self.has_tiles()) {
+            return Tiles::default();
+        }
+        let cx = self.cx(Which::Sessions);
+        self.parts[Which::Sessions as usize].tiles(&self.home, &cx)
+    }
+
+    /// The part has something on screen that can have the highlight.
+    fn shows(&self, which: Which) -> bool {
+        if which == Which::Sessions && self.has_tiles() {
+            let Tiles { field, groups, .. } = self.sessions();
+            // A search that finds nothing keeps its field.
+            return !field.is_empty() || groups.iter().any(|group| !group.items.is_empty());
+        }
+        // Only a list whose short form says something gets any rows. The room of the last frame
+        // may have been for more than there is by now.
+        let cx = Cx {
+            room: None,
+            ..self.cx(which)
+        };
+        let lines = self.lines_in(which, &cx);
+        // Without a request, the queue says "All clear" for a moment, and that leads nowhere.
+        let clear = which == Which::Queue && lines.iter().all(|line| line.key == HEAD);
+        !(clear || lines.is_empty())
+    }
+
+    /// The parts in the order in which the highlight walks through them. Sessions in columns
+    /// of their own come last, so that nobody has to pass all of them on the way to a login.
+    fn order(&self) -> [Which; 6] {
+        let mut order = ALL;
+        if self.has_tiles() {
+            order[Which::Sessions as usize..].rotate_left(1);
+        }
+        order
+    }
+
+    /// The list that gets the column if space runs out. Of two open ones, prefer the one
+    /// with the highlight, or else the one that had it before. A closed part with the
+    /// highlight must stay in view.
+    fn open_part(&self) -> Option<Which> {
+        let beside = |which| which == Which::Sessions && self.has_tiles();
+        let opens = |which: &Which| {
+            let lists = *which != Which::Prompt && self.known;
+            lists && !beside(*which) && self.parts[*which as usize].open()
+        };
+        if self.focus != Which::Prompt && !beside(self.focus) {
+            return Some(self.focus).filter(opens);
+        }
+        self.open.into_iter().chain(ALL).find(opens)
+    }
+
+    // ---- The frame ----
+
+    fn measure(&mut self) {
+        self.columns = if self.help.is_some() {
+            Columns::one(self.cols)
+        } else if self.first_run() {
+            Columns::first(self.cols)
+        } else if self.parts[Which::Setup as usize].open() {
+            // It has long sentences, and nothing else shows beside it.
+            Columns::one(self.cols)
+        } else {
+            Columns::of(self.cols)
+        };
+        self.foot_rows = FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum();
+        self.tall = self.has_tall_headings();
+    }
+
+    /// Headings take three rows where the sessions still have a few under them while something
+    /// needs the person. That it does makes no difference here, and neither does what anything
+    /// says, so headings keep their shape.
+    fn has_tall_headings(&self) -> bool {
+        // An empty row, two lines, and the name between them.
+        const HEADING: usize = 4;
+        let logins = self.home.usage.logins.len();
+        let lists = [
+            ASKED,
+            if self.has_tiles() { 0 } else { SOME },
+            self.home.missions.len().min(2),
+            // The first and the last row are about all of them.
+            logins + 2 * logins.min(1),
+        ];
+        let lists = lists.into_iter().filter(|rows| *rows > 0);
+        let rows: usize = lists.map(|rows| HEADING + rows).sum();
+        // The prompt has its text and its folder, and no empty row above it.
+        self.rows >= TALL && usize::from(self.high()) > HEADING + rows
+    }
+
+    /// A host that shows the frame immediately.
+    pub fn frame(&mut self) -> &Frame {
+        self.prepare();
+        self.shown(self.ms);
+        &self.frame
+    }
+
+    /// The terminal has taken the complete frame.
+    pub(crate) fn shown(&mut self, ms: u64) {
+        self.targets.shown(ms);
+        self.shown_at.get_or_insert(ms);
+        // A paste notice can cover the reply for as long as the paste takes.
+        if !self.stale
+            && self.paste_notice.is_none()
+            && let Some(said) = &mut self.said
+            && let Some(since) = &mut said.reply
+            && self
+                .frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.key == said.key)
+        {
+            since.show(ms);
+        }
+        if let Some(notice) = &mut self.paste_notice
+            && notice.stopped
+            && !self.stale
+        {
+            notice.rows.clear();
+            let warning = self
+                .frame
+                .rows
+                .iter()
+                .filter(|r| r.which == Which::Prompt && r.key == END_PASTE);
+            notice
+                .rows
+                .extend(warning.map(|r| (r.y, r.margins.from..r.margins.end())));
+        }
+        let since = [&mut self.prompt_returned, &mut self.unread];
+        since.into_iter().flatten().for_each(|since| since.show(ms));
+    }
+
+    /// Lays out the next frame. More keys may come before the terminal sees it.
+    pub(crate) fn prepare(&mut self) -> &Frame {
+        // What a new second changes came by itself. A key after a pause brings a new second with
+        // it, too, and then the changes are the person's own.
+        if std::mem::take(&mut self.ticked) && !self.stale {
+            (self.by_daemon, self.stale) = (true, true);
+        }
+        if !std::mem::take(&mut self.stale) {
+            return &self.frame;
+        }
+        for part in &mut self.parts {
+            if part.misheard() {
+                self.unread = Some(Since::Pending);
+            }
+        }
+        if self.words_due.take().is_some() {
+            self.words_at = self.ms;
+        }
+        self.measure();
+        if let Some(last) = self.prepare_help() {
+            self.foot();
+            self.replaced(last);
+            return &self.frame;
+        }
+        let open = self.open_part();
+        if open != self.open {
+            self.list_at = open.and_then(|which| {
+                let first = self.frame.rows.iter().find(|r| {
+                    let blank = r.spots.is_empty() && r.form == Form::Row;
+                    r.region == Region::Main && r.which == which && !blank
+                });
+                first.map(|r| usize::from(r.y))
+            });
+            self.open = open;
+            self.scroll = Scroll {
+                // Setup has the highlight on the button at the end. People read from the top.
+                free: open == Some(Which::Setup),
+                ..Scroll::default()
+            };
+        }
+        let mut stack = self.stack(None);
+        // A late refusal brings back the answer without taking rows from
+        // the prompt. A list the person opened still gets the whole column.
+        let returned = open == Some(Which::Queue)
+            && self.focus != Which::Queue
+            && stack.parts[Which::Queue as usize - 1]
+                .1
+                .iter()
+                .any(|line| line.key == queue::FINISHED);
+        self.alone = false;
+        if let Some(which) = open
+            && !returned
+            && (which == Which::Setup || !self.fits(&mut stack, which))
+        {
+            let list = stack.parts.swap_remove(which as usize - 1);
+            stack = self.stack(Some(list));
+            self.alone = true;
+        }
+        let next = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
+        let last = std::mem::replace(&mut self.frame, next);
+        self.frame.cols = self.cols;
+        // The highlight may move on to another tile here, and the foot is about where it stands.
+        self.wall();
+        self.foot();
+        self.beside();
+        self.replaced(last);
+        self.want();
+        if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
+            let mut rows = self.frame.rows.iter();
+            let spot = rows.find_map(|row| {
+                let mut spots = row.spots.iter();
+                let spot = spots.find(|spot| spot.tap.as_ref() == Some(&tap))?;
+                Some(((spot.x, row.y), spot.width))
+            });
+            let flash = spot.map(|(from, cells)| Effect::Flash(from, cells));
+            self.effects.extend(flash);
+        }
+        &self.frame
+    }
+
+    /// The frame is laid out in the place of the last one. If the person saw that one, a tap can
+    /// be about it.
+    fn replaced(&mut self, last: Frame) {
+        let targets = self.targets.prepare(&self.frame, self.by_daemon);
+        self.by_daemon = false;
+        if self.shown_at.take().is_some() {
+            self.before = Some((last, targets));
+        }
+    }
+
+    /// Lays out what has changed. The person saw the rows as they were before a new second, so it
+    /// moves them only after what they do.
+    fn catch_up(&mut self) {
+        let ticked = std::mem::take(&mut self.ticked);
+        self.prepare();
+        self.ticked = ticked;
+    }
+
+    /// Use shorter forms below the list before moving it up into the spare rows. Rows without
+    /// an item, such as a curve, give way for that. An item goes only when the pane is full.
+    fn fits(&mut self, stack: &mut Stack, which: Which) -> bool {
+        let rows = usize::from(self.high());
+        let mut used = stack.measure(which, self.list_at);
+        for i in (0..stack.parts.len()).rev() {
+            let part = stack.parts[i].0;
+            if part == which {
+                continue;
+            }
+            let below = part as usize > which as usize;
+            let spare = if below {
+                stack.space.unwrap_or_default()
+            } else {
+                0
+            };
+            let moves = (used + spare).saturating_sub(rows);
+            if moves == 0 {
+                break;
+            }
+            let lines = &mut stack.parts[i].1;
+            let room = &mut self.rooms[part as usize];
+            let extra = lines.iter().filter(|line| line.key.is_empty()).count();
+            let over = used.saturating_sub(rows).max(moves.min(extra));
+            if room.is_some() && over > 0 {
+                let own = lines.len() - heading(lines);
+                *room = u16::try_from(own.saturating_sub(over)).ok();
+                *lines = self.lines(part);
+                used = stack.measure(which, self.list_at);
+            }
+        }
+        used <= rows
+    }
+
+    /// Try all the parts with the usual prompt first. Only a list that doesn't fit
+    /// needs the short prompt, fixed headings, and the count of hidden requests.
+    fn stack(&mut self, only: Option<(Which, Vec<Line>)>) -> Stack {
+        self.rooms = [None; 6];
+        let narrow = self.cx(Which::Prompt).narrow();
+        let rows = usize::from(self.high());
+
+        self.prompt_rows = if only.is_some() {
+            1
+        } else {
+            (self.rows / 3).max(1)
+        };
+        let mut head = self.lines(Which::Prompt);
+        // A tall board takes rows from a long prompt.
+        let over = (head.len() + 1).saturating_sub(rows);
+        if over > 0 && self.prompt_rows > 1 {
+            let over = u16::try_from(over).unwrap_or(u16::MAX);
+            self.prompt_rows = self.prompt_rows.saturating_sub(over).max(1);
+            head = self.lines(Which::Prompt);
+        }
+        // The heading of an open list, or what comes after the folder and the keys.
+        let list = head.iter().position(|l| l.key == LIST);
+        let after = || Some(head.iter().position(|l| l.key == CHOICE)? + 1);
+        let board = list
+            .or_else(after)
+            .map_or_else(Vec::new, |at| head.split_off(at));
+        let has_board = !board.iter().all(layout::is_blank);
+        if std::mem::replace(&mut self.board, has_board) != has_board {
+            // The board starts at its top, and what stands there without it does, too.
+            self.scroll = Scroll::default();
+            if has_board {
+                self.side.start = None;
+            }
+        }
+        let open = only
+            .as_ref()
+            .map(|(which, _)| *which)
+            .filter(|_| !has_board);
+        if open.is_some() || self.first_run() {
+            head.retain(|l| !layout::is_blank(l));
+            // In the lowest panes the list needs the row.
+            if self.rows < FOOT[1] {
+                head.retain(|l| l.key != HEAD);
+            }
+            if narrow || self.first_run() || open == Some(Which::Setup) {
+                head.retain(|l| l.key != CHOICE);
+            }
+        }
+        let width = usize::from(self.cx(Which::Prompt).width);
+        // A provider's error can be any length.
+        let most = (rows / 3).max(3);
+        let mut words = Vec::new();
+        let mut say = |key: &str, tone, text: &str| {
+            let rows = few(text, width, most).into_iter();
+            words.extend(rows.map(|row| Line {
+                tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
+                ..Line::new(key, vec![Piece::new(tone, row)])
+            }));
+            if key == queue::FINISHED
+                && let Some(last) = words.last_mut()
+            {
+                last.asks = true;
+            }
+        };
+        if let Some(notice) = &self.paste_notice {
+            let words = if notice.stopped {
+                "The paste stopped halfway. Esc ends it."
+            } else {
+                "The rest of the paste arrived."
+            };
+            say(END_PASTE, Tone::Text, words);
+        } else if let Some(said) = &self.said {
+            say(said.key, Tone::Text, &said.words);
+        }
+        // Before the daemon ever ran, setup says what to do about it.
+        let setup = !self.known && !self.lines(Which::Setup).is_empty();
+        let away = self.away.as_ref().filter(|_| !setup);
+        let away = away.filter(|away| away.say_at.is_none());
+        if let Some(away) = away {
+            let tone = if away.stuck { Tone::Low } else { Tone::Dim };
+            say("offline", tone, &away.words);
+        }
+        let had = head.len();
+        speak(&mut head, words);
+        // Nobody asked for the daemon's words, so nothing below them moves. A second row takes
+        // the empty one above.
+        let empty = head.iter().rposition(layout::is_blank);
+        if let Some(empty) = empty.filter(|_| away.is_some() && head.len() > had) {
+            head.remove(empty);
+        }
+
+        let tall = self.tall;
+        let own = heading(&head);
+        // Without a heading, an empty row stands above the prompt. The part has a heading, too.
+        let used = usize::from(own == 0) + head.len() + if tall { 4 } else { 1 };
+        let room = rows.saturating_sub(used);
+        self.room = u16::try_from(room).unwrap_or(1).max(1);
+        let board = if has_board { board } else { Vec::new() };
+        let all = |screen: &Self| ALL[1..].iter().map(|w| (*w, screen.lines(*w))).collect();
+        let low = if only.is_none() && !self.first_run() {
+            3
+        } else {
+            0
+        };
+        let parts = match only {
+            None if self.first_run() => all(self),
+            None => match self.closed.filter(|_| self.open.is_some()) {
+                Some(rooms) => {
+                    self.rooms = rooms;
+                    all(self)
+                }
+                None => {
+                    let parts = self.share(rows, &head, &board);
+                    self.closed = Some(self.rooms);
+                    parts
+                }
+            },
+            // These use the room there is: for pages of text, for space between rows, and for
+            // the size of a graph.
+            Some((which @ (Which::Queue | Which::Setup | Which::Usage), _)) => {
+                vec![(which, self.lines(which))]
+            }
+            // Keep the list we measured, and the room that it heard of. A search can have
+            // thousands of results.
+            Some(list) => {
+                self.rooms = self.closed.unwrap_or_default();
+                vec![list]
+            }
+        };
+        Stack {
+            head,
+            board,
+            parts,
+            open: open.is_some(),
+            tall,
+            // The missions and the usage, with setup between them. They stay where they are
+            // when a request or a session comes.
+            low,
+            space: None,
+        }
+    }
+
+    /// The last rows: a line, and what the highlighted row spells out.
+    fn foot(&mut self) {
+        if self.foot_rows == 0 {
+            return;
+        }
+        let which = self.focus;
+        let Foot {
+            mut left,
+            mut right,
+        } = match self.help {
+            Some(_) => help::foot(),
+            None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
+        };
+        if left.is_empty() || right.is_empty() {
+            let about = self.about_highlight();
+            if left.is_empty() {
+                left = about.left;
+            }
+            if right.is_empty() {
+                right = about.right;
+            }
+        }
+        // These fill the preview by themselves. A pointer can bring something else there, and it
+        // moves nothing.
+        let preview = !(self.home.needs.is_empty() && self.home.sessions.is_empty());
+        let margins = self.columns.foot(preview);
+        let width = margins.across().len().saturating_sub(2) as u16;
+        let mut line = Line {
+            form: Form::Foot,
+            key: "foot".into(),
+            ..fit::line(left, right, width)
+        };
+        // Some parts name the key and some have its sign. In a tight row, it is the sign.
+        for piece in &mut line.right {
+            if let Piece::Text { text, .. } = piece
+                && margins.width < KEY_NAMES
+                && let Some(does) = text.strip_prefix("Enter ")
+            {
+                *text = format!("↵ {does}");
+            }
+        }
+        let last = self.rows - 1;
+        let hidden = self.count_hidden();
+        // A very low pane has no line above it. That something needs the person comes first.
+        if self.foot_rows == 1
+            && let Some(count) = hidden
+        {
+            let form = Form::Foot;
+            let count = (Which::Queue, Line { form, ..count });
+            self.frame.foot(Region::Main, margins, last, count);
+            return;
+        }
+        if self.foot_rows > 1 {
+            let (which, rule) =
+                hidden.map_or((Which::Prompt, Line::blank()), |l| (Which::Queue, l));
+            let form = Form::Rule;
+            let rule = (which, Line { form, ..rule });
+            self.frame.foot(Region::Main, margins, last - 1, rule);
+            // Its words end with the last row, and only the line goes on to the edge of the pane.
+            if let Some(row) = self.frame.rows.last_mut() {
+                row.margins = Margins {
+                    from: 0,
+                    cols: self.cols,
+                    width: self.cols.saturating_sub(margins.left + 1),
+                    ..margins
+                };
+            }
+        }
+        self.frame.foot(Region::Main, margins, last, (which, line));
+    }
+
+    /// What a part leaves out there: the title of the highlighted item, and what Enter does.
+    fn about_highlight(&self) -> Foot {
+        let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
+        if self.focus == Which::Prompt {
+            let (left, right) = match self.first_run() {
+                true => ("", "↵ add a login"),
+                false => ("⇥ models · ⇧⇥ effort", "↵ start"),
+            };
+            return Foot {
+                left: dim(left),
+                right: dim(right),
+            };
+        }
+        let lines = self.lines(self.focus);
+        let Some(marked) = lines.iter().find(|line| line.marked) else {
+            return Foot::default();
+        };
+        let item = lines.iter().filter(|line| line.key == marked.key);
+        let pieces = item.flat_map(|line| &line.left);
+        let words = |is: fn(Tone) -> bool| {
+            // The sign before a title says nothing by itself.
+            let says = |text: &&str| text.contains(char::is_alphanumeric);
+            pieces.clone().find_map(|piece| match piece {
+                Piece::Text { text, tone, .. } if is(*tone) => Some(text.trim()).filter(says),
+                _ => None,
+            })
+        };
+        let pill = words(|tone| tone == Tone::On);
+        let title = words(|tone| matches!(tone, Tone::Title | Tone::Name))
+            .or_else(|| words(|tone| tone == Tone::Text))
+            // A name in the gray of a group. Beside a chosen word, it would be another choice.
+            .or_else(|| words(|_| true).filter(|_| pill.is_none()));
+        let does = pill.unwrap_or("open");
+        Foot {
+            left: dim(title.unwrap_or_default()),
+            right: dim(&format!("↵ {does}")),
+        }
+    }
+
+    /// An open list and the board can fill a small pane, also while something needs the person.
+    /// The line above the last row says so, or the last row itself, with the sign of the
+    /// heading that has no room.
+    fn count_hidden(&self) -> Option<Line> {
+        let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
+        if self.frame.rows.iter().any(asks) {
+            return None;
+        }
+        let mut lines = self.lines(Which::Queue).into_iter();
+        let first = lines.find(|line| line.key != HEAD)?;
+        let words = match self.home.needs.len() {
+            0 => return None,
+            1 => " 1 needs you".into(),
+            count => format!(" {count} need you"),
+        };
+        let words = vec![Head::of(Which::Queue).sign, Piece::new(Tone::Text, words)];
+        Some(Line {
+            tap: first.tap,
+            ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)
+        })
+    }
+
+    /// Tells the parts which words that ask for an answer someone can have read.
+    fn tell_in_view(&mut self, arrived: u64) {
+        for (which, key, nth) in self.targets.in_view(arrived) {
+            self.parts[which as usize].was_in_view(key, nth);
+        }
+    }
+
+    /// The rows of all parts under the prompt, each in the fullest form that has room. Every
+    /// list shows something in every pane, so each of them hears how many rows it may take
+    /// under its heading.
+    ///
+    /// The headings and the queue come first. Of the rest, the missions and the usage get up to
+    /// half, and the sessions all that these don't need. What a request or a longer prompt
+    /// takes, only the sessions give, so nothing else moves when one comes.
+    fn share(&mut self, rows: usize, head: &[Line], board: &[Line]) -> Vec<(Which, Vec<Line>)> {
+        let narrow = self.cx(Which::Prompt).narrow();
+        let (tall, high) = (self.tall, self.rows >= HIGH && !narrow);
+        if high {
+            self.rooms[Which::Queue as usize] = u16::try_from(rows / 5).ok();
+        }
+        let trimmed = |which: &Which| (*which, layout::trim(self.lines(*which)));
+        let mut parts: Vec<_> = ALL[1..].iter().map(trimmed).collect();
+
+        // What the headings, the short forms, and the usual prompt leave, and how much of that
+        // the queue and a longer prompt leave. Empty rows give way, but on a phone a thumb
+        // needs them.
+        let usual = heading(head).max(1) + if tall { 2 } else { 1 };
+        let free = |blank: bool| {
+            let count = |lines: &[Line]| match blank {
+                true => lines.len(),
+                false => lines.iter().filter(|line| !layout::is_blank(line)).count(),
+            };
+            let size = |lines: &Vec<Line>| match lines.len() {
+                0 => 0,
+                _ => count(lines) + layout::gap(lines, tall) * usize::from(blank),
+            };
+            let above = usize::from(blank && heading(head) == 0);
+            let prompt = above + count(head) + count(board);
+            let lists: usize = parts[1..].iter().map(|(_, lines)| size(lines)).sum();
+            let all = rows.saturating_sub(lists);
+            let left = all.saturating_sub(prompt + size(&parts[0].1));
+            (all.saturating_sub(prompt.min(usual)), left)
+        };
+        let (all, mut spare) = free(tall || narrow);
+        if tall && !narrow {
+            // The first few sessions, and two rows of the others, matter more than the empty
+            // rows between the lists.
+            spare = spare.max(free(false).1.min(SOME + 2));
+        }
+        let queue = parts[0].1.len();
+        let keeps = if self.has_tiles() { 0 } else { SOME };
+
+        let mut give = |which: Which, most: usize| {
+            let lines = &mut parts[which as usize - 1].1;
+            if lines.is_empty() || most == 0 {
+                return 0;
+            }
+            let had = lines.len();
+            let room = had - heading(lines) + most;
+            self.rooms[which as usize] = u16::try_from(room).ok();
+            *lines = layout::trim(self.lines(which));
+            lines.len().saturating_sub(had)
+        };
+        let half = (all / 2).min(spare.saturating_sub(keeps));
+        let missions = give(Which::Missions, half.div_ceil(3).max(2).min(half));
+        let usage = give(Which::Usage, half.saturating_sub(missions));
+        spare = spare.saturating_sub(missions + usage);
+        spare = spare.saturating_sub(give(Which::Sessions, spare));
+        // What the sessions don't need goes back to the others.
+        if high {
+            spare = spare.saturating_sub(REQUEST.saturating_sub(queue));
+        }
+        for (which, part) in [
+            (Which::Missions, 3),
+            (Which::Usage, 1),
+            (Which::Missions, 1),
+        ] {
+            spare = spare.saturating_sub(give(which, spare / part));
+        }
+        if high {
+            // These rows are empty, so nothing moves when more requests stand on them.
+            give(Which::Queue, spare);
+        }
+        parts
+    }
+
+    /// Adds the sessions in columns of their own.
+    fn wall(&mut self) {
+        let Some((first, across)) = self.columns.tiles else {
+            self.tiles.wall = Wall::default();
+            return;
+        };
+        let Tiles {
+            field,
+            groups,
+            at,
+            low,
+        } = self.sessions();
+        let height = match low {
+            true => Height::Three,
+            false if Columns::high(self.cols, self.rows) => Height::Tall,
+            false => Height::Low,
+        };
+        let rows = self.tile_rows();
+        let wall = Wall::new(groups, across, rows.len(), height);
+        let cx = self.cx(Which::Sessions);
+        let part = &mut self.parts[Which::Sessions as usize];
+        let mut at = at.filter(|key| wall.find(key).is_some());
+        if cx.focused && at.is_none() {
+            let was = self.tiles.at.as_ref();
+            let (column, top) = was.map_or((0, self.tiles.scroll.offset), |at| (at.1, at.2));
+            if let Some(place) = wall.near(column, top) {
+                part.go_to(&place.key, &self.home, &cx);
+                at = Some(place.key.clone());
+            }
+        }
+        let at = at.filter(|_| cx.focused);
+        let place = at.as_ref().and_then(|key| wall.find(key));
+        self.tiles.at = place.map(|p| (p.key.clone(), p.column, p.top));
+        // Their heading runs across all of them.
+        let over = first.over(across);
+        let width = over.width;
+        let head = part.head(&self.home, &Cx { width, ..cx });
+        let head = head.filter(|_| self.known).into_iter();
+        let head = head.flat_map(|head| head.rows(width, cx.tall, cx.focused));
+        let above = head.map(|line| (over, line));
+        let above = above.chain(field.into_iter().map(|line| (first, line)));
+        let above = (above.collect(), &wall);
+        let tile = |key: &str, rows| part.tile(key, &self.home, &Cx { rows, ..cx });
+        let scroll = &mut self.tiles.scroll;
+        self.frame
+            .tiles((first, rows), above, at.as_deref(), scroll, tile);
+        self.tiles.wall = wall;
+    }
+
+    /// Adds the column that shows more about one item: about the one under the pointer, or else
+    /// about the one with the highlight. While there is no more to say about these, it stays
+    /// as it was. At the start it shows the first request, or what changed last.
+    fn beside(&mut self) {
+        let Some(margins) = self.columns.side else {
+            self.side.shown = None;
+            self.shade();
+            return;
+        };
+        // Keep the previous preview until the new session has something to show.
+        if let Some(id) = self
+            .side
+            .start
+            .take_if(|id| self.home.session(id).is_some())
+        {
+            self.side.kept = Some((Which::Sessions, id));
+        }
+        let first = self.home.needs.first();
+        let newest = self
+            .home
+            .sessions
+            .iter()
+            .max_by_key(|session| session.updated);
+        let items = [
+            self.side.pointed.clone(),
+            self.highlighted(),
+            self.side.kept.clone(),
+            first.map(request),
+            newest.map(|session| (Which::Sessions, session.id.clone())),
+        ];
+        let found = items.into_iter().flatten().find_map(|item| self.more(item));
+        let (item, lines) = found.unzip();
+        if item != self.side.shown {
+            self.side.scroll = Scroll::default();
+        }
+        self.side.shown = item;
+        if let Some(item) = self.side.shown.as_ref().filter(|i| i.0 != Which::Prompt) {
+            self.side.kept = Some(item.clone());
+        }
+        self.shade();
+        // Enter does something else than usual for a moment, so a row says what.
+        let hidden = self.hidden_request();
+        let high = self.high();
+        let rows = high - hidden.as_ref().map_or(0, |_| high.min(2));
+        let which = self
+            .side
+            .shown
+            .as_ref()
+            .map_or(Which::Prompt, |item| item.0);
+        let (lines, scroll) = (lines.unwrap_or_default(), &mut self.side.scroll);
+        // All headings begin in the first row. Without one, that row stays empty.
+        let top = u16::from(lines.first().is_none_or(|line| line.form != Form::Rule));
+        let rows = top..rows.saturating_sub(1);
+        self.frame.beside(margins, rows, which, lines, scroll);
+        if let Some(title) = hidden {
+            let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
+            let line = (Which::Prompt, Line::new("", vec![words]));
+            let last = high.saturating_sub(2);
+            self.frame.foot(Region::Side, margins, last, line);
+        }
+    }
+
+    /// Marks what is under the pointer, and what the preview is about: a request, and also the
+    /// session that asks.
+    fn shade(&mut self) {
+        let under = self.pointer.and_then(|at| self.item_at(at));
+        let items = [under, self.side.shown.clone()].into_iter().flatten();
+        let items = items.map(|item| (self.need(item.0, &item.1).cloned(), item));
+        let items: Vec<_> = items.collect();
+        for row in &mut self.frame.rows {
+            let about = |(need, (which, key)): &(Option<Need>, Item)| match (need, row.which) {
+                (Some(need), Which::Queue) => is_about(&row.key, need),
+                (Some(need), Which::Sessions) => need.session.as_ref() == Some(&row.key),
+                _ => row.which == *which && row.key == *key,
+            };
+            row.shown = row.which != Which::Prompt && items.iter().any(about);
+        }
+    }
+
+    /// The item at this cell, if a tap can do something with it. The prompt is one big field.
+    fn item_at(&self, (col, row): (u16, u16)) -> Option<Item> {
+        let row = &self.frame.rows[self.frame.at(col, row)?];
+        let of_a_list = row.form == Form::Row && row.which != Which::Prompt;
+        if !of_a_list || row.region == Region::Side || row.key.is_empty() {
+            return None;
+        }
+        let taps = |other: &Row| other.tap.is_some() || other.spots.iter().any(|s| s.tap.is_some());
+        let mut all = self
+            .frame
+            .rows
+            .iter()
+            .filter(|other| other.item() == row.item());
+        all.any(taps).then(|| (row.which, row.key.clone()))
+    }
+
+    fn highlighted(&self) -> Option<Item> {
+        let row = &self.frame.rows[self.frame.target()?];
+        Some((row.which, row.key.clone()))
+    }
+
+    /// The request that this item of the queue is about.
+    fn need(&self, which: Which, key: &str) -> Option<&Need> {
+        let mut needs = self.home.needs.iter();
+        needs.find(|need| which == Which::Queue && is_about(key, need))
+    }
+
+    /// The title of the highlighted request, while the pointer has brought something else into
+    /// the preview. Someone who reads that must not answer the request with Enter.
+    fn hidden_request(&self) -> Option<String> {
+        let shown = self.side.shown.as_ref();
+        let shown = shown.filter(|_| self.side.pointed.is_some())?;
+        let item = self.highlighted().filter(|item| item != shown)?;
+        let (which, key) = (item.0, item.1.as_str());
+        let mut rows = self.frame.rows.iter();
+        rows.find(|row| row.asks && row.item() == (Region::Main, which, key))?;
+        let need = self.need(which, key);
+        if need.is_some_and(|need| shown.0 == which && is_about(&shown.1, need)) {
+            return None;
+        }
+        Some(need.map_or_else(|| "the request".into(), |need| need.from.clone()))
+    }
+
+    /// More about this item. Not every item has more. A session that asks for something stands
+    /// for its request.
+    fn more(&self, item: Item) -> Option<(Item, Vec<Line>)> {
+        let mut needs = self.home.needs.iter();
+        let asks = needs.find(|need| need.session.as_ref() == Some(&item.1));
+        let asks = asks.filter(|_| item.0 == Which::Sessions);
+        let asks = asks.map(request);
+        let all = [asks, Some(item)].into_iter().flatten();
+        let mut all = all.map(|item| (self.preview(&item), item));
+        let (lines, item) = all.find(|(lines, _)| !lines.is_empty())?;
+        Some((item, lines))
+    }
+
+    fn preview(&self, (which, key): &Item) -> Vec<Line> {
+        let cx = self.cx(*which);
+        let Some((width, rows)) = cx.beside.filter(|_| self.known && !key.is_empty()) else {
+            return Vec::new();
+        };
+        let cx = Cx {
+            width,
+            rows,
+            room: None,
+            focused: false,
+            ..cx
+        };
+        let part = &self.parts[*which as usize];
+        let lines = part.preview(key, &self.home, &cx);
+        let head = part.preview_head(key, &self.home, &cx);
+        let Some(head) = head.filter(|_| !lines.is_empty()) else {
+            return lines;
+        };
+        let head = head.rows(width, self.tall, false).into_iter();
+        let head = head.map(|line| Line {
+            key: key.clone(),
+            ..line
+        });
+        head.chain(lines).collect()
+    }
+
+    // ---- What the daemon sends only when it is asked ----
+
+    /// Notes what the new frame needs from the daemon.
+    fn want(&mut self) {
+        if !self.known {
+            return;
+        }
+        for which in ALL {
+            let cx = self.cx(which);
+            if let Some(request) = self.parts[which as usize].wants(&self.home, &cx) {
+                self.ask(which, request);
+            }
+        }
+        let start = self.tiles.scroll.offset;
+        let end = start + self.tile_rows().len();
+        let places = self.tiles.wall.places.iter();
+        let (tall, low): (Vec<_>, Vec<_>) = places
+            .filter(|p| p.top < end && p.top + p.rows > start)
+            .partition(|p| p.is_tall());
+        let mut sessions: Vec<_> = tall.iter().map(|p| p.key.clone()).collect();
+        if let Some((which, key)) = &self.side.shown {
+            sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
+        }
+        let rows = self.frame.rows.iter();
+        let rows = rows.filter(|row| row.which == Which::Sessions && row.region == Region::Main);
+        // A low tile has only the row about what goes on, as in the list.
+        let rows = rows.map(|row| &row.key).chain(low.iter().map(|p| &p.key));
+        let mut rows: Vec<_> = rows.cloned().collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let inline = self.columns.side.is_none() && !self.has_tiles();
+        let part = &self.parts[Which::Sessions as usize];
+        rows.retain(|id| {
+            if self.home.session(id).is_none() {
+                return false;
+            }
+            if inline && part.expanded(id) {
+                sessions.push(id.clone());
+                return false;
+            }
+            !sessions.contains(id)
+        });
+        sessions.sort_unstable();
+        sessions.dedup();
+        let wanted = InView { sessions, rows };
+        let same = match &self.look.sent {
+            Some(sent) => *sent == wanted,
+            // An earlier daemon doesn't know the request, so nobody sends it without a reason.
+            None => wanted.is_empty() && !self.look.reset,
+        };
+        if same {
+            self.look.due = None;
+        } else if self.look.wanted != wanted || self.look.due.is_none() {
+            let wait = self.look.sent.as_ref().map_or(0, |_| LOOK);
+            self.look.due = Some(self.ms + wait);
+        }
+        self.look.wanted = wanted;
+    }
+
+    /// Asks for the words of the sessions in view.
+    fn send_look(&mut self) {
+        if self.look.due.take_if(|due| self.ms >= *due).is_none() {
+            return;
+        }
+        let look = self.look.wanted.clone();
+        self.look.sent = Some(look.clone());
+        self.look.reset = false;
+        let InView { sessions, rows } = look;
+        // What goes on is soon out of date. A row that comes back into view asks again.
+        let seen = |id: &String| sessions.contains(id) || rows.contains(id);
+        let shown = &self.frame.rows;
+        self.home.live.retain(|now| {
+            let stays = seen(&now.id);
+            // Nobody asks about a closed session, and its row may be in view.
+            self.stale |= !stays && shown.iter().any(|row| row.key == now.id);
+            stays
+        });
+        // The words come with the feed, so nobody waits for this reply.
+        self.asked_so_far += 1;
+        let look = HomeRequest::Look { sessions, rows };
+        self.effects.push(Effect::Ask(self.asked_so_far, look));
+    }
+
+    // ---- What the person does ----
+
+    /// For a host that shows each change immediately.
+    pub fn input(&mut self, input: Input, ms: u64) {
+        self.catch_up();
+        self.shown(ms);
+        self.input_at(input, ms, ms);
+        self.shown(ms);
+    }
+
+    /// Only the guard uses the arrival time. Timers keep running while input waits.
+    pub(crate) fn input_at(&mut self, input: Input, ms: u64, arrived: u64) {
+        self.input_with(input, ms, arrived, &mut std::iter::empty().peekable());
+    }
+
+    pub(crate) fn input_with(
+        &mut self,
+        input: Input,
+        ms: u64,
+        arrived: u64,
+        more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
+    ) {
+        self.ms = ms;
+        if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
+            self.last_key = arrived;
+        }
+        self.tell_in_view(arrived);
+        // Keys that arrive together each act on what the one before them did.
+        self.catch_up();
+        self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
+        self.elsewhere = matches!(input, Input::Focus(false));
+        if !self.elsewhere {
+            self.words_due = self.words_due.map(|_| self.words_at + WORDS);
+        }
+        self.after_letters(&input, arrived);
+        if self.on_help(&input, arrived) {
+            return;
+        }
+        if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
+            return;
+        }
+        if self.paste_stopped() {
+            // A slow connection can bring the rest a page at a time. Insert each
+            // piece together so we don't lay out the screen for every letter.
+            if let Some(first) = pasted_letter(&input) {
+                let mut text = String::from(first);
+                while let Some(letter) = more.peek().and_then(pasted_letter) {
+                    text.push(letter);
+                    more.next();
+                }
+                self.paste(&text);
+                return;
+            }
+        }
+        match input {
+            Input::Key(key) => {
+                self.paste_notice.take_if(|n| !n.stopped);
+                self.key(key, arrived);
+            }
+            Input::PasteStopped(text) => {
+                self.paste_notice = Some(PasteNotice {
+                    stopped: true,
+                    rows: Vec::new(),
+                });
+                self.paste(&text);
+            }
+            Input::Paste(_) | Input::PasteEnd => {
+                if let Input::Paste(text) = input {
+                    self.paste(&text);
+                }
+                if let Some(notice) = &mut self.paste_notice {
+                    notice.stopped = false;
+                }
+            }
+            Input::Tap { col, row } => self.tap(col, row, arrived),
+            Input::Point { col, row } => self.point(col, row),
+            Input::Wheel { by, col } => {
+                self.still_until = ms + HOLD;
+                let scroll = self.scroll_of(self.columns.region(col));
+                (scroll.free, scroll.tapped) = (true, None);
+                scroll.offset = scroll.offset.saturating_add_signed(isize::from(by));
+            }
+            // What the terminal says about itself is for the painter.
+            Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
+            // It changes the pace. The pointer may have left too, and no terminal says so.
+            Input::Focus(here) => {
+                self.stale |= !here && self.pointer.take().is_some();
+                if !here && self.close_voice() {
+                    let words = "Voice stopped when you left this pane. Press F2 to go on.";
+                    self.say(words.into(), None);
+                    self.stale = true;
+                }
+            }
+        }
+    }
+
+    const fn scroll_of(&mut self, region: Region) -> &mut Scroll {
+        match region {
+            Region::Main => &mut self.scroll,
+            Region::Side => &mut self.side.scroll,
+            Region::Tiles => &mut self.tiles.scroll,
+        }
+    }
+
+    /// The pointer came to this cell. A light shade and the preview follow it. The highlight and
+    /// the text cursor stay where they are, because Enter can approve a command.
+    fn point(&mut self, col: u16, row: u16) {
+        let before = self.pointer.replace((col, row));
+        let before = before.and_then(|at| self.item_at(at));
+        let after = self.item_at((col, row));
+        // What the preview shows has the shade anyway.
+        let apart = |item: &Option<Item>| item.is_some() && *item != self.side.shown;
+        self.stale |= after != before && (apart(&before) || apart(&after));
+        let Some(at) = self.frame.at(col, row) else {
+            return;
+        };
+        let row = &self.frame.rows[at];
+        let item = (row.which, row.key.clone());
+        if row.region == Region::Tiles {
+            // A session that starts or closes moves the others, so it waits until the pointer
+            // has come to rest.
+            self.still_until = self.ms + HOLD;
+        }
+        let new = row.region != Region::Side && self.side.pointed.as_ref() != Some(&item);
+        // On the way from one item to the next, the preview stays.
+        if new && self.more(item.clone()).is_some() {
+            self.side.start = None;
+            self.side.pointed = Some(item);
+            self.stale = true;
+        }
+    }
+
+    fn key(&mut self, key: Key, arrived: u64) {
+        let plain = key == Key::plain(key.code);
+        let hidden = self.hidden_request().is_some();
+        let pointed = self.side.pointed.take();
+        self.pointer = None;
+        // These parts also press the button on Shift+Enter. In a field it types a newline.
+        let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
+        let enter =
+            key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
+        // Space on the summary switch also sends a yes, even if the wheel hid the price.
+        let space = self.focus == Which::Usage
+            && key.code == Code::Char(' ')
+            && self
+                .frame
+                .target()
+                .is_none_or(|at| self.frame.rows[at].is_summary_offer());
+        let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
+        self.pressed = enter.then_some(arrived);
+        self.still_until = self.ms + HOLD;
+        self.touched = true;
+        let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
+        if (enter || space) && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
+            return;
+        }
+        self.hush();
+        let quitting = std::mem::take(&mut self.quitting);
+        let ctrl = |c| key.ctrl && !key.alt && key.code == Code::Char(c);
+        let which = if ctrl('c') {
+            let speaks =
+                self.focus == Which::Prompt && self.parts[Which::Prompt as usize].is_busy();
+            if !speaks && self.parts[Which::Queue as usize].interrupt(key) {
+                if self.focus != Which::Queue {
+                    self.say(
+                        "Your answer stays where it is. Vapor didn't send it.".into(),
+                        None,
+                    );
+                }
+                return;
+            }
+            Which::Prompt
+        } else if ctrl('f') {
+            Which::Sessions
+        } else {
+            self.focus
+        };
+        if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
+            return;
+        }
+        let letter = key.letter();
+        if letter == Some('?') && self.parts[which as usize].awaits_text() {
+            return self.show_help(key, arrived);
+        }
+        match self.offer(which, key, arrived) {
+            Did::Pass => {}
+            Did::Letter(then) => return self.letter_acted(Some(which), key, then, arrived),
+            did => {
+                self.move_to(which);
+                self.done(which, did);
+                return;
+            }
+        }
+        match key.code {
+            _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
+            _ if ctrl('c') => {
+                self.quitting = true;
+                self.say("Press Ctrl+C again to quit.".into(), None);
+            }
+            Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
+            Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
+                self.move_to(Which::Sessions);
+            }
+            // No part has a use for these, so they turn the pages of the preview.
+            Code::PageUp | Code::PageDown if plain && self.columns.side.is_some() => {
+                self.side.pointed = pointed;
+                let page = self.high().saturating_sub(4).max(1).cast_signed();
+                let by = if key.code == Code::PageUp {
+                    -page
+                } else {
+                    page
+                };
+                let offset = &mut self.side.scroll.offset;
+                *offset = offset.saturating_add_signed(by.into());
+            }
+            Code::Esc if self.focus != Which::Prompt => self.move_to(Which::Prompt),
+            // The prompt has nothing to close, but a list under it or beside it does.
+            Code::Esc => {
+                let search = self.has_tiles() && self.parts[Which::Sessions as usize].open();
+                let search = search.then_some(Which::Sessions);
+                if let Some(open) = self.open_part().or(search) {
+                    let did = self.offer(open, key, arrived);
+                    self.done(open, did);
+                }
+            }
+            Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete | Code::F2
+                if self.focus != Which::Prompt && which == self.focus =>
+            {
+                let to = match letter {
+                    // Among the rows, these two aren't the start of a text.
+                    Some('?') => return self.show_help(key, arrived),
+                    Some('/') if self.shows(Which::Sessions) => Which::Sessions,
+                    _ => Which::Prompt,
+                };
+                self.move_to(to);
+                let did = self.offer(to, key, arrived);
+                self.done(to, did);
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves the highlight among the sessions in their own columns, and out of them at the left
+    /// and at the top. Other keys belong to the part.
+    fn walk(&mut self, code: Code) -> bool {
+        let page = self.tile_rows().len();
+        let at = self.tiles.at.as_ref().map(|at| at.0.as_str());
+        let leads = matches!(
+            code,
+            Code::Up
+                | Code::Down
+                | Code::Left
+                | Code::Right
+                | Code::Home
+                | Code::End
+                | Code::PageUp
+                | Code::PageDown
+        );
+        let to = self.tiles.wall.step(at, code, page).filter(|_| leads);
+        if let Some(key) = to.map(|place| place.key.clone()) {
+            self.go_to(&key);
+        } else if matches!(code, Code::Up | Code::Left) {
+            self.go_back();
+        }
+        leads
+    }
+
+    fn go_to(&mut self, tile: &str) {
+        let cx = self.cx(Which::Sessions);
+        self.parts[Which::Sessions as usize].go_to(tile, &self.home, &cx);
+    }
+
+    /// The highlight returns from the sessions to the place where it was before.
+    fn go_back(&mut self) {
+        let back = self.tiles.back.take().unwrap_or(Which::Prompt);
+        self.parts[Which::Sessions as usize].leave();
+        self.focus = back;
+        self.keep_focus();
+    }
+
+    /// The item with the highlight is in view and hasn't come or changed by itself a moment
+    /// ago. The wheel may have left a part of it behind an edge.
+    fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
+        if self.unread.is_some_and(|since| !since.held(arrived)) {
+            return false;
+        }
+        if self.focus == Which::Prompt {
+            return self.prompt_returned.is_none_or(|since| since.held(arrived));
+        }
+        let Some(at) = self.frame.target() else {
+            return false;
+        };
+        let row = &self.frame.rows[at];
+        // The search field can stay in view without its result, and the button of setup
+        // without the price above it.
+        if self.focus == Which::Sessions && row.cursor.is_some() || row.is_unread() {
+            return false;
+        }
+        if self.focus == Which::Sessions && self.has_tiles() {
+            let Some((key, ..)) = &self.tiles.at else {
+                return false;
+            };
+            // The wheel can move the selected tile without changing the selection.
+            if row.item() != (Region::Tiles, self.focus, key.as_str())
+                || !self.targets.settled(at, arrived)
+            {
+                return false;
+            }
+        }
+        !(scrolled && row.cut.hides()) && self.targets.steady(arrived)
+    }
+
+    fn offer(&mut self, which: Which, key: Key, arrived: u64) -> Did {
+        if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
+            return Did::Pass;
+        }
+        if which == Which::Queue && key == Key::plain(Code::Esc) && self.warn_before_close(arrived)
+        {
+            return Did::Done;
+        }
+        let cx = self.cx(which);
+        self.parts[which as usize].key(key, &self.home, &cx)
+    }
+
+    /// Esc drops the words. If the notice is out of view, repeat it
+    /// under the prompt before letting Esc close the field.
+    fn warn_before_close(&mut self, arrived: u64) -> bool {
+        let mut seen = self.targets.in_view(arrived);
+        if seen.any(|(_, key, _)| key == queue::FINISHED) {
+            return false;
+        }
+        let lines = self.lines(Which::Queue);
+        if !lines.iter().any(|row| row.key == queue::FINISHED) {
+            return false;
+        }
+        let mut rows = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == Which::Queue);
+        if !rows.any(|row| row.key == queue::FINISHED && row.asks) {
+            self.said = Some(Said {
+                key: queue::FINISHED,
+                words: queue::NOTICE.into(),
+                reply: None,
+            });
+        }
+        true
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.still_until = self.ms + HOLD;
+        self.touched = true;
+        self.pressed = None;
+        self.quitting = false;
+        self.scroll.follow();
+        self.tiles.scroll.follow();
+        (self.side.pointed, self.pointer) = (None, None);
+        self.hush();
+        let stopped = self.paste_stopped();
+        let insert = |screen: &mut Self| {
+            let cx = screen.cx(screen.focus);
+            let field = &mut screen.parts[screen.focus as usize];
+            if stopped {
+                field.paste_fragment(text, &screen.home, &cx)
+            } else {
+                field.paste(text, &screen.home, &cx)
+            }
+        };
+        let mut did = insert(self);
+        if did == Did::Pass && self.focus != Which::Prompt {
+            self.move_to(Which::Prompt);
+            did = insert(self);
+        }
+        self.done(self.focus, did);
+    }
+
+    fn tap(&mut self, col: u16, row: u16, arrived: u64) {
+        self.still_until = self.ms + HOLD;
+        self.touched = true;
+        // The rows may have moved since the frame that the person saw. The tap is about that one.
+        let unseen = self.shown_at.is_none_or(|at| arrived < at);
+        let before = self.before.as_ref().filter(|_| unseen);
+        let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
+        let hit = targets::hit(frame, col, row);
+        let is = |check: fn(&Targets, usize, u64) -> bool| {
+            hit.as_ref()
+                .is_some_and(|hit| check(targets, hit.row, arrived))
+        };
+        let (settled, read) = (is(Targets::settled), is(Targets::has_read));
+        let now = hit.as_ref().and_then(|hit| self.still_there(hit, before));
+        if let Some(notice) = self.paste_notice.take() {
+            let there = hit
+                .as_ref()
+                .is_some_and(|h| h.which == Which::Prompt && h.tap.0 == END_PASTE);
+            if there
+                || notice
+                    .rows
+                    .iter()
+                    .any(|(y, cols)| *y == row && cols.contains(&col))
+            {
+                return;
+            }
+            if notice.stopped {
+                // Keep the rest of the paste in this field.
+                self.paste_notice = Some(notice);
+                return;
+            }
+        }
+        self.pressed = Some(arrived);
+        self.quitting = false;
+        // Somebody aimed at what stood here before the words came.
+        if self.unread.is_some_and(|since| !since.held(arrived)) {
+            return;
+        }
+        let Some(hit) = hit else {
+            return;
+        };
+        let again = self
+            .tapped
+            .replace((arrived, hit.clone()))
+            .is_some_and(|(at, last)| {
+                arrived < at + HOLD
+                    && (last.which, last.row, last.tap) == (hit.which, hit.row, hit.tap.clone())
+            });
+        // Typing and the board never wait. Elsewhere a double tap is one tap, and a row that
+        // has just moved under the finger is not what the person aimed at.
+        if hit.which != Which::Prompt && (again || !settled) {
+            return;
+        }
+        let Some(row) = now.map(|at| &self.frame.rows[at]) else {
+            return;
+        };
+        let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
+        let unread = row.is_unread();
+        let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
+        let lists =
+            region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
+        let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
+        let tapped = item.next().filter(|_| lists).map(|first| {
+            let y = usize::from(first.y) + self.scroll.offset;
+            (row.which, row.key.clone(), y)
+        });
+        // Until all words of a request have been in the preview, a tap on an answer only brings
+        // them there, as one on the row does.
+        let Some(tap) = read.then_some(hit.tap).or(whole) else {
+            return;
+        };
+        let scroll = self.scroll_of(region);
+        // The rows stay where the finger found them.
+        (scroll.free, scroll.tapped) = (true, None);
+        // The tap may be about words that are out of view. They come into view first.
+        let hidden = cut.above.filter(|_| hit.which != Which::Prompt);
+        if let Some(offset) = hidden.or(cut.below.filter(|_| unread)) {
+            scroll.offset = offset;
+            return;
+        }
+        if unread {
+            return;
+        }
+        scroll.tapped = tapped;
+        if region != Region::Side {
+            // A finger doesn't point before it taps.
+            self.side.pointed = None;
+        }
+        self.hush();
+        if count && let Some(open) = self.open.filter(|which| *which != Which::Queue) {
+            // Moving the highlight alone leaves the list open. The first Esc can
+            // clear a search or go back from a question about a login.
+            let esc = Key::plain(Code::Esc);
+            self.offer(open, esc, arrived);
+            if self.parts[open as usize].open() {
+                self.offer(open, esc, arrived);
+            }
+        }
+        self.move_to(hit.which);
+        let cx = self.cx(hit.which);
+        let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
+        self.done(hit.which, did);
+    }
+
+    /// The row of this frame that the tap is about. If it hit the frame `before` this one, the
+    /// same row has to be in both.
+    fn still_there(&self, hit: &Hit, before: Option<&(Frame, Targets)>) -> Option<usize> {
+        let Some((frame, targets)) = before else {
+            return Some(hit.row);
+        };
+        let was = &frame.rows[hit.row];
+        // The last row is about the highlight.
+        let about = |frame: &Frame| {
+            let row = &frame.rows[frame.target()?];
+            Some((row.region, row.which, row.key.clone()))
+        };
+        if was.form == Form::Foot && about(frame) != about(&self.frame) {
+            return None;
+        }
+        self.frame.rows.iter().enumerate().position(|(at, row)| {
+            let mut taps = row.spots.iter().map(|spot| &spot.tap).chain([&row.tap]);
+            row.item() == was.item()
+                && taps.any(|tap| tap.as_ref() == Some(&hit.tap))
+                && (hit.which == Which::Prompt || self.targets.same(at, targets, hit.row))
+        })
+    }
+
+    /// The person's editor closed. Without text, nothing was saved, and `words` say why.
+    pub fn edited(&mut self, part: Which, text: Result<String, String>) {
+        self.stale = true;
+        match text {
+            Ok(text) => {
+                let cx = self.cx(part);
+                let did = self.parts[part as usize].edited(text, &self.home, &cx);
+                self.done(part, did);
+            }
+            Err(words) => self.say(words, None),
+        }
+    }
+
+    // ---- What the daemon does ----
+
+    pub fn daemon(&mut self, from: FromDaemon, ms: u64) {
+        self.ms = ms;
+        match from {
+            FromDaemon::Event(_) | FromDaemon::Offline { .. } => {
+                self.held.push_back(from);
+                self.settle(ms);
+            }
+            other => self.receive(other, ms),
+        }
+    }
+
+    /// Takes in what waited, once the screen has been still for a moment.
+    pub fn settle(&mut self, ms: u64) {
+        self.ms = ms;
+        self.send_look();
+        if self.letters.wake_at().is_some_and(|due| ms >= due) {
+            self.letters_count();
+        }
+        if ms >= self.still_until {
+            self.take_in(ms);
+        }
+        if self.words_due.is_some_and(|due| ms >= due) {
+            (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    fn take_in(&mut self, ms: u64) {
+        while let Some(event) = self.held.pop_front() {
+            if self.away.is_none() && only_words(&event) {
+                let pace = if self.elsewhere { GLANCE } else { WORDS };
+                self.words_due = Some(ms.max(self.words_at + pace));
+            } else {
+                (self.by_daemon, self.stale) = (true, true);
+            }
+            self.receive(event, ms);
+        }
+        if let Some(away) = &mut self.away
+            && away.say_at.take_if(|at| ms >= *at).is_some()
+        {
+            (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    fn receive(&mut self, event: FromDaemon, ms: u64) {
+        match event {
+            FromDaemon::Offline { words, stuck } => {
+                let waits = match self.away.take() {
+                    Some(away) => away.say_at,
+                    None => Some(ms + PATIENCE),
+                };
+                let say_at = waits.filter(|_| !stuck);
+                self.away = Some(Away {
+                    words,
+                    stuck,
+                    say_at,
+                });
+            }
+            FromDaemon::Restart => {
+                // The feed has stopped trying. Clear even a notice still waiting
+                // for the person to stop typing.
+                self.held
+                    .retain(|e| !matches!(e, FromDaemon::Offline { .. }));
+                self.away = None;
+                (self.by_daemon, self.stale) = (true, true);
+                self.effects.push(Effect::End(Exit::Restart));
+            }
+            FromDaemon::Event(event) => {
+                self.away = None;
+                self.change(event);
+            }
+            FromDaemon::Reply(number, reply) => self.reply(number, reply),
+        }
+    }
+
+    /// Somebody speaks into one of the parts.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.parts.iter().any(|part| part.is_busy())
+    }
+
+    /// Closes an open microphone, whichever part has it. What was said stays there.
+    pub(crate) fn close_voice(&mut self) -> bool {
+        let mut open = false;
+        for part in &mut self.parts {
+            open |= part.hush();
+        }
+        open
+    }
+
+    /// Setup or the folder picker learned something about this computer.
+    pub fn learned(&mut self, ms: u64) {
+        self.ms = ms;
+        // What somebody says is their own doing, like a key, so Enter needn't wait after it.
+        self.by_daemon |= !self.is_busy();
+        self.stale = true;
+        // What a thread has read or heard is for one of these two.
+        for which in [Which::Prompt, Which::Queue] {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
+        }
+        self.welcome();
+    }
+
+    /// Someone new starts with the button that adds a harness, and then with what Vapor does by
+    /// itself. That list doesn't interrupt anybody: who does something finds it as one row.
+    fn welcome(&mut self) {
+        if !self.touched && self.starting() {
+            self.move_to(Which::Setup);
+        }
+        let setup = &mut self.parts[Which::Setup as usize];
+        if self.focus != Which::Setup && setup.open() {
+            setup.leave();
+        }
+        self.keep_focus();
+    }
+
+    /// The first login is there, or the person kept the list. The prompt is the next step, also
+    /// when setup asks something else.
+    fn go_on(&mut self, was_starting: bool) {
+        if was_starting && !self.starting() && self.focus == Which::Setup {
+            self.return_to_prompt();
+        }
+    }
+
+    fn change(&mut self, event: HomeEvent) {
+        let was_starting = self.starting();
+        match event {
+            HomeEvent::All(home) => {
+                self.home = *home;
+                self.known = true;
+                self.missed = false;
+                self.look.reset |= self.look.sent.take().is_some_and(|look| !look.is_empty());
+            }
+            HomeEvent::Change(_) if self.missed => return,
+            HomeEvent::Change(change) => {
+                if self.home.apply(*change).is_err() {
+                    self.missed = true;
+                    self.effects.push(Effect::Reopen);
+                    return;
+                }
+            }
+        }
+        for which in ALL {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
+        }
+        self.go_on(was_starting);
+        self.welcome();
+    }
+
+    fn reply(&mut self, number: u64, reply: HomeReply) {
+        let Some(Asked { part, request }) = self.asked.remove(&number) else {
+            return;
+        };
+        if let HomeRequest::Start { key, .. } = &request
+            && self.side.start.as_ref() == Some(key)
+        {
+            self.side.start = match &reply {
+                HomeReply::Started { id } => Some(id.clone()),
+                _ => None,
+            };
+        }
+        (self.by_daemon, self.stale) = (true, true);
+        let draft = matches!(reply, HomeReply::Draft { .. });
+        let part = if draft { Which::Prompt } else { part };
+        let was_starting = self.starting();
+        let cx = self.cx(part);
+        let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
+        if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
+            self.return_to_prompt();
+            return;
+        }
+        if let Did::And(Then::Say(words)) = did {
+            self.say(words, Some(Since::Pending));
+            self.keep_focus();
+        } else {
+            self.done(part, did);
+        }
+        self.go_on(was_starting);
+    }
+
+    // ---- What follows ----
+
+    fn done(&mut self, part: Which, did: Did) {
+        if let Did::And(then) | Did::Letter(Some(then)) = did {
+            match then {
+                Then::Ask(request) => self.ask(part, request),
+                Then::Focus(which) => self.move_to(which),
+                Then::Tap(which, tap) => {
+                    self.move_to(which);
+                    let cx = self.cx(which);
+                    let did = self.parts[which as usize].tap(&tap, &self.home, &cx);
+                    self.done(which, did);
+                }
+                Then::Say(words) => self.say(words, None),
+                Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Keys => self.help = Some(Scroll::default()),
+                Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
+            }
+        }
+        self.keep_focus();
+    }
+
+    fn ask(&mut self, part: Which, mut request: HomeRequest) {
+        if let HomeRequest::Open { from, .. } = &mut request {
+            *from = from.take().or_else(|| self.block.clone());
+        }
+        if let HomeRequest::FindClosed { words } = &request {
+            // Both the list and the wide search ask again when the field clears.
+            self.searching = !words.is_empty();
+            // Only the newest search still matters.
+            self.asked.retain(|_, a| {
+                !(a.part == part && matches!(a.request, HomeRequest::FindClosed { .. }))
+            });
+        }
+        if let HomeRequest::Start { key, choice, .. } = &request {
+            // The daemon uses the prompt's key as the session ID. The feed can arrive
+            // before the reply that names it.
+            let session = part == Which::Prompt
+                && self.focus == part
+                && matches!(choice.target, Target::Model(_));
+            self.side.start = session.then(|| key.clone());
+            self.effects.push(Effect::Started);
+        }
+        self.asked_so_far += 1;
+        let asked = Asked {
+            part,
+            request: request.clone(),
+        };
+        self.asked.insert(self.asked_so_far, asked);
+        self.effects.push(Effect::Ask(self.asked_so_far, request));
+    }
+
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
+    fn say(&mut self, words: String, reply: Option<Since>) {
+        self.said = Some(Said {
+            key: CHOICE,
+            words,
+            reply,
+        });
+    }
+
+    fn hush(&mut self) {
+        self.said.take_if(|said| match said.reply {
+            None => true,
+            Some(Since::Pending) => false,
+            Some(Since::Shown(at)) => self.ms.saturating_sub(at) >= READ,
+        });
+    }
+
+    fn move_to(&mut self, which: Which) {
+        if which == self.focus {
+            return;
+        }
+        // The queue can keep its place while the highlight is away, but nobody speaks into it.
+        self.parts[self.focus as usize].hush();
+        self.side.start = None;
+        let order = self.order();
+        let place = |which| order.iter().position(|w| *w == which);
+        let from = if place(which) > place(self.focus) {
+            From::Above
+        } else {
+            From::Below
+        };
+        if which == Which::Sessions && self.has_tiles() {
+            // The part keeps its place, so that the highlight can go back there. Only what is
+            // open under the prompt closes at once.
+            self.tiles.back = Some(self.focus);
+            if self.focus == Which::Prompt {
+                self.parts[Which::Prompt as usize].leave();
+            }
+        } else {
+            self.parts[self.focus as usize].leave();
+            if let Some(back) = self.tiles.back.take() {
+                self.parts[back as usize].leave();
+            }
+        }
+        self.focus = which;
+        self.prompt_returned = None;
+        let cx = self.cx(which);
+        self.parts[which as usize].enter(from, &self.home, &cx);
+    }
+
+    /// Moves the highlight to the next part that shows something.
+    fn step(&mut self, down: bool) {
+        let open = self.open_part().filter(|_| self.alone);
+        let shown: Vec<_> = self
+            .order()
+            .into_iter()
+            .filter(|which| {
+                let beside = *which == Which::Sessions && self.has_tiles();
+                let under = open.is_none_or(|open| open == *which) || beside;
+                [Which::Prompt, self.focus].contains(which) || under && self.shows(*which)
+            })
+            .collect();
+        let at = shown.iter().position(|w| *w == self.focus).unwrap_or(0);
+        let next = if down {
+            shown.get(at + 1)
+        } else {
+            at.checked_sub(1).and_then(|i| shown.get(i))
+        };
+        let Some(next) = next.copied() else {
+            return;
+        };
+        self.move_to(next);
+        // From above, the highlight comes to the first one, wherever it was before.
+        let first = self.tiles.wall.places.first();
+        let first = first.filter(|_| next == Which::Sessions && self.has_tiles());
+        if let Some(key) = first.map(|place| place.key.clone()) {
+            self.go_to(&key);
+        }
+    }
+
+    /// A part that has nothing left to show can't keep the highlight.
+    fn keep_focus(&mut self) {
+        self.measure();
+        if self.focus != Which::Prompt && !self.shows(self.focus) {
+            self.return_to_prompt();
+        }
+    }
+
+    /// Enter may still be meant for the part that just disappeared.
+    fn return_to_prompt(&mut self) {
+        self.move_to(Which::Prompt);
+        self.prompt_returned = Some(Since::Pending);
+        self.touched = false;
+    }
+}
+
+/// The item of the queue for a request.
+fn request(need: &Need) -> Item {
+    (Which::Queue, need.id.clone())
+}
+
+/// This item of the queue is about that request. Each version and each page of a request can
+/// have a key of its own, which starts with the ID.
+fn is_about(key: &str, need: &Need) -> bool {
+    let rest = key.strip_prefix(need.id.as_str());
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Nothing changed but what the sessions say.
+fn only_words(from: &FromDaemon) -> bool {
+    let FromDaemon::Event(HomeEvent::Change(change)) = from else {
+        return false;
+    };
+    let HomeChange {
+        version: _,
+        rex: None,
+        groups: None,
+        sessions,
+        gone,
+        chapters,
+        closed: None,
+        recently_closed: None,
+        settings: None,
+        needs: None,
+        missions: None,
+        usage: None,
+        models: None,
+        choices: None,
+        recent,
+        live,
+    } = &**change
+    else {
+        return false;
+    };
+    let words = !recent.is_empty() || !live.is_empty();
+    words && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
+}
+
+/// How many of a part's rows are its heading.
+fn heading(lines: &[Line]) -> usize {
+    lines.iter().filter(|line| line.key == HEAD).count()
+}
+
+/// The words in at most this many rows.
+fn few(words: &str, width: usize, most: usize) -> Vec<String> {
+    let mut rows = wrap(words, width, 0);
+    if rows.len() > most {
+        rows.truncate(most);
+        if let Some(last) = rows.last_mut() {
+            *last = cut(&format!("{last}…"), width);
+        }
+    }
+    rows
+}
+
+/// Puts words in the place of the choice line, or under the prompt when that is hidden.
+fn speak(head: &mut Vec<Line>, words: Vec<Line>) {
+    match head.iter().position(|l| l.key == CHOICE) {
+        Some(at) if !words.is_empty() => {
+            head.splice(at..=at, words);
+        }
+        _ => head.extend(words),
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod whole;

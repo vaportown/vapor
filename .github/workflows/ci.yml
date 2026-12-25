@@ -3,843 +3,218 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-  # Pull requests always report Required, including those that skip the builds.
   pull_request:
-  # By hand: every job, and the heavy model configurations.
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
+# Only newer commits on the same pull request replace a run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_TERM_COLOR: always
-  # Python tests must not leave __pycache__ folders in the checkout.
   PYTHONDONTWRITEBYTECODE: "1"
 
+# One run shows every failure, so a step also runs when an earlier one has failed.
 jobs:
-  changes:
-    name: Detect changed scopes
+  lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      code: ${{ steps.filter.outputs.code }}
-      tla: ${{ steps.filter.outputs.tla }}
-      tlaheavy: ${{ steps.filter.outputs.tlaheavy }}
-      lean: ${{ steps.filter.outputs.lean }}
-      kani: ${{ steps.filter.outputs.kani }}
-      tamarin: ${{ steps.filter.outputs.tamarin }}
-      macos: ${{ steps.filter.outputs.macos }}
-      view: ${{ steps.filter.outputs.view }}
-      shadow: ${{ steps.filter.outputs.shadow }}
-      vocab: ${{ steps.filter.outputs.vocab }}
-      client: ${{ steps.filter.outputs.client }}
-      release: ${{ steps.filter.outputs.release }}
-      release_version: ${{ steps.filter.outputs.release_version }}
-      apple_sdk: ${{ steps.filter.outputs.apple_sdk }}
-      local_files: ${{ steps.filter.outputs.local_files }}
-      paired_preview: ${{ steps.filter.outputs.paired_preview }}
-      windows: ${{ steps.filter.outputs.windows }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - &checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Check names and citations against the pinned spec
-        uses: vaportown/vapor-spec@5dcc97e812393c90ec67b0453aada4634b792734 # main 2026-12-19
-        with:
-          require-ledger: 'true'
-      - name: Install the verified Cumulus release
-        uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
-      - name: Check claim prose and diagram labels apart from wire names
-        run: bash scripts/test-cumulus-language.sh
-      - name: Find passages that lost their last claim
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: cumulus coverage --since "$BASE" --fail-on-loss --fail-on-exclusion --candidates
-      - name: Check which claims each source edit affects
-        run: |
-          cumulus test
-          python3 -IB scripts/check-journey-claims.py
-          python3 -IB scripts/check-readme-claims.py
-      - name: Check passages affected by the integration commit
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: cumulus check --require-reviews --selectors --since "${BASE:-HEAD}"
-      - name: Replay a documentation move and a Field evidence limit change
-        run: bash scripts/test-cumulus-field.sh
-      - name: Check PR paths against the integration commit
-        run: python3 scripts/test-ci-pr-scopes.py
-      - name: Compare the expected observations and their sources with the base
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          python3 -IB specs/test_observe.py
-          # Use the base reader for the comparison. The first deployment has
-          # a quota fixture on the base but no reader yet.
-          reader=specs/observe.py
-          if test -n "$BASE"; then
-            prior=$(git ls-tree --name-only "$BASE" -- "$reader")
-            if test -n "$prior"; then
-              git show "$BASE:$reader" > "$RUNNER_TEMP/base-observe.py"
-              reader="$RUNNER_TEMP/base-observe.py"
-            fi
-          fi
-          python3 -IB "$reader" plan --base "${BASE:-HEAD}" --preserve
-      - id: filter
-        env:
-          EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ "$EVENT" != "pull_request" ]; then
-            for scope in code tla lean kani tamarin macos view shadow vocab client local_files; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
-            {
-              # The heavy model configurations run on pull requests that change
-              # their models and by hand (formal-tla-heavy), never on a push.
-              echo "tlaheavy=false"
-              # A push to main builds no release archives; a tag does, in release.yml.
-              echo "release=false"
-              echo "release_version=false"
-              echo "apple_sdk=false"
-              echo "windows=false"
-              # Preview transport is an opt-in qualification on matching PRs and manual runs.
-              if [ "$EVENT" = workflow_dispatch ]; then echo "paired_preview=true"; else echo "paired_preview=false"; fi
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # The jobs check out GitHub's synthetic merge. A comparison with the
-          # topic head alone also sees independent changes already on the base.
-          # Disable rename detection so moving a file out of a governed path
-          # still selects the checks for its old name.
-          read -r MERGE_BASE MERGE_HEAD EXTRA <<< "$(git show -s --format=%P HEAD 2>/dev/null || true)"
-          if ! checkout=$(git rev-parse HEAD) || [ "$checkout" != "$GITHUB_SHA" ] ||
-             [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] ||
-             [[ ! "$MERGE_HEAD" =~ ^[0-9a-f]{40}$ ]] ||
-             [ "$MERGE_HEAD" != "$PR_HEAD" ] || [ -n "$EXTRA" ] ||
-             ! git cat-file -e "$PR_BASE^{commit}" 2>/dev/null ||
-             ! git cat-file -e "$MERGE_BASE^{commit}" 2>/dev/null ||
-             ! git cat-file -e "$MERGE_HEAD^{commit}" 2>/dev/null ||
-             ! git merge-base --is-ancestor "$PR_BASE" "$MERGE_BASE" ||
-             ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" HEAD) ||
-             grep -q '^"' <<< "$DIFF"; then
-            # Missing parents, an unexpected integration, or a quoted filename:
-            # there is no dependable line-oriented path list.
-            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files paired_preview release release_version apple_sdk windows; do
-              echo "$scope=true" >> "$GITHUB_OUTPUT"
-            done
-            exit 0
-          fi
-          grep -Eq '^(crates/(vapord/src/(session_approval/input|relay/paired)|vapor-(proto|store)/src/(session_input|session_views/paired)|vapor-app-core/src/network_session/paired_input)(\.rs$|/)|Cargo\.(toml|lock)$|crates/vapord/(Cargo\.toml$|src/(lib\.rs$|files(\.rs$|/)))|crates/vapor-files/|crates/vapor-app-core/(Cargo\.toml$|src/sealed_files(\.rs$|/preview\.rs$))|crates/vapor-os/src/(object_dir|import_file)\.rs$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "paired_preview=true" >> "$GITHUB_OUTPUT" || echo "paired_preview=false" >> "$GITHUB_OUTPUT"
-          # The Windows tests compile the routing examples and the publisher key into their binaries.
-          grep -Eq '^(crates/|Cargo\.(toml|lock)$|README\.md$|docs/programmable-routing\.md$|registry/publisher\.pub$|scripts/test-terminal-profile\.py$|\.github/workflows/(ci|windows-host-qualification)\.yml$)' <<< "$DIFF" && echo "windows=true" >> "$GITHUB_OUTPUT" || echo "windows=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(files|device|relay-verifier)/|crates/vapor-(store|app-core)/(Cargo\.toml$|src/sealed(_files)?(/|\.rs$))|crates/vapor-(store/src/(replication|session_views)|app-core/src/mobile_replica)\.rs$|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|scripts/(check-sealed(-flight)?|build-sealed-verifier)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-          # The Rust targets compile these guides. The steps above check Cumulus metadata.
-          if grep -Evq '^(docs/|cumulus(\.(reviews|tests))?\.json$|$)' <<< "$DIFF" ||
-             grep -Eq '^docs/(events|field-memory|mission-delivery|programmable-routing|programs)\.md$' <<< "$DIFF"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-          grep -Eq '^(specs/|Cargo\.(toml|lock)$|crates/vapor-(core|kernel|sim|proto)/|crates/vapor/src/swap(\.rs$|/)|crates/vapor/tests/e2e_pty_rotation\.rs$|crates/vapor-store/src/(missions|mission_effects|sealed/)|crates/vapord/src/(missions|mission_executor|trigger_runs)|crates/vapor-triggers/src/definition\.rs$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(proofs/|crates/vapor-(core|proto)/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/vapor-vt/|scripts/(check|test)-kani\.py$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(Package\.swift$|swift/|scripts/test-agent\.py$|crates/vapor-providers/src/judge/agent\.rs$|crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' <<< "$DIFF" && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/(vapor-view(-peers)?|vapor-app-core|vapor-os)/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(crates/(vapor-vocab|vapor-events|vapor-client)/|crates/vapord/|crates/vapor-store/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-client|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "client=true" >> "$GITHUB_OUTPUT" || echo "client=false" >> "$GITHUB_OUTPUT"
-          # Compare the integration with its first parent. A base-only version bump
-          # must not make a dependency edit pay for another link on each platform.
-          if grep -Fxq 'Cargo.toml' <<< "$DIFF"; then
-            python3 -IB - "$MERGE_BASE" >> "$GITHUB_OUTPUT" <<'PY'
-          import subprocess, sys, tomllib
-
-          def version(revision):
-              raw = subprocess.check_output(["git", "show", revision + ":Cargo.toml"])
-              return tomllib.loads(raw.decode())["workspace"]["package"]["version"]
-
-          print("release_version=" + str(version(sys.argv[1]) != version("HEAD")).lower())
-          PY
-          else
-            echo "release_version=false" >> "$GITHUB_OUTPUT"
-          fi
-          # Every input of the release builds. This is the only copy of the list:
-          # add a path here when release-build.yml starts to read it.
-          RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
-          RELEASE="$RELEASE"'|scripts/(install\.sh|stage-[^/]*\.sh|trail-release\.sha256|backfill-prompt-history\.py|runtime-sizes\.py)$'
-          RELEASE="$RELEASE"'|scripts/(check-(linux-gnu|apple-sqlite)-abi\.py|package-app-core-xcframework\.sh|test-release-archive\.py|test-install[^/]*\.py)$'
-          RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
-          RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-suites\.py|test-(host-health-record|passive-host-health)\.py|runtime-footprint-child\.c)$'
-          RELEASE="$RELEASE"'|scripts/(test-field-feedback-package|eval-field-retrieval)\.py$'
-          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|terminal-profile|chapter-reader|mission-lifecycle|mission-keep|mission-edit|mission-fuel|turn-system-mission|panel-readers|selection-disclosure|session-approval)\.py$'
-          RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
-          grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
-
-      - name: Check tracked files and the Field schema when the Rust jobs are skipped
-        if: steps.filter.outputs.code == 'false'
-        run: |
-          python3 -I scripts/check-tracked-files.py
-          python3 -I -B scripts/test-field-retrieval-eval.py Grades.test_portable_grade_schema_matches_the_envelope_vocabulary
-
-  windows:
-    needs: changes
-    if: needs.changes.outputs.windows == 'true'
-    uses: ./.github/workflows/windows-host-qualification.yml
-
-  fast:
-    name: Fast (Linux fmt + clippy + unit + PBT + DST)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - &rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Ensure system libsqlite3-dev
+      - &sqlite
+        name: Install SQLite headers if missing
         run: |
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libsqlite3-dev
           fi
-      - name: Fetch the base commit for the platform ledger
+      - name: Install Lua for the scripts that run inside Rex
+        run: sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends lua5.4
+      - &restore
+        name: Start from the last build of main
         if: github.event_name == 'pull_request'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: git fetch --no-tags --depth=1 origin "$BASE"
-      - name: Verify repo hygiene & crate boundaries
-        env:
-          PLATFORM_LEDGER_BASE: ${{ github.event.pull_request.base.sha }}
-        run: bash scripts/verify-repo.sh
-      - name: Check the release manifest writer
-        run: python3 -I scripts/test-release-manifest.py
-      - name: Check prompt import limits and retries
-        run: python3 -I scripts/test-prompt-history-limits.py
-      - name: Enforce cargo-deny supply-chain policy
-        # The Docker action also downloads this release. Fetch it directly
-        # so registry throttling cannot prevent the job from even starting.
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci.sh restore "${BUILD:-$GITHUB_JOB}"
+      - run: bash scripts/verify-repo.sh
+      - name: Check that the Mac's jobs have every test together
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci.sh every_test core programs rest
+      - name: Check dependency advisories, licenses, bans, and sources
+        if: ${{ !cancelled() }}
         run: |
-          set -euo pipefail
           version=0.22.2
           tool="cargo-deny-$version-x86_64-unknown-linux-musl"
           expected=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
           stage=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
-          curl --proto '=https' --proto-redir '=https' --fail --show-error --silent --location \
-            --retry 3 --retry-max-time 90 --connect-timeout 10 --max-time 40 \
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 40 \
             -o "$stage/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$tool.tar.gz"
           printf '%s  %s\n' "$expected" "$stage/deny.tar.gz" | sha256sum --check --strict
           tar -xzf "$stage/deny.tar.gz" -C "$stage" --strip-components=1 "$tool/cargo-deny"
-          "$stage/cargo-deny" --log-level warn --manifest-path ./Cargo.toml --all-features check advisories licenses bans sources
+          "$stage/cargo-deny" --log-level warn --all-features check advisories licenses bans sources
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
-      - name: Run workspace tests & enforce workspace time budget
-        run: bash scripts/check-budgets.sh --dev
-      - name: Check Mission prompts, quota decisions, and session icon costs
-        run: |
-          python3 -IB specs/observe.py run --job fast --json > "$RUNNER_TEMP/fast.json"
-          python3 -IB specs/observe.py check --job fast < "$RUNNER_TEMP/fast.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+      - &clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+      - &pack
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: bash scripts/ci.sh pack
+      - &save
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: observations-fast
-          path: ${{ runner.temp }}/fast.json
-          retention-days: 7
+          name: build-${{ env.BUILD || github.job }}
+          path: ${{ runner.temp }}/build.tar.zst
           if-no-files-found: error
-      - name: Install the verified Cumulus release for the Field replay
-        uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
-      - name: Exercise passage retrieval and Field permissions in memory
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          compression-level: 0
+          retention-days: 3
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - *rust
+      - *sqlite
+      - *restore
+      - run: cargo test --locked --workspace --doc
+      - name: Time the workspace tests after compilation
+        if: ${{ !cancelled() }}
         run: |
-          # Run the guide command on main and when its inputs change. Other
-          # pull requests can reuse the libraries from the workspace tests.
-          if [[ -n "$BASE" ]] &&
-             git diff --quiet "$BASE" HEAD -- Cargo.lock Cargo.toml 'crates/*/Cargo.toml' crates/vapor-search/examples docs/field-memory.md; then
-            cargo build --locked --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --example cumulus_field
-            target/debug/examples/cumulus_field
-          else
-            cargo run --locked -p vapor-search --example cumulus_field
-          fi
-      - name: Observe logind idle inhibition and process-death cleanup
+          cargo test --locked --workspace --all-targets --no-run
+          sync
+          # The tests write many small files, which took a tenth of the time on a slow disk.
+          # Without the second variable, git words an error differently in a folder of its own
+          # file system, and a test reads that error.
+          mkdir /dev/shm/tests
+          export TMPDIR=/dev/shm/tests GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+          python3 -I - <<'PY'
+          import json, subprocess, time
+
+          with open("budgets.json") as file:
+              limit = json.load(file)["budgets"]["workspace_test_ms"]["max"]
+          # Retry a slow run on a busy host, but not a failed one.
+          for _ in range(3):
+              start = time.monotonic()
+              subprocess.run(["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-fail-fast", "--quiet"], check=True)
+              elapsed = (time.monotonic() - start) * 1000
+              print(f"Workspace tests took {elapsed:.1f} ms (limit {limit} ms).", flush=True)
+              if elapsed <= limit:
+                  break
+          else:
+              raise SystemExit("All three runs exceeded the workspace test budget.")
+          PY
+      - &long
+        if: ${{ !cancelled() }}
+        run: bash scripts/long-tests.sh
+      - name: Check idle inhibition and cleanup after process exit
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake
           python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
+      - *pack
+      - *save
 
-  fast-release:
-    name: Fast (Linux release budgets & host qualification)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: fast-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Ensure system libsqlite3-dev
-        run: |
-          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
-          fi
-      - name: Run release performance and binary size budgets
-        run: bash scripts/check-budgets.sh --release-budgets
-      - name: Verify Mission recovery, spare-capacity admission, and packaged file commands
-        run: |
-          sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/mission-release"
-          bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
-          python3 scripts/runtime-suites.py "$RUNNER_TEMP/mission-release"
-
-  local-files:
-    name: Qualify local import and sealed sync
-    needs: changes
-    if: needs.changes.outputs.local_files == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: clippy
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check the local library has no filesystem watcher dependency
-        run: |
-          cargo tree --locked -p vapor-files --edges normal --prefix none > "$RUNNER_TEMP/file-deps"
-          if grep -E '^(notify|inotify|fsevent-sys|notify-debouncer[^ ]*) v' "$RUNNER_TEMP/file-deps"; then exit 1; fi
-      - name: Ingest and read back a one-GiB import
-        run: cargo run --locked --release -p vapor-files --example qualify_ingest
-      - name: Check the optional companion and the group verifier
-        run: bash scripts/check-sealed.sh
-
-  paired-preview:
-    name: Paired file preview and session input
-    needs: changes
-    if: needs.changes.outputs.paired_preview == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Verify opt-in file previews and session input with synthetic grants
-        run: cargo test --locked -p vapord --lib --features paired-file-preview,paired-session-input -- files::tests::paired_files session_approval::input::phone relay::paired::input
-
-  mission-shadow:
-    name: Mission shadow repair and contention
-    needs: changes
-    if: needs.changes.outputs.shadow == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: |
-          cargo test --locked --release -p vapor-store --lib mission_shadow::tests:: -- --nocapture --test-threads=1
-
-  # Three legs, each within the limit; Required reads the job's result, which
-  # fails if any leg fails, times out, or is cancelled.
-  formal-tla:
-    name: Formal (TLA+ model check & trace validation)
-    needs: changes
-    if: needs.changes.outputs.tla == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  # A Mac needs ten minutes to compile everything, so three of them share the packages.
+  mac:
+    name: mac ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        part: [sync, sync-guards, mission]
+        part: [core, programs, rest]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BUILD: mac-${{ matrix.part }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - id: tlc
+      - *checkout
+      - *rust
+      - *restore
+      # With this program inside, the tests hear a recorded prompt.
+      - name: Build the program that listens
+        if: matrix.part == 'rest'
         run: |
-          digest=$(python3 specs/tla2tools.py --sha256)
-          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-      - name: Restore cached tla2tools.jar
-        id: tla-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.local/share/tla2tools.jar
-          key: tla2tools-${{ steps.tlc.outputs.sha256 }}
-      - name: Check the cold installer and cached digest
-        run: python3 specs/test_tla2tools.py
-      - name: Check search results and worker failures
-        if: matrix.part == 'sync'
-        run: python3 -IB specs/test_check.py
-      - name: Check TLA+ specs
-        env:
-          TLA_SET: main-${{ matrix.part }}
-        run: bash specs/check.sh
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: matrix.part == 'mission'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: matrix.part == 'mission'
-        with:
-          shared-key: rotation-traces
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Replay rotation observations against InPlaceRotation
-        if: matrix.part == 'mission'
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_INCREMENTAL: "0"
-        run: |
-          python3 -IB specs/observe.py run --job formal-tla --json > "$RUNNER_TEMP/rotation.json"
-          python3 -IB specs/observe.py check --job formal-tla < "$RUNNER_TEMP/rotation.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.part == 'mission'
-        with:
-          name: observations-formal-tla
-          path: ${{ runner.temp }}/rotation.json
-          retention-days: 7
-          if-no-files-found: error
-      - name: Save cached tla2tools.jar
-        if: github.ref == 'refs/heads/main' && matrix.part == 'sync' && steps.tla-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.local/share/tla2tools.jar
-          key: tla2tools-${{ steps.tlc.outputs.sha256 }}
+          sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
+          echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
+      - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+        if: matrix.part == 'core'
+      - run: bash scripts/ci.sh tests ${{ matrix.part }}
+        if: ${{ !cancelled() }}
+      - run: bash scripts/ci.sh long ${{ matrix.part }}
+        if: ${{ !cancelled() }}
+      - name: Upgrade over a running daemon
+        if: ${{ !cancelled() && matrix.part == 'programs' }}
+        run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
+      - *pack
+      - *save
 
-  # Not required: the passing runs of the sync models at their documented
-  # bounds, one job per set, on pull requests that change those models and
-  # by hand. Required does not wait on them.
-  formal-tla-heavy:
-    name: Formal (TLA+ heavy ${{ matrix.set }})
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.tlaheavy == 'true'
+  proofs:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        set: [group, group-ar, group-puppets, group-puppet-refound, group-puppet-refound-expected, liar, liar-ar, liar-split, removal, removal-kept, removal-keep0, removal-keep0-ask, removal-keep0-compare, removal-liar, removal-liar-owned, recovery, recovery-unconfirmed, recovery-other, recovery-liar, recovery-liar-reach, recovery-liar-puppet, recovery-timed, recovery-timed-unconfirmed, recovery-timed-other, recovery-timed-second, recovery-order, recovery-join, group-held-liar, group-caps-liar, sync-expected]
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - id: tlc
-        run: |
-          digest=$(python3 specs/tla2tools.py --sha256)
-          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-      - name: Restore cached tla2tools.jar
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.local/share/tla2tools.jar
-          key: tla2tools-${{ steps.tlc.outputs.sha256 }}
-      - name: Check the heavy TLA+ configurations
-        env:
-          TLA_SET: ${{ matrix.set }}
-        run: bash specs/check.sh
-
-  formal-tamarin:
-    name: Formal (Tamarin ${{ matrix.set }})
-    needs: changes
-    if: needs.changes.outputs.tamarin == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        set: [join, group, mutants-join, mutants-seal, mutants-rotate, recovery]
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - name: Restore cached Tamarin and Maude
-        id: tamarin-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.cache/vapor-tamarin
-          key: tamarin-1.12.0-maude-3.5.1-archives
-      - name: Prove the Tamarin models
-        env:
-          TAMARIN_SET: ${{ matrix.set }}
-        run: bash specs/tamarin/check.sh
-      - name: Save cached Tamarin and Maude
-        if: github.ref == 'refs/heads/main' && matrix.set == 'recovery' && steps.tamarin-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.cache/vapor-tamarin
-          key: tamarin-1.12.0-maude-3.5.1-archives
-
-  formal-lean:
-    name: Formal (Lean 4 proofs & differential oracle)
-    needs: changes
-    if: needs.changes.outputs.lean == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Restore cached Lean toolchain and build artifacts
-        id: lean-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            proofs/.lake
-            ~/.elan
-          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
-          restore-keys: |
-            ${{ runner.os }}-lean-
-      - name: Install elan, audit axioms, and run differential oracle
+      - run: bash specs/check.sh
+      - run: python3 -B specs/rotation-replay.py
+        if: ${{ !cancelled() }}
+      - name: Audit the Lean proofs and compare the oracle with Rust
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
-          if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          fi
-          export PATH="$HOME/.elan/bin:$PATH"
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           bash proofs/check.sh
-      - name: Check routing line coverage in vapor-core
-        run: python3 -I proofs/check-routing-coverage.py
-      - name: Save cached Lean toolchain and build artifacts
-        if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            proofs/.lake
-            ~/.elan
-          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
+      - run: python3 -IB proofs/check-routing-coverage.py
+        if: ${{ !cancelled() }}
 
-  formal-kani:
-    name: Formal (Kani vapor-vt bounds)
-    needs: changes
-    if: needs.changes.outputs.kani == 'true'
+  kani:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - id: kani-pin
+      - *checkout
+      - *rust
+      - run: python3 -IB scripts/test-kani.py
+      - name: Install the pinned verifier and CBMC
         run: |
           version=$(python3 -IB scripts/check-kani.py --version)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Restore cached Kani verifier & CBMC
-        id: kani-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-          key: ${{ runner.os }}-kani-${{ steps.kani-pin.outputs.version }}-v2
-      - name: Install the pinned verifier and CBMC
-        if: steps.kani-cache.outputs.cache-hit != 'true'
-        env:
-          KANI_VERSION: ${{ steps.kani-pin.outputs.version }}
-        run: |
-          cargo install --locked kani-verifier --version "=$KANI_VERSION"
+          cargo install --locked kani-verifier --version "=$version"
           cargo kani setup
-      - name: Check all vapor-vt harnesses and their reachability witnesses
-        run: |
-          python3 -IB scripts/test-kani.py
-          python3 -IB scripts/check-kani.py
-      - name: Save cached Kani verifier & CBMC
-        if: github.ref == 'refs/heads/main' && steps.kani-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-          key: ${{ runner.os }}-kani-${{ steps.kani-pin.outputs.version }}-v2
+      - run: python3 -IB scripts/check-kani.py
 
-  wide-dst:
-    name: Fast (Linux release wide DST)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: wide-dst
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run release wide mission kernel DST and trace validation
-        run: cargo test -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
-
-  macos-smoke:
-    name: macOS Smoke Test
-    needs: changes
-    if: needs.changes.outputs.macos == 'true'
-    runs-on: macos-latest # cost-lint: native-surface
-    timeout-minutes: 15
-    env:
-      # Keep line-table backtraces while skipping per-binary dsymutil .dSYM packing.
-      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
-      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
-      # Build the heavy workspace crates without optimization for smoke tests only.
-      # Pass the same profile and features to the longer tests to reuse the binaries.
-      MACOS_SMOKE_PACKAGES: >-
-        --config=profile.test.package.vapor-store.opt-level=0
-        --config=profile.test.package.vapor-tui.opt-level=0
-        --config=profile.test.package.vapor-app-core.opt-level=0
-        -p vapor-os
-        -p vapor-test-support
-        -p vapor-telemetry
-        -p vapor-program
-        -p vapor-update
-        -p vapor-files
-        -p vapor-library
-        -p vapor-store
-        -p vapor-search
-        -p vapor-providers
-        -p vapor-app-core
-        -p vapor-tui
-        -p vapor-view
-        -p vapord
-        -p vapor
-        -p vapor-runtime
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Pure zero-I/O crates without host calls and doc-tests run on Linux; exercise every
-      # macOS-coupled crate, vapor-os consumer, binary, and integration suite with one feature graph.
-      - name: Exercise the native macOS packages
-        run: |
-          started=$SECONDS
-          read -r -a packages <<< "$MACOS_SMOKE_PACKAGES"
-          cargo test "${packages[@]}" --lib --bins --tests
-          elapsed=$((SECONDS - started))
-          echo "macOS build and ordinary tests took $elapsed seconds."
-          if (( elapsed >= 15 * 60 * 85 / 100 )); then
-            echo "::warning::Build and tests used at least 85% of the 15-minute macOS smoke limit. Extended tests, installer and Clippy still need to run."
-          fi
-      - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
-        env:
-          VAPOR_LONG_TEST_PACKAGES: ${{ env.MACOS_SMOKE_PACKAGES }}
-        run: bash scripts/long-tests.sh pty daemon_api vapord_lib
-      - name: Black-box installer upgrade over a running daemon
-        run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
-      - name: Check app requests with local models and scripted clients
-        run: python3 scripts/test-agent.py --swift
-      - name: Build the app core with remote view transport
-        run: cargo clippy -p vapor-app-core --features view -- -D warnings
-
-  view-macos:
-    name: View transport budgets (macOS, system crypto)
-    needs: changes
-    if: needs.changes.outputs.view == 'true'
-    runs-on: macos-latest # cost-lint: native-surface
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: view-macos-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Measure the remote view transport and enforce its budgets
-        run: bash scripts/check-view-budgets.sh
-      # The optional feature needs a second Cargo graph. Build it after
-      # measurement on this runner, outside the timed host smoke suite.
-      - name: Exercise the private Apple socket, paired carrier and Watch C interface
-        run: cargo test --locked -p vapor-os -p vapor-app-core --features vapor-app-core/paired-watch --lib watch
-
-  vocab:
-    name: Client vocabulary (Linux)
-    needs: changes
-    if: needs.changes.outputs.vocab == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p vapor-vocab --all-targets -- -D warnings
-      - run: bash scripts/check-vocab.sh
-      - name: Check the unpublished program declarations
-        run: |
-          python3 crates/vapor-vocab/programs/generate.py --check
-          npm exec --yes --ignore-scripts --package=typescript@5.9.3 -- tsc -p crates/vapor-vocab/programs/tsconfig.json
-
-  client:
-    name: Client event follower (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.client == 'true'
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-15 # cost-lint: native-surface
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p vapor-client --all-targets --locked -- -D warnings
-      - run: bash scripts/check-client.sh
-
-  view-peers:
-    name: View peers (Linux, test-only crypto)
-    needs: changes
-    if: needs.changes.outputs.view == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p vapor-view-peers --all-targets -- -D warnings
-      - name: Run the WebRTC peer and TURN input tests and enforce their time budget
-        run: bash scripts/check-view-peers.sh
-
-  # The release archives for every target and their install tests. release.yml
-  # runs the same builds for a tag, so a pull request that breaks them, or that
-  # exceeds a size budget, fails Required here.
+  # Pull requests and manual runs build and test the same archives as a release.
   release:
-    name: Release
-    needs: changes
-    if: needs.changes.outputs.release == 'true'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/release-build.yml
-    with:
-      check_apple_sdk: ${{ needs.changes.outputs.apple_sdk == 'true' }}
-      check_official_size: ${{ startsWith(github.head_ref, 'release/') || needs.changes.outputs.release_version == 'true' }}
 
   required:
     name: Required
     if: always()
-    needs: [changes, fast, fast-release, wide-dst, windows, local-files, paired-preview, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-macos, view-peers, vocab, client, release]
+    needs: [lint, test, mac, proofs, kani, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check every result
+      - name: Require every selected job to succeed
         env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          python3 - <<'PY'
-          import json, os
-
-          jobs = json.loads(os.environ["NEEDS_JSON"])
-          changes = jobs.pop("changes")
-          if changes["result"] != "success":
-              raise SystemExit("Changed scope detection did not succeed")
-          # Each required job must follow its actual selection, even if an
-          # earlier dependency unexpectedly skipped it. The heavy matrix is advisory.
-          selectors = {
-              "fast": "code", "fast-release": "code", "wide-dst": "code",
-              "windows": "windows", "local-files": "local_files",
-              "paired-preview": "paired_preview", "mission-shadow": "shadow",
-              "formal-tla": "tla", "formal-tamarin": "tamarin",
-              "formal-lean": "lean", "formal-kani": "kani",
-              "macos-smoke": "macos", "view-macos": "view", "view-peers": "view",
-              "vocab": "vocab", "client": "client", "release": "release",
-          }
-          if jobs.keys() != selectors.keys():
-              raise SystemExit(f"Unaccounted job names: {sorted(jobs.keys() ^ selectors.keys())}")
-          failed = []
-          for name, scope in selectors.items():
-              selected = changes["outputs"].get(scope)
-              result = jobs[name]["result"]
-              print(f"{name}: {scope}={selected}, result={result}")
-              if (selected, result) not in {("true", "success"), ("false", "skipped")}:
-                  failed.append(name)
-          if failed:
-              raise SystemExit(f"Unexpected selection or result: {', '.join(failed)}")
-          PY
-      # Check the files independently of the jobs that wrote them. The first
-      # parent is the base of the tested merge, including any intervening work.
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        if: needs.fast.result == 'success' || needs.formal-tla.result == 'success'
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.fast.result == 'success'
-        with:
-          name: observations-fast
-          path: ${{ runner.temp }}/observations-fast
-          digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.formal-tla.result == 'success'
-        with:
-          name: observations-formal-tla
-          path: ${{ runner.temp }}/observations-formal-tla
-          digest-mismatch: error
-      - name: Verify the selected observation reports
-        if: needs.fast.result == 'success' || needs.formal-tla.result == 'success'
-        env:
-          FAST_RESULT: ${{ needs.fast.result }}
-          TLA_RESULT: ${{ needs.formal-tla.result }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=$(git rev-parse --verify HEAD^1)
-          reader="$RUNNER_TEMP/base-observe.py"
-          git show "$base:specs/observe.py" > "$reader"
-          python3 -IB "$reader" plan --base "$base" --preserve
-          if [ "$FAST_RESULT" = success ]; then
-            python3 -IB "$reader" check --job fast --host x86_64-unknown-linux-gnu < "$RUNNER_TEMP/observations-fast/fast.json"
-          fi
-          if [ "$TLA_RESULT" = success ]; then
-            python3 -IB "$reader" check --job formal-tla --host x86_64-unknown-linux-gnu < "$RUNNER_TEMP/observations-formal-tla/rotation.json"
-          fi
+          jq -e 'to_entries | all(
+            .value.result == (if .key == "release" and env.GITHUB_EVENT_NAME == "push"
+                              then "skipped" else "success" end)
+          )' <<< "$RESULTS"

@@ -8,42 +8,26 @@ homepage.workspace = true
 repository.workspace = true
 description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
-[features]
-# Requires an explicit local opt-in as well as the actor executor.
-mission-limit-preview = []
-# The shared runtime requests this capability. Standalone hosts default to off.
-paired-session-input = []
-# Host and viewer integration only. The network router does not expose previews.
-paired-file-preview = ["vapor-files/sealed-files", "vapor-app-core/sealed-files"]
-
 [dependencies]
-aho-corasick = { version = "1", default-features = false, features = ["std"] }
+vapor.workspace = true
 sha2.workspace = true
 tokio-rustls.workspace = true
-webpki-roots.workspace = true
-base64.workspace = true
 vapor-store.workspace = true
-vapor-library.workspace = true
-vapor-files.workspace = true
 ring.workspace = true
-vapor-kernel.workspace = true
 vapor-search.workspace = true
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
-vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
-vapor-os = { workspace = true, features = ["secrets", "paired-browser", "presence"] }
+vapor-os = { workspace = true, features = ["secrets"] }
 vapor-tls = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
 axum = { workspace = true, features = ["query"] }
 hyper = { version = "1", features = ["client","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-vapor-app-core = { workspace = true, features = ["native-session"] }
-tokio = { workspace = true,features=["io-std"] }
-tokio-tungstenite = { workspace = true }
+tokio = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }
 tower = { workspace = true }
@@ -56,21 +40,11 @@ nix = { version = "0.28", features = ["signal", "process"] }
 
 [dev-dependencies]
 portable-pty = { workspace = true }
-vapor-vt.workspace = true
 vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
 vapor-store = { workspace = true, features = ["test-template"] }
-# Every workspace test build keeps connections in memory and cannot open a platform
-# secret store (the feature reaches every crate built for `cargo test --workspace`).
-vapor-os = { workspace = true, features = ["secrets", "test-store"] }
+vapor-os = { workspace = true, features = ["test-store"] }
 rusqlite = "0.41"
 tokio = { workspace = true, features = ["test-util"] }
 
-[[test]]
-name = "native_helper"
-harness = false
-
-[[example]]
-name = "qualify_session_reader"
-path = "tests/fixtures/qualify_session_reader.rs"

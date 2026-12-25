@@ -17,12 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vapor_events::Timestamp;
 
-use crate::record::{Content, Given, How, Kind, Reason, State, Urgency};
+use crate::record::{Content, Given, How, Reason, State};
 
-/// The first reminder comes this long after a record opens; each later one waits
-/// twice as long as the one before, up to [`REMIND_MAX_MS`].
-pub const REMIND_FIRST_MS: u64 = 5 * 60 * 1000;
-pub const REMIND_MAX_MS: u64 = 60 * 60 * 1000;
 /// The longest a snooze may last.
 pub const MAX_SNOOZE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -47,12 +43,6 @@ pub struct Lifecycle {
     pub resolution: Option<Resolution>,
     /// How many reports of the need this record has taken.
     pub count: u32,
-    /// How many times it was due to be shown: 0 when it opened, one more for each
-    /// reminder, each snooze that ended, and each rise in urgency. A delivery names
-    /// its round.
-    pub round: u32,
-    /// When the next reminder is due, while one is armed.
-    pub remind_at: Option<Timestamp>,
     pub opened: Timestamp,
     /// When its content last changed. A surface sends it back as `seen_updated`.
     pub updated: Timestamp,
@@ -64,14 +54,12 @@ pub enum Command<'a> {
     /// The need was reported again with the same key; the store merged the content.
     Report {
         changed: bool,
-        urgency_rose: bool,
     },
     Acknowledge,
     Snooze {
         until: Timestamp,
     },
-    /// The clock reached a time the record waits for: an expiry, the end of a
-    /// snooze, or a reminder.
+    /// The clock reached a time the record waits for: an expiry, or the end of a snooze.
     Due,
     Answer {
         given: &'a Given,
@@ -97,15 +85,10 @@ pub enum Refusal {
 pub enum Effect {
     /// Nothing changed: the step was a repeat.
     Nothing,
-    Updated {
-        urgency_rose: bool,
-    },
+    Updated,
     Acknowledged,
     Snoozed,
-    /// Due again: `true` when a snooze ended, `false` for a reminder.
-    Reminded {
-        snooze_ended: bool,
-    },
+    SnoozeEnded,
     Answered,
     Resolved(Reason),
 }
@@ -115,29 +98,15 @@ impl Effect {
     pub fn events(self) -> &'static [&'static str] {
         match self {
             Self::Nothing => &[],
-            Self::Updated { .. } => &["notification.updated"],
+            Self::Updated => &["notification.updated"],
             Self::Acknowledged => &["notification.acknowledged"],
             Self::Snoozed => &["notification.snoozed"],
-            Self::Reminded { .. } => &["notification.reminded"],
+            // The name is from the time when Vapor also sent reminders.
+            Self::SnoozeEnded => &["notification.reminded"],
             Self::Answered => &["notification.answered", "notification.resolved"],
             Self::Resolved(_) => &["notification.resolved"],
         }
     }
-}
-
-/// Whether a record waits on reminders: a needs-you record that was declared and may
-/// interrupt. A record Vapor detected is listed and counted, never reminded.
-pub fn reminds(content: &Content) -> bool {
-    content.kind == Kind::NeedsYou
-        && content.urgency != Urgency::Passive
-        && content.origin.how == How::Declared
-}
-
-/// The wait before the reminder after `round`.
-pub fn remind_after(round: u32) -> u64 {
-    REMIND_FIRST_MS
-        .saturating_mul(1u64 << round.min(16))
-        .min(REMIND_MAX_MS)
 }
 
 fn after(at: Timestamp, ms: u64) -> Timestamp {
@@ -151,29 +120,26 @@ fn later(previous: Timestamp, now: Timestamp) -> Timestamp {
 }
 
 /// A new record's lifecycle.
-pub fn open(content: &Content, now: Timestamp) -> Lifecycle {
+pub fn open(now: Timestamp) -> Lifecycle {
     Lifecycle {
         state: State::Open,
         snoozed_until: None,
         resolution: None,
         count: 1,
-        round: 0,
-        remind_at: reminds(content).then(|| after(now, remind_after(0))),
         opened: now,
         updated: now,
     }
 }
 
 /// The content a record keeps when the need is reported again: the declared
-/// content wins over any other, and otherwise the newer report does. Returns it,
-/// whether it changed, and whether its urgency rose.
-pub fn merge(old: &Content, new: Content) -> (Content, bool, bool) {
+/// content wins over any other, and otherwise the newer report does. Returns it, and
+/// whether it changed.
+pub fn merge(old: &Content, new: Content) -> (Content, bool) {
     if old.origin.how == How::Declared && new.origin.how != How::Declared {
-        return (old.clone(), false, false);
+        return (old.clone(), false);
     }
     let changed = *old != new;
-    let rose = new.urgency > old.urgency;
-    (new, changed, rose)
+    (new, changed)
 }
 
 /// Applies one step to a record, at `now`.
@@ -188,14 +154,12 @@ pub fn step(
         return match command {
             // A repeated resolve, or a timer that fires late, changes nothing.
             Command::Resolve { .. } | Command::Due => Ok((next, Effect::Nothing)),
-            // spec[impl notification.answer.first-wins]
             _ => Err(Refusal::Resolved(resolution.clone())),
         };
     }
     let resolve = |next: &mut Lifecycle, reason: Reason, given: Option<&Given>| {
         next.state = State::Resolved;
         next.snoozed_until = None;
-        next.remind_at = None;
         next.resolution = Some(Resolution {
             reason,
             action: given.map(|g| g.action.clone()),
@@ -205,30 +169,17 @@ pub fn step(
         });
     };
     let effect = match command {
-        Command::Report {
-            changed,
-            urgency_rose,
-        } => {
+        Command::Report { changed } => {
             next.count = next.count.saturating_add(1);
             if *changed {
                 next.updated = later(life.updated, now);
+                // The person put off what it said before, and has not read this.
+                next.snoozed_until = None;
             }
-            // A rise in urgency is shown again, as a round of its own.
-            if *urgency_rose {
-                next.round = next.round.saturating_add(1);
-            }
-            if !reminds(content) {
-                next.remind_at = None;
-            } else if next.remind_at.is_none() || *urgency_rose {
-                next.remind_at = Some(after(now, remind_after(next.round)));
-            }
-            Effect::Updated {
-                urgency_rose: *urgency_rose,
-            }
+            Effect::Updated
         }
         Command::Acknowledge if life.state == State::Acknowledged => Effect::Nothing,
-        // Seen, still open and still counted. Reminders go on until the record
-        // resolves.
+        // Seen, still open and still counted.
         Command::Acknowledge => {
             next.state = State::Acknowledged;
             Effect::Acknowledged
@@ -247,27 +198,13 @@ pub fn step(
             if expires.is_some_and(|at| at <= now) {
                 resolve(&mut next, Reason::Expired, None);
                 Effect::Resolved(Reason::Expired)
-            } else if let Some(until) = life.snoozed_until {
-                if until > now {
-                    return Ok((next, Effect::Nothing));
-                }
+            } else if life.snoozed_until.is_some_and(|until| until <= now) {
                 next.snoozed_until = None;
-                next.round = next.round.saturating_add(1);
-                if reminds(content) {
-                    next.remind_at = Some(after(now, remind_after(next.round)));
-                }
-                Effect::Reminded { snooze_ended: true }
-            } else if life.remind_at.is_some_and(|at| at <= now) {
-                next.round = next.round.saturating_add(1);
-                next.remind_at = Some(after(now, remind_after(next.round)));
-                Effect::Reminded {
-                    snooze_ended: false,
-                }
+                Effect::SnoozeEnded
             } else {
                 Effect::Nothing
             }
         }
-        // spec[impl notification.answer.seen-version]
         Command::Answer { seen, .. } if seen.is_some_and(|seen| seen != life.updated) => {
             return Err(Refusal::Stale);
         }
@@ -294,29 +231,28 @@ pub fn step(
     Ok((next, effect))
 }
 
-/// When the record next needs the clock: its expiry, the end of its snooze, or its
-/// next reminder, whichever is first. `None` once resolved.
+/// When the record next needs the clock: its expiry or the end of its snooze, whichever
+/// is first. `None` once resolved.
 pub fn due_at(life: &Lifecycle, content: &Content) -> Option<Timestamp> {
     if life.state == State::Resolved {
         return None;
     }
     let expires = content.request.as_ref().and_then(|r| r.expires);
-    // A snoozed record is silent until the snooze ends, whatever its reminder says.
-    let wake = life.snoozed_until.or(life.remind_at);
-    [expires, wake].into_iter().flatten().min()
+    [expires, life.snoozed_until].into_iter().flatten().min()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{AnswerKind, AnswerPath, Need, Origin, Refs, Request, RequestAction};
+    use crate::record::{
+        AnswerKind, AnswerPath, Need, Origin, Refs, Request, RequestAction, Urgency,
+    };
     use proptest::prelude::*;
     use serde_json::json;
 
     fn content() -> Content {
         Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
@@ -339,8 +275,6 @@ mod tests {
                     })
                     .collect(),
                 answer_path: AnswerPath::Mailbox,
-                answer_action: None,
-                purpose: None,
                 expires: None,
             }),
             group: None,
@@ -360,11 +294,10 @@ mod tests {
         }
     }
 
-    // spec[verify notification.answer.first-wins]
     #[test]
     fn the_first_answer_applies_and_the_second_learns_which() {
         let c = content();
-        let life = open(&c, t(0));
+        let life = open(t(0));
         let first = choose("staging");
         let (life, effect) = step(
             &life,
@@ -395,21 +328,11 @@ mod tests {
         assert_eq!(applied.reason, Reason::Answered);
     }
 
-    // spec[verify notification.answer.seen-version]
     #[test]
     fn an_answer_to_a_version_the_record_left_is_refused() {
         let c = content();
-        let life = open(&c, t(0));
-        let (changed, _) = step(
-            &life,
-            &c,
-            &Command::Report {
-                changed: true,
-                urgency_rose: false,
-            },
-            t(0),
-        )
-        .unwrap();
+        let life = open(t(0));
+        let (changed, _) = step(&life, &c, &Command::Report { changed: true }, t(0)).unwrap();
         assert!(
             changed.updated > life.updated,
             "a change in the same ms still moves the version"
@@ -437,39 +360,20 @@ mod tests {
         .unwrap();
         assert_eq!(effect, Effect::Answered);
         // A repeat that changes nothing keeps the version a surface drew.
-        let (same, _) = step(
-            &changed,
-            &c,
-            &Command::Report {
-                changed: false,
-                urgency_rose: false,
-            },
-            t(9),
-        )
-        .unwrap();
+        let (same, _) = step(&changed, &c, &Command::Report { changed: false }, t(9)).unwrap();
         assert_eq!(same.updated, changed.updated);
         assert_eq!(same.count, 3);
     }
 
-    // Acknowledged means seen: the record stays open, and it is reminded until it
-    // resolves.
-    // spec[verify notification.needs-you.reminds+2]
     #[test]
-    fn acknowledging_keeps_the_record_open_and_reminded() {
+    fn acknowledging_keeps_the_record_open() {
         let c = content();
-        let life = open(&c, t(0));
-        assert_eq!(life.remind_at, Some(t(REMIND_FIRST_MS)));
+        let life = open(t(0));
         let (acked, effect) = step(&life, &c, &Command::Acknowledge, t(1)).unwrap();
         assert_eq!(effect, Effect::Acknowledged);
         assert_eq!(acked.state, State::Acknowledged);
         assert!(acked.resolution.is_none());
-        let (_, again) = step(&acked, &c, &Command::Due, t(REMIND_FIRST_MS)).unwrap();
-        assert_eq!(
-            again,
-            Effect::Reminded {
-                snooze_ended: false
-            }
-        );
+        assert_eq!(due_at(&acked, &c), None);
         assert_eq!(
             step(&acked, &c, &Command::Acknowledge, t(2)).unwrap().1,
             Effect::Nothing
@@ -479,7 +383,7 @@ mod tests {
     #[test]
     fn a_snooze_that_ends_on_an_open_record_makes_it_due_again() {
         let c = content();
-        let life = open(&c, t(0));
+        let life = open(t(0));
         let (acked, _) = step(&life, &c, &Command::Acknowledge, t(1)).unwrap();
         let (snoozed, effect) =
             step(&acked, &c, &Command::Snooze { until: t(60_000) }, t(2)).unwrap();
@@ -490,74 +394,18 @@ mod tests {
             Effect::Nothing
         );
         let (back, effect) = step(&snoozed, &c, &Command::Due, t(60_000)).unwrap();
-        assert_eq!(effect, Effect::Reminded { snooze_ended: true });
-        assert_eq!(back.round, 1);
+        assert_eq!(effect, Effect::SnoozeEnded);
         assert_eq!(back.snoozed_until, None);
         for bad in [t(2), t(1), t(2 + MAX_SNOOZE_MS + 1)] {
             assert!(step(&acked, &c, &Command::Snooze { until: bad }, t(2)).is_err());
         }
     }
 
-    // spec[verify notification.needs-you.reminds+2]
-    #[test]
-    fn an_open_record_is_reminded_on_a_widening_schedule() {
-        let c = content();
-        let mut life = open(&c, t(0));
-        let mut at = t(0);
-        let mut waits = Vec::new();
-        for _ in 0..6 {
-            let due = due_at(&life, &c).unwrap();
-            waits.push(due.millis() - at.millis());
-            let (next, effect) = step(&life, &c, &Command::Due, due).unwrap();
-            assert_eq!(
-                effect,
-                Effect::Reminded {
-                    snooze_ended: false
-                }
-            );
-            (life, at) = (next, due);
-        }
-        let minutes: Vec<u64> = waits.iter().map(|ms| ms / 60_000).collect();
-        assert_eq!(minutes, [5, 10, 20, 40, 60, 60]);
-        let mut passive = c.clone();
-        passive.urgency = Urgency::Passive;
-        assert_eq!(open(&passive, t(0)).remind_at, None);
-        let mut detected = c.clone();
-        detected.origin.how = How::Detected;
-        assert_eq!(
-            open(&detected, t(0)).remind_at,
-            None,
-            "detected records are not reminded"
-        );
-    }
-
-    #[test]
-    fn a_rise_in_urgency_is_a_round_of_its_own() {
-        let mut c = content();
-        c.urgency = Urgency::Passive;
-        let life = open(&c, t(0));
-        let mut louder = c.clone();
-        louder.urgency = Urgency::Active;
-        let (next, effect) = step(
-            &life,
-            &louder,
-            &Command::Report {
-                changed: true,
-                urgency_rose: true,
-            },
-            t(5),
-        )
-        .unwrap();
-        assert_eq!(effect, Effect::Updated { urgency_rose: true });
-        assert_eq!(next.round, 1);
-        assert_eq!(next.remind_at, Some(t(5 + remind_after(1))));
-    }
-
     #[test]
     fn an_expired_request_resolves_as_expired() {
         let mut c = content();
         c.request.as_mut().unwrap().expires = Some(t(1000));
-        let life = open(&c, t(0));
+        let life = open(t(0));
         assert_eq!(due_at(&life, &c), Some(t(1000)));
         let (gone, effect) = step(&life, &c, &Command::Due, t(1000)).unwrap();
         assert_eq!(effect, Effect::Resolved(Reason::Expired));
@@ -573,15 +421,12 @@ mod tests {
             signal: "terminal".into(),
         };
         detected.title = "A session asks a question".into();
-        let (kept, changed, _) = merge(&declared, detected.clone());
+        let (kept, changed) = merge(&declared, detected.clone());
         assert_eq!(kept, declared);
         assert!(!changed);
-        let (taken, changed, _) = merge(&detected, declared.clone());
+        let (taken, changed) = merge(&detected, declared.clone());
         assert_eq!(taken, declared);
         assert!(changed);
-        let mut louder = declared.clone();
-        louder.urgency = Urgency::TimeSensitive;
-        assert!(merge(&declared, louder).2);
     }
 
     #[derive(Debug, Clone)]
@@ -614,11 +459,11 @@ mod tests {
         // Any sequence of steps, at any pace: resolved is final, the first answer is
         // the one every later answer is told, and counts and versions never go back.
         #[test]
-        fn the_lifecycle_keeps_its_rules(ops in proptest::collection::vec((op(), 0u64..REMIND_MAX_MS * 2), 1..40)) {
+        fn the_lifecycle_keeps_its_rules(ops in proptest::collection::vec((op(), 0u64..MAX_SNOOZE_MS), 1..40)) {
             let c = content();
             let options = ["staging", "production", "qa"];
             let mut now = t(0);
-            let mut life = open(&c, now);
+            let mut life = open(now);
             let mut applied: Option<Resolution> = None;
             for (op, wait) in ops {
                 now = after(now, wait);
@@ -628,7 +473,7 @@ mod tests {
                     _ => None,
                 };
                 let command = match &op {
-                    Op::Report(changed) => Command::Report { changed: *changed, urgency_rose: false },
+                    Op::Report(changed) => Command::Report { changed: *changed },
                     Op::Ack => Command::Acknowledge,
                     Op::Snooze(ms) => Command::Snooze { until: after(now, *ms) },
                     Op::Due => Command::Due,
@@ -642,7 +487,6 @@ mod tests {
                     Ok((next, effect)) => {
                         prop_assert!(next.count >= before.count);
                         prop_assert!(next.updated >= before.updated);
-                        prop_assert!(next.round >= before.round);
                         if before.state == State::Resolved {
                             prop_assert_eq!(&next, &before);
                             prop_assert_eq!(effect, Effect::Nothing);
@@ -651,7 +495,7 @@ mod tests {
                             prop_assert_ne!(next.state, State::Open);
                         }
                         if next.state == State::Resolved {
-                            prop_assert_eq!(next.remind_at, None);
+                            prop_assert_eq!(due_at(&next, &c), None);
                         }
                         if effect == Effect::Answered {
                             prop_assert!(applied.is_none());

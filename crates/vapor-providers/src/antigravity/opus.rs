@@ -85,7 +85,6 @@ impl<'a> OpusAllowance<'a> {
     }
 
     /// Pick from the active client's catalog without changing its preferred model.
-    // spec[impl session.rotation.at-limit]
     pub fn advertised_model(&self, program: &str, cwd: &str, home: Option<&str>) -> Option<String> {
         let mut command = Command::new(program);
         command
@@ -115,7 +114,6 @@ mod tests {
         ]}}}"#, 1200).unwrap()
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn opus_requires_a_current_independent_balance_in_both_windows() {
         let mut reading = usage();

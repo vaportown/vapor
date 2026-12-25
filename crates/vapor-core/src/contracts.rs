@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, HandoffBundle, HostId, Lease, LeaseToken,
-    ModelTier, ProviderKind, QueuedPrompt, SessionId, SwapEpoch, TranscriptWatermark,
+    ProviderKind, QueuedPrompt, SessionId, SwapEpoch, TranscriptWatermark,
 };
 
 /// Deterministic clock abstraction (real wall clock in production, `SimClock` in DST).
@@ -134,21 +134,51 @@ pub struct TraceEvent {
     pub input: RotationInput,
 }
 
+/// What a renewal tells the session that holds the lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    Kept,
+    /// The lease is renewed, and only a mission manager's reserve is left. The session
+    /// finishes its turn, then moves or waits.
+    Leave,
+    /// The lease has expired or was released.
+    Lost,
+}
+
 /// Abstract pool transport implemented by HTTP/UDS client and by `SimNet` in DST.
 pub trait PoolTransport: Send + Sync {
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String>;
+    /// For a move to the one login with room that the request leaves in. `at_work` sessions
+    /// worked there when this one looked. With more by now another one was faster, and this one
+    /// gets none and looks again. So sessions that look at once don't crowd on one login. With
+    /// `use_reserve` the person lets it use what is left for mission managers.
+    fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        _use_reserve: bool,
+        _at_work: u32,
+    ) -> Result<Option<Lease>, String> {
+        self.acquire_lease(req)
+    }
+    /// Like `acquire_lease`, for a session that opens again while no login of its client has
+    /// room. It gets one of them, and waits there for its limit to end. A daemon of an earlier
+    /// version grants none.
+    fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire_lease(req)
+    }
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String>;
+    /// Like `renew_lease`, and says when only a mission manager's reserve is left. A daemon of
+    /// an earlier version never says so.
+    fn renew_or_leave(&self, token: LeaseToken, ttl_secs: u64) -> Result<Renewal, String> {
+        let renewed = self.renew_lease(token, ttl_secs)?;
+        Ok(if renewed {
+            Renewal::Kept
+        } else {
+            Renewal::Lost
+        })
+    }
     fn release_lease(&self, token: LeaseToken) -> Result<(), String>;
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String>;
-    /// A spare-capacity pass requires an exact live lease and fresh host forecast.
-    fn permits_spare_capacity(
-        &self,
-        _run: &str,
-        _token: LeaseToken,
-        _model: &str,
-    ) -> Result<bool, String> {
-        Ok(false)
-    }
     fn trail_binding(&self, _token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
         None
     }
@@ -198,6 +228,8 @@ pub trait ProviderAdapter: Send + Sync {
 pub struct RoutingPolicy {
     pub allow_model_fallback: bool,
     pub allow_cross_provider: bool,
+    /// Nothing reads this. A session of Vapor 0.7.84 can stay open across an update, and it
+    /// can't open the pool file without it.
     pub frontier_sessions_per_account: u32,
     pub preferred_host: Option<HostId>,
 }
@@ -212,27 +244,3 @@ impl Default for RoutingPolicy {
         }
     }
 }
-
-/// Outcome of routing on limit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum LimitDecision {
-    RedeemEarnedReset {
-        account_id: AccountId,
-    },
-    SwitchAccount {
-        account_id: AccountId,
-        provider: ProviderKind,
-        tier: ModelTier,
-    },
-    Wait {
-        reason: String,
-    },
-}
-
-/// The store grants one durable reservation before the home daemon launches a pass.
-/// Clients submit commands to that host and observe its records.
-pub use vapor_proto::missions::{
-    Mission, MissionAction, MissionBrief, MissionCheckpoint, MissionCommand, MissionGoal,
-    MissionRun, MissionStatus, MissionWake, WorkClass,
-};

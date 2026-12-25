@@ -50,6 +50,11 @@
         },
         {
           "class": "fact",
+          "emitted": true,
+          "name": "session.screen.redrawn"
+        },
+        {
+          "class": "fact",
           "emitted": false,
           "name": "session.paused"
         },
@@ -104,12 +109,12 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "session.switch.failed"
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "session.switch.cancelled"
         }
       ]
@@ -163,7 +168,7 @@
       "types": [
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.added"
         },
         {
@@ -178,13 +183,18 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.held"
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.released"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "harness.signed_in"
         },
         {
           "class": "fact",
@@ -208,7 +218,7 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "harness.reset.claimed"
         },
         {
@@ -392,43 +402,6 @@
       ]
     },
     {
-      "guarantee": "atomic",
-      "name": "forum",
-      "producer": "The record engine, from Forum's declarations",
-      "types": [
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.post.added"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.post.changed"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.post.removed"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.relation.added"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.relation.removed"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.space.changed"
-        }
-      ]
-    },
-    {
       "guarantee": "after",
       "name": "plugin",
       "producer": "The plugin registry",
@@ -597,7 +570,7 @@
         },
         {
           "class": "fact",
-          "emitted": true,
+          "emitted": false,
           "name": "notification.delivered"
         },
         {
@@ -740,6 +713,19 @@
       "alias": "native_session_copied",
       "types": [
         "session.native.copied"
+      ]
+    },
+    {
+      "alias": "switch_missed",
+      "types": [
+        "session.switch.failed",
+        "session.switch.cancelled"
+      ]
+    },
+    {
+      "alias": "screen_redrawn",
+      "types": [
+        "session.screen.redrawn"
       ]
     },
     {

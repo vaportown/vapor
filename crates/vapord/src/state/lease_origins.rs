@@ -19,7 +19,6 @@ struct LocalLease {
     owner: Option<String>,
 }
 
-// spec[impl summary.turn.automatic] spec[impl helper.headroom]
 // Keep only a per-lease comparison with the original profile and payer.
 // A renewal changes expiry. The other fields must survive a restart intact.
 fn owner(lease: &Lease, binding: &crate::trail::Binding) -> Option<String> {

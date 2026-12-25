@@ -1,0 +1,401 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The program that keeps missions going.
+
+use super::desk::{Desk, News, Task, stored};
+use super::git::Copy;
+use super::hands::Real;
+use super::seen::Clock;
+use crate::state::DaemonState;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use vapor_core::missions::{Folder, Manager, Room, Seen, Step, View, Worker};
+use vapor_proto::home::Secs;
+use vapor_proto::missions::{Act, Author, Limit, MissionRecord};
+use vapor_store::VaporStore;
+use vapor_store::locks::Mutex;
+use vapor_store::missions::{Delivery, Managed};
+
+/// The clock is compared this often, not counted down. So a computer that slept notices what
+/// it missed.
+const LOOK: Duration = Duration::from_secs(30);
+/// Sessions report in bursts.
+const SOON: Duration = Duration::from_secs(1);
+const AGAIN: Duration = Duration::from_secs(15);
+const IMPORT_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct Retry {
+    after: Duration,
+    warned: bool,
+}
+
+/// What other parts of the daemon ask about missions.
+#[derive(Debug, Default)]
+pub(crate) struct Memory {
+    active: AtomicBool,
+    turns: AtomicUsize,
+    held: AtomicBool,
+    import: Mutex<Option<Retry>>,
+}
+
+impl Memory {
+    pub(crate) fn note(&self, active: bool, turns: usize) {
+        self.active.store(active, Ordering::Relaxed);
+        self.turns.store(turns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The first attempt happens while the database is still being opened.
+    pub(crate) fn wait_for_import(&self) {
+        *self.import.lock().unwrap_or_else(|e| e.into_inner()) = Some(Retry {
+            after: Clock::read().awake + IMPORT_RETRY,
+            warned: false,
+        });
+    }
+}
+
+/// Even a saved start may belong to a mission paused in the older version.
+pub(super) fn imported(state: &DaemonState, db: &VaporStore, clock: Clock) -> Result<bool, String> {
+    let mut pending = state
+        .mission_memory()
+        .import
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(retry) = pending.as_mut() else {
+        return Ok(true);
+    };
+    if clock.awake < retry.after {
+        return Ok(false);
+    }
+    if crate::home::missions::import(state, db, clock.now) {
+        *pending = None;
+        crate::home::touch(state);
+        return Ok(true);
+    }
+    retry.after = clock.awake + IMPORT_RETRY;
+    if !retry.warned {
+        db.mission_import_warning(&state.host_id().0, clock.now)?;
+        retry.warned = true;
+        crate::home::touch(state);
+    }
+    Ok(false)
+}
+
+/// Whether any mission goes on. Only then does Vapor hold usage back for managers.
+pub(crate) fn any_active(state: &DaemonState) -> bool {
+    state.mission_memory().active.load(Ordering::Relaxed)
+}
+
+/// How many managers think now. The daemon may restart when there are none.
+pub(crate) fn turns(state: &DaemonState) -> usize {
+    state.mission_memory().turns.load(Ordering::Relaxed)
+}
+
+/// While an update waits for the turns that run, no other turn begins.
+pub(crate) fn hold(state: &DaemonState, yes: bool) {
+    if state.mission_memory().held.swap(yes, Ordering::Relaxed) && !yes {
+        state.mission_wake().notify_one();
+    }
+}
+
+/// Both direct commands and the scheduler must stop before making a step
+/// from an unreadable manager. Leave the worker sessions alone.
+pub(super) fn manager(
+    state: &DaemonState,
+    found: &Managed,
+    now: Secs,
+) -> Result<Manager, &'static str> {
+    const DELIVERY: &str =
+        "Vapor can't read this mission's delivery records. Vapor will keep trying.";
+    let mut manager = Manager::decode(&found.manager)?;
+    // If a settled archive needs attention again, the person reopened and
+    // archived it between looks. The old close no longer covers its chat.
+    if found.busy && !manager.busy(found.mission.status) {
+        manager.archived = false;
+    }
+    for worker in &mut manager.workers {
+        if let (Some(session), Some(tell)) = (&worker.session, &mut worker.tell)
+            && tell.at.is_some()
+            && !tell.delivered
+        {
+            let db = state.vapor_store().map_err(|_| DELIVERY)?;
+            let delivery = db
+                .mission_delivery(session, &tell.key, now)
+                .map_err(|_| DELIVERY)?;
+            tell.claimed = delivery == Delivery::Claimed;
+            tell.delivered = delivery == Delivery::Delivered;
+        }
+    }
+    Ok(manager)
+}
+
+/// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the
+/// name of a worker that starts. It blocks.
+pub(crate) fn act(
+    state: &DaemonState,
+    mission: &str,
+    by: &Author,
+    act: &Act,
+) -> Result<Option<String>, String> {
+    change(state, mission, |view| view.act(by, act))
+}
+
+/// Asks the person whether a mission gets the higher limit that its chat wants. It blocks.
+pub(crate) fn wish(state: &DaemonState, mission: &str, limit: Limit) -> Result<(), String> {
+    change(state, mission, |view| Ok((view.wish(limit)?, ())))
+}
+
+fn change<T>(
+    state: &DaemonState,
+    mission: &str,
+    what: impl Fn(View<'_>) -> Result<(Step, T), String>,
+) -> Result<T, String> {
+    let db = state.vapor_store().map_err(|e| e.to_string())?;
+    let now = DaemonState::now_secs();
+    for _ in 0..32 {
+        let found = db.managed_mission(mission)?;
+        let found = found.ok_or_else(|| format!("There is no mission {mission}."))?;
+        let seen = Seen {
+            sessions: Default::default(),
+            turn: None,
+            room: Room::Empty { until: None },
+            rex: false,
+            folder: Folder::Own,
+            usual: crate::home::missions::mission_choice(state, &found.mission).family,
+            week: state.used().of(mission).week,
+            count_fails: state.used().fails(),
+        };
+        let view = View {
+            mission: &found.mission,
+            manager: &manager(state, &found, now)?,
+            unread: &found.unread,
+            seen: &seen,
+            now,
+        };
+        let (step, what) = what(view)?;
+        if db.step_mission(&state.host_id().0, &stored(&found.mission, step), now)? {
+            crate::home::touch(state);
+            state.mission_wake().notify_one();
+            return Ok(what);
+        }
+    }
+    Err("The mission keeps changing. Try again.".into())
+}
+
+/// Ends every turn when the daemon stops.
+struct Stop(Arc<Desk>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+pub(super) async fn keep(state: DaemonState) {
+    let hands = Real(state.clone(), tokio::runtime::Handle::current());
+    let desk = Arc::new(Desk::new(state.clone(), Arc::new(hands)));
+    let _stop = Stop(desk.clone());
+    let (tell, mut news) = mpsc::unbounded_channel::<(String, News)>();
+    let mut changes = state.home_signal().subscribe();
+    let mut busy = HashSet::new();
+    let mut said = String::new();
+    loop {
+        let at = desk.clone();
+        let looked = crate::blocking::run(move || at.look(Clock::read())).await;
+        let looked = looked.unwrap_or_else(|why| Err(why.to_string()));
+        let (tasks, why) = match looked {
+            Ok(tasks) => (tasks, String::new()),
+            Err(why) => (Vec::new(), why),
+        };
+        // The next look comes soon, and may find the same.
+        if why != said && !why.is_empty() {
+            eprintln!("vapord: can't look at the missions: {why}");
+        }
+        said = why;
+        for task in tasks {
+            let key = task.key();
+            if busy.insert(key.clone()) {
+                carry_out(desk.clone(), task, key, tell.clone());
+            }
+        }
+        let first = tokio::select! {
+            news = news.recv() => news,
+            () = state.mission_wake().notified() => None,
+            _ = changes.changed() => {
+                tokio::time::sleep(SOON).await;
+                changes.mark_unchanged();
+                None
+            }
+            () = tokio::time::sleep(LOOK) => None,
+        };
+        let more = std::iter::from_fn(|| news.try_recv().ok());
+        let all: Vec<_> = first.into_iter().chain(more).collect();
+        for (key, _) in &all {
+            busy.remove(key);
+        }
+        if !all.is_empty() {
+            let at = desk.clone();
+            let hear = move || {
+                for (_, news) in all {
+                    at.hear(news, Clock::read());
+                }
+            };
+            let _ = crate::blocking::run(hear).await;
+        }
+    }
+}
+
+fn carry_out(
+    desk: Arc<Desk>,
+    task: Task,
+    key: String,
+    tell: mpsc::UnboundedSender<(String, News)>,
+) {
+    crate::spawn_background(async move {
+        let news = crate::blocking::run(move || desk.carry_out(&task, Clock::read())).await;
+        let news = news.unwrap_or(News::Again);
+        if news.is_later() {
+            tokio::time::sleep(AGAIN).await;
+        }
+        let _ = tell.send((key, news));
+    });
+}
+
+/// What a worker reads first.
+pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Copy>) -> String {
+    let place = match copy {
+        Some(copy) => format!(
+            "You work in a git worktree of your own, on the branch {}, which starts at commit \
+             {} of {}. Changes there that aren't committed aren't in it. Commit your work to \
+             this branch.",
+            copy.branch, copy.from, mission.folder
+        ),
+        None => format!(
+            "You work in {}, and no other worker works there now.",
+            mission.folder
+        ),
+    };
+    format!(
+        "You are {name}, a worker of the Vapor mission \"{title}\". Do the work below and \
+         nothing else. {place}\n\n\
+         When you are done, or can't go on, write what you did, how you checked it, and what is \
+         left into the mission's log. The manager reads it and decides what happens next:\n\n\
+         \x20   vapor mission log --result \"TEXT\"\n\
+         \x20   vapor mission log --problem \"TEXT\"\n\n\
+         Put a long report into a file, name the file in the log, and say there what matters in \
+         it, because not every manager can open files. `vapor mission show` has the brief of the \
+         whole mission and its log. Nobody watches this session, so don't wait here for an \
+         answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on with what \
+         doesn't depend on it. Vapor Forum and checkpoints are gone. If the work below names \
+         them, use the log.\n\n\
+         Your work:\n\n{brief}",
+        name = worker.name,
+        title = mission.title,
+        brief = worker.brief,
+    )
+}
+
+// [missions.turn]
+#[test]
+fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
+    use vapor_core::missions::{Login, Outcome};
+    use vapor_proto::AccountId;
+    use vapor_proto::home::{Client, Family};
+    use vapor_proto::missions::{EntryKind, ManagerAnswer};
+    use vapor_store::VaporStore;
+    use vapor_store::missions::{NewEntry, NewMission};
+
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let new = NewMission {
+        key: "docs".into(),
+        title: "Docs".into(),
+        brief: "Check the examples.".into(),
+        folder: "/work".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&new, 0).unwrap();
+    let now = mission.check_at.unwrap();
+    let read = || db.managed_mission(&mission.id).unwrap().unwrap();
+    let write = |at, author, kind, text: &str| {
+        let line = NewEntry {
+            author,
+            kind,
+            text: text.into(),
+            session: None,
+            key: None,
+        };
+        db.add_to_mission(&mission.id, &line, at).unwrap()
+    };
+    for _ in 0..200 {
+        write(0, Author::Worker, EntryKind::Note, "Working.");
+    }
+    let first = write(0, Author::Person, EntryKind::Answer, "Go ahead.");
+    let decide = |turn| {
+        let found = read();
+        let seen = Seen {
+            sessions: Default::default(),
+            turn,
+            room: Room::Free(Login {
+                id: AccountId("a".into()),
+                client: Client::Claude,
+            }),
+            rex: true,
+            folder: Folder::Own,
+            usual: Family::Opus,
+            week: None,
+            count_fails: false,
+        };
+        let view = View {
+            mission: &found.mission,
+            manager: &Manager::read(&found.manager, 0).0,
+            unread: &found.unread,
+            seen: &seen,
+            now,
+        };
+        let answer = ManagerAnswer {
+            status: "Finished.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        let step = match turn {
+            None => view.look(),
+            Some(id) => view.ended(id, Outcome::Answer(answer, now + 600)),
+        }
+        .unwrap();
+        stored(&found.mission, step)
+    };
+    let start = decide(None);
+    assert!(db.step_mission("host", &start, now).unwrap());
+    let turn = Manager::read(&read().manager, 0).0.turn.unwrap();
+    let log = db.mission_turn_log(&read(), turn.read, 40).unwrap();
+    assert_eq!(log.last().unwrap().seq, first);
+    let stale = decide(Some(turn.id));
+    assert!(stale.done);
+    assert_eq!(stale.read_to, 200);
+    let late = write(now, Author::Person, EntryKind::Answer, "Wait.");
+    assert!(!db.step_mission("host", &stale, now).unwrap());
+
+    // The daemon retries the same result against the new revision.
+    let retry = decide(Some(turn.id));
+    assert!(db.step_mission("host", &retry, now).unwrap());
+    let after = read();
+    assert!(!after.mission.done);
+    assert_eq!(after.mission.read_to, 0);
+    assert!(
+        Manager::decode(&after.manager)
+            .unwrap()
+            .read_ahead
+            .is_empty()
+    );
+    assert_eq!(after.mission.last_line, late);
+    assert_eq!(after.unread.last().unwrap().seq, late);
+}

@@ -52,9 +52,8 @@ pub fn close_on_exec(fd: i32) -> io::Result<()> {
     }
 }
 
-/// A pipe holding `bytes`, closed for writing, whose read end stays open across `exec`.
-/// Returns the read end. `bytes` must fit in the pipe's buffer, which holds at least
-/// 4096 bytes everywhere and 16 KiB or more on macOS and Linux.
+/// A private message, closed for writing, whose read end stays open across `exec`.
+/// Returns the read end. Nobody reads it before the `exec`.
 pub fn payload_pipe(bytes: &[u8]) -> io::Result<i32> {
     #[cfg(unix)]
     {
@@ -87,7 +86,7 @@ pub type Adopted = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 
 /// Takes over the terminal `master_fd` and the child `child_pid` a previous program in
 /// this process started. Refuses a descriptor that is not a terminal and a process that
-/// is not this process's live child.
+/// is not this process's child. A child that ended meanwhile keeps its exit status.
 pub fn adopt(master_fd: i32, child_pid: u32) -> io::Result<Adopted> {
     #[cfg(unix)]
     {
@@ -128,37 +127,19 @@ mod imp {
     }
 
     pub(super) fn payload_pipe(bytes: &[u8]) -> io::Result<RawFd> {
-        const FITS: usize = 4096;
-        if bytes.len() > FITS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the message does not fit in a pipe",
-            ));
-        }
-        let mut fds = [0; 2];
-        // SAFETY: pipe writes two descriptors into the array on success.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were just returned by pipe and are owned here.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
-        set_cloexec(read.as_raw_fd(), true)?;
-        set_cloexec(write.as_raw_fd(), true)?;
-        let mut write = write;
-        write.write_all(bytes)?;
-        drop(write);
+        let read = crate::command_output::filled_pipe(bytes)?;
         set_cloexec(read.as_raw_fd(), false)?;
         Ok(std::os::fd::IntoRawFd::into_raw_fd(read))
     }
 
     pub(super) fn read_payload(fd: RawFd, limit: usize) -> io::Result<Vec<u8>> {
-        if !is_fifo(fd) {
+        if !message_descriptor(fd) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the handed descriptor is not a pipe",
             ));
         }
-        // SAFETY: the descriptor names a pipe this process inherited and owns from here.
+        // SAFETY: this process inherited the message descriptor and owns it from here.
         let file = unsafe { File::from_raw_fd(fd) };
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
@@ -171,7 +152,7 @@ mod imp {
         Ok(bytes)
     }
 
-    fn is_fifo(fd: RawFd) -> bool {
+    fn message_descriptor(fd: RawFd) -> bool {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: fstat fills the provided buffer when it succeeds.
         if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -179,7 +160,28 @@ mod imp {
         }
         // SAFETY: fstat succeeded, so the buffer is initialized.
         let mode = unsafe { stat.assume_init() }.st_mode;
-        mode & libc::S_IFMT == libc::S_IFIFO
+        match mode & libc::S_IFMT {
+            libc::S_IFIFO => true,
+            libc::S_IFSOCK => {
+                // SAFETY: fstat identified a socket. Borrow it only for inspection.
+                let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+                let socket = socket2::SockRef::from(&borrowed);
+                socket
+                    .r#type()
+                    .is_ok_and(|kind| kind == socket2::Type::STREAM)
+                    && socket.local_addr().is_ok_and(|addr| addr.is_unnamed())
+                    && match socket.peer_addr() {
+                        Ok(addr) => addr.is_unnamed(),
+                        // Darwin forgets the peer address when the writer closes.
+                        Err(e) => {
+                            cfg!(target_vendor = "apple") && e.raw_os_error() == Some(libc::EINVAL)
+                        }
+                    }
+                    // The sender shuts down writing before passing the stream.
+                    && socket.set_nonblocking(true).is_ok()
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn adopt(master_fd: RawFd, child_pid: u32) -> io::Result<Adopted> {
@@ -192,15 +194,8 @@ mod imp {
         }
         let pid = libc::pid_t::try_from(child_pid)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad child process id"))?;
-        let mut status = 0;
-        // SAFETY: WNOHANG polls this process's own child without blocking.
-        let polled = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if polled != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the handed child is not a live child of this process",
-            ));
-        }
+        let mut child = AdoptedChild { pid, status: None };
+        child.try_wait()?;
         // SAFETY: the descriptor was inherited across exec and is owned from here on.
         let fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
         set_cloexec(fd.as_raw_fd(), true)?;
@@ -208,7 +203,6 @@ mod imp {
             fd,
             took_writer: AtomicBool::new(false),
         };
-        let child = AdoptedChild { pid, status: None };
         Ok((Box::new(master), Box::new(child)))
     }
 
@@ -320,16 +314,30 @@ mod imp {
         }
     }
 
+    /// Sends `signal` to a child of this process that nobody has waited for.
+    fn send(signal: libc::c_int, pid: libc::pid_t) -> io::Result<()> {
+        // SAFETY: `kill` takes plain integers and touches no memory of this process.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     impl ChildKiller for AdoptedChild {
+        /// Ends the child as portable-pty ends one that it started: a hangup, a moment, then
+        /// for good.
         fn kill(&mut self) -> io::Result<()> {
-            if self.status.is_some() {
+            if self.try_wait()?.is_some() {
                 return Ok(());
             }
-            // SAFETY: signals this process's own child.
-            if unsafe { libc::kill(self.pid, libc::SIGHUP) } != 0 {
-                return Err(io::Error::last_os_error());
+            send(libc::SIGHUP, self.pid)?;
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if self.try_wait()?.is_some() {
+                    return Ok(());
+                }
             }
-            Ok(())
+            send(libc::SIGKILL, self.pid)
         }
 
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -357,11 +365,7 @@ mod imp {
 
     impl ChildKiller for Killer {
         fn kill(&mut self) -> io::Result<()> {
-            // SAFETY: signals the child this killer was cloned from.
-            if unsafe { libc::kill(self.0, libc::SIGHUP) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            send(libc::SIGHUP, self.0)
         }
 
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -375,6 +379,20 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn a_small_pipe_can_give_way_to_a_private_stream() {
+        use std::os::fd::IntoRawFd;
+        let bytes = vec![b'x'; crate::command_output::MAX_REQUEST];
+        let read = crate::command_output::filled_socket(&bytes).unwrap();
+        assert_eq!(
+            read_payload(read.into_raw_fd(), bytes.len()).unwrap(),
+            bytes
+        );
+        let (read, _unfinished) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(read_payload(read.into_raw_fd(), 32).is_err());
+    }
+
+    #[test]
     fn a_message_crosses_the_pipe_once() {
         if !cfg!(unix) {
             assert!(payload_pipe(b"x").is_err());
@@ -384,7 +402,58 @@ mod tests {
         assert_eq!(read_payload(fd, 16).unwrap(), b"hello");
         let fd = payload_pipe(&[b'x'; 32]).unwrap();
         assert!(read_payload(fd, 16).is_err());
-        assert!(payload_pipe(&[0; 8192]).is_err());
+        // Nobody reads while it is written, so what doesn't fit is an error and no wait.
+        let long = vec![b'x'; 64 * 1024];
+        let fd = payload_pipe(&long).unwrap();
+        assert_eq!(read_payload(fd, long.len()).unwrap(), long);
+        assert!(payload_pipe(&[0; 64 * 1024 + 1]).is_err());
+        assert!(payload_pipe(&[0; 1024 * 1024]).is_err());
+    }
+
+    /// The client can end while the next program starts. Its session then ends as usual.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_ended_keeps_its_exit_status() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(Default::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new("sh");
+        command.args(["-c", "exit 5"]);
+        let ended = pair.slave.spawn_command(command).unwrap();
+        let ended = ended.process_id().unwrap();
+        let mut info = std::mem::MaybeUninit::zeroed();
+        let leave = libc::WEXITED | libc::WNOWAIT;
+        // SAFETY: waits for this test's own child, and leaves its status to be read below.
+        let waited = unsafe { libc::waitid(libc::P_PID, ended, info.as_mut_ptr(), leave) };
+        assert_eq!(waited, 0);
+        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+        let (_terminal, mut child) = adopt(master, ended).unwrap();
+        assert_eq!(child.wait().unwrap().exit_code(), 5);
+    }
+
+    /// After an update of Vapor the client is an adopted one, and nothing else would end it.
+    #[cfg(unix)]
+    #[test]
+    fn an_adopted_child_that_ignores_the_hangup_is_stopped() {
+        use std::io::Read;
+        let pair = portable_pty::native_pty_system()
+            .openpty(Default::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new("sh");
+        command.args(["-c", "trap '' HUP; echo ready; exec sleep 30"]);
+        let running = pair.slave.spawn_command(command).unwrap();
+        let mut ready = [0; 5];
+        let mut output = pair.master.try_clone_reader().unwrap();
+        output.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+        // A session reads on meanwhile. macOS lets a process end only once its output was read.
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+        let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]

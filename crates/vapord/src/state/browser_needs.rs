@@ -11,14 +11,10 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    collections::BTreeSet,
-    net::Ipv4Addr,
-    sync::RwLock,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 use vapor_os::paths::Platform;
 use vapor_proto::{AttentionKind, HostId, PoolEvent, TaskAttention, TaskRecord, TaskState};
+use vapor_store::locks::RwLock;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +23,10 @@ const FACET: &str = "vapor.browser";
 const MAX_BODY: usize = 48 * 1024;
 const MAX_REQUESTS: usize = 64;
 const PERIOD: Duration = Duration::from_secs(3);
+/// The longest wait for one answer.
+const ANSWER: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const PORT: u16 = 7846;
 
 // Only the Mac can supply local Browser requests. Other hosts strip the
 // reserved facet but need no request locks or UI payloads. Tests inject
@@ -51,10 +51,12 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Link {
+    #[serde(skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
 }
 
@@ -90,8 +92,13 @@ struct Request {
     shared: bool,
 }
 
-// spec[impl notification.browser.private]
-// spec[impl notification.push.no-agent-text]
+/// The form of a request's name: a SHA-256 in lowercase hex.
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn decode(bytes: &[u8]) -> Option<Vec<Request>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -109,7 +116,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<Request>> {
     let mut ids = BTreeSet::new();
     for request in &reply.data {
         if !request.link.valid()
-            || !crate::registry::valid_digest(&request.request_id)
+            || !valid_digest(&request.request_id)
             || (request.shared && request.kind != Kind::Handoff)
             || !ids.insert(&request.request_id)
         {
@@ -138,11 +145,9 @@ impl Target {
     }
 
     fn matches(&self, task: &TaskRecord, host: &HostId) -> bool {
-        Self::live(task, host) && task.pid == Some(self.pid) && self.same_session(task)
-    }
-
-    fn same_session(&self, task: &TaskRecord) -> bool {
-        task.id == self.id
+        Self::live(task, host)
+            && task.pid == Some(self.pid)
+            && task.id == self.id
             && task.created_at_secs == self.created
             && task
                 .session_id
@@ -154,28 +159,23 @@ impl Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Pending {
     target: Target,
+    /// As Browser wrote it. It only finds a request by the same words.
+    link: Link,
     kind: Kind,
     request_id: String,
     count: usize,
     shared: bool,
     since_secs: u64,
-    switching_until: Option<Instant>,
 }
 
-impl Pending {
-    fn switching(&self) -> bool {
-        self.switching_until
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    fn can_notify(&self, task: &TaskRecord, host: &HostId) -> bool {
-        self.target.matches(task, host)
-            || (task.pid.is_none()
-                && task.host_id.as_ref() == Some(host)
-                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-                && self.target.same_session(task)
-                && self.switching())
-    }
+/// What came of bringing a step's window forward.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Raised {
+    Yes,
+    /// The step is done, or another one waits.
+    Changed,
+    /// Vapor Browser is closed, or a version that can't do this.
+    No,
 }
 
 #[derive(Default)]
@@ -183,9 +183,25 @@ pub(super) struct BrowserNeeds {
     // The Browser caps its snapshot at MAX_REQUESTS. Keep one compact
     // list with the task ID already stored on each pending request.
     waiting: RwLock<Vec<Pending>>,
+    /// A test has a stand-in here, and never asks the person's own browser.
+    #[cfg(test)]
+    pub(super) stand_in: std::sync::OnceLock<u16>,
 }
 
 impl BrowserNeeds {
+    #[cfg(test)]
+    fn port(&self) -> Option<u16> {
+        self.stand_in.get().copied()
+    }
+
+    /// Where Browser listens, when it is the one on this machine.
+    #[cfg(not(test))]
+    fn port(&self) -> Option<u16> {
+        let elsewhere = std::env::var_os("VAPOR_BROWSER_URL")
+            .is_some_and(|url| !url.to_str().is_some_and(endpoint_allowed));
+        (local_requests_supported() && !vapor_os::secrets::TEST_BUILD && !elsewhere).then_some(PORT)
+    }
+
     fn pending(&self, task: &TaskRecord, host: &HostId) -> Option<Pending> {
         if !local_requests_supported() {
             return None;
@@ -198,58 +214,24 @@ impl BrowserNeeds {
             .cloned()
     }
 
-    // Called while the task table is locked. A handoff clears the watched
-    // PID until the same wrapper registers again. Keep only its previous
-    // notification through that gap, with a bound for an interrupted switch.
-    pub(super) fn switching(&self, task: &TaskRecord) {
-        if !local_requests_supported() {
-            return;
-        }
-        let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(need) = waiting
-            .iter_mut()
-            .find(|need| need.target.same_session(task))
-        {
-            need.switching_until = Some(Instant::now() + PERIOD * 2);
-        }
-    }
-
+    // Called while the task table is locked. Another wrapper does not
+    // inherit what the one before it was waiting for.
     pub(super) fn registration(&self, task: &TaskRecord, host: &HostId) -> bool {
         if !local_requests_supported() {
             return false;
         }
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        // An idle poll sampled during the gap may finish after registration.
-        // Let the next poll of this wrapper clear the handoff marker.
         let before = waiting.len();
         waiting.retain(|need| need.target.id != task.id || need.target.matches(task, host));
         waiting.len() != before
     }
 
-    fn replace(
-        &self,
-        mut next: Vec<Pending>,
-        retain: impl Fn(&Pending) -> bool,
-    ) -> BTreeSet<String> {
+    /// Returns the sessions for which something changed.
+    fn replace(&self, next: Vec<Pending>) -> BTreeSet<String> {
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        let mut changed = BTreeSet::new();
-        for need in waiting.iter_mut() {
-            if let Some(current) = next.iter().find(|p| p.target.id == need.target.id) {
-                need.switching_until = None;
-                if need == current {
-                    continue;
-                }
-            } else if need.switching() && retain(need) {
-                next.push(need.clone());
-                continue;
-            }
-            changed.insert(need.target.id.clone());
-        }
-        for need in &next {
-            if !waiting.iter().any(|p| p.target.id == need.target.id) {
-                changed.insert(need.target.id.clone());
-            }
-        }
+        let went = waiting.iter().filter(|need| !next.contains(need));
+        let came = next.iter().filter(|need| !waiting.contains(need));
+        let changed = went.chain(came).map(|p| p.target.id.clone()).collect();
         *waiting = next;
         changed
     }
@@ -291,8 +273,6 @@ impl Poll {
         now: u64,
     ) {
         let mut next = Vec::<Pending>::new();
-        // No query ran when all wrappers were between registrations.
-        let skipped_or_succeeded = active.is_empty() || snapshot.is_some();
         // Keep registration and replacement in the same lock order. A late
         // reply cannot reinsert a pause after a remote takeover.
         let tasks = state.inner.tasks.read().ok();
@@ -318,6 +298,7 @@ impl Poll {
                     // Prefer the shared tab, then the lowest digest. A change
                     // in listing order alone must not raise a second alert.
                     if (!request.shared, &request.request_id) < (!p.shared, &p.request_id) {
+                        p.link = request.link;
                         p.request_id = request.request_id;
                         p.kind = request.kind;
                         p.shared = request.shared;
@@ -326,24 +307,17 @@ impl Poll {
                 } else {
                     next.push(Pending {
                         target: target.clone(),
+                        link: request.link,
                         kind: request.kind,
                         request_id: request.request_id,
                         count: 1,
                         shared: request.shared,
                         since_secs,
-                        switching_until: None,
                     });
                 }
             }
         }
-        let changed = state.inner.runtime.browser.replace(next, |p| {
-            skipped_or_succeeded
-                && self.bound.iter().any(|b| b.id == p.request_id)
-                && tasks
-                    .as_ref()
-                    .and_then(|store| store.get(&p.target.id))
-                    .is_some_and(|task| p.can_notify(&task, state.host_id()))
-        });
+        let changed = state.inner.runtime.browser.replace(next);
         drop(tasks);
         let retries = crate::notifications_v2::browser_retries(state);
         for id in changed.union(&retries) {
@@ -390,13 +364,46 @@ impl DaemonState {
         }
         let waiting = self.inner.runtime.browser.waiting.read().ok()?;
         let need = waiting.iter().find(|p| p.target.id == task.id)?;
-        need.can_notify(task, self.host_id())
+        need.target
+            .matches(task, self.host_id())
             .then(|| need.kind.message())
+    }
+
+    /// Names the step in Vapor Browser that this session waits for. Every step has its own name.
+    pub(crate) fn browser_step(&self, task: &TaskRecord) -> Option<String> {
+        let waits = self.inner.runtime.browser.pending(task, self.host_id())?;
+        Some(waits.request_id)
+    }
+
+    /// Brings the window of exactly this step forward. The agent goes on waiting for it.
+    pub(crate) async fn raise_browser_step(&self, task: &TaskRecord, step: &str) -> Raised {
+        let browser = &self.inner.runtime.browser;
+        let waits = browser.pending(task, self.host_id());
+        let Some(waits) = waits.filter(|waits| waits.request_id == step) else {
+            return Raised::Changed;
+        };
+        let Some(port) = browser.port() else {
+            return Raised::No;
+        };
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+        }
+        let ask = json!({"focusSessionRequest": {"link": waits.link, "requestId": step}});
+        let reply = tokio::time::timeout(ANSWER, call(port, ask.to_string())).await;
+        let reply = reply.ok().flatten();
+        if reply.is_some_and(|r| serde_json::from_slice(&r).is_ok_and(|r: Reply| r.ok)) {
+            return Raised::Yes;
+        }
+        // It gives one kind of answer for a step that is done and for a call it doesn't know.
+        match tokio::time::timeout(ANSWER, query(port)).await {
+            Ok(Some(left)) if left.iter().all(|left| left.request_id != step) => Raised::Changed,
+            _ => Raised::No,
+        }
     }
 
     /// Reserve the facet on every outgoing row, including rows from a
     /// legacy event writer. It never grants access to a tab.
-    // spec[impl notification.count.same-everywhere+3]
     pub(crate) fn present_browser(&self, task: &mut TaskRecord) {
         task.facets.remove(FACET);
         let Some(p) = self.inner.runtime.browser.pending(task, self.host_id()) else {
@@ -432,14 +439,6 @@ impl DaemonState {
         self.present_browser(&mut response.task);
         response
     }
-
-    pub(crate) fn presented_tasks(&self) -> Vec<TaskRecord> {
-        let mut tasks = self.list_tasks();
-        for task in &mut tasks {
-            self.present_browser(task);
-        }
-        tasks
-    }
 }
 
 // Only the local default runs this monitor. A person may point the CLI
@@ -452,6 +451,11 @@ fn endpoint_allowed(url: &str) -> bool {
 }
 
 async fn query(port: u16) -> Option<Vec<Request>> {
+    decode(&call(port, r#"{"sessionNeeds":{}}"#.into()).await?)
+}
+
+/// The answer to one request. A redirect or a long one counts as none.
+async fn call(port: u16, ask: String) -> Option<Bytes> {
     let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .ok()?;
@@ -463,19 +467,15 @@ async fn query(port: u16) -> Option<Vec<Request>> {
         .header("host", format!("127.0.0.1:{port}"))
         .header("content-type", "application/json")
         .header("connection", "close")
-        .body(Full::new(Bytes::from_static(br#"{"sessionNeeds":{}}"#)))
+        .body(Full::new(Bytes::from(ask)))
         .ok()?;
     let result = async move {
         let response = sender.send_request(request).await.ok()?;
         if response.status() != hyper::StatusCode::OK {
             return None;
         }
-        let body = Limited::new(response.into_body(), MAX_BODY)
-            .collect()
-            .await
-            .ok()?
-            .to_bytes();
-        decode(&body)
+        let body = Limited::new(response.into_body(), MAX_BODY).collect();
+        Some(body.await.ok()?.to_bytes())
     };
     // Drive the connection here so a timeout also drops its socket.
     tokio::pin!(result);
@@ -487,13 +487,7 @@ async fn query(port: u16) -> Option<Vec<Request>> {
 
 impl DaemonState {
     pub(crate) fn start_browser_needs(&self) -> Option<tokio::task::JoinHandle<()>> {
-        if !local_requests_supported()
-            || vapor_os::secrets::TEST_BUILD
-            || std::env::var_os("VAPOR_BROWSER_URL")
-                .is_some_and(|url| !url.to_str().is_some_and(endpoint_allowed))
-        {
-            return None;
-        }
+        let port = self.inner.runtime.browser.port()?;
         let state = self.clone();
         Some(crate::spawn_background(async move {
             let mut poll = Poll::default();
@@ -507,7 +501,7 @@ impl DaemonState {
                 let snapshot = if active.is_empty() {
                     None
                 } else {
-                    tokio::time::timeout(Duration::from_secs(2), query(7846))
+                    tokio::time::timeout(ANSWER, query(port))
                         .await
                         .ok()
                         .flatten()

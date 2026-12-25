@@ -45,10 +45,6 @@ pub const HOOK_CLIENT_TIMEOUT: Duration =
 pub const HOOK_REVIEW_TIMEOUT: Duration =
     Duration::from_secs(HOOK_CLIENT_TIMEOUT.as_secs() - REPLY_MARGIN_SECS);
 
-/// Directory marker segment inside Vapor's state folder so `launch_options` can
-/// recognize the ephemeral hook `--add-dir` argument.
-const AGY_HOOK_DIR_MARKER: &str = "/.local/state/vapor/hooks/agy/";
-
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// What [`apply`] did to a launch.
@@ -63,8 +59,8 @@ fn is_shell_safe_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.')
 }
 
-/// Shell-quote an executable path for POSIX `sh -c` hook execution.
-fn shell_quote(path: &str) -> String {
+/// Shell-quote a path as one word for a POSIX shell.
+pub fn shell_quote(path: &str) -> String {
     if !path.is_empty() && path.bytes().all(is_shell_safe_char) {
         return path.to_owned();
     }
@@ -352,17 +348,24 @@ pub fn apply(
     }
 }
 
-/// Returns whether a `--settings` JSON string contains only Vapor's own injected
-/// `PermissionRequest` hook (and optionally `skipWorkflowUsageWarning: true`), so
-/// fuel metering does not treat the ephemeral approval hook as a custom user flag.
+/// Returns whether a `--settings` JSON string contains only what Vapor itself puts there: its
+/// `PermissionRequest` hook, Ultra on or off, the folder of the memory, fast mode asked for in
+/// each session, or several of these (and optionally `skipWorkflowUsageWarning: true` and
+/// `autoContinueAtUsageLimit: false`). None of them changes what a launch is billed as or which
+/// conversation it opens, so such a launch counts as one without settings.
 pub fn is_vapor_claude_settings(raw: &str) -> bool {
     let Ok(obj) = serde_json::from_str::<Map<String, Value>>(raw) else {
         return false;
     };
-    let mut saw_vapor_hook = false;
+    let mut from_vapor = false;
     for (k, v) in &obj {
         match k.as_str() {
             "skipWorkflowUsageWarning" if v == &Value::Bool(true) => {}
+            "autoContinueAtUsageLimit" if v == &Value::Bool(false) => {}
+            "fastModePerSessionOptIn" if v == &Value::Bool(true) => from_vapor = true,
+            "ultracode" if v.is_boolean() => from_vapor = true,
+            // Where the first login keeps the project's memory.
+            "autoMemoryDirectory" if v.is_string() => from_vapor = true,
             "hooks" => {
                 let Some(hooks_obj) = v.as_object() else {
                     return false;
@@ -404,7 +407,7 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
                     return false;
                 };
                 if is_valid_quoted_exe(exe) {
-                    saw_vapor_hook = true;
+                    from_vapor = true;
                 } else {
                     return false;
                 }
@@ -412,23 +415,7 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
             _ => return false,
         }
     }
-    saw_vapor_hook
-}
-
-/// Returns whether a `--add-dir` value points at Vapor's own ephemeral Antigravity
-/// approval-hook directory (`.../.local/state/vapor/hooks/agy/<16 lowercase hex>`).
-pub fn is_vapor_agy_hook_dir(dir: &str) -> bool {
-    let normalized = dir.replace('\\', "/");
-    if normalized.split('/').any(|part| part == "..") {
-        return false;
-    }
-    let Some((_, tag)) = normalized.rsplit_once(AGY_HOOK_DIR_MARKER) else {
-        return false;
-    };
-    tag.len() == 16
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    from_vapor
 }
 
 #[cfg(test)]
@@ -513,7 +500,71 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_hook_dir_validators_reject_extra_fields_and_traversal() {
+    fn a_launch_with_ultra_still_counts_as_one_without_settings() {
+        for on in [true, false] {
+            let own = json!({ "ultracode": on }).to_string();
+            assert!(is_vapor_claude_settings(&own), "without the hook");
+            let mut s = spec("claude", &["--settings", &own]);
+            let applied = apply(
+                ProviderKind::Claude,
+                &mut s,
+                Path::new("/usr/local/bin/vapor"),
+                None,
+            );
+            assert_eq!(applied, Applied::Merged);
+            assert!(is_vapor_claude_settings(&s.argv[1]), "{}", s.argv[1]);
+            let parsed: Value = serde_json::from_str(&s.argv[1]).unwrap();
+            assert_eq!(parsed["ultracode"], Value::Bool(on));
+        }
+        for other in [
+            r#"{"ultracode":"yes"}"#,
+            r#"{"ultracode":true,"apiKeyHelper":"key"}"#,
+            "{}",
+        ] {
+            assert!(!is_vapor_claude_settings(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_launch_with_the_shared_memory_still_counts_as_one_without_settings() {
+        for (settings, counts) in [
+            (r#"{"autoMemoryDirectory":"/a/memory"}"#, true),
+            (
+                r#"{"autoMemoryDirectory":"/a/memory","skipWorkflowUsageWarning":true}"#,
+                true,
+            ),
+            (r#"{"autoMemoryDirectory":["/a/memory"]}"#, false),
+            (
+                r#"{"autoMemoryDirectory":"/a/memory","apiKeyHelper":"key"}"#,
+                false,
+            ),
+        ] {
+            assert_eq!(is_vapor_claude_settings(settings), counts, "{settings}");
+        }
+    }
+
+    #[test]
+    fn a_launch_that_asks_first_still_counts_as_one_without_settings() {
+        for (settings, counts) in [
+            (r#"{"fastModePerSessionOptIn":true}"#, true),
+            (
+                r#"{"autoContinueAtUsageLimit":false,"fastModePerSessionOptIn":true}"#,
+                true,
+            ),
+            // These would pay, or go on, without the person.
+            (r#"{"fastModePerSessionOptIn":false}"#, false),
+            (r#"{"fastMode":true,"fastModePerSessionOptIn":true}"#, false),
+            (
+                r#"{"autoContinueAtUsageLimit":true,"fastModePerSessionOptIn":true}"#,
+                false,
+            ),
+        ] {
+            assert_eq!(is_vapor_claude_settings(settings), counts, "{settings}");
+        }
+    }
+
+    #[test]
+    fn the_settings_validator_rejects_extra_hooks_and_commands() {
         let smuggled_extra_hook = json!({
             "hooks": {
                 "PermissionRequest": [{
@@ -550,16 +601,6 @@ mod tests {
         })
         .to_string();
         assert!(!is_vapor_claude_settings(&smuggled_shell));
-
-        assert!(is_vapor_agy_hook_dir(
-            "/Users/me/.local/state/vapor/hooks/agy/0123456789abcdef"
-        ));
-        assert!(!is_vapor_agy_hook_dir(
-            "/Users/me/.local/state/vapor/hooks/agy/0123456789abcdef/../../etc"
-        ));
-        assert!(!is_vapor_agy_hook_dir(
-            "/Users/me/.local/state/vapor/hooks/agy/not-a-hex-digest"
-        ));
     }
 
     #[test]
@@ -574,7 +615,11 @@ mod tests {
         );
         assert_eq!(applied, Applied::Added);
         assert_eq!(s.argv[0], "--add-dir");
-        assert!(is_vapor_agy_hook_dir(&s.argv[1]), "{}", s.argv[1]);
+        assert!(
+            Path::new(&s.argv[1]).starts_with(tmp.path().join(".local/state/vapor/hooks/agy")),
+            "{}",
+            s.argv[1]
+        );
         let hooks_file = PathBuf::from(&s.argv[1]).join(".agents").join("hooks.json");
         let meta = std::fs::symlink_metadata(&hooks_file).unwrap();
         assert!(meta.file_type().is_file());

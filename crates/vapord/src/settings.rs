@@ -1,0 +1,1488 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What Vapor does by itself, and where the person keeps each choice.
+
+use crate::home::{self, No, Reply, models, sessions, usage};
+use crate::state::{DaemonState, save_snapshot_atomic};
+use serde_json::{Map, Value};
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use vapor_core::strength;
+use vapor_notify::{Need, Reason};
+use vapor_proto::home::{HomeReply, Refusal};
+use vapor_proto::settings::{
+    Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
+};
+use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
+use vapor_store::locks::Mutex;
+
+#[derive(Debug, Default)]
+pub(crate) struct Notes {
+    writer: tokio::sync::Mutex<()>,
+    /// None before the first screen, empty after a successful read.
+    reported: Mutex<Option<String>>,
+}
+
+fn disabled_by(setting: Setting, get: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    let name = match setting {
+        Setting::ClaimResets => "VAPOR_AUTO_CLAIM_RESET",
+        Setting::SwitchLogins => "VAPOR_AUTO_SWITCH_SLOT",
+        Setting::RenewSignIns => "VAPOR_AUTO_RENEW_SIGN_IN",
+        Setting::ApprovePermissions => "VAPOR_APPROVALS",
+        _ => return None,
+    };
+    let value = get(name)?;
+    let on = if setting == Setting::ApprovePermissions {
+        value.trim().is_empty() || ApprovalMode::parse(&value) == Some(ApprovalMode::Auto)
+    } else {
+        crate::auto_claim::enabled(Some(&value))
+    };
+    (!on).then(|| format!("{name} turns this off in the Vapor service."))
+}
+
+fn text(path: &Path) -> Result<Option<String>, String> {
+    // A dangling link is a choice we can't read, not an absent file.
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(_) if !path.is_file() => Err("Check that it points to a regular file.".into()),
+        Ok(_) => fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+type Approvals = (bool, Map<String, Value>);
+
+/// The queue keeps a record. A parser error can quote private text from the file.
+fn json_error(error: serde_json::Error) -> String {
+    let what = if error.is_data() {
+        "setting value"
+    } else {
+        "JSON syntax"
+    };
+    format!(
+        "Check the {what} at line {}, column {}.",
+        error.line(),
+        error.column()
+    )
+}
+
+fn approvals(path: &Path) -> Result<Approvals, String> {
+    let file = text(path)?;
+    let fields = serde_json::from_str(file.as_deref().unwrap_or("{}")).map_err(json_error)?;
+    let (settings, problems) = ApprovalSettings::resolve(file.as_deref().map(Ok), None);
+    if !problems.is_empty() {
+        return Err("Check the fields and use auto, review, or off for the mode.".into());
+    }
+    Ok((settings.mode == ApprovalMode::Auto, fields))
+}
+
+/// One read per file for the list, and only the file in question for a daemon decision.
+struct Current<'a> {
+    state: &'a DaemonState,
+    env: fn(&str) -> Option<String>,
+    saved: OnceCell<Result<Saved, String>>,
+    approvals: OnceCell<Result<Approvals, String>>,
+}
+
+impl<'a> Current<'a> {
+    fn new(state: &'a DaemonState) -> Self {
+        Self {
+            state,
+            env: |name| std::env::var(name).ok(),
+            saved: OnceCell::new(),
+            approvals: OnceCell::new(),
+        }
+    }
+
+    fn saved(&self) -> Result<&Saved, String> {
+        self.saved
+            .get_or_init(|| {
+                let home = self.state.effective_home_dir();
+                if cfg!(test) && home == crate::state::default_home_dir() {
+                    return Ok(Saved::default());
+                }
+                text(&home.join(Saved::FILE))
+                    .and_then(|file| match file {
+                        Some(text) => serde_json::from_str(&text).map_err(json_error),
+                        None => Ok(Saved::default()),
+                    })
+                    .map_err(|why| format!("Vapor couldn't read ~/{}. {why}", Saved::FILE))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn approvals(&self) -> Result<&Approvals, String> {
+        self.approvals
+            .get_or_init(|| {
+                let home = self.state.effective_home_dir();
+                if cfg!(test) && home == crate::state::default_home_dir() {
+                    return Ok((true, Map::new()));
+                }
+                approvals(&ApprovalSettings::path(&home)).map_err(|why| {
+                    format!("Vapor couldn't read ~/.config/vapor/approvals.json. {why}")
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn value(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
+        if let Some(why) = disabled_by(setting, self.env) {
+            return Err(why);
+        }
+        self.stored(setting)
+    }
+
+    /// One warning covers every affected row. A dismissal holds until the problem changes.
+    fn report(&self) {
+        const KEY: &str = "settings-unreadable";
+        let notes = &self.state.usage_notes().settings;
+        let mut last = notes.reported.lock().unwrap_or_else(|e| e.into_inner());
+        let why = [self.saved().err(), self.approvals().err()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if last.as_ref() == Some(&why) {
+            return;
+        }
+        let Ok(db) = self.state.vapor_store() else {
+            return;
+        };
+        // Keep a dismissal across a daemon restart.
+        if last.is_none()
+            && !why.is_empty()
+            && let Ok(Some(previous)) = db.newest_notification(KEY)
+            && previous.content.body.as_ref() == Some(&why)
+            && previous
+                .life
+                .resolution
+                .is_some_and(|r| r.reason == Reason::Answered)
+        {
+            *last = Some(why);
+            return;
+        }
+        if why.is_empty() {
+            crate::claude_login::settle(self.state, KEY);
+        } else {
+            let title = "Vapor turned off the settings it couldn't read.".into();
+            let mut item = crate::resets::item(None, title, why.clone(), None);
+            item.need = Need::Error;
+            crate::claude_login::tell(self.state, KEY, item);
+        }
+        // Try again on the next read if the store couldn't save the change.
+        if let Ok(open) = db.unresolved_notification(KEY)
+            && open.as_ref().and_then(|row| row.content.body.as_ref())
+                == (!why.is_empty()).then_some(&why)
+        {
+            *last = Some(why);
+        }
+    }
+
+    /// Only summaries have a third state. Suggest yes, but wait for the answer.
+    fn stored(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
+        let on = match setting {
+            Setting::ApprovePermissions => self.approvals()?.0,
+            Setting::SummarizeSessions => {
+                let state = self.state;
+                let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
+                let db = state.vapor_store().map_err(|_| unreadable)?;
+                let (policy, issue) = db
+                    .summary_setting(&state.host_id().0, DaemonState::now_secs())
+                    .map_err(|_| unreadable)?;
+                let on = (policy.revision() != 0).then_some(policy.enabled);
+                let note = policy.enabled.then(|| match issue {
+                    Some(reason) => summary_note(&reason),
+                    None => summary_notice(&policy),
+                });
+                return Ok((on, note));
+            }
+            Setting::OtherClients if !self.state.policy().allow_cross_provider => {
+                return Err("The Vapor service only allows the same client.".into());
+            }
+            Setting::OtherClients => !self.state.usage_notes().same_client(),
+            _ => return Ok((self.saved()?.is_on(setting), None)),
+        };
+        Ok((Some(on), None))
+    }
+}
+
+fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
+    use vapor_store::summaries::automatic::Fallback;
+    let cents = policy.daily_microfuel / 1_000_000;
+    let unit = if cents == 1 { "cent" } else { "cents" };
+    if policy.source == "claude" {
+        return format!(
+            "Text of Claude Code sessions goes to Claude, at most {cents} {unit} a day."
+        );
+    }
+    if cents == u64::from(vapor_proto::home::SUMMARY_FUEL) {
+        if policy.fallbacks.is_empty() {
+            return SummaryReaders::Claude.notice().into();
+        }
+        if policy.fallbacks == Fallback::SESSION_WRITERS {
+            return SummaryReaders::ClaudeCodexAntigravity.notice().into();
+        }
+    }
+
+    // Earlier versions let the person choose individual backups and a budget.
+    let mut readers = String::from("Claude");
+    for (index, fallback) in policy.fallbacks.iter().enumerate() {
+        if policy.fallbacks.len() > 1 {
+            readers.push(',');
+        }
+        readers.push_str(if index + 1 == policy.fallbacks.len() {
+            " or "
+        } else {
+            " "
+        });
+        readers.push_str(match fallback {
+            Fallback::Codex => "Codex",
+            Fallback::Agy | Fallback::Helium => "Antigravity",
+            Fallback::Opencode => "local OpenCode",
+            Fallback::FlashZdr => "DeepSeek V4 Flash on Cohere via OpenRouter (paid, ZDR)",
+        });
+    }
+    format!("Session text goes to {readers}, at most {cents} {unit} a day.")
+}
+
+fn summary_note(issue: &str) -> String {
+    let reason = match issue {
+        "budget" => "Too little of the daily budget remains.",
+        "overrun" => "A summary cost more than its limit.",
+        "estimate" => "The cost estimate is missing.",
+        "turn-limit" => "The estimate exceeds the turn limit.",
+        "price" => "Trail has no price for this model family.",
+        "login" => "Vapor needs a ready Claude login.",
+        "meter" => "Vapor needs a current usage reading.",
+        "model" => "No login offers this model and effort.",
+        "capacity" => "No idle login has enough usage left.",
+        "unavailable" => "Vapor couldn't verify the last summary.",
+        _ => "Vapor needs a completed turn.",
+    };
+    let retry = match issue {
+        "budget" | "overrun" => "at 00:00 UTC",
+        _ => "every minute",
+    };
+    format!("{reason} Vapor retries {retry}.")
+}
+
+pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
+    matches!(Current::new(state).value(setting), Ok((Some(true), _)))
+}
+
+pub(crate) fn report(state: &DaemonState) {
+    Current::new(state).report();
+}
+
+/// A refusal in either file wins, including after an interrupted save.
+pub(crate) fn restore_client_limit(state: &DaemonState) {
+    let current = Current::new(state);
+    let allowed = current
+        .saved()
+        .is_ok_and(|file| file.other_clients.unwrap_or(true));
+    if !allowed {
+        state.usage_notes().keep_same_client(true);
+    }
+}
+
+pub(crate) fn read(state: &DaemonState) -> Settings {
+    list(&Current::new(state))
+}
+
+/// How strong new sessions start. A file that can't be read, or a word from a later Vapor,
+/// means the usual one, because no quality is off.
+pub(crate) fn quality(state: &DaemonState) -> Quality {
+    let current = Current::new(state);
+    let saved = current.saved().ok().and_then(Saved::quality);
+    saved.unwrap_or_default()
+}
+
+fn list(current: &Current<'_>) -> Settings {
+    let (confirmed, value, later, fixed) = match current.saved() {
+        Ok(file) => (
+            file.confirmed.is_some(),
+            file.quality().unwrap_or_default(),
+            matches!(file.model_quality, Some(Word::Later(_))),
+            None,
+        ),
+        Err(why) => (false, Quality::default(), false, Some(why)),
+    };
+    let clients = models::clients(current.state);
+    let means = |quality| {
+        let starts = clients.iter().filter_map(|c| strength::start(*c, quality));
+        strength::words(&starts.collect::<Vec<_>>())
+    };
+    let quality = QualityRow {
+        value,
+        fixed,
+        best: means(Quality::Best),
+        balanced: means(Quality::Balanced),
+        saved: models::saved_start(current.state).map(|start| start.words()),
+        note: later.then(|| LATER.to_owned()),
+    };
+    let rows = Setting::ALL
+        .into_iter()
+        .map(|setting| {
+            let (on, note, fixed) = match current.value(setting) {
+                Ok((on, note)) => (on.unwrap_or(!confirmed), note, None),
+                Err(why) => (false, None, Some(why)),
+            };
+            Row {
+                setting,
+                on,
+                note,
+                fixed,
+            }
+        })
+        .collect();
+    Settings {
+        confirmed,
+        rows,
+        quality: Some(quality),
+    }
+}
+
+const LATER: &str = "This Vapor doesn't know the saved word, so it uses Best.";
+
+fn failed(why: impl Into<String>) -> No {
+    No::new(Refusal::Failed, why)
+}
+
+fn save(path: &Path, data: &impl serde::Serialize) -> Result<(), No> {
+    save_snapshot_atomic(path, data).map_err(|error| {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        failed(format!("Vapor couldn't save {file}. {error}"))
+    })
+}
+
+#[derive(Default)]
+struct Changes {
+    saved: Option<Saved>,
+    summaries: Option<bool>,
+    other_clients: Option<bool>,
+}
+
+/// The first run includes unchanged rows, including ones the service has turned off.
+fn prepare(
+    current: &Current<'_>,
+    to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+) -> Result<Changes, No> {
+    let state = current.state;
+    let mut changes = Changes::default();
+    let mut fields = None;
+    // Keep a refusal inherited from an older pool even though this switch
+    // isn't on the first screen. A retry can also finish a partial save.
+    let other_clients = to
+        .get(&Setting::OtherClients)
+        .copied()
+        .or_else(|| (confirm && state.usage_notes().same_client()).then_some(false));
+    if let Some(on) = other_clients {
+        let before = current.saved().map_err(failed)?;
+        if before.other_clients.unwrap_or(true) != on {
+            let file = changes.saved.get_or_insert_with(|| before.clone());
+            file.other_clients = Some(on);
+        }
+    }
+    for (setting, on) in to {
+        if let Some(why) = disabled_by(setting, current.env) {
+            if on {
+                return Err(failed(why));
+            }
+            continue;
+        }
+        if current.stored(setting).map_err(failed)?.0 == Some(on) {
+            continue;
+        }
+        match setting {
+            Setting::OtherClients => changes.other_clients = Some(on),
+            Setting::SummarizeSessions => changes.summaries = Some(on),
+            Setting::ApprovePermissions => {}
+            _ => {
+                let before = current.saved().map_err(failed)?;
+                changes
+                    .saved
+                    .get_or_insert_with(|| before.clone())
+                    .set(setting, on);
+            }
+        }
+        // Older wrappers still read auto_followup. Leave a separate no alone
+        // unless the person changed continuation.
+        let (key, value) = match setting {
+            Setting::ContinueTurns => ("auto_followup", Value::Bool(on)),
+            Setting::ApprovePermissions => {
+                let mode = if on {
+                    ApprovalMode::Auto
+                } else {
+                    ApprovalMode::Off
+                };
+                ("mode", mode.as_str().into())
+            }
+            _ => continue,
+        };
+        let before = &current.approvals().map_err(failed)?.1;
+        let file = fields.get_or_insert_with(|| before.clone());
+        file.insert(key.into(), value);
+    }
+    if confirm || quality.is_some() {
+        let before = current.saved().map_err(failed)?;
+        if let Some(value) = quality {
+            let word = Some(Word::Known(value));
+            // Best is there from the beginning, so choosing it writes nothing.
+            let usual = before.model_quality.is_none() && value == Quality::default();
+            if !usual && before.model_quality != word {
+                let file = changes.saved.get_or_insert_with(|| before.clone());
+                file.model_quality = word;
+            }
+        }
+        if confirm && before.confirmed.is_none() {
+            let file = changes.saved.get_or_insert_with(|| before.clone());
+            file.confirmed = Some(DaemonState::now_secs());
+        }
+    }
+    // Don't discard a pool that became unreadable since startup.
+    if changes.other_clients.is_some()
+        && let Some(path) = state.state_path()
+        && let Err(error) = crate::state::load_snapshot(path)
+        && (error.kind() != ErrorKind::NotFound || path.is_symlink())
+    {
+        return Err(failed(
+            "Vapor couldn't read pool.json. Check the file and try again.",
+        ));
+    }
+    if let Some(fields) = fields
+        && fields != current.approvals().map_err(failed)?.1
+    {
+        save(
+            &ApprovalSettings::path(&state.effective_home_dir()),
+            &fields,
+        )?;
+    }
+    Ok(changes)
+}
+
+async fn change(
+    state: &DaemonState,
+    mut to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+) -> Reply {
+    // Reject conflicting answers before writing any part of the list.
+    // Older screens also send confirm, so that alone cannot add readers.
+    let approved = match to.remove(&Setting::SummarizeWithClaudeCodexAntigravity) {
+        None => false,
+        Some(true) if to.insert(Setting::SummarizeSessions, true).is_none() => true,
+        Some(_) => return Err(failed("Check the summary setting and try again.")),
+    };
+    let _writer = state.usage_notes().settings.writer.lock().await;
+    let reader = state.clone();
+    let changes =
+        crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
+            .await
+            .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
+    if let Some(on) = changes.other_clients {
+        usage::set_same_client(state, !on).await?;
+    }
+    if approved {
+        sessions::save_summaries(state, Some(SummaryReaders::ClaudeCodexAntigravity)).await?;
+    } else if let Some(on) = changes.summaries {
+        sessions::set_summaries(state, on).await?;
+    }
+    // If anything failed, ask again on the next visit.
+    if let Some(saved) = changes.saved {
+        let path = state.effective_home_dir().join(Saved::FILE);
+        crate::blocking::run(move || save(&path, &saved))
+            .await
+            .map_err(|_| failed("Vapor couldn't save the settings. Try again."))??;
+    }
+    if quality.is_some() {
+        // Last, so that a refusal above leaves the saved models alone.
+        let writer = state.clone();
+        let forgot = crate::blocking::run(move || models::forget_levels(&writer)).await;
+        if !matches!(forgot, Ok(Ok(()))) {
+            return Err(failed(
+                "Vapor saved the setting but couldn't let go of the models saved before. Try again.",
+            ));
+        }
+    }
+    Ok(HomeReply::Done)
+}
+
+#[cfg(test)]
+pub(crate) async fn set(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> Reply {
+    set_choices(state, to, None, confirm).await
+}
+
+pub(crate) async fn set_choices(
+    state: &DaemonState,
+    to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+) -> Reply {
+    #[cfg(test)]
+    assert_ne!(state.effective_home_dir(), crate::state::default_home_dir());
+    // A dropped connection must not release the lock while a file is still being written.
+    let state = state.clone();
+    crate::spawn_background(async move {
+        let result = change(&state, to, quality, confirm).await;
+        home::touch(&state);
+        result
+    })
+    .await
+    .map_err(|_| failed("Vapor couldn't save the settings. Try again."))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Setting::*;
+
+    fn daemon(home: &Path) -> DaemonState {
+        let pool = home.join(".config/vapor/pool.json");
+        fs::create_dir_all(pool.parent().unwrap()).unwrap();
+        DaemonState::load_or_new(Default::default(), Some(pool), None)
+            .unwrap()
+            .with_home_dir(home.to_owned())
+    }
+
+    #[tokio::test]
+    async fn settings_on_but_summaries_wait_for_the_person() {
+        let dir = crate::TempDir::new("settings");
+        let state = daemon(&dir);
+        let first = read(&state);
+        assert!(!first.confirmed);
+        assert_eq!(first.rows.len(), Setting::ALL.len());
+        for (row, setting) in first.rows.iter().zip(Setting::ALL) {
+            assert_eq!(row.setting, setting);
+            assert!(row.on && row.fixed.is_none());
+            assert_eq!(is_on(&state, setting), setting != SummarizeSessions);
+        }
+
+        let keep = Setting::FIRST_RUN.map(|setting| (setting, true));
+        set(&state, keep.into(), true).await.unwrap();
+        let again = daemon(&dir);
+        assert!(read(&again).confirmed);
+        assert!(is_on(&again, SummarizeSessions));
+        assert!(!ApprovalSettings::path(&dir).exists());
+        let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
+        assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
+    }
+
+    #[test]
+    fn the_summary_notice_names_the_readers_and_the_shared_limit() {
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        assert!(notice.is_ascii() && notice.len() <= 80);
+        for reader in ["Claude", "Codex", "Antigravity"] {
+            assert!(notice.contains(reader));
+        }
+        let cents = vapor_proto::home::SUMMARY_FUEL;
+        assert!(notice.contains(&format!("at most {cents} cents a day")));
+    }
+
+    #[tokio::test]
+    async fn the_summary_answer_on_the_wire_identifies_the_notice() {
+        let dir = crate::TempDir::new("summary-answer");
+        let state = daemon(&dir);
+        let send = |line| home::carry_out(&state, serde_json::from_str(line).unwrap());
+        let notice = || {
+            read(&state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+        let old = r#"{"do":"set","to":{"summarize-sessions":true},"confirm":true}"#;
+        assert_eq!(send(old).await, HomeReply::Done);
+        assert_eq!(notice(), SummaryReaders::Claude.notice());
+        for invalid in [
+            r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":false}}"#,
+            r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true,"summarize-sessions":false}}"#,
+        ] {
+            assert!(matches!(send(invalid).await, HomeReply::Refused { .. }));
+            assert_eq!(notice(), SummaryReaders::Claude.notice());
+        }
+        let yes = r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true}}"#;
+        assert_eq!(send(yes).await, HomeReply::Done);
+        assert_eq!(notice(), SummaryReaders::ClaudeCodexAntigravity.notice());
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_to_the_new_notice_allows_another_summary_reader() {
+        use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+        let dir = crate::TempDir::new("summary-readers");
+        let state = daemon(&dir);
+        let policy = |state: &DaemonState| {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+        };
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, true));
+        let readers = SummaryReaders::ClaudeCodexAntigravity;
+        let notice = |state: &DaemonState| {
+            read(state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+        // An older screen also confirms the whole list.
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+        assert_eq!(notice(&state), SummaryReaders::Claude.notice());
+        set(&state, [(ClaimResets, false)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        let accepted = choices.map(|(setting, on)| (setting.answer(on, readers.notice()), on));
+        set(&state, accepted.into(), true).await.unwrap();
+        let approved = policy(&state);
+        assert_eq!(approved.vendors(), [Claude, Codex, Antigravity]);
+        assert_eq!(notice(&state), readers.notice());
+        assert_eq!(
+            (approved.daily_microfuel, approved.per_turn_microfuel),
+            (20_000_000, 2_000_000)
+        );
+        drop(state);
+        let state = daemon(&dir);
+        set(&state, accepted.into(), true).await.unwrap();
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).revision(), approved.revision());
+        assert_eq!(notice(&state), readers.notice());
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!policy(&state).enabled);
+        assert!(policy(&state).fallbacks.is_empty());
+        set(&state, [(SummarizeSessions, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        let db = state.vapor_store().unwrap();
+        let custom = db
+            .set_auto_summary(&state.host_id().0, "claude", 10, 1, 1)
+            .unwrap();
+        set(&state, accepted.into(), true).await.unwrap();
+        assert_eq!(policy(&state).revision(), custom.revision());
+        assert_eq!(
+            notice(&state),
+            "Text of Claude Code sessions goes to Claude, at most 10 cents a day."
+        );
+        use vapor_store::summaries::automatic::{Fallback, Settings};
+        db.configure_summary_destinations(
+            &state.host_id().0,
+            Settings {
+                source: "all",
+                daily: 1,
+                turn: 1,
+                choice: Default::default(),
+                expected_revision: Some(custom.revision()),
+            },
+            Some(&[Fallback::Codex]),
+            DaemonState::now_secs(),
+        )
+        .unwrap();
+        assert_eq!(
+            notice(&state),
+            "Session text goes to Claude or Codex, at most 1 cent a day."
+        );
+    }
+
+    /// Someone who has had summaries for a while accepts the longer list of readers. Their running
+    /// sessions began before that answer, and still get their titles and chapters: the worker
+    /// leaves out every session that began before `since`.
+    #[tokio::test]
+    async fn second_look_more_readers_keep_the_sessions_that_are_being_summarized() {
+        let dir = crate::TempDir::new("summary-readers-since");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "all", 20, 2, 1).unwrap();
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let after = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(after.vendors().len(), 3);
+        assert_eq!(after.since, before.since);
+    }
+
+    /// Second look at digest. The setup of 0.7.75 to 0.7.85 had "Claude Code only" chosen
+    /// beforehand, with the limits of today. Whoever took it as it was then says yes to a sentence
+    /// that names three readers and leaves out no session.
+    #[tokio::test]
+    async fn second_look_the_usual_yes_of_an_older_release_gets_what_the_new_sentence_says() {
+        let dir = crate::TempDir::new("summary-older-yes");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "claude", 20, 2, 1).unwrap();
+        // An older screen can confirm the list without naming the other readers.
+        let old = Setting::FIRST_RUN.map(|setting| (setting, true));
+        set(&state, old.into(), true).await.unwrap();
+        let kept = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(kept.revision(), before.revision());
+        assert!(!kept.allows_provider("codex") && !kept.allows_provider("antigravity"));
+
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let policy = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        let sessions = ["claude", "codex", "antigravity"].map(|of| policy.allows_provider(of));
+        assert_eq!((sessions, policy.vendors().len()), ([true; 3], 3));
+        assert_eq!(policy.revision(), before.revision() + 1);
+        assert_eq!(read(&state).row(SummarizeSessions).unwrap().says(), notice);
+        // The Claude Code sessions that already run still get their chapters.
+        assert_eq!(policy.since, 1);
+    }
+
+    /// Until that yes, the setting must not look as if it held for every session.
+    #[tokio::test]
+    async fn second_look_the_setting_says_that_only_claude_code_sessions_are_summarized() {
+        let dir = crate::TempDir::new("summary-claude-code-only");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "claude", 20, 2, 1)
+            .unwrap();
+        let settings = read(&state);
+        let note = settings.row(SummarizeSessions).unwrap().says();
+        assert_eq!(
+            note,
+            "Text of Claude Code sessions goes to Claude, at most 20 cents a day."
+        );
+    }
+
+    #[test]
+    fn summary_cost_delays_name_the_limit_and_the_retry_time() {
+        for (issue, reason, retry) in [
+            ("estimate", "missing", "every minute"),
+            ("turn-limit", "exceeds", "every minute"),
+            ("budget", "daily", "00:00 UTC"),
+            ("overrun", "cost more", "00:00 UTC"),
+        ] {
+            let note = summary_note(issue);
+            assert!(note.contains(reason) && note.contains(retry), "{note}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_delay_explains_the_retry_and_leaves_the_switch_editable() {
+        let dir = crate::TempDir::new("summary-setting");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "all", 20, 2, 1)
+            .unwrap();
+        let raw =
+            vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+        raw.execute_batch(
+            "UPDATE automatic_summary_options SET last_issue='price';
+             INSERT INTO automatic_summary_queue(host,task,seq,due,queued)
+             SELECT host,'task',1,120,60 FROM automatic_summaries;",
+        )
+        .unwrap();
+        let settings = read(&state);
+        let row = settings.row(SummarizeSessions).unwrap();
+        assert!(row.on && row.fixed.is_none());
+        assert_eq!(
+            row.says(),
+            "Trail has no price for this model family. Vapor retries every minute."
+        );
+        raw.execute_batch("DELETE FROM automatic_summary_queue")
+            .unwrap();
+        assert_eq!(
+            read(&state).row(SummarizeSessions).unwrap().says(),
+            SummaryReaders::Claude.notice()
+        );
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        let settings = read(&state);
+        let row = settings.row(SummarizeSessions).unwrap();
+        assert!(!row.on && row.note.is_none());
+        assert_eq!(row.says(), SummarizeSessions.says());
+    }
+
+    #[tokio::test]
+    async fn choosing_a_quality_forgets_the_models_saved_before() {
+        use vapor_proto::home::{Choice, Client, Effort, Family, HomeRequest, Target};
+
+        let dir = crate::TempDir::new("settings-saved-model");
+        let state = daemon(&dir);
+        let start = |target, effort| Choice {
+            target,
+            effort,
+            ultra: false,
+            folder: None,
+            login: None,
+        };
+        let sonnet = start(Target::Model(Family::Sonnet), Some(Effort::Low));
+        models::set_default(&state, sonnet).await.unwrap();
+        let astra = start(Target::Model(Family::Astra), Some(Effort::High));
+        models::set_default(&state, astra).await.unwrap();
+        let row = read(&state).quality.unwrap();
+        assert_eq!(row.value, Quality::Best);
+        assert_eq!(row.saved.as_deref(), Some("Astra high"));
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Low));
+
+        // The same word again also counts, because the saved models went before it.
+        let best = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(Quality::Best),
+            confirm: false,
+        };
+        assert_eq!(home::carry_out(&state, best).await, HomeReply::Done);
+        assert_eq!(read(&state).quality.unwrap().saved, None);
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Max));
+        let choices = models::choices(&state);
+        // Codex stays the person's client. Only its model and level follow the setting.
+        assert_eq!(
+            choices.default,
+            start(Target::Model(Family::Astra), Some(Effort::Max))
+        );
+        let first = |client| vapor_core::choice::first_model(&choices, client);
+        assert_eq!(first(Client::Claude), Family::Opus);
+
+        // A change of other settings keeps what was saved.
+        let mission = start(Target::Mission, None);
+        models::set_default(&state, mission.clone()).await.unwrap();
+        set(&state, [(ClaimResets, false)].into(), true)
+            .await
+            .unwrap();
+        assert_eq!(models::choices(&state).default, mission);
+        set_choices(&state, BTreeMap::new(), Some(Quality::Balanced), false)
+            .await
+            .unwrap();
+        assert_eq!(models::choices(&state).default, mission);
+        assert_eq!(models::usual(&state, Family::Opus), Some(Effort::Medium));
+    }
+
+    #[tokio::test]
+    async fn quality_survives_restart_and_a_broken_file_refuses_even_the_default() {
+        use vapor_proto::home::HomeRequest;
+
+        let dir = crate::TempDir::new("settings-quality");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        let choose = |quality| HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(quality),
+            confirm: false,
+        };
+        let best = read(&state).quality.unwrap();
+        assert_eq!(best.value, Quality::Best);
+        assert!(best.fixed.is_none());
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Done
+        );
+        assert!(!path.exists());
+
+        fs::write(&path, r#"{"later":42,"claim-resets":false}"#).unwrap();
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Balanced)).await,
+            HomeReply::Done
+        );
+        drop(state);
+        let state = daemon(&dir);
+        let settings = read(&state);
+        assert_eq!(settings.quality.unwrap().value, Quality::Balanced);
+        assert!(!settings.confirmed);
+        assert!(!is_on(&state, ClaimResets));
+        let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.rest["later"], 42);
+
+        // A word from a later Vapor changes nothing else, and it goes when they choose again.
+        fs::write(&path, r#"{"model-quality":"deepest","claim-resets":false}"#).unwrap();
+        let row = read(&state).quality.unwrap();
+        assert_eq!((row.value, row.fixed), (Quality::Best, None));
+        assert_eq!(row.note.as_deref(), Some(LATER));
+        assert!(!is_on(&state, ClaimResets));
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Done
+        );
+        let row = read(&state).quality.unwrap();
+        assert_eq!((row.value, row.note), (Quality::Best, None));
+        assert!(!is_on(&state, ClaimResets));
+
+        let broken = r#"{"model-quality":"best""#;
+        fs::write(&path, broken).unwrap();
+        let reason = read(&state).quality.unwrap().fixed.unwrap();
+        assert!(reason.contains("settings.json"));
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Refused {
+                why: Refusal::Failed,
+                say: reason
+            }
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), broken);
+    }
+
+    #[tokio::test]
+    async fn an_older_screen_can_confirm_switches_without_resetting_quality() {
+        let dir = crate::TempDir::new("settings-older-screen");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        fs::write(&path, r#"{"model-quality":"balanced"}"#).unwrap();
+
+        // Before Model quality, the screen sent only switches and confirmation.
+        let old = r#"{"do":"set","to":{"claim-resets":false},"confirm":true}"#;
+        let reply = home::carry_out(&state, serde_json::from_str(old).unwrap()).await;
+        assert_eq!(reply, HomeReply::Done);
+        drop(state);
+
+        let state = daemon(&dir);
+        let kept = read(&state);
+        assert!(kept.confirmed);
+        assert!(!kept.row(ClaimResets).unwrap().on);
+        assert_eq!(kept.quality.unwrap().value, Quality::Balanced);
+
+        // An explicit Best is different from leaving the choice out.
+        set_choices(&state, BTreeMap::new(), Some(Quality::Best), false)
+            .await
+            .unwrap();
+        let restored = read(&state);
+        assert_eq!(restored.quality.unwrap().value, Quality::Best);
+        assert_eq!(restored.rows, kept.rows);
+        assert!(restored.confirmed);
+    }
+
+    // [settings.on]
+    #[tokio::test]
+    async fn the_choices_stay_when_0_7_85_rewrites_the_pool_without_policy() {
+        let dir = crate::TempDir::new("settings-rollback");
+        let mut state = daemon(&dir);
+        let pool = state.state_path().unwrap().to_owned();
+        for on in [false, true] {
+            set(&state, [(OtherClients, on)].into(), false)
+                .await
+                .unwrap();
+            drop(state);
+
+            // The old daemon writes just the snapshot when it saves a login.
+            let snapshot = crate::state::load_snapshot(&pool).unwrap();
+            save_snapshot_atomic(&pool, &snapshot).unwrap();
+            state = daemon(&dir);
+            assert_eq!(read(&state).row(OtherClients).unwrap().on, on);
+            assert_eq!(state.usage_notes().same_client(), !on);
+
+            // A running wrapper also looks in the next pool the daemon writes.
+            state.persist().await.unwrap();
+            let file: Value = serde_json::from_slice(&fs::read(&pool).unwrap()).unwrap();
+            assert_eq!(file["policy"]["allow_cross_provider"], on);
+        }
+    }
+
+    // [settings.on]
+    #[tokio::test]
+    async fn the_choices_stay_after_retrying_an_interrupted_save() {
+        let dir = crate::TempDir::new("settings-retry-pool");
+        let state = daemon(&dir);
+        // The pool write finished before the service stopped.
+        usage::set_same_client(&state, true).await.unwrap();
+        drop(state);
+        let again = daemon(&dir);
+        assert!(!is_on(&again, OtherClients));
+        set(&again, [(OtherClients, false)].into(), false)
+            .await
+            .unwrap();
+        let pool = again.state_path().unwrap().to_owned();
+        drop(again);
+        fs::remove_file(pool).unwrap();
+        assert!(!is_on(&daemon(&dir), OtherClients));
+    }
+
+    // [settings.on]
+    #[tokio::test]
+    async fn the_choices_from_0_7_85_stay_after_confirming_them() {
+        for mode in ["review", "off"] {
+            let dir = crate::TempDir::new("settings-upgrade");
+            let old = daemon(&dir);
+            let host = &old.host_id().0;
+            let before = old
+                .vapor_store()
+                .unwrap()
+                .set_auto_summary(host, "off", 0, 0, 1)
+                .unwrap();
+            let approvals = ApprovalSettings::path(&dir);
+            let original = format!(r#"{{"mode":"{mode}","auto_followup":false}}"#);
+            fs::write(&approvals, &original).unwrap();
+            // The standalone pool of 0.7.85 included policy and handoffs.
+            let pool = old.state_path().unwrap().to_owned();
+            let stored = r#"{"accounts":[],"handoffs":[],"policy":{"allow_model_fallback":true,
+                "allow_cross_provider":false,"frontier_sessions_per_account":2,"preferred_host":null}}"#;
+            fs::write(&pool, stored).unwrap();
+            drop(old);
+
+            let state = daemon(&dir);
+            let first = read(&state);
+            assert!(!first.confirmed);
+            for setting in [ApprovePermissions, SummarizeSessions, OtherClients] {
+                let row = first.row(setting).unwrap();
+                assert!(!row.on && row.fixed.is_none(), "{row:?}");
+            }
+            // A separate no to follow-ups still allows a retry after an error.
+            assert!(first.row(ContinueTurns).unwrap().on);
+            let keep = Setting::FIRST_RUN.map(|setting| (setting, first.row(setting).unwrap().on));
+            set(&state, keep.into(), true).await.unwrap();
+            drop(state);
+
+            let again = daemon(&dir);
+            let after = read(&again);
+            assert!(after.confirmed);
+            assert_eq!(after.rows, first.rows);
+            assert_eq!(fs::read_to_string(approvals).unwrap(), original);
+            assert_eq!(fs::read_to_string(&pool).unwrap(), stored);
+            let snapshot = crate::state::load_snapshot(&pool).unwrap();
+            save_snapshot_atomic(&pool, &snapshot).unwrap();
+            assert!(!is_on(&daemon(&dir), OtherClients));
+            let db = again.vapor_store().unwrap();
+            let summary = db.auto_summary_status(&again.host_id().0, 2).unwrap();
+            assert_eq!(summary.revision(), before.revision());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_warning_survives_a_restart_and_clears_after_repair() {
+        use vapor_proto::home::Given;
+
+        let dir = crate::TempDir::new("settings-warning");
+        let path = dir.join(Saved::FILE);
+        let state = daemon(&dir);
+        let invalid = r#"{"claim-resets":"private value"}"#;
+        fs::write(&path, invalid).unwrap();
+        let warning = |state: &DaemonState| {
+            let mut needs = home::needs::read(state);
+            let settings = read(state);
+            assert_eq!(needs.len(), 1);
+            let need = needs.remove(0);
+            let why = settings.row(ClaimResets).unwrap().fixed.as_ref().unwrap();
+            assert!(need.text.contains(why));
+            assert!(need.text.contains(Saved::FILE));
+            assert!(!need.text.contains("private value"));
+            need
+        };
+        // Home reads the queue first. Posting the warning must wake the feed once.
+        let mut wake = state.home_signal().subscribe();
+        let first = warning(&state);
+        assert!(wake.has_changed().unwrap());
+        wake.borrow_and_update();
+        assert_eq!(warning(&state), first);
+        assert!(!wake.has_changed().unwrap());
+        drop(wake);
+        drop(state);
+        let state = daemon(&dir);
+        assert_eq!(warning(&state), first);
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        let approvals = ApprovalSettings::path(&dir);
+        fs::write(&approvals, r#"{"mode":"unknown"}"#).unwrap();
+        let both = warning(&state);
+        assert_eq!(both.id, first.id);
+        assert!(both.text.contains("approvals.json"));
+        fs::remove_file(&approvals).unwrap();
+        assert_eq!(warning(&state).text, first.text);
+        fs::write(&path, "{}").unwrap();
+        assert!(read(&state).row(ClaimResets).unwrap().on);
+        assert!(home::needs::read(&state).is_empty());
+
+        fs::write(&approvals, r#"{"mode":"unknown"}"#).unwrap();
+        let asked = home::needs::read(&state).remove(0);
+        assert!(asked.text.contains("approvals.json"));
+        let dismiss = Given::One("dismiss".into());
+        home::needs::answer(&state, asked.id, asked.seen, dismiss)
+            .await
+            .unwrap();
+        assert!(home::needs::read(&state).is_empty());
+        drop(state);
+        let state = daemon(&dir);
+        assert!(home::needs::read(&state).is_empty());
+        assert!(!is_on(&state, ApprovePermissions));
+        fs::write(&approvals, "{}").unwrap();
+        assert!(home::needs::read(&state).is_empty());
+        fs::write(&approvals, r#"{"mode":"unknown"}"#).unwrap();
+        assert_eq!(home::needs::read(&state).len(), 1);
+    }
+
+    // [screen.person-only]
+    #[tokio::test]
+    async fn a_session_changes_no_setting_even_with_the_persons_token() {
+        use crate::http::Peer;
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        use vapor_proto::home::{ACT, HomeRequest};
+
+        let dir = crate::TempDir::new("settings-person");
+        let state = daemon(&dir);
+        state.set_local_token("person".into());
+        let pid = std::process::id();
+        let session = vapor_proto::SessionId("fixture".into());
+        state
+            .register_wrapper(&session, Some(state.host_id()), pid)
+            .await
+            .unwrap();
+        let (wrapper, agent) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
+        let change = HomeRequest::Set {
+            to: [(ClaimResets, false)].into(),
+            quality: Some(Quality::Balanced),
+            confirm: true,
+        };
+        let app = crate::http::router(state.clone());
+        for (peer, token, expected) in [
+            (pid, agent.as_str(), StatusCode::FORBIDDEN),
+            (pid, wrapper.as_str(), StatusCode::FORBIDDEN),
+            (pid, "person", StatusCode::FORBIDDEN),
+            (1, "person", StatusCode::OK),
+        ] {
+            let request = Request::post(ACT)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .extension(ConnectInfo(Peer::Process(peer)))
+                .body(Body::from(serde_json::to_vec(&change).unwrap()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
+            let allowed = expected == StatusCode::OK;
+            assert_eq!(read(&state).confirmed, allowed);
+            assert_eq!(
+                read(&state).quality.unwrap().value == Quality::Balanced,
+                allowed
+            );
+            assert_eq!(is_on(&state, ClaimResets), !allowed);
+            assert_eq!(dir.join(Saved::FILE).exists(), allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_file_turns_off_only_its_settings_and_is_never_replaced() {
+        let dir = crate::TempDir::new("settings-broken");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        fs::write(&path, "{").unwrap();
+        let settings = read(&state);
+        for row in settings.rows {
+            if Saved::default().is_on(row.setting).is_some() {
+                assert!(!row.on && !is_on(&state, row.setting));
+                assert!(row.fixed.unwrap().contains("settings.json"));
+            } else {
+                assert!(row.on && row.fixed.is_none());
+            }
+        }
+        assert!(
+            set(&state, [(ClaimResets, true)].into(), true)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+
+        fs::write(&path, "{}").unwrap();
+        let approvals = ApprovalSettings::path(&dir);
+        let broken = r#"{"mode":"typo"}"#;
+        fs::write(&approvals, broken).unwrap();
+        assert!(!is_on(&state, ApprovePermissions));
+        assert!(
+            read(&state)
+                .row(ApprovePermissions)
+                .unwrap()
+                .fixed
+                .as_ref()
+                .unwrap()
+                .contains("approvals.json")
+        );
+        let change = [(ClaimResets, false), (ContinueTurns, false)];
+        assert!(set(&state, change.into(), true).await.is_err());
+        assert_eq!(fs::read_to_string(approvals).unwrap(), broken);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        assert!(!read(&state).confirmed);
+    }
+
+    #[tokio::test]
+    async fn keeping_review_writes_nothing_and_changing_continuation_keeps_review() {
+        let dir = crate::TempDir::new("settings-review");
+        let state = daemon(&dir);
+        let path = ApprovalSettings::path(&dir);
+        let original = r#"{"mode":"review","timeout_secs":53,"auto_followup":false}"#;
+        fs::write(&path, original).unwrap();
+        let keep = [(ApprovePermissions, false), (ContinueTurns, true)];
+        set(&state, keep.into(), false).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!dir.join(Saved::FILE).exists());
+        for on in [false, true] {
+            set(&state, [(ContinueTurns, on)].into(), false)
+                .await
+                .unwrap();
+            let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(file["mode"], "review");
+            assert_eq!(file["timeout_secs"], 53);
+            assert_eq!(file["auto_followup"], on);
+            assert_eq!(is_on(&state, ContinueTurns), on);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_pool_stops_the_change_before_permissions_are_written() {
+        let dir = crate::TempDir::new("settings-pool");
+        let state = daemon(&dir);
+        let pool = state.state_path().unwrap();
+        fs::create_dir(pool).unwrap();
+        let change = [(ApprovePermissions, false), (OtherClients, false)];
+        assert!(set(&state, change.into(), true).await.is_err());
+        assert!(!ApprovalSettings::path(&dir).exists());
+        assert!(!dir.join(Saved::FILE).exists());
+        assert!(!read(&state).confirmed);
+        assert!(is_on(&state, OtherClients));
+        fs::remove_dir(pool).unwrap();
+        set(&state, change.into(), true).await.unwrap();
+        let again = daemon(&dir);
+        assert!(read(&again).confirmed);
+        assert!(!is_on(&again, OtherClients));
+        assert!(!is_on(&again, ApprovePermissions));
+    }
+
+    #[tokio::test]
+    async fn settings_first_run_waits_for_the_summary_save_before_confirmation() {
+        let dir = crate::TempDir::new("settings-retry");
+        let state = daemon(&dir);
+        // A previous no makes it possible to tell a failed save from a new suggestion.
+        sessions::set_summaries(&state, false).await.unwrap();
+        let raw =
+            vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER refuse_summary BEFORE UPDATE ON automatic_summaries
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+        )
+        .unwrap();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, setting != ApprovePermissions));
+        let quality = Some(Quality::Balanced);
+        assert!(
+            set_choices(&state, choices.into(), quality, true)
+                .await
+                .is_err()
+        );
+        drop(state);
+
+        // The permissions file was saved first. The list must come back on restart.
+        let state = daemon(&dir);
+        let pending = read(&state);
+        assert!(!pending.confirmed);
+        assert_eq!(pending.quality.as_ref().unwrap().value, Quality::Best);
+        assert!(!pending.row(ApprovePermissions).unwrap().on);
+        assert!(!pending.row(SummarizeSessions).unwrap().on);
+        raw.execute_batch("DROP TRIGGER refuse_summary").unwrap();
+        set_choices(&state, choices.into(), quality, true)
+            .await
+            .unwrap();
+        drop(state);
+
+        let saved = read(&daemon(&dir));
+        assert!(saved.confirmed);
+        assert_eq!(saved.quality.as_ref().unwrap().value, Quality::Balanced);
+        for (setting, on) in choices {
+            assert_eq!(saved.row(setting).unwrap().on, on, "{setting:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_first_run_retries_quality_after_the_final_write_fails() {
+        use std::os::unix::fs::symlink;
+        use vapor_proto::home::HomeRequest;
+
+        let dir = crate::TempDir::new("settings-quality-write");
+        let profile = dir.join("profile");
+        let path = profile.join(Saved::FILE);
+        let state = daemon(&dir).with_home_dir(profile);
+        let folder = path.parent().unwrap();
+        fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        // Reading a new profile succeeds, but the missing directory behind the link
+        // prevents the writer from creating its temporary file.
+        symlink("shared", folder).unwrap();
+        let change = HomeRequest::Set {
+            to: [(ClaimResets, false)].into(),
+            quality: Some(Quality::Balanced),
+            confirm: true,
+        };
+        let HomeReply::Refused { why, say } = home::carry_out(&state, change.clone()).await else {
+            panic!("accepted choices the daemon could not save");
+        };
+        assert_eq!(why, Refusal::Failed);
+        assert!(say.contains("couldn't save settings.json"), "{say}");
+        assert!(!path.exists());
+        assert!(folder.is_symlink());
+
+        fs::create_dir(folder.with_file_name("shared")).unwrap();
+        let pending = read(&state);
+        assert!(!pending.confirmed);
+        assert!(pending.row(ClaimResets).unwrap().on);
+        assert_eq!(pending.quality.unwrap().value, Quality::Best);
+        assert_eq!(home::carry_out(&state, change).await, HomeReply::Done);
+        let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.model_quality, Some(Word::Known(Quality::Balanced)));
+        assert_eq!(saved.claim_resets, Some(false));
+        assert!(saved.confirmed.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_first_run_waits_for_broken_links_to_be_repaired() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::TempDir::new("settings-repair");
+        let state = daemon(&dir);
+        let settings = dir.join(Saved::FILE);
+        let approvals = ApprovalSettings::path(&dir);
+        let choices = Setting::FIRST_RUN.map(|setting| {
+            (
+                setting,
+                !matches!(setting, ClaimResets | ApprovePermissions),
+            )
+        });
+        symlink("choices", &settings).unwrap();
+        symlink("permissions", &approvals).unwrap();
+        for (link, setting) in [(&settings, ClaimResets), (&approvals, ApprovePermissions)] {
+            let pending = read(&state);
+            let row = pending.row(setting).unwrap();
+            assert!(!row.on && row.fixed.is_some());
+            assert_eq!(home::needs::read(&state).len(), 1);
+            assert!(set(&state, choices.into(), true).await.is_err());
+            assert!(!read(&state).confirmed);
+            assert!(!is_on(&state, SummarizeSessions));
+            assert!(link.is_symlink() && !link.exists());
+            fs::write(link, "{}").unwrap();
+        }
+        assert!(home::needs::read(&state).is_empty());
+        set(&state, choices.into(), true).await.unwrap();
+        assert!(settings.is_symlink() && approvals.is_symlink());
+        let saved = read(&daemon(&dir));
+        assert!(saved.confirmed);
+        for (setting, on) in choices {
+            assert_eq!(saved.row(setting).unwrap().on, on);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changing_clients_and_permissions_writes_through_relative_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = crate::TempDir::new("settings-links");
+        let state = daemon(&dir);
+        state.persist().await.unwrap();
+        let pool = state.state_path().unwrap();
+        let approvals = ApprovalSettings::path(&dir);
+        fs::write(&approvals, r#"{"timeout_secs":42}"#).unwrap();
+        let links = [(pool, "logins"), (approvals.as_path(), "permissions")];
+        for (path, name) in links {
+            fs::rename(path, path.with_file_name(name)).unwrap();
+            symlink(name, path).unwrap();
+        }
+        let change = [(OtherClients, false), (ApprovePermissions, false)];
+        set(&state, change.into(), false).await.unwrap();
+        for (path, name) in links {
+            assert_eq!(fs::read_link(path).unwrap(), Path::new(name));
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let file: Value = serde_json::from_slice(&fs::read(approvals).unwrap()).unwrap();
+        assert_eq!(file["timeout_secs"], 42);
+        let again = daemon(&dir);
+        assert!(!is_on(&again, OtherClients));
+        assert!(!is_on(&again, ApprovePermissions));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_changes_keep_the_link_and_unknown_fields() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = crate::TempDir::new("settings-link");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        let target = path.with_file_name("choices");
+        fs::write(&target, r#"{"later":{"a":1}}"#).unwrap();
+        symlink("choices", &path).unwrap();
+        let first = set(&state, [(SwitchLogins, false)].into(), false);
+        let second = set(&state, [(RenewSignIns, false)].into(), false);
+        tokio::try_join!(first, second).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let file: Value = serde_json::from_slice(&fs::read(target).unwrap()).unwrap();
+        assert_eq!(file["later"]["a"], 1);
+        assert_eq!(file["switch-logins"], false);
+        assert_eq!(file["renew-sign-ins"], false);
+    }
+
+    #[test]
+    fn a_service_override_wins_without_replacing_the_persons_choice() {
+        let dir = crate::TempDir::new("settings-service");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        let saved = r#"{"claim-resets":true,"switch-logins":true,"renew-sign-ins":true}"#;
+        fs::write(&path, saved).unwrap();
+        let approvals = ApprovalSettings::path(&dir);
+        fs::write(&approvals, r#"{"mode":"auto"}"#).unwrap();
+
+        let mut current = Current::new(&state);
+        current.env = |name| match name {
+            "VAPOR_APPROVALS" => Some("review".into()),
+            _ => Some("0".into()),
+        };
+        let settings = list(&current);
+        let overrides = [
+            (ClaimResets, "VAPOR_AUTO_CLAIM_RESET"),
+            (SwitchLogins, "VAPOR_AUTO_SWITCH_SLOT"),
+            (RenewSignIns, "VAPOR_AUTO_RENEW_SIGN_IN"),
+            (ApprovePermissions, "VAPOR_APPROVALS"),
+        ];
+        for (setting, name) in overrides {
+            let row = settings.row(setting).unwrap();
+            assert!(!row.on);
+            let why = row.fixed.as_deref().unwrap();
+            assert!(why.contains(name));
+            let Err(no) = prepare(&current, [(setting, true)].into(), None, false) else {
+                panic!("accepted a change disabled by {name}");
+            };
+            assert_eq!(no.1, why);
+        }
+
+        // Keeping the list should save confirmation, never the service's temporary no.
+        let keep = Setting::FIRST_RUN.map(|setting| (setting, settings.row(setting).unwrap().on));
+        let changes = prepare(&current, keep.into(), None, true).unwrap();
+        let mut file = changes.saved.unwrap();
+        assert!(file.confirmed.take().is_some());
+        assert_eq!(file, Saved::read(Some(saved)).unwrap());
+        assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
+        current.env = |_| Some("on".into());
+        let restored = list(&current);
+        for (setting, _) in overrides {
+            let row = restored.row(setting).unwrap();
+            assert!(row.on && row.fixed.is_none());
+        }
+    }
+}

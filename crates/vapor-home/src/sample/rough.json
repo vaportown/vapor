@@ -1,0 +1,44 @@
+[
+  {
+    "session": "s0",
+    "seq": 1,
+    "moments": [
+      {"at": 1798125330, "kind": "asked", "text": "The nightly export stops after the first thousand rows. Here is the log:\n\n02:00:01 INFO  export: start customers\n02:00:04 INFO  export: page 1, 1000 rows\n02:00:04 WARN  export: no cursor in the answer\n02:00:04 INFO  export: 1000 of 48211 rows\n02:00:05 INFO  mail: sent to 3 people\n02:00:05 INFO  export: done\n\nFind out why, and add a test that covers more than one page."},
+      {"at": 1798125480, "kind": "ran", "text": "rg --files-with-matches 'next_cursor|nextCursor|page_token' --glob '!**/node_modules/**' --glob '!**/dist/**' src tests scripts | sort | head -50"}
+    ]
+  },
+  {
+    "session": "s1",
+    "seq": 1,
+    "moments": [
+      {"at": 1798124910, "kind": "asked", "text": "アップロードのテストが時々失敗します。原因を調べて直してください。"},
+      {"at": 1798125060, "kind": "said", "text": "原因が分かりました。再試行がロックの解放より先に始まるため、二つのジョブが同じ部分を書き込みます。順番を入れ替えて、テストを追加します。"},
+      {"at": 1798125210, "kind": "edited", "text": "src/upload/待ち行列.rs", "lines": [{"kind": "plain", "text": "    let job = self.next(worker)?;"}, {"kind": "removed", "text": "    self.retry(&job); // 先に再試行する"}, {"kind": "removed", "text": "    drop(lock);"}, {"kind": "added", "text": "    drop(lock); // 先にロックを解放する"}, {"kind": "added", "text": "    self.retry(&job);"}], "added": 2, "removed": 2},
+      {"at": 1798125360, "kind": "ran", "text": "cargo test upload"}
+    ]
+  },
+  {
+    "session": "s5",
+    "seq": 1,
+    "moments": [
+      {"at": 1798124610, "kind": "asked", "text": "Write the notes for 2.4"},
+      {"at": 1798124760, "kind": "said", "text": "## Done\n\nThe notes are in [notes/2.4.md](notes/2.4.md), and **nothing else changed**.\n\n| Part | Before | After |\n|------|-------:|------:|\n| Fixes | 4 | 9 |\n| Words | 310 | 268 |\n\n- `upload lock`: two writers can't touch the same part\n- [#412](https://example.com/vapor/pull/412), [#415](https://example.com/vapor/pull/415), and [#420](https://example.com/vapor/pull/420)\n\n```sh\ngit log --oneline v2.3..HEAD | wc -l\n```\n\n---\n\nShall I open a pull request?"}
+    ]
+  },
+  {
+    "session": "s6",
+    "seq": 1,
+    "moments": [
+      {"at": 1798121880, "kind": "said", "text": "👍"}
+    ]
+  },
+  {
+    "session": "s8",
+    "seq": 1,
+    "moments": [
+      {"at": 1798125120, "kind": "said", "text": "The build fails in the generated code."},
+      {"at": 1798125270, "kind": "ran", "text": "cargo build --workspace --all-targets --locked --message-format short", "lines": [{"kind": "failed", "text": "error[E0308]: mismatched types"}, {"kind": "failed", "text": "\t--> crates/billing/src/migration/steps/copy_invoices_and_line_items.rs:1184:17"}, {"kind": "failed", "text": "\t| \t\tlet rows: Option<Vec<LineItem>> = copy(&old, &new)?;"}, {"kind": "failed", "text": "================================================================================================================================================================"}]},
+      {"at": 1798125420, "kind": "used", "text": "mcp__tickets__search {\"query\":\"copy invoices\",\"project\":\"billing\",\"limit\":50,\"fields\":[\"title\",\"state\",\"labels\"]}"}
+    ]
+  }
+]

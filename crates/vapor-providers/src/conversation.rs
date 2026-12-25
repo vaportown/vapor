@@ -43,7 +43,7 @@ pub fn session_conversation(
     };
     let mut candidate = None;
     let mut ambiguous = false;
-    visit_changed(&dir, depth, since, &mut |path, _| {
+    visit_changed(&dir, depth, since, &mut |path| {
         if !ambiguous
             && (provider != ProviderKind::Codex || is_root_codex_rollout_for_cwd(&path, cwd))
         {
@@ -54,12 +54,7 @@ pub fn session_conversation(
 }
 
 /// Regular, non-hidden `.jsonl` files under `dir` modified at or after `since`.
-fn visit_changed(
-    dir: &Path,
-    remaining: usize,
-    since: SystemTime,
-    visit: &mut impl FnMut(PathBuf, SystemTime),
-) {
+fn visit_changed(dir: &Path, remaining: usize, since: SystemTime, visit: &mut impl FnMut(PathBuf)) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -90,18 +85,9 @@ fn visit_changed(
         if let Ok(modified) = meta.modified()
             && modified >= since
         {
-            visit(path, modified);
+            visit(path);
         }
     }
-}
-
-pub(crate) fn visit_codex_rollouts(home: &Path, mut visit: impl FnMut(PathBuf, SystemTime)) {
-    visit_changed(
-        &home.join("sessions"),
-        MAX_WALK_DEPTH,
-        SystemTime::UNIX_EPOCH,
-        &mut visit,
-    );
 }
 
 /// A writable rollout can belong to a side chat or a worker even when the
@@ -134,48 +120,28 @@ fn primary_cwd(record: &serde_json::Value) -> Option<&str> {
         .filter(|dir| !dir.is_empty())
 }
 
-/// A Trail source must already be a unique direct writer in the lease's profile.
-/// Older subscription records lack a folder. A recorded folder must agree, and
-/// a worker or side chat cannot identify the primary session in either format.
+/// Whether a rollout's first record belongs to a primary Codex session, and not to a worker or
+/// a side chat. Its folder says nothing about the client that has it open: with `--cd`, with
+/// `--worktree`, or after `codex resume` that client works in another one than it started in.
 #[must_use]
-pub fn primary_codex_source(record: &serde_json::Value, cwd: &str) -> bool {
-    primary_meta(record).is_some_and(|meta| {
-        meta.get("cwd").is_none_or(|dir| {
-            dir.as_str()
-                .is_some_and(|s| !s.is_empty() && same_folder(s, cwd))
-        })
-    })
+pub fn is_primary_codex_record(record: &serde_json::Value) -> bool {
+    primary_meta(record).is_some()
 }
 
-/// Whether a rollout started in the given folder belongs to a primary Codex session.
+/// [`is_primary_codex_record`] for a rollout's file.
 #[must_use]
-pub fn is_root_codex_rollout_for_cwd(path: &Path, cwd: &str) -> bool {
-    codex_rollout_matches_primary_cwd(path, cwd) == Some(true)
+pub fn is_primary_codex_rollout(path: &Path) -> bool {
+    read_first_json_record(path).is_some_and(|record| is_primary_codex_record(&record))
 }
 
-/// A valid record without a session header has no folder evidence. An
-/// unreadable file or a mismatched header is a definite non-match.
-#[must_use]
-pub fn codex_rollout_matches_primary_cwd(path: &Path, cwd: &str) -> Option<bool> {
-    let Some(record) = read_first_json_record(path) else {
-        return Some(false);
-    };
-    if record.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
-        return None;
-    }
-    Some(primary_cwd(&record).is_some_and(|dir| same_folder(dir, cwd)))
+/// Whether a primary Codex session started this rollout in the given folder.
+fn is_root_codex_rollout_for_cwd(path: &Path, cwd: &str) -> bool {
+    let record = read_first_json_record(path);
+    let folder = record.as_ref().and_then(primary_cwd);
+    folder.is_some_and(|folder| same_folder(folder, cwd))
 }
 
-/// Whether the session header identifies a worker or side conversation.
-#[must_use]
-pub fn is_secondary_codex_rollout(path: &Path) -> bool {
-    read_first_json_record(path).is_some_and(|record| {
-        record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
-            && primary_meta(&record).is_none()
-    })
-}
-
-fn read_first_json_record(path: &Path) -> Option<serde_json::Value> {
+pub(crate) fn read_first_json_record(path: &Path) -> Option<serde_json::Value> {
     const LIMIT: u64 = 256 * 1024;
     if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
         return None;
@@ -339,25 +305,15 @@ mod tests {
             r#"{"type":"event_msg","payload":{"cwd":"/work/app","type":"task_started"}}"#,
             2,
         );
-        let root = |path| is_root_codex_rollout_for_cwd(path, "/work/app");
-        let matches = |path| codex_rollout_matches_primary_cwd(path, "/work/app");
-        assert_eq!(matches(&main), Some(true));
-        assert_eq!(matches(&side), Some(false));
-        assert_eq!(matches(&other), None);
-        assert_eq!(
-            codex_rollout_matches_primary_cwd(&main, "/work/other"),
-            Some(false)
-        );
-        assert!(is_secondary_codex_rollout(&side));
-        assert!(!is_secondary_codex_rollout(&main));
-        assert!(!is_secondary_codex_rollout(&other));
-        assert!(root(&main));
+        assert!(is_root_codex_rollout_for_cwd(&main, "/work/app"));
+        assert!(!is_root_codex_rollout_for_cwd(&main, "/work/other"));
+        assert!(is_primary_codex_rollout(&main));
         assert!(
-            !root(&side),
+            !is_primary_codex_rollout(&side),
             "a recent side chat cannot own the main prompt"
         );
         assert!(
-            !root(&other),
+            !is_primary_codex_rollout(&other),
             "only session metadata identifies a recording"
         );
         assert_eq!(

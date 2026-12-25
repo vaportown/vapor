@@ -1,20 +1,46 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A request to suppress automatic system idle sleep for a local terminal's lifetime.
-//! The Mac app owns its own IOKit assertion. No platform here requests display power.
+//! A request to the system not to sleep only because nobody touches the computer. The display
+//! may turn off, and closing a laptop's lid puts it to sleep as always. The system drops the
+//! request when the program that made it ends in any way.
 
 use std::io;
 
-/// The platforms where the terminal is the desktop power-control surface.
-pub const TERMINAL_CONTROL: bool = cfg!(any(target_os = "linux", windows));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Power {
+    Any,
+    External,
+}
+
+impl Power {
+    /// macOS checks the adapter continuously. On Linux we check before each
+    /// look because logind offers only an unconditional idle lock.
+    pub fn available(self) -> bool {
+        if self == Self::Any {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            !logind::on_battery(std::path::Path::new("/sys/class/power_supply"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(target_os = "macos")
+        }
+    }
+}
 
 pub struct IdleInhibitor(platform::Guard);
 
 impl IdleInhibitor {
     /// Returns only after the OS or its broker has accepted this request.
     pub fn acquire() -> io::Result<Self> {
-        platform::Guard::acquire().map(Self)
+        Self::acquire_on(Power::Any)
+    }
+
+    pub fn acquire_on(power: Power) -> io::Result<Self> {
+        platform::Guard::acquire(power).map(Self)
     }
 
     pub fn is_held(&mut self) -> bool {
@@ -30,13 +56,26 @@ mod logind {
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
+    // Desktops may have no power supplies listed, or only a mouse or keyboard.
+    fn on_battery_at(path: &std::path::Path) -> bool {
+        let read = |key: &str| std::fs::read_to_string(path.join(key)).unwrap_or_default();
+        read("type").trim() == "Battery"
+            && read("scope").trim() != "Device"
+            && read("status").trim() == "Discharging"
+    }
+
+    pub(super) fn on_battery(supplies: &std::path::Path) -> bool {
+        std::fs::read_dir(supplies)
+            .is_ok_and(|entries| entries.flatten().any(|entry| on_battery_at(&entry.path())))
+    }
+
     pub struct Guard {
         control: UnixStream,
         helper: Child,
     }
 
     impl Guard {
-        pub fn acquire() -> io::Result<Self> {
+        pub fn acquire(_power: super::Power) -> io::Result<Self> {
             // Absolute system executables; cat is started by the broker only once its
             // idle lock is held. EOF on Vapor exit releases it even on an abrupt exit.
             let mut helper = Command::new("/usr/bin/systemd-inhibit");
@@ -90,9 +129,24 @@ mod logind {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn unplugging_a_laptop_ends_a_wait_but_a_wireless_device_does_not() {
+            let supplies = tempfile::tempdir().unwrap();
+            let battery = supplies.path().join("BAT0");
+            std::fs::create_dir(&battery).unwrap();
+            std::fs::write(battery.join("type"), "Battery\n").unwrap();
+            std::fs::write(battery.join("status"), "Charging\n").unwrap();
+            assert!(!on_battery(supplies.path()));
+            std::fs::write(battery.join("status"), "Discharging\n").unwrap();
+            assert!(on_battery(supplies.path()));
+            std::fs::write(battery.join("scope"), "Device\n").unwrap();
+            assert!(!on_battery(supplies.path()));
+        }
+
         #[test]
         fn only_acknowledged_brokers_appear_active_and_drop_reaps_them() {
-            let _system_acquire: fn() -> io::Result<Guard> = Guard::acquire;
+            let _system_acquire: fn(super::super::Power) -> io::Result<Guard> = Guard::acquire;
             assert!(Guard::start(Command::new("/usr/bin/false")).is_err());
             let mut guard = Guard::start(Command::new("/bin/cat")).unwrap();
             assert!(guard.is_held());
@@ -120,7 +174,7 @@ mod platform {
     pub struct Guard(OwnedHandle);
 
     impl Guard {
-        pub fn acquire() -> io::Result<Self> {
+        pub fn acquire(_power: super::Power) -> io::Result<Self> {
             let mut reason: Vec<u16> = "Keep awake while Vapor is open\0".encode_utf16().collect();
             let context = REASON_CONTEXT {
                 Version: 0,
@@ -154,12 +208,91 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::Power;
+    use std::io;
+    use std::process::{Child, Command, Stdio};
+
+    // Only -s is limited to AC power. -w ties either request to the daemon's lifetime.
+    fn command(power: Power, pid: u32) -> Command {
+        let flag = match power {
+            Power::Any => "-i",
+            Power::External => "-s",
+        };
+        let mut command = Command::new("/usr/bin/caffeinate");
+        command.args([flag, "-w", &pid.to_string()]);
+        command
+    }
+
+    pub struct Guard(Child);
+
+    impl Guard {
+        pub fn acquire(power: Power) -> io::Result<Self> {
+            Self::for_process(power, std::process::id())
+        }
+
+        fn for_process(power: Power, pid: u32) -> io::Result<Self> {
+            command(power, pid)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(Self)
+        }
+
+        pub fn is_held(&mut self) -> bool {
+            matches!(self.0.try_wait(), Ok(None))
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn only_work_keeps_a_mac_awake_on_battery() {
+            for (power, flag) in [(Power::Any, "-i"), (Power::External, "-s")] {
+                let command = command(power, 42);
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(args, [flag, "-w", "42"]);
+            }
+        }
+
+        #[test]
+        fn the_request_ends_with_its_guard_and_when_the_program_is_killed() {
+            let mut guard = Guard::acquire(Power::Any).unwrap();
+            assert!(guard.is_held());
+            let pid = guard.0.id();
+            drop(guard);
+            assert_eq!(crate::process::is_alive(pid), Some(false));
+
+            let mut program = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+            let mut guard = Guard::for_process(Power::External, program.id()).unwrap();
+            assert!(guard.is_held());
+            program.kill().unwrap();
+            program.wait().unwrap();
+            let (ended, end) = std::sync::mpsc::channel();
+            std::thread::spawn(move || ended.send(guard.0.wait().is_ok()));
+            assert_eq!(end.recv_timeout(Duration::from_secs(30)), Ok(true));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use std::io;
     pub struct Guard;
     impl Guard {
-        pub fn acquire() -> io::Result<Self> {
+        pub fn acquire(_power: super::Power) -> io::Result<Self> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no terminal idle inhibitor",

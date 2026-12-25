@@ -23,11 +23,12 @@ use std::sync::{Mutex, OnceLock};
 
 use proptest::prelude::*;
 use vapor_core::contracts::RoutingPolicy;
-use vapor_core::lease::PoolLedger;
-use vapor_core::ranking::{QuotaBucket, RankKey, rank_accounts, rank_key};
+use vapor_core::lease::{LeaseSelection, PoolLedger};
+use vapor_core::ranking::{RankKey, rank_accounts, rank_key, reserve_holders};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HostId, Lease,
-    LeaseToken, ModelTier, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints,
+    ExclusiveSlotMeta, ExclusiveSlotState, HostId, Lease, LeaseToken, ModelTier, ProviderKind,
+    QuotaWindow, SessionId, UsageSnapshot,
 };
 
 #[path = "lean_oracle/meter.rs"]
@@ -115,13 +116,24 @@ fn encode_tier(t: ModelTier) -> &'static str {
     }
 }
 
-fn encode_bucket(b: QuotaBucket) -> &'static str {
-    match b {
-        QuotaBucket::Spare => "Spare",
-        QuotaBucket::Unknown => "Unknown",
-        QuotaBucket::Even => "Even",
-        QuotaBucket::Short => "Short",
+fn encode_slot(account: &AccountRecord) -> &'static str {
+    match ExclusiveSlotMeta::from_record(account).map(|slot| slot.state) {
+        None => "-",
+        Some(ExclusiveSlotState::Active) => "active",
+        Some(ExclusiveSlotState::Parked) => "parked",
+        Some(ExclusiveSlotState::Switching) => "switching",
     }
+}
+
+fn put_on_slot(account: &mut AccountRecord, state: ExclusiveSlotState) {
+    let slot = ExclusiveSlotMeta {
+        state,
+        email: None,
+        browser_profile: None,
+        last_active_at_secs: None,
+        last_switch_error: None,
+    };
+    slot.apply_to_record(account);
 }
 
 fn encode_window(w: Option<&QuotaWindow>) -> String {
@@ -140,9 +152,8 @@ fn format_rank_key_cmd(acc: &AccountRecord, now_secs: u64) -> String {
     let five = acc.usage.as_ref().and_then(|u| u.five_hour.as_ref());
     let week = acc.usage.as_ref().and_then(|u| u.weekly.as_ref());
     format!(
-        "RANK_KEY\t{}\t{}\t{}\t{}\t{}",
+        "RANK_KEY\t{}\t{}\t{}\t{}",
         now_secs,
-        acc.active_sessions,
         acc.id.0,
         encode_window(five),
         encode_window(week),
@@ -151,12 +162,10 @@ fn format_rank_key_cmd(acc: &AccountRecord, now_secs: u64) -> String {
 
 fn expected_rank_key_reply(rk: &RankKey) -> String {
     format!(
-        "OK\tRANK_KEY\t{}\t{}\t{}\t{}\t{}\t{}",
+        "OK\tRANK_KEY\t{}\t{}\t{}\t{}",
         encode_bool(rk.demoted_5h),
-        encode_bucket(rk.bucket),
-        rk.spare_score.0,
-        rk.active_sessions,
-        rk.remaining_bps.0,
+        encode_bool(rk.unscheduled),
+        rk.resets_at_secs,
         rk.account_id.0,
     )
 }
@@ -168,10 +177,11 @@ fn format_upsert_cmd(acc: &AccountRecord) -> String {
     let five = acc.usage.as_ref().and_then(|u| u.five_hour.as_ref());
     let week = acc.usage.as_ref().and_then(|u| u.weekly.as_ref());
     let mut cmd = format!(
-        "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         acc.id.0,
         encode_provider(acc.provider),
         encode_bool(ready),
+        encode_slot(acc),
         pinned,
         encode_bool(acc.supports_images),
         observed,
@@ -196,7 +206,12 @@ fn format_upsert_cmd(acc: &AccountRecord) -> String {
     cmd
 }
 
-fn format_acquire_cmd(now_secs: u64, req: &AcquireLeaseRequest, policy: &RoutingPolicy) -> String {
+fn format_acquire_cmd(
+    now_secs: u64,
+    req: &AcquireLeaseRequest,
+    policy: &RoutingPolicy,
+    reserve: bool,
+) -> String {
     let excl = if req.exclude_accounts.is_empty() {
         "-".to_string()
     } else {
@@ -206,8 +221,10 @@ fn format_acquire_cmd(now_secs: u64, req: &AcquireLeaseRequest, policy: &Routing
             .collect::<Vec<_>>()
             .join(",")
     };
+    // The reference knows no model fallback and no cap on sessions, so an answer that
+    // depends on either one disagrees with it.
     format!(
-        "ACQUIRE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "ACQUIRE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         now_secs,
         req.session_id.0,
         req.host_id.0,
@@ -216,11 +233,9 @@ fn format_acquire_cmd(now_secs: u64, req: &AcquireLeaseRequest, policy: &Routing
         req.ttl_secs,
         encode_bool(req.has_queued_images),
         excl,
-        encode_bool(req.allow_model_fallback),
         encode_bool(req.allow_cross_provider),
-        encode_bool(policy.allow_model_fallback),
         encode_bool(policy.allow_cross_provider),
-        policy.frontier_sessions_per_account,
+        encode_bool(reserve),
     )
 }
 
@@ -312,8 +327,28 @@ impl<'a> LedgerComparison<'a> {
         now: u64,
         policy: &RoutingPolicy,
     ) -> Result<Option<Lease>, TestCaseError> {
-        let lease = self.ledger.acquire(req, now, policy);
-        let reply = self.oracle.request(&format_acquire_cmd(now, req, policy));
+        self.acquire_beside_managers(req, now, policy, false)
+    }
+
+    /// With `reserve`, the session has to leave a tenth for a mission manager.
+    fn acquire_beside_managers(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        now: u64,
+        policy: &RoutingPolicy,
+        reserve: bool,
+    ) -> Result<Option<Lease>, TestCaseError> {
+        let holders = reserve.then(|| reserve_holders(self.ledger.accounts(), now));
+        let selection = LeaseSelection {
+            reserve: holders.as_deref(),
+            ..LeaseSelection::default()
+        };
+        let lease = self
+            .ledger
+            .acquire_with_selection(req, now, policy, selection);
+        let reply = self
+            .oracle
+            .request(&format_acquire_cmd(now, req, policy, reserve));
         let expected = match &lease {
             None => "OK\tNONE".to_string(),
             Some(l) => format!("OK\tLEASE\t{}", lease_fields(l)),
@@ -373,32 +408,38 @@ impl<'a> LedgerComparison<'a> {
     }
 }
 
-// Proptest strategies covering boundary basis points (0, 7999, 8000, 8999, 9000, 10000),
-// zero-length windows, missing resets, and multi-provider routing policies.
+// Strategies that meet the boundaries often: a tenth left (9000 used), a full window, a
+// reset at one common time, and the last hour before it.
+
+const RESET: u64 = 1_000_000;
 
 fn bps_strategy() -> impl Strategy<Value = BasisPoints> {
     prop_oneof![
         Just(BasisPoints(0)),
         Just(BasisPoints(5_000)),
-        Just(BasisPoints(7_999)),
-        Just(BasisPoints(8_000)),
         Just(BasisPoints(8_999)),
         Just(BasisPoints(9_000)),
+        Just(BasisPoints(9_001)),
         Just(BasisPoints(10_000)),
         (0u16..=10_000u16).prop_map(BasisPoints),
+    ]
+}
+
+fn now_strategy() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        Just(RESET - 3_601),
+        Just(RESET - 3_600),
+        Just(RESET - 1),
+        Just(RESET),
+        0u64..=2_000_000u64,
     ]
 }
 
 fn window_strategy() -> impl Strategy<Value = QuotaWindow> {
     (
         bps_strategy(),
-        prop::option::of(0u64..=2_000_000u64),
-        prop_oneof![
-            Just(0u64),
-            Just(18_000u64),
-            Just(604_800u64),
-            1u64..=1_000_000u64,
-        ],
+        prop::option::of(prop_oneof![Just(RESET), 0u64..=2_000_000u64]),
+        prop_oneof![Just(18_000u64), Just(604_800u64)],
     )
         .prop_map(|(used, resets_at_secs, window_secs)| QuotaWindow {
             used,
@@ -438,14 +479,23 @@ fn host_id_strategy() -> impl Strategy<Value = String> {
     prop_oneof![Just("host-1".to_string()), Just("host-2".to_string())]
 }
 
+fn slot_strategy() -> impl Strategy<Value = Option<ExclusiveSlotState>> {
+    prop_oneof![
+        3 => Just(None),
+        1 => Just(Some(ExclusiveSlotState::Active)),
+        1 => Just(Some(ExclusiveSlotState::Parked)),
+        1 => Just(Some(ExclusiveSlotState::Switching)),
+    ]
+}
+
 fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
     (
         account_id_strategy(),
         provider_strategy(),
         any::<bool>(),
+        slot_strategy(),
         prop::option::of(host_id_strategy()),
         any::<bool>(),
-        0u32..=6u32,
         prop::option::of((
             0u64..=1_500_000u64,
             prop::option::of(window_strategy()),
@@ -460,7 +510,7 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
         )),
     )
         .prop_map(
-            |(id, provider, ready, pinned, supports_images, active_sessions, usage_opt)| {
+            |(id, provider, ready, slot, pinned, supports_images, usage_opt)| {
                 let readiness = if ready {
                     AccountReadiness::Ready
                 } else {
@@ -481,7 +531,7 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
                             earned_reset_available: false,
                         },
                     );
-                AccountRecord {
+                let mut account = AccountRecord {
                     facets: Default::default(),
                     id: AccountId(id.clone()),
                     label: id,
@@ -491,10 +541,14 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
                     config_dir: None,
                     readiness,
                     usage,
-                    active_sessions,
+                    active_sessions: 0,
                     active_frontier_sessions: 0,
                     supports_images,
+                };
+                if let Some(state) = slot {
+                    put_on_slot(&mut account, state);
                 }
+                account
             },
         )
 }
@@ -519,6 +573,7 @@ enum LedgerOp {
         pol_allow_model_fallback: bool,
         pol_allow_cross_provider: bool,
         frontier_per_account: u32,
+        reserve: bool,
     },
     Renew {
         token: u64,
@@ -536,10 +591,10 @@ enum LedgerOp {
 fn ledger_op_strategy() -> impl Strategy<Value = LedgerOp> {
     prop_oneof![
         3 => account_record_strategy().prop_map(|a| LedgerOp::Upsert(Box::new(a))),
-        2 => (0u64..=2_000_000u64).prop_map(|now_secs| LedgerOp::RankPool { now_secs }),
+        2 => now_strategy().prop_map(|now_secs| LedgerOp::RankPool { now_secs }),
         5 => (
             (
-                0u64..=2_000_000u64,
+                now_strategy(),
                 0u16..=500u16,
                 host_id_strategy(),
                 provider_strategy(),
@@ -554,6 +609,7 @@ fn ledger_op_strategy() -> impl Strategy<Value = LedgerOp> {
                 any::<bool>(),
                 any::<bool>(),
                 0u32..=3u32,
+                any::<bool>(),
             ),
         )
             .prop_map(
@@ -566,6 +622,7 @@ fn ledger_op_strategy() -> impl Strategy<Value = LedgerOp> {
                         pol_allow_model_fallback,
                         pol_allow_cross_provider,
                         frontier_per_account,
+                        reserve,
                     ),
                 )| LedgerOp::Acquire {
                     now_secs,
@@ -581,6 +638,7 @@ fn ledger_op_strategy() -> impl Strategy<Value = LedgerOp> {
                     pol_allow_model_fallback,
                     pol_allow_cross_provider,
                     frontier_per_account,
+                    reserve,
                 },
             ),
         2 => (1u64..=16u64, 0u64..=2_000_000u64, 1u64..=50_000u64)
@@ -771,7 +829,7 @@ fn oracle_lease_handoff_and_deadline_boundaries() {
 }
 
 #[test]
-fn wire_formatting_covers_all_rank_buckets_and_commands() {
+fn wire_formatting_covers_rank_keys_and_commands() {
     let mut acc = AccountRecord {
         facets: Default::default(),
         id: AccountId("acc-a".into()),
@@ -801,16 +859,29 @@ fn wire_formatting_covers_all_rank_buckets_and_commands() {
         supports_images: true,
     };
     let rk = rank_key(&acc, 1_000);
-    assert!(rk.demoted_5h);
-    assert_eq!(rk.bucket, QuotaBucket::Spare);
-    let cmd = format_rank_key_cmd(&acc, 1_000);
-    assert!(cmd.starts_with("RANK_KEY\t1000\t0\tacc-a\t"));
-    let expected = expected_rank_key_reply(&rk);
-    assert!(expected.starts_with("OK\tRANK_KEY\t1\tSpare\t"));
+    assert_eq!(
+        format_rank_key_cmd(&acc, 1_000),
+        "RANK_KEY\t1000\tacc-a\t9000,18000,2000\t2000,2000,2000"
+    );
+    assert_eq!(
+        expected_rank_key_reply(&rk),
+        "OK\tRANK_KEY\t1\t0\t2000\tacc-a"
+    );
 
     acc.usage = None;
     let upsert = format_upsert_cmd(&acc);
-    assert_eq!(upsert, "UPSERT\tacc-a\tclaude\t1\thost-1\t1\t0\t-\t-");
+    assert_eq!(upsert, "UPSERT\tacc-a\tclaude\t1\t-\thost-1\t1\t0\t-\t-");
+    for (state, word) in [
+        (ExclusiveSlotState::Active, "active"),
+        (ExclusiveSlotState::Parked, "parked"),
+        (ExclusiveSlotState::Switching, "switching"),
+    ] {
+        put_on_slot(&mut acc, state);
+        assert_eq!(
+            format_upsert_cmd(&acc),
+            format!("UPSERT\tacc-a\tclaude\t1\t{word}\thost-1\t1\t0\t-\t-")
+        );
+    }
 }
 
 #[test]
@@ -824,71 +895,88 @@ fn oracle_catches_planted_rust_disagreements() {
     // 1. Unknown command returns ERR without breaking the persistent loop.
     assert_eq!(oracle.request("BOGUS_CMD"), "ERR\tUNKNOWN_COMMAND");
 
-    // 2. Truncating (`Int.tdiv` / Rust `/`) vs Euclidean (`div_euclid`) integer division
-    //    on a negative `Short` deficit score: verify the Lean oracle matches Rust `/`
-    //    and disagrees with `div_euclid`.
-    let short_acc = AccountRecord {
-        facets: Default::default(),
-        id: AccountId("short:1".into()),
-        label: "short:1".into(),
-        provider: ProviderKind::Claude,
-        host_id: None,
-        pinned_host: None,
-        config_dir: None,
-        readiness: AccountReadiness::Ready,
-        usage: Some(UsageSnapshot {
-            observed_at_secs: 100,
-            five_hour: None,
-            weekly: Some(QuotaWindow {
-                used: BasisPoints(8_001),
-                resets_at_secs: Some(1_007),
-                window_secs: 19,
-            }),
-            groups: Vec::new(),
-            earned_reset_available: false,
-        }),
-        active_sessions: 2,
-        active_frontier_sessions: 0,
-        supports_images: true,
-    };
-    let rust_rk = rank_key(&short_acc, 1_000);
-    let lean_reply = oracle.request(&format_rank_key_cmd(&short_acc, 1_000));
-    assert_eq!(lean_reply, expected_rank_key_reply(&rust_rk));
-
-    // Compute what floor/Euclidean division would produce on the same negative dividend:
-    let secs_left: i128 = 7;
-    let window_secs: i128 = 19;
-    let remaining_bps: i128 = 1_999;
-    let scale: i128 = 1_000_000_000_000;
-    let expected_rem = (10_000 * scale * secs_left).div_euclid(window_secs);
-    let spare_scaled = remaining_bps * scale - expected_rem;
-    let euclidean_score = (spare_scaled * 3_600).div_euclid(secs_left) * 3;
-    assert_ne!(
-        rust_rk.spare_score.0, euclidean_score,
-        "witness inputs must distinguish truncating division from Euclidean division"
-    );
-    let wrong_floor_reply = format!("OK\tRANK_KEY\t0\tShort\t{euclidean_score}\t2\t1999\tshort:1");
-    assert_ne!(lean_reply, wrong_floor_reply);
-
-    // 3. 5-hour demotion boundary (`8999` healthy vs `9000` demoted).
-    for (used, demoted) in [(8999, false), (9000, true)] {
-        let mut acc = short_acc.clone();
-        let usage = acc.usage.as_mut().unwrap();
-        usage.five_hour = Some(QuotaWindow {
+    // 2. Every boundary of the order: a nearly full five-hour limit until its reset, a reset
+    //    that is due, a window without a reset, and a login without a week.
+    let window = |used, resets_at_secs| {
+        Some(QuotaWindow {
             used: BasisPoints(used),
-            resets_at_secs: Some(2_000),
-            window_secs: 18_000,
+            resets_at_secs,
+            window_secs: 604_800,
+        })
+    };
+    let metered = |id: &str, five_hour, weekly| {
+        let mut account = ready_account(id, ProviderKind::Claude);
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour,
+            weekly,
+            ..UsageSnapshot::default()
         });
-        usage.weekly = None;
-        let key = rank_key(&acc, 1_000);
-        assert_eq!(key.demoted_5h, demoted);
-        assert_eq!(
-            oracle.request(&format_rank_key_cmd(&acc, 1_000)),
-            expected_rank_key_reply(&key)
-        );
+        account
+    };
+    let week = window(5_000, Some(2_000));
+    for (five_hour, weekly, key) in [
+        (window(8_999, Some(1_500)), week.clone(), "0\t0\t2000"),
+        (window(9_000, Some(1_001)), week.clone(), "1\t0\t2000"),
+        (window(10_000, Some(1_000)), week.clone(), "0\t0\t2000"),
+        (window(9_000, None), week, "1\t0\t2000"),
+        (window(5_000, Some(1_001)), None, "0\t0\t1001"),
+        (window(5_000, Some(1_000)), None, "0\t1\t0"),
+        (window(5_000, Some(1_500)), window(5_000, None), "0\t1\t0"),
+        (None, None, "0\t1\t0"),
+    ] {
+        let account = metered("order:1", five_hour, weekly);
+        let reply = oracle.request(&format_rank_key_cmd(&account, 1_000));
+        assert_eq!(reply, expected_rank_key_reply(&rank_key(&account, 1_000)));
+        assert_eq!(reply, format!("OK\tRANK_KEY\t{key}\torder:1"));
     }
 
-    // 4. `window_limited` boundaries on full (`10_000` bps) windows:
+    // 3. The reserve: more than a tenth left, exactly a tenth, the last hour, and a second
+    //    login that holds a tenth or misses it by one basis point.
+    let policy = RoutingPolicy::default();
+    let work = request_for(ProviderKind::Claude, ModelTier::Frontier, 60);
+    for (first, second, now, account) in [
+        (8_999, None, 1_000, Some("a")),
+        (9_000, None, 1_000, None),
+        (9_000, None, RESET - 3_601, None),
+        (9_000, None, RESET - 3_600, Some("a")),
+        (9_500, Some(9_000), 1_000, Some("a")),
+        (9_500, Some(9_001), 1_000, None),
+    ] {
+        let mut pair = LedgerComparison::new(&mut oracle).unwrap();
+        pair.upsert(metered("a", None, window(first, Some(RESET))))
+            .unwrap();
+        if let Some(second) = second {
+            pair.upsert(metered("b", None, window(second, Some(RESET + 1))))
+                .unwrap();
+        }
+        let lease = pair
+            .acquire_beside_managers(&work, now, &policy, true)
+            .unwrap();
+        let chosen = lease.as_ref().map(|lease| lease.account_id.0.as_str());
+        assert_eq!(chosen, account, "{first} {second:?} {now}");
+    }
+
+    // 4. Of the logins that share a host's slot, only the one that is signed in to it. The
+    //    others still hold the reserve.
+    for (state, account) in [
+        (ExclusiveSlotState::Active, "a"),
+        (ExclusiveSlotState::Parked, "b"),
+        (ExclusiveSlotState::Switching, "b"),
+    ] {
+        let mut pair = LedgerComparison::new(&mut oracle).unwrap();
+        let mut sooner = metered("a", None, window(5_000, Some(RESET)));
+        put_on_slot(&mut sooner, state);
+        pair.upsert(sooner).unwrap();
+        pair.upsert(metered("b", None, window(9_500, Some(RESET + 1))))
+            .unwrap();
+        let lease = pair
+            .acquire_beside_managers(&work, 1_000, &policy, true)
+            .unwrap();
+        assert_eq!(lease.unwrap().account_id.0, account, "{state:?}");
+    }
+
+    // 5. `window_limited` boundaries on full (`10_000` bps) windows:
     //    - resetless full window blocks for `now - observed <= 900`, unblocks at `901`,
     //      and unblocks when `now < observed`;
     //    - full window with `resets_at_secs = 2000` blocks at `1999`, unblocks at `2000`.
@@ -918,7 +1006,6 @@ fn oracle_catches_planted_rust_disagreements() {
         supports_images: true,
     };
     pair.upsert(full_resetless).unwrap();
-    let policy = RoutingPolicy::default();
     for (now, should_acquire) in [
         (999u64, true),
         (1_000, false),
@@ -996,7 +1083,7 @@ proptest! {
     #[test]
     fn differential_rank_key_and_pool_order_match_lean_oracle(
         accounts in prop::collection::vec(account_record_strategy(), 1..=8),
-        now_secs in 0u64..=2_000_000u64,
+        now_secs in now_strategy(),
     ) {
         let Some(oracle_mutex) = shared_oracle() else {
             return Ok(());
@@ -1014,11 +1101,8 @@ proptest! {
 
         let mut ledger = PoolLedger::new();
         for acc in accounts {
-            let mut zeroed = acc.clone();
-            zeroed.active_sessions = 0;
-            zeroed.active_frontier_sessions = 0;
-            ledger.upsert_account(zeroed.clone());
-            let reply = oracle.request(&format_upsert_cmd(&zeroed));
+            let reply = oracle.request(&format_upsert_cmd(&acc));
+            ledger.upsert_account(acc);
             prop_assert_eq!(reply, "OK\tUPSERT\t0\t0");
         }
 
@@ -1093,6 +1177,7 @@ proptest! {
                     pol_allow_model_fallback,
                     pol_allow_cross_provider,
                     frontier_per_account,
+                    reserve,
                 } => {
                     let req = AcquireLeaseRequest {
                         session_id: SessionId(format!("sess-{session_num}")),
@@ -1111,7 +1196,7 @@ proptest! {
                         frontier_sessions_per_account: frontier_per_account,
                         preferred_host: None,
                     };
-                    pair.acquire(&req, now_secs, &policy)?;
+                    pair.acquire_beside_managers(&req, now_secs, &policy, reserve)?;
                 }
                 LedgerOp::Renew { token, now_secs, ttl_secs } => {
                     pair.renew(LeaseToken(token), now_secs, ttl_secs)?;

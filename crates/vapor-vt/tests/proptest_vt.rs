@@ -49,6 +49,7 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             b"\t".to_vec(),
             b"\x1b".to_vec(),
             b"\x1b(B".to_vec(),
+            b"\x1bM".to_vec(),
             // Synchronized output: a frame's start and end.
             b"\x1b[?2026h".to_vec(),
             b"\x1b[?2026l".to_vec(),
@@ -59,7 +60,7 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             prop::collection::vec(0u16..=300, 0..=4),
             prop::sample::select(vec![
                 b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'd', b'H', b'f', b'J', b'K', b'm', b'h',
-                b'l',
+                b'l', b'X', b'P', b'@', b'L', b'M', b'S', b'T', b'I', b'Z', b'`', b'b',
             ]),
         )
             .prop_map(|(prefix, params, final_byte)| {
@@ -125,7 +126,6 @@ fn assert_bounds(screen: &VtScreen, rows: usize, cols: usize, max_scrollback: us
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn codex_meter_never_supplies_a_refusal_or_hides_a_question(
         cols in 56usize..=130,
@@ -158,7 +158,6 @@ proptest! {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn gemini_model_comes_from_the_settled_footer_across_byte_splits(
         cols in 54usize..=142,
@@ -232,6 +231,7 @@ proptest! {
         prop_assert!(vapor_vt::read_approval_request(provider, &screen).is_none());
     }
 
+    // [terminal.safe]
     #[test]
     fn chunk_boundary_invariance_arbitrary_raw_bytes(
         rows in 1usize..=8,

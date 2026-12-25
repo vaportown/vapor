@@ -1,8 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! How each `PoolEvent` the daemon broadcasts becomes log events, and how a Forum
-//! question's change of state becomes one.
+//! How each `PoolEvent` the daemon broadcasts becomes log events.
 //!
 //! The data of a built-in event holds ids, counts, states, and times only. Prompt
 //! text, titles, headlines, attention messages, working folders, transcript paths,
@@ -19,8 +18,8 @@ use crate::Draft;
 use crate::envelope::{Refs, Subject, Timestamp};
 use serde_json::{Value, json};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, ApprovalState, ForumQuestion, HarnessQuotaMark, PoolEvent,
-    QuotaMarkKind, QuotaWindow, SessionActivity, TaskRecord, UsageSnapshot,
+    AccountReadiness, AccountRecord, ApprovalState, HarnessQuotaMark, PoolEvent, QuotaMarkKind,
+    QuotaWindow, SessionActivity, TaskRecord, UsageSnapshot,
 };
 
 fn subject(kind: &str, id: &str) -> Option<Subject> {
@@ -140,6 +139,8 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
         PoolEvent::HandoffCommitted(receipt) => Some(&receipt.session_id.0),
         PoolEvent::ApprovalUpdated(approval) => Some(&approval.session_id.0),
         PoolEvent::NativeSessionCopied(copy) => Some(&copy.session_id.0),
+        PoolEvent::SwitchMissed(miss) => Some(&miss.session_id.0),
+        PoolEvent::ScreenRedrawn(redraw) => Some(&redraw.session_id.0),
         _ => None,
     }
 }
@@ -169,7 +170,6 @@ fn with_wrapper(mut data: Value, wrapper: &str) -> Value {
 /// `Snapshot` maps to nothing: it is a full copy that the v1 socket sends to catch a
 /// reader up, and the log's reader catches up by cursor instead. A record that names
 /// an id the envelope cannot carry (empty, or holding whitespace) is skipped.
-// spec[impl event.content.no-prompt-text]
 pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
     let session_refs = |harness: Option<&str>| Refs {
         session: record.map(str::to_owned),
@@ -296,6 +296,41 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
                 &receipt.session_id.0,
             ),
         ),
+        PoolEvent::SwitchMissed(miss) => draft(
+            if miss.why.failed() {
+                "session.switch.failed"
+            } else {
+                "session.switch.cancelled"
+            },
+            reported(&miss.session_id.0, record),
+            session_refs(Some(&miss.account_id.0)),
+            Some(Timestamp::from_secs(miss.at_secs)),
+            with_wrapper(
+                json!({
+                    "provider": miss.provider.as_str(),
+                    "harness": miss.account_id.0,
+                    "to_harness": miss.to_account.as_ref().map(|id| &id.0),
+                    "why": snake(&miss.why),
+                }),
+                &miss.session_id.0,
+            ),
+        ),
+        PoolEvent::ScreenRedrawn(redraw) => draft(
+            "session.screen.redrawn",
+            reported(&redraw.session_id.0, record),
+            session_refs(Some(&redraw.account_id.0)),
+            Some(Timestamp::from_secs(redraw.at_secs)),
+            with_wrapper(
+                json!({
+                    "provider": redraw.provider.as_str(),
+                    "harness": redraw.account_id.0,
+                    "why": snake(&redraw.why),
+                    "control": redraw.control,
+                    "helped": redraw.helped,
+                }),
+                &redraw.session_id.0,
+            ),
+        ),
         PoolEvent::ResetEligible {
             account_id,
             provider,
@@ -412,58 +447,6 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
     out.into_iter().collect()
 }
 
-/// The subject kind of a Forum post, a question among them.
-pub const POST: &str = "post";
-
-/// The state a Forum question post is in: `open` until it has an answer.
-pub fn question_state(question: &ForumQuestion) -> &'static str {
-    if question.answer.is_some() {
-        "answered"
-    } else {
-        "open"
-    }
-}
-
-/// The `forum.post.changed` event for a question post that moved from `from_state`
-/// (`None` when unknown: this store had no row for it, or the event is recorded at
-/// start for a change made without one, `reconciled`) to its state in `question`,
-/// naming the Mission it belongs to, if any.
-///
-/// The data holds the post's reference, `kind`, the two states, and the Mission:
-/// never the question, the answer, or who answered. A question whose id the
-/// envelope cannot carry maps to nothing.
-// spec[impl event.content.no-prompt-text]
-pub fn forum_question_changed(
-    question: &ForumQuestion,
-    from_state: Option<&str>,
-    mission: Option<&str>,
-    reconciled: bool,
-) -> Option<Draft> {
-    let subject = subject(POST, &question.id)?;
-    let mut data = json!({
-        "post": subject.to_string(),
-        "kind": "question",
-        "from_state": from_state,
-        "to_state": question_state(question),
-    });
-    if let Some(mission) = mission {
-        data["mission"] = json!(mission);
-    }
-    if reconciled {
-        data["reconciled"] = json!(true);
-    }
-    draft(
-        "forum.post.changed",
-        Some(subject),
-        Refs {
-            mission: mission.map(str::to_owned),
-            ..Refs::default()
-        },
-        None,
-        data,
-    )
-}
-
 /// The `harness.limit.reset` event for a usage window that reset, timed when the
 /// daemon saw it. A limit reached or a mark with no window maps to nothing: the
 /// wrapper's report records `harness.limit.reached`.
@@ -513,8 +496,6 @@ mod tests {
     // Every v1 broadcast in the pinned fixture maps to registered types with
     // well-formed subjects, and only `snapshot` maps to nothing. Resolving the
     // wrapper's session changes the subject only for events about that session.
-    // spec[verify event.log.single]
-    // spec[verify event.envelope.subject]
     #[test]
     fn every_fixture_pool_event_maps_to_registered_events() {
         let events = fixture_events();
@@ -586,7 +567,6 @@ mod tests {
 
     // A session activity report that arrives before the record names the wrapper
     // session. Once resolved, it shares the session record's subject.
-    // spec[verify event.envelope.subject]
     #[test]
     fn a_wrapper_report_without_a_record_is_not_a_session_subject() {
         let events = fixture_events();
@@ -601,9 +581,7 @@ mod tests {
 
     // No built-in event holds the fixture's prompt, or any other free text the v1
     // records carry: titles, headlines, attention messages, folders, transcript
-    // paths, labels, limit reasons, or claim links. A Forum question's event holds
-    // neither the question nor its answer, nor who wrote either.
-    // spec[verify event.content.no-prompt-text]
+    // paths, labels, limit reasons, or claim links.
     #[test]
     fn no_built_in_event_holds_prompt_text_or_other_session_content() {
         let fixtures: Value = serde_json::from_str(V1).unwrap();
@@ -615,6 +593,23 @@ mod tests {
             task.cwd.clone(),
         ];
         let mut events: Vec<PoolEvent> = fixture_events().into_values().collect();
+        events.push(PoolEvent::SwitchMissed(vapor_proto::SwitchMissed {
+            session_id: vapor_proto::SessionId("sess-01".into()),
+            account_id: vapor_proto::AccountId("claude:work".into()),
+            provider: vapor_proto::ProviderKind::Claude,
+            to_account: Some(vapor_proto::AccountId("codex:work".into())),
+            why: vapor_proto::SwitchMissedWhy::Client,
+            at_secs: 1,
+        }));
+        events.push(PoolEvent::ScreenRedrawn(vapor_proto::ScreenRedrawn {
+            session_id: vapor_proto::SessionId("sess-01".into()),
+            account_id: vapor_proto::AccountId("claude:work".into()),
+            provider: vapor_proto::ProviderKind::Claude,
+            why: vapor_proto::ScreenDoubt::Dialog,
+            control: Some("CSI ?6h".into()),
+            helped: true,
+            at_secs: 1,
+        }));
         // A record whose every text field is a marker that must not reach the log.
         let mut marked = task.clone();
         marked.prompt = "PROMPT-MARKER refactor the payment flow".into();
@@ -676,42 +671,15 @@ mod tests {
                 _ => {}
             }
         }
-        // A Forum question whose question, answer, and answerer are markers.
-        let question = ForumQuestion {
-            id: "q-1".into(),
-            project: "PROJECT-MARKER".into(),
-            audience: vapor_proto::ForumQuestionAudience::Owner,
-            author: "AUTHOR-MARKER".into(),
-            question: "QUESTION-MARKER which color?".into(),
-            answer: Some("ANSWER-MARKER lantern".into()),
-            answered_by: Some("ANSWERED-BY-MARKER".into()),
-            promoted_decision_id: None,
-            created_at_secs: 1,
-            updated_at_secs: 2,
-        };
-        forbidden.extend(
-            [
-                "PROJECT-MARKER",
-                "AUTHOR-MARKER",
-                "QUESTION-MARKER",
-                "ANSWER-MARKER",
-                "ANSWERED-BY-MARKER",
-            ]
-            .map(String::from),
-        );
-        let forum = forum_question_changed(&question, Some("open"), Some("m-1"), false).unwrap();
-        assert_eq!(forum.event_type, "forum.post.changed");
-        assert_eq!(
-            forum.data,
-            json!({"post": "post/q-1", "kind": "question", "from_state": "open",
-                "to_state": "answered", "mission": "m-1"})
-        );
         forbidden.retain(|text| !text.is_empty());
         assert!(forbidden.contains(&task.prompt));
         let drafts = events
             .iter()
             .flat_map(|event| from_pool_event(event, Some("task-01")));
-        for draft in drafts.chain([forum]) {
+        for draft in drafts {
+            if draft.event_type == "session.screen.redrawn" {
+                assert_eq!(draft.data["control"], "CSI ?6h");
+            }
             let written = serde_json::to_string(&draft.data).unwrap()
                 + &serde_json::to_string(&draft.refs).unwrap()
                 + &draft.subject.to_string();

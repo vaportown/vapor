@@ -9,10 +9,4 @@ publish = false
 
 [dependencies]
 vapor = { path = "../vapor" }
-# Installed hosts can review a phone's access. Issuer and per-session
-# authorization remain separate from the local capability.
-vapord = { path = "../vapord", features = ["paired-session-input"] }
-
-[dev-dependencies]
-# `cargo test -p vapor-runtime` builds the daemon; its tests keep connections in memory.
-vapor-os = { workspace = true, features = ["secrets", "test-store"] }
+vapord = { path = "../vapord" }

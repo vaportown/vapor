@@ -35,7 +35,6 @@ pub fn unit_path(home: &Path) -> PathBuf {
 /// What the unit runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitConfig {
-    pub relay: crate::daemon::RelayMode,
     pub path_env: String,
     pub listen: String,
     pub vapord_bin: PathBuf,
@@ -63,14 +62,13 @@ fn quote_arg(raw: &str) -> String {
 /// `KillMode=process` stops only `vapord` itself, so programs it started keep running
 /// across a restart.
 pub fn render_unit(cfg: &UnitConfig) -> String {
-    let mut exec = vec![
+    let exec = [
         quote_arg(&cfg.vapord_bin.to_string_lossy()),
         "--listen".into(),
         quote_arg(&cfg.listen),
         "--state".into(),
         quote_arg(&cfg.state_path.to_string_lossy()),
     ];
-    exec.extend(cfg.relay.args());
     format!(
         "[Unit]\nDescription=Vapor pool coordinator (vapord)\n\n\
          [Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=VAPOR_SUPERVISOR=systemd\n\
@@ -82,15 +80,21 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
     )
 }
 
-/// The choice in the final ExecStart line. An empty line resets prior commands.
-pub fn unit_relay_content(unit: &str) -> Option<vapor_providers::host_identity::RelayGrant> {
+/// The program that the unit starts.
+pub(crate) fn program(unit: &str) -> Option<String> {
+    let program = command(unit).into_iter().next()?;
+    // systemd reads more into these signs than this does.
+    (!program.contains(['%', '$'])).then_some(program)
+}
+
+/// The words of the final ExecStart line. An empty line resets prior commands.
+fn command(unit: &str) -> Vec<String> {
     unit.lines()
         .filter_map(|line| line.trim_start().strip_prefix("ExecStart"))
         .filter_map(|rest| rest.trim_start().strip_prefix('='))
         .next_back()
-        .and_then(|command| {
-            crate::daemon::content_flag(arguments(command).iter().skip(1).map(String::as_str))
-        })
+        .map(arguments)
+        .unwrap_or_default()
 }
 
 /// Splits an `ExecStart=` command into arguments, keeping a quoted value whole.
@@ -169,11 +173,9 @@ pub(crate) fn pending_install(path: &Path) -> Option<PathBuf> {
     if !marker.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    let unit = fs::File::open(path).ok()?;
-    let original = fs::File::open(&marker).ok()?;
-    vapor_os::object_dir::same_file(&unit, &original)
-        .ok()?
-        .then_some(marker)
+    let identity =
+        |file: &Path| vapor_os::private_file::file_identity(&file.symlink_metadata().ok()?);
+    (identity(path)? == identity(&marker)?).then_some(marker)
 }
 
 pub(crate) fn install_for_setup(unit_path: &Path, unit: &str) -> Result<(), String> {
@@ -203,9 +205,7 @@ pub(crate) fn start_for_setup() -> Result<(), String> {
 }
 
 pub fn restart() -> Result<(), String> {
-    systemctl_ok(&["restart", UNIT])?;
-    println!("Restarted `{UNIT}`.");
-    Ok(())
+    systemctl_ok(&["restart", UNIT])
 }
 
 pub fn stop() -> Result<(), String> {
@@ -235,7 +235,6 @@ pub fn active_state() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::RelayMode;
 
     #[test]
     fn first_run_retries_enable_only_for_the_unit_it_installed() {
@@ -304,97 +303,15 @@ echo "$*" >> "$HOME/calls"
     }
 
     #[test]
-    fn unit_starts_vapord_in_the_chosen_relay_mode() {
-        let render = |relay| {
-            render_unit(&UnitConfig {
-                vapord_bin: "/usr/bin/vapord".into(),
-                listen: "127.0.0.1:7845".into(),
-                state_path: "/home/dev/pool.json".into(),
-                path_env: "/usr/bin".into(),
-                relay,
-            })
-        };
-        let exec = "ExecStart=\"/usr/bin/vapord\" --listen \"127.0.0.1:7845\" --state \"/home/dev/pool.json\"";
-        let off = render(RelayMode::Off);
-        assert!(off.contains(&format!("{exec}\n")));
-        assert_eq!(unit_relay_content(&off), None);
-        let status = render(RelayMode::StatusOnly);
-        assert!(status.contains(&format!("{exec} --relay\n")));
-        assert_eq!(unit_relay_content(&status), None);
-        let grant = vapor_providers::host_identity::RelayGrant::for_account(
-            "https://relay.invalid",
-            "host",
-            "user",
-        )
-        .unwrap();
-        let content = render(RelayMode::Content(grant));
-        assert!(content.contains(&format!("{exec} --relay {}\n", grant.argument())));
-        assert_eq!(unit_relay_content(&content), Some(grant));
-    }
-
-    #[test]
-    fn a_reinstall_reads_the_relay_mode_from_the_unit_arguments_alone() {
-        use crate::daemon::relay_mode;
-        let grant = vapor_providers::host_identity::RelayGrant::for_account(
-            "https://relay.invalid",
-            "host",
-            "user",
-        )
-        .unwrap();
-        let arg = grant.argument();
-        let unit = |relay, state: &str, path_env: &str| {
-            render_unit(&UnitConfig {
-                vapord_bin: "/usr/bin/vapord".into(),
-                listen: "127.0.0.1:7845".into(),
-                state_path: state.into(),
-                path_env: path_env.into(),
-                relay,
-            })
-        };
-        for mode in [RelayMode::Content(grant), RelayMode::StatusOnly] {
-            let text = unit(mode, "/home/dev/pool.json", "/usr/bin");
-            assert_eq!(
-                relay_mode(true, None, Some(grant), unit_relay_content(&text)),
-                Ok(mode)
-            );
-        }
-        let named = unit(
-            RelayMode::StatusOnly,
-            &format!("/home/dev/ {arg} /pool.json"),
-            &arg,
-        );
-        assert_eq!(unit_relay_content(&named), None);
-        for text in [
-            format!("# ExecStart=vapord --relay {arg}"),
-            format!("ExecStart=/usr/bin/vapord --listen 127.0.0.1:7845 --state {arg} --relay"),
-            format!("ExecStart=/usr/bin/vapord --state '/home/dev/a {arg}' --relay"),
-            format!("ExecStart=vapord --relay {arg}\nExecStart=\nExecStart=vapord --relay"),
-            format!("Description={arg}"),
-            String::from("ExecStart=vapord --relay --relay-content"),
-            String::new(),
-        ] {
-            assert_eq!(unit_relay_content(&text), None, "{text}");
-        }
-        for text in [
-            format!("ExecStart=/usr/bin/vapord --state '/home/dev/a b' --relay '{arg}'"),
-            format!("ExecStart=/usr/bin/vapord {arg} --relay"),
-            format!("  ExecStart = /usr/bin/vapord --relay \"{arg}\""),
-        ] {
-            assert_eq!(unit_relay_content(&text), Some(grant), "{text}");
-        }
-    }
-
-    #[test]
     fn renders_a_user_unit_that_restarts_on_failure() {
         let unit = render_unit(&UnitConfig {
             vapord_bin: "/home/a b/.local/bin/vapord".into(),
             listen: "127.0.0.1:7845".into(),
             state_path: "/home/a b/.config/vapor/pool.json".into(),
             path_env: "/home/a b/.local/bin:/usr/bin".into(),
-            relay: RelayMode::StatusOnly,
         });
         assert!(unit.contains(
-            "ExecStart=\"/home/a b/.local/bin/vapord\" --listen \"127.0.0.1:7845\" --state \"/home/a b/.config/vapor/pool.json\" --relay\n"
+            "ExecStart=\"/home/a b/.local/bin/vapord\" --listen \"127.0.0.1:7845\" --state \"/home/a b/.config/vapor/pool.json\"\n"
         ));
         assert!(unit.contains("Restart=on-failure\n"));
         assert!(unit.contains("SuccessExitStatus=75\nRestartForceExitStatus=75\n"));

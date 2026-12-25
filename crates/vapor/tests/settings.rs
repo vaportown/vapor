@@ -1,0 +1,297 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use std::net::SocketAddr;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use vapor::client;
+use vapor_proto::home::{self as wire, Home, HomeEvent, HomeReply, HomeRequest};
+use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
+
+#[path = "../src/onboarding/stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
+
+fn command(dir: &tempfile::TempDir, daemon: SocketAddr, args: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+    cmd.env_clear()
+        .env("HOME", dir.path())
+        .env("VAPOR_DAEMON_URL", format!("http://{daemon}"))
+        .env("VAPOR_AUTH_TOKEN", "fixture")
+        .current_dir(dir.path())
+        .arg("settings")
+        .args(args.split_whitespace());
+    cmd
+}
+
+#[test]
+fn the_saved_summary_notice_replaces_the_default_without_changing_anything() {
+    use vapor_proto::settings::SummaryReaders;
+    let dir = tempfile::tempdir().unwrap();
+    let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+    let at = stand_in::serve(move |asked| {
+        assert_eq!(
+            asked.what,
+            format!("GET {}?format={}", wire::FEED, wire::FORMAT)
+        );
+        let mut home = Home::empty();
+        home.settings.rows.push(Row {
+            setting: Setting::SummarizeSessions,
+            on: true,
+            fixed: None,
+            note: Some(notice.into()),
+        });
+        let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+        asked.answer(200, &format!("{line}\n"));
+    });
+    let out = command(&dir, at, "summarize-sessions").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().nth(1).unwrap().trim(), notice);
+}
+
+#[test]
+fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let saved = writes.clone();
+    let at = stand_in::serve(move |asked| {
+        if asked.what == format!("POST {}", wire::ACT) {
+            let request: HomeRequest = serde_json::from_slice(&asked.body).unwrap();
+            saved.lock().unwrap().push(request);
+            asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+            return;
+        }
+        assert_eq!(
+            asked.what,
+            format!("GET {}?format={}", wire::FEED, wire::FORMAT)
+        );
+        let mut home = Home::empty();
+        home.settings = Settings {
+            confirmed: false,
+            rows: vec![
+                Row {
+                    setting: Setting::ClaimResets,
+                    on: saved.lock().unwrap().is_empty(),
+                    fixed: None,
+                    note: None,
+                },
+                Row {
+                    setting: Setting::RenewSignIns,
+                    on: false,
+                    fixed: Some("VAPOR_AUTO_RENEW_SIGN_IN turns this off.".into()),
+                    note: None,
+                },
+                Row {
+                    setting: Setting::SummarizeSessions,
+                    on: true,
+                    fixed: None,
+                    note: Some("Trail has no price. Vapor retries every minute.".into()),
+                },
+            ],
+            quality: None,
+        };
+        let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+        asked.answer(200, &format!("{line}\nmore\n"));
+    });
+    let run = |args| {
+        let out = command(&dir, at, args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let list = run("");
+    assert!(list.contains("Claim usage resets") && list.contains("on   claim-resets"));
+    assert!(list.contains("renew-sign-ins") && list.contains("VAPOR_AUTO_RENEW_SIGN_IN"));
+    let note = "Trail has no price. Vapor retries every minute.";
+    assert!(list.contains(note));
+    let delayed = run("summarize-sessions");
+    assert_eq!(delayed.matches(note).count(), 1);
+    assert!(!delayed.contains(Setting::SummarizeSessions.says()));
+    let one = run("claim-resets");
+    assert!(one.contains(Setting::ClaimResets.says()));
+    assert!(!one.contains("renew-sign-ins"));
+    assert!(!one.contains(note));
+    let changed = run("claim-resets off");
+    assert!(changed.contains("off  claim-resets"));
+    assert!(!changed.contains("renew-sign-ins"));
+    let all: Settings = serde_json::from_str(&run("--json claim-resets")).unwrap();
+    assert!(!all.confirmed && !all.row(Setting::ClaimResets).unwrap().on);
+    assert_eq!(all.rows.len(), 3);
+    let summary = all.row(Setting::SummarizeSessions).unwrap();
+    assert!(summary.on && summary.fixed.is_none());
+    assert_eq!(summary.says(), note);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        vec![HomeRequest::Set {
+            to: [(Setting::ClaimResets, false)].into(),
+            quality: None,
+            confirm: false,
+        }]
+    );
+}
+
+fn feed_with_quality(quality: Option<QualityRow>) -> String {
+    let mut home = Home::empty();
+    home.settings.rows.push(Row {
+        setting: Setting::ClaimResets,
+        on: true,
+        fixed: None,
+        note: None,
+    });
+    home.settings.quality = quality;
+    let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+    format!("{line}\n")
+}
+
+#[test]
+fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
+    let dir = tempfile::tempdir().unwrap();
+    for reported in [None, Some(Quality::Best), Some(Quality::Balanced)] {
+        let feed = feed_with_quality(reported.map(|value| QualityRow {
+            value,
+            fixed: None,
+            best: "strongest choice".into(),
+            balanced: "usual choice".into(),
+            saved: None,
+            note: None,
+        }));
+        let at = stand_in::serve(move |asked| {
+            if asked.what == format!("POST {}", wire::ACT) {
+                assert_eq!(
+                    serde_json::from_slice::<HomeRequest>(&asked.body).unwrap(),
+                    HomeRequest::Set {
+                        to: Default::default(),
+                        quality: Some(Quality::Balanced),
+                        confirm: false,
+                    }
+                );
+                asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+                return;
+            }
+            asked.answer(200, &feed);
+        });
+        let list = command(&dir, at, "").output().unwrap();
+        assert!(list.status.success());
+        let list = String::from_utf8(list.stdout).unwrap();
+        assert_eq!(list.starts_with(Quality::LABEL), reported.is_some());
+        assert!(list.contains("claim-resets"));
+        for args in ["model-quality balanced", "--json model-quality balanced"] {
+            let out = command(&dir, at, args).output().unwrap();
+            if reported != Some(Quality::Balanced) {
+                assert!(!out.status.success() && out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains(
+                    "Vapor's service is older than this command. Restart it with `vapor daemon restart`."
+                ));
+            } else if args.starts_with("--json") {
+                assert!(out.status.success());
+                let settings: Settings = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(settings.quality.unwrap().value, Quality::Balanced);
+            } else {
+                assert!(out.status.success());
+                assert!(String::from_utf8_lossy(&out.stdout).contains("Balanced"));
+            }
+        }
+        if let Some(value) = reported {
+            let out = command(&dir, at, "model-quality").output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(out.status.success() && text.contains(value.says()));
+            assert_eq!(text.contains("strongest choice"), value == Quality::Best);
+            assert_eq!(text.contains("usual choice"), value == Quality::Balanced);
+            assert!(!text.contains("claim-resets"));
+        }
+    }
+}
+
+#[test]
+fn quality_shows_why_it_is_fixed_on_read_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let reason = "Vapor couldn't read settings.json.";
+    let feed = feed_with_quality(Some(QualityRow {
+        value: Quality::Best,
+        fixed: Some(reason.into()),
+        best: String::new(),
+        balanced: String::new(),
+        saved: None,
+        note: None,
+    }));
+    let at = stand_in::serve(move |asked| {
+        if asked.what.starts_with("GET ") {
+            asked.answer(200, &feed);
+            return;
+        }
+        assert_eq!(asked.what, format!("POST {}", wire::ACT));
+        let reply = HomeReply::Refused {
+            why: wire::Refusal::Failed,
+            say: reason.into(),
+        };
+        asked.answer(200, &serde_json::to_string(&reply).unwrap());
+    });
+    for args in ["", "model-quality"] {
+        let out = command(&dir, at, args).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with(Quality::LABEL) && text.contains(reason));
+    }
+    let out = command(&dir, at, "model-quality best --json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
+}
+
+// [screen.person-only]
+#[test]
+fn sessions_and_bad_arguments_are_refused_before_contacting_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = "127.0.0.1:0".parse().unwrap();
+    for args in ["", "claim-resets off", "model-quality best", "--json"] {
+        let out = command(&dir, at, args)
+            .env("VAPOR_SESSION_ID", "fixture")
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let why = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            why.contains("Only you") && why.lines().count() == 1,
+            "{why}"
+        );
+    }
+    for args in [
+        "unknown",
+        "claim-resets no",
+        "claim-resets on off",
+        "model-quality off",
+        "claim-resets balanced",
+        "--json --json",
+    ] {
+        let out = command(&dir, at, args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("daemon"));
+    }
+    let down = command(&dir, at, "").output().unwrap();
+    assert!(!down.status.success());
+    assert!(String::from_utf8_lossy(&down.stderr).contains("vapor daemon start"));
+}
+
+#[test]
+fn a_lost_reply_never_repeats_a_change_or_reports_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let at = stand_in::serve(move |asked| {
+        seen.lock().unwrap().push(asked.what.clone());
+        asked.answer(200, "{");
+    });
+    let out = command(&dir, at, "claim-resets off").output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("vapor settings"));
+    assert_eq!(
+        *requests.lock().unwrap(),
+        vec![format!("POST {}", wire::ACT)]
+    );
+}

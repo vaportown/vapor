@@ -35,7 +35,6 @@ struct SteeringFrame {
 impl InboxWatch {
     // Host hints can arrive while the person is typing or between frames of
     // a redraw. Remember the hint until the poller can check the inbox.
-    // spec[impl session.commands.durable+2]
     pub(crate) fn host_hint(&self) {
         self.notice_pending.store(true, Ordering::Release);
         self.wake.notify_one();
@@ -58,7 +57,8 @@ impl InboxWatch {
         }
         self.steering_frame.lock().ok().is_some_and(|frame| {
             frame.as_ref().is_some_and(|f| {
-                f.input.read.load(Ordering::SeqCst) == f.input_at_detection
+                f.input
+                    .current(vapor_vt::TerminalInput::Keys, f.input_at_detection)
                     && f.reads.load(Ordering::Acquire) == f.absorbed
             })
         })
@@ -101,7 +101,6 @@ impl InboxWatch {
         (epoch == self.current_reset_epoch() && !self.accepts_notices(epoch)).then_some(epoch)
     }
 
-    // spec[impl session.commands.durable+2]
     pub(crate) async fn claim_notice(
         &self,
         client: &VaporClient,
@@ -258,7 +257,6 @@ impl InboxWatch {
 mod tests {
     use super::*;
 
-    // spec[verify session.live.steer]
     #[test]
     fn session_input_withholds_a_correction_across_unread_output_or_a_menu() {
         let watch = InboxWatch::default();
@@ -299,7 +297,9 @@ mod tests {
         assert!(!watch.steering_current(&offered));
         let fresh = watch.snapshot();
         assert!(watch.steering_current(&fresh));
-        input.read.store(1, Ordering::SeqCst);
+        input.observe(b"\x1b[<35;10;5M");
+        assert!(watch.steering_current(&fresh), "the mouse is not typing");
+        input.observe(b"x");
         assert!(!watch.steering_current(&fresh));
         watch.request_reset();
         assert!(watch.snapshot().steering.is_none());

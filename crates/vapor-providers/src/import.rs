@@ -5,15 +5,17 @@
 //! sign-ins for `vapor harness import`.
 //!
 //! Scans standard default CLI locations (never mutating credentials or reading tokens):
-//! 1. **Claude Code:** `$CLAUDE_CONFIG_DIR` (if set) and `<home_dir>/.claude` (or `<home_dir>/.claude.json`).
+//! 1. **Claude Code:** `$CLAUDE_CONFIG_DIR` (if the person's shell sets it) and `<home_dir>/.claude` (or `<home_dir>/.claude.json`).
 //! 2. **Codex:** `$CODEX_HOME` (if set) and `<home_dir>/.codex`.
 //! 3. **Antigravity (`agy`):** `<home_dir>/.gemini/antigravity-cli` (or `VAPOR_AGY_BIN` when set).
 //! 4. **Harness configuration folders Vapor manages:** `<home_dir>/.config/vapor/profiles/<claude|codex>/*`.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use std::{fs, io};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
 
 /// Discovers existing local accounts under `home_dir` without mutating any files.
@@ -23,11 +25,7 @@ pub fn discover_local_accounts(home_dir: &Path) -> Vec<AccountRecord> {
     if std::env::var_os("HOME").as_deref().map(Path::new) != Some(home_dir) {
         return discover_local_accounts_with_env(home_dir, None, None, false);
     }
-    let claude_env = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let claude_env = crate::claude_auth::inherited_profile();
     let codex_env = std::env::var("CODEX_HOME")
         .ok()
         .map(|s| s.trim().to_string())
@@ -325,6 +323,7 @@ fn discover_vapor_profiles(
 
 fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
     let candidates = [
+        crate::claude_auth::settings_file(config_dir),
         config_dir.join(".claude.json"),
         home_dir.join(".claude.json"),
     ];
@@ -356,6 +355,27 @@ fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// The address Antigravity is signed in as on this computer, or nothing when it says that
+/// nobody is. `agy login --status` needs no terminal and changes nothing.
+pub fn antigravity_email(bin: &str, timeout: Duration) -> io::Result<Option<String>> {
+    let mut command = Command::new(bin);
+    command
+        .args(["login", "--status"])
+        // A question about the login must not start an update of the client.
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(std::env::temp_dir());
+    let (exit, answer) = crate::native_output::read(command, timeout, 4096)?;
+    if exit.code() == Some(1) {
+        return Ok(None);
+    }
+    String::from_utf8_lossy(&answer)
+        .split_once("Signed in as ")
+        .filter(|_| exit.success())
+        .and_then(|(_, rest)| vapor_proto::login_address(rest.split_whitespace().next()?))
+        .map(|email| Some(email.to_owned()))
+        .ok_or_else(|| io::Error::other("Antigravity named no account"))
 }
 
 /// Hostname used for legacy local profile pins.

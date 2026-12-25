@@ -6,37 +6,36 @@
 mod command;
 pub use command::run_from_env;
 
+// A test never asks the person's password store or browser. See the dev-dependencies.
+#[cfg(test)]
+const _: () = assert!(vapor_os::secrets::TEST_BUILD);
+
 mod agy_login;
 mod approvals;
+mod at_limit;
 mod auto_claim;
+mod awake;
 mod blocking;
+mod child;
 mod claude_login;
+mod client_update;
 mod connections;
 pub mod events_v2;
-mod field_memory;
-mod files;
-#[cfg(feature = "paired-file-preview")]
-pub use files::paired_preview;
-mod attention;
 mod forge_client;
-mod forum_claims;
-mod forum_quotes;
+mod handoffs;
+mod home;
 pub mod http;
 pub mod inbox;
 pub mod landing;
-mod mission_commands;
-mod mission_shadow;
 mod missions;
-mod panel;
 mod presence;
 mod prompt_history;
-mod routing_preview;
-mod selection_effects;
 mod session_approval;
-mod session_views;
+mod settings;
 mod shared_pass;
 pub mod shepherd;
 mod signins;
+mod summary_writer;
 
 #[cfg(test)]
 #[must_use]
@@ -84,38 +83,28 @@ impl Drop for TempDir {
     }
 }
 
-#[cfg(test)]
-mod forum_search_fixture;
 mod local_auth;
+mod logins;
 #[cfg(test)]
 mod long_run;
 mod model_dispatch;
 mod notifications_v2;
-pub mod plugin_host;
-pub mod plugins;
 pub mod probe;
-pub mod registry;
-pub mod relay;
 mod reports_v2;
+mod resets;
 pub mod rex_client;
-pub mod scoped_settings;
+mod rex_link;
 mod slot_switch;
+mod standstill;
 pub mod state;
-pub mod sync;
 pub mod tasks;
 mod telemetry;
 mod tokens;
 mod trail;
-mod trigger_runs;
-mod triggers_v2;
 mod untracked;
 pub mod update;
-mod workspace_http;
-mod writing_links;
-#[cfg(target_os = "macos")]
-pub use workspace_http::index_local_embeddings;
 
-pub use rex_client::{CliRexClient, RexClient, RexSpawnResult};
+pub use rex_client::{CliRexClient, RexClient};
 pub use state::DaemonState;
 pub use tasks::TaskStore;
 

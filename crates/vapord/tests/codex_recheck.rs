@@ -1,7 +1,6 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-// spec[verify harness.identity.not-fungible]
 #[cfg(unix)]
 #[test]
 fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_recheck() {
@@ -230,7 +229,6 @@ echo '{"loggedIn":false}'
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        // spec[verify session.rotation.at-limit]
         // The wrapper still holds the original lease. Only Claude appears
         // ready, but another Codex profile has already regained capacity.
         let rotation_path = home.join(".config/vapor/rotation.json");

@@ -3,11 +3,11 @@
 
 """Exercise the exact distribution archive from this checkout."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import queue
-import runpy
 import socket
 import subprocess
 import sys
@@ -26,19 +26,25 @@ parser.add_argument("target")
 args = parser.parse_args()
 
 tag = "v" + tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+trail_version, = (line.removeprefix("version=") for line in Path("scripts/stage-trail.sh").read_text().splitlines()
+                  if line.startswith("version="))
+trail = f"vapor-trail-{trail_version}"
 target = args.target
 archive = Path("dist") / f"vapor-{tag}-{target}.tar.gz"
 source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
 
 
-with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
+with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as temporary:
     root = Path(temporary)
+    home = root / "home"
+    home.mkdir()
+    os.environ.update(HOME=str(home), DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1")
     extracted = root / f"vapor-{tag}-{target}"
     with tarfile.open(archive) as package:
         members = package.getmembers()
         expected = {
             f"{extracted.name}/{name}" for name in
-            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.17", "LICENSE", "README.md", "SOURCE_COMMIT")
+            ("vapor", "vapord", "vapor-plugin-host", trail, "LICENSE", "README.md", "SOURCE_COMMIT")
         }
         assert {item.name.rstrip("/") for item in members} == expected
         assert len(members) == len(expected)
@@ -56,21 +62,25 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         assert os.environ["VAPOR_BUILD_COMMIT"] == source
     # Surface size deltas before subprocess smoke tests. Keep the original
     # ABI and help checks even when the size check fails.
-    sizes = subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], timeout=30)
+    sizes = subprocess.run([sys.executable, "scripts/runtime-sizes.py", target, str(extracted)], timeout=30)
     if target == "aarch64-apple-darwin":
         subprocess.run([
-            sys.executable, "scripts/check-apple-sqlite-abi.py", target,
+            sys.executable, "scripts/check-apple-sqlite-abi.py",
             extracted / "vapor", extracted / "vapor-plugin-host",
-            "--system-helper", extracted / "vapor-trail-0.6.17",
+            extracted / trail,
         ], check=True, timeout=45)
-    executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", "vapor-trail-0.6.17")]
+        # The job that built `vapor` still has the program that it put inside.
+        if args.package_only:
+            voice = Path(os.environ["VAPOR_VOICE"]).read_bytes()
+            assert voice and voice in (extracted / "vapor").read_bytes(), "vapor lacks the program that listens"
+            print(f"vapor carries the program that listens: {len(voice)} bytes, SHA-256 {hashlib.sha256(voice).hexdigest()}")
+    executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", trail)]
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
     subprocess.run([sys.executable, "scripts/test-install-managed.py", executables[0], tag[1:]],
                    check=True, timeout=45)
     if target == "x86_64-unknown-linux-gnu":
-        subprocess.run([sys.executable, "scripts/test-passive-host-health.py", str(extracted / "vapor")], check=True, timeout=20)
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)
         # The static check must reject the glibc build, or it would prove nothing for musl.
         rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", executables[0]], capture_output=True, text=True)
@@ -100,17 +110,33 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     for name in ("vapor", "vapord"):
         version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
         assert version == f"{name} {tag[1:]}", version
-    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.6.17"
+    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == f"vapor-trail {trail_version}"
     if not args.package_only:
-        # Measure process footprint before starting concurrent daemon fixtures.
-        subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
-        runpy.run_path("scripts/runtime-suites.py")["run_suites"](extracted, target)
-    plugins = root / "plugins"
-    plugins.mkdir()
+        suites = [
+            ("test-runtime-footprint.py", extracted),
+            ("test-daemon-restart-guard.py", extracted / "vapor"),
+            ("test-daemon-restart.py", extracted),
+            ("test-install.py", "scripts/install.sh", extracted / "vapord", extracted / "vapor"),
+            ("test-trail.py", extracted),
+        ]
+        if target == "x86_64-unknown-linux-gnu":
+            suites.extend([
+                ("test-install-target.py",),
+                ("test-install-release-choice.py",),
+                ("test-install-concurrency.py", "scripts/install.sh", extracted),
+            ])
+        # A release build takes long, so one run shows every suite that fails.
+        failed = []
+        for script, *arguments in suites:
+            try:
+                subprocess.run([sys.executable, "-B", f"scripts/{script}", *arguments], check=True, timeout=120)
+            except subprocess.SubprocessError as error:
+                failed.append(f"{script}: {type(error).__name__}")
+        assert not failed, failed
     sock = root / "smoke.sock"
     daemon = subprocess.Popen([
         str(extracted / "vapord"), "--socket", str(sock),
-        "--state", str(root / "pool.json"), "--plugins-dir", str(plugins),
+        "--state", str(root / "pool.json"),
         "--probe-interval-secs", "0",
     ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:

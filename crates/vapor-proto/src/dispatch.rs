@@ -1,10 +1,10 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+use crate::home::{Effort, Family};
 use crate::{HostId, ProviderKind};
 use serde::{Deserialize, Serialize};
 
-pub const WRITING_FEATURE: &str = "links-writing-v1";
 pub const MODEL_SELECTION_FEATURE: &str = "dispatch-model-selection";
 
 /// A local client can recover one launch without guessing from the prompt.
@@ -32,7 +32,7 @@ impl TryFrom<String> for DispatchRequestId {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err("Use 32 lowercase hexadecimal digits for the dispatch request ID.");
+            return Err("Use 32 lowercase hexadecimal digits for the key of a start.");
         }
         Ok(Self(value))
     }
@@ -199,6 +199,136 @@ pub fn usable_launch_id(id: &str) -> bool {
     !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
 }
 
+/// What a session is meant to run. Only the person changes it.
+///
+/// A login that can't offer this runs something else for a while, and [`Launched`] says what.
+/// This stays as it is, so the way back leads to the same model at the same level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    pub family: Family,
+    /// A step from low to max. Absent when nobody chose one, or when the model sets its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// Whether the agent splits large tasks among others without being asked. Absent when
+    /// nobody chose, and then it doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra: Option<bool>,
+    /// The person told Codex to keep the turn open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
+    /// The exact release, only when the person typed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+}
+
+impl Started {
+    pub const FACET: &str = "vapor.choice";
+
+    /// Codex keeps two switches among its levels. Here they become switches.
+    pub fn new(family: Family, effort: Option<Effort>) -> Self {
+        Self {
+            family,
+            effort: match effort {
+                Some(Effort::Ultra) => Some(Effort::Max),
+                step => step.filter(|e| e.is_step()),
+            },
+            ultra: (effort == Some(Effort::Ultra)).then_some(true),
+            persistent: effort == Some(Effort::Persistent),
+            release: None,
+        }
+    }
+
+    pub fn of(task: &crate::TaskRecord) -> Option<Self> {
+        serde_json::from_value(task.facets.get(Self::FACET)?.clone()).ok()
+    }
+
+    /// The form of a choice in the record once the session's wrapper reports every change.
+    #[must_use]
+    pub fn kept_up(&self) -> serde_json::Value {
+        let mut facet = serde_json::json!(self);
+        facet["current"] = true.into();
+        facet
+    }
+
+    /// Whether the record has every change of the person. Up to 0.8.0 it says only what the
+    /// session was started with.
+    #[must_use]
+    pub fn is_kept_up(task: &crate::TaskRecord) -> bool {
+        let facet = task.facets.get(Self::FACET);
+        facet.is_some_and(|facet| facet["current"] == true)
+    }
+
+    /// The word that stands where the client keeps its levels. In Codex a switch takes the
+    /// place of the level.
+    pub fn word(&self) -> Option<Effort> {
+        match self.family.client() {
+            crate::home::Client::Codex if self.persistent => Some(Effort::Persistent),
+            crate::home::Client::Codex if self.ultra == Some(true) => Some(Effort::Ultra),
+            _ => self.effort,
+        }
+    }
+
+    /// `Opus high`, `Astra max with Ultra`, or only the model when it sets its own level.
+    pub fn words(&self) -> String {
+        let mut words = self.family.name().to_owned();
+        let level = self.effort.filter(|_| !self.persistent);
+        let level = level.or(self.persistent.then_some(Effort::Persistent));
+        if let Some(level) = level {
+            words.push(' ');
+            words.push_str(level.name());
+        }
+        if self.ultra == Some(true) {
+            words.push_str(" with Ultra");
+        }
+        words
+    }
+}
+
+/// What the wrapper actually started. The request stays in [`Started`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launched {
+    pub client: crate::home::Client,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub changed: bool,
+}
+
+impl Launched {
+    pub const FACET: &str = "vapor.launched";
+
+    pub fn line(&self) -> String {
+        let mut words = if self.changed {
+            "Using ".to_owned()
+        } else {
+            String::new()
+        };
+        words.push_str(self.client.name());
+        if !self.model.is_empty() {
+            words.push(' ');
+            words.push_str(&self.model);
+        }
+        if let Some(level) = self.effort {
+            words.push(' ');
+            words.push_str(level.name());
+        }
+        words
+    }
+}
+
+/// The final message in Rex and in Closed when the session has no summary.
+pub fn exit_message(code: i32) -> &'static str {
+    if code == 0 { "" } else { "Ended with an error" }
+}
+
+/// The first successful spawn can follow the wrapper's initial registration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    #[serde(flatten)]
+    pub request: crate::AttachTaskRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launched>,
+}
+
 impl crate::TaskRecord {
     /// A task row alone records an intent. A pane or a wrapper proves the launch.
     #[must_use]
@@ -252,7 +382,6 @@ mod tests {
 
     #[test]
     fn only_an_auto_receipt_for_one_host_can_name_a_provider() {
-        // spec[ref writing.send.once-per-request]
         let mut body = json!({"prompt":"hello","host_id":"studio","route":{"choice":"auto","ultra":false},
             "receipt":{"id":"0123456789abcdef0123456789abcdef","action":"check"}});
         let unpinned: RoutedDispatchRequest = from_value(body.clone()).unwrap();

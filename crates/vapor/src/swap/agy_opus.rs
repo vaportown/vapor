@@ -90,26 +90,36 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// unverifiable profile invalidates the entire in-flight decision.
     fn agy_balance(
         &self,
-        active: &AccountRecord,
-    ) -> Result<Option<vapor_proto::UsageSnapshot>, ()> {
-        let a = self.find_account(&active.id).map_err(|_| ())?;
-        if a.provider != ProviderKind::Antigravity
-            || a.host_id != active.host_id
-            || a.config_dir != active.config_dir
-        {
-            return Err(());
+        pty: &mut LivePty,
+        host: &mut impl Write,
+        refusal: &Refusal<'_>,
+    ) -> Result<Option<AccountRecord>, String> {
+        let pool = Arc::clone(&self.transport);
+        let Some(Ok(accounts)) = pty.ask_at_limit(
+            host,
+            self.config.answer_status_query,
+            refusal.router,
+            refusal.input,
+            move |reply| reply.send(pool.list_accounts()),
+        )?
+        else {
+            return Ok(None);
+        };
+        let active = &pty.account;
+        let Some(mut a) = accounts.into_iter().find(|a| {
+            a.id == active.id
+                && a.provider == ProviderKind::Antigravity
+                && a.host_id == active.host_id
+                && a.config_dir == active.config_dir
+        }) else {
+            return Ok(None);
+        };
+        if !self.own_eligible(&a, now_secs()) {
+            a.usage = None;
         }
-        let eligible = vapor_core::ranking::is_account_eligible(
-            &a,
-            &self.config.host_id,
-            &[],
-            false,
-            now_secs(),
-        );
-        Ok(a.usage.filter(|_| eligible))
+        Ok(Some(a))
     }
 
-    // spec[impl session.rotation.at-limit]
     pub(super) fn retry_with_opus<W: Write>(
         &self,
         pty: &mut LivePty,
@@ -155,12 +165,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return Ok(Outcome::Rotate);
         }
         let policy = self.approval_control.current();
-        if !self.config.allow_model_fallback
-            || !policy.enabled
-            || self.config.mission_class.is_some()
-            || self.config.mission_run_id.is_some()
-            || self.mission_route.borrow().is_some()
-        {
+        if !self.config.allow_model_fallback || !policy.enabled {
             return Ok(Outcome::Rotate);
         }
 
@@ -174,28 +179,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router.can_leave_limit(p.provider)
                 && router.input_current(input)
         };
-        let Ok(usage) = self.agy_balance(&pty.account) else {
+        let Some(account) = self.agy_balance(pty, host, &refusal)? else {
             return Ok(Outcome::Recheck);
         };
-        let allowance = usage
+        let allowance = account
+            .usage
             .as_ref()
             .and_then(|u| antigravity::OpusAllowance::read(u, now_secs()));
-        let model = allowance
-            .as_ref()
-            .and_then(|a| a.advertised_model(&client.program, &client.cwd, client.home.as_deref()));
-        let eligible = |model: &str, p: &LivePty| {
-            self.agy_balance(&p.account).map(|reading| {
-                reading
-                    .as_ref()
-                    .and_then(|u| antigravity::OpusAllowance::read(u, now_secs()))
-                    .is_some_and(|a| a.includes(model))
+        let model = allowance.as_ref().and_then(|a| {
+            let client = pty.agy.as_ref()?;
+            a.advertised_model(&client.program, &client.cwd, client.home.as_deref())
+        });
+        let eligible = |model: &str, p: &mut LivePty, host: &mut W| {
+            self.agy_balance(p, host, &refusal).map(|reading| {
+                reading.map(|a| {
+                    a.usage
+                        .as_ref()
+                        .and_then(|u| antigravity::OpusAllowance::read(u, now_secs()))
+                        .is_some_and(|a| a.includes(model))
+                })
             })
         };
         let model = match model {
-            Some(model) => match eligible(&model, pty) {
-                Ok(true) => Some(model),
-                Ok(false) => None,
-                Err(()) => return Ok(Outcome::Recheck),
+            Some(model) => match eligible(&model, pty, host)? {
+                Some(true) => Some(model),
+                Some(false) => None,
+                None => return Ok(Outcome::Recheck),
             },
             None => None,
         };
@@ -232,6 +241,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map(|sent| sent == Some(true))
                 .map_err(|e| format!("Could not send the Antigravity retry ({e})"))
         };
+        match pty.handoff_allowed(host, self.config.answer_status_query)? {
+            Allowed::Yes => {}
+            Allowed::No => return Ok(Outcome::Rotate),
+            Allowed::Unknown => return Ok(Outcome::Recheck),
+        }
         if !send(pty, &typed)? {
             return Ok(Outcome::Recheck);
         }
@@ -255,10 +269,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )?;
         let sent = current(pty)
             && echo(pty)
-            && eligible(&model, pty) == Ok(true)
+            && eligible(&model, pty, host)? == Some(true)
             && pty.drain_before_key(host, self.config.answer_status_query)?
             && echo(pty)
             && pty.last_output.elapsed() >= step
+            && pty.handoff_allowed(host, self.config.answer_status_query)? == Allowed::Yes
             && send(pty, b"\r")?;
         if let Some(client) = &mut pty.agy {
             client.attempted = Some(enters + u64::from(sent));

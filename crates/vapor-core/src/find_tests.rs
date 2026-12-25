@@ -1,0 +1,241 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use proptest::prelude::*;
+use std::cell::Cell;
+
+thread_local! {
+    /// Letters of text that were looked at.
+    pub(super) static LOOKED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A title, the chapters from the current one back, and what the session did last.
+type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+fn find(words: &str, (title, chapters, summary): Row) -> Option<Found> {
+    Query::new(words).find(title, chapters.iter().copied(), summary)
+}
+
+const RACE: (&str, &str) = (
+    "Fix the race",
+    "The retry starts before the lock is released.",
+);
+
+// [sessions.search]
+#[test]
+fn better_matches_come_first() {
+    const TEST: (&str, &str) = ("Test it", "");
+    let upload = "Fix the upload test";
+    let tables: [(&str, &[Row]); 3] = [
+        (
+            "lock",
+            &[
+                ("Lock the upload queue", &[], ""),
+                ("Unblock the release", &[], ""),
+                (upload, &[RACE], ""),
+                (upload, &[("Find the deadlock", "")], ""),
+                (upload, &[], "Waits for a lock."),
+                (upload, &[], "Unblocks the queue."),
+                (upload, &[TEST, RACE], ""),
+                (upload, &[TEST, ("", "It unblocks the queue.")], ""),
+                // The letters stand apart, first in a title and then in one long word.
+                ("List old checks", &[], ""),
+                (upload, &[("", "Counts the livestock.")], ""),
+            ],
+        ),
+        // A session is as good as the word that fits it worst.
+        (
+            "fix lock",
+            &[
+                ("Fix the lock", &[], ""),
+                ("Fix the deadlock", &[], ""),
+                (upload, &[RACE], ""),
+                (upload, &[TEST, RACE], ""),
+                ("Fix the list of old checks", &[], ""),
+            ],
+        ),
+        (
+            "ft",
+            &[
+                ("FT", &[], ""),
+                ("Look after it", &[], ""),
+                ("Fix the race", &[], ""),
+            ],
+        ),
+    ];
+    for (words, rows) in tables {
+        let ranks: Vec<_> = rows
+            .iter()
+            .map(|row| find(words, *row).expect(row.0).rank())
+            .collect();
+        assert!(
+            ranks.is_sorted_by(|better, worse| better < worse),
+            "{words}: {ranks:?}"
+        );
+    }
+}
+
+#[test]
+fn only_what_fits_is_found() {
+    for (words, title, how) in [
+        ("LOCK", "Unlock it", Some(How::Middle)),
+        ("config", "Read parseConfig", Some(How::Start)),
+        ("--env", "Run it with --env staging", Some(How::Start)),
+        ("été", "Un ÉTÉ", Some(How::Start)),
+        ("鍵", "署名の鍵を回す", Some(How::Middle)),
+        // Letters apart begin at the start of a word, and so does each later part of them.
+        ("fxrc", "Fix the race", Some(How::Apart)),
+        ("fxac", "Fix the race", None),
+        ("xrc", "Fix the race", None),
+        // They keep their order.
+        ("rcfx", "Fix the race", None),
+        // Every word has to be there.
+        ("fix queue", "Fix the race", None),
+        ("", "Fix the race", Some(How::Start)),
+    ] {
+        let found = find(words, (title, &[], ""));
+        assert_eq!(found.map(|found| found.how), how, "{words} in {title}");
+    }
+    // In a summary they stand in one word, and there are at least four.
+    let summary = |words| find(words, ("", &[], RACE.1)).map(|found| found.how);
+    assert_eq!(summary("rlsd"), Some(How::Apart));
+    assert_eq!(summary("rls"), None);
+    assert_eq!(summary("trsb"), None);
+}
+
+#[test]
+fn the_line_that_explains_the_match_is_named() {
+    let chapters = &[
+        ("Test it", "The lock holds."),
+        ("Read the queue code", "One worker owns the lock."),
+        ("Reproduce it", "The worker fails with two uploads."),
+    ];
+    for (words, at) in [
+        ("upload", At::Title),
+        ("upload lock", At::Chapter(0)),
+        ("released", At::Summary),
+        ("queue", At::Chapter(1)),
+        // `worker` stands in both older chapters, and only one of them has `fails` too.
+        ("fails worker", At::Chapter(2)),
+        ("worker fails", At::Chapter(2)),
+    ] {
+        let found = find(words, ("Fix the upload", chapters, "Released the lock."));
+        assert_eq!(found.map(|found| found.at), Some(at), "{words}");
+    }
+}
+
+#[test]
+fn marks_cover_the_letters_that_matched() {
+    let text = "Unlock the old lock, été";
+    let marks = |words, how| Query::new(words).marks(text, Text::Title, how);
+    // The start of a word is a better match than the middle of an earlier one.
+    assert_eq!(marks("lock", How::Start).first(), Some(&(15..19)));
+    let marked = |words, how| -> Vec<_> {
+        let marks = marks(words, how).into_iter();
+        marks.map(|mark| &text[mark]).collect()
+    };
+    assert_eq!(marked("lock old", How::Start), ["old", "lock"]);
+    assert_eq!(marked("ÉTÉ", How::Start), ["été"]);
+    assert_eq!(marked("unlo nlock", How::Start), ["Unlock"]);
+    assert_eq!(marked("uthol", How::Apart), ["U", "th", "ol"]);
+    // Scattered letters only distract when the session matched better in another line.
+    assert_eq!(marked("uthol", How::Start), [""; 0]);
+}
+
+#[test]
+fn each_letter_is_looked_at_once_for_each_word() {
+    let summary = "The retry starts before the lock is released. ".repeat(5);
+    let chapters: Vec<_> = (0..1_500).map(|_| ("Fix the race", &*summary)).collect();
+    let looked = |words| {
+        LOOKED.set(0);
+        let found = Query::new(words).find("Upload test", chapters.iter().copied(), "");
+        (found.is_some(), LOOKED.get())
+    };
+    let chapter = "Fix the race".len() + summary.len();
+    let all = "Upload test".len() + chapters.len() * chapter;
+    assert_eq!(looked("zebra"), (false, all));
+    assert_eq!(looked("zebra lock"), (false, all));
+    // The first word is found at the start of a chapter, and the second one nowhere.
+    let (found, lock) = looked("lock");
+    assert!(found && lock < 100, "{lock}");
+    assert_eq!(looked("lock zebra"), (false, lock + all));
+    // Nothing can be better than the title, so nothing else is looked at.
+    assert_eq!(looked("upload"), (true, "Upload".len()));
+
+    // A page that was pasted into the search costs no more than a few words.
+    let page = "zebra ".repeat(100_000);
+    assert_eq!(Query::new(&page).0.len(), WORDS);
+    assert_eq!(Query::new(&"z".repeat(1_000)).0[0].letters.len(), LETTERS);
+}
+
+/// The same rule for one word, written to be read and not to be quick.
+fn slowly(word: &str, text: &str, kind: Text) -> Option<How> {
+    let word: Vec<_> = word.chars().map(lower).collect();
+    let text: Vec<_> = text.chars().collect();
+    let starts = |i: usize| {
+        i == 0
+            || !text[i - 1].is_alphanumeric()
+            || (text[i - 1].is_lowercase() && text[i].is_uppercase())
+    };
+    let together = |from: usize| {
+        let letters = text[from..].iter().map(|letter| lower(*letter));
+        letters.take(word.len()).eq(word.iter().copied())
+    };
+    if (0..text.len()).any(|i| starts(i) && together(i)) {
+        return Some(How::Start);
+    }
+    if (0..text.len()).any(together) {
+        return Some(How::Middle);
+    }
+    // Where each letter can stand when they stand apart. One that doesn't follow the last one
+    // in the same word has to start a word.
+    let mut ends: Vec<Option<usize>> = vec![None];
+    for letter in &word {
+        let follows = |i: usize, last: Option<usize>| match last {
+            Some(last) if i <= last => false,
+            Some(last) if !(last + 1..=i).any(starts) => true,
+            Some(_) => starts(i) && kind == Text::Title,
+            None => starts(i),
+        };
+        ends = (0..text.len())
+            .filter(|i| lower(text[*i]) == *letter)
+            .filter(|i| ends.iter().any(|last| follows(*i, *last)))
+            .map(Some)
+            .collect();
+    }
+    let enough = kind == Text::Title || word.len() >= 4;
+    (enough && !ends.is_empty()).then_some(How::Apart)
+}
+
+proptest! {
+    #[test]
+    fn the_quick_way_finds_what_the_slow_way_finds(
+        word in "[abcé-]{1,5}",
+        text in "[abcABCéÉ -]{0,14}",
+        kind in prop_oneof![Just(Text::Title), Just(Text::Summary)],
+    ) {
+        let how = Word::new(&word).look(&text, kind);
+        prop_assert_eq!(how, slowly(&word, &text, kind));
+
+        // The highlighted letters spell the word.
+        let marks = Query::new(&word).marks(&text, kind, how.unwrap_or(How::Start));
+        let marked: String = marks.into_iter().map(|mark| &text[mark]).collect();
+        let marked: String = marked.chars().map(lower).collect();
+        prop_assert_eq!(marked, if how.is_some() { word } else { String::new() });
+    }
+
+    #[test]
+    fn any_text_is_safe(words in ".{0,40}", text in ".{0,80}") {
+        let query = Query::new(&words);
+        let _ = query.find(&text, once((&*text, &*text)), &text);
+        for how in [How::Start, How::Apart] {
+            let mut end = 0;
+            for mark in query.marks(&text, Text::Title, how) {
+                prop_assert!(mark.start >= end && mark.start < mark.end);
+                prop_assert!(text.get(mark.clone()).is_some());
+                end = mark.end;
+            }
+        }
+    }
+}

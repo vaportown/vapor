@@ -15,10 +15,10 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter,
-    hint_eq_clauses, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
-    norm_char, split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame,
-    strip_prefix_ci, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
+    contains_ci, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
+    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char,
+    split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci,
+    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
 };
 
 const HEADING: &str = "Folder access";
@@ -207,8 +207,7 @@ const EFFORTS: [&str; 13] = [
 /// line is set to show. The client can draw model names in lower case and shows "default"
 /// when no effort was chosen.
 ///
-/// This crate keeps no table of model names, so any `gpt-` or `codex` model followed by an
-/// effort is read as the footer. The row is only ever looked for under the editor.
+/// The reserve model has neither the GPT nor the Codex prefix. Require its full name.
 fn model_footer(text: &str) -> bool {
     let Some((prefix, _)) = split_once_hint_sep(text) else {
         return false;
@@ -216,7 +215,9 @@ fn model_footer(text: &str) -> bool {
     let Some((model, effort)) = prefix.trim().rsplit_once(char::is_whitespace) else {
         return false;
     };
-    (starts_with_ci(model, "gpt-") || starts_with_ci(model, "codex"))
+    (starts_with_ci(model, "gpt-")
+        || starts_with_ci(model, "codex")
+        || model.eq_ignore_ascii_case("Luna Reserve"))
         && EFFORTS
             .iter()
             .any(|known| effort.eq_ignore_ascii_case(known))
@@ -299,7 +300,6 @@ fn shortcut_footer(text: &str, after_model: bool) -> bool {
 /// With text in the editor, Codex replaces the shortcuts with the queue
 /// hint or leaves only the persistent clock. A clock needs a model row
 /// above it so a line of draft text cannot pass for the badge.
-// spec[impl session.commands.durable+2]
 fn draft_footer(text: &str, after_model: bool) -> bool {
     eq_norm_words(text, "tab to queue message")
         || (after_model && text.strip_prefix("∞ ").is_some_and(badge_and_warnings))
@@ -331,9 +331,39 @@ fn status_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
+/// How many rows under the model go on with the folder's path. Codex breaks it after a slash or a
+/// hyphen, as often as it has to.
+fn path_rows(below: &[String], model: usize) -> usize {
+    let mut clauses = crate::rows::hint_clauses(strip_box_frame(&below[model]));
+    let mut above = clauses.nth(1).unwrap_or_default();
+    if !above.starts_with(['~', '/']) || clauses.next().is_some() {
+        return 0;
+    }
+    let is_part = |part: &str| {
+        let whole = part.strip_suffix('/').unwrap_or(part);
+        menu_option(part).is_none()
+            && !is_dialog_hint(part)
+            && whole
+                .split('/')
+                .all(|name| !matches!(name, "" | "." | ".."))
+            && whole
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    };
+    let mut rows = 0;
+    for line in &below[model + 1..] {
+        let part = line.strip_prefix(INDENT).unwrap_or_default().trim_end();
+        if !above.ends_with(['/', '-']) || !is_part(part) {
+            break;
+        }
+        above = part;
+        rows += 1;
+    }
+    rows
+}
+
 /// A title or directory can wrap below the model even without the shortcut
 /// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
-// spec[impl session.rotation.at-limit]
 fn wrapped_model_footer(
     below: &[String],
     index: usize,
@@ -341,11 +371,16 @@ fn wrapped_model_footer(
     columns: Option<usize>,
 ) -> bool {
     let Some(model) = model_at else { return false };
-    if model == 0 || index != model + 1 {
+    if model == 0 || index <= model {
+        return false;
+    }
+    let path = path_rows(below, model);
+    let last = model + path.max(1);
+    if index > last {
         return false;
     }
     let ruled = is_decorative(&below[model - 1]);
-    let next = below.get(index + 1);
+    let next = below.get(last + 1);
     if (!ruled && !is_blank(&below[model - 1]))
         || next.is_some_and(|line| {
             let row = strip_box_frame(line);
@@ -353,6 +388,9 @@ fn wrapped_model_footer(
         })
     {
         return false;
+    }
+    if path > 0 {
+        return true;
     }
     let Some(title) = below[index].strip_prefix(INDENT) else {
         return false;
@@ -379,35 +417,27 @@ fn wrapped_model_footer(
     if !path.starts_with(['~', '/']) {
         return false;
     }
-    if let Some(start) = clauses.next() {
-        // In a single pane a session title can wrap without a Main badge.
-        // Require a known hint below it and an actual word break at the
-        // right margin. An extra row under a short model is not a title.
-        if let (Some(width), Some(keys), Some(word)) =
-            (columns, next, title.split_whitespace().next())
-            && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
-            && clauses.next().is_none()
-            && start != "Main"
-            && !title.contains(is_hint_separator)
-        {
-            let used = crate::rows::text_width(below[model].trim_end());
-            if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
-                return true;
-            }
+    let Some(start) = clauses.next() else {
+        return false;
+    };
+    // In a single pane a session title can wrap without a Main badge.
+    // Require a known hint below it and an actual word break at the
+    // right margin. An extra row under a short model is not a title.
+    if let (Some(width), Some(keys), Some(word)) = (columns, next, title.split_whitespace().next())
+        && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
+        && clauses.next().is_none()
+        && start != "Main"
+        && !title.contains(is_hint_separator)
+    {
+        let used = crate::rows::text_width(below[model].trim_end());
+        if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
+            return true;
         }
-        return title
-            .strip_suffix(" · Main [default]")
-            .or_else(|| title.strip_suffix(" · Main"))
-            .is_some_and(|prefix| !prefix.trim().is_empty());
     }
-    path.ends_with('/')
-        && !title.contains(char::is_whitespace)
-        && title
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | ".."))
-        && title
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    title
+        .strip_suffix(" · Main [default]")
+        .or_else(|| title.strip_suffix(" · Main"))
+        .is_some_and(|prefix| !prefix.trim().is_empty())
 }
 
 /// The editor at the bottom of a Codex screen.
@@ -420,6 +450,14 @@ struct Editor {
     /// The status rows under it include the model. The loading screen Codex paints before
     /// its folder question has the editor's shape and no model yet.
     model_footer: bool,
+    /// Codex can finish a reply on Reserve and scroll the switch notice out of view.
+    reserve: bool,
+}
+
+impl Editor {
+    fn at_limit(&self, lines: &[String]) -> bool {
+        self.reserve || limit_notice_above(lines, self.row)
+    }
 }
 
 const PLACEHOLDERS: [&str; 3] = [
@@ -430,8 +468,8 @@ const PLACEHOLDERS: [&str; 3] = [
 
 /// One of the client's placeholders for an empty editor.
 ///
-/// A placeholder in other words reads as a draft: nothing but its dim ink, which the grid
-/// does not keep, tells the two apart.
+/// A placeholder in other words reads as a draft: nothing but its dim ink, which this reader
+/// doesn't look at, tells the two apart.
 fn empty_prompt(prompt: &str) -> bool {
     let Some(rest) = prompt.strip_prefix(PROMPTS) else {
         return false;
@@ -503,6 +541,9 @@ fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
         last_draft,
         empty: !drafted && empty_prompt(&lines[row]),
         model_footer: model,
+        reserve: model
+            && model_at
+                .is_some_and(|at| starts_with_ci(strip_box_frame(&below[at]), "Luna Reserve ")),
     })
 }
 
@@ -510,7 +551,6 @@ fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
 /// adjacent Braille cells above the editor can change without changing
 /// the result. A single spinning glyph keeps its original value.
 /// The caller must separately check focus, admission, and the draft.
-// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {
     let dot = |ch: char| matches!(ch, '\u{2800}'..='\u{28ff}');
@@ -525,7 +565,7 @@ pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {
     if !input.model_footer
         || split_side_panes(&lines).is_some()
         || working_above(&lines, input.row)
-        || limit_notice_above(&lines, input.row)
+        || input.at_limit(&lines)
         || pane_has_dialog(&lines)
     {
         return None;
@@ -565,7 +605,7 @@ fn empty_working_pane(lines: &[String], columns: Option<usize>) -> bool {
             && working_above(lines, editor.row)
             && !queued_btw_above(lines, editor.row)
             && !dialog_above(lines, editor.row)
-            && !limit_notice_above(lines, editor.row)
+            && !editor.at_limit(lines)
     }) && folder_question(lines).is_none()
         && !pane_has_dialog(lines)
 }
@@ -614,7 +654,7 @@ fn draft_for_enter_inner(
         || folder_question(&main).is_some()
         || dialog_above(&main, input.row)
         || (!allow_working && working_above(&main, input.row))
-        || (allow_working && limit_notice_above(&main, input.row))
+        || (allow_working && input.at_limit(&main))
         || pane_has_dialog(&main)
     {
         return None;
@@ -637,7 +677,6 @@ pub enum CodexEditor {
     EmptyAtLimit,
 }
 
-// spec[impl session.rotation.at-limit]
 /// Read the editor independently of the turn status. A picker or a split
 /// screen cannot confirm that a shortcut left a single empty editor.
 #[must_use]
@@ -657,7 +696,7 @@ pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {
         }
     } else if !input.empty {
         CodexEditor::Draft
-    } else if limit_notice_above(lines, input.row) {
+    } else if input.at_limit(lines) {
         CodexEditor::EmptyAtLimit
     } else {
         CodexEditor::Empty
@@ -783,9 +822,6 @@ fn working_above(lines: &[String], editor: usize) -> bool {
         .is_some_and(|line| working_marker(line))
 }
 
-/// How Codex words its refusal at a usage limit, normalized without whitespace.
-const LIMIT_NOTICE: &str = "■you'vehityourusagelimit";
-
 /// `  1 background terminal running · /ps to view · /stop to close`: Codex pins its live
 /// background-terminal strip directly above the editor, below conversation history.
 fn background_terminals_bar(line: &str) -> bool {
@@ -829,6 +865,23 @@ fn quota_meter(line: &str) -> bool {
         return false;
     };
     let text = text.strip_suffix(" · /status").unwrap_or(text);
+    let text = if let Some((left, reset)) = text.split_once(" · resets at ") {
+        let Some((hour, minute)) = reset
+            .strip_suffix(" AM")
+            .or_else(|| reset.strip_suffix(" PM"))
+            .and_then(|time| time.split_once(':'))
+        else {
+            return false;
+        };
+        if !matches!(hour.as_bytes(), [b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+            || !matches!(minute.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
+        {
+            return false;
+        }
+        left
+    } else {
+        text
+    };
     // Codex changes “5% left” to “only 5% left” near the limit.
     let text = text.strip_prefix("only ").unwrap_or(text);
     let Some(percent) = text.strip_suffix("% left") else {
@@ -870,24 +923,35 @@ fn history_bottom(lines: &[String], editor: usize) -> Option<usize> {
     None
 }
 
-/// Codex can queue Enter during startup. An empty composer beneath that
-/// queue cannot confirm the side question or accept another delivery.
-// spec[impl session.commands.durable+2]
-fn queued_btw_above(lines: &[String], editor: usize) -> bool {
+/// Whether the client still holds a message that begins with `start`. It shows those that it
+/// sends later directly above its editor.
+fn holds_above(lines: &[String], editor: usize, start: &str) -> bool {
     let Some(end) = history_bottom(lines, editor) else {
         return false;
     };
-    if lines[end].trim() != "⇧← edit last queued message" {
-        return false;
-    }
-    let block = &lines[..end];
-    let Some(header) = block.iter().rposition(|row| !row.starts_with(' ')) else {
+    let at_margin = |row: &String| !is_blank(row) && !row.starts_with(' ');
+    let Some(head) = lines[..=end].iter().rposition(at_margin) else {
         return false;
     };
-    block[header].trim_end() == "• Queued follow-up inputs"
-        && block[header + 1..]
-            .iter()
-            .any(|row| row.trim_start().starts_with("↳ /btw "))
+    ["• Queued follow-up inputs", "• Messages to be submitted "]
+        .iter()
+        .any(|name| lines[head].starts_with(name))
+        && lines[head..=end].iter().any(|row| {
+            let message = row.trim_start().strip_prefix("↳ ");
+            message.is_some_and(|message| message.starts_with(start))
+        })
+}
+
+/// Codex can queue Enter during startup. An empty composer beneath that
+/// queue cannot confirm the side question or accept another delivery.
+fn queued_btw_above(lines: &[String], editor: usize) -> bool {
+    holds_above(lines, editor, "/btw ")
+}
+
+/// Whether the client still holds messages that the person sent.
+#[must_use]
+pub fn codex_holds_messages(lines: &[String]) -> bool {
+    editor(lines).is_some_and(|editor| holds_above(lines, editor.row, ""))
 }
 
 /// A collapsed question is a wait only when work has stopped. Require
@@ -969,26 +1033,95 @@ fn completed_command_summary(line: &str) -> bool {
     after_ran.is_some_and(|cmd| !cmd.trim().is_empty())
 }
 
+/// The service can put a complete banner under a refusal. A banner alone says
+/// nothing about whether the last turn was refused.
+fn service_banner_start(lines: &[String], bottom: usize) -> Option<usize> {
+    if !lines[bottom].starts_with(INDENT) {
+        return None;
+    }
+    let heading = (bottom.saturating_sub(12)..bottom)
+        .rev()
+        .find(|&row| lines[row].trim_end() == "  Usage limit reached")?;
+    let body = &lines[heading + 1..=bottom];
+    [
+        "You can change models or request more usage.",
+        concat!(
+            "Your included usage is depleted. Choose an action to continue. ",
+            "› 1. Open usage settings 2. View usage ",
+            "Press a number to choose · esc to dismiss · type to continue"
+        ),
+    ]
+    .iter()
+    .any(|expected| {
+        eq_norm_words_iter(
+            body.iter().flat_map(|line| line.split_whitespace()),
+            expected,
+        )
+    })
+    .then_some(heading)
+}
+
+/// Codex can announce the switch before it updates the footer. Require the
+/// entire notice at the history margin, including its reason.
+fn automatic_switch(lines: &[String], bottom: usize) -> bool {
+    if !ends_with_ci(lines[bottom].trim_end(), "limits.") {
+        return false;
+    }
+    let Some(top) = (bottom.saturating_sub(3)..=bottom)
+        .rev()
+        .find(|&row| lines[row].starts_with("• ") || lines[row].starts_with("■ "))
+    else {
+        return false;
+    };
+    let mut words = lines[top..=bottom]
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .skip(1);
+    if !eq_norm_words_iter(words.by_ref().take(3), "Automatically switched to") {
+        return false;
+    }
+    match words.next() {
+        Some(model) if starts_with_ci(model, "gpt-") => {}
+        Some("Luna") if words.next() == Some("Reserve") => {}
+        _ => return false,
+    }
+    let mut words = words.peekable();
+    let _ = words.next_if(|word| {
+        EFFORTS
+            .iter()
+            .any(|effort| effort.eq_ignore_ascii_case(word))
+    });
+    eq_norm_words_iter(words, "due to usage limits.")
+}
+
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
-/// that also start in the first column, with only blank rows, rules, the quota meter,
-/// collapsed command summaries from commands that finished after the refusal, and the
-/// client's live background-terminal strip between it and the editor.
+/// that also start in the first column. Only blank rows, rules, the quota meter, a service
+/// banner, summaries of commands that finished after the refusal, and the live background
+/// terminal strip can sit between the notice and the editor.
 ///
 /// That is the history fence. Codex appends to its history, so a newer message, a turn's
 /// status or a finished turn's separator would sit between an old notice and the editor,
 /// and a notice with any of them under it is conversation. Rows the client indents in
 /// history (quoted output, a message's later rows) are never the notice and never part of it.
-// spec[impl session.rotation.at-limit]
 fn limit_notice_above(lines: &[String], editor: usize) -> bool {
     let Some(mut bottom) = history_bottom(lines, editor) else {
         return false;
     };
+    if let Some(heading) = service_banner_start(lines, bottom) {
+        let Some(previous) = lines[..heading].iter().rposition(|line| !is_blank(line)) else {
+            return false;
+        };
+        bottom = previous;
+    }
     while completed_command_summary(&lines[bottom]) {
         if bottom == 0 {
             return false;
         }
         bottom -= 1;
+    }
+    if automatic_switch(lines, bottom) {
+        return true;
     }
     let mut top = bottom;
     while !lines[top].starts_with("■ ") {
@@ -1004,13 +1137,39 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
         top -= 1;
     }
     // A narrow terminal can break the notice inside its opening words.
-    let mut shown = lines[top..=bottom]
+    let shown = lines[top..=bottom]
         .iter()
-        .flat_map(|line| line.chars())
-        .filter(|c| !c.is_whitespace())
+        .flat_map(|line| line.chars().chain([' ']))
         .map(norm_char);
-    LIMIT_NOTICE.chars().all(|c| shown.next() == Some(c))
-        && shown.next().is_none_or(|next| !next.is_alphanumeric())
+    let after_prefix = |prefix: &str| {
+        let mut rest = shown.clone();
+        prefix
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .all(|c| rest.find(|c| !c.is_whitespace()) == Some(norm_char(c)))
+            .then_some(rest)
+    };
+    if let Some(mut rest) = after_prefix("■ You've hit your usage limit") {
+        // Keep "limits" out, but allow "limit for <model>".
+        return rest
+            .find(|c| !c.is_whitespace())
+            .is_none_or(|c| !c.is_alphanumeric())
+            || after_prefix("■ You've hit your usage limit for").is_some_and(|mut model| {
+                model.next().is_some_and(char::is_whitespace) && model.any(|c| !c.is_whitespace())
+            });
+    }
+    [
+        "■ You're out of credits.",
+        "■ You've reached your usage limit.",
+        "■ Usage limit reached. You've reached your usage limit.",
+        "■ Your workspace is out of credits.",
+        "■ You hit your spend cap set in your workspace.",
+        "■ You hit your spend cap set by the owner of your workspace.",
+        "■ Quota exceeded. Check your plan and billing details.",
+        "■ Your included usage is exhausted.",
+    ]
+    .iter()
+    .any(|prefix| after_prefix(prefix).is_some())
 }
 
 /// Words a dialog's heading or choice uses. Codex can keep its editor on screen under a
@@ -1182,11 +1341,7 @@ pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
             lines,
-            lines
-                .iter()
-                .map(|line| line.chars().map(display_width).sum::<usize>())
-                .max()
-                .unwrap_or(0),
+            lines.iter().map(|line| text_width(line)).max().unwrap_or(0),
         )
         .is_some()
 }
@@ -1225,6 +1380,34 @@ fn matches_wrapped_body<'a>(lines: impl Iterator<Item = &'a str>, expected: &str
         }
     }
     false
+}
+
+/// Enter buys credits here. Require the pointer at the left margin so a
+/// quoted picker in an answer cannot stand in for this one.
+fn reserve_picker(lines: &[String]) -> bool {
+    let Some(end) = lines.iter().rposition(|row| !is_blank(row)) else {
+        return false;
+    };
+    if !ends_with_ci(lines[end].trim_end(), "working") {
+        return false;
+    }
+    let Some(heading) = (end.saturating_sub(16)..end)
+        .rev()
+        .find(|&row| strip_prefix_norm_words(&lines[row], "You're now using Luna,").is_some())
+    else {
+        return false;
+    };
+    let picker = &lines[heading..=end];
+    picker.iter().any(|row| row.starts_with(POINTER))
+        && eq_norm_words_iter(
+            picker.iter().flat_map(|line| line.split_whitespace()),
+            concat!(
+                "You're now using Luna, a faster model for simpler tasks. ",
+                "Add credits or upgrade to continue using the most advanced models. ",
+                "› 1. Add credits 2. Upgrade 3. Continue with Luna Reserve ",
+                "Press enter to confirm or esc to continue working"
+            ),
+        )
 }
 
 /// The picker Codex opens in place of its editor when a workspace member's request is
@@ -1267,6 +1450,15 @@ fn workspace_limit_picker(lines: &[String]) -> bool {
 /// A choice's own label, alone or followed by its description in a column of its own.
 fn labelled(row: &str, label: &str) -> bool {
     strip_prefix_ci(row, label).is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
+}
+
+/// Escape dismisses this picker without changing the model. A limit
+/// notice alone, a credit request or a picker in another pane is insufficient.
+#[must_use]
+pub fn codex_model_offer(lines: &[String]) -> bool {
+    limit_advice(lines).is_some()
+        && !full_screen_side_tab(lines)
+        && split_side_panes(lines).is_none()
 }
 
 /// The model suggestion replaces the editor. Only an adjacent refusal means
@@ -1342,28 +1534,20 @@ fn limit_advice(lines: &[String]) -> Option<Reading> {
     })
 }
 
-/// Splits `line` at an interior `│` divider located at character column `col` or display
-/// width `col`, tolerating rows drawn either sequentially or via `CSI row;col H` across wide
-/// glyphs.
+/// Each `│` of `line`, with its place in the text and its column.
+fn dividers(line: &str) -> impl Iterator<Item = (usize, usize)> {
+    line.match_indices('│')
+        .map(move |(at, _)| (at, text_width(&line[..at])))
+}
+
+/// Splits `line` at the `│` in column `col`, which is not its first one.
 fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
     if line.starts_with('│') {
         return None;
     }
-    let mut chars = 0usize;
-    let mut width = 0usize;
-    for (byte_idx, ch) in line.char_indices() {
-        if ch == '│' && (chars == col || width == col) {
-            let left = line[..byte_idx].trim_end();
-            let right = line[byte_idx + ch.len_utf8()..].trim_end();
-            return Some((left, right));
-        }
-        chars += 1;
-        width += display_width(ch);
-        if chars > col && width > col {
-            break;
-        }
-    }
-    None
+    let (at, _) = dividers(line).find(|(_, column)| *column == col)?;
+    let right = &line[at + '│'.len_utf8()..];
+    Some((line[..at].trim_end(), right.trim_end()))
 }
 
 /// Shell output can remain above the tab bar with --no-alt-screen.
@@ -1383,17 +1567,15 @@ fn full_screen_side_tab(lines: &[String]) -> bool {
 /// The first submitted message in a focused side tab. On a narrow screen
 /// this tab fills the terminal. In a split, both model rows can wrap while
 /// Main loses its placeholder, so use the tab bar to locate the right pane.
-// spec[impl session.commands.durable+2]
 pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     let top = side_tab_row(&lines)?;
     let last = lines.iter().rposition(|row| !is_blank(row))?;
     let side = &mut lines[top..=last];
     // A question can contain │ in its title. Require a divider on every
     // row, even when neither pane's wrapped status fits the editor parser.
-    if let Some(col) = divider_columns(&side[0])
-        .into_iter()
-        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()))
-    {
+    let divider = divider_columns(&side[0])
+        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()));
+    if let Some(col) = divider {
         for row in side.iter_mut() {
             *row = split_at_divider(row, col)?.1.to_owned();
         }
@@ -1412,21 +1594,10 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     Some(body[start..end].to_vec())
 }
 
-fn divider_columns(row: &str) -> Vec<usize> {
-    let mut candidates = Vec::new();
-    let mut width = 0usize;
-    for (chars, ch) in row.chars().enumerate() {
-        if ch == '│' {
-            if chars >= 8 && !candidates.contains(&chars) {
-                candidates.push(chars);
-            }
-            if width >= 8 && !candidates.contains(&width) {
-                candidates.push(width);
-            }
-        }
-        width += display_width(ch);
-    }
-    candidates
+fn divider_columns(row: &str) -> impl Iterator<Item = usize> {
+    dividers(row)
+        .map(|(_, column)| column)
+        .filter(|column| *column >= 8)
 }
 
 /// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
@@ -1503,7 +1674,7 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     if folder_question(lines).is_some() {
         return Reading::Unknown;
     }
-    if workspace_limit_picker(lines) {
+    if workspace_limit_picker(lines) || reserve_picker(lines) {
         return Reading::UsageLimit;
     }
     if let Some(advice) = limit_advice(lines) {
@@ -1519,7 +1690,7 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
         // A move at a limit would discard what was typed.
         return Reading::Unknown;
     }
-    if limit_notice_above(lines, editor.row) {
+    if editor.at_limit(lines) {
         return Reading::UsageLimit;
     }
     if editor.model_footer
@@ -1532,11 +1703,23 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     }
 }
 
+/// Whether only the conversation above the empty editor says that the limit was reached. Codex
+/// shows an old refusal again when it opens a conversation that stopped there.
+#[must_use]
+pub fn codex_limit_in_history(lines: &[String]) -> bool {
+    !workspace_limit_picker(lines)
+        && !reserve_picker(lines)
+        && limit_advice(lines).is_none()
+        && editor(lines).is_some_and(|editor| {
+            editor.empty && !editor.reserve && limit_notice_above(lines, editor.row)
+        })
+}
+
 /// Reads the bottom of a Codex screen, whether single-pane or split with a side thread (`│`).
 ///
-/// A usage-limit refusal is one of three layouts, each the client's own: the notice
-/// directly above an empty editor, the model suggestion directly under the notice, or the
-/// workspace picker with its banner. In a side-by-side split, both panes share the same
+/// A usage limit can appear above an empty editor, above a model suggestion,
+/// in the workspace picker, or when Codex switches to its reserve model.
+/// In a side-by-side split, both panes share the same
 /// harness and quota: a turn in progress or a typed draft in either pane takes precedence,
 /// and otherwise a usage-limit refusal in either pane reports `UsageLimit`. An idle screen
 /// requires Main to be idle and focused so automated input never lands in the side pane.
@@ -1759,6 +1942,32 @@ mod tests {
         assert_eq!(small, found);
     }
 
+    /// Codex 0.180.0 draws the Control key as `⌃` on a Mac and as `^` on Linux.
+    #[test]
+    fn the_control_key_reads_the_same_on_a_mac_and_on_linux() {
+        for control in ["⌃", "^"] {
+            let accept = accept_row("› 1. ");
+            let mut rows = question(&["  /work/app"], &[&accept, BACK]);
+            let keys = rows.iter().rposition(|row| !row.is_empty()).unwrap();
+            rows[keys] = format!("  enter continue · esc back · {control}c quit");
+            assert!(folder(&rows).is_some(), "{rows:?}");
+
+            let notice = format!(
+                "  GPT-7 Mini is no longer available\r\n\r\n  \
+                 Codex now uses GPT-8 in place of GPT-7 Mini. Switch to GPT-8 to continue.\r\n  \
+                 enter/esc continue · {control}c quit"
+            );
+            let mut screen = crate::VtScreen::new(16, 100, 0);
+            screen.feed(notice.as_bytes());
+            assert!(codex_dialog_visible(&screen), "{notice}");
+
+            for keys in ["/ for side", "/ to switch", "c to archive"] {
+                let row = format!("← for agents · ? for shortcuts · {control}{keys}");
+                assert!(shortcut_footer(&row, false), "{row}");
+            }
+        }
+    }
+
     #[test]
     fn the_repository_a_folder_belongs_to_is_named_beside_it() {
         let accept = accept_row("› 1. ");
@@ -1910,7 +2119,6 @@ mod tests {
         read(&lines(&format!("{rows}\n\n{editor}")))
     }
 
-    // spec[verify session.live.steer]
     #[test]
     fn session_id_is_bound_to_a_clear_working_footer() {
         let id = "01a28404-f545-7761-bf65-e9c6d446bbd1";
@@ -2021,11 +2229,11 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_refusal_confirms_an_empty_editor_only_after_the_footer_arrives() {
         for editor in [RULED, PLAIN] {
             let screen = format!("{NOTICE}\n{editor}");
+            assert!(!codex_model_offer(&lines(&screen)));
             assert_eq!(
                 codex_editor(&lines(&screen)),
                 Some(CodexEditor::EmptyAtLimit)
@@ -2128,7 +2336,177 @@ mod tests {
         assert_eq!(read(&lines(NOTICE)), Reading::Unknown);
     }
 
-    // spec[verify session.rotation.at-limit]
+    /// The other refusals of Codex 0.179 at a used-up allowance: one model's own limit, a
+    /// workspace without credits, and a spend cap.
+    #[test]
+    fn every_refusal_at_a_used_up_allowance_is_a_usage_limit() {
+        for editor in [RULED, PLAIN] {
+            let draft = editor.replace("Ask Codex to do anything", "keep this");
+            for notice in [
+                "■ You’ve hit your usage limit for GPT-6.3-Astra. Switch to another model now, or try again at 3:13 PM.",
+                "■ You're out of credits. Your workspace is out of credits. Add credits to continue using Codex.",
+                "■ Usage limit reached. You've reached your usage limit. Increase your limits to continue using codex.",
+                "■ Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+                "■ You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
+                "■ You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+                "■ Your workspace is out of credits. Add credits to continue.",
+                "■ Quota exceeded. Check your plan and billing details.",
+                "■ Your included usage is exhausted. Choose an option below to continue.",
+                "■ You’re out of credits.",
+                "■ Automatically switched to Luna Reserve due to usage limits.",
+                "■ You've reached your usage limit.",
+                "■ You’ve hit your usage lim\nit for GPT-6.3-Astra. Switch to another model now.",
+                "■ Your workspace is out of cre\ndits. Add credits to continue.",
+            ] {
+                assert_eq!(above(notice, editor), Reading::UsageLimit, "{notice}");
+                assert_eq!(above(notice, &draft), Reading::Unknown);
+            }
+            for other in [
+                "• The client said:\n  ■ You're out of credits.",
+                "• Ran echo\n  └ ■ Quota exceeded. Check your plan and billing details.",
+                "■ You’ve hit your usage limit forever.",
+                "■ Your workspace is out of credits soon.",
+                "■ Quota exceeded. Check the disk.",
+            ] {
+                assert_ne!(above(other, editor), Reading::UsageLimit, "{other}");
+            }
+        }
+    }
+
+    /// The service can put a banner of its own between the refusal and the editor, with or
+    /// without choices (snapshots of Codex 0.179).
+    #[test]
+    fn a_service_banner_under_the_refusal_does_not_hide_it() {
+        for banner in [
+            "  Usage limit reached\n  Your included usage is depleted.\n  Choose an action to continue.\n\n› 1. Open usage settings\n  2. View usage\n\n  Press a number to choose · esc to dismiss · type to continue",
+            "  Usage limit reached\n  You can change models or request more usage.",
+        ] {
+            for editor in [RULED, PLAIN] {
+                let shown = format!("{NOTICE}\n\n{banner}");
+                assert_eq!(above(&shown, editor), Reading::UsageLimit, "{shown}");
+                let draft = editor.replace("Ask Codex to do anything", "keep this");
+                assert_eq!(above(&shown, &draft), Reading::Unknown);
+                assert_ne!(above(banner, editor), Reading::UsageLimit);
+                for stale in [
+                    format!("{NOTICE}\n• Done.\n{banner}"),
+                    format!("{shown}\n› go on"),
+                    shown.replace("Usage limit reached", "Usage limit warning"),
+                ] {
+                    assert_ne!(above(&stale, editor), Reading::UsageLimit, "{stale}");
+                }
+            }
+        }
+    }
+
+    /// The footer on the client's reserve model, whose name has no "gpt-" in it.
+    #[test]
+    fn an_empty_editor_on_the_reserve_model_holds_no_draft() {
+        for editor in [
+            RULED.replace("GPT-6.2-Astra high", "Luna Reserve default"),
+            PLAIN.replace("GPT-6.2-Astra ultra", "Luna Reserve default"),
+        ] {
+            let rows = lines(&editor);
+            assert!(!shows_draft(&rows), "{editor}");
+            assert_eq!(read(&rows), Reading::UsageLimit, "{editor}");
+            assert_eq!(codex_editor(&rows), Some(CodexEditor::EmptyAtLimit));
+            assert_eq!(
+                above("• The tests are updated.", &editor),
+                Reading::UsageLimit
+            );
+            let draft = editor.replace("Ask Codex to do anything", "keep this");
+            assert!(shows_draft(&lines(&draft)));
+            assert_eq!(read(&lines(&draft)), Reading::Unknown);
+        }
+    }
+
+    /// The meter names its reset when it has one, as recorded with Codex 0.179.0.
+    #[test]
+    fn a_meter_that_names_its_reset_is_a_meter() {
+        let meter = "                      ⚠ 5h limit: 7% left · resets at 3:21 PM · /status";
+        assert!(quota_meter(meter));
+        assert_eq!(above(meter, RULED), Reading::Idle);
+        for invalid in ["3:21", "13:21 PM", "3:61 PM", "3:21 PM later"] {
+            assert!(!quota_meter(&meter.replace("3:21 PM", invalid)));
+        }
+        let shown = format!("{NOTICE}\n\n{meter}");
+        assert_eq!(above(&shown, RULED), Reading::UsageLimit);
+    }
+
+    /// At a used-up allowance Codex 0.179 goes on with a weaker model by itself, after the
+    /// refusal or without one. The row in the history is worded as in its source, and the
+    /// picker is a snapshot of its own tests. The picker's first choice buys credits.
+    #[test]
+    fn the_clients_own_step_down_is_a_usage_limit() {
+        const PICKER: &str = "  You’re now using Luna, a faster model for simpler tasks.\n  Add credits or upgrade to continue using the most advanced models.\n\n\n› 1. Add credits\n  2. Upgrade\n  3. Continue with Luna Reserve\n\n  Press enter to confirm or esc to continue working";
+        let switched = "• Automatically switched to Luna Reserve medium due to usage limits.";
+        let editor = PLAIN.replace("GPT-6.2-Astra ultra", "Luna Reserve medium");
+        assert_ne!(editor, PLAIN);
+        for bottom in [PICKER, &editor, PLAIN] {
+            for history in [switched.to_string(), format!("{NOTICE}\n\n{switched}")] {
+                assert_eq!(above(&history, bottom), Reading::UsageLimit, "{history}");
+            }
+        }
+        for other in [
+            format!("• Example:\n  {switched}"),
+            format!("• Ran echo\n  └ {switched}"),
+            format!("{switched}\n\n› continue"),
+            format!("{switched}\n• Done."),
+            switched.replace("medium", "unknown"),
+            switched.replace("usage limits.", "a preference."),
+        ] {
+            assert_ne!(above(&other, PLAIN), Reading::UsageLimit, "{other}");
+        }
+        let wrapped = switched.replace(" medium", "\n  medium");
+        assert_eq!(above(&wrapped, PLAIN), Reading::UsageLimit);
+        assert_eq!(
+            above(&switched.replace(" medium", ""), PLAIN),
+            Reading::UsageLimit
+        );
+        assert_eq!(
+            above(&switched.replace("Luna Reserve", "GPT-6-Luna"), PLAIN),
+            Reading::UsageLimit
+        );
+        // Additional usage on Reserve counts even after the switch row scrolls away.
+        assert_eq!(above("• Additional usage", &editor), Reading::UsageLimit);
+        assert_eq!(above("• Additional usage", PLAIN), Reading::Idle);
+        assert_eq!(
+            above("• Done.", &PLAIN.replace('~', "Luna Reserve medium")),
+            Reading::Idle
+        );
+        assert_eq!(
+            above(switched, &editor.replace("medium", "high")),
+            Reading::UsageLimit
+        );
+        assert_eq!(
+            above(
+                &format!("{switched}\n• Working (3s • esc to interrupt)"),
+                &editor
+            ),
+            Reading::Working
+        );
+        let draft = editor.replace("Ask Codex to do anything", "keep this");
+        assert_eq!(above(switched, &draft), Reading::Unknown);
+        assert_eq!(
+            codex_editor(&lines(&format!("{switched}\n\n{editor}"))),
+            Some(CodexEditor::EmptyAtLimit)
+        );
+        let picker = lines(PICKER);
+        assert!(crate::offers_paid_usage_lines(&picker));
+        assert!(!codex_model_offer(&picker));
+        assert_eq!(codex_editor(&picker), None);
+        assert_eq!(read(&picker), Reading::UsageLimit);
+        assert_ne!(
+            above(switched, &PICKER.replace("› ", "  › ")),
+            Reading::UsageLimit
+        );
+        assert_ne!(
+            above(switched, &PICKER.replace("› ", "  ")),
+            Reading::UsageLimit
+        );
+        let back = "• Automatically switched back to GPT-6.2-Astra ultra because ordinary usage is available again.";
+        assert_eq!(above(back, PLAIN), Reading::Idle);
+    }
+
     #[test]
     fn only_a_pinned_weekly_meter_can_sit_between_the_refusal_and_editor() {
         for editor in [RULED, PLAIN] {
@@ -2181,7 +2559,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn a_wrapped_background_bar_is_status_only_when_complete() {
         let bar = "  2 background terminals running · /ps to view\n  · /stop to close";
@@ -2366,6 +2743,14 @@ mod tests {
         const ADVICE: &str = "■ You’ve hit your usage limit. Try again at 3:13 PM.\n\n  Approaching rate limits\n  Switch to gpt-6.2-mini for lower credit usage?\n\n› 1. Switch to gpt-6.2-mini\n  2. Keep current model\n  3. Keep current model (never show again)\n\n  enter select · esc back";
         assert_eq!(read(&lines(ADVICE)), Reading::UsageLimit);
         assert_eq!(codex_editor(&lines(ADVICE)), None);
+        assert!(codex_model_offer(&lines(ADVICE)));
+        assert!(codex_model_offer(&lines(
+            ADVICE.split_once('\n').unwrap().1
+        )));
+        assert!(!codex_model_offer(&lines(CREDITS)));
+        assert!(!codex_model_offer(&lines(
+            &ADVICE.replace("esc back", "esc")
+        )));
         for changed in [
             ADVICE.replace(
                 "■ You’ve hit your usage limit.",
@@ -2382,7 +2767,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn logo_motion_preserves_every_cell_in_the_composer() {
         let frame = |text: &str| {
@@ -2418,7 +2802,6 @@ mod tests {
         );
     }
 
-    // spec[verify session.rotation.at-limit]
     #[test]
     fn wrapped_paths_and_session_titles_keep_the_whole_codex_editor() {
         use crate::{PromptEcho, ProviderKind, VtScreen, prompt_echo};
@@ -2458,6 +2841,10 @@ mod tests {
             path.replace("demo/core", "../"),
             path.replace("demo/core", "› yes"),
             path.replace("projects/", "projects"),
+            path.replace("demo/core", "demo/\n  my notes"),
+            path.replace("demo/core", "demo/core\n  more"),
+            path.replace("demo/core", "demo-\n  › yes"),
+            path.replace("demo/core", "demo-\n  yes"),
             format!("{path}\n  Enter to confirm"),
             format!("{title}\n  1. Allow"),
         ] {
@@ -2474,9 +2861,8 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_main_badge_requires_the_complete_codex_footer() {
-        use crate::{CodexState, ProviderKind, VtScreen, classify_codex, prompt_echo};
+        use crate::{CodexState, PromptEcho, ProviderKind, VtScreen, classify_codex, prompt_echo};
 
         let rule = "─".repeat(80);
         let frame = [
@@ -2528,14 +2914,15 @@ mod tests {
             80,
         );
         assert_eq!(classify_codex(&hidden), CodexState::Unknown);
-        assert_eq!(
-            prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(4777)),
-            None
-        );
+        for (count, echo) in [(4777, Some(PromptEcho::Complete)), (4776, None)] {
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(count)),
+                echo
+            );
+        }
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_session_title_does_not_hide_a_codex_limit() {
         let screen = concat!(
             "› Vapor: A pull request merged.\n\n",
@@ -2562,7 +2949,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn persistent_footer_survives_the_first_codex_redraw_after_a_switch() {
         let frame = |footer: &str| {
             format!(
@@ -2597,7 +2983,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.commands.durable+2]
     fn working_codex_drops_shortcuts_while_echoing_a_side_question() {
         use crate::{
             PromptEcho, ProviderKind, VtScreen, has_empty_working_composer,
@@ -2742,7 +3127,6 @@ mod tests {
             .collect()
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_queued_btw_is_not_an_empty_composer_receipt() {
         for activity in ["• Working (1s • esc to interrupt)", ""] {
@@ -2760,7 +3144,35 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_message_that_the_client_still_holds_is_seen_above_the_editor() {
+        let holds = |above: &str| {
+            codex_holds_messages(&lines(&format!(
+                "■ You've hit your usage limit.\n\n{above}\n\n› Ask Codex to do anything\n\n  \
+                 GPT-6.3-Astra persistent · ~/work"
+            )))
+        };
+        for head in [
+            "• Queued follow-up inputs",
+            "• Messages to be submitted at end of turn",
+            "• Messages to be submitted after next tool call (press esc to\n  interrupt and send \
+             immediately)",
+        ] {
+            let message = "  ↳ Then publish it.\n\n    Tell me when it is out.";
+            assert!(holds(&format!("{head}\n{message}")), "{head}");
+            let hint = "    ⇧← edit last queued message";
+            assert!(holds(&format!("{head}\n{message}\n{hint}")), "{head}");
+            assert!(!holds(&format!("{head}\n{message}\n• Published.")));
+        }
+        assert!(!holds(
+            "• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer"
+        ));
+        assert!(!holds(
+            "• Ran the export\n  ↳ Interacted with background terminal"
+        ));
+        assert!(!holds(""));
+    }
+
     #[test]
     fn a_full_screen_side_question_never_admits_the_next_message() {
         for activity in ["• Working (1s • esc to interrupt)", "  Worked for 1s"] {
@@ -2785,7 +3197,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn codex_side_receipt_needs_the_submitted_question_on_the_focused_tab() {
         let prompt = "/btw Vapor: [from build] How did the checks go?";
@@ -2847,7 +3258,6 @@ mod tests {
         }
     }
 
-    // spec[verify session.commands.durable+2]
     #[test]
     fn a_wrapped_session_title_without_a_main_badge_preserves_the_draft() {
         use crate::{
@@ -2906,7 +3316,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn a_persons_answer_panel_blocks_the_keyboard_even_when_wrapped_or_on_the_side() {
         let question = [
             "  Question 1/2 (2 unanswered)",
@@ -2925,7 +3334,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn wrapped_choices_still_require_the_same_model_and_all_three_labels() {
         let picker = [
             "  Approaching rate",
@@ -2958,7 +3366,6 @@ mod tests {
     }
 
     #[test]
-    // spec[verify session.rotation.at-limit]
     fn a_narrow_rate_picker_yields_to_work_input_and_approval_in_the_other_pane() {
         let picker = [
             "  Approaching rate limits",

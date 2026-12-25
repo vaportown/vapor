@@ -272,9 +272,13 @@ def replay(raw):
     return {"histories": len(good), "rejected": len(cases) - len(good)}
 
 
-# spec[verify session.rotation.at-limit]
-# spec[verify session.switch.no-stale-stop]
 FLAGS = ("still_limited", "transcript_advanced", "quota_renewed")
+# What a complete run reaches. A recorder that skips histories would otherwise pass.
+EXPECTED = {
+    "reducer": {"histories": 594, "steps": 5103, "commits": 72, "withdrawals": 504,
+                "exhausted": 18, "recovered_advanced": 72},
+    "tlc": {"histories": 12, "rejected": 11},
+}
 
 
 def histories():
@@ -334,5 +338,7 @@ if __name__ == "__main__":
                                         cwd=SPECS.parent, timeout=360, text=True)
     built = time.monotonic()
     facts = {"reducer": matrix(generated, plans), "tlc": replay(output)}
-    print("observation " + json.dumps(facts, sort_keys=True))
+    if facts != EXPECTED:
+        raise SystemExit(f"The replay reached {facts}, not {EXPECTED}.")
+    print(json.dumps(facts, sort_keys=True))
     print(f"Build and record {built - start:.1f}s, validate and replay {time.monotonic() - built:.1f}s")

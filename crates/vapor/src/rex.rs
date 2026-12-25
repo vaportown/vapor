@@ -1,52 +1,25 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Rex terminal integration helpers: environment detection, binary discovery,
-//! URL opening via `rex open`, and `vapor rex status` formatting.
+//! Rex terminal integration helpers: environment detection, binary discovery, and
+//! `vapor rex status` formatting.
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
+use vapor_os::paths::Platform;
+use vapor_proto::home::Rex;
 
 pub(crate) mod recovery;
-
-/// The desktop sends only the exact local registrations in reading order.
-pub(crate) async fn arrange() -> Result<i32, String> {
-    use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
-    use std::io::Read;
-    use vapor_proto::rex_grid::{Grid, MAX_BYTES, PATH};
-    let home = crate::client::local_history_home("Rex pane order")?;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read the session order.")?;
-    if bytes.len() > MAX_BYTES
-        || !serde_json::from_slice::<Grid>(&bytes).is_ok_and(|grid| grid.valid())
-    {
-        return Err("The session order is invalid.".into());
-    }
-    VaporClient::new(DEFAULT_DAEMON_URL, None)?
-        .actor_response(
-            "POST",
-            PATH,
-            Some(&bytes),
-            None,
-            None,
-            Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),
-        )
-        .await
-        .map_err(|_| "Could not apply the order. Refresh Sessions on this Mac and try again.")?;
-    Ok(0)
-}
+pub(crate) mod settings;
+pub(crate) mod typed;
 
 /// Default macOS Rex.app helper binary path.
 pub const MACOS_REX_APP_BINARY: &str =
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 
-/// Snapshot of Rex environment variables detected in the current terminal session.
+/// The Rex pane that this program runs in. Outside Rex, nothing is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RexEnv {
     pub session: Option<String>,
@@ -55,34 +28,79 @@ pub struct RexEnv {
 }
 
 impl RexEnv {
-    /// Reads `REX_SESSION`, `REX_SERVER`, and `REX_BLOCK` from the current process environment.
+    /// Reads the variables that Rex sets in each of its panes.
     pub fn detect() -> Self {
         Self::from_lookup(|key| env::var(key).ok())
     }
 
-    /// Reads Rex environment variables using a custom lookup function (testable without mutating env).
-    pub fn from_lookup<F>(mut lookup: F) -> Self
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        let clean =
-            |val: Option<String>| val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    /// A program that was started from a pane, such as an editor or tmux, hands Rex's variables
+    /// to terminals of its own. Those aren't panes, and name themselves in `TERM_PROGRAM`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let read = |name| {
+            let value = lookup(name)?.trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        let block = read("REX_BLOCK").filter(|_| read("TERM_PROGRAM").as_deref() == Some("rex"));
+        if block.is_none() {
+            return Self::default();
+        }
         Self {
-            session: clean(lookup("REX_SESSION")),
-            server: clean(lookup("REX_SERVER")),
-            block: clean(lookup("REX_BLOCK")),
+            session: read("REX_SESSION"),
+            server: read("REX_SERVER"),
+            block,
         }
     }
 
-    /// Returns `true` if any of `REX_SESSION`, `REX_SERVER`, or `REX_BLOCK` is set.
     pub fn is_inside_rex(&self) -> bool {
-        self.session.is_some() || self.server.is_some() || self.block.is_some()
+        self.block.is_some()
     }
 }
 
-/// Returns `true` if the current process is running inside a Rex terminal session.
+/// Whether this program runs in a Rex pane.
 pub fn is_inside_rex() -> bool {
     RexEnv::detect().is_inside_rex()
+}
+
+/// Starts Rex when it isn't running. An error says why Rex can't open anything on this computer.
+pub(crate) async fn start() -> Result<(), String> {
+    let program = find_rex_binary();
+    let rex = crate::doctor::ask_rex(program.clone()).await;
+    let fix = match rex {
+        Some(Rex::NotInstalled) => "Get Rex from superlogical.com/rex.",
+        Some(Rex::TooOld) => "Update Rex, and open it again.",
+        Some(Rex::NotRunning) => {
+            match program {
+                _ if Platform::current() == Platform::MacOs => come_forward().await,
+                // Without an app, a server is enough. It stays when this command ends.
+                Some(rex) => ask(&rex, &["server", "start"]).await,
+                None => false,
+            };
+            return Ok(());
+        }
+        // The daemon finds it in a moment, or says what is wrong.
+        Some(Rex::Connected | Rex::Connecting) | None => return Ok(()),
+    };
+    let trouble = rex.and_then(vapor_home::first_run::rex_trouble);
+    let says = trouble.map_or("Rex can't open it.", |(says, _)| says);
+    Err(format!("{says} {fix}"))
+}
+
+/// Brings Rex's window in front of this terminal, and opens its app for that. False where the
+/// person has to do it: only a Mac does that for a program.
+pub(crate) async fn come_forward() -> bool {
+    Platform::current() == Platform::MacOs && ask(Path::new("/usr/bin/open"), &["-a", "Rex"]).await
+}
+
+/// Runs a program that has nothing to say and may take a moment. Returns whether it worked.
+async fn ask(program: &Path, args: &[&str]) -> bool {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let ended = tokio::time::timeout(Duration::from_secs(3), command.status()).await;
+    matches!(ended, Ok(Ok(status)) if status.success())
 }
 
 /// Searches `PATH` and the standard macOS Rex.app bundle location for the `rex` binary.
@@ -112,58 +130,6 @@ pub fn find_rex_binary_in(
     None
 }
 
-fn open_command(url: &str) -> Result<Command, String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("cannot open empty URL".to_string());
-    }
-    if !is_inside_rex() {
-        return Err("not running inside a Rex session".to_string());
-    }
-    let binary =
-        find_rex_binary().ok_or_else(|| "rex binary not found in PATH or Rex.app".to_string())?;
-
-    let mut command = Command::new(binary);
-    command.args(["open", trimmed]);
-    Ok(command)
-}
-
-fn check_open(command: &Command, status: std::io::Result<ExitStatus>) -> Result<(), String> {
-    let binary = Path::new(command.get_program());
-    let status = status.map_err(|e| format!("failed to invoke `{}`: {e}", binary.display()))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{} open` exited with status {status}",
-            binary.display()
-        ))
-    }
-}
-
-/// Opens `url` using `rex open <url>` when running inside Rex.
-pub fn open_url_via_rex(url: &str) -> Result<(), String> {
-    let mut command = open_command(url)?;
-    let status = command.status();
-    check_open(&command, status)
-}
-
-/// Only the terminal UI may read keys or paint the screen. Dropping the
-/// request on exit or loss of access also stops its helper.
-pub(crate) async fn open_terminal_link(url: &str) -> Result<(), String> {
-    let mut command = tokio::process::Command::from(open_command(url)?);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(5), command.status())
-        .await
-        .map_err(|_| "Rex timed out. Check Rex before trying again.")?;
-    check_open(command.as_std(), status)
-}
-
 /// Formats a human-readable Rex integration summary for `vapor rex status`.
 pub fn rex_status_summary() -> String {
     let rex_env = RexEnv::detect();
@@ -173,23 +139,15 @@ pub fn rex_status_summary() -> String {
 
 /// Pure formatting helper for `rex_status_summary`.
 pub fn format_rex_status_summary(rex_env: &RexEnv, binary: Option<&Path>) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "Inside Rex: {}",
-        if rex_env.is_inside_rex() { "yes" } else { "no" }
-    ));
-    lines.push(format!(
-        "REX_SESSION: {}",
-        rex_env.session.as_deref().unwrap_or("(unset)")
-    ));
-    lines.push(format!(
-        "REX_SERVER:  {}",
-        rex_env.server.as_deref().unwrap_or("(unset)")
-    ));
-    lines.push(format!(
-        "REX_BLOCK:   {}",
-        rex_env.block.as_deref().unwrap_or("(unset)")
-    ));
+    let inside = if rex_env.is_inside_rex() { "yes" } else { "no" };
+    let mut lines = vec![format!("Inside Rex: {inside}")];
+    for (name, value) in [
+        ("REX_SESSION:", &rex_env.session),
+        ("REX_SERVER: ", &rex_env.server),
+        ("REX_BLOCK:  ", &rex_env.block),
+    ] {
+        lines.extend(value.iter().map(|value| format!("{name} {value}")));
+    }
     lines.push(format!(
         "Rex binary:  {}",
         binary
@@ -226,16 +184,6 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    #[tokio::test]
-    async fn empty_terminal_link_is_rejected_before_rex_lookup() {
-        assert!(
-            open_terminal_link("  ")
-                .await
-                .unwrap_err()
-                .contains("empty URL")
-        );
-    }
-
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -246,20 +194,36 @@ mod tests {
         dir
     }
 
+    // [sessions.by-hand]
     #[test]
-    fn detects_rex_env_vars() {
-        let empty = RexEnv::from_lookup(|_| None);
-        assert!(!empty.is_inside_rex());
-
-        let inside = RexEnv::from_lookup(|k| match k {
-            "REX_SESSION" => Some("sess-42".to_string()),
-            "REX_SERVER" => Some("home".to_string()),
-            _ => None,
-        });
-        assert!(inside.is_inside_rex());
-        assert_eq!(inside.session.as_deref(), Some("sess-42"));
-        assert_eq!(inside.server.as_deref(), Some("home"));
-        assert_eq!(inside.block, None);
+    fn only_a_pane_of_rex_is_inside_rex() {
+        let read = |vars: &[(&str, &str)]| {
+            RexEnv::from_lookup(|name| {
+                let var = vars.iter().find(|(known, _)| *known == name);
+                var.map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let (rex, block, group) = (
+            ("TERM_PROGRAM", "rex"),
+            ("REX_BLOCK", "b"),
+            ("REX_SESSION", "g"),
+        );
+        let pane = read(&[rex, block, group]);
+        assert!(pane.is_inside_rex());
+        assert_eq!(pane.block.as_deref(), Some("b"));
+        assert_eq!(pane.session.as_deref(), Some("g"));
+        for elsewhere in [
+            &[][..],
+            &[rex, group],
+            &[rex, group, ("REX_BLOCK", " ")],
+            // An editor and tmux that were started from a pane.
+            &[block, group, ("TERM_PROGRAM", "vscode")],
+            &[block, group, ("TERM_PROGRAM", "tmux")],
+            &[block, group],
+        ] {
+            assert_eq!(read(elsewhere), RexEnv::default(), "{elsewhere:?}");
+            assert!(!read(elsewhere).is_inside_rex(), "{elsewhere:?}");
+        }
     }
 
     #[test]
@@ -294,7 +258,12 @@ mod tests {
         let summary = format_rex_status_summary(&rex_env, Some(Path::new("/usr/local/bin/rex")));
         assert!(summary.contains("Inside Rex: yes"));
         assert!(summary.contains("REX_SESSION: s1"));
+        assert!(summary.contains("REX_BLOCK:   b9"));
         assert!(summary.contains("/usr/local/bin/rex"));
         assert!(summary.contains("OSC 7501"));
+
+        let elsewhere = format_rex_status_summary(&RexEnv::default(), None);
+        assert!(elsewhere.contains("Inside Rex: no"));
+        assert!(!elsewhere.contains("REX_"), "{elsewhere}");
     }
 }

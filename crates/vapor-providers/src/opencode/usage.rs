@@ -104,26 +104,95 @@ fn combined_charge(credits: &Value, byok: &Value, external: &Value) -> Option<Us
     }
 }
 
+fn terminal_reason(reason: &Value) -> bool {
+    let Some(s) = reason.as_str().map(str::trim) else {
+        return false;
+    };
+    !s.is_empty()
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "pending"
+                | "running"
+                | "in_progress"
+                | "in-progress"
+                | "queued"
+                | "none"
+                | "null"
+                | "incomplete"
+                | "streaming"
+                | "processing"
+                | "unknown"
+        )
+}
+
+fn generation_ended(data: &Value, charge: Usd) -> bool {
+    if data["cancelled"] == true
+        || terminal_reason(&data["finish_reason"])
+        || terminal_reason(&data["native_finish_reason"])
+    {
+        return true;
+    }
+    // If OpenRouter omitted both finish_reason fields on a dropped or failed
+    // generation, require a finite positive generation_time together with a
+    // non-zero settled charge so an initial $0 stub cannot clear the hold.
+    charge > Usd::ZERO
+        && data["generation_time"]
+            .as_f64()
+            .is_some_and(|t| t.is_finite() && t > 0.0)
+}
+
 pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str) -> Option<Usd> {
     let data = &response["data"];
     if !valid_generation(id)
         || data["id"] != id
-        || (!finished(&data["finish_reason"]) && data["cancelled"] != true)
         || (data["model"] != model && data["model"] != canonical)
     {
         return None;
     }
-    combined_charge(
+    let charge = combined_charge(
         &data["total_cost"],
         &data["is_byok"],
         &data["upstream_inference_cost"],
-    )
+    )?;
+    if !generation_ended(data, charge) {
+        return None;
+    }
+    Some(charge)
 }
 
 pub const INVALID: &str =
     "OpenRouter returned an incomplete or unexpected stream. Check vapor opencode usage.";
 pub const LOCAL: &str = "Ollama did not complete the local request. Check the installed model.";
 const LINE_LIMIT: usize = 1024 * 1024;
+
+fn empty_delta(delta: &Value) -> bool {
+    match delta {
+        Value::Null => true,
+        Value::Object(map) => map.iter().all(|(key, value)| match key.as_str() {
+            "role" => value.is_null() || matches!(value.as_str(), Some("" | "assistant")),
+            "function_call" => value.is_null(),
+            _ => {
+                value.is_null()
+                    || value.as_str() == Some("")
+                    || value.as_array().is_some_and(Vec::is_empty)
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn trailing_accounting_choice(choice: &Value, prior: &str) -> bool {
+    let Some(map) = choice.as_object() else {
+        return false;
+    };
+    map.iter().all(|(key, value)| match key.as_str() {
+        "index" => value.is_null() || value.as_u64() == Some(0),
+        "delta" => empty_delta(value),
+        "finish_reason" => value.is_null() || value.as_str() == Some(prior),
+        "native_finish_reason" => value.is_null() || value.is_string(),
+        _ => value.is_null(),
+    })
+}
 
 /// OpenRouter sends one JSON value per data line. No partial event reaches
 /// the terminal. The broker records the generation before forwarding a delta
@@ -133,7 +202,7 @@ pub struct Stream {
     line: Vec<u8>,
     pub generation: Option<String>,
     cost: Option<Usd>,
-    finished: bool,
+    finish_reason: Option<String>,
     done: bool,
 }
 
@@ -163,7 +232,12 @@ impl Stream {
             }
             let line = self.line.strip_suffix(b"\n").ok_or(INVALID)?;
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if !line.is_empty() && !line.starts_with(b":") {
+            if !line.is_empty()
+                && !line.starts_with(b":")
+                && !line.starts_with(b"event:")
+                && !line.starts_with(b"id:")
+                && !line.starts_with(b"retry:")
+            {
                 let body = line.strip_prefix(b"data:").ok_or(INVALID)?.trim_ascii();
                 if self.done {
                     return Err(INVALID);
@@ -171,7 +245,7 @@ impl Stream {
                 if body == b"[DONE]" {
                     // OpenRouter also needs a receipt. For Ollama, this is
                     // the last chance to reject a prematurely closed answer.
-                    if offer.is_none() && !self.finished {
+                    if offer.is_none() && self.finish_reason.is_none() {
                         return Err(LOCAL);
                     }
                     self.done = true;
@@ -201,21 +275,37 @@ impl Stream {
                     }
                     let choices = event["choices"].as_array().ok_or(INVALID)?;
                     self.generation.get_or_insert_with(|| id.to_owned());
-                    if choices.len() > 1 || (self.finished && !choices.is_empty()) {
+                    if choices.len() > 1 {
                         return Err(INVALID);
                     }
                     if let Some(choice) = choices.first() {
-                        let reason = &choice["finish_reason"];
-                        if offer.is_none()
-                            && !reason.is_null()
-                            && !matches!(reason.as_str(), Some("stop" | "tool_calls" | "length"))
-                        {
-                            return Err(LOCAL);
+                        if let Some(prior) = self.finish_reason.as_deref() {
+                            // OpenRouter's final usage chunk repeats a content-free choice
+                            // instead of sending an empty choices array.
+                            if offer.is_none()
+                                || !event["usage"].is_object()
+                                || !trailing_accounting_choice(choice, prior)
+                            {
+                                return Err(INVALID);
+                            }
+                        } else {
+                            let reason = &choice["finish_reason"];
+                            if offer.is_none()
+                                && !reason.is_null()
+                                && !matches!(
+                                    reason.as_str(),
+                                    Some("stop" | "tool_calls" | "length")
+                                )
+                            {
+                                return Err(LOCAL);
+                            }
+                            if finished(reason) {
+                                self.finish_reason = reason.as_str().map(str::to_owned);
+                            }
                         }
-                        self.finished = finished(reason);
                     }
                     if offer.is_some()
-                        && self.finished
+                        && self.finish_reason.is_some()
                         && let Some(value) = event["usage"].get("cost")
                     {
                         let usage = &event["usage"];
@@ -239,11 +329,23 @@ impl Stream {
     }
 
     pub fn receipt(&self) -> Option<Usd> {
-        if self.done && self.finished && self.generation.is_some() && self.line.is_empty() {
+        if self.done {
+            self.finished_receipt()
+        } else {
+            None
+        }
+    }
+
+    pub fn finished_receipt(&self) -> Option<Usd> {
+        if self.has_finished() && self.generation.is_some() {
             self.cost
         } else {
             None
         }
+    }
+
+    pub fn has_finished(&self) -> bool {
+        self.finish_reason.is_some() && self.line.is_empty()
     }
 
     pub fn ended(&self) -> bool {
@@ -392,17 +494,222 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_trailing_usage_chunk_may_repeat_a_content_free_choice() {
+        let offer = offer();
+        let finish = json!({
+            "id": "gen-7",
+            "model": "a/model",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "Hi!", "role": "assistant"},
+                "finish_reason": "stop",
+                "native_finish_reason": "stop"
+            }]
+        });
+        for trailing_choice in [
+            json!({
+                "index": 0,
+                "delta": {"content": "", "role": "assistant"},
+                "finish_reason": "stop",
+                "native_finish_reason": "stop"
+            }),
+            json!({
+                "index": 0,
+                "delta": {"content": null, "role": "assistant", "reasoning": null, "reasoning_details": []},
+                "finish_reason": null,
+                "native_finish_reason": null
+            }),
+        ] {
+            let accounting = json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [trailing_choice],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 4,
+                    "total_tokens": 16,
+                    "cost": 0.003,
+                    "is_byok": false,
+                    "cost_details": {"upstream_inference_cost": null}
+                }
+            });
+            let wire = format!(
+                "event: message\nid: 1\nretry: 1000\ndata: {finish}\n\ndata: {accounting}\n\ndata: [DONE]\n\n"
+            );
+            let mut stream = Stream::default();
+            let events = stream.push(wire.as_bytes(), &offer).unwrap();
+            assert_eq!(events.len(), 2);
+            assert!(stream.ended());
+            assert_eq!(stream.receipt().unwrap().precise(), "$0.003000000");
+
+            // Stream closing right after finish + usage (before [DONE]) still has a finished_receipt.
+            let no_done = format!("data: {finish}\n\ndata: {accounting}\n\n");
+            let mut eof_stream = Stream::default();
+            eof_stream.push(no_done.as_bytes(), &offer).unwrap();
+            assert!(!eof_stream.ended());
+            assert!(eof_stream.receipt().is_none());
+            assert!(eof_stream.has_finished());
+            assert_eq!(
+                eof_stream.finished_receipt().unwrap().precise(),
+                "$0.003000000"
+            );
+        }
+
+        for bad in [
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [null],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": ["extra"],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "smuggled"}
+                }],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                    "text": "smuggled"
+                }],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 1, "delta": {"content": "", "role": "assistant"}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"function_call": ""}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"content": "extra"}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "read"}}]}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"content": "", "role": "assistant"}, "finish_reason": "tool_calls"}],
+                "usage": {"cost": 0.003, "is_byok": false}
+            }),
+            json!({
+                "id": "gen-7",
+                "model": "a/model",
+                "choices": [{"index": 0, "delta": {"content": "", "role": "assistant"}, "finish_reason": "stop"}]
+            }),
+        ] {
+            let wire = format!("data: {finish}\n\ndata: {bad}\n\ndata: [DONE]\n\n");
+            let mut stream = Stream::default();
+            assert_eq!(stream.push(wire.as_bytes(), &offer), Err(INVALID), "{bad}");
+            assert!(stream.receipt().is_none());
+        }
+    }
+
+    #[test]
     fn initial_cost_without_a_finish_signal_does_not_settle_a_hold() {
-        let response = json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
-            "cancelled":false,"finish_reason":null}});
+        for running in [
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
+                "cancelled":false,"finish_reason":null}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":124200.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":0.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":-5.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":" "}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"pending"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"in_progress"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"running"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"null"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"native_finish_reason":"incomplete"}}),
+        ] {
+            assert_eq!(
+                recovery_charge(&running, "gen-7", "a/model", "a/model-1"),
+                None,
+                "{running}"
+            );
+        }
         assert_eq!(
-            recovery_charge(&response, "gen-7", "a/model", "a/model-1"),
-            None
+            recovery_charge(
+                &json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
+                    "cancelled":true,"finish_reason":null}}),
+                "gen-7",
+                "a/model",
+                "a/model-1"
+            ),
+            Some(Usd::ZERO)
         );
+        for terminated in [
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":124200.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"native_finish_reason":"timeout"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"network_error"}}),
+        ] {
+            assert_eq!(
+                recovery_charge(&terminated, "gen-7", "a/model", "a/model-1"),
+                Usd::charge(&json!(0.004))
+            );
+        }
         let mut stream = Stream::default();
         let early=b"data: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[],\"usage\":{\"cost\":0,\"is_byok\":false}}\n\ndata: [DONE]\n\n";
         stream.push(early, &offer()).unwrap();
         assert!(stream.receipt().is_none());
+    }
+
+    #[test]
+    fn sse_control_lines_survive_arbitrary_byte_splits() {
+        let offer = offer();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b": keep-alive\nevent: message\nid: evt-1\nretry: 3000\n");
+        wire.extend_from_slice(SSE);
+        let mut whole = Stream::default();
+        let expected = whole.push(&wire, &offer).unwrap();
+        let mut split = Stream::default();
+        let mut actual = Vec::new();
+        for chunk in wire.chunks(1) {
+            actual.extend(split.push(chunk, &offer).unwrap());
+        }
+        assert_eq!(expected, actual);
+        assert_eq!(whole.receipt(), split.receipt());
+        assert_eq!(whole.finished_receipt(), split.finished_receipt());
+        assert_eq!(whole.has_finished(), split.has_finished());
+        assert_eq!(whole.receipt(), Usd::charge(&json!(0.003)));
     }
 
     #[test]
@@ -450,6 +757,8 @@ mod tests {
             });
             prop_assert_eq!(expected,actual);
             prop_assert_eq!(whole.receipt(),split.receipt());
+            prop_assert_eq!(whole.finished_receipt(),split.finished_receipt());
+            prop_assert_eq!(whole.has_finished(),split.has_finished());
         }
     }
 }

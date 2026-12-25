@@ -37,7 +37,10 @@ def request(sock, method, path, payload=None):
     connection.sock.connect(str(sock))
     try:
         body = json.dumps(payload) if payload is not None else None
-        connection.request(method, path, body, {"Content-Type": "application/json"})
+        # The daemon keeps the person's token beside its state.
+        token = (Path(sock).parent / "local-token").read_text()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        connection.request(method, path, body, headers)
         response = connection.getresponse()
         data = response.read()
         assert response.status == 200, (response.status, data)
@@ -76,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         expected_names.add("vapor-plugin-host")
     sentinel = installed / ".vapor-install.user-owned"
     sentinel.write_text("foreign file must survive installer cleanup")
-    # The installer downloads twice per run. A Python curl costs an interpreter start
+    # The installer downloads three times per run. A Python curl costs an interpreter start
     # per download, so curl is a shell copy from the payload, and only a missing
     # archive starts Python to pack it. The test removes the packed archive whenever it
     # changes the payload, so every install verifies and extracts the current bytes.
@@ -88,7 +91,7 @@ archive = payload / name
 # Stored gzip still exercises real extraction and checksums; release
 # compression ratio is not part of this inode/state regression.
 with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.17"):
+    for binary in ("vapor", "vapord", "vapor-plugin-host", next(payload.glob("vapor-trail-*")).name):
         if (payload / binary).exists():
             package.add(payload / binary, arcname=f"{directory}/{binary}")
 checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -107,6 +110,7 @@ done
 [ -n "$url" ] && [ -n "$out" ] || exit 2
 name="${url##*/}"
 case "$name" in
+    check\?product=vapor\&*) printf '%s\n' '{"blocked":[]}' > "$out"; exit 0 ;;
     *.tar.gz)
         [ -f "$TEST_INSTALL_PAYLOAD/$name" ] || "$TEST_INSTALL_TOOLS/package" "$TEST_INSTALL_PAYLOAD" "$name" || exit 22 ;;
     SHA256SUMS)
@@ -145,8 +149,6 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
     releases = home / ".local/share/vapor/versions"
     fixture_env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root),
                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state")}
-    plugins = root / "plugins"
-    plugins.mkdir()
     # The parts run together by default. The daemon tests run each part in its own
     # process at once: they share no state but the payload, which each builds.
     part = os.environ.get("TEST_INSTALL_PART", "all")
@@ -159,7 +161,7 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                                "vapord": os.fstat(old_daemon.fileno()).st_ino}
             original_bytes = {"vapor": old_cli.read(), "vapord": old_daemon.read()}
             daemon = subprocess.Popen([str(installed / "vapord"), "--socket", str(sock),
-                                       "--state", str(state), "--plugins-dir", str(plugins),
+                                       "--state", str(state),
                                        "--probe-interval-secs", "0"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=fixture_env)
             try:

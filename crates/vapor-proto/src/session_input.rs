@@ -3,8 +3,6 @@
 
 //! A person's next turn in a running conversation. Never an agent message or a terminal command.
 
-pub mod paired;
-
 use crate::{
     selection_effects::{MAX_TYPED, SelectionBinding, SettleSelection, identity_text},
     session_approval::Subject,

@@ -1,207 +1,159 @@
 name: Release build
 
-# The release builds and their install tests, shared by two callers. ci.yml calls
-# this for a pull request that touches a release input, so Required waits for it.
-# release.yml calls it for a tag or a manual run, then publishes what it built.
-# The github context here is the caller's: every `pull_request` test below is
-# true under ci.yml and false under release.yml. Request no permission beyond
-# `contents: read`, because ci.yml grants nothing more and would fail to start.
+# CI and release.yml test the caller's commit. Only release.yml can sign or publish.
 on:
   workflow_call:
-    inputs:
-      check_official_size:
-        description: Measure both build modes for release branches and workspace version changes
-        type: boolean
-        default: false
-      check_apple_sdk:
-        description: Build and verify every static SDK slice for changed native dependencies and packaging inputs
-        type: boolean
-        default: false
-      tag:
-        description: "Release tag (e.g. v0.1.1); defaults to git ref name"
-        required: false
-        type: string
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # Python tests must not leave __pycache__ folders in the checkout.
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # A Mac release candidate links the runtime twice, once per telemetry setting.
-    timeout-minutes: ${{ matrix.target == 'aarch64-apple-darwin' && github.event_name == 'pull_request' && inputs.check_official_size && 40 || 20 }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            musl: false
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-            musl: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            musl: true
           - target: aarch64-apple-darwin
-            os: macos-latest # cost-lint: native-surface
-            musl: false
-
+            os: macos-latest
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - &checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
           persist-credentials: false
+          # The merge commit's first parent gives the version before this pull request.
+          fetch-depth: 2
 
       - name: Resolve source version
         id: tag
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
         shell: bash
         run: |
-          manifest_tag="$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
-          TAG="${REQUESTED_TAG:-$REF_NAME}"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then TAG="$manifest_tag"; fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$TAG" != "$manifest_tag" ]]; then
-            echo "Release tag must match the workspace version" >&2
+          version() {
+            git show "$1:Cargo.toml" | python3 -c 'import sys, tomllib; print("v" + tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])'
+          }
+          tag=$(version HEAD)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable workspace version." >&2
             exit 1
           fi
-          echo "value=$TAG" >> "$GITHUB_OUTPUT"
-          # Both builds must match SOURCE_COMMIT, including PRs and manually selected tags.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+            echo "Release tag must match $tag." >&2
+            exit 1
+          fi
+          echo "value=$tag" >> "$GITHUB_OUTPUT"
           commit=$(git rev-parse HEAD)
           echo "VAPOR_BUILD_COMMIT=$commit" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(version HEAD^1)
+            if [[ "$tag" != "$base" || "$GITHUB_HEAD_REF" == release/* ]]; then
+              echo "measure_official=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
-      - name: Install musl toolchain
-        if: matrix.musl
+      - name: Install the static build tools
+        if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
-
+          sudo apt-get install -y musl-tools strace
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
-      # Keep shared-key, runner OS, and toolchain aligned with .github/workflows/release-cache.yml.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-${{ matrix.os }}-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build vapor and vapord
-        id: runtime
-        shell: bash
-        # Only tag builds of vaportown/vapor are official: they alone send telemetry.
-        # Pull request (ci.yml), branch, and fork builds compile with it off. The flag
-        # is not a secret; a source build that sets it sends like a release (see README).
-        env:
-          VAPOR_OFFICIAL_BUILD: ${{ (github.event_name != 'pull_request' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}
+      # F2 needs it. Vapor carries it inside, and the archive's test compares the bytes.
+      - name: Build the program that listens
+        if: endsWith(matrix.target, '-apple-darwin')
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
-          # Keep the measurement label tied to the actual compiler setting.
+          sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
+          echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
+
+      # Installed versions require a separate vapor-plugin-host file during upgrades.
+      - name: Build the release programs
+        env:
+          VAPOR_OFFICIAL_BUILD: ${{ github.event_name == 'push' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+        run: |
+          cargo build --release --locked --target "$TARGET" --bin vapor-runtime --bin vapor-plugin-host
           mode=standard
           if [[ "$VAPOR_OFFICIAL_BUILD" == 1 ]]; then mode=official; fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "VAPOR_SIZE_MODE=$mode" >> "$GITHUB_ENV"
 
       - name: Package release archive
-        id: archive
         env:
           TAG: ${{ steps.tag.outputs.value }}
-          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
-          ARCHIVE="vapor-${TAG}-${TARGET}.tar.gz"
-          STAGE="dist/vapor-${TAG}-${TARGET}"
+          prefix="vapor-$TAG-$TARGET"
+          stage="dist/$prefix"
           mkdir -p dist
-          sh scripts/stage-runtime.sh "target/${TARGET}/release" "$STAGE"
-          bash scripts/stage-trail.sh "$STAGE" "$TARGET"
-          # The workflow and PR checkout can differ. Use the one helper the checkout
-          # staged against its own target digest. Never pass a wildcard to tar.
-          helpers=("$STAGE"/vapor-trail-*)
+          sh scripts/stage-runtime.sh "target/$TARGET/release" "$stage"
+          sh scripts/stage-trail.sh "$stage" "$TARGET"
+          helpers=("$stage"/vapor-trail-*)
           helper=${helpers[0]##*/}
           if [[ ${#helpers[@]} -ne 1 || ! "$helper" =~ ^vapor-trail-[0-9]+[.][0-9]+[.][0-9]+$ ||
                 ! -f "${helpers[0]}" || -L "${helpers[0]}" || ! -x "${helpers[0]}" ]]; then
-            echo "Expected one versioned Vapor Trail executable in $STAGE" >&2
+            echo "Expected one versioned Vapor Trail executable in $stage." >&2
             exit 1
           fi
-          cp LICENSE README.md "$STAGE/"
-          git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
-          # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
-          prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/$helper" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
-          rm -rf "$STAGE"
+          cp LICENSE README.md "$stage/"
+          git rev-parse HEAD > "$stage/SOURCE_COMMIT"
+          # Listing vapor first makes vapord its hard link on both BSD and GNU tar.
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/$prefix.tar.gz" \
+            "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" \
+            "$prefix/$helper" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
 
-      - name: Smoke-test the packaged native binaries
-        env:
-          TARGET: ${{ matrix.target }}
-          VAPOR_SIZE_MODE: ${{ steps.runtime.outputs.mode }}
+      - name: Time the screen and check SQLite allocation on static Linux
+        if: endsWith(matrix.target, '-musl')
+        run: bash scripts/check-static-perf.sh "$TARGET"
+
+      - name: Measure approvals, event writes, and terminal parsing
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
-          if [[ "$TARGET" == "aarch64-apple-darwin" || "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
-            # apple-consumer (macos-15) and linux-consumer (ubuntu-26.04) run the full
-            # archive E2E suite on the uploaded tarball; verify layout, ABI, size budgets,
-            # provenance, versions, and isolated daemon health once here.
-            python3 scripts/test-release-archive.py --package-only "$TARGET"
-          else
-            python3 scripts/test-release-archive.py "$TARGET"
-          fi
+          perf=(cargo test --locked --release --target "$TARGET" -p vapor-sim --test perf_budgets)
+          "${perf[@]}" --no-run
+          # Flush build output before measuring durable writes.
+          sync
+          "${perf[@]}" -- --nocapture | python3 -IB scripts/check-metrics.py \
+            approval_menu_ms_p95 approval_fast_allow_ms_p95 \
+            event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
 
-      - name: Qualify installed History import on a private local endpoint
-        if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
+      # Also after a slow measurement, so one run shows both. Nothing is kept or published then.
+      - name: Smoke-test the packaged native binaries
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
-          archive="vapor-${{ steps.tag.outputs.value }}-x86_64-unknown-linux-gnu"
-          stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
-          tar -xzf "dist/$archive.tar.gz" -C "$stage"
-          sudo unshare --net -- sh -ec '
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 scripts/test-prompt-history-package.py "$1" "$2"
-          ' sh "$stage/$archive" "$(stat -Lc %i /proc/self/ns/net)"
+          case "$TARGET" in
+            *-musl) python3 scripts/test-release-archive.py "$TARGET" ;;
+            *) python3 scripts/test-release-archive.py --package-only "$TARGET" ;;
+          esac
 
-      - name: Exercise reviewed Field delivery and session approval through the packaged personal CLI
-        if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
-        run: |
-          sudo unshare --net -- sh -ec '
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 scripts/test-selection-disclosure.py --person-cli "$2" "$1"
-          ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz "$(stat -Lc %i /proc/self/ns/net)"
-
-      # Tag builds compile with VAPOR_OFFICIAL_BUILD=1 above. Measure that
-      # setting before tagging a candidate and keep the PR archives unchanged.
-      - name: Measure native sizes in official release mode
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.check_official_size && steps.archive.outcome == 'success' }}
+      # Measure the tag build without replacing the pull request's archive.
+      - name: Check official build sizes before a release
+        if: steps.tag.outputs.measure_official == 'true'
         env:
-          TARGET: ${{ matrix.target }}
           TAG: ${{ steps.tag.outputs.value }}
           VAPOR_OFFICIAL_BUILD: "1"
           VAPOR_SIZE_MODE: official
-        shell: bash
         run: |
           cargo build --release --locked --target "$TARGET" --bin vapor-runtime --bin vapor-plugin-host
-          archive="vapor-${TAG}-${TARGET}"
           stage="$RUNNER_TEMP/official-size"
           sh scripts/stage-runtime.sh "target/$TARGET/release" "$stage"
-          tar -xzf "dist/$archive.tar.gz" -C "$RUNNER_TEMP"
-          mv "$RUNNER_TEMP/$archive"/vapor-trail-* "$stage/"
-          python3 scripts/runtime-sizes.py --archive "$TARGET" "$stage"
+          cp "dist/vapor-$TAG-$TARGET"/vapor-trail-* "$stage/"
+          python3 scripts/runtime-sizes.py "$TARGET" "$stage"
 
-      # The static builds' SQLite allocator and speed (scripts/check-static-perf.sh). Pull
-      # requests and pushes to main run it in static-builds.yml; here it gates the release.
-      - name: Check the static build's SQLite allocator and speed
-        if: matrix.musl && github.event_name != 'pull_request'
-        shell: bash
-        run: |
-          command -v strace >/dev/null || { sudo apt-get update && sudo apt-get install -y strace; }
-          bash scripts/check-static-perf.sh "${{ matrix.target }}"
-
-      # Reuse this tested binary on an isolated ARM host. A guest otherwise
-      # has to rebuild the same commit solely to run additional package checks.
       - name: Keep the Linux ARM64 pull request archive
         if: github.event_name == 'pull_request' && github.repository == 'vaportown/vapor' && github.event.pull_request.head.repo.full_name == github.repository && matrix.target == 'aarch64-unknown-linux-musl'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -211,105 +163,45 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload release archive artifact
-        if: github.event_name != 'pull_request' || startsWith(matrix.target, 'x86_64-unknown-linux-') || matrix.target == 'aarch64-apple-darwin'
+      - name: Keep the archives for installation tests and releases
+        if: github.event_name != 'pull_request' || matrix.target != 'aarch64-unknown-linux-musl'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/vapor-${{ steps.tag.outputs.value }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
-  apple-consumer:
-    name: Run the Apple archive on macOS 15
+  consumer:
+    name: Run the archive on ${{ matrix.os }}
     needs: build
-    runs-on: macos-15 # cost-lint: native-surface
-    timeout-minutes: 5
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-26.04
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: release-aarch64-apple-darwin
-          path: dist
-      - run: python3 scripts/test-release-archive.py aarch64-apple-darwin
-
-  linux-consumer:
-    name: Run the GNU archive on Ubuntu 26.04
-    needs: build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-x86_64-unknown-linux-gnu
+          name: release-${{ matrix.target }}
           path: dist
-      - run: python3 scripts/test-release-archive.py x86_64-unknown-linux-gnu
+      - run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
 
-  linux-static-consumer:
-    name: Install on Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, Ubuntu 24.04 (static) and Ubuntu 24.04 with SQLite (glibc)
+  install:
+    name: Install on Ubuntu, Debian, AlmaLinux, and Alpine
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha || (inputs.tag && format('refs/tags/{0}', inputs.tag)) || github.ref }}
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-x86_64-unknown-linux-gnu
+          pattern: release-x86_64-unknown-linux-*
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-x86_64-unknown-linux-musl
-          path: dist
-      - name: Install with scripts/install.sh in each container and run the programs
-        run: sh scripts/test-install-containers.sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz dist/vapor-*-x86_64-unknown-linux-musl.tar.gz
-
-  apple-framework:
-    if: github.event_name != 'pull_request' || inputs.check_apple_sdk
-    name: Build Apple app-core XCFramework
-    runs-on: macos-latest # cost-lint: native-surface
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha || inputs.tag || github.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      # Keep shared-key, runner OS, and toolchain aligned with .github/workflows/release-cache.yml.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: apple-framework-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Restore cached uniffi-bindgen 0.33.0
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ~/.cache/vapor-uniffi-0.33.0
-          key: ${{ runner.os }}-uniffi-bindgen-0.33.0
-      - name: Ensure uniffi-bindgen 0.33.0 and package XCFramework
-        run: |
-          set -euo pipefail
-          bindgen="$HOME/.cache/vapor-uniffi-0.33.0/bin/uniffi-bindgen"
-          if [[ ! -x "$bindgen" ]]; then
-            cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$HOME/.cache/vapor-uniffi-0.33.0" uniffi
-          fi
-          VAPOR_UNIFFI_BINDGEN="$bindgen" bash scripts/package-app-core-xcframework.sh dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: apple-framework
-          path: |
-            dist/VaporAppCore.xcframework.zip
-            dist/vapor_app_core.swift
-            dist/VaporSurfaceTokens.swift
-            dist/VaporAppCore-NOTICES.txt
-          if-no-files-found: error
+          merge-multiple: true
+      - run: sh scripts/test-install-containers.sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz dist/vapor-*-x86_64-unknown-linux-musl.tar.gz

@@ -31,7 +31,6 @@ fn profile(name: &str) -> AccountRecord {
     }
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn an_observation_from_a_different_directory_cannot_refresh_the_enrollment() {
     let row = profile("office");
@@ -161,7 +160,6 @@ fn a_foreign_provider_with_same_path_cannot_consume_a_verified_alias() {
     );
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn a_conflicting_directory_added_in_the_same_import_cannot_claim_a_codex_login() {
     for work_first in [false, true] {
@@ -190,6 +188,43 @@ fn a_conflicting_directory_added_in_the_same_import_cannot_claim_a_codex_login()
                 .any(|row| row.reason.as_deref() == Some("conflict"))
         );
     }
+}
+
+#[test]
+fn a_duplicate_profile_cannot_bypass_a_codex_account_hold() {
+    let mut ledger = PoolLedger::new();
+    let other = profile("other");
+    let held = AccountRecord {
+        readiness: AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account has been deactivated.".into(),
+        },
+        ..local()
+    };
+    ledger.upsert_account(other.clone());
+    ledger.upsert_account(held.clone());
+    let compare = |ledger: &mut PoolLedger, key: &str| {
+        let mut inventory = LocalAccountInventory::default();
+        inventory.add_native(other.clone(), Some("a".repeat(64)), true);
+        inventory.add_native(local(), Some(key.repeat(64)), false);
+        inventory.apply(ledger, 0);
+    };
+    compare(&mut ledger, "a");
+    assert_eq!(ledger.get_account(&held.id), Some(&held));
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &ledger.get_account(&other.id).unwrap().readiness
+    ));
+
+    // Identity alone cannot clear the hold. A successful request can
+    // put the login back through the normal seat check.
+    compare(&mut ledger, "b");
+    assert_eq!(ledger.get_account(&held.id), Some(&held));
+    assert_eq!(ledger.get_account(&other.id), Some(&other));
+    ledger
+        .observe_account_readiness(&held.id, vapor_providers::onboarding::checking_codex_seat())
+        .unwrap();
+    compare(&mut ledger, "b");
+    assert_eq!(ledger.get_account(&held.id), Some(&local()));
 }
 
 #[test]
@@ -333,9 +368,9 @@ fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
             &bin,
             r#"#!/bin/sh
 [ "$*" = "auth status --json" ] || exit 19
-[ "$CLAUDE_CODE_OAUTH_TOKEN" = "fixture-only" ] || exit 20
+[ -z "${CLAUDE_CODE_OAUTH_TOKEN+set}" ] || exit 20
 mode=
-IFS= read -r mode < "$CLAUDE_CONFIG_DIR/mode" || :
+IFS= read -r mode < "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/mode" || :
 case "$mode" in
   out) echo '{"loggedIn":false}'; exit 1;;
   in) echo '{"loggedIn":true,"authMethod":"oauth_token"}'; exit 0;;
@@ -805,7 +840,6 @@ done
     assert_eq!(ledger.get_account(&row.id).unwrap().readiness, unavailable);
 }
 
-// spec[verify harness.identity.not-fungible]
 #[cfg(unix)]
 #[test]
 fn early_recovery_clears_when_enrolled_codex_peer_lives_outside_profile_dir() {
@@ -1149,7 +1183,6 @@ done
     ));
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn recheck_retries_restricted_peers_and_ignores_unavailable_unblocked_peers() {
     use vapor_providers::onboarding::{Reconcile, defer_early_recovery};
@@ -1353,7 +1386,6 @@ fn recheck_retries_restricted_peers_and_ignores_unavailable_unblocked_peers() {
     );
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn conflicting_codex_directory_cannot_supply_identity_for_a_held_login() {
     use vapor_providers::onboarding::{Reconcile, defer_early_recovery};
@@ -1437,7 +1469,6 @@ fn agy_local_import_matches_legacy_antigravity_local_without_duplicating() {
     assert!(result.response.imported.is_empty());
 }
 
-// spec[verify harness.identity.not-fungible]
 #[test]
 fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
@@ -1469,7 +1500,6 @@ fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     assert_eq!(ledger.get_account(&account.id), Some(&account));
 }
 
-// spec[verify harness.slot.exclusive-switching]
 #[test]
 fn adding_a_parked_slot_preserves_the_single_local_legacy_owner() {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};

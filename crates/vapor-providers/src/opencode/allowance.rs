@@ -15,6 +15,10 @@ const SCALE: u64 = 1_000_000_000;
 pub struct Usd(u64);
 
 impl Usd {
+    /// One fuel costs one cent. Never round a fractional charge down.
+    pub fn microfuel(self) -> u64 {
+        self.0.div_ceil(10)
+    }
     pub const ZERO: Self = Self(0);
     pub const MAX: Self = Self(u64::MAX);
 
@@ -102,6 +106,59 @@ impl Usd {
     }
     pub fn per_million(self) -> String {
         format!("{}.{:03}", self.0 / 1000, self.0 % 1000)
+    }
+
+    /// Compact USD-per-million display such as `$0.12`, `$0.075`, or `$15`.
+    pub fn per_million_compact(self) -> String {
+        let mut s = self.per_million();
+        while s.ends_with('0') && s.contains('.') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+        format!("${s}")
+    }
+
+    /// Parse a positive USD-per-million ceiling (such as `"15"` or `"0.50"`)
+    /// into a per-token rate.
+    pub fn per_million_limit(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let raw = raw.strip_prefix('$').unwrap_or(raw).trim();
+        let (whole, frac) = match raw.split_once('.') {
+            Some((_, "")) => return None,
+            Some((w, f)) => (w, f),
+            None => (raw, ""),
+        };
+        if whole.is_empty()
+            || whole.len() > 6
+            || frac.len() > 3
+            || !whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let whole_val: u64 = whole.parse().ok()?;
+        let mut frac_val: u64 = 0;
+        for (i, b) in frac.bytes().enumerate() {
+            let weight = match i {
+                0 => 100,
+                1 => 10,
+                2 => 1,
+                _ => return None,
+            };
+            frac_val += u64::from(b - b'0') * weight;
+        }
+        let nanos_per_token = whole_val.checked_mul(1_000)?.checked_add(frac_val)?;
+        (nanos_per_token > 0).then_some(Self(nanos_per_token))
+    }
+
+    /// Blended coding cost (`4 * input + output`) for comparing endpoints
+    /// without floating point.
+    pub fn weighted_cost(input: Self, output: Self) -> u128 {
+        u128::from(input.0) * 4 + u128::from(output.0)
     }
 
     pub fn compact(self) -> String {
@@ -233,7 +290,6 @@ impl Ledger {
         })
     }
 
-    // spec[impl routing.filter.extra-billing]
     pub fn reserve(
         &mut self,
         connection: &str,

@@ -1,71 +1,37 @@
 name: Release
 
+# Manual runs go through CI, which calls the same build with read-only permissions.
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.1.1); defaults to git ref name"
-        required: false
-        type: string
+    tags: ["v*"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-  # Python tests must not leave __pycache__ folders in the checkout.
-  PYTHONDONTWRITEBYTECODE: "1"
-
 jobs:
-  # The builds live in release-build.yml, which ci.yml also calls for pull requests.
   build:
-    name: Build
+    if: github.event_name == 'push' && github.repository == 'vaportown/vapor' && github.event.deleted == false
     uses: ./.github/workflows/release-build.yml
-    with:
-      tag: ${{ inputs.tag }}
 
-  # vapor-release.json lists each archive's target, URL, size, and SHA-256, signed with
-  # Ed25519 so `vapor update` installs only what this workflow built. Writing it runs
-  # repository code and sees no key; signing runs in its own job, in the `release`
-  # environment, with no checkout and nothing but inline commands. Without the key the
-  # release ships no manifest and installed copies do not update themselves to it.
+  # The build verifies that the pushed tag matches the workspace version.
+  # Only the manifest job runs repository code after the build. The signing job
+  # receives the manifest and its digest without checking out the repository.
   manifest:
     name: Write the release manifest
-    # The build call succeeds only when every build and install test in it passed.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     outputs:
       keys: ${{ steps.keys.outputs.value }}
       digest: ${{ steps.write.outputs.digest }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
-
-      - name: Resolve release tag
-        id: tag
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          TAG="${REQUESTED_TAG:-$REF_NAME}"
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a stable version tag such as v0.1.1" >&2
-            exit 1
-          fi
-          echo "value=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download the release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -77,7 +43,7 @@ jobs:
       - name: Write vapor-release.json
         id: write
         env:
-          TAG: ${{ steps.tag.outputs.value }}
+          TAG: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
@@ -87,7 +53,6 @@ jobs:
           # The signing job signs only a file with this digest.
           echo "digest=$(sha256sum unsigned/vapor-release.unsigned.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      # The public keys this release's programs trust, for the signing job to compare.
       - name: Read the release key ring
         id: keys
         shell: bash
@@ -175,8 +140,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    # The call succeeds only when every build and install test in it passed.
-    needs: [build, sign]
+    needs: sign
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -185,50 +149,41 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Resolve release tag
-        id: tag
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          TAG="${REQUESTED_TAG:-$REF_NAME}"
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a stable version tag such as v0.1.1" >&2
-            exit 1
-          fi
-          echo "value=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Download all release archives
+      - name: Download the archives and any signed manifest
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
       - name: Compute SHA256SUMS
-        shell: bash
-        run: |
-          cd dist
-          sha256sum -- *.tar.gz *.xcframework.zip *.swift VaporAppCore-NOTICES.txt > SHA256SUMS
-          cat SHA256SUMS
+        working-directory: dist
+        run: sha256sum -- *.tar.gz > SHA256SUMS
 
       - name: Attest build provenance for the archives
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.xcframework.zip
+          subject-path: dist/*.tar.gz
 
+      # Releases here are immutable: a published one takes no more files. So this one stays a
+      # draft until it has them all.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ steps.tag.outputs.value }}
+          tag_name: ${{ github.ref_name }}
           generate_release_notes: true
+          draft: true
+          prerelease: true
           files: |
             dist/*.tar.gz
-            dist/*.xcframework.zip
-            dist/*.swift
-            dist/VaporAppCore-NOTICES.txt
             dist/SHA256SUMS
             dist/vapor-release.json
             dist/vapor-release.json.sig
+
+      # A pushed tag must not reach everybody. Installed copies update themselves to the highest
+      # release that is neither a draft nor a prerelease. After trying this one, a person runs
+      # `gh release edit <tag> --prerelease=false --latest`.
+      - name: Publish it as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease

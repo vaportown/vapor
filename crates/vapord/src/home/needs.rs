@@ -1,0 +1,589 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What needs the person, and their answers.
+//!
+//! Every item is an open notification record, so the queue, its order, and what the person put
+//! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
+//! request and the two answers that Vapor can press.
+
+mod held;
+pub(crate) mod lost;
+mod menus;
+mod steps;
+
+pub(crate) use held::Place;
+pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
+
+use super::{No, Reply, actions, sessions, touch};
+use crate::notifications_v2::{self as records, now};
+use crate::state::DaemonState;
+use menus::{Delivery, Shown};
+use serde_json::json;
+use vapor_core::approval::needs_care;
+use vapor_events::Timestamp;
+use vapor_notify::machine::MAX_SNOOZE_MS;
+use vapor_notify::{
+    AnswerPath, Content, How, Need as Asks, Reason, Refs, Refusal as Refused, Request, Resolution,
+    pause_key, record,
+};
+use vapor_proto::TaskRecord;
+use vapor_proto::home::{self as wire, Answer, Given, HomeReply, Need, NeedKind, Refusal};
+use vapor_proto::missions::mission_of;
+use vapor_store::VaporStore;
+use vapor_store::notifications::{NotificationRow, Step};
+
+/// The answer that opens a text field. The screen knows this name too.
+const OTHER: &str = "other";
+const ALLOW: &str = "allow_once";
+const REJECT: &str = "reject_once";
+
+const CHANGED: &str = "It changed. Open the session.";
+const CLOSED: &str = "The session is closed.";
+const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
+
+/// The live menus, why Vapor left requests to the person, and the last list this daemon could
+/// show. The list is only for display. None of them survives a daemon restart.
+#[derive(Default)]
+pub(crate) struct Menus {
+    live: menus::Menus,
+    pub(crate) held: held::Held,
+    last: vapor_store::locks::Mutex<Vec<Need>>,
+}
+
+impl std::fmt::Debug for Menus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A question or command may contain private text.
+        f.write_str("Menus")
+    }
+}
+
+impl Menus {
+    pub(crate) fn forget(&self, session: &str) {
+        self.live.forget(session);
+        self.held.forget(session);
+    }
+}
+
+impl std::ops::Deref for Menus {
+    type Target = menus::Menus;
+
+    fn deref(&self) -> &Self::Target {
+        &self.live
+    }
+}
+
+/// In the order to answer them: what stops an agent, then what waited longest. What the person
+/// put off comes last, in the order they put it off.
+pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
+    crate::settings::report(state);
+    // Order reads across feeds. An older read must not replace a newer one.
+    // Sending an empty list on failure would close every open question.
+    let mut last = state
+        .notifications()
+        .menus
+        .last
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(db) = state.vapor_store() else {
+        return last.clone();
+    };
+    let Ok(mut rows) = db.needs_you() else {
+        return last.clone();
+    };
+    // One item speaks for all of them when no login has room for hours.
+    if rows.iter().any(|row| waits(&row.content)) && super::usage::all_empty(state) {
+        rows.retain(|row| !waits(&row.content));
+    }
+    let priority = |row: &NotificationRow| {
+        (
+            row.life.snoozed_until,
+            !stops_an_agent(&row.content),
+            row.life.opened,
+        )
+    };
+    // Keep ties in the same order across reads, even when the clock stands still.
+    rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
+    // Only login items need the local display names. Read them once for the queue.
+    let logins = std::cell::LazyCell::new(|| {
+        state
+            .logins_now(DaemonState::now_secs())
+            .unwrap_or_default()
+    });
+    let name = |id: &str| {
+        logins.iter().find(|row| row.id.0 == id).map_or_else(
+            || id.split_once(':').map_or(id, |(_, name)| name).to_owned(),
+            |row| super::usage::items::name(row, &logins),
+        )
+    };
+    let needs: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let login = row.content.refs.harness.as_deref().map(name);
+            need(state, &db, &row, login)
+        })
+        .collect();
+    if *last != needs {
+        last.clone_from(&needs);
+    }
+    needs
+}
+
+/// An error stops one too. Work to look at can wait.
+fn stops_an_agent(content: &Content) -> bool {
+    (content.refs.session.is_some() || content.refs.mission.is_some())
+        && !matches!(content.need, Asks::Review | Asks::Pending)
+}
+
+/// A pane may close before its client ends. Rex can still bring it back.
+fn session_ended(refs: &Refs, task: Option<&TaskRecord>) -> bool {
+    refs.session.is_some() && task.is_none_or(|task| actions::ended(task).is_some())
+}
+
+fn closed(state: &DaemonState, refs: &Refs) -> bool {
+    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
+    refs.mission.is_none() && session_ended(refs, task.as_ref())
+}
+
+/// Mission questions and questions with a deadline can outlive their session.
+fn need(
+    state: &DaemonState,
+    db: &VaporStore,
+    row: &NotificationRow,
+    login: Option<String>,
+) -> Option<Need> {
+    let content = &row.content;
+    let refs = &content.refs;
+    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
+    let ended = session_ended(refs, task.as_ref());
+    if ended && refs.mission.is_none() && !row.has_question_deadline() {
+        return None;
+    }
+    let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
+    let mission = refs.mission.clone().or(member);
+    let mut need = Need {
+        id: row.id.clone(),
+        kind: kind(content.need),
+        from: from(state, db, login, task.as_ref(), mission.as_deref()),
+        client: task.as_ref().map(sessions::client),
+        session: refs.session.clone(),
+        mission,
+        text: text(content),
+        detail: None,
+        held: None,
+        care: false,
+        unchecked: unchecked(content),
+        failed: content.need == Asks::Error,
+        reply: reply(content),
+        since: row.life.opened.millis() / 1000,
+        until: content
+            .request
+            .as_ref()
+            .and_then(|request| request.expires)
+            .filter(|_| row.has_question_deadline())
+            .map(|at| at.millis() / 1000),
+        seen: row.life.updated.millis().to_string(),
+    };
+    if ended && row.has_question_deadline() {
+        need.text.insert_str(0, "The session ended. ");
+    }
+    steps::offer(state, row, task.as_ref(), &mut need);
+    if row.key == "rex/ended-sessions" {
+        describe_interruptions(state, &mut need.text);
+    }
+    if let Some(session) = prompt(row) {
+        let menus = &state.notifications().menus;
+        match menus.shown(session, task.as_ref().and_then(|task| task.pid)) {
+            Shown::Menu { menu, seen } => {
+                let answers = [ALLOW, REJECT].into_iter().filter_map(known).collect();
+                need.reply = wire::Reply::One { answers };
+                let place = held::Place {
+                    folder: task.as_ref().map_or("", |task| task.cwd.as_str()),
+                    home: &state.effective_home_dir(),
+                };
+                let review = menus.held.why(session, &menu.text, place);
+                // A named risk says more than any other words.
+                let why = [review, menu.held].into_iter().flatten();
+                let why = why.max_by_key(|why| needs_care(why));
+                need.care = menu.care || why.as_deref().is_some_and(needs_care);
+                need.held = why.as_deref().and_then(held::brief);
+                (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
+            }
+            Shown::Pressed => return None,
+            Shown::Nothing => {}
+        }
+    }
+    Some(need)
+}
+
+/// Use the sessions in the offer. Until the daemon has reconnected to Rex
+/// after a restart, the marks on disk are all it knows about that offer.
+fn describe_interruptions(state: &DaemonState, text: &mut String) {
+    let guard = state.ended_with_rex().try_lock().ok();
+    let named = guard.as_deref().and_then(Option::as_ref);
+    let started = crate::rex_link::started(state);
+    let count = state.count_tasks(|task| {
+        if !crate::tasks::cut_off(task) || !lost::marked(task) {
+            return false;
+        }
+        if let Some(ids) = named {
+            return ids.contains(&task.id);
+        }
+        task.host_id.as_ref() == Some(state.host_id())
+            && mission_of(task).is_none()
+            && actions::lost_pane(task).is_some()
+            && actions::conversation(task).is_some()
+            && started.is_none_or(|at| {
+                task.session_id
+                    .as_ref()
+                    .and_then(|id| id.began())
+                    .is_some_and(|began| began <= at)
+            })
+    });
+    if count > 0 {
+        *text = text.trim_end_matches('.').to_owned();
+        if !text.starts_with("1 ") {
+            text.push_str(&format!(", {count} of them"));
+        }
+        text.push_str(" in the middle of work.");
+    }
+}
+
+/// The session whose client asks for permission in its own pane.
+fn prompt(row: &NotificationRow) -> Option<&str> {
+    let session = row.content.refs.session.as_deref()?;
+    (row.key == pause_key(session, Asks::Permission)).then_some(session)
+}
+
+fn kind(need: Asks) -> NeedKind {
+    match need {
+        Asks::Question => NeedKind::Question,
+        Asks::Permission => NeedKind::Permission,
+        Asks::Auth => NeedKind::SignIn,
+        Asks::Limit => NeedKind::Usage,
+        _ => NeedKind::Review,
+    }
+}
+
+fn from(
+    state: &DaemonState,
+    db: &VaporStore,
+    login: Option<String>,
+    task: Option<&TaskRecord>,
+    mission: Option<&str>,
+) -> String {
+    let mission = || Some(db.mission_record(mission?).ok()??.title);
+    task.map(|task| sessions::title(state, task))
+        .or_else(mission)
+        .or(login)
+        .unwrap_or_else(|| "Vapor".into())
+}
+
+/// All of a record's words. The screen shows a [`Need::detail`] with less weight, so only what a
+/// client says about its own prompt goes there, and nothing that an agent wrote.
+fn text(content: &Content) -> String {
+    // The title of a prompt that Vapor saw only says what kind it is.
+    let seen = content.origin.how == How::Detected && content.body.is_some();
+    let title = (!seen).then_some(&content.title);
+    let words = title
+        .into_iter()
+        .chain(&content.body)
+        .chain(&content.detail);
+    words.map(String::as_str).collect::<Vec<_>>().join("\n")
+}
+
+fn say(id: &str, label: &str) -> Answer {
+    Answer {
+        id: id.into(),
+        label: label.into(),
+        covers: None,
+        opens: false,
+    }
+}
+
+/// An answer that Vapor knows, called what it does.
+fn known(id: &str) -> Option<Answer> {
+    let label = match id {
+        ALLOW => "Allow once",
+        "allow_always" => "Always allow",
+        REJECT => "Reject",
+        "reject_always" => "Always reject",
+        "approve" => "Approve",
+        "decline" => "Decline",
+        _ => return None,
+    };
+    Some(say(id, label))
+}
+
+/// Whether a session stopped at a limit, and goes on by itself when a login has room. One that
+/// asks what to do about a limit waits for the answer.
+fn waits(content: &Content) -> bool {
+    let kept = |words: &String| words.ends_with(vapor_proto::KEPT_BY_TEXT);
+    content.need == Asks::Limit
+        && content.origin.how == How::Detected
+        && content.refs.session.is_some()
+        && !content.body.as_ref().is_some_and(kept)
+}
+
+/// Whether Vapor itself asks.
+fn ours(content: &Content) -> bool {
+    content.origin.signal == "daemon"
+}
+
+/// Whether somebody wrote a request for leave themself. Vapor checks only what a client shows
+/// in its own pane.
+fn unchecked(content: &Content) -> bool {
+    let mut actions = content.request.iter().flat_map(|request| &request.actions);
+    let leave = content.need == Asks::Permission || actions.any(|a| known(&a.id).is_some());
+    leave && content.origin.how == How::Declared && !ours(content)
+}
+
+/// How a record can be answered. An option's ID is its place in the list.
+fn reply(content: &Content) -> wire::Reply {
+    let request = content.request.as_ref();
+    let Some(request) = request.filter(|r| r.answer_path == AnswerPath::Mailbox) else {
+        return wire::Reply::Pane;
+    };
+    // An asker can keep an answer for other places, and the record refuses it from here.
+    let here = |s: &[String]| s.is_empty() || s.iter().any(|s| s == vapor_notify::TERMINAL);
+    let actions = request.actions.iter().filter(|a| here(&a.surfaces));
+    let offers = |id: &str| actions.clone().any(|action| action.id == id);
+    // Only Vapor's own requests may have other words for an answer that it knows.
+    let ours = ours(content);
+    let mut answers: Vec<_> = actions
+        .clone()
+        .filter_map(|action| match known(&action.id) {
+            Some(_) if ours => Some(say(&action.id, &action.label)),
+            known => known,
+        })
+        .collect();
+    // The asker's own words stand alone. Beside one of ours, they could say the opposite.
+    let several = answers.is_empty() && offers("choose_many");
+    if answers.is_empty() && (several || offers("choose")) {
+        let options = request.answer.iter().flat_map(|answer| &answer.options);
+        let options = options.enumerate();
+        answers.extend(options.map(|(n, option)| say(&n.to_string(), option)));
+    }
+    if offers("reply") {
+        if answers.is_empty() {
+            return wire::Reply::Text;
+        }
+        answers.push(say(OTHER, "Other…"));
+    } else if offers("dismiss") {
+        // With words of their own, the person can say no in them.
+        answers.push(say("dismiss", "Dismiss"));
+    }
+    if answers.is_empty() {
+        wire::Reply::Pane
+    } else if several {
+        wire::Reply::Several { answers }
+    } else {
+        wire::Reply::One { answers }
+    }
+}
+
+/// The reverse of [`reply`]. The record checks that it offers this.
+fn given(request: &Request, given: Given) -> vapor_notify::Given {
+    let options = request.answer.as_ref().map(|answer| &answer.options);
+    let option = |id: &str| options?.get(id.parse::<usize>().ok()?);
+    let (action, value, text) = match given {
+        Given::Text(text) => ("reply".into(), None, Some(text.trim().into())),
+        Given::Several(ids) => {
+            let picked: Vec<_> = ids.iter().map(|id| option(id)).collect();
+            ("choose_many".into(), Some(json!(picked)), None)
+        }
+        Given::One(id) => match option(&id) {
+            Some(option) => ("choose".into(), Some(json!(option)), None),
+            None => (id, None, None),
+        },
+    };
+    vapor_notify::Given {
+        action,
+        value,
+        text,
+    }
+}
+
+/// Refuses when `seen` no longer names what is waiting. The caller has checked that no session
+/// sent this.
+pub(crate) async fn answer(
+    state: &DaemonState,
+    need: String,
+    seen: String,
+    answer: Given,
+) -> Reply {
+    if let Given::Text(text) = &answer
+        && !(1..=record::MAX_TEXT).contains(&text.trim().chars().count())
+    {
+        return Err(No::new(
+            Refusal::Failed,
+            "Write an answer of up to 4,000 characters.",
+        ));
+    }
+    let row = find(state, need.clone()).await?;
+    if let Given::Text(text) = &answer
+        && let Some(say) = vapor_core::missions::unclear(&row.key, text)
+    {
+        return Err(No::new(Refusal::Failed, say));
+    }
+    let Some(session) = prompt(&row) else {
+        if let Some(opened) = steps::start(state, &row, &seen, &answer).await {
+            return opened;
+        }
+        lost::check(state, &row.key, &answer).await?;
+        let step = move |_: &VaporStore, row: &NotificationRow| {
+            let request = row.content.request.as_ref().ok_or_else(changed)?;
+            Ok(Step::Answer {
+                given: given(request, answer),
+                seen: Some(Timestamp::from_millis(seen.parse().map_err(|_| changed())?)),
+            })
+        };
+        return take(state, row, step).await;
+    };
+    let allow = match &answer {
+        Given::One(id) if id == ALLOW => true,
+        Given::One(id) if id == REJECT => false,
+        _ => return Err(No::new(Refusal::Changed, CHANGED)),
+    };
+    let notes = state.notifications();
+    let delivered = notes.menus.press(session, &seen, allow).await;
+    if delivered == Delivery::Pressed {
+        let state = state.clone();
+        crate::spawn_background(async move {
+            // The prompt comes back when the client asks for the same thing again.
+            tokio::time::sleep(menus::SETTLE).await;
+            touch(&state);
+        });
+        return Ok(HomeReply::Done);
+    }
+    // Someone may have answered in the pane.
+    find(state, need).await?;
+    Err(match delivered {
+        Delivery::Unknown => No::new(Refusal::Failed, UNSURE),
+        _ => No::new(Refusal::Changed, CHANGED),
+    })
+}
+
+/// Puts an item last. The time only says in which order, so it comes after every other one, also
+/// when the clock stands still or goes back.
+pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
+    let row = find(state, need).await?;
+    let step = |db: &VaporStore, _: &NotificationRow| {
+        let last = db.last_snooze().map_err(|_| failed())?;
+        let next = last.map_or(0, |last| last.millis() + 1);
+        let until = next.max(now().millis() + MAX_SNOOZE_MS / 2);
+        Ok(Step::Snooze(Timestamp::from_millis(until)))
+    };
+    take(state, row, step).await
+}
+
+/// The open record with this ID.
+async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> {
+    let store = state.clone();
+    let row = crate::blocking::run(move || store.vapor_store().ok()?.notification(&need).ok());
+    match row.await {
+        Ok(Some(Some(row))) => match &row.life.resolution {
+            Some(resolution) => Err(ended(state, resolution, &row.content)),
+            None if !row.has_question_deadline() && closed(state, &row.content.refs) => {
+                Err(No::new(Refusal::Gone, CLOSED))
+            }
+            None => Ok(row),
+        },
+        Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
+        _ => Err(failed()),
+    }
+}
+
+async fn take(
+    state: &DaemonState,
+    row: NotificationRow,
+    step: impl FnOnce(&VaporStore, &NotificationRow) -> Result<Step, No> + Send + 'static,
+) -> Reply {
+    let state = state.clone();
+    let done = crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|_| failed())?;
+        let step = step(&db, &row)?;
+        match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
+            Ok(Some(_)) => Ok(HomeReply::Done),
+            Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),
+            Err(Refused::Resolved(resolution)) => Err(ended(&state, &resolution, &row.content)),
+            Err(Refused::Stale | Refused::Invalid(_)) => Err(changed()),
+        }
+    });
+    done.await.unwrap_or_else(|_| Err(failed()))
+}
+
+fn changed() -> No {
+    No::new(Refusal::Changed, "It changed. Read it again.")
+}
+
+fn failed() -> No {
+    No::new(Refusal::Failed, "Vapor couldn't save that. Try again.")
+}
+
+/// Why an item has no answer to give any more.
+fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
+    let words = match resolution.reason {
+        Reason::Answered => "Already answered.",
+        Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
+        Reason::Cleared => "Already done.",
+        Reason::Expired => "The time to answer is over.",
+        Reason::Withdrawn if closed(state, &content.refs) => CLOSED,
+        Reason::Withdrawn => "It was taken back.",
+        Reason::Superseded => "The question was replaced.",
+    };
+    No::new(Refusal::Gone, words)
+}
+
+// [queue.first] [queue.changed]
+#[cfg(test)]
+#[tokio::test]
+async fn an_unreadable_queue_keeps_the_question_until_a_good_read_says_it_is_gone() {
+    let dir = crate::TempDir::new("queue-read");
+    let pool = Some(dir.join("pool.json"));
+    let state = DaemonState::new(Default::default(), pool, None).with_home_dir(dir.to_path_buf());
+    let mut question = crate::resets::item(None, "New page".into(), "What name?".into(), None);
+    question.need = Asks::Question;
+    question.request = Some(
+        serde_json::from_value(json!({
+            "answer": {"kind": "text"}, "answer_path": "mailbox",
+            "actions": [{"id": "reply", "label": "Reply"}]
+        }))
+        .unwrap(),
+    );
+    crate::claude_login::tell(&state, "page", question);
+    let shown = read(&state);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].reply, wire::Reply::Text);
+
+    let db = state.vapor_store().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    let interrupt = || {
+        raw.execute_batch("ALTER TABLE notifications RENAME TO unavailable")
+            .unwrap();
+        assert!(db.needs_you().is_err());
+    };
+    interrupt();
+    assert_eq!(read(&state.clone()), shown);
+    let restarted = state.restarted().with_home_dir(dir.to_path_buf());
+    assert!(read(&restarted).is_empty());
+    // The list is for display only. An answer must still reach the store.
+    let item = &shown[0];
+    let words = Given::Text("Pages".into());
+    assert_eq!(
+        answer(&state, item.id.clone(), item.seen.clone(), words).await,
+        Err(failed())
+    );
+
+    raw.execute_batch("ALTER TABLE unavailable RENAME TO notifications")
+        .unwrap();
+    assert_eq!(read(&state), shown);
+    crate::claude_login::settle(&state, "page");
+    assert!(read(&state).is_empty());
+    interrupt();
+    assert!(read(&state).is_empty());
+}
+
+#[cfg(test)]
+#[path = "needs_tests.rs"]
+mod tests;

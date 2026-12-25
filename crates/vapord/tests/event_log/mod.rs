@@ -140,10 +140,11 @@ async fn emit_v1(addr: SocketAddr, event: &PoolEvent) {
     assert_eq!(status, 204, "{reply}");
 }
 
-async fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
+async fn ws_connect(addr: SocketAddr, path: &str, token: &str) -> TcpStream {
     let mut ws = TcpStream::connect(addr).await.unwrap();
     let upgrade = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Authorization: Bearer {token}\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     ws.write_all(upgrade.as_bytes()).await.unwrap();
@@ -190,14 +191,13 @@ async fn ws_text(stream: &mut TcpStream) -> String {
 // marked legacy because it came through the released emit route. Changes it causes
 // carry its position and keep the mark. The two host-local reports are recorded and
 // never broadcast.
-// spec[verify event.compat.released-readers]
-// spec[verify event.log.single]
-// spec[verify event.trust.legacy]
 #[tokio::test]
 async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events() {
     let state = crate::refusing_state();
-    let (addr, server) = serve(state).await;
-    let mut v1 = ws_connect(addr, "/v1/events").await;
+    state.set_local_token("person".into());
+    let (addr, server) = serve(state.clone()).await;
+    let mut v1 = ws_connect(addr, "/v1/events", "person").await;
+    let mut other = ws_connect(addr, "/v1/events", "").await;
     let first: PoolEvent = serde_json::from_str(&ws_text(&mut v1).await).unwrap();
     assert!(matches!(first, PoolEvent::Snapshot(_)));
 
@@ -208,8 +208,13 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
         if name == "snapshot" {
             continue;
         }
-        emit_v1(addr, event).await;
-        expected_types.push(vapor_events::map::from_pool_event(event, None)[0].event_type);
+        // The daemon itself announces what changed in the list of sessions.
+        if let PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. } = event {
+            state.emit_event(event.clone());
+        } else {
+            emit_v1(addr, event).await;
+            expected_types.push(vapor_events::map::from_pool_event(event, None)[0].event_type);
+        }
         if event.is_host_local() {
             continue;
         }
@@ -225,6 +230,17 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
                 assert_eq!(frame, fixtures["pool_events"][name], "v1 event {name}");
                 break;
             }
+        }
+    }
+
+    // A program without a token learns that a session changed, and not what the person asked for.
+    let mut fewer = fixtures["pool_events"]["task_updated"].clone();
+    fewer["prompt"] = "".into();
+    loop {
+        let frame: serde_json::Value = serde_json::from_str(&ws_text(&mut other).await).unwrap();
+        if frame["type"] == "task_updated" {
+            assert_eq!(frame, fewer);
+            break;
         }
     }
 
@@ -255,7 +271,6 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
 // The feature list is the one capability probe: `events` and `triggers` are on it,
 // with the log's identity and its latest position, and no open name space is
 // offered yet.
-// spec[verify naming.compat.features]
 #[tokio::test]
 async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let dir = temp_dir("meta");
@@ -276,60 +291,28 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let mut expected = vec![
         "local-dispatch-provider-receipts-v1",
         vapor_providers::rex_recovery::FEATURE,
-        vapor_proto::selection_effects::FUEL_FEATURE,
         vapor_proto::session_approval::FEATURE,
         vapor_proto::session_approval::ENROLL_FEATURE,
         vapor_proto::session_input::FEATURE,
         vapor_proto::session_input::STEER_FEATURE,
-        vapor_proto::forum_claim::FEATURE,
         vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
-        vapor_proto::selection_effects::FEATURE,
-        vapor_notify::LOCAL_ANSWER_FEATURE,
-        vapor_proto::session_views::READ_FEATURE,
-        vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
-        vapor_proto::fuel_views::READ_FEATURE,
-        "local-field-fuel-marks-v1",
         vapor_proto::chapters::COMPLETION_FEATURE,
-        "local-forum-quotes-v1",
-        "local-forum-quotes-origin-session-v1",
         vapor_proto::chapters::FEATURE,
         vapor_proto::chapters::TIMELINE_FEATURE,
         vapor_proto::chapters::SUMMARIES_FEATURE,
         vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
         vapor_proto::chapters::REPLY_EXCERPT_FEATURE,
-        vapor_proto::chapters::ORIGINAL_FEATURE,
         "history-auto-summaries-v1",
         "history-auto-summaries-v2",
-        "routing-review-v1",
-        vapor_proto::rex_grid::FEATURE,
-        vapor_proto::rex_grid::MOVE_FEATURE,
-        vapor_proto::panel::FEATURE,
-        "notes-v1",
-        "notes-library-v1",
-        "links-v1",
-        "files-preview-person-v1",
         "paired-session-decisions-v1",
-        vapor_proto::dispatch::WRITING_FEATURE,
         vapor_proto::dispatch::MODEL_SELECTION_FEATURE,
-        vapor_proto::search::HISTORY_HYBRID_FEATURE,
         "confirmed-session-archive",
         "events",
-        "triggers",
         "reports",
         "notifications",
         "account-discovery",
         "update",
     ];
-    if std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1") {
-        expected.push(vapor_proto::session_approval::CHECKPOINT_FEATURE);
-    }
-    if cfg!(feature = "paired-session-input") {
-        expected.push(vapor_proto::session_input::paired::FEATURE);
-        expected.push("sessions-paired-while-shared-v1");
-    }
-    if vapor_os::import_file::directory::SUPPORTED {
-        expected.push("files-directory-person-v1");
-    }
     let mut actual: Vec<_> = meta.features.iter().map(|f| f.name.as_str()).collect();
     actual.sort_unstable();
     expected.sort_unstable();
@@ -373,21 +356,11 @@ async fn the_page_guard_holds_on_every_v2_route() {
     state.set_local_token("local-secret".into());
     let (addr, server) = serve(state).await;
 
-    // A caller cannot bypass the host's startup choice by skipping discovery.
-    let reminder = format!(
-        "POST /v2/session-approval/mission-checkpoint HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer local-secret"
-    );
-    let opted_in = std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1");
-    assert_eq!(
-        raw(addr, &reminder, "{}").await.0,
-        if opted_in { 400 } else { 404 }
-    );
-
     for path in [
         "/v2/meta",
         "/v2/events",
         "/v2/events/stream",
-        "/v2/triggers",
+        "/v2/notifications",
     ] {
         for extra in [
             "\r\nOrigin: https://evil.example",
@@ -464,9 +437,6 @@ async fn the_page_guard_holds_on_every_v2_route() {
 // A reader that holds only its position reads part of the log, the daemon stops and
 // starts again on the same files, and the reader resumes: it receives every later
 // event once, in order.
-// spec[verify event.log.single]
-// spec[verify event.log.order]
-// spec[verify event.cursor.resume]
 #[tokio::test]
 async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
     let dir = temp_dir("restart");
@@ -515,7 +485,6 @@ async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
 // The daemon recorded a harness change, then stopped before the pool file was
 // written. At the next start the pool file disagrees with the log, and the daemon
 // records exactly one correcting event.
-// spec[verify event.log.reconcile]
 #[tokio::test]
 async fn start_up_records_one_correction_for_a_lost_pool_write() {
     let dir = temp_dir("reconcile");
@@ -569,7 +538,7 @@ async fn the_stream_replays_then_follows_and_page_reads_can_wait() {
         .await
         .unwrap();
     let (addr, server) = serve(state.clone()).await;
-    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0", "").await;
     let frame: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
     let StreamFrame::Hello { head, .. } = frame else {
         panic!("expected the hello frame first");
@@ -616,7 +585,6 @@ fn lease_request(state: &DaemonState, session: &str) -> AcquireLeaseRequest {
 // Two states the log once mistook for lost writes: session counts that a lease
 // changes with no `AccountUpdated`, and an unchanged harness whose last row retention
 // removed. Clean restarts record no correction for either.
-// spec[verify event.log.reconcile]
 #[tokio::test]
 async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
     let dir = temp_dir("clean");
@@ -781,7 +749,7 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
         )
         .await
         .unwrap();
-    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0", "").await;
     let hello: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
     assert!(matches!(hello, StreamFrame::Hello { .. }));
     // Both readers are following the log before the stop.
@@ -819,7 +787,6 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
 }
 
 // A reader behind retention meets one gap, on a page and on the stream, then reads on.
-// spec[verify event.cursor.resume]
 #[tokio::test]
 async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
     let state = crate::refusing_state();
@@ -849,7 +816,7 @@ async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
     );
     behind.check(1, 100).unwrap();
 
-    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0", "").await;
     let mut got = Vec::new();
     for _ in 0..4 {
         got.push(serde_json::from_str::<StreamFrame>(&ws_text(&mut ws).await).unwrap());
@@ -870,7 +837,6 @@ async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
 // One session has one subject. The wrapper's reports name its own session id; the
 // log files them under the session record, as the record's own updates are, and
 // keeps the wrapper's id in `data.wrapper_session`.
-// spec[verify event.envelope.subject]
 #[tokio::test]
 async fn wrapper_reports_and_record_updates_share_the_session_subject() {
     let state = crate::refusing_state();

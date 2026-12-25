@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A local, person-controlled consumer of the host's public session events.
-use super::{DaemonState, Guard, Origin, admitted, chapters, indexed, metadata, refusal};
-use crate::http::PrivateJson;
+use super::{DaemonState, Guard, Origin, chapters, refusal};
+use crate::{http::PrivateJson, trail::revisions::pipe};
 use axum::{
     Extension, Json, Router,
     extract::State,
@@ -18,7 +18,7 @@ use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
-    mission_effects::{
+    summaries::{
         automatic::{Approval, Choice, Fallback, Policy, Progress, Settings, Work},
         digest,
     },
@@ -77,7 +77,6 @@ fn supplied<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-// spec[verify summary.turn.automatic]
 #[test]
 fn explicit_null_cannot_remove_a_guard_or_replace_a_model_with_the_default() {
     for change in [
@@ -144,7 +143,11 @@ impl Change {
                     model: model.unwrap_or(default.model),
                     effort: effort.unwrap_or(default.effort),
                 };
-                if !Fallback::valid(fallbacks.as_deref().unwrap_or_default(), &source, &choice) {
+                let destinations = fallbacks.as_deref().unwrap_or_default();
+                if (destinations != Fallback::WITH_FLASH
+                    && !destinations.iter().all(|f| Fallback::SUPPORTED.contains(f)))
+                    || !Fallback::valid(destinations, &source, &choice)
+                {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 // A default preference can wait for a sign-in. Adding or
@@ -176,7 +179,6 @@ impl Change {
 
 // The picker may learn which models can run, never login names, profile
 // directories, or executable paths. Probing a catalog sends no session text.
-// spec[impl helper.no-step-up] spec[impl helper.vendor-setting]
 #[derive(serde::Serialize)]
 struct Model {
     model: String,
@@ -198,7 +200,6 @@ impl Catalog {
     }
 }
 
-// spec[verify summary.turn.automatic]
 #[tokio::test]
 async fn summary_picker_distinguishes_a_session_limit_from_an_operator_hold() {
     use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
@@ -460,6 +461,62 @@ async fn settings(
     }
 }
 
+/// Whether the person kept this conversation in the history.
+async fn admitted(state: &DaemonState, sid: &str) -> Result<bool, ()> {
+    let path = state.database_path().map(|p| history::path(&p)).ok_or(())?;
+    let host = state.host_id().0.clone();
+    let sid = sid.to_owned();
+    crate::blocking::run(move || {
+        SearchIndex::open_history(&path, true)?.history_session_has_exclusions(&host, &sid)
+    })
+    .await
+    .map_err(|_| ())?
+    .map(|excluded| !excluded)
+    .map_err(|_| ())
+}
+
+#[derive(serde::Deserialize)]
+struct Row {
+    turn: u32,
+    exchange_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Chapter {
+    first_turn: u32,
+    last_turn: u32,
+    turns: Option<Vec<Row>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Activity {
+    source: String,
+    chapters: Vec<Chapter>,
+}
+
+/// The turns of a conversation, as Trail's index has them.
+async fn indexed(sid: &str) -> Option<Activity> {
+    let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
+    cmd.args(["chapters", "--from-session", sid, "--expand", "1"]);
+    let report: Activity = serde_json::from_slice(&pipe(cmd, None, 4 * 1024 * 1024).await?).ok()?;
+    (report.source == "indexed_activity"
+        && report.chapters.len() <= 1
+        && report
+            .chapters
+            .first()
+            .is_none_or(|c| c.first_turn == 1 && c.last_turn <= 8192))
+    .then_some(report)
+}
+
+pub(crate) const METADATA_BYTES: u64 = 64 * 1024;
+
+async fn metadata(body: serde_json::Value) -> Option<serde_json::Value> {
+    let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
+    cmd.arg("summary-input");
+    let body = serde_json::to_vec(&body).ok()?;
+    serde_json::from_slice(&pipe(cmd, Some(&body), METADATA_BYTES).await?).ok()
+}
+
 pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
     bound(state, approval).await && admitted(state, &approval.session).await == Ok(true)
 }
@@ -502,9 +559,8 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
 // twice per event. Remember only a negative first-turn check for this worker.
 // A hit can postpone a read, never authorize one. Recheck even after a quiet
 // period so a correction to the first turn cannot strand an eligible session.
-// spec[impl summary.turn.automatic] spec[ref trail.identity.one-per-session]
 #[derive(Default)]
-struct EarlierSessions(std::sync::Mutex<Vec<Earlier>>);
+struct EarlierSessions(vapor_store::locks::Mutex<Vec<Earlier>>);
 
 struct Earlier {
     sid: String,
@@ -577,7 +633,7 @@ async fn advance(
     if let Some(at) = earlier.check_at(&sid, w.policy.revision(), DaemonState::now_secs()) {
         return Some(Progress::RecheckAt(at));
     }
-    let report = indexed(&sid, true).await?;
+    let report = indexed(&sid).await?;
     let rows = report.chapters.first()?.turns.as_ref()?;
     let path = history::path(&state.database_path()?);
     let host = w.host.clone();
@@ -650,7 +706,7 @@ async fn advance(
         .get(n + 1)
         .filter(|r| r.turn == row.turn + 1)
         .map(|r| r.exchange_id.as_str());
-    let (progress, result) = match crate::mission_shadow::generate(
+    let (progress, result) = match crate::summary_writer::generate(
         state, db, approval, grant, selected, successor,
     )
     .await
@@ -658,10 +714,12 @@ async fn advance(
         Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
         Ok(outcome) => (Progress::CaughtUp, outcome),
         Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
-        Err(QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
+        Err("price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
             (Progress::Capacity, SummaryObservation::Unavailable)
         }
-        Err("capacity") => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
+        Err("login" | "capacity" | "meter") => {
+            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
+        }
         Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
         Err("source" | "predecessor") => return None,
         Err(_) => (Progress::Done, SummaryObservation::Unavailable),
@@ -669,6 +727,9 @@ async fn advance(
     state
         .summary_checks()
         .note(w, &wrapper, &report_session, result);
+    if matches!(progress, Progress::Next | Progress::CaughtUp) {
+        crate::home::sessions::summarized(state, &w.record).await;
+    }
     Some(progress)
 }
 
@@ -683,6 +744,32 @@ async fn finish(db: &VaporStore, work: Work, progress: Progress) {
     let _ = crate::blocking::run(move || store.finish_summary(&work, progress, now)).await;
 }
 
+// The hour can pass without a session event, even when the daily limit
+// prevents the worker from taking a job. Only wake open screens on a change.
+#[derive(Default)]
+struct Delay {
+    checked: Option<u64>,
+    issue: Option<String>,
+}
+
+impl Delay {
+    async fn check(&mut self, state: &DaemonState, db: &VaporStore, now: u64) {
+        if self.checked.is_some_and(|at| now >= at && now - at < 60) {
+            return;
+        }
+        self.checked = Some(now);
+        let db = db.clone();
+        let host = state.host_id().0.clone();
+        if let Ok(Ok((_, issue))) =
+            crate::blocking::run(move || db.summary_setting(&host, now)).await
+            && issue != self.issue
+        {
+            self.issue = issue;
+            crate::home::touch(state);
+        }
+    }
+}
+
 pub(crate) async fn worker(state: DaemonState) {
     let Ok(db) = state.vapor_store() else { return };
     let mut head = state.event_log().follow();
@@ -693,7 +780,9 @@ pub(crate) async fn worker(state: DaemonState) {
     let mut active = String::new();
     let mut deferred = Vec::new();
     let earlier = Arc::new(EarlierSessions::default());
+    let mut delay = Delay::default();
     loop {
+        delay.check(&state, &db, DaemonState::now_secs()).await;
         if deferred.len() == MAX_DEFERRED {
             let _ = calls.join_next().await;
         } else {
@@ -742,6 +831,44 @@ pub(crate) async fn worker(state: DaemonState) {
     }
 }
 
+#[tokio::test]
+async fn a_quiet_screen_learns_when_the_summary_warning_changes() {
+    let home = crate::TempDir::new("summary-delay");
+    let pool = home.join(".config/vapor/pool.json");
+    std::fs::create_dir_all(pool.parent().unwrap()).unwrap();
+    let state = DaemonState::load_or_new(Default::default(), Some(pool), None)
+        .unwrap()
+        .with_home_dir(home.to_owned());
+    let db = state.vapor_store().unwrap();
+    db.set_auto_summary(&state.host_id().0, "all", 20, 2, 1)
+        .unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch(
+        "UPDATE automatic_summary_options SET last_issue='price';
+         INSERT INTO automatic_summary_queue(host,task,seq,due,queued)
+         SELECT host,'task',1,120,60 FROM automatic_summaries;",
+    )
+    .unwrap();
+    let mut screen = state.home_signal().subscribe();
+    let mut delay = Delay::default();
+    delay.check(&state, &db, 3600).await;
+    assert!(!screen.has_changed().unwrap());
+    delay.check(&state, &db, 3660).await;
+    assert!(screen.has_changed().unwrap());
+    screen.borrow_and_update();
+    delay.check(&state, &db, 3720).await;
+    assert!(!screen.has_changed().unwrap());
+    raw.execute_batch("UPDATE automatic_summary_options SET last_issue='meter'")
+        .unwrap();
+    delay.check(&state, &db, 3780).await;
+    assert!(screen.has_changed().unwrap());
+    screen.borrow_and_update();
+    raw.execute_batch("DELETE FROM automatic_summary_queue")
+        .unwrap();
+    delay.check(&state, &db, 3840).await;
+    assert!(screen.has_changed().unwrap());
+}
+
 #[test]
 fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
     let mut row = json!({"action":"terminal", "status":"Interrupted"});
@@ -769,7 +896,6 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
     );
 }
 
-// spec[verify summary.turn.automatic] spec[ref trail.identity.one-per-session]
 #[test]
 fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     let previous = EarlierSessions::default();
@@ -796,8 +922,6 @@ fn an_earlier_conversation_can_only_delay_its_own_repeated_checks() {
     assert_eq!(previous.check_at("codex:63", 1, 13), Some(32));
 }
 
-// spec[verify summary.final.harness-model+2]
-// spec[verify helper.vendor-setting] spec[verify summary.turn.automatic]
 #[test]
 fn explicit_fallback_updates_require_the_current_host_default_preference_and_order() {
     let request = |payload| {
@@ -807,13 +931,16 @@ fn explicit_fallback_updates_require_the_current_host_default_preference_and_ord
             .ok()
     };
     let valid = json!({"action":"on","source":"all","model":"sonnet","effort":"low",
-        "host_id":"host","revision":0,"daily_fuel":20,"turn_fuel":2,"fallbacks":["codex","agy","opencode"]});
+        "host_id":"host","revision":0,"daily_fuel":20,"turn_fuel":2,"fallbacks":["codex","agy","opencode","deepseek-flash-zdr"]});
     let edit = request(valid.clone()).unwrap();
     assert!(
         !edit.check_catalog,
         "the preference can be saved before sign-in"
     );
     assert_eq!(edit.fallbacks.unwrap(), Fallback::SUPPORTED);
+    let mut with_flash = valid.clone();
+    with_flash["fallbacks"] = json!(["codex", "helium", "deepseek-flash-zdr"]);
+    assert!(request(with_flash).is_some());
     for key in ["model", "effort", "host_id", "revision"] {
         let mut bad = valid.clone();
         bad.as_object_mut().unwrap().remove(key);
@@ -825,6 +952,7 @@ fn explicit_fallback_updates_require_the_current_host_default_preference_and_ord
         ("effort", json!("medium")),
         ("host_id", json!("other")),
         ("fallbacks", json!(["opencode", "agy"])),
+        ("fallbacks", json!(["codex", "helium"])),
         ("fallbacks", json!(["codex", "codex"])),
         ("fallbacks", json!(["openrouter"])),
         ("fallbacks", json!(["astra"])),
