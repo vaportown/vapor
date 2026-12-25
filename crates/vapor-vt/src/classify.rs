@@ -220,7 +220,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     if antigravity_screen::limit_menu(&rows) {
         return true;
     }
-    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
+    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(numbered));
     if !pointed_number && !rows.iter().any(|row| hint(row)) {
         return false;
     }

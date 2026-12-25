@@ -28,6 +28,9 @@ pub(super) const DENIED: &str =
     "OpenRouter refused this connection. Check access or run vapor opencode login.";
 const HOST: &str = "openrouter.ai";
 const TIME: Duration = Duration::from_secs(30);
+/// Large-context prompts (100K–1M tokens) can prefill for well over 30s
+/// before OpenRouter sends the initial SSE response headers.
+const CHAT_TIME: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
 pub(super) enum Router {
@@ -79,6 +82,16 @@ impl Router {
         login: Option<&Login>,
         body: Option<Bytes>,
     ) -> Result<Response<Incoming>, &'static str> {
+        self.request_with_timeout(path, login, body, TIME).await
+    }
+
+    async fn request_with_timeout(
+        self,
+        path: &str,
+        login: Option<&Login>,
+        body: Option<Bytes>,
+        limit: Duration,
+    ) -> Result<Response<Incoming>, &'static str> {
         let mut request = Request::builder()
             .method(if body.is_some() { "POST" } else { "GET" })
             .uri(path)
@@ -96,7 +109,7 @@ impl Router {
         let request = request
             .body(Full::new(body.unwrap_or_default()))
             .map_err(|_| INVALID)?;
-        timeout(TIME, async {
+        timeout(limit, async {
             match self {
                 Self::OpenRouter => {
                     let tls =
@@ -201,6 +214,20 @@ impl Router {
     ) -> Result<Response<Incoming>, &'static str> {
         self.request("/api/v1/chat/completions", Some(login), Some(body))
             .await
+    }
+
+    pub(super) async fn chat_interactive(
+        self,
+        login: &Login,
+        body: Bytes,
+    ) -> Result<Response<Incoming>, &'static str> {
+        self.request_with_timeout(
+            "/api/v1/chat/completions",
+            Some(login),
+            Some(body),
+            CHAT_TIME,
+        )
+        .await
     }
 }
 

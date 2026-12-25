@@ -18,27 +18,52 @@ mod prompt;
 mod task;
 mod wallet;
 
+use crate::approvals::{ApprovalMode, ApprovalSettings};
+use crate::swap::settings::Permissions as SessionPermissions;
 use account::{Account, print_ledger};
 use api::Router;
 use broker::{Cloud, Running, Target};
 use prompt::ask;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vapor_os::{paths::Platform, private_file, secrets};
+use vapor_proto::settings::Saved as SavedSettings;
 use vapor_providers::opencode::{
     allowance::Usd,
-    request::Review,
+    request::{Automation, Review},
     routing::{CONTEXT, OUTPUT, valid_model},
 };
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--here] [--model <organization/model> | --local [model] | status [--json] | setup [login|credits|local|--json] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--here] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue] [--model <organization/model> | --local [model] | status [--json] | setup [login|credits|local|--json] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
 const GONE: &str = "Automatic model choice is gone: run `vapor opencode --model ID` with an ID from `vapor opencode models`.";
 const POLICY: &str = include_str!("opencode/policy.json");
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchFlags {
+    pub approvals: Option<ApprovalMode>,
+    pub no_auto_approve: bool,
+    pub no_auto_continue: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SessionPolicy {
+    pub automation: Automation,
+    pub approval_mode: ApprovalMode,
+}
+
+impl Default for SessionPolicy {
+    fn default() -> Self {
+        Self {
+            automation: Automation::default(),
+            approval_mode: ApprovalMode::Auto,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -57,28 +82,150 @@ pub(super) enum Action {
     Credits,
     Budget(Option<Usd>),
     Resolve,
-    Start(Option<String>),
-    Local(Option<String>),
+    Start {
+        model: Option<String>,
+        flags: LaunchFlags,
+    },
+    Local {
+        model: Option<String>,
+        flags: LaunchFlags,
+    },
     /// The session with this ID, in the pane that the daemon opened for it.
     Task(String),
     Version,
     Help,
 }
 
-pub(super) fn parse(mut args: Vec<String>) -> Result<Action, String> {
-    let words = args.len();
-    args.retain(|arg| arg != "--here");
-    let here = args.len() < words;
+fn env_on(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "1" | "true" | "on" | "yes" | "y" | "enable" | "enabled"
+        )
+    })
+}
+
+fn read_optional(path: &Path) -> Option<Result<String, String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(Ok(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => Some(Err(error.to_string())),
+    }
+}
+
+pub(super) fn resolve_policy(
+    home: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+    flags: LaunchFlags,
+    saved_options: Option<&Value>,
+) -> SessionPolicy {
+    let approvals_file = home.and_then(|dir| read_optional(&ApprovalSettings::path(dir)));
+    let env_mode = env("VAPOR_APPROVALS");
+    let (resolved, _) = ApprovalSettings::resolve(
+        approvals_file
+            .as_ref()
+            .map(|entry| entry.as_deref().map_err(Clone::clone)),
+        env_mode.as_deref(),
+    );
+    let mut mode = if flags.no_auto_approve || !env_on(env("VAPOR_AUTO_APPROVE").as_deref()) {
+        ApprovalMode::Off
+    } else if let Some(explicit) = flags.approvals {
+        explicit
+    } else {
+        resolved.mode
+    };
+    let saved_settings = match home.and_then(|dir| read_optional(&dir.join(SavedSettings::FILE))) {
+        None => SavedSettings::default(),
+        Some(Ok(text)) => {
+            SavedSettings::read(Some(&text)).unwrap_or_else(|_| SavedSettings::careful())
+        }
+        Some(Err(_)) => SavedSettings::careful(),
+    };
+    let mut continue_turns = saved_settings.continue_turns.unwrap_or(true)
+        && env_on(env("VAPOR_AUTO_CONTINUE").as_deref())
+        && !flags.no_auto_continue;
+
+    if let Some(options) = saved_options {
+        let saved_mode = match options["permissions"].as_str() {
+            Some(raw) => match raw.strip_prefix("no-copy:").unwrap_or(raw) {
+                "fixed-auto" => ApprovalMode::Auto,
+                "fixed-review" => ApprovalMode::Review,
+                value => ApprovalMode::parse(value).unwrap_or(ApprovalMode::Off),
+            },
+            None => ApprovalMode::Off,
+        };
+        mode = SessionPermissions::restrict(saved_mode, mode);
+        if options["retries"] != Value::Bool(true) {
+            continue_turns = false;
+        }
+    }
+
+    SessionPolicy {
+        automation: Automation {
+            auto_approve: mode == ApprovalMode::Auto,
+            continue_turns,
+        },
+        approval_mode: mode,
+    }
+}
+
+pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
     if args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--auto" | "--choice" | "--min-terminal-score" | "benchmarks"
+            "--choice" | "--min-terminal-score" | "benchmarks"
         )
     }) {
         return Err(GONE.into());
     }
-    let action = match args.as_slice() {
-        [] => Action::Start(None),
+    let mut here = false;
+    let mut flags = LaunchFlags::default();
+    let mut has_session_flag = false;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut want_approvals = false;
+    for arg in args {
+        if want_approvals {
+            want_approvals = false;
+            if arg.is_empty() || arg.starts_with('-') {
+                return Err("flag `--approvals` requires auto, review or off".into());
+            }
+            flags.approvals = Some(ApprovalMode::parse(&arg).unwrap_or(ApprovalMode::Off));
+            continue;
+        }
+        if let Some(mode) = arg.strip_prefix("--approvals=") {
+            has_session_flag = true;
+            flags.approvals = Some(ApprovalMode::parse(mode).unwrap_or(ApprovalMode::Off));
+            continue;
+        }
+        match arg.as_str() {
+            "--here" => here = true,
+            "--auto" => {
+                has_session_flag = true;
+                flags.approvals = Some(ApprovalMode::Auto);
+            }
+            "--approvals" => {
+                has_session_flag = true;
+                want_approvals = true;
+            }
+            "--no-auto-approve" => {
+                has_session_flag = true;
+                flags.no_auto_approve = true;
+            }
+            "--no-auto-continue" => {
+                has_session_flag = true;
+                flags.no_auto_continue = true;
+            }
+            _ => rest.push(arg),
+        }
+    }
+    if want_approvals {
+        return Err("flag `--approvals` requires auto, review or off".into());
+    }
+    if flags.no_auto_approve {
+        flags.approvals = Some(ApprovalMode::Off);
+    }
+    let action = match rest.as_slice() {
+        [] => Action::Start { model: None, flags },
         [op] => match op.as_str() {
             "status" => Action::Status { json: false },
             "setup" => Action::Setup(assist::Page::Connect),
@@ -89,7 +236,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Action, String> {
             "usage" => Action::Usage,
             "credits" => Action::Credits,
             "resolve" => Action::Resolve,
-            "--local" => Action::Local(None),
+            "--local" => Action::Local { model: None, flags },
             "--help" | "-h" => Action::Help,
             "--version" | "-v" => Action::Version,
             _ => return Err(USAGE.into()),
@@ -113,14 +260,21 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Action, String> {
             "local" => assist::Page::Local,
             _ => return Err(USAGE.into()),
         }),
-        [flag, id] if flag == "--model" && valid_model(id) => Action::Start(Some(id.clone())),
-        [flag, id] if flag == "--local" && local::valid(id) => Action::Local(Some(id.clone())),
+        [flag, id] if flag == "--model" && valid_model(id) => Action::Start {
+            model: Some(id.clone()),
+            flags,
+        },
+        [flag, id] if flag == "--local" && local::valid(id) => Action::Local {
+            model: Some(id.clone()),
+            flags,
+        },
         [flag, id] if flag == "--task" && !id.is_empty() => Action::Task(id.clone()),
         [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
         _ => return Err(USAGE.into()),
     };
-    // Only a session opens in Rex.
-    if here && !matches!(action, Action::Start(_) | Action::Local(_)) {
+    // Session flags apply only when starting OpenCode.
+    if (here || has_session_flag) && !matches!(action, Action::Start { .. } | Action::Local { .. })
+    {
         return Err(USAGE.into());
     }
     Ok(action)
@@ -201,10 +355,22 @@ struct Profile {
 }
 
 impl Profile {
-    fn launch(&self, target: &Target, address: SocketAddr, token: &str) -> Command {
-        let (provider, base, context) = match target {
-            Target::Cloud(_) => ("openrouter", "api/v1", CONTEXT),
-            Target::Local(device) => ("ollama", "v1", device.context),
+    fn launch(
+        &self,
+        target: &Target,
+        address: SocketAddr,
+        token: &str,
+        automation: Automation,
+    ) -> Command {
+        let (provider, base, context, output) = match target {
+            Target::Cloud(cloud) => {
+                let (context, output) = cloud
+                    .catalog
+                    .get(&cloud.model)
+                    .map_or((CONTEXT, OUTPUT), |o| (o.context, o.max_output));
+                ("openrouter", "api/v1", context, output)
+            }
+            Target::Local(device) => ("ollama", "v1", device.context, OUTPUT),
         };
         // A replacement authorization gets fresh conversations and caches.
         // Switching models on the same connection preserves the profile.
@@ -213,18 +379,30 @@ impl Profile {
             store.push(cloud.login.id());
         }
         let id = target.model();
-        let mut config: serde_json::Value =
-            serde_json::from_str(POLICY).expect("bundled OpenCode policy");
+        let mut config: Value = serde_json::from_str(POLICY).expect("bundled OpenCode policy");
         config["model"] = format!("{provider}/{id}").into();
         config["agents"]["build"]["model"] = config["model"].clone();
-        config["agents"]["build"]["steps"] = target.review().steps().into();
+        config["agents"]["build"]["steps"] = target.review().steps_with(automation).into();
+        config["compaction"]["auto"] = json!(automation.continue_turns);
+        config["compaction"]["background"] = json!(false);
         config["enabled_providers"] = json!([provider]);
         config["provider"][provider] = json!({
             "options":{"baseURL":format!("http://{address}/{base}"),"apiKey":token},
-            "models":{(id):{"name":id,"limit":{"context":context,"output":OUTPUT}}}
+            "models":{(id):{"name":id,"limit":{"context":context,"output":output}}}
         });
-        config["permissions"] = target.review().permissions();
+        config["permissions"] = target.review().permissions_with(automation.auto_approve);
         config["policies"][1]["resource"] = json!(provider);
+        if let Some(policies) = config["policies"].as_array_mut() {
+            for policy in policies {
+                if policy["action"] == "experimental.tool.auto" {
+                    policy["effect"] = json!(if automation.auto_approve {
+                        "allow"
+                    } else {
+                        "deny"
+                    });
+                }
+            }
+        }
         let mut cmd = Command::new(&self.binary);
         cmd.env_clear();
         for key in [
@@ -261,6 +439,9 @@ impl Profile {
             .env(CHILD, "1")
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
             .arg("--standalone");
+        if automation.auto_approve {
+            cmd.arg("--auto");
+        }
         if let Some(conversation) = &self.conversation {
             cmd.arg(format!("--session={}", conversation.id));
             if let Some(prompt) = &conversation.prompt {
@@ -315,22 +496,37 @@ fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
     }))
 }
 
-fn describe(review: Review) {
-    match review {
-        Review::Supervised => eprintln!("Review edits, commands, and web access in OpenCode."),
-        Review::ReadOnly => eprintln!("Read-only tools. Review each file request in OpenCode."),
+fn describe(review: Review, automation: Automation) {
+    match (review, automation.auto_approve) {
+        (Review::Supervised, true) => {
+            eprintln!("Auto-approving edits, commands, and web access in OpenCode (--auto).");
+        }
+        (Review::ReadOnly, true) => {
+            eprintln!("Read-only tools auto-approved in OpenCode (--auto).");
+        }
+        (Review::Supervised, false) => {
+            eprintln!("Review edits, commands, and web access in OpenCode.");
+        }
+        (Review::ReadOnly, false) => {
+            eprintln!("Read-only tools. Review each file request in OpenCode.");
+        }
     }
     eprintln!(
         "Up to {} model steps per prompt, including tool replies.",
-        review.steps()
+        review.steps_with(automation)
     );
-    eprintln!("You approve tools. Vapor sends no follow-up prompts.");
+    if automation.continue_turns {
+        eprintln!("Continuation is on within your weekly allowance.");
+    } else {
+        eprintln!("Continuation is off. Review output limits before continuing.");
+    }
 }
 
 async fn start_local(
     root: &Path,
     pin: Option<String>,
     conversation: Option<Conversation>,
+    policy: SessionPolicy,
 ) -> Result<Option<Running>, String> {
     let Some(device) = local::select(pin.as_deref()).await? else {
         return Ok(None);
@@ -344,7 +540,7 @@ async fn start_local(
         "Folder · {:?}",
         std::env::current_dir().map_err(|e| e.to_string())?
     );
-    describe(target.review());
+    describe(target.review(), policy.automation);
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
@@ -352,7 +548,7 @@ async fn start_local(
         return Ok(None);
     };
     profile.conversation = conversation;
-    broker::start(profile, target).await.map(Some)
+    broker::start(profile, target, policy).await.map(Some)
 }
 
 async fn start_cloud(
@@ -361,10 +557,18 @@ async fn start_cloud(
     login: secrets::openrouter::Login,
     pin: Option<String>,
     conversation: Option<Conversation>,
+    policy: SessionPolicy,
 ) -> Result<Option<Running>, String> {
     let router = account.router;
     let wallet = account.wallet.clone();
-    let ledger = wallet.read()?;
+    account.reconcile(&login).await?;
+    let mut ledger = wallet.read()?;
+    if ledger.connection.as_deref() == Some(login.id())
+        && (ledger.pending.is_some() || ledger.paused)
+    {
+        account.resolve()?;
+        ledger = wallet.read()?;
+    }
     broker::ready(&ledger, login.id())?;
     let (catalog, usage, balance) = tokio::try_join!(
         router.catalog(&login),
@@ -411,7 +615,7 @@ async fn start_cloud(
         "Folder · {:?}",
         std::env::current_dir().map_err(|e| e.to_string())?
     );
-    describe(target.review());
+    describe(target.review(), policy.automation);
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
@@ -419,23 +623,24 @@ async fn start_cloud(
         return Ok(None);
     };
     profile.conversation = conversation;
-    broker::start(profile, target).await.map(Some)
+    broker::start(profile, target, policy).await.map(Some)
 }
 
 async fn setup(
     root: &Path,
     account: &Account,
     conversation: Option<Conversation>,
+    policy: SessionPolicy,
 ) -> Result<Option<Running>, String> {
     eprintln!(
-        "You review tool requests in OpenCode.\nNo subscription rotation or automatic follow-ups.\n  l  Ollama · local models on this computer\n  o  OpenRouter · paid per request\n  q  Cancel"
+        "OpenCode honors Vapor's approval and continuation settings.\nNo subscription rotation. Weekly allowance applies to every OpenRouter step.\n  l  Ollama · local models on this computer\n  o  OpenRouter · paid per request\n  q  Cancel"
     );
     loop {
         let Some(reply) = ask("Choose a source · Enter cancels")? else {
             return Ok(None);
         };
         match reply.to_ascii_lowercase().as_str() {
-            "l" => return start_local(root, None, conversation).await,
+            "l" => return start_local(root, None, conversation, policy).await,
             "o" => break,
             "" | "q" => return Ok(None),
             _ => eprintln!("Choose l for Ollama, o for OpenRouter, or q to cancel."),
@@ -444,7 +649,7 @@ async fn setup(
     let Some(login) = account.login_or_connect().await? else {
         return Ok(None);
     };
-    connected(root, account, login, conversation, checkout::open).await
+    connected(root, account, login, conversation, policy, checkout::open).await
 }
 
 async fn connected(
@@ -452,6 +657,7 @@ async fn connected(
     account: &Account,
     login: secrets::openrouter::Login,
     conversation: Option<Conversation>,
+    policy: SessionPolicy,
     mut open: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Running>, String> {
     use account::Next;
@@ -487,7 +693,7 @@ async fn connected(
         };
         next = match reply.to_ascii_lowercase().as_str() {
             "m" if next != Next::Review => {
-                return start_cloud(root, account, login, None, conversation).await;
+                return start_cloud(root, account, login, None, conversation, policy).await;
             }
             "c" if next != Next::Review => {
                 opened_checkout = true;
@@ -532,7 +738,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
 On macOS or Linux, run vapor opencode for guided setup.
 Choose l for local Ollama or o for OpenRouter.
 OpenRouter bills per request.
-You review tools in OpenCode. These sessions run outside the subscription pool.
+OpenCode starts in auto mode by default, honoring Vapor's approval, continuation, and weekly allowance settings. These sessions run outside the subscription pool.
   status       Check installation and OpenRouter setup offline, with --json
   setup local  Let the person choose an Ollama model in a separate terminal
   setup        Install OpenCode and offer OpenRouter sign-in
@@ -544,6 +750,10 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
   models --all Show eligible IDs, tool limits, and holds for this connection
   --model ID   Start with an eligible open-weight model by ID
   --local [ID] Choose installed Ollama weights or pin one by ID
+  --auto       Launch OpenCode in auto-approval mode
+  --approvals MODE  Override approvals for this session (auto, review, or off)
+  --no-auto-approve Ask for each tool request in OpenCode
+  --no-auto-continue Stop automatic continuation on output limits
   login        Connect OpenRouter in your browser
   credits      Add OpenRouter credits in a private payment window
   budget USD   Set a weekly allowance on this computer, or use off
@@ -564,7 +774,7 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         Action::Setup(page) => return assist::setup(page),
         Action::Handoff(source) => return assist::handoff(source),
         Action::Task(id) => return task::run(&id).await,
-        Action::Start(_) | Action::Local(_) => return task::by_hand(action).await,
+        Action::Start { .. } | Action::Local { .. } => return task::by_hand(action).await,
         Action::Install => {
             profile(&root()?, true)?;
             println!(
@@ -575,12 +785,13 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         }
         _ => (),
     }
-    finish(personal(action, None).await?).await
+    finish(personal(action, None, None).await?).await
 }
 
 async fn personal(
     action: Action,
     conversation: Option<Conversation>,
+    saved_options: Option<&Value>,
 ) -> Result<Option<Running>, String> {
     crate::client::require_person_context("OpenCode")?;
     if !matches!(action, Action::Models { .. } | Action::Usage)
@@ -596,6 +807,9 @@ async fn personal(
         router: Router::OpenRouter,
     };
     let root = account.wallet.0.as_path();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let _ = secrets::protect_process();
     vapor_os::process::adopt_orphans();
     match action {
@@ -606,8 +820,24 @@ async fn personal(
         | Action::Handoff(_)
         | Action::Task(_)
         | Action::Install => unreachable!(),
-        Action::Local(id) => return start_local(root, id, conversation).await,
-        Action::Start(None) => return setup(root, &account, conversation).await,
+        Action::Local { model, flags } => {
+            let policy = resolve_policy(
+                home.as_deref(),
+                |key| std::env::var(key).ok(),
+                flags,
+                saved_options,
+            );
+            return start_local(root, model, conversation, policy).await;
+        }
+        Action::Start { model: None, flags } => {
+            let policy = resolve_policy(
+                home.as_deref(),
+                |key| std::env::var(key).ok(),
+                flags,
+                saved_options,
+            );
+            return setup(root, &account, conversation, policy).await;
+        }
         Action::Login => {
             if let Some(login) = account.connect().await? {
                 account.status(&login).await?;
@@ -620,7 +850,10 @@ async fn personal(
             }
         }
         Action::Resolve => account.resolve()?,
-        Action::Models { .. } | Action::Usage | Action::Credits | Action::Start(Some(_)) => {
+        Action::Models { .. }
+        | Action::Usage
+        | Action::Credits
+        | Action::Start { model: Some(_), .. } => {
             let login = if matches!(action, Action::Usage | Action::Models { .. }) {
                 let Some(login) = account.load()? else {
                     let state = if action == Action::Usage {
@@ -661,8 +894,18 @@ async fn personal(
                 Action::Credits => {
                     account.credits(&login, checkout::open).await?;
                 }
-                Action::Start(Some(id)) => {
-                    return start_cloud(root, &account, login, Some(id), conversation).await;
+                Action::Start {
+                    model: Some(id),
+                    flags,
+                } => {
+                    let policy = resolve_policy(
+                        home.as_deref(),
+                        |key| std::env::var(key).ok(),
+                        flags,
+                        saved_options,
+                    );
+                    return start_cloud(root, &account, login, Some(id), conversation, policy)
+                        .await;
                 }
                 _ => unreachable!(),
             }
@@ -716,7 +959,6 @@ mod tests {
     #[test]
     fn retired_routing_flags_say_how_to_name_a_model() {
         for args in [
-            "--auto",
             "--choice light",
             "--min-terminal-score 57",
             "benchmarks",
@@ -726,6 +968,147 @@ mod tests {
             let args = args.split(' ').map(String::from).collect();
             assert_eq!(parse(args), Err(GONE.to_owned()));
         }
+    }
+
+    #[test]
+    fn session_automation_flags_parse_and_resolve_with_vapor_settings() {
+        assert_eq!(
+            parse(vec!["--auto".into()]).unwrap(),
+            Action::Start {
+                model: None,
+                flags: LaunchFlags {
+                    approvals: Some(ApprovalMode::Auto),
+                    no_auto_approve: false,
+                    no_auto_continue: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse(vec![
+                "--model".into(),
+                "a/b".into(),
+                "--approvals".into(),
+                "review".into(),
+                "--no-auto-continue".into(),
+            ])
+            .unwrap(),
+            Action::Start {
+                model: Some("a/b".into()),
+                flags: LaunchFlags {
+                    approvals: Some(ApprovalMode::Review),
+                    no_auto_approve: false,
+                    no_auto_continue: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse(vec!["--local".into(), "--no-auto-approve".into()]).unwrap(),
+            Action::Local {
+                model: None,
+                flags: LaunchFlags {
+                    approvals: Some(ApprovalMode::Off),
+                    no_auto_approve: true,
+                    no_auto_continue: false,
+                },
+            }
+        );
+        for bad in [
+            vec!["login", "--auto"],
+            vec!["usage", "--no-auto-continue"],
+            vec!["--approvals"],
+            vec!["--approvals", "--model", "a/b"],
+        ] {
+            assert!(
+                parse(bad.into_iter().map(String::from).collect()).is_err(),
+                "expected error"
+            );
+        }
+
+        // Default with empty home: Vapor defaults to auto mode + continuation on.
+        let home = tempfile::tempdir().unwrap();
+        let default = resolve_policy(Some(home.path()), |_| None, LaunchFlags::default(), None);
+        assert_eq!(default.approval_mode, ApprovalMode::Auto);
+        assert!(default.automation.auto_approve && default.automation.continue_turns);
+
+        // Saved Vapor settings disable approvals and continuation.
+        let config_dir = home.path().join(".config/vapor");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("approvals.json"), r#"{"mode":"off"}"#).unwrap();
+        std::fs::write(
+            config_dir.join("settings.json"),
+            r#"{"continue-turns":false}"#,
+        )
+        .unwrap();
+        let from_files = resolve_policy(Some(home.path()), |_| None, LaunchFlags::default(), None);
+        assert_eq!(from_files.approval_mode, ApprovalMode::Off);
+        assert!(!from_files.automation.auto_approve && !from_files.automation.continue_turns);
+
+        // Explicit --auto re-enables auto approvals for this session.
+        let explicit = resolve_policy(
+            Some(home.path()),
+            |_| None,
+            LaunchFlags {
+                approvals: Some(ApprovalMode::Auto),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(explicit.approval_mode, ApprovalMode::Auto);
+        assert!(explicit.automation.auto_approve && !explicit.automation.continue_turns);
+
+        // Reopened sessions never widen saved restrictions and fail closed on
+        // missing, legacy, or unrecognized saved options.
+        let reopened = resolve_policy(
+            None,
+            |_| None,
+            LaunchFlags::default(),
+            Some(&json!({"permissions":"off","retries":false})),
+        );
+        assert_eq!(reopened.approval_mode, ApprovalMode::Off);
+        assert!(!reopened.automation.auto_approve && !reopened.automation.continue_turns);
+
+        let no_copy_off = resolve_policy(
+            None,
+            |_| None,
+            LaunchFlags::default(),
+            Some(&json!({"permissions":"no-copy:off","retries":true})),
+        );
+        assert_eq!(no_copy_off.approval_mode, ApprovalMode::Off);
+        assert!(!no_copy_off.automation.auto_approve && no_copy_off.automation.continue_turns);
+
+        let fixed_review = resolve_policy(
+            None,
+            |_| None,
+            LaunchFlags::default(),
+            Some(&json!({"permissions":"fixed-review","retries":true})),
+        );
+        assert_eq!(fixed_review.approval_mode, ApprovalMode::Review);
+        assert!(!fixed_review.automation.auto_approve && fixed_review.automation.continue_turns);
+
+        for malformed in [
+            json!({"permissions":"future-mode","retries":true}),
+            json!({"permissions":123,"retries":true}),
+            json!({"retries":true}),
+            json!({"permissions":"auto"}),
+            json!({"permissions":"auto","retries":"yes"}),
+        ] {
+            let restricted =
+                resolve_policy(None, |_| None, LaunchFlags::default(), Some(&malformed));
+            if malformed["permissions"] == "auto" {
+                assert_eq!(restricted.approval_mode, ApprovalMode::Auto, "{malformed}");
+                assert!(!restricted.automation.continue_turns, "{malformed}");
+            } else {
+                assert_eq!(restricted.approval_mode, ApprovalMode::Off, "{malformed}");
+                assert!(!restricted.automation.auto_approve, "{malformed}");
+            }
+        }
+
+        // Corrupt settings files fail closed.
+        std::fs::write(config_dir.join("approvals.json"), "{").unwrap();
+        std::fs::write(config_dir.join("settings.json"), "{").unwrap();
+        let corrupt = resolve_policy(Some(home.path()), |_| None, LaunchFlags::default(), None);
+        assert_eq!(corrupt.approval_mode, ApprovalMode::Off);
+        assert!(!corrupt.automation.auto_approve && !corrupt.automation.continue_turns);
     }
 
     #[test]

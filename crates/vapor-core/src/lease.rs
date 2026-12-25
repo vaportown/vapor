@@ -68,10 +68,9 @@ impl TemporaryReadiness {
 
 /// Provider readiness underneath a temporary restriction. Routing uses the visible restriction.
 pub fn provider_readiness(account: &AccountRecord) -> Cow<'_, AccountReadiness> {
-    TemporaryReadiness::current(account).map_or_else(
-        || Cow::Borrowed(&account.readiness),
-        |saved| Cow::Owned(saved.provider),
-    )
+    TemporaryReadiness::current(account).map_or(Cow::Borrowed(&account.readiness), |saved| {
+        Cow::Owned(saved.provider)
+    })
 }
 
 /// The login is limited until both the session cooldown and the full

@@ -134,7 +134,17 @@ pub const COMMANDS: &[CommandSpec] = &[
             "install", "setup", "status", "login", "logout", "models", "usage", "credits",
             "budget", "resolve",
         ],
-        flags: &["--here", "--model", "--local", "-h", "--help"],
+        flags: &[
+            "--here",
+            "--model",
+            "--local",
+            "--auto",
+            "--approvals",
+            "--no-auto-approve",
+            "--no-auto-continue",
+            "-h",
+            "--help",
+        ],
     },
     CommandSpec {
         name: "dispatch",

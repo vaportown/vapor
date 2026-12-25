@@ -41,9 +41,11 @@ USAGE:
       Switches apply to open sessions too. A client that already runs its own
       reviewer keeps it until it exits. Model quality sets the default for new
       sessions. --json prints the whole list.
-  vapor opencode [--here] [--model <organization/model> | --local [model]]
+  vapor opencode [--here] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue]
+        [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
-      OpenRouter bills per request. You review tools in OpenCode.
+      OpenRouter bills per request within your weekly allowance. OpenCode starts
+      in auto mode by default, honoring Vapor's approval and continuation settings.
       These sessions run outside the subscription pool.
   vapor opencode status [--json]          Check installation and OpenRouter setup
   vapor opencode setup [login|credits|local]   Request setup in a separate terminal

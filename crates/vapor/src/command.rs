@@ -1156,7 +1156,7 @@ impl Command {
             Self::RunProvider { provider, .. } => {
                 Some(vapor_providers::model_cache::client(*provider))
             }
-            Self::OpenCode(opencode::Action::Start(_) | opencode::Action::Local(_)) => {
+            Self::OpenCode(opencode::Action::Start { .. } | opencode::Action::Local { .. }) => {
                 Some(Client::OpenCode)
             }
             _ => None,
@@ -3369,7 +3369,10 @@ mod tests {
                 Command::RunProvider { extra_args, .. } => extra_args,
                 // It takes only words that it knows.
                 command => {
-                    let start = opencode::Action::Start(Some("a/b".into()));
+                    let start = opencode::Action::Start {
+                        model: Some("a/b".into()),
+                        flags: opencode::LaunchFlags::default(),
+                    };
                     assert_eq!(command, Command::OpenCode(start));
                     continue;
                 }
@@ -3488,7 +3491,21 @@ mod tests {
         }
         assert_eq!(
             parse_args(vec_s(&["opencode", "--model", "qwen/coder:free"])).unwrap(),
-            Command::OpenCode(opencode::Action::Start(Some("qwen/coder:free".into())))
+            Command::OpenCode(opencode::Action::Start {
+                model: Some("qwen/coder:free".into()),
+                flags: opencode::LaunchFlags::default(),
+            })
+        );
+        assert_eq!(
+            parse_args(vec_s(&["opencode", "--model", "a/b", "--auto"])).unwrap(),
+            Command::OpenCode(opencode::Action::Start {
+                model: Some("a/b".into()),
+                flags: opencode::LaunchFlags {
+                    approvals: Some(crate::approvals::ApprovalMode::Auto),
+                    no_auto_approve: false,
+                    no_auto_continue: false,
+                },
+            })
         );
         for args in [
             ["setup", "login"],
@@ -3514,12 +3531,11 @@ mod tests {
             vec!["models", "--all", "--json"],
             vec!["models", "--all\n"],
             vec!["models", "--model", "example/pin"],
-            vec!["--auto"],
             vec!["--choice", "light"],
             vec!["--min-terminal-score", "57"],
             vec!["benchmarks"],
             vec!["login", "--answer"],
-            vec!["--model", "a/b", "--auto"],
+            vec!["login", "--auto"],
             vec!["--prompt", "hello"],
             vec!["login", "--here"],
         ] {

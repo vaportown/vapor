@@ -83,6 +83,8 @@ fn quote(data: &Value, max_microfuel: u64) -> Option<Offer> {
     (maximum.microfuel() <= max_microfuel).then(|| Offer {
         id: MODEL.into(),
         canonical: RELEASE.into(),
+        context: INPUT,
+        max_output: OUTPUT,
         input,
         output,
         maximum,
@@ -292,7 +294,7 @@ async fn receive(
         }
     }
     let cost = stream.receipt().ok_or("usage")?.microfuel();
-    debit.settle(&stream).map_err(|_| "usage")?;
+    debit.settle(&stream, None).await.map_err(|_| "usage")?;
     let (digest, turn_only) = if stopped && usage.is_some() {
         chapter::parse_answer(&answer, input)
     } else {

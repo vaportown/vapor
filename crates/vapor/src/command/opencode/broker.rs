@@ -6,7 +6,7 @@
 //! upstream credential stays in this process.
 
 use super::{
-    Profile,
+    Profile, SessionPolicy,
     api::{self, Router},
     local::Device,
     login,
@@ -127,8 +127,43 @@ struct Debit {
 }
 
 impl Cloud {
+    /// Settle a prior interrupted generation if OpenRouter already has a final
+    /// receipt for it, so one dropped stream does not wedge the live session.
+    async fn reconcile(&self) -> Result<(), &'static str> {
+        let current = self.wallet.read()?;
+        if current.connection.as_deref() != Some(self.login.id()) || current.paused {
+            return Ok(());
+        }
+        let Some(hold) = current.pending.as_ref() else {
+            return Ok(());
+        };
+        let Some(id) = hold.generation.as_deref() else {
+            return Ok(());
+        };
+        for wait_ms in [0_u64, 250, 500] {
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            let Ok(receipt) = self.router.generation(&self.login, id).await else {
+                continue;
+            };
+            if let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+                &receipt,
+                id,
+                &hold.model,
+                hold.canonical.as_deref().unwrap_or(&hold.model),
+            ) {
+                self.wallet
+                    .update(|ledger| ledger.settle(hold.number, charge, false))?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     async fn reserve(&self) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
+        self.reconcile().await?;
         ready(&self.wallet.read()?, self.login.id())?;
         let (usage, balance, current) = tokio::try_join!(
             self.router.usage(&self.login),
@@ -179,14 +214,46 @@ impl Debit {
         })
     }
 
-    fn settle(&self, stream: &Stream) -> Result<(), &'static str> {
-        let charge = stream.receipt().ok_or(PENDING)?;
+    fn settle_charge(&self, charge: Usd) -> Result<(), &'static str> {
         self.wallet
             .update(|ledger| ledger.settle(self.number, charge, false))?;
         if charge > self.offer.maximum {
             return Err(PAUSED);
         }
         Ok(())
+    }
+
+    async fn settle(&self, stream: &Stream, cloud: Option<&Cloud>) -> Result<(), &'static str> {
+        let inline = if stream.ended() {
+            stream.receipt()
+        } else {
+            stream.finished_receipt()
+        };
+        if let Some(charge) = inline {
+            return self.settle_charge(charge);
+        }
+        // When a stream finishes cleanly without an inline usage.cost chunk,
+        // fetch the generation receipt before failing the completed turn.
+        if stream.has_finished()
+            && let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref())
+        {
+            for wait_ms in [0_u64, 200, 400] {
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                if let Ok(receipt) = cloud.router.generation(&cloud.login, id).await
+                    && let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+                        &receipt,
+                        id,
+                        &self.offer.id,
+                        &self.offer.canonical,
+                    )
+                {
+                    return self.settle_charge(charge);
+                }
+            }
+        }
+        Err(PENDING)
     }
 }
 
@@ -213,18 +280,26 @@ impl Drop for Turn {
     }
 }
 
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 async fn relay(
     mut source: Incoming,
     tx: &mpsc::Sender<Bytes>,
-    model: &str,
-    review: Review,
+    session: &Session,
     debit: Option<&Debit>,
     turn: &mut Turn,
 ) -> Result<(), &'static str> {
     let mut stream = Stream::default();
     let mut stopped = None;
     let interrupted = if debit.is_some() { PENDING } else { LOCAL };
-    while let Some(frame) = timeout(Duration::from_secs(120), source.frame())
+    let model = session.target.model();
+    let review = session.target.review();
+    let automation = session.policy.automation;
+    let cloud = match &session.target {
+        Target::Cloud(cloud) => Some(cloud),
+        Target::Local(_) => None,
+    };
+    while let Some(frame) = timeout(STREAM_IDLE_TIMEOUT, source.frame())
         .await
         .map_err(|_| interrupted)?
     {
@@ -247,11 +322,13 @@ async fn relay(
             if stopped.is_some() {
                 continue;
             }
-            if let Err(reason) = review.check_delta(&value) {
+            if let Err(reason) = review.check_delta_with(&value, automation.continue_turns) {
                 stopped = Some(reason);
                 continue;
             }
-            turn.goes_on |= value["choices"][0]["finish_reason"] == "tool_calls";
+            let finish = &value["choices"][0]["finish_reason"];
+            turn.goes_on |=
+                finish == "tool_calls" || (automation.continue_turns && finish == "length");
             value["model"] = Value::from(model);
             tx.send(Bytes::from(format!("data: {value}\n\n")))
                 .await
@@ -259,7 +336,7 @@ async fn relay(
         }
         if stream.ended() {
             if let Some(d) = debit {
-                d.settle(&stream)?;
+                d.settle(&stream, cloud).await?;
             }
             if let Some(reason) = stopped {
                 return Err(reason);
@@ -267,6 +344,16 @@ async fn relay(
             let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
             return Ok(());
         }
+    }
+    if let Some(d) = debit
+        && stream.has_finished()
+    {
+        d.settle(&stream, cloud).await?;
+        if let Some(reason) = stopped {
+            return Err(reason);
+        }
+        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+        return Ok(());
     }
     Err(interrupted)
 }
@@ -280,18 +367,12 @@ fn response(status: StatusCode, value: Value) -> Answer {
         .expect("constant JSON response")
 }
 
-fn stream(
-    source: Incoming,
-    model: String,
-    review: Review,
-    debit: Option<Debit>,
-    mut turn: Turn,
-) -> Answer {
+fn stream(source: Incoming, session: Arc<Session>, debit: Option<Debit>, mut turn: Turn) -> Answer {
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
         let failed = tokio::select! {
             () = tx.closed() => true,
-            result = relay(source, &tx, &model, review, debit.as_ref(), &mut turn) => {
+            result = relay(source, &tx, &session, debit.as_ref(), &mut turn) => {
                 if let Err(reason) = result {
                     let error = json!({"error":{"message":reason,"code":400}});
                     let event = format!("data: {error}\n\ndata: [DONE]\n\n");
@@ -382,6 +463,7 @@ impl Client {
 struct Session {
     target: Target,
     client: Client,
+    policy: SessionPolicy,
     last_paid: Mutex<Option<[u8; 32]>>,
     /// Whether the model is at work.
     works: watch::Sender<bool>,
@@ -391,7 +473,7 @@ struct Session {
 
 impl Session {
     async fn request(
-        &self,
+        self: &Arc<Self>,
         request: Request<Incoming>,
         source: SocketAddr,
     ) -> Result<Answer, &'static str> {
@@ -409,7 +491,7 @@ impl Session {
         if request.method() != Method::POST || path != endpoint {
             return Err(REFUSED);
         }
-        let bytes = api::bounded(request.into_body(), 2 * 1024 * 1024)
+        let bytes = api::bounded(request.into_body(), 16 * 1024 * 1024)
             .await
             .map_err(|_| INVALID)?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
@@ -450,7 +532,7 @@ impl Session {
                 };
                 let result = cloud
                     .router
-                    .chat(&cloud.login, data.into())
+                    .chat_interactive(&cloud.login, data.into())
                     .await
                     .map_err(|_| PENDING)?;
                 let status = result.status();
@@ -484,16 +566,10 @@ impl Session {
         {
             return Err(if debit.is_some() { PENDING } else { LOCAL });
         }
-        Ok(stream(
-            upstream.into_body(),
-            model.to_owned(),
-            review,
-            debit,
-            turn,
-        ))
+        Ok(stream(upstream.into_body(), self.clone(), debit, turn))
     }
 
-    async fn serve(&self, socket: tokio::net::TcpStream, source: SocketAddr) {
+    async fn serve(self: &Arc<Self>, socket: tokio::net::TcpStream, source: SocketAddr) {
         loopback::serve(socket, 32 * 1024, &|request| {
             async move {
                 let result = self
@@ -525,6 +601,10 @@ impl Running {
         self.session.target.model()
     }
 
+    pub(super) fn policy(&self) -> SessionPolicy {
+        self.session.policy
+    }
+
     /// Follows whether the model is at work.
     pub(super) fn works(&self) -> watch::Receiver<bool> {
         self.session.works.subscribe()
@@ -536,20 +616,26 @@ impl Running {
     }
 }
 
-pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
+pub(super) async fn start(
+    profile: Profile,
+    target: Target,
+    policy: SessionPolicy,
+) -> Result<Running, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
     let address = listener.local_addr().map_err(|_| START)?;
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
-    let child = tokio::process::Command::from(profile.launch(&target, address, &token))
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let child =
+        tokio::process::Command::from(profile.launch(&target, address, &token, policy.automation))
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
     let client = Client::new(child.id().ok_or(START)?, &token, address)?;
     let session = Arc::new(Session {
         target,
         client,
+        policy,
         last_paid: Mutex::new(None),
         works: watch::Sender::new(false),
         asked: watch::Sender::default(),

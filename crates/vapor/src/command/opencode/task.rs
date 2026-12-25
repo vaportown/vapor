@@ -4,7 +4,9 @@
 //! OpenCode sessions in Vapor's list. Vapor's screen or a mission opened them in a Rex pane, or
 //! somebody started them by hand.
 
-use super::{Action, Conversation, finish, personal, valid_model, wallet::now};
+use super::{
+    Action, Conversation, LaunchFlags, SessionPolicy, finish, personal, valid_model, wallet::now,
+};
 use crate::client::{VaporClient, spawn_session_task};
 use crate::command::{
     own_record,
@@ -80,12 +82,13 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let (reports, sender) = Reports::new(Some(id), &home, task.cwd.clone(), client);
     let resumes = task.facets.contains_key(vapor_proto::RESUME_FACET);
     reports.starting(resumes.then(|| native.clone()));
+    let saved_options = saved_options(&task);
     let started = match action(&home, &task) {
-        Ok(action) => personal(action, Some(conversation)).await,
+        Ok(action) => personal(action, Some(conversation), saved_options).await,
         Err(why) => Err(why),
     };
     if let Ok(Some(running)) = &started {
-        reports.launched(Some(native), running.model());
+        reports.launched(Some(native), running.model(), running.policy());
     }
     let result = run_client(started, prompted, &reports).await;
     reports.ended(&result, sender).await;
@@ -102,19 +105,23 @@ pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
         prompt: None,
     };
     let native = conversation.id.clone();
-    let Some(running) = personal(action, Some(conversation)).await? else {
+    let Some(running) = personal(action, Some(conversation), None).await? else {
         return Ok(0);
     };
-    let (asked, model) = (running.asked(), running.model().to_owned());
+    let (asked, model, policy) = (
+        running.asked(),
+        running.model().to_owned(),
+        running.policy(),
+    );
     let folder = folder.to_string_lossy().into_owned();
     let (reports, sender) = Reports::new(None, &home, folder, client);
-    reports.launched(None, &model);
+    reports.launched(None, &model, policy);
     let result = {
         let runs = run_client(Ok(Some(running)), false, &reports);
         tokio::pin!(runs);
         tokio::select! {
             result = &mut runs => result,
-            () = reports.begun(asked, native, &model) => runs.await,
+            () = reports.begun(asked, native, &model, policy) => runs.await,
         }
     };
     reports.ended(&result, sender).await;
@@ -165,7 +172,7 @@ impl<'a> Reports<'a> {
     }
 
     fn starting(&self, native: Option<String>) {
-        self.register(native, None);
+        self.register(native, None, SessionPolicy::default());
         // The person agrees to the cost here, and may be looking at something else.
         let asks = TaskAttention {
             kind: AttentionKind::Question,
@@ -175,18 +182,24 @@ impl<'a> Reports<'a> {
         self.status(SessionActivity::NeedsYou, Some(asks));
     }
 
-    fn launched(&self, native: Option<String>, model: &str) {
-        self.register(native, Some(model.to_owned()));
+    fn launched(&self, native: Option<String>, model: &str, policy: SessionPolicy) {
+        self.register(native, Some(model.to_owned()), policy);
     }
 
     /// OpenCode saves a conversation with its first request. Before that there is nothing to
     /// open again, so the daemon hears of the conversation only here, and of a title with it.
-    async fn begun(&self, mut asked: watch::Receiver<Option<String>>, native: String, model: &str) {
+    async fn begun(
+        &self,
+        mut asked: watch::Receiver<Option<String>>,
+        native: String,
+        model: &str,
+        policy: SessionPolicy,
+    ) {
         let title = match asked.wait_for(Option::is_some).await {
             Ok(words) => words.as_deref().and_then(title),
             Err(_) => return,
         };
-        self.launched(Some(native), model);
+        self.launched(Some(native), model, policy);
         if let Some(title) = title {
             self.event(PoolEvent::SessionTitle {
                 session_id: self.request.session_id.clone(),
@@ -195,11 +208,12 @@ impl<'a> Reports<'a> {
         }
     }
 
-    fn register(&self, native: Option<String>, model: Option<String>) {
+    fn register(&self, native: Option<String>, model: Option<String>, policy: SessionPolicy) {
         let options = model.as_ref().map(|model| {
             Box::new(vapor_providers::rex_recovery::Options {
                 model: Some(model.clone()),
-                permissions: "off".into(),
+                permissions: policy.approval_mode.as_str().into(),
+                retries: policy.automation.continue_turns,
                 ..Default::default()
             })
         });
@@ -343,13 +357,18 @@ fn new_conversation() -> String {
     format!("ses_{}", &random[..26])
 }
 
+fn saved_options(task: &TaskRecord) -> Option<&serde_json::Value> {
+    task.facets
+        .get(vapor_proto::RESUME_FACET)
+        .and_then(|resume| resume.get("options"))
+        .or_else(|| task.facets.get(vapor_providers::session_options::FACET))
+}
+
 fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let family = Started::of(task).map(|started| started.family);
     let family = family.filter(|family| family.client() == Client::OpenCode);
     // The normal local and paid start paths still check availability and ask for confirmation.
-    let saved = task
-        .facets
-        .get(vapor_providers::session_options::FACET)
+    let saved = saved_options(task)
         .and_then(|options| options["model"].as_str())
         .map(str::to_owned);
     let Some(family) = family else {
@@ -358,20 +377,35 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
         let saved = saved.filter(|_| ours);
         let id = saved.ok_or("This session doesn't run in OpenCode.")?;
         return Ok(if valid_model(&id) {
-            Action::Start(Some(id))
+            Action::Start {
+                model: Some(id),
+                flags: LaunchFlags::default(),
+            }
         } else {
-            Action::Local(Some(id))
+            Action::Local {
+                model: Some(id),
+                flags: LaunchFlags::default(),
+            }
         });
     };
     if family == Family::Local {
-        return Ok(Action::Local(saved));
+        return Ok(Action::Local {
+            model: saved,
+            flags: LaunchFlags::default(),
+        });
     }
     if saved.is_some() {
-        return Ok(Action::Start(saved));
+        return Ok(Action::Start {
+            model: saved,
+            flags: LaunchFlags::default(),
+        });
     }
     let offer = model_cache::offer(home, &login(), family);
     let offer = offer.ok_or_else(|| format!("OpenCode doesn't offer {}.", family.name()))?;
-    Ok(Action::Start(Some(offer.release)))
+    Ok(Action::Start {
+        model: Some(offer.release),
+        flags: LaunchFlags::default(),
+    })
 }
 
 #[cfg(test)]
@@ -480,7 +514,7 @@ mod tests {
         let (reports, mut messages) = reports(Some("task"));
         reports.starting(None);
         let native = "ses_abcdefghijklmnopqrstuvwxyz";
-        reports.launched(Some(native.into()), "local-test");
+        reports.launched(Some(native.into()), "local-test", SessionPolicy::default());
 
         let attach = |messages: &mut UnboundedReceiver<ToDaemon>| {
             let ToDaemon::Register(Registration::Attach(_, attachment)) =
@@ -500,10 +534,10 @@ mod tests {
             launched.request.request.native_session_id.as_deref(),
             Some(native)
         );
-        assert_eq!(
-            launched.choices.options.unwrap().model.as_deref(),
-            Some("local-test")
-        );
+        let options = launched.choices.options.unwrap();
+        assert_eq!(options.model.as_deref(), Some("local-test"));
+        assert_eq!(options.permissions, "auto");
+        assert!(options.retries);
         assert!(messages.is_empty());
     }
 
@@ -521,19 +555,22 @@ mod tests {
             assert_eq!(options.model.as_deref(), Some("gemma:2b"));
             adopted.request.native_session_id
         };
-        reports.launched(None, "gemma:2b");
+        let policy = SessionPolicy::default();
+        reports.launched(None, "gemma:2b", policy);
         assert_eq!(adopted(&mut messages), None);
 
         // Nobody asked for anything.
         let asked = watch::Sender::new(None);
         let ends = asked.subscribe();
         drop(asked);
-        reports.begun(ends, "ses_1".into(), "gemma:2b").await;
+        reports
+            .begun(ends, "ses_1".into(), "gemma:2b", policy)
+            .await;
         assert!(messages.is_empty());
 
         let asked = watch::Sender::new(Some("@README.md  Shorten this\nand that".to_owned()));
         reports
-            .begun(asked.subscribe(), "ses_1".into(), "gemma:2b")
+            .begun(asked.subscribe(), "ses_1".into(), "gemma:2b", policy)
             .await;
         assert_eq!(adopted(&mut messages).as_deref(), Some("ses_1"));
         let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
@@ -559,9 +596,21 @@ mod tests {
             action(Path::new("/"), &task.unwrap())
         };
         let paid = "qwen/qwen4-coder".to_owned();
-        assert_eq!(of("opencode", &paid), Ok(Action::Start(Some(paid.clone()))));
+        assert_eq!(
+            of("opencode", &paid),
+            Ok(Action::Start {
+                model: Some(paid.clone()),
+                flags: LaunchFlags::default(),
+            })
+        );
         for local in ["gemma:2b", "hf.co/lab/model:q4"] {
-            assert_eq!(of("opencode", local), Ok(Action::Local(Some(local.into()))));
+            assert_eq!(
+                of("opencode", local),
+                Ok(Action::Local {
+                    model: Some(local.into()),
+                    flags: LaunchFlags::default(),
+                })
+            );
         }
         assert!(of("claude:a", "opus").is_err());
     }
@@ -598,7 +647,10 @@ mod tests {
         );
         assert_eq!(
             action(Path::new("/"), &task),
-            Ok(Action::Local(Some("local-test".into())))
+            Ok(Action::Local {
+                model: Some("local-test".into()),
+                flags: LaunchFlags::default(),
+            })
         );
         let next = conversation(&task).unwrap();
         assert_eq!(next.id, first.id);
@@ -620,11 +672,52 @@ mod tests {
             }));
             action(home.path(), &task.unwrap())
         };
-        assert_eq!(of("local"), Ok(Action::Local(None)));
-        let Ok(Action::Start(Some(kimi))) = of("kimi") else {
+        assert_eq!(
+            of("local"),
+            Ok(Action::Local {
+                model: None,
+                flags: LaunchFlags::default(),
+            })
+        );
+        let Ok(Action::Start {
+            model: Some(kimi), ..
+        }) = of("kimi")
+        else {
             panic!("Kimi has no release")
         };
         assert!(super::super::valid_model(&kimi), "{kimi}");
         assert!(of("opus").is_err());
+    }
+
+    #[test]
+    fn reopened_sessions_read_saved_options_from_resume_facet() {
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+            "account_id": "opencode",
+            "facets": {
+                vapor_proto::RESUME_FACET: {
+                    "id": "ses_12345678901234567890123456",
+                    "options": {"model": "qwen/qwen4-coder", "permissions": "no-copy:off", "retries": false}
+                }
+            },
+        }))
+        .unwrap();
+        let opts = saved_options(&task).expect("resume options");
+        assert_eq!(opts["permissions"], "no-copy:off");
+        assert_eq!(
+            action(Path::new("/"), &task),
+            Ok(Action::Start {
+                model: Some("qwen/qwen4-coder".into()),
+                flags: LaunchFlags::default(),
+            })
+        );
+        // Resume options take precedence over session_options::FACET when both exist.
+        task.facets.insert(
+            vapor_providers::session_options::FACET.into(),
+            json!({"model": "other/model", "permissions": "auto", "retries": true}),
+        );
+        assert_eq!(saved_options(&task).unwrap()["permissions"], "no-copy:off");
     }
 }
