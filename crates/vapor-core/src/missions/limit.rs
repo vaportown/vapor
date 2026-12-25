@@ -279,6 +279,7 @@ impl View<'_> {
                 grouped(old)
             ),
             choices: vec![raise(limit), keep(old)],
+            expires: None,
         });
         let text = format!("Asked the person {wish}.");
         work.line(Author::Chat, EntryKind::Question, text, None);
@@ -362,6 +363,7 @@ impl Work<'_> {
                                again. Go on without the count, wait, or pause?"
                         .into(),
                     choices: vec![GO_ON.into(), WAIT.into(), PAUSE.into()],
+                    expires: None,
                 });
             }
         }
@@ -410,6 +412,7 @@ impl Work<'_> {
                 "{text} Raise the limit, wait, or pause? You can also answer with another number."
             ),
             choices: vec![raise(Limit::Fuel(more)), WAIT.into(), PAUSE.into()],
+            expires: None,
         });
     }
 

@@ -432,6 +432,7 @@ impl Bed {
             brief,
             folder: folder.to_string_lossy().into(),
             by: Author::Person,
+            auto_stop: None,
         };
         let id = self.db().create_mission(&new, self.now()).unwrap().0.id;
         let chat = chat(&id, &format!("{id}-chat"));
@@ -1325,7 +1326,10 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
             messages: Vec::new(),
             asks: Vec::new(),
             withdraw: Vec::new(),
+            notices: Vec::new(),
+            clear_notices: Vec::new(),
             limit: None,
+            auto_stop: None,
         };
         let host = &state.host_id().0;
         assert!(db.step_mission(host, &step, bed.now()).unwrap());
@@ -1547,6 +1551,7 @@ async fn a_paused_mission_can_open_and_reopen_its_chat() {
         brief: "Fix uploads.".into(),
         folder: "/".into(),
         by: Author::Person,
+        auto_stop: None,
     };
     let id = db.create_mission(&new, T0).unwrap().0.id;
     // A worker can hold this lock for as long as Rex takes to reply.
@@ -1660,6 +1665,7 @@ async fn a_pane_that_opens_into_a_pause_starts_nothing_and_closes() {
         brief: "Fix uploads.".into(),
         folder: "/".into(),
         by: Author::Person,
+        auto_stop: None,
     };
     let id = db.create_mission(&new, T0).unwrap().0.id;
     let key = format!("{id}-w1");

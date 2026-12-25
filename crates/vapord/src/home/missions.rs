@@ -20,7 +20,9 @@ use axum::routing::post;
 use axum::{Extension, Json, Router};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use vapor_core::missions::{Count, Manager, Stage, Worker as Hired, for_a_model, model_for, shown};
+use vapor_core::missions::{
+    Count, Manager, Stage, StopOutcome, Worker as Hired, for_a_model, model_for, shown,
+};
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::TaskState;
@@ -29,8 +31,8 @@ use vapor_proto::home::{
     Refusal, Role, Secs, Session, SessionState, Target,
 };
 use vapor_proto::missions::{
-    self as wire, Act, Author, Entry, EntryKind, Limit, MissionRecord, Shown, Status, Worker,
-    mission_of,
+    self as wire, Act, Author, Entry, EntryKind, Limit, MissionRecord, Shown, Status, StopPolicy,
+    Worker, mission_of,
 };
 use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
@@ -193,6 +195,8 @@ fn on_the_screen(
         limit: mission.limit,
         models: mission.models.clone(),
         every: mission.every_secs,
+        auto_stop: mission.auto_stop,
+        failed: manager.stop.outcome == Some(StopOutcome::Failed),
     }
 }
 
@@ -290,7 +294,7 @@ pub(crate) async fn start(
     folder: Option<String>,
 ) -> Reply {
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
-    let id = create(state, key, prompt, folder, Author::Person).await?;
+    let id = create(state, key, prompt, folder, Author::Person, None).await?;
     Ok(HomeReply::Started { id })
 }
 
@@ -300,6 +304,7 @@ async fn create(
     prompt: String,
     folder: String,
     by: Author,
+    auto_stop: Option<StopPolicy>,
 ) -> Result<String, No> {
     if let Err(missing) = actions::exists(&folder) {
         // The original start may have committed before the project moved.
@@ -314,6 +319,7 @@ async fn create(
         brief: prompt,
         folder,
         by,
+        auto_stop,
     };
     let daemon = state.clone();
     let mission = db(state, move |db, now| {
@@ -534,6 +540,7 @@ These commands act on this mission:
     vapor mission edit --title \"TITLE\"
     vapor mission edit --brief-stdin < FILE
     vapor mission edit --every 1d --next 2026-12-24T09:00:00-04:00
+    vapor mission edit --until-done --max-checks 5 --until 6h
     vapor mission edit --limit 500
     vapor mission worker start \"BRIEF\"
     vapor mission worker tell w2 \"TEXT\"
@@ -754,7 +761,12 @@ async fn answer(
 ) -> Result<wire::Reply, No> {
     use wire::Request;
     match request {
-        Request::Create { brief, folder, key } => {
+        Request::Create {
+            brief,
+            folder,
+            key,
+            auto_stop,
+        } => {
             if !matches!(caller, Caller::Person | Caller::Agent(_)) {
                 return Err(No::new(
                     Refusal::Failed,
@@ -776,11 +788,14 @@ async fn answer(
             let author = caller.author();
             // A brief piped from a file often ends in a newline. Keep the original
             // text on the mission, but match a retry typed at the prompt.
-            let input =
-                serde_json::to_vec(&(&author, &folder, brief.trim_end_matches(['\r', '\n']), key))
-                    .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
+            let trimmed = brief.trim_end_matches(['\r', '\n']);
+            let input = match auto_stop {
+                Some(policy) => serde_json::to_vec(&(&author, &folder, trimmed, key, policy)),
+                None => serde_json::to_vec(&(&author, &folder, trimmed, key)),
+            }
+            .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
             let key = format!("cli/{:x}", Sha256::digest(input));
-            let id = create(state, key, brief, folder, author).await?;
+            let id = create(state, key, brief, folder, author, auto_stop).await?;
             show(state, caller, id, 0).await
         }
         Request::List { all } => {
@@ -817,6 +832,15 @@ async fn answer(
                 && *caller != Caller::Person
             {
                 return Err(ask_for_more(state, id, limit).await);
+            }
+            if let Some(auto_stop) = edit.auto_stop
+                && auto_stop.loosens(mission.auto_stop)
+                && *caller != Caller::Person
+            {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can turn auto-stop off or relax its bounds.",
+                ));
             }
             edit.folder.as_deref().map(actions::exists).transpose()?;
             let (at, by, session) = (id.clone(), caller.author(), caller.session());

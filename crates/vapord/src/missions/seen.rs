@@ -376,6 +376,7 @@ mod tests {
             brief: "Check examples.".into(),
             folder: "/work/app".into(),
             by: Author::Person,
+            auto_stop: None,
         };
         let (mut mission, _) = db.create_mission(&new, 1).unwrap();
         mission.chat = Some("chat".into());

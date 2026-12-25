@@ -1,0 +1,497 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use vapor_proto::home::{Client, Family};
+
+const T0: Secs = 1_798_000_000;
+
+struct Bed {
+    mission: MissionRecord,
+    manager: Manager,
+    log: Vec<Entry>,
+    seen: Seen,
+    now: Secs,
+    asks: Vec<Question>,
+    notices: Vec<Notice>,
+    cleared: Vec<String>,
+}
+
+impl Bed {
+    fn new(policy: StopPolicy) -> Self {
+        let mission = MissionRecord {
+            id: "m-dns".into(),
+            title: "Verify DNS records".into(),
+            brief: "Check DNS propagation every 15 minutes until verified, then stop.".into(),
+            folder: "/tmp/vapor".into(),
+            status: Status::Active,
+            status_line: String::new(),
+            done: false,
+            check_at: Some(T0 + 120),
+            every_secs: None,
+            run_at: None,
+            chat: Some("m-dns-chat".into()),
+            max_workers: 2,
+            models: Vec::new(),
+            limit: None,
+            auto_stop: Some(policy),
+            read_to: 0,
+            last_line: 1,
+            revision: 1,
+            brief_revision: 1,
+            created: T0,
+            updated: T0,
+        };
+        let log = vec![Entry {
+            seq: 1,
+            at: T0,
+            author: Author::Person,
+            kind: EntryKind::Brief,
+            text: mission.brief.clone(),
+            session: None,
+            key: None,
+        }];
+        let mut seen = Seen {
+            sessions: BTreeMap::new(),
+            turn: None,
+            room: Room::Free(Login {
+                id: AccountId("claude:a".into()),
+                client: Client::Claude,
+            }),
+            rex: true,
+            folder: Folder::Own,
+            usual: Family::Opus,
+            week: None,
+            count_fails: false,
+        };
+        seen.sessions.insert(
+            "m-dns-chat".into(),
+            SeenSession {
+                doing: Doing::Idle { since: T0 },
+                turn: None,
+                silent: 0,
+                landing: None,
+                elsewhere: None,
+            },
+        );
+        Self {
+            mission,
+            manager: Manager::default(),
+            log,
+            seen,
+            now: T0,
+            asks: Vec::new(),
+            notices: Vec::new(),
+            cleared: Vec::new(),
+        }
+    }
+
+    fn view(&self) -> View<'_> {
+        let unread = self
+            .log
+            .iter()
+            .position(|e| e.seq > self.mission.read_to)
+            .map_or(&[][..], |i| &self.log[i..]);
+        View {
+            mission: &self.mission,
+            manager: &self.manager,
+            unread,
+            seen: &self.seen,
+            now: self.now,
+        }
+    }
+
+    fn apply_step(&mut self, step: Option<Step>) {
+        let Some(step) = step else { return };
+        self.manager = step.manager;
+        self.mission.status = step.status;
+        self.mission.status_line = step.status_line;
+        self.mission.done = step.done;
+        self.mission.check_at = step.check_at;
+        self.mission.run_at = step.run_at;
+        self.mission.read_to = step.read_to;
+        if let Some(auto_stop) = step.auto_stop {
+            self.mission.auto_stop = auto_stop.policy();
+        }
+        for line in step.lines {
+            let seq = self.mission.last_line + 1;
+            self.mission.last_line = seq;
+            self.log.push(Entry {
+                seq,
+                at: self.now,
+                author: line.author,
+                kind: line.kind,
+                text: line.text,
+                session: line.session,
+                key: line.key,
+            });
+        }
+        for key in step.withdraw {
+            self.asks.retain(|q| q.key != key);
+        }
+        for ask in step.asks {
+            self.asks.retain(|q| q.key != ask.key);
+            self.asks.push(ask);
+        }
+        for key in step.clear_notices {
+            self.notices.retain(|n| n.key != key);
+            self.cleared.push(key);
+        }
+        for notice in step.notices {
+            self.notices.retain(|n| n.key != notice.key);
+            self.notices.push(notice);
+        }
+        self.mission.revision += 1;
+    }
+
+    fn wait(&mut self, secs: Secs) {
+        self.now += secs;
+        self.look();
+    }
+
+    fn look(&mut self) {
+        let step = self.view().look();
+        self.apply_step(step);
+    }
+
+    fn answer_turn(&mut self, status: &str, done: bool, next_secs: Secs, actions: Vec<Act>) {
+        let id = self.manager.turn.as_ref().expect("expected turn").id;
+        let step = self.view().ended(
+            id,
+            Outcome::Answer(
+                ManagerAnswer {
+                    status: status.into(),
+                    next_check: String::new(),
+                    done,
+                    actions,
+                },
+                self.now + next_secs,
+            ),
+        );
+        self.apply_step(step);
+    }
+
+    fn push_entry(&mut self, author: Author, kind: EntryKind, text: &str, key: Option<String>) {
+        let seq = self.mission.last_line + 1;
+        self.mission.last_line = seq;
+        self.log.push(Entry {
+            seq,
+            at: self.now,
+            author,
+            kind,
+            text: text.into(),
+            session: None,
+            key,
+        });
+    }
+}
+
+#[test]
+fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    bed.answer_turn(
+        "DNS records propagated and verified.",
+        true,
+        15 * MINUTE,
+        vec![],
+    );
+
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(bed.mission.done);
+    assert_eq!(bed.mission.check_at, None);
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+    assert_eq!(
+        shown(&bed.mission, &bed.manager, false, |_| Some(
+            SessionState::Done
+        )),
+        MissionState::Done
+    );
+    assert_eq!(bed.notices.len(), 1);
+    assert_eq!(bed.notices[0].key, LIFECYCLE);
+    assert!(!bed.notices[0].failed);
+    assert_eq!(bed.notices[0].choices, vec![ARCHIVE, KEEP_PAUSED]);
+    assert!(bed.notices[0].body.contains("propagated and verified"));
+
+    // Subsequent looks schedule nothing further.
+    bed.wait(7 * DAY);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.mission.check_at, None);
+    assert_eq!(bed.manager.turn, None);
+}
+
+#[test]
+fn auto_stop_waits_for_live_worker_before_shutting_off() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    bed.answer_turn(
+        "Starting final Gmail check.",
+        true,
+        15 * MINUTE,
+        vec![Act::Start {
+            client: Client::Claude,
+            model: Family::Opus,
+            effort: None,
+            brief: "Verify Gmail DKIM header.".into(),
+        }],
+    );
+
+    // Worker is queued, so mission stays active until worker completes.
+    assert_eq!(bed.mission.status, Status::Active);
+    assert!(bed.notices.is_empty());
+
+    // An open worker that is idle and no longer owes a result does not block auto-stop.
+    bed.manager.workers[0].stage = Stage::Open;
+    bed.manager.workers[0].session = Some("m-dns-w1".into());
+    bed.manager.workers[0].owes = false;
+    bed.seen.sessions.insert(
+        "m-dns-w1".into(),
+        SeenSession {
+            doing: Doing::Idle { since: bed.now },
+            turn: None,
+            silent: 0,
+            landing: None,
+            elsewhere: None,
+        },
+    );
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+    assert_eq!(bed.notices.len(), 1);
+    assert!(!bed.notices[0].failed);
+}
+
+#[test]
+fn manual_resume_after_failed_stop_resets_check_counter_and_extends_past_deadline() {
+    let deadline = T0 + 2 * HOUR;
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(1),
+        until: Some(deadline),
+    });
+    bed.wait(120);
+    bed.answer_turn("Still waiting.", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.stop.checks, 1);
+
+    // Expire past the deadline so it ends as failed.
+    bed.now = deadline + ASK_EXPIRY;
+    bed.push_entry(
+        Author::Vapor,
+        EntryKind::Problem,
+        "Nobody answered this question in time.",
+        Some(serde_json::json!({"expired": STOP_LIMIT}).to_string()),
+    );
+    bed.look();
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Failed));
+    assert_eq!(bed.notices.len(), 1);
+
+    // Person manually resumes: check counter resets, deadline extends past now, notice clears.
+    bed.mission.status = Status::Active;
+    bed.mission.check_at = Some(bed.now);
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(bed.manager.stop.outcome, None);
+    assert_eq!(bed.manager.stop.checks, 0);
+    assert!(bed.mission.auto_stop.unwrap().until.unwrap() > bed.now);
+    assert!(bed.notices.is_empty());
+}
+
+#[test]
+fn check_limit_pauses_asks_and_expires_to_failed_with_problem_notice() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(2),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("DKIM still pending (1).", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(bed.manager.stop.checks, 1);
+    assert!(bed.asks.is_empty());
+
+    bed.wait(15 * MINUTE);
+    bed.answer_turn("DKIM still pending (2).", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.mission.check_at, None);
+    assert_eq!(
+        shown(&bed.mission, &bed.manager, true, |_| Some(
+            SessionState::Done
+        )),
+        MissionState::NeedsYou
+    );
+    assert_eq!(bed.asks.len(), 1);
+    assert_eq!(bed.asks[0].key, STOP_LIMIT);
+    assert_eq!(bed.asks[0].choices, vec!["Allow 2 more checks", END_FAILED]);
+    assert_eq!(bed.asks[0].expires, Some(bed.now + ASK_EXPIRY));
+
+    // Question expires unanswered -> mission ends as failed with a Problem notice.
+    bed.now += ASK_EXPIRY;
+    bed.push_entry(
+        Author::Vapor,
+        EntryKind::Problem,
+        "Nobody answered this question in time.",
+        Some(serde_json::json!({"expired": STOP_LIMIT}).to_string()),
+    );
+    bed.look();
+
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Failed));
+    assert_eq!(bed.manager.stop.asked, None);
+    assert_eq!(bed.notices.len(), 1);
+    assert!(bed.notices[0].failed);
+    assert_eq!(bed.notices[0].title, "Mission failed");
+    assert_eq!(bed.notices[0].choices, vec![ARCHIVE, KEEP_PAUSED]);
+}
+
+#[test]
+fn extending_check_limit_resumes_and_raises_bound() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("DKIM pending.", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.asks[0].choices[0], "Allow 1 more check");
+
+    bed.push_entry(
+        Author::Person,
+        EntryKind::Answer,
+        "Answer: Allow 1 more check",
+        Some(serde_json::json!([STOP_LIMIT, "Allow 1 more check"]).to_string()),
+    );
+    bed.look();
+
+    assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(
+        bed.mission.auto_stop,
+        Some(StopPolicy {
+            max_checks: Some(2),
+            until: None,
+        })
+    );
+    assert_eq!(bed.manager.stop.asked, None);
+    assert_eq!(bed.manager.stop.outcome, None);
+}
+
+#[test]
+fn deadline_clamps_next_check_and_end_as_failed_stops_mission() {
+    let deadline = T0 + 2 * HOUR;
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: None,
+        until: Some(deadline),
+    });
+    bed.wait(120);
+    // Manager asks to check in 6 hours, beyond the 2-hour deadline.
+    bed.answer_turn("Still waiting.", false, 6 * HOUR, vec![]);
+    assert_eq!(bed.mission.check_at, Some(deadline));
+
+    // At the deadline, Vapor pauses and asks before starting another check.
+    bed.now = deadline;
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.turn, None);
+    assert_eq!(bed.asks.len(), 1);
+    assert_eq!(bed.asks[0].choices, vec!["Extend 2 hours", END_FAILED]);
+
+    // Person chooses End as failed.
+    bed.push_entry(
+        Author::Person,
+        EntryKind::Answer,
+        "Answer: End as failed",
+        Some(serde_json::json!([STOP_LIMIT, END_FAILED]).to_string()),
+    );
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Failed));
+    assert_eq!(bed.notices.len(), 1);
+    assert!(bed.notices[0].failed);
+}
+
+#[test]
+fn manual_resume_after_bound_pause_withdraws_question_and_extends() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("Not ready.", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.asks.len(), 1);
+
+    // Person manually resumes via `vapor mission resume`.
+    bed.mission.status = Status::Active;
+    bed.mission.check_at = Some(bed.now);
+    bed.look();
+
+    assert_eq!(bed.mission.status, Status::Active);
+    assert!(bed.asks.is_empty());
+    assert_eq!(
+        bed.mission.auto_stop,
+        Some(StopPolicy {
+            max_checks: Some(2),
+            until: None,
+        })
+    );
+}
+
+#[test]
+fn manager_cannot_use_reserved_stop_limit_key() {
+    let bed = Bed::new(StopPolicy::default());
+    let err = bed
+        .view()
+        .act(
+            &Author::Manager,
+            &Act::Ask {
+                key: STOP_LIMIT.into(),
+                question: "Fake".into(),
+                choices: vec![],
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("Use another key"));
+}
+
+#[test]
+fn auto_stop_loosens_enforces_person_only_relaxation() {
+    let capped = Some(StopPolicy {
+        max_checks: Some(5),
+        until: Some(T0 + HOUR),
+    });
+    assert!(AutoStop::Off.loosens(capped));
+    assert!(
+        AutoStop::WhenDone(StopPolicy {
+            max_checks: Some(6),
+            until: Some(T0 + HOUR)
+        })
+        .loosens(capped)
+    );
+    assert!(
+        AutoStop::WhenDone(StopPolicy {
+            max_checks: None,
+            until: Some(T0 + HOUR)
+        })
+        .loosens(capped)
+    );
+    assert!(
+        AutoStop::WhenDone(StopPolicy {
+            max_checks: Some(5),
+            until: Some(T0 + 2 * HOUR)
+        })
+        .loosens(capped)
+    );
+    assert!(
+        !AutoStop::WhenDone(StopPolicy {
+            max_checks: Some(5),
+            until: Some(T0 + HOUR)
+        })
+        .loosens(capped)
+    );
+    assert!(
+        !AutoStop::WhenDone(StopPolicy {
+            max_checks: Some(3),
+            until: Some(T0 + 30 * MINUTE)
+        })
+        .loosens(capped)
+    );
+    assert!(!AutoStop::WhenDone(StopPolicy::default()).loosens(None));
+}

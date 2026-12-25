@@ -6688,6 +6688,7 @@ mod tests {
                     brief: "Land pull request #12.".into(),
                     folder: h.dir.path().to_string_lossy().into_owned(),
                     by: Author::Person,
+                    auto_stop: None,
                 },
                 DaemonState::now_secs(),
             )

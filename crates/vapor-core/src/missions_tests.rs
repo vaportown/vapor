@@ -98,6 +98,7 @@ impl Bed {
                 max_workers: 4,
                 models: Vec::new(),
                 limit: None,
+                auto_stop: None,
                 read_to: 0,
                 last_line: 0,
                 revision: 1,

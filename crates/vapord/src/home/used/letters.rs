@@ -87,6 +87,7 @@ mod tests {
                 brief: "Check the examples.".into(),
                 folder: folder.to_string_lossy().into_owned(),
                 by: vapor_proto::missions::Author::Person,
+                auto_stop: None,
             };
             db.create_mission(&new, n as u64).unwrap();
         }

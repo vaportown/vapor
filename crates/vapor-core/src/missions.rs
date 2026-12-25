@@ -19,8 +19,10 @@
 //!    doesn't come is stopped for good before there is another opening.
 
 mod limit;
+pub mod stop;
 
 pub use limit::{Count, FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
+pub use stop::StopOutcome;
 
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
@@ -31,7 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, MissionState, ModelRow, Secs, SessionState};
 use vapor_proto::missions::{
-    ANSWER, Act, Author, Entry, EntryKind, Limit, ManagerAnswer, MissionRecord, NO_ANSWER, Status,
+    ANSWER, Act, Author, AutoStop, Entry, EntryKind, Limit, ManagerAnswer, MissionRecord,
+    NO_ANSWER, Status,
 };
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, MessageDeliveryMode};
@@ -134,6 +137,7 @@ pub struct Manager {
     /// The person closed the whole Rex group, which paused the mission.
     pub group: Option<Group>,
     pub limit: Held,
+    pub stop: stop::Held,
     /// The newest answer that the program itself acted on.
     pub heard: u64,
     /// The sessions of an archived mission were told to close.
@@ -536,6 +540,18 @@ pub struct Question {
     pub key: String,
     pub question: String,
     pub choices: Vec<String>,
+    /// When the question expires and its safe default takes effect.
+    pub expires: Option<Secs>,
+}
+
+/// A mission lifecycle notice in Needs You (finished work or failed stop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub failed: bool,
+    pub choices: Vec<String>,
 }
 
 /// What changes in a mission in one transaction.
@@ -553,8 +569,12 @@ pub struct Step {
     pub messages: Vec<(String, String)>,
     pub asks: Vec<Question>,
     pub withdraw: Vec<String>,
+    pub notices: Vec<Notice>,
+    pub clear_notices: Vec<String>,
     /// The person chose another limit.
     pub limit: Option<Limit>,
+    /// The person or a resume extended an auto-stop bound.
+    pub auto_stop: Option<AutoStop>,
 }
 
 impl Step {
@@ -919,6 +939,10 @@ pub fn shown(
     session: impl Fn(&str) -> Option<SessionState>,
 ) -> MissionState {
     match mission.status {
+        Status::Paused if manager.stop.asked.is_some() => return MissionState::NeedsYou,
+        Status::Paused if mission.done && manager.stop.outcome == Some(StopOutcome::Finished) => {
+            return MissionState::Done;
+        }
         Status::Paused => return MissionState::Paused,
         Status::Archived => return MissionState::Archived,
         Status::Active => {}
@@ -1004,6 +1028,7 @@ impl<'a> View<'a> {
             work.worker(i);
         }
         work.answer();
+        work.stop();
         if work.active() {
             work.schedule();
             work.start_workers();
@@ -1143,6 +1168,8 @@ impl<'a> View<'a> {
                         work = Work::new(self);
                         work.step.manager.turn = None;
                         work.trouble(turn, why);
+                    } else {
+                        work.stop();
                     }
                 }
             }
@@ -1329,6 +1356,7 @@ pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
                                    paused. Do they go on?"
                             .into(),
                         choices: vec![RESUME_ALL.into(), LEAVE_THEM.into()],
+                        expires: None,
                     });
                 }
             }
@@ -2179,6 +2207,7 @@ impl<'a> Work<'a> {
                 key: FAILING.into(),
                 question,
                 choices: vec!["Try again now".into(), PAUSE.into()],
+                expires: None,
             });
         }
     }
@@ -2236,6 +2265,9 @@ impl<'a> Work<'a> {
         let manager = &mut self.step.manager;
         let before = if mission.done { manager.done } else { 0 };
         manager.done = if answer.done { before + 1 } else { 0 };
+        if mission.auto_stop.is_some() && !answer.done {
+            manager.stop.checks = manager.stop.checks.saturating_add(1);
+        }
         manager.look_at = Some(if answer.done {
             now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
         } else {
@@ -2347,7 +2379,8 @@ impl<'a> Work<'a> {
             }
             // Only the rules that asked these questions can take them back.
             Act::Ask { key, .. } | Act::Withdraw { key }
-                if [FAILING, GROUP, limit::LIMIT, limit::COUNT].contains(&key.as_str())
+                if [FAILING, GROUP, limit::LIMIT, limit::COUNT, stop::STOP_LIMIT]
+                    .contains(&key.as_str())
                     || key.starts_with(SESSION_FAILURE) =>
             {
                 return Err(format!("Use another key than {key}."));
@@ -2370,6 +2403,7 @@ impl<'a> Work<'a> {
                     key: key.clone(),
                     question,
                     choices,
+                    expires: None,
                 });
                 self.line(by.clone(), EntryKind::Question, text, None);
             }
@@ -2429,6 +2463,9 @@ impl<'a> Work<'a> {
             spare -= usize::from(drop);
             !drop
         });
+        let deadline = self
+            .stop_deadline()
+            .filter(|_| self.step.status == Status::Active);
         let manager = &mut self.step.manager;
         if manager.turn.is_none() {
             manager.queued = false;
@@ -2438,6 +2475,7 @@ impl<'a> Work<'a> {
             None => self.wait.or(manager.look_at).unwrap_or(self.view.now),
         };
         let next = self.step.run_at.map_or(next, |run| next.min(run));
+        let next = deadline.map_or(next, |until| next.min(until));
         let workers = manager
             .workers
             .iter()
@@ -2508,6 +2546,7 @@ fn failure_question(name: &str, attempts: u32, why: &str) -> Question {
             "{who} failed {attempts} times in a row. What should the manager try next?\n\nLast error\n{reason}"
         ),
         choices: Vec::new(),
+        expires: None,
     }
 }
 
@@ -2526,7 +2565,10 @@ fn unchanged(view: View<'_>) -> Step {
         messages: Vec::new(),
         asks: Vec::new(),
         withdraw: Vec::new(),
+        notices: Vec::new(),
+        clear_notices: Vec::new(),
         limit: None,
+        auto_stop: None,
     }
 }
 

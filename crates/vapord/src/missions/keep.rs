@@ -320,6 +320,7 @@ fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
         brief: "Check the examples.".into(),
         folder: "/work".into(),
         by: Author::Person,
+        auto_stop: None,
     };
     let (mission, _) = db.create_mission(&new, 0).unwrap();
     let now = mission.check_at.unwrap();

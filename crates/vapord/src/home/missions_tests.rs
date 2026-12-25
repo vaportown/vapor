@@ -113,6 +113,7 @@ fn create_request(state: &DaemonState, key: Option<&str>) -> Request {
         brief: "Check the examples\nReport each failure.".into(),
         folder: folder(state),
         key: key.map(str::to_owned),
+        auto_stop: None,
     }
 }
 
@@ -302,6 +303,7 @@ async fn a_retry_can_read_its_mission_after_the_original_folder_moves() {
         brief: "Check the examples".into(),
         folder: dir.path().to_str().unwrap().into(),
         key: None,
+        auto_stop: None,
     };
     let Said::Mission { mission } = ask(&state, &token, &request).await else {
         panic!()
@@ -322,16 +324,19 @@ async fn malformed_create_requests_leave_no_mission() {
             brief: "Run the examples with DB_PASSWORD=hunter2.".into(),
             folder: folder(&state),
             key: None,
+            auto_stop: None,
         },
         Request::Create {
             brief: " ".into(),
             folder: folder(&state),
             key: None,
+            auto_stop: None,
         },
         Request::Create {
             brief: "Review".into(),
             folder: "relative".into(),
             key: None,
+            auto_stop: None,
         },
         create_request(&state, Some("")),
         create_request(&state, Some("bad/key")),
@@ -604,7 +609,10 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
             messages: Vec::new(),
             asks: Vec::new(),
             withdraw: Vec::new(),
+            notices: Vec::new(),
+            clear_notices: Vec::new(),
             limit: None,
+            auto_stop: None,
         };
         assert!(db.step_mission("host", &step, now).unwrap());
     }
@@ -894,6 +902,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         max_workers: 4,
         models: Vec::new(),
         limit: None,
+        auto_stop: None,
         read_to: 0,
         last_line: 3,
         revision: 1,
@@ -1331,4 +1340,211 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
     let queued = worker("w2", Stage::Queued);
     let words = waits(&queued, &mission, &full, |_| None);
     assert_eq!(words.as_deref(), Some("waits for the limit"));
+}
+
+#[tokio::test]
+async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
+    use vapor_proto::home::Given;
+    use vapor_proto::missions::{AutoStop, StopPolicy};
+
+    let (_home, state) = state();
+    let policy = StopPolicy {
+        max_checks: Some(2),
+        until: None,
+    };
+    let req = Request::Create {
+        brief: "Watch DNS propagation until verified, then stop.".into(),
+        folder: folder(&state),
+        key: Some("auto-stop-e2e".into()),
+        auto_stop: Some(policy),
+    };
+    let Said::Mission { mission: created } = ask(&state, "person", &req).await else {
+        panic!("expected mission creation");
+    };
+    let id = created.mission.id.clone();
+    assert_eq!(created.mission.auto_stop, Some(policy));
+
+    // Mission chat cannot turn auto-stop off or loosen its bounds, but can tighten.
+    let (_, chat_token) = session(&state, "m-chat", Some((&id, Role::Chat))).await;
+    let loosen = Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            auto_stop: Some(AutoStop::Off),
+            ..Edit::default()
+        },
+    };
+    assert!(refused(&ask(&state, &chat_token, &loosen).await));
+    let tighten = Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            auto_stop: Some(AutoStop::WhenDone(StopPolicy {
+                max_checks: Some(1),
+                until: None,
+            })),
+            ..Edit::default()
+        },
+    };
+    assert!(!refused(&ask(&state, &chat_token, &tighten).await));
+
+    // Clean completion via manager turn shuts off the mission and opens a Review notice.
+    let db = state.vapor_store().unwrap();
+    let now = DaemonState::now_secs() + 180;
+    let step_mission = |answer: Option<(&str, bool)>, at: Secs| loop {
+        let found = db.managed_mission(&id).unwrap().unwrap();
+        let manager = Manager::decode(&found.manager).unwrap();
+        let turn = manager.turn.as_ref().map(|t| t.id);
+        let view = View {
+            mission: &found.mission,
+            manager: &manager,
+            unread: &found.unread,
+            seen: &Seen {
+                sessions: Default::default(),
+                turn,
+                room: Room::Free(Login {
+                    id: AccountId("claude:work".into()),
+                    client: Client::Claude,
+                }),
+                rex: true,
+                folder: Folder::Own,
+                usual: Family::Opus,
+                week: None,
+                count_fails: false,
+            },
+            now: at,
+        };
+        let step = if let (Some(turn_id), Some((status, done))) = (turn, answer) {
+            let reply = ManagerAnswer {
+                status: status.into(),
+                next_check: String::new(),
+                done,
+                actions: Vec::new(),
+            };
+            view.ended(turn_id, Outcome::Answer(reply, at + 900))
+        } else {
+            view.look()
+        };
+        let Some(step) = step else { break };
+        let stored = crate::missions::stored(&found.mission, step);
+        assert!(db.step_mission(&state.host_id().0, &stored, at).unwrap());
+        if answer.is_some() {
+            break;
+        }
+    };
+
+    step_mission(None, now);
+    step_mission(Some(("DNS propagation verified.", true)), now + 5);
+
+    let needs = crate::home::needs::read(&state);
+    let notice = needs
+        .iter()
+        .find(|n| n.mission.as_deref() == Some(id.as_str()))
+        .expect("expected finish notice");
+    assert_eq!(notice.kind, NeedKind::Review);
+    assert!(!notice.failed);
+    assert!(notice.text.contains("Mission finished"));
+    assert!(notice.text.contains("DNS propagation verified."));
+    let shown = read(&state, &[], &needs);
+    let row = shown.iter().find(|m| m.id == id).unwrap();
+    assert_eq!(row.state, MissionState::Done);
+    assert_eq!(row.next_check, None);
+    assert!(!row.failed);
+
+    // Answering "Archive" (option 0) archives the mission atomically.
+    crate::home::needs::answer(
+        &state,
+        notice.id.clone(),
+        notice.seen.clone(),
+        Given::One("0".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Archived
+    );
+    assert!(crate::home::needs::read(&state).is_empty());
+
+    // Bound-limit expiry ends as failed with a Problem notice and failed mission row.
+    let req2 = Request::Create {
+        brief: "Check release artifact.".into(),
+        folder: folder(&state),
+        key: Some("auto-stop-expire".into()),
+        auto_stop: Some(StopPolicy {
+            max_checks: Some(1),
+            until: None,
+        }),
+    };
+    let Said::Mission { mission: created2 } = ask(&state, "person", &req2).await else {
+        panic!("expected second mission");
+    };
+    let id2 = created2.mission.id;
+    let run_id2 = |answer: Option<(&str, bool)>, at: Secs| loop {
+        let found = db.managed_mission(&id2).unwrap().unwrap();
+        let manager = Manager::decode(&found.manager).unwrap();
+        let turn = manager.turn.as_ref().map(|t| t.id);
+        let view = View {
+            mission: &found.mission,
+            manager: &manager,
+            unread: &found.unread,
+            seen: &Seen {
+                sessions: Default::default(),
+                turn,
+                room: Room::Free(Login {
+                    id: AccountId("claude:work".into()),
+                    client: Client::Claude,
+                }),
+                rex: true,
+                folder: Folder::Own,
+                usual: Family::Opus,
+                week: None,
+                count_fails: false,
+            },
+            now: at,
+        };
+        let step = if let (Some(turn_id), Some((status, done))) = (turn, answer) {
+            let reply = ManagerAnswer {
+                status: status.into(),
+                next_check: String::new(),
+                done,
+                actions: Vec::new(),
+            };
+            view.ended(turn_id, Outcome::Answer(reply, at + 900))
+        } else {
+            view.look()
+        };
+        let Some(step) = step else { break };
+        let stored = crate::missions::stored(&found.mission, step);
+        assert!(db.step_mission(&state.host_id().0, &stored, at).unwrap());
+        if answer.is_some() {
+            break;
+        }
+    };
+    run_id2(None, now);
+    run_id2(Some(("Artifact still missing.", false)), now + 5);
+
+    let needs = crate::home::needs::read(&state);
+    let ask_item = needs
+        .iter()
+        .find(|n| n.mission.as_deref() == Some(id2.as_str()))
+        .expect("expected bound question");
+    assert_eq!(ask_item.kind, NeedKind::Question);
+    let deadline = ask_item.until.expect("expected question expiry");
+
+    // Advance notification clock past deadline.
+    crate::notifications_v2::tick(&state, vapor_events::Timestamp::from_secs(deadline + 1))
+        .unwrap();
+    run_id2(None, deadline + 1);
+
+    let needs = crate::home::needs::read(&state);
+    let failed_notice = needs
+        .iter()
+        .find(|n| n.mission.as_deref() == Some(id2.as_str()))
+        .expect("expected failed notice");
+    assert_eq!(failed_notice.kind, NeedKind::Review);
+    assert!(failed_notice.failed);
+    assert!(failed_notice.text.contains("Mission failed"));
+    let shown = read(&state, &[], &needs);
+    let row2 = shown.iter().find(|m| m.id == id2).unwrap();
+    assert_eq!(row2.state, MissionState::Paused);
+    assert!(row2.failed);
 }

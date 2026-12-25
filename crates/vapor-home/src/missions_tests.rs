@@ -75,6 +75,8 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         limit: None,
         models: Vec::new(),
         every: None,
+        auto_stop: None,
+        failed: false,
     }
 }
 
@@ -1518,4 +1520,50 @@ proptest! {
             prop_assert_eq!(marked, usize::from(part.at != Row::Head));
         }
     }
+}
+
+#[test]
+fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
+    use vapor_proto::missions::StopPolicy;
+
+    let mut home = Home::empty();
+    let mut finished = mission("done", "Verify DNS", MissionState::Done);
+    finished.code = "vap".into();
+    finished.status = "DNS records propagated.".into();
+    finished.auto_stop = Some(StopPolicy {
+        max_checks: Some(3),
+        until: None,
+    });
+    let mut failed = mission("fail", "Check release", MissionState::Paused);
+    failed.code = "vap".into();
+    failed.status = "Ended as failed after no answer before the deadline.".into();
+    failed.auto_stop = Some(StopPolicy {
+        max_checks: Some(2),
+        until: Some(NOW + 3_600),
+    });
+    failed.failed = true;
+    home.missions = vec![finished, failed];
+
+    // Both narrow (48) and wide (76) tables show `done` and `✗ ... failed`.
+    for width in [48, 76] {
+        let drawn = text(&Missions::default().lines(&home, &tall(width, 2)));
+        assert!(drawn.contains("Verify DNS"), "{width}: {drawn}");
+        assert!(drawn.contains("done"), "{width}: {drawn}");
+        assert!(drawn.contains("✗ Check release"), "{width}: {drawn}");
+        assert!(drawn.contains("failed"), "{width}: {drawn}");
+    }
+
+    // Expanded details show auto-stop facts and offer Resume + Archive for an auto-stopped done mission.
+    let cx = tall(76, 20);
+    let mut part = entered(&home, &cx);
+    press_in(&mut part, &home, &cx, &[Code::Right]);
+    let details = draw(&part, &home, 76);
+    assert!(
+        details.contains("stops when done, max 3 checks"),
+        "{details}"
+    );
+    assert!(details.contains("Resume"), "{details}");
+    assert!(details.contains("Archive"), "{details}");
+    assert!(!details.contains("Check now"), "{details}");
+    assert!(!details.contains("Pause"), "{details}");
 }

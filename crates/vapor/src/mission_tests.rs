@@ -27,6 +27,7 @@ fn missions_create_retries_keep_the_folder_brief_and_optional_key() {
         brief: "Watch the tests.".into(),
         folder: folder.to_str().unwrap().into(),
         key: key.map(Into::into),
+        auto_stop: None,
     };
     let args = ["create", "Watch the tests."];
     let first = request(&args);
@@ -352,6 +353,7 @@ fn a_mission_reads_from_top_to_bottom() {
             max_workers: 4,
             models: Vec::new(),
             limit: Some(1_500),
+            auto_stop: None,
             read_to: 3,
             last_line: 3,
             revision: 9,
@@ -447,4 +449,122 @@ Log
     };
     let row = "m-0a1b2c3d  Ship 0.8  waits until Thu 12am, check in 20m";
     assert_eq!(list(waits), row);
+}
+
+#[test]
+fn auto_stop_create_edit_validation_and_show_output() {
+    use vapor_proto::missions::{AutoStop, StopPolicy};
+
+    let cwd = std::env::current_dir()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        request(&["create", "Check DNS.", "--until-done"]),
+        Request::Create {
+            brief: "Check DNS.".into(),
+            folder: cwd.clone(),
+            key: None,
+            auto_stop: Some(StopPolicy::default()),
+        }
+    );
+    assert_eq!(
+        request(&["create", "Check DNS.", "--max-checks", "5", "--until", "6h"]),
+        Request::Create {
+            brief: "Check DNS.".into(),
+            folder: cwd.clone(),
+            key: None,
+            auto_stop: Some(StopPolicy {
+                max_checks: Some(5),
+                until: Some(NOW + 6 * 3_600),
+            }),
+        }
+    );
+    assert_eq!(
+        request(&[
+            "create",
+            "Check DNS.",
+            "--until",
+            "2026-12-24T06:00:00-04:00",
+        ]),
+        Request::Create {
+            brief: "Check DNS.".into(),
+            folder: cwd,
+            key: None,
+            auto_stop: Some(StopPolicy {
+                max_checks: None,
+                until: Some(NOW + 40 * 3_600),
+            }),
+        }
+    );
+
+    let edit = |args: &[&str]| match request(&[&["edit"], args].concat()) {
+        Request::Edit { edit, .. } => edit,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        edit(&["--until-done", "--max-checks", "3", "--until", "2d"]).auto_stop,
+        Some(AutoStop::WhenDone(StopPolicy {
+            max_checks: Some(3),
+            until: Some(NOW + 2 * 86_400),
+        }))
+    );
+    assert_eq!(edit(&["--keep-going"]).auto_stop, Some(AutoStop::Off));
+
+    for bad in [
+        &["create", "-", "--max-checks", "0"][..],
+        &["create", "-", "--max-checks", "many"],
+        &["create", "-", "--until", "0m"],
+        &["create", "-", "--until", "2020-01-01T00:00:00Z"],
+        &["create", "-", "--until", "tomorrow"],
+        &["create", "-", "--until", "--json"],
+        &["edit", "--keep-going", "--until-done"],
+        &["edit", "--keep-going", "--max-checks", "2"],
+        &["edit", "--keep-going", "--until", "1h"],
+    ] {
+        let args = bad.iter().map(|s| (*s).into()).collect::<Vec<_>>();
+        assert!(
+            parse(&args, NOW, || panic!("unexpected stdin read")).is_err(),
+            "{bad:?}"
+        );
+    }
+
+    let shown = Shown {
+        mission: MissionRecord {
+            id: "m-1".into(),
+            title: "Verify DNS".into(),
+            brief: "Check DNS propagation.".into(),
+            folder: "/src/vapor".into(),
+            status: Status::Active,
+            status_line: "Waiting for propagation.".into(),
+            done: false,
+            check_at: Some(NOW + 900),
+            every_secs: None,
+            run_at: None,
+            chat: None,
+            max_workers: 4,
+            models: Vec::new(),
+            limit: None,
+            auto_stop: Some(StopPolicy {
+                max_checks: Some(3),
+                until: Some(NOW + 6 * 3_600),
+            }),
+            read_to: 1,
+            last_line: 1,
+            revision: 1,
+            brief_revision: 1,
+            created: NOW,
+            updated: NOW,
+        },
+        state: MissionState::Resting,
+        fuel: None,
+        workers: Vec::new(),
+        log: Vec::new(),
+    };
+    let output = show(&shown, NOW, 0);
+    assert!(
+        output.contains("Stops automatically when done, at most 3 checks, deadline "),
+        "{output}"
+    );
 }

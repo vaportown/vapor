@@ -267,6 +267,7 @@ impl Week {
             max_workers: 3,
             models: Vec::new(),
             limit,
+            auto_stop: None,
             read_to: 0,
             last_line: 0,
             revision: 1,

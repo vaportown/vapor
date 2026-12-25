@@ -58,6 +58,10 @@ pub struct MissionRecord {
     /// The most fuel that it may use in seven days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// When set, Vapor shuts the mission off once the brief is met, and asks before going past
+    /// any check or time bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<StopPolicy>,
     /// The newest log entry that the manager has read.
     #[serde(default)]
     pub read_to: u64,
@@ -341,6 +345,82 @@ impl Limit {
     const TOOK_AWAY: &str = "Took the limit away.";
 }
 
+/// Bounds for a mission that shuts itself off once its brief is met.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StopPolicy {
+    /// Pause and ask the person after this many manager checks without finishing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_checks: Option<u32>,
+    /// Pause and ask the person once this Unix time passes without finishing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<Secs>,
+}
+
+/// Whether a mission stops automatically when its brief is met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoStop {
+    Off,
+    WhenDone(StopPolicy),
+}
+
+impl AutoStop {
+    pub const fn policy(self) -> Option<StopPolicy> {
+        match self {
+            Self::Off => None,
+            Self::WhenDone(policy) => Some(policy),
+        }
+    }
+
+    /// Whether changing from `old` to `self` turns auto-stop off or relaxes an active bound.
+    pub fn loosens(self, old: Option<StopPolicy>) -> bool {
+        let Some(old) = old else {
+            return false;
+        };
+        let Some(new) = self.policy() else {
+            return true;
+        };
+        let more_checks = old
+            .max_checks
+            .is_some_and(|old| new.max_checks.is_none_or(|new| new > old));
+        let later_deadline = old
+            .until
+            .is_some_and(|old| new.until.is_none_or(|new| new > old));
+        more_checks || later_deadline
+    }
+
+    /// What a mission's log says when somebody changes auto-stop.
+    pub fn logged(self) -> String {
+        match self {
+            Self::Off => Self::TOOK_AWAY.into(),
+            Self::WhenDone(policy) => {
+                let mut parts = Vec::new();
+                if let Some(max) = policy.max_checks {
+                    let word = if max == 1 { "check" } else { "checks" };
+                    parts.push(format!("at most {max} {word}"));
+                }
+                if let Some(until) = policy.until {
+                    parts.push(format!("until {until}"));
+                }
+                if parts.is_empty() {
+                    format!("{}.", Self::SET)
+                } else {
+                    format!("{} ({}).", Self::SET, parts.join(", "))
+                }
+            }
+        }
+    }
+
+    /// Whether an entry of the log says so, maybe among other changes.
+    pub fn is_logged(text: &str) -> bool {
+        text.contains(Self::SET) || text.contains(Self::TOOK_AWAY)
+    }
+
+    const SET: &str = "Set auto-stop when done";
+    const TOOK_AWAY: &str = "Turned auto-stop off.";
+}
+
 /// What to change about a mission. Absent means unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -359,6 +439,8 @@ pub struct Edit {
     pub models: Option<Vec<Family>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Limit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<AutoStop>,
 }
 
 // ---- The commands ----
@@ -389,6 +471,8 @@ pub enum Request {
         folder: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_stop: Option<StopPolicy>,
     },
     List {
         /// Archived missions too.
