@@ -831,6 +831,7 @@ impl Queue {
         self.writing = item.is_some_and(|need| need.reply == Reply::Text);
         self.open &= item.is_some();
         (self.on, self.page, self.unheard) = (None, None, None);
+        self.voice.clear_microphone_denied();
     }
 
     fn ticks(&self, need: &Need) -> &[usize] {
@@ -1102,15 +1103,16 @@ impl Queue {
             };
             note.push(Line::new(key(need), cue));
             if crate::guide::can_open_microphone_settings() {
+                let label = if cx.width >= 30 {
+                    "Open Microphone settings ↗"
+                } else {
+                    "Microphone settings ↗"
+                };
                 note.push(Line {
                     tap: Some(Tap(MICROPHONE_TAP.into())),
                     ..Line::new(
                         key(need),
-                        vec![Piece::tap(
-                            Tone::Changed,
-                            "Open Microphone settings ↗",
-                            MICROPHONE_TAP,
-                        )],
+                        vec![Piece::tap(Tone::Changed, label, MICROPHONE_TAP)],
                     )
                 });
             }
@@ -1547,6 +1549,7 @@ impl Part for Queue {
             self.stand(index, home, cx);
         }
         self.unheard = None;
+        self.voice.clear_microphone_denied();
         let sends = self.hears(need) && self.voice.sends();
         if self.hears(need) {
             // After Enter only the last words are missing, so a letter isn't one of them.

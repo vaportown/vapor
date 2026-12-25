@@ -255,18 +255,22 @@ struct Local {
     enabled_remote_control: bool,
     /// This computer can show a non-blocking macOS floating setup guide.
     can_guide: bool,
+    /// Generation counter for the floating guide lifecycle, independent of `looks`.
+    guide_gen: u64,
     /// Active floating guide panel, closed automatically when the step ends or Vapor exits.
     guide: Option<guide::Handle>,
 }
 
 impl Local {
     fn close_guide(&mut self) {
+        self.guide_gen += 1;
         if let Some(mut handle) = self.guide.take() {
             handle.close();
         }
     }
 
     fn finish_guide(&mut self, summary: &str) {
+        self.guide_gen += 1;
         if let Some(mut handle) = self.guide.take() {
             handle.finish(summary);
         }
@@ -513,43 +517,60 @@ impl FirstRun {
         let Some(Setup(computer, wake)) = self.setup.clone() else {
             return;
         };
-        let number = {
+        let guide_gen = {
             let mut now = lock(&self.local);
             if now.running.is_some() {
                 return;
             }
             now.close_guide();
-            now.looks += 1;
             now.running = Some(Act::ShowGuide);
             now.said = None;
-            now.looks
+            now.guide_gen
         };
         let local = Arc::downgrade(&self.local);
         std::thread::spawn(move || {
             let opened = computer.open_guide(GuideTopic::RexRemoteControl);
             let keep_polling = match opened {
-                Ok(handle) => {
+                Ok(mut handle) => {
                     let has_handle = handle.is_some();
-                    let still_current = note(&local, number, |now| {
-                        now.running = None;
-                        now.guide = handle;
+                    let still_current = local.upgrade().is_some_and(|local| {
+                        let mut now = lock(&local);
+                        if now.guide_gen != guide_gen {
+                            return false;
+                        }
+                        if now.running == Some(Act::ShowGuide) {
+                            now.running = None;
+                        }
+                        now.guide = handle.take();
                         now.said = Some((
                             Tone::Dim,
                             "Floating guide opened beside Rex. This clears automatically once \
                              Remote Control is on."
                                 .into(),
                         ));
+                        true
                     });
+                    if let Some(mut stale) = handle {
+                        stale.close();
+                    }
                     if still_current {
                         wake();
                     }
                     still_current && has_handle
                 }
                 Err(why) => {
-                    if note(&local, number, |now| {
-                        now.running = None;
+                    let still_current = local.upgrade().is_some_and(|local| {
+                        let mut now = lock(&local);
+                        if now.guide_gen != guide_gen {
+                            return false;
+                        }
+                        if now.running == Some(Act::ShowGuide) {
+                            now.running = None;
+                        }
                         now.said = Some((Tone::Low, why));
-                    }) {
+                        true
+                    });
+                    if still_current {
                         wake();
                     }
                     false
@@ -562,7 +583,7 @@ impl FirstRun {
                 std::thread::sleep(GUIDE_POLL_EVERY);
                 let still_active = local.upgrade().is_some_and(|local| {
                     let mut now = lock(&local);
-                    now.looks == number
+                    now.guide_gen == guide_gen
                         && now.lacks_remote_control
                         && !now.no_remote_control
                         && now.guide.as_mut().is_some_and(guide::Handle::is_open)
@@ -571,12 +592,21 @@ impl FirstRun {
                     return;
                 }
                 if computer.remote_control() == Some(true) {
-                    if note(&local, number, |now| {
+                    let updated = local.upgrade().is_some_and(|local| {
+                        let mut now = lock(&local);
+                        if now.guide_gen != guide_gen
+                            || now.no_remote_control
+                            || !now.lacks_remote_control
+                        {
+                            return false;
+                        }
                         now.lacks_remote_control = false;
                         now.enabled_remote_control = true;
                         now.said = None;
                         now.finish_guide("Remote Control is on");
-                    }) {
+                        true
+                    });
+                    if updated {
                         wake();
                     }
                     return;
@@ -1144,10 +1174,9 @@ impl Part for FirstRun {
         if !here || self.setup.is_none() {
             return;
         }
-        if self
-            .last_focus_check
-            .is_some_and(|last| cx.now < last.saturating_add(FOCUS_RECHECK_COOLDOWN))
-        {
+        if self.last_focus_check.is_some_and(|last| {
+            cx.now >= last && cx.now < last.saturating_add(FOCUS_RECHECK_COOLDOWN)
+        }) {
             return;
         }
         let facts = Facts {

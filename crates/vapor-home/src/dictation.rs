@@ -25,6 +25,34 @@ use crate::guide;
 use crate::view::{Code, Key, Tone};
 use crate::voice::{Heard, MICROPHONE_DENIED, Now, State, Voice, fitted};
 
+/// Shared slot for a floating macOS Microphone guide, guarded by a generation counter so a
+/// background launch that completes after cancellation is closed immediately.
+#[derive(Debug, Default)]
+struct GuideSlot {
+    generation: u64,
+    handle: Option<guide::Handle>,
+}
+
+impl GuideSlot {
+    fn bump_and_close(&mut self) -> u64 {
+        self.generation += 1;
+        if let Some(mut handle) = self.handle.take() {
+            handle.close();
+        }
+        self.generation
+    }
+
+    fn install_if_current(&mut self, generation: u64, mut handle: guide::Handle) {
+        if self.generation == generation {
+            if let Some(mut old) = self.handle.replace(handle) {
+                old.close();
+            }
+        } else {
+            handle.close();
+        }
+    }
+}
+
 /// The voice of one field.
 #[derive(Debug, Clone, Default)]
 pub struct Dictation {
@@ -36,7 +64,7 @@ pub struct Dictation {
     /// Last attempt failed because macOS denied microphone permission for Rex Server.
     microphone_denied: bool,
     /// Active floating macOS guide beside System Settings, if opened from the denied notice.
-    guide: Arc<Mutex<Option<guide::Handle>>>,
+    guide: Arc<Mutex<GuideSlot>>,
 }
 
 /// From F2 until the last words are there.
@@ -118,24 +146,31 @@ impl Dictation {
     /// Opens macOS Microphone System Settings (and a floating guide beside it when available) on
     /// a background thread so the terminal loop never blocks.
     pub fn open_microphone_settings(&self) {
-        self.close_guide();
-        let slot = self.guide.clone();
+        let generation = self
+            .guide
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bump_and_close();
+        let slot = Arc::downgrade(&self.guide);
         std::thread::spawn(move || {
-            if let Ok(Some(handle)) = guide::open_microphone_settings() {
-                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(mut old) = guard.replace(handle) {
-                    old.close();
+            if let Ok(Some(mut handle)) = guide::open_microphone_settings() {
+                if let Some(slot) = slot.upgrade() {
+                    slot.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .install_if_current(generation, handle);
+                } else {
+                    handle.close();
                 }
             }
         });
     }
 
-    /// Closes any open floating Microphone guide panel immediately.
+    /// Closes any open floating Microphone guide panel immediately and cancels pending launches.
     pub fn close_guide(&self) {
-        let mut guard = self.guide.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mut handle) = guard.take() {
-            handle.close();
-        }
+        self.guide
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bump_and_close();
     }
 
     /// Whether somebody can speak here at all, so that the screen shows the key for it. Without
@@ -355,6 +390,7 @@ impl Dictation {
                 Heard::Words(words) if self.write_down(&words, field) => continue,
                 Heard::Words(_) => {
                     voice.cancel();
+                    self.microphone_denied = false;
                     let later = self.spoken.take().map(|spoken| spoken.next);
                     return Some(End::Full(later.unwrap_or_default()));
                 }
@@ -367,6 +403,7 @@ impl Dictation {
     }
 
     fn end(&mut self, failed: Option<String>, field: &mut Field) -> End {
+        self.microphone_denied = failed.as_deref() == Some(MICROPHONE_DENIED);
         if let Some(spoken) = self.spoken.take() {
             // No last words have taken the place of this draft, so nobody said it.
             if let Some(draft) = spoken.draft.filter(|draft| !draft.corrected) {
@@ -376,11 +413,6 @@ impl Dictation {
                 return End::Send(spoken.next);
             }
             write(field, spoken.next);
-        }
-        if let Some(why) = &failed {
-            self.microphone_denied = why == MICROPHONE_DENIED;
-        } else {
-            self.microphone_denied = false;
         }
         failed.map_or(End::Over, End::Failed)
     }
@@ -513,4 +545,42 @@ fn correct(field: &mut Field, draft: Draft, words: &str) -> (Draft, bool) {
         corrected: true,
     };
     (draft, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_guide_launch_is_closed_immediately_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("cancelled.txt");
+        let mut slot = GuideSlot::default();
+        let gen1 = slot.bump_and_close();
+        // Cancel before the background launch completes.
+        let gen2 = slot.bump_and_close();
+        assert_ne!(gen1, gen2);
+
+        let shell = vapor_os::process::posix_shell().expect("posix shell");
+        let child = Command::new(shell)
+            .args(["-c", &format!("cat > '{}'", out.display())])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn shell stand-in");
+        let handle = guide::Handle::from_child(child);
+
+        slot.install_if_current(gen1, handle);
+        assert!(slot.handle.is_none(), "stale handle must not be installed");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !out.exists() || std::fs::read_to_string(&out).unwrap_or_default().is_empty() {
+            assert!(Instant::now() < deadline, "stale handle was never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "close");
+    }
 }

@@ -1508,9 +1508,11 @@ impl Part for Prompt {
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.note_ultra(home);
-        self.unsay(cx);
-        self.now = cx.now;
         let hit = Hit::read(tap);
+        if hit != Some(Hit::Microphone) {
+            self.unsay(cx);
+        }
+        self.now = cx.now;
         // These three stand for their keys, whatever those do at the moment.
         let key = match hit {
             Some(Hit::Speak) => Some(Code::F2),

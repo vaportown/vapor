@@ -262,15 +262,38 @@ final class FirstClickButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+private func makeSpacer() -> NSView {
+    let view = NSView()
+    view.setContentHuggingPriority(.init(1), for: .horizontal)
+    view.setContentHuggingPriority(.init(1), for: .vertical)
+    view.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return view
+}
+
 /// Native vector macOS toggle switch (ON state) with a subtle Vapor orange ring.
 final class ToggleGraphicView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 40),
+            heightAnchor.constraint(equalToConstant: 24),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
     override var intrinsicContentSize: NSSize { NSSize(width: 40, height: 24) }
 
     override func draw(_ dirtyRect: NSRect) {
         let trackRect = NSRect(x: 2, y: 2, width: bounds.width - 4, height: bounds.height - 4)
         let radius = trackRect.height / 2.0
 
-        // Subtle focus ring around the switch to draw the eye cleanly.
+        // Subtle focus ring around the switch to draw the eye to the target control.
         let ringRect = trackRect.insetBy(dx: -1.5, dy: -1.5)
         let ringPath = NSBezierPath(roundedRect: ringRect, xRadius: radius + 1.5, yRadius: radius + 1.5)
         accentOrange.withAlphaComponent(0.35).setStroke()
@@ -312,6 +335,15 @@ final class DotView: NSView {
     init(color: NSColor) {
         self.color = color
         super.init(frame: NSRect(x: 0, y: 0, width: 8, height: 8))
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 8),
+            heightAnchor.constraint(equalToConstant: 8),
+        ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -332,6 +364,11 @@ final class KeycapView: NSView {
         label = NSTextField(labelWithString: text)
         super.init(frame: .zero)
         wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
         layer?.cornerRadius = 5
         layer?.borderWidth = 1
         label.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
@@ -389,13 +426,11 @@ final class PreviewBoxView: NSView {
         topRow.spacing = 6
         topRow.translatesAutoresizingMaskIntoConstraints = false
         if let keycap {
-            let spacer = NSView()
-            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            topRow.addArrangedSubview(spacer)
+            topRow.addArrangedSubview(makeSpacer())
             topRow.addArrangedSubview(KeycapView(text: keycap))
         }
 
-        let toggleRow = NSStackView(views: [name, NSView(), toggle])
+        let toggleRow = NSStackView(views: [name, makeSpacer(), toggle])
         toggleRow.orientation = .horizontal
         toggleRow.alignment = .centerY
         toggleRow.translatesAutoresizingMaskIntoConstraints = false
@@ -441,8 +476,9 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var trackTimer: Timer?
     private var timeoutTimer: Timer?
     private var userDragged = false
-    private var programmaticMove = false
+    private var programmaticMoves = 0
     private var finishing = false
+    private var closing = false
     private var initialMicStatus: AVAuthorizationStatus = .notDetermined
 
     init(spec: GuideSpec) {
@@ -470,7 +506,7 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func activateTargetIfNeeded() {
         guard let target = findTargetApp() else { return }
         if !target.isActive {
-            target.activate(options: [])
+            target.activate()
         }
     }
 
@@ -516,7 +552,13 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 height: cgRect.height
             )
             let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
-            let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? primaryScreen
+            let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
+                ?? NSScreen.screens.max(by: { lhs, rhs in
+                    let la = lhs.frame.intersection(appKitRect)
+                    let ra = rhs.frame.intersection(appKitRect)
+                    return (la.width * la.height) < (ra.width * ra.height)
+                })
+                ?? primaryScreen
             return (appKitRect, screen)
         }
         return nil
@@ -568,7 +610,7 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             closeButton.heightAnchor.constraint(equalToConstant: 22),
         ])
 
-        let header = NSStackView(views: [dot, eyebrow, NSView(), closeButton])
+        let header = NSStackView(views: [dot, eyebrow, makeSpacer(), closeButton])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 6
@@ -657,7 +699,7 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showDoneState(summary: String?) {
-        guard !finishing, let panel, let body = contentStack else { return }
+        guard !finishing, !closing, let panel, let body = contentStack else { return }
         finishing = true
         trackTimer?.invalidate()
         timeoutTimer?.invalidate()
@@ -700,9 +742,19 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 width: cardWidth,
                 height: newHeight
             )
-            programmaticMove = true
-            panel.setFrame(updated, display: true, animate: !reduceMotion())
-            programmaticMove = false
+            programmaticMoves += 1
+            if reduceMotion() {
+                panel.setFrame(updated, display: true, animate: false)
+                programmaticMoves = max(0, programmaticMoves - 1)
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    panel.animator().setFrame(updated, display: true)
+                } completionHandler: { [weak self] in
+                    guard let self else { return }
+                    self.programmaticMoves = max(0, self.programmaticMoves - 1)
+                }
+            }
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
@@ -740,17 +792,18 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let nextFrame = NSRect(origin: origin, size: panel.frame.size)
-        programmaticMove = true
+        programmaticMoves += 1
         if animated && !reduceMotion() {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 panel.animator().setFrame(nextFrame, display: true)
             } completionHandler: { [weak self] in
-                self?.programmaticMove = false
+                guard let self else { return }
+                self.programmaticMoves = max(0, self.programmaticMoves - 1)
             }
         } else {
             panel.setFrame(nextFrame, display: true)
-            programmaticMove = false
+            programmaticMoves = max(0, programmaticMoves - 1)
         }
     }
 
@@ -773,9 +826,12 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var chunk = [UInt8](repeating: 0, count: 512)
             while true {
                 let count = read(0, &chunk, chunk.count)
+                if count < 0 && errno == EINTR {
+                    continue
+                }
                 if count <= 0 {
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, !self.finishing else { return }
+                        guard let self, !self.finishing, !self.closing else { return }
                         self.panel?.orderOut(nil)
                         NSApp.terminate(nil)
                     }
@@ -802,11 +858,15 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func dismissClicked() {
+        guard !closing else { return }
         emit("dismissed")
         fadeOutAndExit()
     }
 
     private func fadeOutAndExit() {
+        guard !closing else { return }
+        closing = true
+        finishing = true
         trackTimer?.invalidate()
         timeoutTimer?.invalidate()
         guard let panel else {
@@ -832,7 +892,7 @@ final class GuideController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
-        if !programmaticMove {
+        if programmaticMoves == 0 && NSEvent.pressedMouseButtons != 0 {
             userDragged = true
         }
     }

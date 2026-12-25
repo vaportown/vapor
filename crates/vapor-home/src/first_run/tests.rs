@@ -186,6 +186,15 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
         (sample::defaults(), FirstRun::without_key, 8),
         (sample::quiet(), FirstRun::without_key, 2),
         (sample::quiet(), FirstRun::without_remote_control, 2),
+        (
+            sample::quiet(),
+            |here| {
+                let part = FirstRun::without_remote_control(here);
+                lock(&part.local).can_guide = true;
+                part
+            },
+            3,
+        ),
     ] {
         let mut part = part_fn(here(SignedIn, SignedOut, NotInstalled));
         part.changed(&home, &narrow);
@@ -833,7 +842,7 @@ fn show_guide_button_appears_when_supported_and_launches_the_floating_guide() {
     assert_eq!(stage.last(), "> Show guide    Check again    Not now");
     assert!(foot(&stage.part, &stage.home, 80).contains("show floating guide"));
 
-    // Narrow 27-col phones stack all three buttons cleanly with space under each.
+    // Narrow 27-col phones stack all three buttons with space under each.
     let narrow = Cx { width: 27, ..WIDE };
     let narrow_rows = rows_in(&stage.part, &stage.home, &narrow);
     assert!(narrow_rows.iter().any(|r| r.contains("Show guide")));
@@ -848,6 +857,20 @@ fn show_guide_button_appears_when_supported_and_launches_the_floating_guide() {
     );
     stage.wake();
     assert!(stage.last().contains("Floating guide opened beside Rex."));
+
+    // Pressing Check again while the guide is open does not invalidate the guide generation.
+    let guide_gen_before = lock(&stage.part.local).guide_gen;
+    assert_eq!(
+        stage.part.key(Key::plain(Code::Right), &stage.home, &WIDE),
+        Did::Done
+    );
+    stage.enter();
+    stage.wait();
+    assert_eq!(lock(&stage.part.local).guide_gen, guide_gen_before);
+    assert_eq!(
+        stage.part.key(Key::plain(Code::Left), &stage.home, &WIDE),
+        Did::Done
+    );
 
     // If launching the guide fails, the error is shown and Check again / Not now still work.
     *stage.computer.guide_error.lock().unwrap() = Some("Guide unavailable.".into());

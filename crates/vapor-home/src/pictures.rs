@@ -164,7 +164,7 @@ impl Picture {
                     let thumb = cover((x - knob_x).hypot(y - middle) - knob_r);
                     vec![
                         (rim, outer),
-                        (track, if on { outer } else { inner }),
+                        (track, inner),
                         (shadow, shade * outer),
                         (knob, thumb),
                     ]
