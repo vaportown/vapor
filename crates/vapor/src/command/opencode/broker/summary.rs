@@ -83,11 +83,17 @@ fn quote(data: &Value, max_microfuel: u64) -> Option<Offer> {
     (maximum.microfuel() <= max_microfuel).then(|| Offer {
         id: MODEL.into(),
         canonical: RELEASE.into(),
+        name: MODEL.into(),
+        open_weight: true,
         context: INPUT,
         max_output: OUTPUT,
         input,
         output,
         maximum,
+        zdr: true,
+        strict_zdr: true,
+        zdr_endpoints: 1,
+        zdr_only_tags: vec![PROVIDER.into()],
     })
 }
 

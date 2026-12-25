@@ -6,7 +6,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use vapor_providers::opencode::request::Automation;
+use vapor_providers::opencode::{
+    request::Automation,
+    routing::ZdrDirectory,
+    search::{SearchFilter, SearchSignals},
+};
 
 const SESSION: &str = "disposable-local-capability";
 const GRANT: &str = "synthetic-upstream-credential";
@@ -14,13 +18,32 @@ const ID: &str = "0123456789abcdef0123456789abcdef";
 const MODEL: &str = "mistralai/mistral-5-flash";
 
 fn models() -> Value {
-    json!({"data":[{"id":MODEL,"canonical_slug":"mistralai/mistral-5-flash-20261217","is_open_weight":true,
+    json!({"data":[{"id":MODEL,"name":"Mistral 5 Flash","canonical_slug":"mistralai/mistral-5-flash-20261217","is_open_weight":true,
         "context_length":131072,"supported_parameters":["tools","max_tokens"],
         "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
         "pricing":{"prompt":"0.0000001","completion":"0.0000005"}}]})
 }
+
+fn zdr_listing() -> Value {
+    let mut listing = summary::listing();
+    listing["data"].as_array_mut().unwrap().push(json!({
+        "name": format!("Mistral | {MODEL}"),
+        "model_id": MODEL,
+        "tag": "mistral/zdr",
+        "safety_retention": false,
+        "status": 0,
+        "context_length": 131072,
+        "max_completion_tokens": 4096,
+        "supported_parameters": ["tools", "max_tokens"],
+        "pricing": {"prompt": "0.0000001", "completion": "0.0000005", "discount": 0}
+    }));
+    listing
+}
+
 fn catalog() -> Catalog {
-    Catalog::parse(&models()).unwrap()
+    let raw = Catalog::parse(&models()).unwrap();
+    let zdr = ZdrDirectory::parse(&zdr_listing()).unwrap();
+    raw.apply_zdr(&zdr, true)
 }
 
 fn ledger(root: &std::path::Path) -> Wallet {
@@ -57,6 +80,8 @@ enum Outcome {
     HiddenBalance,
     BalanceUnavailable,
     SummaryReceipt,
+    NoZdr,
+    ZdrDropped,
 }
 
 struct Fixture {
@@ -104,7 +129,20 @@ impl Fixture {
                             format!("Bearer {GRANT}")
                         );
                         let result = match path.as_str() {
-                            "/api/v1/endpoints/zdr" => response(StatusCode::OK, summary::listing()),
+                            "/api/v1/endpoints/zdr" => {
+                                let listing = if matches!(mode, Outcome::NoZdr)
+                                    || (matches!(mode, Outcome::ZdrDropped)
+                                        && count.load(Ordering::SeqCst) > 0)
+                                {
+                                    summary::listing()
+                                } else {
+                                    zdr_listing()
+                                };
+                                response(StatusCode::OK, listing)
+                            }
+                            "/api/v1/models?category=programming" => {
+                                response(StatusCode::OK, models())
+                            }
                             "/api/v1/key"
                                 if matches!(mode, Outcome::Unavailable)
                                     && count.load(Ordering::SeqCst) > 0 =>
@@ -214,6 +252,15 @@ impl Fixture {
                                 assert_eq!(held.maximum.precise(), "$0.015155200");
                                 assert_eq!(body["provider"]["max_price"]["prompt"], price);
                                 assert_eq!(body["provider"]["allow_fallbacks"], false);
+                                if matches!(mode, Outcome::NoZdr) {
+                                    assert!(body["provider"].get("zdr").is_none());
+                                    assert!(body["provider"].get("data_collection").is_none());
+                                    assert!(body["provider"].get("only").is_none());
+                                } else {
+                                    assert_eq!(body["provider"]["zdr"], true);
+                                    assert_eq!(body["provider"]["data_collection"], "deny");
+                                    assert_eq!(body["provider"]["only"], json!(["mistral/zdr"]));
+                                }
                                 assert_eq!(body["max_tokens"], 4096);
                                 let private = json!({"error":{"message":GRANT}});
                                 match mode {
@@ -322,6 +369,7 @@ impl Fixture {
             login: Login::new(ID, GRANT.as_bytes()).unwrap(),
             catalog: catalog(),
             model: MODEL.into(),
+            zdr: true,
         }
     }
 }
@@ -927,40 +975,51 @@ async fn completed_stream_closing_before_done_still_settles_and_finishes() {
     assert_eq!(state.spent.precise(), "$0.003000000");
 }
 
-fn listed(catalog: &Catalog, all: bool) -> Result<String, &'static str> {
+fn listed(catalog: &Catalog, filter: &SearchFilter) -> Result<String, &'static str> {
     let mut output = Vec::new();
-    let result = super::super::account::print_models(catalog, all, &mut output);
+    let result = super::super::account::print_models(
+        catalog,
+        &SearchSignals::default(),
+        filter,
+        &mut output,
+    );
     assert!(result.is_ok() || output.is_empty());
     result.map(|()| String::from_utf8(output).unwrap())
 }
 
 #[test]
-fn an_unreviewed_release_can_still_be_named_read_only() {
+fn an_unreviewed_release_can_be_searched_and_listed() {
     let mut data = models();
     data["data"][0]["canonical_slug"] = json!("mistralai/unreviewed");
-    let catalog = Catalog::parse(&data).unwrap();
+    let raw = Catalog::parse(&data).unwrap();
+    let zdr = ZdrDirectory::parse(&zdr_listing()).unwrap();
+    let catalog = raw.apply_zdr(&zdr, true);
     assert!(catalog.reviewed().next().is_none());
     assert!(catalog.affordable(MODEL, Usd::MAX).is_some());
-    assert_eq!(catalog.review(MODEL), Review::ReadOnly);
+    assert_eq!(catalog.review(MODEL), Review::Supervised);
 
-    let error =
-        super::super::account::choose_model(&catalog, |_| panic!("Empty chooser")).unwrap_err();
+    let default_filter = SearchFilter::default();
+    let error = listed(&catalog, &default_filter).unwrap_err();
     assert!(error.contains("vapor opencode models --all"), "{error}");
-    assert_eq!(listed(&catalog, false).unwrap_err(), error);
-    let pins = listed(&catalog, true).unwrap();
-    assert!(pins.contains(&format!(
-        "\n{MODEL}\n  read-only tools · 2 steps · $0.0151552"
-    )));
+
+    let all_filter = SearchFilter {
+        unrestricted: true,
+        ..SearchFilter::default()
+    };
+    let pins = listed(&catalog, &all_filter).unwrap();
+    assert!(pins.contains(MODEL), "{pins}");
+    assert!(pins.contains("ZDR"), "{pins}");
+    assert!(pins.contains("$0.0151552"), "{pins}");
     assert!(!pins.contains("unreviewed"));
-    for all in [false, true] {
-        let empty = listed(&Catalog::default(), all).unwrap_err();
-        assert!(empty.contains("No eligible open-weight models"));
+    for filter in [default_filter, all_filter] {
+        let empty = listed(&Catalog::default(), &filter).unwrap_err();
+        assert!(empty.contains("No eligible OpenRouter models"));
         assert!(!empty.contains("--all"));
     }
 }
 
 #[test]
-fn pin_list_excludes_invalid_duplicate_and_ineligible_entries() {
+fn pin_list_excludes_invalid_and_duplicate_entries_and_supports_search() {
     let mut data = models();
     for id in [
         "lab/duplicate",
@@ -971,45 +1030,105 @@ fn pin_list_excludes_invalid_duplicate_and_ineligible_entries() {
     ] {
         let mut entry = data["data"][0].clone();
         entry["id"] = json!(id);
+        entry["name"] = json!(id);
         entry["canonical_slug"] = json!("lab/revision");
         entry["is_open_weight"] = json!(id != "lab/closed");
         data["data"].as_array_mut().unwrap().push(entry);
     }
-    let catalog = Catalog::parse(&data).unwrap();
-    assert_eq!(listed(&catalog, false).unwrap(), format!("{MODEL}\n"));
-    let all = listed(&catalog, true).unwrap();
-    assert!(all.contains("lab/new\n  read-only tools · 2 steps · $0.0151552"));
-    assert!(all.contains(&format!(
-        "\n{MODEL}\n  edits by approval · 8 steps · $0.0151552"
-    )));
-    assert_eq!(all.matches("lab/").count(), 1);
+    let mut zdr_val = zdr_listing();
+    for id in ["lab/closed", "lab/new"] {
+        zdr_val["data"].as_array_mut().unwrap().push(json!({
+            "model_id": id,
+            "tag": format!("{id}/zdr"),
+            "status": 0,
+            "safety_retention": false,
+            "context_length": 131072,
+            "max_completion_tokens": 4096,
+            "supported_parameters": ["tools", "max_tokens"],
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000005", "discount": 0}
+        }));
+    }
+    let catalog = Catalog::parse(&data)
+        .unwrap()
+        .apply_zdr(&ZdrDirectory::parse(&zdr_val).unwrap(), true);
+    let suggested = listed(&catalog, &SearchFilter::default()).unwrap();
+    assert!(suggested.contains(MODEL), "{suggested}");
+    assert!(!suggested.contains("lab/new"), "{suggested}");
+
+    let all = listed(
+        &catalog,
+        &SearchFilter {
+            unrestricted: true,
+            ..SearchFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(all.contains("lab/new"), "{all}");
+    assert!(all.contains("lab/closed"), "{all}");
+    assert!(all.contains(MODEL), "{all}");
+    assert_eq!(all.matches("lab/").count(), 2);
     assert!(!all.contains("revision"));
+
+    let ow_only = listed(
+        &catalog,
+        &SearchFilter {
+            unrestricted: true,
+            open_weight_only: true,
+            ..SearchFilter::default()
+        },
+    )
+    .unwrap();
+    assert!(ow_only.contains("lab/new"), "{ow_only}");
+    assert!(!ow_only.contains("lab/closed"), "{ow_only}");
 }
 
 #[tokio::test]
-async fn the_picker_and_review_policy_require_the_same_exact_revisions() {
+async fn the_interactive_picker_supports_curated_picks_and_live_openrouter_search() {
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
     let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let mut data = models();
     for (id, slug) in [
-        ("moonshotai/kimi-k3.1-pro", "moonshotai/unreviewed"),
+        ("moonshotai/kimi-k3", "moonshotai/unreviewed"),
         ("lab/new", "lab/new-1"),
     ] {
         let mut entry = data["data"][0].clone();
         entry["id"] = json!(id);
+        entry["name"] = json!(id);
         entry["canonical_slug"] = json!(slug);
         data["data"].as_array_mut().unwrap().push(entry);
     }
-    let catalog = Catalog::parse(&data).unwrap();
+    let mut zdr_val = zdr_listing();
+    for id in ["moonshotai/kimi-k3", "lab/new"] {
+        for i in 0..3 {
+            zdr_val["data"].as_array_mut().unwrap().push(json!({
+                "model_id": id,
+                "tag": format!("{id}/host-{i}"),
+                "status": 0,
+                "safety_retention": false,
+                "context_length": 131072,
+                "max_completion_tokens": 4096,
+                "supported_parameters": ["tools", "max_tokens"],
+                "pricing": {"prompt": "0.0000001", "completion": "0.0000005", "discount": 0}
+            }));
+        }
+    }
+    let catalog = Catalog::parse(&data)
+        .unwrap()
+        .apply_zdr(&ZdrDirectory::parse(&zdr_val).unwrap(), true);
+    let signals = SearchSignals::default();
     for (answers, expected) in [
-        (vec!["0", "lab/new", "2", ""], None),
+        (vec!["0", ""], None),
         (vec!["1"], Some(MODEL.to_owned())),
+        (vec!["lab/new"], Some("lab/new".to_owned())),
+        (vec!["new", "1"], Some("lab/new".to_owned())),
+        (vec!["kimi", "*", "/", "1"], Some(MODEL.to_owned())),
     ] {
         let mut keys = answers.into_iter();
-        let selected =
-            super::super::account::choose_model(&catalog, |_| Ok(keys.next().unwrap().into()))
-                .unwrap();
+        let selected = super::super::account::choose_model(&catalog, &signals, true, |_| {
+            Ok(keys.next().unwrap().into())
+        })
+        .unwrap();
         assert_eq!(selected, expected);
     }
     for offer in catalog.offers() {
@@ -1017,14 +1136,7 @@ async fn the_picker_and_review_policy_require_the_same_exact_revisions() {
         cloud.model = offer.id.clone();
         cloud.catalog = catalog.clone();
         let review = Target::Cloud(cloud).review();
-        assert_eq!(
-            review,
-            if offer.id == MODEL {
-                Review::Supervised
-            } else {
-                Review::ReadOnly
-            }
-        );
+        assert_eq!(review, Review::Supervised);
         assert!(
             review
                 .permissions()
@@ -1203,9 +1315,22 @@ async fn standalone_openrouter() {
     // List the account's exact IDs, then decline a named model. Neither
     // inspecting the catalog nor previewing a model reserves a request.
     let original = wallet.read().unwrap();
-    let catalog = account.router.catalog(&login).await.unwrap();
-    assert_eq!(listed(&catalog, false).unwrap(), format!("{MODEL}\n"));
-    super::super::account::print_models(&catalog, true, &mut std::io::stdout().lock()).unwrap();
+    let catalog = account.router.catalog(&login, true).await.unwrap();
+    assert!(
+        listed(&catalog, &SearchFilter::default())
+            .unwrap()
+            .contains(MODEL)
+    );
+    super::super::account::print_models(
+        &catalog,
+        &SearchSignals::default(),
+        &SearchFilter {
+            unrestricted: true,
+            ..SearchFilter::default()
+        },
+        &mut std::io::stdout().lock(),
+    )
+    .unwrap();
     assert!(
         super::super::start_cloud(
             &root,
@@ -1214,6 +1339,8 @@ async fn standalone_openrouter() {
             Some(MODEL.into()),
             None,
             SessionPolicy::default(),
+            true,
+            false,
         )
         .await
         .unwrap()
@@ -1221,7 +1348,7 @@ async fn standalone_openrouter() {
     );
     assert_eq!(wallet.read().unwrap(), original);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    // The numbered picker contains only the suggested models.
+    // The interactive picker cancels cleanly without making paid calls.
     fixture.credits.store(10, Ordering::SeqCst);
     assert!(
         super::super::start_cloud(
@@ -1231,6 +1358,8 @@ async fn standalone_openrouter() {
             None,
             None,
             SessionPolicy::default(),
+            true,
+            false,
         )
         .await
         .unwrap()
@@ -1249,9 +1378,17 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
-        let running =
-            super::super::connected(&root, &account, login, None, SessionPolicy::default(), open)
-                .await?;
+        let running = super::super::connected(
+            &root,
+            &account,
+            login,
+            None,
+            SessionPolicy::default(),
+            true,
+            false,
+            open,
+        )
+        .await?;
         super::super::finish(running).await
     })
     .await
@@ -1278,4 +1415,72 @@ async fn done_without_finish_reason_does_not_settle_or_emit_done() {
     assert_eq!(state.spent, Usd::ZERO);
     let held = state.pending.expect("pending hold");
     assert_eq!(held.generation.as_deref(), Some("gen-fixture-0"));
+}
+
+#[tokio::test]
+async fn no_zdr_opt_out_omits_zdr_routing_and_allows_non_zdr_models() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::NoZdr).await;
+    let router = Router::Fixture(fixture.host);
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    // With ZDR on (default), a model without ZDR endpoints is absent from active catalog
+    // while present in raw catalog.
+    let (active_zdr, raw) = router.catalog_with_raw(&login, true).await.unwrap();
+    assert!(active_zdr.get(MODEL).is_none());
+    assert!(raw.get(MODEL).is_some());
+    // With --no-zdr (zdr=false), the model runs without provider.zdr.
+    let non_zdr = router.catalog(&login, false).await.unwrap();
+    assert!(non_zdr.get(MODEL).is_some());
+    let cloud = Cloud {
+        wallet: wallet.clone(),
+        router,
+        login,
+        catalog: non_zdr,
+        model: MODEL.into(),
+        zdr: false,
+    };
+    let (s, l) = session(Target::Cloud(cloud)).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert!(
+        reply.contains("fixture-result") && reply.contains("[DONE]"),
+        "{reply}"
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn zdr_disappearing_mid_session_blocks_the_next_turn_before_spending() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::ZdrDropped).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let first = request(&s, &l, SESSION, "").await;
+    assert!(first.contains("fixture-result"), "{first}");
+    let second = request(&s, &l, SESSION, "").await;
+    assert!(second.contains("prices changed"), "{second}");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn non_curated_openrouter_models_require_manual_review_unless_auto_is_explicit() {
+    let curated = catalog().get(MODEL).unwrap().clone();
+    let mut uncurated = curated.clone();
+    uncurated.id = "lab/other".into();
+    uncurated.canonical = "lab/other-1".into();
+
+    let default = SessionPolicy::default();
+    assert!(
+        super::super::effective_cloud_policy(default, &curated, false)
+            .automation
+            .auto_approve
+    );
+    let restricted = super::super::effective_cloud_policy(default, &uncurated, false);
+    assert!(!restricted.automation.auto_approve);
+    assert_eq!(
+        restricted.approval_mode,
+        crate::approvals::ApprovalMode::Off
+    );
+    let explicit = super::super::effective_cloud_policy(default, &uncurated, true);
+    assert!(explicit.automation.auto_approve);
 }

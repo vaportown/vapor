@@ -12,14 +12,14 @@ use std::io;
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
     allowance::{Ledger, Usd},
-    request::Review,
     routing::{Catalog, Offer},
+    search::{RankedOffer, SearchFilter, SearchSignals},
     usage::{self, Balance, Usage},
 };
 
 const CONNECT: &str = "Connect OpenRouter with vapor opencode login.";
-pub(super) const NONE_SUGGESTED: &str = "No suggested model is available. Run vapor opencode models --all to see which IDs you can name.";
-const NO_MODELS: &str = "No eligible open-weight models. Check OpenRouter access.";
+pub(super) const NONE_SUGGESTED: &str = "No suggested model is available. Run vapor opencode models --all to see available OpenRouter IDs.";
+const NO_MODELS: &str = "No eligible OpenRouter models. Check OpenRouter access or pass --no-zdr.";
 const STORE: &str = "Could not open the system password store. Unlock Keychain or install secret-tool and unlock Secret Service on Linux.";
 const BUDGET: &str = "Enter a positive USD amount with up to two decimal places, or type off.";
 const BALANCE_ERROR: &str = "Could not refresh the OpenRouter balance. Check your connection and review https://openrouter.ai/activity before paying.";
@@ -78,52 +78,128 @@ fn label(offer: &Offer) -> String {
         .map_or_else(|| offer.id.clone(), |model| model.name.to_owned())
 }
 
-/// The default list is the suggested models. `--all` shows every ID a person
-/// can name, without widening the picker or a model's permissions.
+fn format_tags(item: &RankedOffer<'_>) -> String {
+    let mut parts = Vec::new();
+    if let Some(reviewed) = item.reviewed {
+        parts.push(reviewed.tier.label().to_owned());
+    }
+    parts.push(format!(
+        "{}/{}/M",
+        item.offer.input.per_million_compact(),
+        item.offer.output.per_million_compact()
+    ));
+    if item.offer.zdr {
+        parts.push(if item.offer.strict_zdr {
+            "ZDR".into()
+        } else {
+            "ZDR*".into()
+        });
+    } else if item.offer.zdr_endpoints > 0 {
+        parts.push("ZDR-avail".into());
+    }
+    if let Some(rank) = item.programming_rank {
+        parts.push(format!("#{rank} coding"));
+    } else if item.offer.zdr_endpoints > 0 {
+        let unit = if item.offer.zdr_endpoints == 1 {
+            "host"
+        } else {
+            "hosts"
+        };
+        parts.push(format!("{} {unit}", item.offer.zdr_endpoints));
+    }
+    if let Some(bench) = item.benchmark {
+        parts.push(bench.label());
+    }
+    parts.join(" · ")
+}
+
+/// Without query or filter flags, lists Vapor's curated suggested OpenRouter
+/// models. With a query or filter flags (`--all`, `--max-price`, `--min-bench`,
+/// `--open-weight`, `--no-zdr`), searches across eligible OpenRouter models.
 pub(super) fn print_models(
     catalog: &Catalog,
-    all: bool,
+    signals: &SearchSignals,
+    filter: &SearchFilter,
     output: &mut impl io::Write,
 ) -> Result<(), &'static str> {
     if catalog.offers().next().is_none() {
         return Err(NO_MODELS);
     }
-    if !all && catalog.reviewed().next().is_none() {
+    if !filter.has_narrowing_overrides() && catalog.reviewed().next().is_none() {
         return Err(NONE_SUGGESTED);
     }
-    match write_models(catalog, all, output) {
+    match write_models(catalog, signals, filter, output) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(_) => Err("Could not print the OpenRouter model list."),
     }
 }
 
-fn write_models(catalog: &Catalog, all: bool, output: &mut impl io::Write) -> io::Result<()> {
-    if !all {
+fn write_models(
+    catalog: &Catalog,
+    signals: &SearchSignals,
+    filter: &SearchFilter,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    if !filter.has_narrowing_overrides() {
+        writeln!(
+            output,
+            "Suggested OpenRouter models · ZDR enabled by default\n\
+             Search OpenRouter: vapor opencode models <query>\n\
+             Filters: --max-price USD|off · --min-bench N · --open-weight · --no-zdr · --all\n"
+        )?;
         for offer in catalog.reviewed() {
-            writeln!(output, "{}", offer.id)?;
+            let item = RankedOffer {
+                offer,
+                reviewed: offer.reviewed(),
+                programming_rank: signals.programming.get(&offer.id).copied(),
+                benchmark: signals.benchmarks.for_model(&offer.id),
+            };
+            let note = item.reviewed.map(|r| r.note).unwrap_or("");
+            writeln!(
+                output,
+                "{}\n  {} · {} · hold {}",
+                offer.id,
+                note,
+                format_tags(&item),
+                offer.maximum.compact()
+            )?;
         }
         return Ok(());
     }
+    let result = filter.search(catalog, signals);
+    let mode = if filter.unrestricted {
+        "all eligible models"
+    } else {
+        "filtered by active traffic, benchmarks, and price"
+    };
+    let zdr_label = if filter.zdr_only { "ZDR on" } else { "ZDR off" };
     writeln!(
         output,
-        "OpenRouter · maximum steps per prompt and hold per request\n\
-         Each step can cost money. Charges can exceed the hold.\n\
-         You review tool requests in OpenCode.\n\
-         Run vapor opencode --model ID to start one.\n"
+        "OpenRouter ({zdr_label} · {mode}) · {} match{}\n\
+         Run vapor opencode --model ID to start one.\n",
+        result.matches.len(),
+        if result.matches.len() == 1 { "" } else { "es" }
     )?;
-    for offer in catalog.offers() {
-        let review = catalog.review(&offer.id);
-        let tools = match review {
-            Review::Supervised => "edits by approval",
-            Review::ReadOnly => "read-only tools",
+    for item in &result.matches {
+        writeln!(
+            output,
+            "{}\n  {} · hold {}",
+            item.offer.id,
+            format_tags(item),
+            item.offer.maximum.compact()
+        )?;
+    }
+    if result.hidden_by_defaults > 0 {
+        let n = result.hidden_by_defaults;
+        let noun = if n == 1 {
+            "model matches"
+        } else {
+            "models match"
         };
         writeln!(
             output,
-            "{}\n  {tools} · {} steps · {}",
-            offer.id,
-            review.steps(),
-            offer.maximum.compact()
+            "\n{n} more {noun} outside default filters. Pass --all (or adjust --max-price) to show them."
         )?;
     }
     Ok(())
@@ -131,49 +207,149 @@ fn write_models(catalog: &Catalog, all: bool, output: &mut impl io::Write) -> io
 
 pub(super) fn choose_model(
     catalog: &Catalog,
+    signals: &SearchSignals,
+    zdr_only: bool,
     mut prompt: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
-    let choices: Vec<_> = catalog.reviewed().collect();
-    if choices.is_empty() {
-        return Err(if catalog.offers().next().is_none() {
-            NO_MODELS
-        } else {
-            NONE_SUGGESTED
-        }
-        .into());
+    const PAGE: usize = 8;
+    if catalog.offers().next().is_none() {
+        return Err(NO_MODELS.into());
     }
+    let curated: Vec<RankedOffer<'_>> = catalog
+        .reviewed()
+        .map(|offer| RankedOffer {
+            offer,
+            reviewed: offer.reviewed(),
+            programming_rank: signals.programming.get(&offer.id).copied(),
+            benchmark: signals.benchmarks.for_model(&offer.id),
+        })
+        .collect();
+    let mut query = String::new();
+    let mut searching = curated.is_empty();
+    let mut unrestricted = false;
+    let mut offset = 0usize;
+
     loop {
-        eprintln!("OpenRouter · maximum hold per request");
-        for (n, offer) in choices.iter().enumerate() {
+        let (items, hidden): (Vec<RankedOffer<'_>>, usize) = if !searching && query.is_empty() {
+            (curated.clone(), 0)
+        } else {
+            let filter = SearchFilter {
+                query: (!query.is_empty()).then(|| query.clone()),
+                zdr_only,
+                unrestricted,
+                ..SearchFilter::default()
+            };
+            let res = filter.search(catalog, signals);
+            (res.matches, res.hidden_by_defaults)
+        };
+
+        let end = (offset + PAGE).min(items.len());
+        let visible = if offset < items.len() {
+            &items[offset..end]
+        } else {
+            &[]
+        };
+
+        let zdr_label = if zdr_only { "ZDR" } else { "ZDR off" };
+        if !searching && query.is_empty() {
+            if items.len() > PAGE {
+                eprintln!(
+                    "\nOpenRouter ({zdr_label}) · suggested models ({}–{} of {}) · type text to search",
+                    offset + 1,
+                    end,
+                    items.len()
+                );
+            } else {
+                eprintln!("\nOpenRouter ({zdr_label}) · suggested models · type text to search");
+            }
+        } else {
+            let scope = if unrestricted { "all" } else { "filtered" };
+            let q = if query.is_empty() {
+                String::new()
+            } else {
+                format!(" · \"{query}\"")
+            };
             eprintln!(
-                "  {}  {} · {}",
-                n + 1,
-                label(offer),
-                offer.maximum.compact()
+                "\nOpenRouter ({zdr_label} · {scope}{q}) · {}–{} of {}",
+                if visible.is_empty() { 0 } else { offset + 1 },
+                end,
+                items.len()
             );
         }
-        if catalog.offers().nth(choices.len()).is_some() {
-            eprintln!("For other IDs, cancel and run vapor opencode models --all.");
+        if visible.is_empty() {
+            eprintln!("No matches. Type another filter, * for all models, or / to reset.");
+        } else {
+            for (i, item) in visible.iter().enumerate() {
+                eprintln!("  {}  {} · {}", i + 1, label(item.offer), format_tags(item));
+            }
         }
-        let answer = prompt("Choose a number · Enter cancels")?;
-        if answer.is_empty() {
-            return Ok(None);
+        if hidden > 0 {
+            let noun = if hidden == 1 {
+                "model matches"
+            } else {
+                "models match"
+            };
+            eprintln!("  ({hidden} more {noun} outside default filters · type * to toggle all)");
         }
-        if let Some(offer) = answer
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| choices.get(n))
-        {
-            return Ok(Some(offer.id.clone()));
+        let hint = if !searching && query.is_empty() {
+            if offset > 0 {
+                "Number or search · > next · < back · * all · Enter cancels"
+            } else {
+                "Number or search · > next · * all · Enter cancels"
+            }
+        } else {
+            "Number or search · > next · < back · * toggle filters · / suggested · Enter cancels"
+        };
+        let answer = prompt(hint)?;
+        match answer.as_str() {
+            "" => return Ok(None),
+            "/" => {
+                query.clear();
+                searching = curated.is_empty();
+                unrestricted = false;
+                offset = 0;
+            }
+            "*" => {
+                searching = true;
+                unrestricted = !unrestricted;
+                offset = 0;
+            }
+            ">" => {
+                if end < items.len() {
+                    offset = end;
+                }
+            }
+            "<" => offset = offset.saturating_sub(PAGE),
+            text => {
+                if let Ok(n) = text.parse::<usize>()
+                    && let Some(index) = n.checked_sub(1)
+                    && let Some(choice) = visible.get(index)
+                {
+                    return Ok(Some(choice.offer.id.clone()));
+                }
+                if let Some(exact) = catalog.get(text) {
+                    return Ok(Some(exact.id.clone()));
+                }
+                searching = true;
+                query = text.to_owned();
+                offset = 0;
+            }
         }
-        eprintln!("Choose a number from the list.");
     }
 }
 
 pub(super) fn print_offer(offer: &Offer) {
+    let zdr = if offer.zdr {
+        if offer.strict_zdr {
+            "Zero Data Retention · OpenRouter denies upstream prompt retention"
+        } else {
+            "Zero Data Retention · provider safety retention may apply"
+        }
+    } else {
+        "Zero Data Retention off (--no-zdr) · prompts may be retained by model hosts"
+    };
     eprintln!(
-        "  {}\n  Up to USD {}/{} per million input/output tokens\n  Hold up to {}",
+        "  {}\n  Up to USD {}/{} per million input/output tokens\n  Hold up to {}\n  {zdr}",
         label(offer),
         offer.input.per_million(),
         offer.output.per_million(),

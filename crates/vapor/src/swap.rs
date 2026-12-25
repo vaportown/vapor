@@ -7879,7 +7879,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Family::Opus | Family::Sol | Family::Neon => ModelTier::Standard,
                 Family::Sonnet | Family::Terra | Family::Helium => ModelTier::Hydrogen,
                 // OpenCode runs outside the pool.
-                Family::Kimi | Family::DeepSeek | Family::Mistral | Family::Local => {
+                Family::Kimi
+                | Family::DeepSeek
+                | Family::Glm
+                | Family::Mistral
+                | Family::OpenRouter
+                | Family::Local => {
                     return Ok(None);
                 }
             };

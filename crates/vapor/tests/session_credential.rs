@@ -118,7 +118,10 @@ async fn a_setup_agent_can_inspect_readiness_but_cannot_read_the_account_or_star
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(json["openrouter"], "disconnected");
     assert_eq!(json["installed"], false);
-    assert_eq!(json["suggested"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        json["suggested"].as_array().unwrap().len(),
+        vapor_providers::opencode::routing::REVIEWED.len()
+    );
     for args in [
         &["budget", "off"][..],
         &["usage"],

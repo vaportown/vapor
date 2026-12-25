@@ -89,8 +89,14 @@ const PROVIDER_FLAGS: &[&str] = &[
     "--help",
 ];
 
-// Keep output flags off the launch command.
-const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[("models", "all"), ("status", "json")];
+// Keep subcommand-only flags off the launch command (except --no-zdr, which applies to both).
+const OPENCODE_OUTPUT_FLAGS: &[(&str, &[&str])] = &[
+    (
+        "models",
+        &["all", "max-price", "min-bench", "open-weight", "no-zdr"],
+    ),
+    ("status", &["json"]),
+];
 
 // The build script generates the completions without linking vapor-proto.
 const SETTING_NAMES: &[&str] = &[
@@ -138,6 +144,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             "--here",
             "--model",
             "--local",
+            "--no-zdr",
             "--auto",
             "--approvals",
             "--no-auto-approve",
@@ -437,13 +444,25 @@ fn generate_bash() -> String {
         if spec.name == "opencode" {
             out.push_str("            if (( COMP_CWORD >= 3 )); then\n");
             out.push_str("                case \"${COMP_WORDS[2]}\" in\n");
-            for (name, flag) in OPENCODE_OUTPUT_FLAGS {
+            for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
+                let words = flags
+                    .iter()
+                    .map(|flag| format!("--{flag}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let _ = writeln!(out, "                    {name})");
                 out.push_str("                        COMPREPLY=()\n");
-                let _ = writeln!(
-                    out,
-                    "                        if (( COMP_CWORD == 3 )); then COMPREPLY=( $(compgen -W '--{flag}' -- \"$cur\") ); fi"
-                );
+                if flags.len() == 1 {
+                    let _ = writeln!(
+                        out,
+                        "                        if (( COMP_CWORD == 3 )); then COMPREPLY=( $(compgen -W '{words}' -- \"$cur\") ); fi"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "                        COMPREPLY=( $(compgen -W '{words}' -- \"$cur\") )"
+                    );
+                }
                 out.push_str("                        return 0 ;;\n");
             }
             out.push_str("                esac\n            fi\n");
@@ -534,11 +553,23 @@ fn generate_zsh() -> String {
         if spec.name == "opencode" {
             out.push_str("            if (( CURRENT >= 4 )); then\n");
             out.push_str("                case \"${words[3]}\" in\n");
-            for (name, flag) in OPENCODE_OUTPUT_FLAGS {
-                let _ = writeln!(
-                    out,
-                    "                    {name}) (( CURRENT == 4 )) && _values '{name} options' '--{flag}'; return ;;"
-                );
+            for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
+                let values = flags
+                    .iter()
+                    .map(|flag| format!("'--{flag}'"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if flags.len() == 1 {
+                    let _ = writeln!(
+                        out,
+                        "                    {name}) (( CURRENT == 4 )) && _values '{name} options' {values}; return ;;"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "                    {name}) _values '{name} options' {values}; return ;;"
+                    );
+                }
             }
             out.push_str("                esac\n            fi\n");
         }
@@ -619,12 +650,20 @@ fn generate_fish() -> String {
         }
         if spec.name == "opencode" {
             let mut names = Vec::new();
-            for &(name, flag) in OPENCODE_OUTPUT_FLAGS {
+            for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
                 names.push(name);
-                let _ = writeln!(
-                    out,
-                    "complete -c vapor -n 'test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = opencode; and test (commandline -opc)[3] = {name}' -l {flag}"
-                );
+                for &flag in flags {
+                    let cond = if flags.len() == 1 {
+                        format!(
+                            "test (count (commandline -opc)) -eq 3; and test (commandline -opc)[2] = opencode; and test (commandline -opc)[3] = {name}"
+                        )
+                    } else {
+                        format!(
+                            "test (count (commandline -opc)) -ge 3; and test (commandline -opc)[2] = opencode; and test (commandline -opc)[3] = {name}"
+                        )
+                    };
+                    let _ = writeln!(out, "complete -c vapor -n '{cond}' -l {flag}");
+                }
             }
             let _ = write!(
                 condition,
@@ -807,9 +846,8 @@ mod tests {
         let bash = generate(Shell::Bash);
         let zsh = generate(Shell::Zsh);
         let fish = generate(Shell::Fish);
-        for &(name, flag) in OPENCODE_OUTPUT_FLAGS {
+        for &(name, flags) in OPENCODE_OUTPUT_FLAGS {
             assert!(launch.subcommands.contains(&name));
-            assert!(!launch.flags.contains(&format!("--{flag}").as_str()));
             let arm = bash
                 .split_once(&format!(" {name})\n"))
                 .unwrap()
@@ -817,13 +855,14 @@ mod tests {
                 .split_once(";;")
                 .unwrap()
                 .0;
-            assert!(arm.contains(&format!(
-                "COMP_CWORD == 3 )); then COMPREPLY=( $(compgen -W '--{flag}'"
-            )));
-            assert!(zsh.contains(&format!(
-                "{name}) (( CURRENT == 4 )) && _values '{name} options' '--{flag}'"
-            )));
-            assert!(fish.contains(&format!("(commandline -opc)[3] = {name}' -l {flag}")));
+            for &flag in flags {
+                if flag != "no-zdr" {
+                    assert!(!launch.flags.contains(&format!("--{flag}").as_str()));
+                }
+                assert!(arm.contains(&format!("--{flag}")));
+                assert!(zsh.contains(&format!("'--{flag}'")));
+                assert!(fish.contains(&format!("(commandline -opc)[3] = {name}' -l {flag}")));
+            }
         }
     }
 

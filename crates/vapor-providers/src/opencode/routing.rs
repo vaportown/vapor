@@ -11,33 +11,109 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CONTEXT: u64 = 65_536;
 pub const OUTPUT: u64 = 4_096;
 pub const MAX_OUTPUT: u64 = 16_384;
+const MAX_ZDR_TAGS: usize = 32;
 
-/// A release that was reviewed for tools that edit by approval. Any other
-/// model reads only, even under the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Daily,
+    Frontier,
+}
+
+impl Tier {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Frontier => "frontier",
+        }
+    }
+}
+
+/// A curated model suggested by Vapor's OpenCode guide.
 #[derive(Debug, Clone, Copy)]
 pub struct Reviewed {
     pub id: &'static str,
     pub name: &'static str,
     pub canonical: &'static str,
+    pub tier: Tier,
+    pub note: &'static str,
 }
 
-pub const REVIEWED: [Reviewed; 3] = [
-    Reviewed {
-        id: "moonshotai/kimi-k3.1-pro",
-        name: "Kimi K3.1 Pro",
-        canonical: "moonshotai/kimi-k3.1-pro-20261023",
-    },
+pub const REVIEWED: [Reviewed; 10] = [
     Reviewed {
         id: "deepseek/deepseek-v4.1-flash-1214",
-        name: "DeepSeek V4.1 Flash 1214",
+        name: "DeepSeek V4.1 Flash",
         canonical: "deepseek/deepseek-v4.1-flash-20261214",
+        tier: Tier::Daily,
+        note: "fast daily driver",
+    },
+    Reviewed {
+        id: "z-ai/glm-5.3-flash",
+        name: "GLM 5.3 Flash",
+        canonical: "z-ai/glm-5.3-flash-20260826",
+        tier: Tier::Daily,
+        note: "fast daily driver",
     },
     Reviewed {
         id: "mistralai/mistral-5-flash",
         name: "Mistral 5 Flash",
         canonical: "mistralai/mistral-5-flash-20261217",
+        tier: Tier::Daily,
+        note: "European option",
+    },
+    Reviewed {
+        id: "qwen/qwen4-35b-a3b",
+        name: "Qwen4 35B A3B",
+        canonical: "qwen/qwen4-35b-a3b-20261203",
+        tier: Tier::Daily,
+        note: "lowest cost",
+    },
+    Reviewed {
+        id: "moonshotai/kimi-k3",
+        name: "Kimi K3",
+        canonical: "moonshotai/kimi-k3-20260715",
+        tier: Tier::Frontier,
+        note: "default frontier",
+    },
+    Reviewed {
+        id: "z-ai/glm-5.4",
+        name: "GLM 5.4",
+        canonical: "z-ai/glm-5.4-20261202",
+        tier: Tier::Frontier,
+        note: "open frontier",
+    },
+    Reviewed {
+        id: "xiaomi/mimo-v2.6-pro",
+        name: "MiMo V2.6 Pro",
+        canonical: "xiaomi/mimo-v2.6-pro-20260921",
+        tier: Tier::Frontier,
+        note: "high-value coding frontier",
+    },
+    Reviewed {
+        id: "thinkingmachines/inkling",
+        name: "Inkling",
+        canonical: "thinkingmachines/inkling-20260715",
+        tier: Tier::Frontier,
+        note: "US open frontier",
+    },
+    Reviewed {
+        id: "minimax/minimax-m3",
+        name: "MiniMax M3",
+        canonical: "minimax/minimax-m3-20260531",
+        tier: Tier::Frontier,
+        note: "frontier alternative",
+    },
+    Reviewed {
+        id: "moonshotai/kimi-k3.1-pro",
+        name: "Kimi K3.1 Pro",
+        canonical: "moonshotai/kimi-k3.1-pro-20261023",
+        tier: Tier::Frontier,
+        note: "high-cost frontier",
     },
 ];
+
+pub fn reviewed_by_id(id: &str) -> Option<&'static Reviewed> {
+    REVIEWED.iter().find(|model| model.id == id)
+}
 
 pub fn valid_model(id: &str) -> bool {
     let id = id.strip_suffix(":free").unwrap_or(id);
@@ -52,15 +128,46 @@ pub fn valid_model(id: &str) -> bool {
         })
 }
 
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
+}
+
+fn clean_display_name(raw: Option<&str>, fallback: &str) -> String {
+    let Some(raw) = raw else {
+        return fallback.to_owned();
+    };
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(120).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub id: String,
     pub canonical: String,
+    pub name: String,
+    pub open_weight: bool,
     pub context: u64,
     pub max_output: u64,
     pub input: Usd,
     pub output: Usd,
     pub maximum: Usd,
+    /// True when outbound requests enforce OpenRouter Zero Data Retention.
+    pub zdr: bool,
+    /// True when every pinned ZDR endpoint has `safety_retention: false`.
+    pub strict_zdr: bool,
+    /// Healthy tool-capable ZDR endpoints known for this model.
+    pub zdr_endpoints: u16,
+    /// Vetted OpenRouter endpoint tags pinned via `provider.only` when ZDR is on.
+    pub zdr_only_tags: Vec<String>,
 }
 
 // Only the USD text rates and the documented UTC schedule are understood.
@@ -102,6 +209,10 @@ fn rates(pricing: &Value, scheduled: bool) -> Option<(Usd, Usd)> {
         match unit.as_str() {
             "prompt" | "completion" => (),
             "input_cache_read" if Usd::charge(price)? <= input => (),
+            "discount"
+                if !scheduled
+                    && price.is_number()
+                    && price.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) => {}
             "utc_start" | "utc_end" | "utc_days" if scheduled => (),
             "overrides" if !scheduled => (),
             "request" | "image" | "audio" | "web_search" | "internal_reasoning"
@@ -129,6 +240,81 @@ pub fn ceilings(pricing: &Value) -> Option<(Usd, Usd)> {
     Some((input, output))
 }
 
+/// One healthy, tool-capable Zero Data Retention endpoint from `/api/v1/endpoints/zdr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZdrEndpoint {
+    pub model_id: String,
+    pub tag: String,
+    pub context: u64,
+    pub max_output: u64,
+    pub input: Usd,
+    pub output: Usd,
+    pub strict: bool,
+}
+
+impl ZdrEndpoint {
+    fn parse(item: &Value) -> Option<Self> {
+        let model_id = item["model_id"].as_str().filter(|m| valid_model(m))?;
+        let tag = item["tag"].as_str().filter(|t| valid_tag(t))?;
+        match item.get("status") {
+            None | Some(Value::Null) => {}
+            Some(v) if v.as_i64() == Some(0) => {}
+            _ => return None,
+        }
+        let has = |key: &str| {
+            item["supported_parameters"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|s| s == key))
+        };
+        if !has("tools") || !has("max_tokens") {
+            return None;
+        }
+        let context = item["context_length"].as_u64()?;
+        if !(CONTEXT..=16_777_216).contains(&context) {
+            return None;
+        }
+        let max_output = match item["max_completion_tokens"].as_u64() {
+            Some(n) if n < OUTPUT => return None,
+            Some(n) => n.min(MAX_OUTPUT),
+            None => OUTPUT,
+        };
+        let (input, output) = ceilings(&item["pricing"])?;
+        let strict = item.get("safety_retention") == Some(&Value::Bool(false));
+        Some(Self {
+            model_id: model_id.to_owned(),
+            tag: tag.to_owned(),
+            context,
+            max_output,
+            input,
+            output,
+            strict,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ZdrDirectory(BTreeMap<String, Vec<ZdrEndpoint>>);
+
+impl ZdrDirectory {
+    pub fn parse(response: &Value) -> Option<Self> {
+        let mut by_model: BTreeMap<String, Vec<ZdrEndpoint>> = BTreeMap::new();
+        for item in response["data"].as_array()? {
+            if let Some(ep) = ZdrEndpoint::parse(item) {
+                by_model.entry(ep.model_id.clone()).or_default().push(ep);
+            }
+        }
+        Some(Self(by_model))
+    }
+
+    pub fn endpoints(&self, model_id: &str) -> &[ZdrEndpoint] {
+        self.0.get(model_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn count(&self, model_id: &str) -> u16 {
+        self.endpoints(model_id).len().min(usize::from(u16::MAX)) as u16
+    }
+}
+
 impl Offer {
     fn parse(item: &Value) -> Option<Self> {
         let id = item["id"].as_str().filter(|m| valid_model(m))?;
@@ -144,8 +330,7 @@ impl Offer {
             Some(n) => n.min(MAX_OUTPUT),
             None => OUTPUT,
         };
-        if item["is_open_weight"] != true
-            || !has("tools")
+        if !has("tools")
             || !has("max_tokens")
             || !(CONTEXT..=16_777_216).contains(&context)
             || !item["architecture"]["input_modalities"]
@@ -169,11 +354,89 @@ impl Offer {
         Some(Self {
             id: id.into(),
             canonical: canonical.into(),
+            name: clean_display_name(item["name"].as_str(), id),
+            open_weight: item["is_open_weight"] == true,
             context,
             max_output,
             input,
             output,
             maximum,
+            zdr: false,
+            strict_zdr: false,
+            zdr_endpoints: 0,
+            zdr_only_tags: Vec::new(),
+        })
+    }
+
+    /// Derive a ZDR-bound offer pinned strictly to vetted ZDR endpoint tags.
+    ///
+    /// - If any `safety_retention: false` endpoint exists, only strict endpoints
+    ///   enter the candidate pool so a cheaper `safety_retention: true` host
+    ///   can never be routed when `strict_zdr` is reported true.
+    /// - `provider.only` pins only the vetted tags whose prices fit `(input, output)`,
+    ///   excluding unparsed endpoints with hidden charges (`input_cache_write`, etc.).
+    /// - `context` takes the maximum across pinned endpoints (and the catalog) so
+    ///   the hold never under-reserves, while `max_output` takes the minimum across
+    ///   pinned endpoints so every pinned host accepts `max_tokens`.
+    fn with_zdr(&self, endpoints: &[ZdrEndpoint]) -> Option<Self> {
+        if endpoints.is_empty() {
+            return None;
+        }
+        let strict_pool = endpoints.iter().any(|ep| ep.strict);
+        let pool: Vec<&ZdrEndpoint> = endpoints
+            .iter()
+            .filter(|ep| !strict_pool || ep.strict)
+            .collect();
+        let best = pool
+            .iter()
+            .copied()
+            .min_by_key(|ep| (Usd::weighted_cost(ep.input, ep.output), ep.output, ep.input))?;
+        let input = self.input.max(best.input);
+        let output = self.output.max(best.output);
+        let mut fitting: Vec<&ZdrEndpoint> = pool
+            .into_iter()
+            .filter(|ep| ep.input <= input && ep.output <= output)
+            .collect();
+        fitting.sort_by_key(|ep| (Usd::weighted_cost(ep.input, ep.output), ep.tag.as_str()));
+        let mut seen = BTreeSet::new();
+        let mut pinned: Vec<&ZdrEndpoint> = Vec::new();
+        for ep in fitting {
+            if pinned.len() >= MAX_ZDR_TAGS {
+                break;
+            }
+            if seen.insert(ep.tag.as_str()) {
+                pinned.push(ep);
+            }
+        }
+        if pinned.is_empty() {
+            return None;
+        }
+        let context = self.context.max(pinned.iter().map(|ep| ep.context).max()?);
+        let max_output = self
+            .max_output
+            .min(pinned.iter().map(|ep| ep.max_output).min()?);
+        if !(CONTEXT..=16_777_216).contains(&context) || max_output < OUTPUT {
+            return None;
+        }
+        let maximum = input.times(context)?.plus(output.times(max_output)?)?;
+        if self.id.ends_with(":free") && maximum != Usd::ZERO {
+            return None;
+        }
+        let zdr_only_tags: Vec<String> = pinned.iter().map(|ep| ep.tag.clone()).collect();
+        Some(Self {
+            id: self.id.clone(),
+            canonical: self.canonical.clone(),
+            name: self.name.clone(),
+            open_weight: self.open_weight,
+            context,
+            max_output,
+            input,
+            output,
+            maximum,
+            zdr: true,
+            strict_zdr: strict_pool,
+            zdr_endpoints: endpoints.len().min(usize::from(u16::MAX)) as u16,
+            zdr_only_tags,
         })
     }
 
@@ -188,11 +451,29 @@ impl Offer {
     }
 
     pub fn provider(&self) -> Value {
-        json!({
-            "allow_fallbacks": false, "require_parameters": true,
-            "max_price":{"prompt":self.input.per_million(), "completion":self.output.per_million(),
-                         "request":"0","image":"0","audio":"0"}
-        })
+        let max_price = json!({
+            "prompt": self.input.per_million(),
+            "completion": self.output.per_million(),
+            "request": "0",
+            "image": "0",
+            "audio": "0",
+        });
+        if self.zdr {
+            json!({
+                "zdr": true,
+                "data_collection": "deny",
+                "only": self.zdr_only_tags,
+                "allow_fallbacks": false,
+                "require_parameters": true,
+                "max_price": max_price,
+            })
+        } else {
+            json!({
+                "allow_fallbacks": false,
+                "require_parameters": true,
+                "max_price": max_price,
+            })
+        }
     }
 }
 
@@ -218,6 +499,30 @@ impl Catalog {
         Some(Self(offers))
     }
 
+    /// Apply OpenRouter's ZDR directory. When `require_zdr` is true, models
+    /// without a healthy tool-capable ZDR endpoint are removed and price/window
+    /// ceilings and `provider.only` tags are derived from the vetted endpoints.
+    /// When false (`--no-zdr`), all offers remain and ZDR counts are attached.
+    pub fn apply_zdr(&self, zdr: &ZdrDirectory, require_zdr: bool) -> Self {
+        let mut next = BTreeMap::new();
+        for (id, offer) in &self.0 {
+            let endpoints = zdr.endpoints(id);
+            if require_zdr {
+                if let Some(bound) = offer.with_zdr(endpoints) {
+                    next.insert(id.clone(), bound);
+                }
+            } else {
+                let mut copy = offer.clone();
+                copy.zdr = false;
+                copy.zdr_endpoints = zdr.count(id);
+                copy.strict_zdr = endpoints.iter().any(|ep| ep.strict);
+                copy.zdr_only_tags.clear();
+                next.insert(id.clone(), copy);
+            }
+        }
+        Self(next)
+    }
+
     pub fn offers(&self) -> impl Iterator<Item = &Offer> {
         self.0.values()
     }
@@ -233,8 +538,11 @@ impl Catalog {
         })
     }
 
+    /// Tool ceiling for OpenRouter models. Every tool-capable model in the
+    /// catalog can use coding tools (`Review::Supervised`), while non-curated
+    /// models require explicit confirmation in OpenCode unless `--auto` is passed.
     pub fn review(&self, model: &str) -> Review {
-        if self.get(model).is_some_and(|o| o.reviewed().is_some()) {
+        if self.get(model).is_some() {
             Review::Supervised
         } else {
             Review::ReadOnly
@@ -248,11 +556,15 @@ impl Catalog {
 
     /// A listing can change behind a stable alias. A refresh can lower the
     /// rate or remove a choice. Even with unchanged or lower unit prices a
-    /// larger context or output window must not expand past the launch offer.
+    /// larger context or output window must not expand past the launch offer,
+    /// and a ZDR session can never lose ZDR or strict ZDR on refresh.
     pub fn within_selection(mut self, selected: &Self) -> Self {
         self.0.retain(|id, current| {
             selected.get(id).is_some_and(|approved| {
                 current.canonical == approved.canonical
+                    && current.zdr == approved.zdr
+                    && (!approved.strict_zdr || current.strict_zdr)
+                    && (!approved.zdr || !current.zdr_only_tags.is_empty())
                     && current.input <= approved.input
                     && current.output <= approved.output
                     && current.context <= approved.context
@@ -266,9 +578,31 @@ impl Catalog {
 
 #[cfg(test)]
 pub(crate) fn fixture(id: &str, price: &str) -> Value {
-    json!({"id":id,"canonical_slug":REVIEWED.iter().find(|m| m.id == id).map(|m| m.canonical.to_owned()).unwrap_or_else(||format!("{id}-1")), "context_length":131072,"is_open_weight":true,
+    json!({"id":id,"name":reviewed_by_id(id).map(|m| m.name).unwrap_or(id),
+        "canonical_slug":reviewed_by_id(id).map(|m| m.canonical.to_owned()).unwrap_or_else(||format!("{id}-1")),
+        "context_length":131072,"is_open_weight":true,
         "supported_parameters":["tools","max_tokens"], "pricing":{"prompt":price,"completion":"0.000001"},
         "architecture":{"input_modalities":["text"],"output_modalities":["text"]}})
+}
+
+#[cfg(test)]
+pub(crate) fn zdr_fixture(
+    id: &str,
+    tag: &str,
+    prompt: &str,
+    completion: &str,
+    strict: bool,
+) -> Value {
+    json!({
+        "model_id": id,
+        "tag": tag,
+        "status": 0,
+        "safety_retention": !strict,
+        "context_length": 131072,
+        "max_completion_tokens": 16384,
+        "supported_parameters": ["tools", "max_tokens"],
+        "pricing": { "prompt": prompt, "completion": completion, "discount": 0 }
+    })
 }
 
 #[cfg(test)]
@@ -276,7 +610,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const KIMI: &str = "moonshotai/kimi-k3.1-pro";
+    const KIMI: &str = "moonshotai/kimi-k3";
     const DEEPSEEK: &str = "deepseek/deepseek-v4.1-flash-1214";
     const MISTRAL: &str = "mistralai/mistral-5-flash";
 
@@ -299,10 +633,11 @@ mod tests {
     #[test]
     fn reserve_peak_rates_across_schedule_changes() {
         let item = scheduled();
-        let catalog = Catalog::parse(&json!({"data":[item]})).unwrap();
+        let catalog = Catalog::parse(&json!({"data":[item.clone()]})).unwrap();
         let offer = catalog.get(DEEPSEEK).unwrap();
         assert_eq!(offer.provider()["max_price"]["prompt"], "0.300");
         assert_eq!(offer.provider()["max_price"]["completion"], "1.200");
+        assert!(offer.provider().get("zdr").is_none());
         assert_eq!(offer.maximum.precise(), "$0.319488000");
         assert!(
             catalog
@@ -314,38 +649,6 @@ mod tests {
         changed["pricing"]["overrides"][0]["completion"] = json!("0.000001201");
         let refreshed = Catalog::parse(&json!({"data":[changed]})).unwrap();
         assert!(refreshed.within_selection(&catalog).get(DEEPSEEK).is_none());
-    }
-
-    #[test]
-    fn only_a_reviewed_release_edits_by_approval() {
-        let mut kimi = fixture(KIMI, "2e-7");
-        kimi["canonical_slug"] = json!("moonshotai/kimi-k3.1-pro-next");
-        let catalog = Catalog::parse(
-            &json!({"data":[fixture(MISTRAL,"1e-7"), kimi, fixture("new/alias","0")]}),
-        )
-        .unwrap();
-        let ids: Vec<_> = catalog.reviewed().map(|o| o.id.as_str()).collect();
-        assert_eq!(ids, [MISTRAL]);
-        assert_eq!(catalog.review(MISTRAL), Review::Supervised);
-        for id in [KIMI, "new/alias", "missing/model"] {
-            assert_eq!(catalog.review(id), Review::ReadOnly);
-        }
-        let offer = catalog.get(MISTRAL).unwrap();
-        assert_eq!(offer.provider()["max_price"]["prompt"], "0.100");
-        assert_eq!(offer.context, 131_072);
-        assert_eq!(offer.max_output, OUTPUT);
-        assert_eq!(offer.maximum.precise(), "$0.017203200");
-        assert!(offer.recognizes(&offer.canonical));
-        assert!(!offer.recognizes("fake/auto"));
-
-        let mut large = fixture(KIMI, "0.0000003");
-        large["context_length"] = json!(1_048_576);
-        large["pricing"]["completion"] = json!("0.000008");
-        large["top_provider"] = json!({"max_completion_tokens": 943_718});
-        let large_offer = Offer::parse(&large).unwrap();
-        assert_eq!(large_offer.context, 1_048_576);
-        assert_eq!(large_offer.max_output, MAX_OUTPUT);
-        assert_eq!(large_offer.maximum.precise(), "$0.445644800");
     }
 
     #[test]
@@ -364,6 +667,7 @@ mod tests {
             ("request", json!("1")),
             ("min_prompt_tokens", json!(0)),
             ("overrides", json!([])),
+            ("discount", json!(0.1)),
             ("new_unit", json!(0)),
         ] {
             let entry = &mut item["pricing"]["overrides"][1];
@@ -375,13 +679,168 @@ mod tests {
         item["pricing"]["overrides"] =
             Value::Array(vec![item["pricing"]["overrides"][1].clone(); 65]);
         assert!(Offer::parse(&item).is_none());
+
+        // Top-level discount accepts [0, 1] numbers only.
+        for bad in [json!(-0.1), json!(1.01), json!("0.1"), Value::Null] {
+            let mut disc = fixture(MISTRAL, "1e-7");
+            disc["pricing"]["discount"] = bad;
+            assert!(Offer::parse(&disc).is_none());
+        }
+        for good in [json!(0), json!(0.25), json!(1.0)] {
+            let mut disc = fixture(MISTRAL, "1e-7");
+            disc["pricing"]["discount"] = good;
+            assert!(Offer::parse(&disc).is_some());
+        }
     }
 
     #[test]
-    fn refresh_preserves_revision_unit_prices_and_the_confirmed_hold_ceiling() {
-        let approved =
-            Catalog::parse(&json!({"data":[fixture(DEEPSEEK,"2e-7"),fixture(KIMI,"2e-7")]}))
-                .unwrap();
+    fn curated_revisions_match_exact_canonicals_and_tool_offers_are_supervised() {
+        let mut altered = fixture(KIMI, "2e-7");
+        altered["canonical_slug"] = json!("moonshotai/other");
+        let mut closed = fixture("openai/gpt-6-luna", "1e-7");
+        closed["is_open_weight"] = json!(false);
+        let catalog = Catalog::parse(&json!({"data":[
+            altered, fixture(DEEPSEEK, "1e-7"), closed
+        ]}))
+        .unwrap();
+        assert_eq!(
+            catalog
+                .reviewed()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![DEEPSEEK]
+        );
+        assert_eq!(catalog.review(DEEPSEEK), Review::Supervised);
+        assert_eq!(catalog.review(KIMI), Review::Supervised);
+        assert_eq!(catalog.review("openai/gpt-6-luna"), Review::Supervised);
+        assert!(!catalog.get("openai/gpt-6-luna").unwrap().open_weight);
+        assert_eq!(catalog.review("missing/model"), Review::ReadOnly);
+    }
+
+    #[test]
+    fn zdr_pins_only_vetted_strict_tags_and_reconciles_price_context_and_output() {
+        let catalog = Catalog::parse(&json!({"data":[
+            fixture(MISTRAL, "0.000000084"),
+            fixture(KIMI, "0.000000192"),
+        ]}))
+        .unwrap();
+        // Mistral has:
+        // - strict endpoint A: higher prompt ($0.105/M), 262k context, 4096 max_output
+        // - strict endpoint B: same price, 131k context, 16384 max_output
+        // - cheaper non-strict endpoint C (safety_retention=true): MUST NOT enter provider.only!
+        // - unvetted endpoint D with non-zero input_cache_write: MUST NOT enter provider.only!
+        let mut ep_a = zdr_fixture(
+            MISTRAL,
+            "mistral/strict-a",
+            "0.000000105",
+            "0.000000300",
+            true,
+        );
+        ep_a["context_length"] = json!(262_144);
+        ep_a["max_completion_tokens"] = json!(4_096);
+        let mut ep_b = zdr_fixture(
+            MISTRAL,
+            "mistral/strict-b",
+            "0.000000105",
+            "0.000000300",
+            true,
+        );
+        ep_b["context_length"] = json!(131_072);
+        ep_b["max_completion_tokens"] = json!(16_384);
+        let ep_non_strict = zdr_fixture(
+            MISTRAL,
+            "cheap/non-strict",
+            "0.000000050",
+            "0.000000100",
+            false,
+        );
+        let mut ep_hidden_fee = zdr_fixture(
+            MISTRAL,
+            "fee/cache-write",
+            "0.000000050",
+            "0.000000100",
+            true,
+        );
+        ep_hidden_fee["pricing"]["input_cache_write"] = json!("0.0000005");
+
+        let zdr = ZdrDirectory::parse(&json!({"data":[
+            ep_a,
+            ep_b,
+            ep_non_strict,
+            ep_hidden_fee,
+            // Unhealthy or non-tool endpoints for Kimi are ignored.
+            {"model_id": KIMI, "tag": "bad/down", "status": -1, "context_length": 131072,
+             "supported_parameters": ["tools", "max_tokens"],
+             "pricing": {"prompt": "0.0000001", "completion": "0.000001"}},
+            {"model_id": KIMI, "tag": "bad/notools", "status": 0, "context_length": 131072,
+             "supported_parameters": ["max_tokens"],
+             "pricing": {"prompt": "0.0000001", "completion": "0.000001"}},
+        ]}))
+        .unwrap();
+
+        let required = catalog.apply_zdr(&zdr, true);
+        assert!(required.get(KIMI).is_none());
+        let mistral = required.get(MISTRAL).unwrap();
+        assert!(mistral.zdr);
+        assert!(mistral.strict_zdr);
+        // Only the two strict fee-clean tags are pinned; non-strict and hidden-fee are excluded.
+        assert_eq!(
+            mistral.zdr_only_tags,
+            vec!["mistral/strict-a", "mistral/strict-b"]
+        );
+        assert_eq!(
+            mistral.provider()["only"],
+            json!(["mistral/strict-a", "mistral/strict-b"])
+        );
+        assert_eq!(mistral.provider()["zdr"], json!(true));
+        assert_eq!(mistral.provider()["data_collection"], json!("deny"));
+        assert_eq!(mistral.provider()["max_price"]["prompt"], "0.105");
+        assert_eq!(mistral.provider()["max_price"]["completion"], "1.000");
+        // Context takes the max (262k) so hold never under-reserves; max_output takes the min (4096)
+        // so every pinned endpoint supports max_tokens.
+        assert_eq!(mistral.context, 262_144);
+        assert_eq!(mistral.max_output, 4_096);
+
+        let relaxed = catalog.apply_zdr(&zdr, false);
+        assert!(relaxed.get(KIMI).is_some());
+        assert!(!relaxed.get(MISTRAL).unwrap().zdr);
+        assert!(
+            relaxed
+                .get(MISTRAL)
+                .unwrap()
+                .provider()
+                .get("only")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn refresh_rejects_zdr_downgrade_or_price_and_revision_changes() {
+        let raw = Catalog::parse(&json!({"data":[fixture(DEEPSEEK,"2e-7"),fixture(KIMI,"2e-7")]}))
+            .unwrap();
+        let zdr = ZdrDirectory::parse(&json!({"data":[
+            zdr_fixture(DEEPSEEK, "ds/strict", "2e-7", "1e-6", true),
+            zdr_fixture(KIMI, "kimi/strict", "2e-7", "1e-6", true),
+        ]}))
+        .unwrap();
+        let approved = raw.apply_zdr(&zdr, true);
+
+        // Dropping ZDR or losing strict ZDR fails refresh validation.
+        let non_zdr = raw.apply_zdr(&zdr, false);
+        assert!(non_zdr.within_selection(&approved).get(DEEPSEEK).is_none());
+
+        let loose_zdr = ZdrDirectory::parse(&json!({"data":[
+            zdr_fixture(DEEPSEEK, "ds/loose", "2e-7", "1e-6", false),
+        ]}))
+        .unwrap();
+        let downgraded = raw.apply_zdr(&loose_zdr, true);
+        assert!(
+            downgraded
+                .within_selection(&approved)
+                .get(DEEPSEEK)
+                .is_none()
+        );
+
         for (key, value) in [
             ("canonical_slug", json!("deepseek/new-revision")),
             ("pricing", json!({"prompt":"1e-7","completion":"2e-6"})),
@@ -394,12 +853,11 @@ mod tests {
                 changed, fixture(KIMI,"1e-7"), fixture(MISTRAL,"1e-7")
             ]}))
             .unwrap()
-            .within_selection(&approved);
+            .within_selection(&raw);
             assert_eq!(current.offers().count(), 1);
             assert!(current.affordable(DEEPSEEK, Usd::MAX).is_none());
             assert!(
-                current.affordable(KIMI, Usd::MAX).unwrap().input
-                    < approved.get(KIMI).unwrap().input
+                current.affordable(KIMI, Usd::MAX).unwrap().input < raw.get(KIMI).unwrap().input
             );
         }
     }
@@ -442,7 +900,6 @@ mod tests {
     fn unknown_prices_modifiers_and_malformed_offers_are_not_routes() {
         let mut base = fixture("example/model", "1e-7");
         for (key, bad) in [
-            ("is_open_weight", json!(false)),
             ("supported_parameters", json!(["max_tokens"])),
             (
                 "pricing",

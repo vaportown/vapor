@@ -15,7 +15,8 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
-    routing::Catalog,
+    routing::{Catalog, ZdrDirectory},
+    search::{Benchmarks, SearchSignals, parse_programming_ranks},
     usage::{Balance, Usage, valid_generation},
 };
 use zeroize::Zeroizing;
@@ -27,7 +28,9 @@ pub(super) const INVALID: &str =
 pub(super) const DENIED: &str =
     "OpenRouter refused this connection. Check access or run vapor opencode login.";
 const HOST: &str = "openrouter.ai";
+const AICHARTS_HOST: &str = "aicharts.io";
 const TIME: Duration = Duration::from_secs(30);
+const SIGNAL_TIME: Duration = Duration::from_secs(4);
 /// Large-context prompts (100K–1M tokens) can prefill for well over 30s
 /// before OpenRouter sends the initial SSE response headers.
 const CHAT_TIME: Duration = Duration::from_secs(300);
@@ -187,16 +190,111 @@ impl Router {
         Balance::parse(&data).map(Some).ok_or(INVALID)
     }
 
-    pub(super) async fn catalog(self, login: &Login) -> Result<Catalog, &'static str> {
-        let data = self
-            .data("/api/v1/models/user", login, 16 * 1024 * 1024)
-            .await?;
-        Catalog::parse(&data).ok_or(INVALID)
+    /// Fetch OpenRouter's user catalog and apply Zero Data Retention policy.
+    /// Returns `(active_catalog, raw_catalog)` so the caller can distinguish a
+    /// model that does not exist from one that lacks a ZDR endpoint.
+    pub(super) async fn catalog_with_raw(
+        self,
+        login: &Login,
+        require_zdr: bool,
+    ) -> Result<(Catalog, Catalog), &'static str> {
+        let (models, zdr) = tokio::join!(
+            self.data("/api/v1/models/user", login, 16 * 1024 * 1024),
+            self.zdr(login),
+        );
+        let raw = Catalog::parse(&models?).ok_or(INVALID)?;
+        let zdr_dir = if require_zdr {
+            ZdrDirectory::parse(&zdr?).ok_or(INVALID)?
+        } else {
+            zdr.ok()
+                .and_then(|value| ZdrDirectory::parse(&value))
+                .unwrap_or_default()
+        };
+        let active = raw.apply_zdr(&zdr_dir, require_zdr);
+        Ok((active, raw))
+    }
+
+    pub(super) async fn catalog(
+        self,
+        login: &Login,
+        require_zdr: bool,
+    ) -> Result<Catalog, &'static str> {
+        let (active, _) = self.catalog_with_raw(login, require_zdr).await?;
+        Ok(active)
     }
 
     pub(super) async fn zdr(self, login: &Login) -> Result<Value, &'static str> {
         self.data("/api/v1/endpoints/zdr", login, 16 * 1024 * 1024)
             .await
+    }
+
+    /// Best-effort fetch of OpenRouter programming traffic ranks and aicharts.io
+    /// coding benchmarks for search ranking and default filters. Failures degrade
+    /// gracefully to empty signals so search never blocks offline.
+    pub(super) async fn search_signals(self, login: &Login) -> SearchSignals {
+        let (prog, bench) = tokio::join!(self.programming_ranks(login), self.benchmarks());
+        SearchSignals {
+            programming: prog,
+            benchmarks: bench,
+        }
+    }
+
+    async fn programming_ranks(self, login: &Login) -> std::collections::BTreeMap<String, u16> {
+        let fetched = timeout(SIGNAL_TIME, async {
+            let response = self
+                .request_with_timeout(
+                    "/api/v1/models?category=programming",
+                    Some(login),
+                    None,
+                    SIGNAL_TIME,
+                )
+                .await
+                .ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            let bytes = bounded(response.into_body(), 4 * 1024 * 1024).await.ok()?;
+            serde_json::from_slice::<Value>(&bytes).ok()
+        })
+        .await;
+        match fetched {
+            Ok(Some(v)) => parse_programming_ranks(&v),
+            _ => Default::default(),
+        }
+    }
+
+    async fn benchmarks(self) -> Benchmarks {
+        #[cfg(test)]
+        if matches!(self, Self::Fixture(_)) {
+            return Benchmarks::default();
+        }
+        let Ok(request) = Request::builder()
+            .method("GET")
+            .uri("/api/releases")
+            .header(header::HOST, AICHARTS_HOST)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONNECTION, "close")
+            .body(Full::new(Bytes::new()))
+        else {
+            return Benchmarks::default();
+        };
+        let fetched = timeout(SIGNAL_TIME, async {
+            let tls = TlsConnector::from(vapor_tls::client_config().ok()?);
+            let name = ServerName::try_from(AICHARTS_HOST).ok()?;
+            let socket = TcpStream::connect((AICHARTS_HOST, 443)).await.ok()?;
+            let stream = tls.connect(name, socket).await.ok()?;
+            let response = send(stream, request).await.ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            let bytes = bounded(response.into_body(), 2 * 1024 * 1024).await.ok()?;
+            serde_json::from_slice::<Value>(&bytes).ok()
+        })
+        .await;
+        match fetched {
+            Ok(Some(value)) => Benchmarks::parse(&value),
+            _ => Benchmarks::default(),
+        }
     }
 
     pub(super) async fn generation(self, login: &Login, id: &str) -> Result<Value, &'static str> {

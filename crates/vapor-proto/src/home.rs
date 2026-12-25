@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=5` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=6` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 /// Raise this when an earlier screen could not read a new feed, and in each release that changes
 /// the screen: one that is open changes to the new program only when the daemon refuses its format.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
 /// A request may name the process that sends it, so that the daemon needn't search all of
@@ -71,13 +71,16 @@ pub enum Family {
     Helium,
     Kimi,
     DeepSeek,
+    Glm,
     Mistral,
+    /// Search any OpenRouter model in the pane.
+    OpenRouter,
     /// A model that runs on this machine through OpenCode.
     Local,
 }
 
 impl Family {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Fable,
         Self::Opus,
         Self::Sonnet,
@@ -89,7 +92,9 @@ impl Family {
         Self::Helium,
         Self::Kimi,
         Self::DeepSeek,
+        Self::Glm,
         Self::Mistral,
+        Self::OpenRouter,
         Self::Local,
     ];
 
@@ -98,7 +103,12 @@ impl Family {
             Self::Fable | Self::Opus | Self::Sonnet => Client::Claude,
             Self::Astra | Self::Sol | Self::Terra => Client::Codex,
             Self::Carbon | Self::Neon | Self::Helium => Client::Antigravity,
-            Self::Kimi | Self::DeepSeek | Self::Mistral | Self::Local => Client::OpenCode,
+            Self::Kimi
+            | Self::DeepSeek
+            | Self::Glm
+            | Self::Mistral
+            | Self::OpenRouter
+            | Self::Local => Client::OpenCode,
         }
     }
 
@@ -115,7 +125,9 @@ impl Family {
             Self::Helium => "Helium",
             Self::Kimi => "Kimi",
             Self::DeepSeek => "DeepSeek",
+            Self::Glm => "GLM",
             Self::Mistral => "Mistral",
+            Self::OpenRouter => "OpenRouter",
             Self::Local => "Local",
         }
     }

@@ -8,7 +8,7 @@ vapor opencode status --json
 
 Run `vapor opencode` in your own terminal. If that isn't a Rex pane, a new tab in Rex opens for it. Type `l` for local Ollama or `o` for paid OpenRouter. Press Enter at the source prompt to cancel. OpenCode runs outside the subscription pool. By default it starts in auto mode (`--auto`) and honors Vapor's `approve-permissions`, `continue-turns`, and weekly allowance settings; pass `--no-auto-approve`, `--approvals review|off`, or `--no-auto-continue` to restrict a session.
 
-After setup, run `vapor` to open the Vapor screen. Press Tab at the prompt to see the available models in the OpenCode row. Choose the model marked `local` for Ollama or one marked `$` for OpenRouter. After you send the prompt, open the session's pane to review the model and folder before confirming the start.
+After setup, run `vapor` to open the Vapor screen. Press Tab at the prompt to see the OpenCode row. Choose the model marked `local` for Ollama, a suggested OpenRouter model marked `$`, or **Search OpenRouter** to search OpenRouter models. After you send the prompt, open the session's pane to review the model, price ceiling, and folder before confirming the start.
 
 To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
 
@@ -22,20 +22,22 @@ An agent can run `vapor opencode setup local` to request a separate terminal. Ch
 
 ## Choose a paid model
 
-OpenRouter bills per request. Linked providers can also bill you directly. Prompts and code can reach OpenRouter and the model host.
+OpenRouter bills per request, and linked providers can bill you directly. Zero Data Retention is on by default (`zdr: true`, `data_collection: "deny"`, pinned to vetted endpoint tags), so upstream providers are asked not to retain prompts. OpenRouter safety checks apply. Pass `--no-zdr` to allow other hosts, or use `--local` to keep prompts on your computer.
 
-When you choose OpenRouter in `vapor opencode`, follow the prompts to set a weekly allowance and sign in if needed. Choose `m` to see suggested models and their maximum holds. Enter a model number, or press Enter on an empty line to cancel.
+When you choose OpenRouter in `vapor opencode`, follow the prompts to set a weekly allowance and sign in if needed. Choose `m` to list suggested models with prices, ZDR status, traffic ranks, and coding benchmark scores. Enter a number to pick a model, type text to search OpenRouter, enter `*` to toggle default filters, or press Enter to cancel.
 
-To sign in separately, run `vapor opencode login`. Once connected, you can list model IDs.
+To sign in separately, run `vapor opencode login`. Once connected, list suggested models or search OpenRouter:
 
 ```sh
 vapor opencode models
+vapor opencode models glm
+vapor opencode models --max-price 5 --min-bench 40
 vapor opencode models --all
 ```
 
-The first command lists suggested IDs. The second shows every eligible ID, its tool permissions, the step limit per prompt, and the maximum hold per request.
+Without arguments, `vapor opencode models` lists suggested daily drivers (DeepSeek V4.1 Flash, GLM 5.3 Flash, Mistral 5 Flash, and Qwen4 35B A3B) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
 
-Use `vapor opencode --model ID` with an ID from either list. Review the model, price, and folder before confirming. A hold reserves room for one request. The final charge can exceed the hold.
+Use `vapor opencode --model ID` (add `--no-zdr` for models without a ZDR host) with an ID from the list. Curated models start in `--auto` mode by default. Other OpenRouter models ask for approval in OpenCode unless you pass `--auto`. Review the model, price, ZDR policy, and folder before confirming. A hold reserves room for one request, and the final charge can exceed the hold.
 
 ## Disconnect OpenRouter or revoke a key
 
