@@ -156,7 +156,7 @@ jobs:
 
       - name: Keep the Linux ARM64 pull request archive
         if: github.event_name == 'pull_request' && github.repository == 'vaportown/vapor' && github.event.pull_request.head.repo.full_name == github.repository && matrix.target == 'aarch64-unknown-linux-musl'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-aarch64-unknown-linux-musl
           path: dist/vapor-${{ steps.tag.outputs.value }}-aarch64-unknown-linux-musl.tar.gz
@@ -165,7 +165,7 @@ jobs:
 
       - name: Keep the archives for installation tests and releases
         if: github.event_name != 'pull_request' || matrix.target != 'aarch64-unknown-linux-musl'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: dist/vapor-${{ steps.tag.outputs.value }}-${{ matrix.target }}.tar.gz
