@@ -4,11 +4,11 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 ## 0.8.5
 
-25 December 2026. Vapor 0.8.5 promotes the 0.8 series to the main release train and replaces 0.7.85 as the latest release.
+25 December 2026. Vapor 0.8.5 replaces 0.7.85 as the latest stable release.
 
-- **OpenCode curated models, OpenRouter search, and default ZDR.** Replaces the initial three OpenRouter choices with ten curated models across daily drivers and frontier options, defaulting to Kimi K3. Enables Zero Data Retention on OpenRouter by default (`--no-zdr` allows other hosts) and adds filtered OpenRouter search through `vapor opencode models [query]` and the prompt's **Search OpenRouter** row.
+- **OpenCode curated models, OpenRouter search, and Zero Data Retention.** Replaces the initial three OpenRouter choices with 10 curated models across daily drivers and frontier options, updating the prompt's Kimi choice to Kimi K3 and adding GLM 5.4. Zero Data Retention is on by default for OpenRouter (`--no-zdr` allows other hosts). Filter OpenRouter models with `vapor opencode models [query]` or **Search OpenRouter** in the prompt's OpenCode row.
 - **OpenCode auto mode and stream recovery.** Runs curated OpenRouter models with automatic tool approval by default, requires manual review for non-curated OpenRouter models unless `--auto` is passed, and recovers interrupted OpenRouter streams.
-- **Start missions from a session.** Local Vapor sessions outside a mission can run `vapor mission create` directly. Vapor auto-approves folder trust for mission worktrees and backfills the worktree folder on reopen.
+- **Start missions from a session.** Local Vapor sessions outside a mission can run `vapor mission create` directly. Vapor auto-approves folder trust for mission worktrees and backfills the mission repository folder for linked-worktree workers on reopen and update handovers.
 - **Rex Remote Control guidance.** Keeps Rex Remote Control setup guidance visible on repeated opens.
 
 ## 0.8.4 (prerelease)
