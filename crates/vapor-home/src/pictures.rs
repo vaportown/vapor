@@ -39,6 +39,20 @@ pub enum Picture {
         slice: Slice,
         ink: Rgb,
     },
+    /// A toggle switch pill (on or off), four cells wide.
+    Switch {
+        on: bool,
+        track: Rgb,
+        knob: Rgb,
+        rim: Rgb,
+    },
+    /// A rounded keycap bezel drawn behind centered shortcut text.
+    Keycap {
+        cells: u16,
+        fill: Rgb,
+        edge: Rgb,
+        lip: Rgb,
+    },
 }
 
 /// Asks whether the terminal shows pictures. It answers `OK`, or not at all.
@@ -63,6 +77,8 @@ impl Picture {
                 mark: Mark::Vapor, ..
             } => 3,
             Self::Mark { mark, .. } => mark.cells(),
+            Self::Switch { .. } => 4,
+            Self::Keycap { cells, .. } => *cells,
         }
     }
 
@@ -118,6 +134,69 @@ impl Picture {
                 }
                 None => Image::empty(size),
             },
+            Self::Switch {
+                on,
+                track,
+                knob,
+                rim,
+            } => {
+                let track_h = (height * 0.56).round().max(8.0);
+                let radius = track_h / 2.0;
+                let track_w = (track_h * 1.85).min((width - 4.0).max(track_h));
+                let left = (width - track_w) / 2.0;
+                let right = left + track_w;
+                let middle = height / 2.0;
+                let inset = (track_h * 0.12).max(1.5);
+                let knob_r = (radius - inset).max(2.0);
+                let knob_x = if on { right - radius } else { left + radius };
+                let shadow = Rgb([0, 0, 0]);
+                Image::paint(size, |x, y| {
+                    let outer = capsule((x, y), left, right, middle, radius);
+                    let inner = capsule(
+                        (x, y),
+                        left + 1.2,
+                        right - 1.2,
+                        middle,
+                        (radius - 1.2).max(1.0),
+                    );
+                    let shade =
+                        cover((x - knob_x).hypot(y - (middle + 0.9)) - (knob_r + 0.6)) * 0.22;
+                    let thumb = cover((x - knob_x).hypot(y - middle) - knob_r);
+                    vec![
+                        (rim, outer),
+                        (track, if on { outer } else { inner }),
+                        (shadow, shade * outer),
+                        (knob, thumb),
+                    ]
+                })
+            }
+            Self::Keycap {
+                fill, edge, lip, ..
+            } => {
+                let inset_x = (width * 0.04).clamp(1.5, 4.0);
+                let top = (height * 0.10).max(1.5);
+                let lip_h = (height * 0.07).clamp(1.5, 3.0);
+                let bottom = (height - top - lip_h).max(top + 4.0);
+                let radius = (height * 0.16).clamp(3.0, 8.0);
+                let border = (height * 0.035).clamp(1.0, 1.8);
+                Image::paint(size, |x, y| {
+                    let base = rounded_box(
+                        (x, y),
+                        (inset_x, top + lip_h),
+                        (width - inset_x, bottom + lip_h),
+                        radius,
+                    );
+                    let frame =
+                        rounded_box((x, y), (inset_x, top), (width - inset_x, bottom), radius);
+                    let face = rounded_box(
+                        (x, y),
+                        (inset_x + border, top + border),
+                        (width - inset_x - border, bottom - border),
+                        (radius - border).max(1.0),
+                    );
+                    vec![(lip, base), (edge, frame), (fill, face)]
+                })
+            }
         }
     }
 
@@ -152,6 +231,33 @@ fn pill(at: (f32, f32), long: f32, middle: f32, round: f32) -> f32 {
     }
     let near = at.0.min(long - round).max(round);
     cover((at.0 - near).hypot(at.1 - middle) - round)
+}
+
+/// How much of the pixel at `at` is inside a horizontal capsule from `left` to `right`.
+fn capsule(at: (f32, f32), left: f32, right: f32, middle: f32, radius: f32) -> f32 {
+    if right <= left {
+        return 0.0;
+    }
+    let lo = (left + radius).min((left + right) / 2.0);
+    let hi = (right - radius).max((left + right) / 2.0);
+    let near = at.0.clamp(lo, hi);
+    cover((at.0 - near).hypot(at.1 - middle) - radius)
+}
+
+/// How much of the pixel at `at` is inside a rounded rectangle between `min` and `max`.
+fn rounded_box(at: (f32, f32), min: (f32, f32), max: (f32, f32), radius: f32) -> f32 {
+    let half_w = (max.0 - min.0) / 2.0;
+    let half_h = (max.1 - min.1) / 2.0;
+    if half_w <= 0.0 || half_h <= 0.0 {
+        return 0.0;
+    }
+    let r = radius.min(half_w).min(half_h);
+    let cx = (min.0 + max.0) / 2.0;
+    let cy = (min.1 + max.1) / 2.0;
+    let qx = (at.0 - cx).abs() - (half_w - r);
+    let qy = (at.1 - cy).abs() - (half_h - r);
+    let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+    cover(dist)
 }
 
 /// Pixels of four bytes: red, green, blue, and how solid they are.
@@ -631,12 +737,70 @@ pub(crate) mod tests {
         ) {
             let mark = Picture::Mark { mark: Mark::Client(Client::Codex), color: INK };
             let cap = Picture::Cap { right: true, color: INK };
-            for picture in [bar(left), cap, mark] {
+            let switch = Picture::Switch {
+                on: left >= 128,
+                track: INK,
+                knob: REST,
+                rim: INK,
+            };
+            let keycap = Picture::Keycap {
+                cells: 4,
+                fill: REST,
+                edge: INK,
+                lip: INK,
+            };
+            for picture in [bar(left), cap, mark, switch, keycap] {
                 let size = (u32::from(cell.0 * picture.cells()), u32::from(cell.1));
                 let image = picture.draw(cell);
                 prop_assert_eq!(image.size, size);
                 prop_assert!(image.png().starts_with(b"\x89PNG"));
             }
         }
+    }
+
+    #[test]
+    fn a_switch_places_its_knob_on_the_right_when_on_and_left_when_off() {
+        let on = Picture::Switch {
+            on: true,
+            track: Rgb([62, 152, 87]),
+            knob: Rgb([252, 252, 252]),
+            rim: Rgb([40, 100, 56]),
+        }
+        .draw(CELL);
+        let off = Picture::Switch {
+            on: false,
+            track: Rgb([70, 70, 70]),
+            knob: Rgb([252, 252, 252]),
+            rim: Rgb([110, 110, 110]),
+        }
+        .draw(CELL);
+        let pixel = |img: &Image, x: u32, y: u32| -> [u8; 4] {
+            let at = (y * img.size.0 + x) as usize * 4;
+            img.bytes[at..at + 4].try_into().unwrap()
+        };
+        let mid_y = CELL.1 as u32 / 2;
+        let left_x = 28;
+        let right_x = 52;
+        // When ON, the white knob sits on the right and the green track shows on the left.
+        assert!(pixel(&on, right_x, mid_y)[0] > 220);
+        assert!(pixel(&on, left_x, mid_y)[1] > pixel(&on, left_x, mid_y)[0]);
+        // When OFF, the white knob sits on the left and the dim track shows on the right.
+        assert!(pixel(&off, left_x, mid_y)[0] > 220);
+        assert!(pixel(&off, right_x, mid_y)[0] < 130);
+    }
+
+    #[test]
+    fn a_keycap_renders_a_rounded_bezel_with_clear_corners() {
+        let img = Picture::Keycap {
+            cells: 4,
+            fill: Rgb([48, 48, 52]),
+            edge: Rgb([100, 100, 108]),
+            lip: Rgb([74, 74, 80]),
+        }
+        .draw(CELL);
+        assert_eq!(img.size, (80, 40));
+        // Outer corner is transparent, center interior is solid.
+        assert_eq!(img.solid(0, 0), 0.0);
+        assert!(img.solid(40, 20) > 0.95);
     }
 }

@@ -125,6 +125,10 @@ pub enum Piece {
     /// The mark of a product. Without pictures, Vapor's own is a sign, and the cells of a
     /// client's stay empty.
     Mark(Mark),
+    /// A macOS-style toggle switch illustration, four cells wide.
+    Switch { on: bool, tone: Tone },
+    /// A keyboard shortcut cap (such as `⌘,` or `⌘J`).
+    Keycap(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,6 +167,14 @@ impl Piece {
         }
     }
 
+    pub fn keycap(label: impl Into<String>) -> Self {
+        Self::Keycap(label.into())
+    }
+
+    pub const fn switch(on: bool, tone: Tone) -> Self {
+        Self::Switch { on, tone }
+    }
+
     /// Cells it takes on screen.
     pub fn width(&self) -> usize {
         match self {
@@ -170,6 +182,8 @@ impl Piece {
             Self::Bar { cells, .. } => usize::from(*cells),
             Self::Curve(slice) => usize::from(slice.cells),
             Self::Mark(mark) => usize::from(mark.cells()),
+            Self::Switch { .. } => 4,
+            Self::Keycap(label) => label.width() + 2,
         }
     }
 }
@@ -277,6 +291,9 @@ impl Line {
                     Piece::Curve(slice) => slice.text(),
                     Piece::Mark(Mark::Vapor) => Mark::SIGN.into(),
                     Piece::Mark(Mark::Client(client)) => format!("({})", client.name()),
+                    Piece::Switch { on: true, .. } => "[─●]".into(),
+                    Piece::Switch { on: false, .. } => "[○─]".into(),
+                    Piece::Keycap(label) => format!("[{label}]"),
                 })
                 .collect()
         };
@@ -640,6 +657,9 @@ pub trait Part {
 
     /// The highlight left.
     fn leave(&mut self) {}
+
+    /// The terminal pane gained or lost OS window focus.
+    fn focus(&mut self, _here: bool, _home: &Home, _cx: &Cx) {}
 
     /// The highlight or the whole pane has gone to another place, so nobody speaks into this part
     /// any more. An open microphone closes, and the words stay. True when one was open.

@@ -30,6 +30,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How many levels the drawing shows.
 pub const LEVELS: usize = 7;
+/// One-sentence notice shown when macOS microphone access for Rex Server is denied.
+pub const MICROPHONE_DENIED: &str =
+    "To speak, allow Rex Server in System Settings, Privacy & Security, Microphone.";
+/// Explains why macOS lists microphone permission under Rex Server rather than Vapor.
+pub const MICROPHONE_WHY: &str =
+    "Vapor runs inside Rex Server, so macOS lists microphone access under Rex Server.";
 /// Levels and drafts make the screen look at most ten times a second, whatever the program sends.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// The longest line that can mean something, in bytes.
@@ -349,11 +355,11 @@ impl Talk {
             (Line::Over, _) => return self.end(Heard::Over),
             (Line::Failed { why }, _) => {
                 return match why {
-                    Why::Denied => self.fail(
-                        "To speak, allow Rex Server in System Settings, Privacy & Security, Microphone.",
-                    ),
+                    Why::Denied => self.fail(MICROPHONE_DENIED),
                     Why::Microphone => self.fail("No microphone is connected to this Mac."),
-                    Why::Lost => self.fail("The microphone is gone. Press F2 to go on with another."),
+                    Why::Lost => {
+                        self.fail("The microphone is gone. Press F2 to go on with another.")
+                    }
                     Why::Language => self.fail(
                         "Voice knows none of the languages in System Settings, Language & Region.",
                     ),

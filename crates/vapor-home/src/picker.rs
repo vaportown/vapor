@@ -46,6 +46,8 @@ pub(crate) enum Hit {
     Folders,
     /// F2.
     Speak,
+    /// Opens macOS Microphone settings and floating guide when voice permission was denied.
+    Microphone,
     /// Shows the page with every key.
     Keys,
     MakeDefault,

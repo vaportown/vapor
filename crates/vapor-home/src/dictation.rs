@@ -17,11 +17,13 @@
 //! [`Dictation::stop`] when the person goes on in another way.
 
 use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cursor::Field;
 use crate::fit::Token;
+use crate::guide;
 use crate::view::{Code, Key, Tone};
-use crate::voice::{Heard, Now, State, Voice, fitted};
+use crate::voice::{Heard, MICROPHONE_DENIED, Now, State, Voice, fitted};
 
 /// The voice of one field.
 #[derive(Debug, Clone, Default)]
@@ -31,6 +33,10 @@ pub struct Dictation {
     /// The person wants a screen that keeps still, so a word stands in the place of the level.
     still: bool,
     spoken: Option<Spoken>,
+    /// Last attempt failed because macOS denied microphone permission for Rex Server.
+    microphone_denied: bool,
+    /// Active floating macOS guide beside System Settings, if opened from the denied notice.
+    guide: Arc<Mutex<Option<guide::Handle>>>,
 }
 
 /// From F2 until the last words are there.
@@ -94,6 +100,41 @@ impl Dictation {
             voice: Some(voice),
             still: !motion,
             spoken: None,
+            microphone_denied: false,
+            guide: Arc::default(),
+        }
+    }
+
+    /// True when the last voice attempt was refused because macOS microphone access is off.
+    pub const fn microphone_denied(&self) -> bool {
+        self.microphone_denied
+    }
+
+    /// Clears the microphone-denied state (e.g. when the person starts typing or retries).
+    pub fn clear_microphone_denied(&mut self) {
+        self.microphone_denied = false;
+    }
+
+    /// Opens macOS Microphone System Settings (and a floating guide beside it when available) on
+    /// a background thread so the terminal loop never blocks.
+    pub fn open_microphone_settings(&self) {
+        self.close_guide();
+        let slot = self.guide.clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(handle)) = guide::open_microphone_settings() {
+                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(mut old) = guard.replace(handle) {
+                    old.close();
+                }
+            }
+        });
+    }
+
+    /// Closes any open floating Microphone guide panel immediately.
+    pub fn close_guide(&self) {
+        let mut guard = self.guide.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut handle) = guard.take() {
+            handle.close();
         }
     }
 
@@ -171,6 +212,8 @@ impl Dictation {
         };
         match voice.now().state {
             State::Off => {
+                self.microphone_denied = false;
+                self.close_guide();
                 self.spoken = Some(Spoken {
                     text: field.text().to_owned(),
                     at: field.at(),
@@ -333,6 +376,11 @@ impl Dictation {
                 return End::Send(spoken.next);
             }
             write(field, spoken.next);
+        }
+        if let Some(why) = &failed {
+            self.microphone_denied = why == MICROPHONE_DENIED;
+        } else {
+            self.microphone_denied = false;
         }
         failed.map_or(End::Over, End::Failed)
     }

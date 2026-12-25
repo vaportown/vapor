@@ -110,6 +110,8 @@ pub enum What {
     Bar { left: u8, tone: Tone },
     Curve(Slice),
     Mark(Mark),
+    Switch { on: bool, tone: Tone },
+    Keycap(Safe),
 }
 
 /// One row of a column.
@@ -460,6 +462,12 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     (What::Curve(slice), width, None)
                 }
                 Piece::Mark(mark) => (What::Mark(mark), mark.cells().into(), None),
+                Piece::Switch { on, tone } => (What::Switch { on, tone }, 4, None),
+                Piece::Keycap(label) => {
+                    let label = Safe::new(&label);
+                    let width = label.width() + 2;
+                    (What::Keycap(label), width, None)
+                }
             };
             Spot {
                 x: 0,
@@ -491,7 +499,11 @@ fn shorten(spots: &mut Vec<Spot>, room: usize) {
         }
         let (text, tone) = match &spot.what {
             What::Words(text, tone) => (text.as_str(), *tone),
-            What::Bar { .. } | What::Curve(_) | What::Mark(_) => ("", Tone::Dim),
+            What::Bar { .. }
+            | What::Curve(_)
+            | What::Mark(_)
+            | What::Switch { .. }
+            | What::Keycap(_) => ("", Tone::Dim),
         };
         let text = Safe::new(&format!("{text}…")).cut(room - used);
         spot.width = u16::try_from(text.width()).unwrap_or(0);
@@ -1403,6 +1415,11 @@ mod tests {
             }),
             Just(Piece::Mark(Mark::Client(Client::Codex))),
             Just(Piece::Mark(Mark::Vapor)),
+            any::<bool>().prop_map(|on| Piece::Switch {
+                on,
+                tone: Tone::Good,
+            }),
+            Just(Piece::Keycap("⌘,".into())),
         ];
         let side = proptest::collection::vec(piece, 0..4);
         let stick = prop_oneof![Just(Stick::No), Just(Stick::Top), Just(Stick::Heading)];

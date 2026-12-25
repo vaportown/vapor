@@ -63,6 +63,8 @@ const CLEAR: Secs = 2;
 const GOES_ON: &str = "The item goes away when it's done.";
 /// For an item that no single key may answer.
 const CHOOSE: &str = "Press ← or → to choose an answer first.";
+/// Tap key for opening macOS Microphone settings when dictation permission is denied.
+const MICROPHONE_TAP: &str = "microphone-settings";
 
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -1079,7 +1081,40 @@ impl Queue {
         let note = note
             .iter()
             .flat_map(|note| wrap(note, usize::from(cx.width), 0));
-        let note = note.map(|words| row(need, Piece::new(Tone::Text, words)));
+        let mut note: Vec<Line> = note
+            .map(|words| row(need, Piece::new(Tone::Text, words)))
+            .collect();
+        if writes && self.unheard.is_some() && self.voice.microphone_denied() {
+            for words in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
+                note.push(row(need, Piece::new(Tone::Dim, words)));
+            }
+            let cue = if cx.width >= 34 {
+                vec![
+                    Piece::new(Tone::Dim, "Microphone  "),
+                    Piece::new(Tone::Text, "Rex Server  "),
+                    Piece::switch(true, Tone::Good),
+                ]
+            } else {
+                vec![
+                    Piece::new(Tone::Text, "Rex Server  "),
+                    Piece::switch(true, Tone::Good),
+                ]
+            };
+            note.push(Line::new(key(need), cue));
+            if crate::guide::can_open_microphone_settings() {
+                note.push(Line {
+                    tap: Some(Tap(MICROPHONE_TAP.into())),
+                    ..Line::new(
+                        key(need),
+                        vec![Piece::tap(
+                            Tone::Changed,
+                            "Open Microphone settings ↗",
+                            MICROPHONE_TAP,
+                        )],
+                    )
+                });
+            }
+        }
         let on = shown.on.filter(|_| here);
         let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
         let takes = shown.choices.contains(&Choice::Write);
@@ -1098,7 +1133,11 @@ impl Queue {
             for line in &mut field {
                 let pieces = line.left.iter_mut().filter_map(|piece| match piece {
                     Piece::Text { tap, .. } => tap.as_mut(),
-                    Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => None,
+                    Piece::Bar { .. }
+                    | Piece::Curve(_)
+                    | Piece::Mark(_)
+                    | Piece::Switch { .. }
+                    | Piece::Keycap(_) => None,
                 });
                 for tap in line.tap.iter_mut().chain(pieces) {
                     tap.0 = format!("{} {}", tap.0, key(need));
@@ -1611,6 +1650,10 @@ impl Part for Queue {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if tap.0 == MICROPHONE_TAP {
+            self.voice.open_microphone_settings();
+            return Did::Done;
+        }
         if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
             // A key in the same moment can have moved the highlight to an item that nobody read.
             let items = self.items(home, &under(cx));
@@ -1676,6 +1719,9 @@ impl Part for Queue {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        if tap.0 == MICROPHONE_TAP {
+            return self.tap(tap, home, cx);
+        }
         // These do what a key does, and the recording may go on.
         if KEYS.iter().any(|(name, _)| tap.0 == *name) || self.sends_spoken(tap, home, cx).is_some()
         {
@@ -1757,6 +1803,12 @@ impl Part for Queue {
         self.stop();
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
+    }
+
+    fn focus(&mut self, here: bool, _home: &Home, _cx: &Cx) {
+        if here {
+            self.voice.close_guide();
+        }
     }
 
     fn open(&self) -> bool {

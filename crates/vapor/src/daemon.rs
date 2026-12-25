@@ -740,9 +740,11 @@ pub fn uninstall_daemon() -> Result<(), String> {
             "Uninstalled LaunchAgent `{LAUNCH_AGENT_LABEL}` ({}).",
             plist_path.display()
         );
-        // The screen writes this one out, and nothing else would take it away.
+        // The screen writes these out, and nothing else would take them away.
         vapor_home::voice::remove()
-            .map_err(|e| format!("couldn't remove the program that listens: {e}"))
+            .map_err(|e| format!("couldn't remove the program that listens: {e}"))?;
+        vapor_home::guide::remove()
+            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"))
     }
 }
 

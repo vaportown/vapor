@@ -1621,6 +1621,17 @@ impl Screen {
                     self.say(words.into(), None);
                     self.stale = true;
                 }
+                for which in [
+                    Which::Prompt,
+                    Which::Queue,
+                    Which::Sessions,
+                    Which::Missions,
+                    Which::Setup,
+                    Which::Usage,
+                ] {
+                    let cx = self.cx(which);
+                    self.parts[which as usize].focus(here, &self.home, &cx);
+                }
             }
         }
     }

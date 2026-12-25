@@ -146,12 +146,14 @@ jobs:
       - *checkout
       - *rust
       - *restore
-      # With this program inside, the tests hear a recorded prompt.
-      - name: Build the program that listens
+      # With these helpers inside, the tests hear a recorded prompt and check the guide helper.
+      - name: Build macOS helpers
         if: matrix.part == 'rest'
         run: |
           sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
           echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
+          sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
+          echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
         if: matrix.part == 'core'
       - run: bash scripts/ci.sh tests ${{ matrix.part }}

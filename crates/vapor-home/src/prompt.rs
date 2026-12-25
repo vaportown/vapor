@@ -144,6 +144,7 @@ struct Said {
     tone: Tone,
     words: String,
     until: Secs,
+    microphone: bool,
 }
 
 /// Long enough to read a reply that comes between two keys.
@@ -351,12 +352,23 @@ impl Prompt {
     // ---- Words ----
 
     fn say(&mut self, tone: Tone, words: impl Into<String>, until: Secs) {
+        self.say_with(tone, words, until, false);
+    }
+
+    fn say_with(&mut self, tone: Tone, words: impl Into<String>, until: Secs, microphone: bool) {
         let words = words.into();
-        self.said = Some(Said { tone, words, until });
+        self.said = Some(Said {
+            tone,
+            words,
+            until,
+            microphone,
+        });
     }
 
     fn unsay(&mut self, cx: &Cx) {
-        self.said.take_if(|said| cx.now >= said.until);
+        if self.said.take_if(|said| cx.now >= said.until).is_some() {
+            self.voice.clear_microphone_denied();
+        }
     }
 
     /// What the prompt says about a start or a choice, if anything.
@@ -367,6 +379,7 @@ impl Prompt {
                 tone: Tone::Text,
                 words,
                 opens: false,
+                microphone: false,
             });
         }
         if let Some(said) = &self.said {
@@ -375,6 +388,7 @@ impl Prompt {
                 tone: said.tone,
                 words: said.words.clone(),
                 opens: false,
+                microphone: said.microphone,
             });
         }
         if let Some(start) = self.starting().filter(|start| self.quiet_since(start)) {
@@ -383,6 +397,7 @@ impl Prompt {
                 tone: Tone::Dim,
                 words: format!("Starting {}", ends::said(&start.choice, home)),
                 opens: false,
+                microphone: false,
             });
         }
         // Enter opens it only here. Above an open list, it would read as part of the hint.
@@ -396,6 +411,7 @@ impl Prompt {
             tone: Tone::Dim,
             words,
             opens: true,
+            microphone: false,
         })
     }
 
@@ -406,7 +422,7 @@ impl Prompt {
         // The keys of the voice need the last row.
         let free = !cx.tall && cx.focused && self.voice.now().is_none();
         self.news(home, cx)
-            .filter(|news| free && news.rows(cx).len() == 1)
+            .filter(|news| free && !news.microphone && news.rows(cx).len() == 1)
     }
 
     /// Nothing is written, spoken, or open.
@@ -808,7 +824,10 @@ impl Prompt {
                 self.go_on(later, home, cx);
                 return false;
             }
-            Some(End::Failed(why)) => self.say(Tone::Text, why, cx.now + READ),
+            Some(End::Failed(why)) => {
+                let microphone = self.voice.microphone_denied();
+                self.say_with(Tone::Text, why, cx.now + READ, microphone);
+            }
             Some(End::Full(later)) if later.is_empty() => self.say(Tone::Low, TOO_LONG, 0),
             Some(End::Full(later)) => {
                 // Both have room only one after the other.
@@ -1236,6 +1255,8 @@ struct News {
     words: String,
     /// Enter opens the session that was started.
     opens: bool,
+    /// Show the inline Rex Server toggle cue and Microphone Settings button.
+    microphone: bool,
 }
 
 impl News {
@@ -1276,7 +1297,36 @@ impl News {
                 ..Line::new("said", left)
             }
         };
-        self.rows(cx).into_iter().enumerate().map(line).collect()
+        let mut lines: Vec<Line> = self.rows(cx).into_iter().enumerate().map(line).collect();
+        if self.microphone {
+            for row in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
+                lines.push(Line::new("said", vec![Piece::new(Tone::Dim, row)]));
+            }
+            let cue = if cx.width >= 30 {
+                vec![
+                    Piece::new(Tone::Dim, "Microphone  "),
+                    Piece::new(Tone::Text, "Rex Server  "),
+                    Piece::switch(true, Tone::Good),
+                ]
+            } else {
+                vec![
+                    Piece::new(Tone::Text, "Rex Server  "),
+                    Piece::switch(true, Tone::Good),
+                ]
+            };
+            lines.push(Line::new("said", cue));
+            if crate::guide::can_open_microphone_settings() {
+                let tap = Hit::Microphone.tap();
+                lines.push(Line {
+                    tap: Some(Tap(tap.clone())),
+                    ..Line::new(
+                        "said",
+                        vec![Piece::tap(Tone::Changed, "Open Microphone settings ↗", tap)],
+                    )
+                });
+            }
+        }
+        lines
     }
 
     fn foot(self) -> Foot {
@@ -1489,6 +1539,10 @@ impl Part for Prompt {
         if hit == Hit::Open {
             return self.open_started(home);
         }
+        if hit == Hit::Microphone {
+            self.voice.open_microphone_settings();
+            return Did::Done;
+        }
         self.started = None;
         match &hit {
             Hit::Pick(word) => return self.choose(word, home),
@@ -1512,7 +1566,13 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
+            Hit::Open
+            | Hit::Undo
+            | Hit::Speak
+            | Hit::Microphone
+            | Hit::Start
+            | Hit::Pick(_)
+            | Hit::Login(_) => {}
         }
         Did::Done
     }
@@ -1553,6 +1613,12 @@ impl Part for Prompt {
         // What went well has been read. A problem stays until the person types.
         self.started = None;
         self.said.take_if(|said| said.tone == Tone::Done);
+    }
+
+    fn focus(&mut self, here: bool, _home: &Home, _cx: &Cx) {
+        if here {
+            self.voice.close_guide();
+        }
     }
 
     fn hush(&mut self) -> bool {
@@ -3887,6 +3953,35 @@ Claude A   1 session                    resets Mon 7pm   71%
                 assert!(t.line().starts_with("Mission"));
             }
             assert!(t.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn microphone_denied_shows_why_toggle_and_settings_action() {
+        let voice = Voice::pretend();
+        let mut t = Try::empty();
+        t.prompt = Prompt::default().with_voice(voice.clone(), true);
+        t.press("f2");
+        voice.say(r#"{"is":"failed","why":"denied"}"#);
+        t.prompt.changed(&t.home, &t.cx);
+        let lines = t.prompt.lines(&t.home, &t.cx);
+        let rendered = lines.iter().map(Line::text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("Rex Server"), "{rendered}");
+        assert!(
+            rendered.contains("Vapor runs inside Rex Server"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[─●]"), "{rendered}");
+        if crate::guide::can_open_microphone_settings() {
+            assert!(rendered.contains("Open Microphone settings"), "{rendered}");
+            assert!(
+                lines.iter().any(|line| {
+                    line.left.iter().any(|piece| {
+                        matches!(piece, Piece::Text { tap: Some(tap), .. } if tap.0 == Hit::Microphone.tap())
+                    })
+                }),
+                "button has Hit::Microphone tap"
+            );
         }
     }
 
