@@ -140,19 +140,24 @@ impl Cloud {
         let Some(id) = hold.generation.as_deref() else {
             return Ok(());
         };
-        let Ok(receipt) = self.router.generation(&self.login, id).await else {
-            return Ok(());
-        };
-        let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
-            &receipt,
-            id,
-            &hold.model,
-            hold.canonical.as_deref().unwrap_or(&hold.model),
-        ) else {
-            return Ok(());
-        };
-        self.wallet
-            .update(|ledger| ledger.settle(hold.number, charge, false))?;
+        for wait_ms in [0_u64, 250, 500] {
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            let Ok(receipt) = self.router.generation(&self.login, id).await else {
+                continue;
+            };
+            if let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
+                &receipt,
+                id,
+                &hold.model,
+                hold.canonical.as_deref().unwrap_or(&hold.model),
+            ) {
+                self.wallet
+                    .update(|ledger| ledger.settle(hold.number, charge, false))?;
+                return Ok(());
+            }
+        }
         Ok(())
     }
 
@@ -219,15 +224,20 @@ impl Debit {
     }
 
     async fn settle(&self, stream: &Stream, cloud: Option<&Cloud>) -> Result<(), &'static str> {
-        if let Some(charge) = stream.receipt() {
+        let inline = if stream.ended() {
+            stream.receipt()
+        } else {
+            stream.finished_receipt()
+        };
+        if let Some(charge) = inline {
             return self.settle_charge(charge);
         }
         // When a stream finishes cleanly without an inline usage.cost chunk,
         // fetch the generation receipt before failing the completed turn.
         if let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref()) {
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+            for wait_ms in [0_u64, 200, 400] {
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
                 if let Ok(receipt) = cloud.router.generation(&cloud.login, id).await
                     && let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
@@ -332,6 +342,16 @@ async fn relay(
             let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
             return Ok(());
         }
+    }
+    if let Some(d) = debit
+        && stream.has_finished()
+    {
+        d.settle(&stream, cloud).await?;
+        if let Some(reason) = stopped {
+            return Err(reason);
+        }
+        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+        return Ok(());
     }
     Err(interrupted)
 }

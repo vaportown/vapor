@@ -204,7 +204,12 @@ impl Stream {
             }
             let line = self.line.strip_suffix(b"\n").ok_or(INVALID)?;
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if !line.is_empty() && !line.starts_with(b":") {
+            if !line.is_empty()
+                && !line.starts_with(b":")
+                && !line.starts_with(b"event:")
+                && !line.starts_with(b"id:")
+                && !line.starts_with(b"retry:")
+            {
                 let body = line.strip_prefix(b"data:").ok_or(INVALID)?.trim_ascii();
                 if self.done {
                     return Err(INVALID);
@@ -296,15 +301,23 @@ impl Stream {
     }
 
     pub fn receipt(&self) -> Option<Usd> {
-        if self.done
-            && self.finish_reason.is_some()
-            && self.generation.is_some()
-            && self.line.is_empty()
-        {
+        if self.done {
+            self.finished_receipt()
+        } else {
+            None
+        }
+    }
+
+    pub fn finished_receipt(&self) -> Option<Usd> {
+        if self.has_finished() && self.generation.is_some() {
             self.cost
         } else {
             None
         }
+    }
+
+    pub fn has_finished(&self) -> bool {
+        self.finish_reason.is_some() && self.line.is_empty()
     }
 
     pub fn ended(&self) -> bool {
@@ -492,12 +505,26 @@ mod tests {
                     "cost_details": {"upstream_inference_cost": null}
                 }
             });
-            let wire = format!("data: {finish}\n\ndata: {accounting}\n\ndata: [DONE]\n\n");
+            let wire = format!(
+                "event: message\nid: 1\nretry: 1000\ndata: {finish}\n\ndata: {accounting}\n\ndata: [DONE]\n\n"
+            );
             let mut stream = Stream::default();
             let events = stream.push(wire.as_bytes(), &offer).unwrap();
             assert_eq!(events.len(), 2);
             assert!(stream.ended());
             assert_eq!(stream.receipt().unwrap().precise(), "$0.003000000");
+
+            // Stream closing right after finish + usage (before [DONE]) still has a finished_receipt.
+            let no_done = format!("data: {finish}\n\ndata: {accounting}\n\n");
+            let mut eof_stream = Stream::default();
+            eof_stream.push(no_done.as_bytes(), &offer).unwrap();
+            assert!(!eof_stream.ended());
+            assert!(eof_stream.receipt().is_none());
+            assert!(eof_stream.has_finished());
+            assert_eq!(
+                eof_stream.finished_receipt().unwrap().precise(),
+                "$0.003000000"
+            );
         }
 
         for bad in [

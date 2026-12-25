@@ -39,6 +39,7 @@ fn ledger(root: &std::path::Path) -> Wallet {
 enum Outcome {
     Complete,
     CompleteWithoutInlineUsage,
+    CompleteWithoutDone,
     TrailingUsage,
     TrailingTruncated,
     TrailingToolCall,
@@ -241,7 +242,12 @@ impl Fixture {
                                                 "cost_details":{"upstream_inference_cost":0.03}});
                                         }
                                         let mut wire = format!("data: {event}\n\n");
-                                        if matches!(mode, Outcome::CompleteWithoutInlineUsage) {
+                                        if matches!(mode, Outcome::CompleteWithoutDone) {
+                                            wire.push_str(&format!("data: {receipt}\n\n"));
+                                        } else if matches!(
+                                            mode,
+                                            Outcome::CompleteWithoutInlineUsage
+                                        ) {
                                             let terminal = json!({"id":generation,"model":model,
                                                 "object":"chat.completion.chunk","created":1,
                                                 "choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":finish}]});
@@ -887,6 +893,24 @@ async fn completed_stream_without_inline_usage_settles_via_generation_receipt() 
     let state = wallet.read().unwrap();
     assert!(state.pending.is_none());
     assert_eq!(state.spent.precise(), "$0.014000000");
+}
+
+#[tokio::test]
+async fn completed_stream_closing_before_done_still_settles_and_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::CompleteWithoutDone).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert!(
+        reply.contains("fixture-result")
+            && reply.contains("[DONE]")
+            && !reply.contains("\"error\""),
+        "{reply}"
+    );
+    let state = wallet.read().unwrap();
+    assert!(state.pending.is_none());
+    assert_eq!(state.spent.precise(), "$0.003000000");
 }
 
 fn listed(catalog: &Catalog, all: bool) -> Result<String, &'static str> {
