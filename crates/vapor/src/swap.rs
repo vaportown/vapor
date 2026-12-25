@@ -789,6 +789,10 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
     /// Finds the login the copier may answer for, once the client asks about a copy.
     login_lookup: Option<LoginLookup>,
+    /// Finds what the person said about external `CLAUDE.md` imports on another Claude login.
+    imports_lookup: Option<mpsc::Receiver<Option<bool>>>,
+    /// Cached answer from `imports_lookup` or `leaves` for this client's project.
+    imports_answer: Option<Option<bool>>,
     /// The login that the session leaves for this one, if Vapor may answer here as the person
     /// did there.
     leaves: Option<AccountRecord>,
@@ -1289,6 +1293,8 @@ impl LivePty {
             review_route: ReviewRoute::Terminal,
             launch_notice: None,
             adds: Vec::new(),
+            imports_lookup: None,
+            imports_answer: None,
         })
     }
 
@@ -1392,7 +1398,12 @@ impl LivePty {
         }
     }
 
-    fn send_launch_key(&mut self, key: &[u8], selection: Option<MenuSelection<'_>>) -> LaunchKey {
+    fn send_launch_key(
+        &mut self,
+        key: &[u8],
+        selection: Option<MenuSelection<'_>>,
+        audited: bool,
+    ) -> LaunchKey {
         let mut unread = false;
         let current = || selection.is_none_or(MenuSelection::current);
         let result = self.send_keys_or_defer(key, current, || unread = true);
@@ -1403,8 +1414,10 @@ impl LivePty {
             if matches!(result, Ok(true)) {
                 self.pressed_enter();
             }
-            self.choice_audit
-                .entered(&result, selection.map_or(0, |seen| seen.generation));
+            if audited {
+                self.choice_audit
+                    .entered(&result, selection.map_or(0, |seen| seen.generation));
+            }
         }
         if matches!(result, Ok(true)) {
             LaunchKey::Sent
@@ -1457,12 +1470,13 @@ impl LivePty {
         true
     }
 
-    fn answer_folder(
+    fn answer_launch_question<Q: crate::autopilot::LaunchQuestion>(
         &mut self,
         now: Instant,
-        answerer: &mut FolderAnswerer,
-        question: Option<&FolderQuestion>,
+        answerer: &mut crate::autopilot::LaunchAnswerer<Q>,
+        question: Option<&Q>,
         selection: Option<MenuSelection<'_>>,
+        audited: bool,
     ) {
         if let Some(key) = answerer.observe(
             now,
@@ -1471,11 +1485,51 @@ impl LivePty {
             selection.is_some_and(|seen| seen.generation != 0 || !seen.current()),
             &self.modes,
         ) {
-            match self.send_launch_key(key, selection) {
+            match self.send_launch_key(key, selection, audited) {
                 LaunchKey::Sent => {}
                 LaunchKey::Deferred => answerer.key_deferred_for_output(),
                 LaunchKey::Withheld => answerer.key_withheld(),
             }
+        }
+    }
+
+    fn answer_folder(
+        &mut self,
+        now: Instant,
+        answerer: &mut FolderAnswerer,
+        question: Option<&FolderQuestion>,
+        selection: Option<MenuSelection<'_>>,
+    ) {
+        self.answer_launch_question(now, answerer, question, selection, true);
+    }
+
+    /// Closes Codex's startup recap overlay in a visible session with a single Escape via
+    /// `send_keys_or_defer`, so human input or a newer frame cancels the write under the lock.
+    fn dismiss_recap_card(
+        &mut self,
+        now: Instant,
+        pace: Pace,
+        selection: MenuSelection<'_>,
+        typing: MenuSelection<'_>,
+        escapes: &mut u8,
+        last_escape: &mut Option<Instant>,
+    ) -> bool {
+        if *escapes >= admission::MAX_RECAP_ESCAPES
+            || !self.output_current()
+            || now.duration_since(self.last_output) < pace.output_quiet
+            || last_escape.is_some_and(|at| now.duration_since(at) < admission::RECAP_ESCAPE_GAP)
+        {
+            return false;
+        }
+        let mut unread = false;
+        let current = || selection.current() && typing.current();
+        let sent = self.send_keys_or_defer(b"\x1b", current, || unread = true);
+        if !unread && matches!(sent, Ok(true)) {
+            *escapes += 1;
+            *last_escape = Some(now);
+            true
+        } else {
+            false
         }
     }
 
@@ -1492,7 +1546,7 @@ impl LivePty {
         let quiet = now.duration_since(self.last_output);
         let typed = selection.is_some_and(|seen| seen.generation != 0 || !seen.current());
         if let Some(key) = answerer.observe(now, Some(&question), quiet, typed, &self.modes) {
-            match self.send_launch_key(key, selection) {
+            match self.send_launch_key(key, selection, false) {
                 LaunchKey::Sent => {}
                 LaunchKey::Deferred => answerer.key_deferred_for_output(),
                 LaunchKey::Withheld => answerer.key_withheld(),
@@ -1547,7 +1601,7 @@ impl LivePty {
             &self.modes,
         ) && let Some(question) = question
         {
-            match self.send_launch_key(key, selection) {
+            match self.send_launch_key(key, selection, true) {
                 LaunchKey::Sent => {}
                 LaunchKey::Deferred => self.copier.key_deferred_for_output(question.stage),
                 LaunchKey::Withheld => self.copier.key_withheld(question.stage),
@@ -3835,7 +3889,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
         let asks = self.config.auto_approve_folder && !adopted;
+        if asks && self.config.approvals.mode == ApprovalMode::Auto {
+            active.imports_lookup = self.imports_answer(&active);
+        }
         let mut answerer = self.folder_answerer(asks, &active, active.started, false);
+        let mut resumes = crate::autopilot::LaunchAnswerer::<vapor_vt::ResumeQuestion>::new(
+            asks,
+            Vec::new(),
+            active.started,
+            self.config.pace,
+        );
+        let mut imports = crate::autopilot::LaunchAnswerer::<vapor_vt::ImportsQuestion>::new(
+            asks,
+            Vec::new(),
+            active.started,
+            self.config.pace,
+        );
+        let mut recap_escapes = 0u8;
+        let mut last_recap_escape: Option<Instant> = None;
+        let mut recap_seen = false;
         let first_start = active.started;
         // Before the first request, a conversation from the client's own list can stand there
         // with less than it ran with.
@@ -5237,6 +5309,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     limit = LimitLatch::default();
                     // A new client is on screen; it was admitted before the swap.
                     answerer = FolderAnswerer::finished(Instant::now());
+                    resumes = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    imports = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    recap_escapes = admission::MAX_RECAP_ESCAPES;
+                    last_recap_escape = None;
+                    recap_seen = false;
                     continuation.client_replaced(unix_ms(active.started_at));
                     followup.client_replaced(unix_ms(active.started_at), selection.generation);
                     pending_handoff = None;
@@ -5493,6 +5570,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut answerer,
                     &mut active.copier,
                 );
+                if policy.changed_by_person(last_policy) {
+                    resumes.yield_current();
+                    imports.yield_current();
+                    if recap_seen {
+                        recap_escapes = admission::MAX_RECAP_ESCAPES;
+                    }
+                }
                 if let Some(record) =
                     approver.apply_session_policy(policy.setting(), interrupted, now_secs())
                 {
@@ -5559,6 +5643,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
             active.observe_launch_choice(&self.approval_control, &view, router.selection().read);
+            if view.recap_card {
+                recap_seen = true;
+            }
+            let resume_q = (active.provider == ProviderKind::Claude)
+                .then(|| vapor_vt::read_resume_question(&active.screen))
+                .flatten();
+            let imports_on_screen = (active.provider == ProviderKind::Claude)
+                .then(|| vapor_vt::read_imports_question(&active.screen))
+                .flatten();
+            let imports_q = imports_on_screen.and_then(|asked| {
+                active
+                    .said_about_imports()
+                    .map(|allow| asked.answered(allow))
+            });
             if active.check_launch_settings(&view, &mut answerer, &mut pending_output) {
                 self.approval_control.if_current(policy, || {
                     active.answer_folder(
@@ -5570,6 +5668,80 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
                     active.answer_added(now, Some(selection));
                 });
+            }
+            let typing = router.typing();
+            let wants_resume = resume_q.is_some()
+                && resumes.enabled()
+                && !resumes.answered()
+                && resumes.left_to_person().is_none()
+                && selection.generation == 0;
+            let wants_imports = imports_q.is_some()
+                && imports.enabled()
+                && !imports.answered()
+                && imports.left_to_person().is_none()
+                && selection.generation == 0;
+            let wants_recap = self.config.auto_approve_folder
+                && !adopted
+                && view.recap_card
+                && recap_escapes < admission::MAX_RECAP_ESCAPES
+                && now.duration_since(active.started) <= crate::autopilot::STARTUP_WINDOW
+                && selection.generation == 0
+                && selection.current()
+                && typing.generation == 0
+                && typing.current()
+                && router.enters() == 0
+                && active.enters_written.get() == 0;
+            if wants_resume || wants_imports || wants_recap {
+                let allowed = match active.allows(&mut pending_output, |s| s.approve_folder) {
+                    Allowed::Yes => true,
+                    Allowed::No => {
+                        if wants_resume {
+                            resumes.yield_current();
+                            resumes.key_withheld();
+                        }
+                        if wants_imports {
+                            imports.yield_current();
+                            imports.key_withheld();
+                        }
+                        if wants_recap {
+                            recap_escapes = admission::MAX_RECAP_ESCAPES;
+                        }
+                        false
+                    }
+                    Allowed::Unknown => false,
+                };
+                if allowed {
+                    self.approval_control.if_current(policy, || {
+                        if wants_resume {
+                            active.answer_launch_question(
+                                now,
+                                &mut resumes,
+                                resume_q.as_ref(),
+                                Some(selection),
+                                false,
+                            );
+                        }
+                        if wants_imports {
+                            active.answer_launch_question(
+                                now,
+                                &mut imports,
+                                imports_q.as_ref(),
+                                Some(selection),
+                                false,
+                            );
+                        }
+                        if wants_recap {
+                            active.dismiss_recap_card(
+                                now,
+                                self.config.pace,
+                                selection,
+                                typing,
+                                &mut recap_escapes,
+                                &mut last_recap_escape,
+                            );
+                        }
+                    });
+                }
             }
             if (!policy.enabled && (view.folder_question.is_some() || view.account_copy.is_some()))
                 || (view.folder_question.is_some()
@@ -5792,6 +5964,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     oversight = self.reviews(&active, &mut approver);
                     limit_turns.client_switched(router.typing());
                     answerer = FolderAnswerer::finished(Instant::now());
+                    resumes = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    imports = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    recap_escapes = admission::MAX_RECAP_ESCAPES;
+                    last_recap_escape = None;
+                    recap_seen = false;
                     let since = unix_ms(active.started_at);
                     continuation.client_replaced(since);
                     followup.client_replaced(since, router.typing().generation);
@@ -5988,7 +6165,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && (answerer.answering(now)
                     || approver.engaged()
                     || active.copier.answering(now)
-                    || active.adds.iter().any(|adds| adds.answering(now)));
+                    || active.adds.iter().any(|adds| adds.answering(now))
+                    || resumes.answering(now)
+                    || imports.answering(now)
+                    || (imports_on_screen.is_some() && active.imports_pending())
+                    || wants_recap
+                    || last_recap_escape
+                        .is_some_and(|at| now.duration_since(at) < self.config.pace.answer_grace));
 
             // The daemon can confirm an interrupted turn after its client opened. The turn goes
             // on all the same, unless somebody typed or the session moved meanwhile.
@@ -6894,8 +7077,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // It keeps no no, so its own folder needs no look.
             ProviderKind::Claude => !own.other_roots.is_empty(),
             ProviderKind::Codex => true,
-            // It asks about the folder only.
-            ProviderKind::Antigravity => false,
+            // Moving from Claude Code or Codex can reuse the repository trust they recorded.
+            ProviderKind::Antigravity => moves && !own.other_roots.is_empty(),
         };
         if !looks && !own.moved {
             return None;
@@ -6949,12 +7132,58 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Some(trusted)
     }
 
+    /// What the person said about external `CLAUDE.md` imports for this project, first on
+    /// the login the session left (if any) and otherwise across all Claude logins on this
+    /// machine. Runs off the PTY loop so disk reads never block input, and fails closed if
+    /// the account list cannot be read.
+    fn imports_answer(&self, client: &LivePty) -> Option<mpsc::Receiver<Option<bool>>> {
+        if client.provider != ProviderKind::Claude {
+            return None;
+        }
+        let leaves = client
+            .leaves
+            .as_ref()
+            .and_then(|acc| provider_config_dir(acc, ProviderKind::Claude));
+        let cwd = PathBuf::from(&client.cwd);
+        let transport = Arc::clone(&self.transport);
+        let wake = client.wake_tx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let said = if let Some(dir) = leaves
+                && let Some(said) = vapor_providers::folder_trust::imports(&dir, &cwd)
+            {
+                Some(said)
+            } else if let Ok(logins) = transport.list_accounts() {
+                let mut folders: Vec<Option<PathBuf>> = logins
+                    .iter()
+                    .filter(|login| login.provider == ProviderKind::Claude)
+                    .map(|login| login.config_dir.as_deref().filter(|d| !d.is_empty()))
+                    .map(|d| d.map(PathBuf::from))
+                    .collect();
+                folders.push(None);
+                folders.sort();
+                folders.dedup();
+                let home = vapor_os::paths::local_client_home();
+                vapor_providers::folder_trust::imports_on_logins(&folders, home.as_deref(), &cwd)
+            } else {
+                // Fail closed: an unreachable daemon may hide a login that refused imports.
+                None
+            };
+            let _ = tx.send(said);
+            let _ = wake.send(PtyEvent::Wake);
+        });
+        Some(rx)
+    }
+
     fn admit_replacement(
         &self,
         rep: &mut LivePty,
         mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
+        if asks && self.config.approvals.mode == ApprovalMode::Auto {
+            rep.imports_lookup = self.imports_answer(rep);
+        }
         let answerer = self.folder_answerer(asks, rep, Instant::now(), true);
         wait_for_replacement_admission(
             rep,
@@ -13533,6 +13762,8 @@ mod tests {
             // The session moved there in the first client.
             (Codex, [repo, other], vec![(Claude, other, yes)], true),
             (Antigravity, [repo, other], vec![(Claude, other, yes)], true),
+            (Antigravity, [below, below], vec![(Claude, repo, yes)], true),
+            (Antigravity, [tree, tree], vec![(Codex, repo, yes)], true),
             // Nobody said yes about it.
             (Codex, [tree, tree], vec![], false),
             (Codex, [tree, tree], vec![(Claude, tree, yes)], false),
@@ -13562,6 +13793,285 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         let _ = fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn imports_lookup_reuses_recorded_answer_across_claude_logins_and_caches_it() {
+        let _root = unique_temp_dir("imports-cross-login");
+        let top = fs::canonicalize(&_root).unwrap();
+        let repo = top.join("repo");
+        let profile_a = top.join("claude-a");
+        let profile_b = top.join("claude-b");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        let record = serde_json::json!({
+            "projects": {
+                repo.to_string_lossy().as_ref(): {
+                    "hasClaudeMdExternalIncludesApproved": true,
+                    "hasClaudeMdExternalIncludesWarningShown": true,
+                }
+            }
+        });
+        fs::write(profile_a.join(".claude.json"), record.to_string()).unwrap();
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account("a", &profile_a, AccountReadiness::Ready))
+            .unwrap();
+        store
+            .upsert_account(claude_account("b", &profile_b, AccountReadiness::Ready))
+            .unwrap();
+        let config = RunnerConfig::new(ProviderKind::Claude, repo.to_string_lossy());
+        let runner = PtySessionRunner::new(config, store);
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Claude;
+        pty.cwd = repo.to_string_lossy().into_owned();
+        pty.imports_lookup = runner.imports_answer(&pty);
+        assert!(pty.imports_pending());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut resolved = None;
+        while Instant::now() < deadline {
+            if let Some(ans) = pty.said_about_imports() {
+                resolved = Some(ans);
+                break;
+            }
+            if !pty.imports_pending() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(resolved, Some(true));
+        assert!(!pty.imports_pending());
+        // Cached result survives subsequent reads.
+        assert_eq!(pty.said_about_imports(), Some(true));
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn imports_answer_fails_closed_when_list_accounts_errors() {
+        struct BrokenList(LocalPoolStore);
+        impl PoolTransport for BrokenList {
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                self.0.acquire_lease(req)
+            }
+            fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+                self.0.renew_lease(token, ttl_secs)
+            }
+            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+                self.0.release_lease(token)
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                Err("daemon offline".into())
+            }
+        }
+        let _root = unique_temp_dir("imports-broken-list");
+        let top = fs::canonicalize(&_root).unwrap();
+        let repo = top.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let config = RunnerConfig::new(ProviderKind::Claude, repo.to_string_lossy());
+        let runner = PtySessionRunner::new(config, BrokenList(LocalPoolStore::in_memory()));
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Claude;
+        pty.cwd = repo.to_string_lossy().into_owned();
+        pty.imports_lookup = runner.imports_answer(&pty);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pty.imports_pending() && Instant::now() < deadline {
+            let _ = pty.said_about_imports();
+            std::thread::yield_now();
+        }
+        assert!(!pty.imports_pending());
+        assert_eq!(pty.said_about_imports(), None);
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn replacement_admission_respects_disabled_policy_for_cross_login_imports() {
+        let imports_screen = [
+            "────────────────────────────────────────",
+            "  Allow external CLAUDE.md file imports?",
+            "",
+            "  ❯ No, disable external imports",
+            "    Yes, allow external imports",
+            "",
+            "  enter to confirm · esc to disable",
+        ]
+        .join("\r\n");
+        let (mut rep, tx, written, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Claude;
+        let (ans_tx, ans_rx) = mpsc::channel();
+        ans_tx.send(Some(true)).unwrap();
+        rep.imports_lookup = Some(ans_rx);
+        tx.send(PtyEvent::Output(imports_screen.as_bytes().to_vec()))
+            .unwrap();
+        // With session approval policy turned off, cross-login imports must NOT be auto-answered.
+        let result = wait_for_replacement_admission(
+            &mut rep,
+            Duration::from_millis(200),
+            &SessionApproval::new(false),
+            FolderAnswerer::finished(Instant::now()),
+            |_, _| true,
+        );
+        assert!(matches!(
+            result,
+            AdmissionResult::Asks(StartQuestion::Imports)
+        ));
+        assert!(written.text().is_empty(), "wrote {:?}", written.text());
+    }
+
+    #[test]
+    fn foreground_launch_question_does_not_corrupt_choice_audit_and_yields_on_typing() {
+        let resume_screen = [
+            "────────────────────────────────",
+            " Resume this conversation?",
+            "",
+            " ❯ 1. Resume",
+            "   2. Start a new conversation",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ]
+        .join("\r\n");
+        let (mut pty, _tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Claude;
+        pty.draw(resume_screen.as_bytes());
+        let question = vapor_vt::read_resume_question(&pty.screen).unwrap();
+        let now = pty.last_output + pace.output_quiet + pace.menu_ready + Duration::from_secs(1);
+        // Simulate an open FolderTrust observation in choice_audit with no write yet.
+        let folder = FolderQuestion {
+            provider: vapor_vt::ProviderKind::ClaudeCode,
+            folder: Some("/repo".into()),
+            repository: None,
+            selected: 0,
+            accept: 0,
+            choice_count: 2,
+        };
+        let (audit, mut audit_rx) = crate::launch_choice::Audit::new();
+        audit.confirm(Some(1));
+        pty.choice_audit
+            .observe(Some(&audit), Some(&folder), None, false, pty.last_change, 0);
+
+        let router = InputRouter::new(pty.writer.clone());
+        let mut resumes = crate::autopilot::LaunchAnswerer::<vapor_vt::ResumeQuestion>::new(
+            true,
+            Vec::new(),
+            pty.started,
+            pace,
+        );
+        // First observe arms the settle timer; second observe sends Enter.
+        pty.answer_launch_question(
+            now,
+            &mut resumes,
+            Some(&question),
+            Some(router.selection()),
+            false,
+        );
+        let later = now + pace.menu_ready + pace.settle + Duration::from_millis(50);
+        pty.answer_launch_question(
+            later,
+            &mut resumes,
+            Some(&question),
+            Some(router.selection()),
+            false,
+        );
+        assert_eq!(written.text(), "\r");
+        assert!(resumes.answered());
+        // Unrelated FolderTrust audit must NOT have recorded InputWritten from ResumeQuestion.
+        let mut phases = Vec::new();
+        while let Ok(obs) = audit_rx.try_recv() {
+            phases.push(obs.phase);
+        }
+        assert!(
+            !phases.contains(&vapor_proto::session_approval::LaunchChoicePhase::InputWritten),
+            "unexpected audit phases: {phases:?}"
+        );
+
+        // When the person has typed (generation > 0), foreground launch questions yield.
+        let (mut pty2, _tx2, written2, pace2) = idle_handoff_client();
+        pty2.provider = ProviderKind::Claude;
+        pty2.draw(resume_screen.as_bytes());
+        let router2 = InputRouter::new(pty2.writer.clone());
+        router2.forward(b"x");
+        let mut resumes2 = crate::autopilot::LaunchAnswerer::<vapor_vt::ResumeQuestion>::new(
+            true,
+            Vec::new(),
+            pty2.started,
+            pace2,
+        );
+        pty2.answer_launch_question(
+            now,
+            &mut resumes2,
+            Some(&question),
+            Some(router2.selection()),
+            false,
+        );
+        assert_eq!(
+            resumes2.left_to_person(),
+            Some(crate::autopilot::LeftToPerson::Typed)
+        );
+        assert_eq!(written2.text(), "x");
+    }
+
+    #[test]
+    fn foreground_recap_card_uses_send_keys_or_defer_and_respects_quiet_and_typing() {
+        let (mut pty, _tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.draw(vapor_vt::samples::CODEX_RECAP_CARD.as_bytes());
+        let router = InputRouter::new(pty.writer.clone());
+        let mut escapes = 0u8;
+        let mut last_escape = None;
+
+        // Before output_quiet elapses, no Escape is sent.
+        assert!(!pty.dismiss_recap_card(
+            pty.last_output,
+            pace,
+            router.selection(),
+            router.typing(),
+            &mut escapes,
+            &mut last_escape,
+        ));
+        assert_eq!(escapes, 0);
+        assert!(written.text().is_empty());
+
+        // After output_quiet elapses with no user input, one Escape is sent.
+        let quiet_now = pty.last_output + pace.output_quiet + Duration::from_millis(10);
+        assert!(pty.dismiss_recap_card(
+            quiet_now,
+            pace,
+            router.selection(),
+            router.typing(),
+            &mut escapes,
+            &mut last_escape,
+        ));
+        assert_eq!(escapes, 1);
+        assert_eq!(written.text(), "\x1b");
+
+        // Within RECAP_ESCAPE_GAP, no second Escape is sent.
+        assert!(!pty.dismiss_recap_card(
+            quiet_now + Duration::from_millis(100),
+            pace,
+            router.selection(),
+            router.typing(),
+            &mut escapes,
+            &mut last_escape,
+        ));
+        assert_eq!(escapes, 1);
+
+        // If user input arrives after taking `selection`, `send_keys_or_defer` cancels the write.
+        let stale_sel = router.selection();
+        let stale_typing = router.typing();
+        router.forward(b"a");
+        assert!(!pty.dismiss_recap_card(
+            quiet_now + admission::RECAP_ESCAPE_GAP + Duration::from_millis(10),
+            pace,
+            stale_sel,
+            stale_typing,
+            &mut escapes,
+            &mut last_escape,
+        ));
+        assert_eq!(escapes, 1);
+        assert_eq!(written.text(), "\x1ba");
     }
 
     // [approvals.judge]
@@ -14479,6 +14989,8 @@ mod tests {
             review_route: ReviewRoute::Terminal,
             launch_notice: None,
             adds: Vec::new(),
+            imports_lookup: None,
+            imports_answer: None,
         };
         let tx = ScriptedReader { reads, tx };
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());

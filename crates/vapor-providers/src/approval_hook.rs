@@ -26,8 +26,8 @@ use vapor_core::SpawnSpec;
 use vapor_proto::ProviderKind;
 
 /// Matcher for Antigravity `PreToolUse` tools that can prompt for permission.
-/// Read-only search/file-view tools stay out of the matcher so they add zero hook overhead.
-pub const AGY_HOOK_MATCHER: &str = "run_command|write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file|mcp_.*|browser_.*";
+/// Read-only local search/file-view tools stay out of the matcher so they add zero hook overhead.
+pub const AGY_HOOK_MATCHER: &str = "run_command|write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file|read_url_content|search_web|mcp_.*|browser_.*";
 
 /// Hook name key inside Antigravity's `.agents/hooks.json`.
 const AGY_HOOK_NAME: &str = "vapor-approve";
@@ -626,6 +626,12 @@ mod tests {
         assert_eq!(vapor_os::private_file::is_private(&meta), Some(true));
         let text = std::fs::read_to_string(&hooks_file).unwrap();
         let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed[AGY_HOOK_NAME]["PreToolUse"][0]["matcher"],
+            Value::String(AGY_HOOK_MATCHER.into())
+        );
+        assert!(AGY_HOOK_MATCHER.contains("read_url_content"));
+        assert!(AGY_HOOK_MATCHER.contains("search_web"));
         assert_eq!(
             parsed[AGY_HOOK_NAME]["PreToolUse"][0]["hooks"][0]["command"],
             Value::String("'/path with space/vapor' approve-hook --provider antigravity".into())

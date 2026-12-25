@@ -368,6 +368,7 @@ struct Changes {
     saved: Option<Saved>,
     summaries: Option<bool>,
     other_clients: Option<bool>,
+    approvals: bool,
 }
 
 /// The first run includes unchanged rows, including ones the service has turned off.
@@ -406,7 +407,7 @@ fn prepare(
         match setting {
             Setting::OtherClients => changes.other_clients = Some(on),
             Setting::SummarizeSessions => changes.summaries = Some(on),
-            Setting::ApprovePermissions => {}
+            Setting::ApprovePermissions => changes.approvals = true,
             _ => {
                 let before = current.saved().map_err(failed)?;
                 changes
@@ -489,6 +490,9 @@ async fn change(
         crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
             .await
             .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
+    if changes.approvals {
+        usage::items::refresh(state);
+    }
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
