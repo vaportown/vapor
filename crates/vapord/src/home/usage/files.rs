@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use vapor_core::usage_outlook::series;
 use vapor_notify::Content;
 use vapor_proto::home::{Files, Uses};
+use vapor_proto::settings::Setting;
 use vapor_proto::{AccountId, AccountRecord, ProviderKind, Sharing};
 use vapor_providers::claude_auth::same_folder;
 use vapor_providers::model_cache::client as shown;
@@ -69,10 +70,11 @@ pub(super) async fn look(state: &DaemonState) {
     let here = state.clone();
     let decided = blocking::run(move || {
         let (home, mut logins) = known(&here)?;
+        let auto = crate::settings::is_on(&here, Setting::ApprovePermissions);
         let mut decided = correct(&here, &mut logins, &home);
         let mut asked = Vec::new();
         for client in CLIENTS {
-            let open = open(&logins, client, &home);
+            let open = open(&logins, client, &home, auto);
             let key = format!("{ASKED}{}", client.as_str());
             match question(&open, &logins, &home) {
                 Some(content) => {
@@ -415,7 +417,7 @@ fn of_folder<'a>(
     })
 }
 
-fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
+fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path, auto: bool) -> Open {
     let from = sharing::source(logins, client, home).filter(|from| from.is_dir());
     let Some(from) = from else {
         return Open::default();
@@ -440,7 +442,14 @@ fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
         }
         let lacks = sharing::lacks(client, &folder, &open.from);
         if !lacks.is_empty() {
-            open.ask.push(Asked { login, has, lacks });
+            // With automatic approvals on, bring undecided logins into line safely: Vapor moves
+            // existing files into `before-sharing`, merges project memory, deletes nothing, and
+            // waits until no session runs there. Logins explicitly kept or separate are skipped.
+            if auto {
+                open.alike.push(login);
+            } else {
+                open.ask.push(Asked { login, has, lacks });
+            }
         }
     }
     // One question at a time.

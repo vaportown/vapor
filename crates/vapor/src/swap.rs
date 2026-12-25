@@ -789,6 +789,10 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
     /// Finds the login the copier may answer for, once the client asks about a copy.
     login_lookup: Option<LoginLookup>,
+    /// Finds what the person said about external `CLAUDE.md` imports on another Claude login.
+    imports_lookup: Option<mpsc::Receiver<Option<bool>>>,
+    /// Cached answer from `imports_lookup` or `leaves` for this client's project.
+    imports_answer: Option<Option<bool>>,
     /// The login that the session leaves for this one, if Vapor may answer here as the person
     /// did there.
     leaves: Option<AccountRecord>,
@@ -1289,6 +1293,8 @@ impl LivePty {
             review_route: ReviewRoute::Terminal,
             launch_notice: None,
             adds: Vec::new(),
+            imports_lookup: None,
+            imports_answer: None,
         })
     }
 
@@ -1457,11 +1463,11 @@ impl LivePty {
         true
     }
 
-    fn answer_folder(
+    fn answer_launch_question<Q: crate::autopilot::LaunchQuestion>(
         &mut self,
         now: Instant,
-        answerer: &mut FolderAnswerer,
-        question: Option<&FolderQuestion>,
+        answerer: &mut crate::autopilot::LaunchAnswerer<Q>,
+        question: Option<&Q>,
         selection: Option<MenuSelection<'_>>,
     ) {
         if let Some(key) = answerer.observe(
@@ -1477,6 +1483,16 @@ impl LivePty {
                 LaunchKey::Withheld => answerer.key_withheld(),
             }
         }
+    }
+
+    fn answer_folder(
+        &mut self,
+        now: Instant,
+        answerer: &mut FolderAnswerer,
+        question: Option<&FolderQuestion>,
+        selection: Option<MenuSelection<'_>>,
+    ) {
+        self.answer_launch_question(now, answerer, question, selection);
     }
 
     /// The person has said yes to these folders in this session. Says whether the question
@@ -3835,7 +3851,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
         let asks = self.config.auto_approve_folder && !adopted;
+        if asks {
+            active.imports_lookup = self.imports_answer(&active);
+        }
         let mut answerer = self.folder_answerer(asks, &active, active.started, false);
+        let mut resumes = crate::autopilot::LaunchAnswerer::<vapor_vt::ResumeQuestion>::new(
+            asks,
+            Vec::new(),
+            active.started,
+            self.config.pace,
+        );
+        let mut imports = crate::autopilot::LaunchAnswerer::<vapor_vt::ImportsQuestion>::new(
+            asks,
+            Vec::new(),
+            active.started,
+            self.config.pace,
+        );
+        let mut recap_escapes = 0u8;
+        let mut last_recap_escape: Option<Instant> = None;
         let first_start = active.started;
         // Before the first request, a conversation from the client's own list can stand there
         // with less than it ran with.
@@ -5237,6 +5270,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     limit = LimitLatch::default();
                     // A new client is on screen; it was admitted before the swap.
                     answerer = FolderAnswerer::finished(Instant::now());
+                    resumes = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    imports = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    recap_escapes = admission::MAX_RECAP_ESCAPES;
+                    last_recap_escape = None;
                     continuation.client_replaced(unix_ms(active.started_at));
                     followup.client_replaced(unix_ms(active.started_at), selection.generation);
                     pending_handoff = None;
@@ -5493,6 +5530,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut answerer,
                     &mut active.copier,
                 );
+                if policy.changed_by_person(last_policy) {
+                    resumes.yield_current();
+                    imports.yield_current();
+                }
                 if let Some(record) =
                     approver.apply_session_policy(policy.setting(), interrupted, now_secs())
                 {
@@ -5559,6 +5600,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
             active.observe_launch_choice(&self.approval_control, &view, router.selection().read);
+            let resume_q = (active.provider == ProviderKind::Claude)
+                .then(|| vapor_vt::read_resume_question(&active.screen))
+                .flatten();
+            let imports_on_screen = (active.provider == ProviderKind::Claude)
+                .then(|| vapor_vt::read_imports_question(&active.screen))
+                .flatten();
+            let imports_q = imports_on_screen.and_then(|asked| {
+                active
+                    .said_about_imports()
+                    .map(|allow| asked.answered(allow))
+            });
             if active.check_launch_settings(&view, &mut answerer, &mut pending_output) {
                 self.approval_control.if_current(policy, || {
                     active.answer_folder(
@@ -5570,6 +5622,58 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
                     active.answer_added(now, Some(selection));
                 });
+            }
+            let wants_extra_launch = resume_q.is_some()
+                || imports_q.is_some()
+                || (view.recap_card && recap_escapes < admission::MAX_RECAP_ESCAPES);
+            if wants_extra_launch {
+                let allowed = match active.allows(&mut pending_output, |s| s.approve_folder) {
+                    Allowed::Yes => true,
+                    Allowed::No => {
+                        if resume_q.is_some() {
+                            resumes.key_withheld();
+                        }
+                        if imports_q.is_some() {
+                            imports.key_withheld();
+                        }
+                        false
+                    }
+                    Allowed::Unknown => false,
+                };
+                if allowed {
+                    self.approval_control.if_current(policy, || {
+                        active.answer_launch_question(
+                            now,
+                            &mut resumes,
+                            resume_q.as_ref(),
+                            Some(selection),
+                        );
+                        active.answer_launch_question(
+                            now,
+                            &mut imports,
+                            imports_q.as_ref(),
+                            Some(selection),
+                        );
+                        if self.config.auto_approve_folder
+                            && !adopted
+                            && view.recap_card
+                            && active.output_current()
+                            && selection.generation == 0
+                            && selection.current()
+                            && router.typing().generation == 0
+                            && router.enters() == 0
+                            && active.enters_written.get() == 0
+                            && recap_escapes < admission::MAX_RECAP_ESCAPES
+                            && last_recap_escape.is_none_or(|at| {
+                                now.duration_since(at) >= admission::RECAP_ESCAPE_GAP
+                            })
+                        {
+                            recap_escapes += 1;
+                            last_recap_escape = Some(now);
+                            let _ = active.write_bytes(b"\x1b");
+                        }
+                    });
+                }
             }
             if (!policy.enabled && (view.folder_question.is_some() || view.account_copy.is_some()))
                 || (view.folder_question.is_some()
@@ -5792,6 +5896,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     oversight = self.reviews(&active, &mut approver);
                     limit_turns.client_switched(router.typing());
                     answerer = FolderAnswerer::finished(Instant::now());
+                    resumes = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    imports = crate::autopilot::LaunchAnswerer::finished(Instant::now());
+                    recap_escapes = admission::MAX_RECAP_ESCAPES;
+                    last_recap_escape = None;
                     let since = unix_ms(active.started_at);
                     continuation.client_replaced(since);
                     followup.client_replaced(since, router.typing().generation);
@@ -5988,7 +6096,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && (answerer.answering(now)
                     || approver.engaged()
                     || active.copier.answering(now)
-                    || active.adds.iter().any(|adds| adds.answering(now)));
+                    || active.adds.iter().any(|adds| adds.answering(now))
+                    || resumes.answering(now)
+                    || imports.answering(now)
+                    || (imports_on_screen.is_some() && active.imports_pending()));
 
             // The daemon can confirm an interrupted turn after its client opened. The turn goes
             // on all the same, unless somebody typed or the session moved meanwhile.
@@ -6894,8 +7005,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // It keeps no no, so its own folder needs no look.
             ProviderKind::Claude => !own.other_roots.is_empty(),
             ProviderKind::Codex => true,
-            // It asks about the folder only.
-            ProviderKind::Antigravity => false,
+            // Moving from Claude Code or Codex can reuse the repository trust they recorded.
+            ProviderKind::Antigravity => moves && !own.other_roots.is_empty(),
         };
         if !looks && !own.moved {
             return None;
@@ -6949,12 +7060,54 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Some(trusted)
     }
 
+    /// What the person said about external `CLAUDE.md` imports for this project, first on
+    /// the login the session left (if any) and otherwise across all Claude logins on this
+    /// machine. Runs off the PTY loop so disk reads never block input.
+    fn imports_answer(&self, client: &LivePty) -> Option<mpsc::Receiver<Option<bool>>> {
+        if client.provider != ProviderKind::Claude {
+            return None;
+        }
+        let leaves = client
+            .leaves
+            .as_ref()
+            .and_then(|acc| provider_config_dir(acc, ProviderKind::Claude));
+        let cwd = PathBuf::from(&client.cwd);
+        let transport = Arc::clone(&self.transport);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Some(dir) = leaves
+                && let Some(said) = vapor_providers::folder_trust::imports(&dir, &cwd)
+            {
+                let _ = tx.send(Some(said));
+                return;
+            }
+            let logins = transport.list_accounts().unwrap_or_default();
+            let mut folders: Vec<Option<PathBuf>> = logins
+                .iter()
+                .filter(|login| login.provider == ProviderKind::Claude)
+                .map(|login| login.config_dir.as_deref().filter(|d| !d.is_empty()))
+                .map(|d| d.map(PathBuf::from))
+                .collect();
+            folders.push(None);
+            folders.sort();
+            folders.dedup();
+            let home = vapor_os::paths::local_client_home();
+            let said =
+                vapor_providers::folder_trust::imports_on_logins(&folders, home.as_deref(), &cwd);
+            let _ = tx.send(said);
+        });
+        Some(rx)
+    }
+
     fn admit_replacement(
         &self,
         rep: &mut LivePty,
         mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
+        if asks {
+            rep.imports_lookup = self.imports_answer(rep);
+        }
         let answerer = self.folder_answerer(asks, rep, Instant::now(), true);
         wait_for_replacement_admission(
             rep,
@@ -13533,6 +13686,8 @@ mod tests {
             // The session moved there in the first client.
             (Codex, [repo, other], vec![(Claude, other, yes)], true),
             (Antigravity, [repo, other], vec![(Claude, other, yes)], true),
+            (Antigravity, [below, below], vec![(Claude, repo, yes)], true),
+            (Antigravity, [tree, tree], vec![(Codex, repo, yes)], true),
             // Nobody said yes about it.
             (Codex, [tree, tree], vec![], false),
             (Codex, [tree, tree], vec![(Claude, tree, yes)], false),
@@ -13561,6 +13716,58 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn imports_lookup_reuses_recorded_answer_across_claude_logins_and_caches_it() {
+        let _root = unique_temp_dir("imports-cross-login");
+        let top = fs::canonicalize(&_root).unwrap();
+        let repo = top.join("repo");
+        let profile_a = top.join("claude-a");
+        let profile_b = top.join("claude-b");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        let record = serde_json::json!({
+            "projects": {
+                repo.to_string_lossy().as_ref(): {
+                    "hasClaudeMdExternalIncludesApproved": true,
+                    "hasClaudeMdExternalIncludesWarningShown": true,
+                }
+            }
+        });
+        fs::write(profile_a.join(".claude.json"), record.to_string()).unwrap();
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account("a", &profile_a, AccountReadiness::Ready))
+            .unwrap();
+        store
+            .upsert_account(claude_account("b", &profile_b, AccountReadiness::Ready))
+            .unwrap();
+        let config = RunnerConfig::new(ProviderKind::Claude, repo.to_string_lossy());
+        let runner = PtySessionRunner::new(config, store);
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Claude;
+        pty.cwd = repo.to_string_lossy().into_owned();
+        pty.imports_lookup = runner.imports_answer(&pty);
+        assert!(pty.imports_pending());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut resolved = None;
+        while Instant::now() < deadline {
+            if let Some(ans) = pty.said_about_imports() {
+                resolved = Some(ans);
+                break;
+            }
+            if !pty.imports_pending() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(resolved, Some(true));
+        assert!(!pty.imports_pending());
+        // Cached result survives subsequent reads.
+        assert_eq!(pty.said_about_imports(), Some(true));
         let _ = fs::remove_dir_all(&top);
     }
 
@@ -14479,6 +14686,8 @@ mod tests {
             review_route: ReviewRoute::Terminal,
             launch_notice: None,
             adds: Vec::new(),
+            imports_lookup: None,
+            imports_answer: None,
         };
         let tx = ScriptedReader { reads, tx };
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());

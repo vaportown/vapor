@@ -105,7 +105,37 @@ pub fn trusted(
 /// What the person said on the login in `folder` when Claude Code asked whether the project of
 /// `cwd` may import files from another folder. `None` if it never asked there.
 pub fn imports(folder: &Path, cwd: &Path) -> Option<bool> {
-    let mut projects = claude_projects(&crate::claude_auth::settings_file(folder));
+    imports_in_file(&crate::claude_auth::settings_file(folder), cwd)
+}
+
+/// What the person said on any of these Claude Code logins when asked whether the project of
+/// `cwd` may import files from another folder. Returns `None` if no login has a recorded answer
+/// or if two logins disagree.
+pub fn imports_on_logins(
+    logins: &[Option<PathBuf>],
+    home: Option<&Path>,
+    cwd: &Path,
+) -> Option<bool> {
+    let mut answer: Option<bool> = None;
+    for login in logins {
+        let file = match login.as_deref() {
+            Some(folder) => Some(crate::claude_auth::settings_file(folder)),
+            None => home.map(|home| home.join(".claude.json")),
+        };
+        let Some(said) = file.and_then(|file| imports_in_file(&file, cwd)) else {
+            continue;
+        };
+        match answer {
+            None => answer = Some(said),
+            Some(prev) if prev == said => {}
+            Some(_) => return None,
+        }
+    }
+    answer
+}
+
+fn imports_in_file(file: &Path, cwd: &Path) -> Option<bool> {
+    let mut projects = claude_projects(file);
     let said = projects.remove(project(cwd)?.to_str()?)?;
     let is_set = |answer: &str| said[answer].as_bool() == Some(true);
     let allowed = is_set("hasClaudeMdExternalIncludesApproved");
@@ -486,5 +516,40 @@ mod tests {
             assert_eq!(imports(&login, &at), None);
         }
         assert_eq!(imports(&at.join("none"), &repo), None);
+    }
+
+    #[test]
+    fn imports_on_logins_reuses_consistent_answer_and_refuses_conflicts() {
+        let (_dir, at) = place("imports-multi");
+        let (repo, a, b) = (at.join("repo"), at.join("a"), at.join("b"));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let root = repo.to_str().unwrap();
+        let (yes, shown) = (
+            "hasClaudeMdExternalIncludesApproved",
+            "hasClaudeMdExternalIncludesWarningShown",
+        );
+        let logins = [Some(a.clone()), Some(b.clone()), None];
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), None);
+
+        // One login approved external imports, others haven't been asked yet.
+        let allow = serde_json::json!({"projects": {root: {yes: true, shown: true}}});
+        fs::write(a.join(".claude.json"), allow.to_string()).unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), Some(true));
+
+        // Another login agreeing keeps the answer.
+        fs::write(at.join(".claude.json"), allow.to_string()).unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), Some(true));
+
+        // A conflicting refusal on another login fails safe to None so the person decides.
+        let deny = serde_json::json!({"projects": {root: {yes: false, shown: true}}});
+        fs::write(b.join(".claude.json"), deny.to_string()).unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), None);
+
+        // Unanimous refusal returns Some(false).
+        fs::write(a.join(".claude.json"), deny.to_string()).unwrap();
+        fs::write(at.join(".claude.json"), "{}").unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), Some(false));
     }
 }
