@@ -1047,21 +1047,24 @@ async fn backfill_mission_folder(state: &DaemonState, task: &mut TaskRecord) {
 }
 
 fn is_linked_worktree_of(cwd: &str, mission_folder: &str) -> bool {
-    let same = |a: &Path, b: &Path| {
-        a == b
-            || a.canonicalize()
-                .ok()
-                .zip(b.canonicalize().ok())
-                .is_some_and(|(left, right)| left == right)
-    };
     let (cwd, mission) = (Path::new(cwd), Path::new(mission_folder));
-    if same(cwd, mission) {
+    if !cwd.is_absolute() || !mission.is_absolute() {
+        return false;
+    }
+    let (Ok(real_cwd), Ok(real_mission)) = (cwd.canonicalize(), mission.canonicalize()) else {
+        return false;
+    };
+    if real_cwd == real_mission {
         return false;
     }
     // `repository_roots` verifies the bidirectional `.git` <-> `commondir`/`gitdir` link and
-    // puts the main repository root after the worktree top.
-    let roots = vapor_providers::folder_trust::repository_roots(cwd);
-    roots.len() >= 2 && roots[1..].iter().any(|root| same(root, mission))
+    // puts the main repository root after the worktree top. Canonicalize `cwd` first so a
+    // symlink or `..` segment escaping the worktree cannot borrow the mission's trust.
+    let roots = vapor_providers::folder_trust::repository_roots(&real_cwd);
+    roots.len() >= 2
+        && roots[1..]
+            .iter()
+            .any(|root| root.canonicalize().is_ok_and(|real| real == real_mission))
 }
 
 /// The logins that are signed in on this machine.

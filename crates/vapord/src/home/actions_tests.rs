@@ -443,6 +443,38 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
         vapor_proto::missions::mission_folder(&state.get_task("legacy-w4").unwrap()),
         None
     );
+
+    // Lexical `..` escapes, symlink escapes out of the worktree, and relative paths must not
+    // match, while a symlink pointing to the worktree or repository still matches.
+    let outside = dir.path().join("outside");
+    let sub = worktree.join("sub");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    let dotdot_escape = format!("{}/../../outside", sub.display());
+    assert!(!is_linked_worktree_of(&dotdot_escape, &mission_folder));
+    assert!(!is_linked_worktree_of("relative/worktree", &mission_folder));
+    assert!(!is_linked_worktree_of(
+        &worktree.to_string_lossy(),
+        "relative/repo"
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let escape_link = worktree.join("escape");
+        symlink(&outside, &escape_link).unwrap();
+        assert!(!is_linked_worktree_of(
+            &escape_link.to_string_lossy(),
+            &mission_folder
+        ));
+        let worktree_link = dir.path().join("wt-link");
+        let repo_link = dir.path().join("repo-link");
+        symlink(&worktree, &worktree_link).unwrap();
+        symlink(&repo, &repo_link).unwrap();
+        assert!(is_linked_worktree_of(
+            &worktree_link.to_string_lossy(),
+            &repo_link.to_string_lossy()
+        ));
+    }
 }
 
 #[tokio::test]
