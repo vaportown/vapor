@@ -84,7 +84,7 @@ pub(super) fn all(meters: &[Meter], now: u64, walk: Option<&Walk>) -> Option<Cur
                 full += size;
             }
         }
-        (full > 0.0).then(|| all / full)
+        (full > 0.0).then_some(all / full)
     };
     let first = usable.iter().filter_map(|(_, points)| points.first());
     if first.map(|first| first.at).min()? + ENOUGH > now

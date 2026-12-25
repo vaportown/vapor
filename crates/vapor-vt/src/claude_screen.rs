@@ -301,7 +301,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
             .filter(|choice| choice.column == column)
     };
     let (first, choices) = match (
-        pointer.checked_sub(1).and_then(&choice_at),
+        pointer.checked_sub(1).and_then(choice_at),
         choice_at(pointer + 1),
     ) {
         (Some(above), None) => (pointer - 1, [above, chosen]),
@@ -311,7 +311,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     };
     let second = first + 1;
     if choices.iter().all(|choice| choice.selected)
-        || first.checked_sub(1).and_then(&choice_at).is_some()
+        || first.checked_sub(1).and_then(choice_at).is_some()
         || choice_at(second + 1).is_some()
     {
         return None;
