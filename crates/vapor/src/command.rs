@@ -3395,6 +3395,7 @@ mod tests {
                 command => {
                     let start = opencode::Action::Start {
                         model: Some("a/b".into()),
+                        openrouter: true,
                         flags: opencode::LaunchFlags::default(),
                     };
                     assert_eq!(command, Command::OpenCode(start));
@@ -3517,6 +3518,7 @@ mod tests {
             parse_args(vec_s(&["opencode", "--model", "qwen/coder:free"])).unwrap(),
             Command::OpenCode(opencode::Action::Start {
                 model: Some("qwen/coder:free".into()),
+                openrouter: true,
                 flags: opencode::LaunchFlags::default(),
             })
         );
@@ -3524,10 +3526,12 @@ mod tests {
             parse_args(vec_s(&["opencode", "--model", "a/b", "--auto"])).unwrap(),
             Command::OpenCode(opencode::Action::Start {
                 model: Some("a/b".into()),
+                openrouter: true,
                 flags: opencode::LaunchFlags {
                     approvals: Some(crate::approvals::ApprovalMode::Auto),
                     no_auto_approve: false,
                     no_auto_continue: false,
+                    zdr: true,
                 },
             })
         );

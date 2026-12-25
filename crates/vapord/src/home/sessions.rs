@@ -904,6 +904,7 @@ pub(super) fn started(task: &TaskRecord) -> Option<Started> {
         let model = saved["model"].as_str()?;
         let family = match runs {
             Client::OpenCode if !valid_model(model) => Family::Local,
+            Client::OpenCode => family(model, runs).filter(|f| *f != Family::Local)?,
             _ => family(model, runs)?,
         };
         let effort = Effort::ALL

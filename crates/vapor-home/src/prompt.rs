@@ -2030,8 +2030,8 @@ mod tests {
  Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
  Codex       [Astra 6.3]  Sol      Terra                        coa 18% ~25h
  Antigravity  Neon        Carbon   Helium                         back at 6pm
- OpenCode     Kimi K2.5 $   DeepSeek V3.2 $   Mistral Large 3 $
-              Qwen3 Coder local
+ OpenCode     Kimi K3 $   DeepSeek V4.1 Flash $   GLM 5.4 $
+              Mistral 5 Flash $   Search OpenRouter $   Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max                                   U  Ultra off
@@ -2049,8 +2049,9 @@ mod tests {
  Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
  Codex  [Astra 6.3]  Sol      Terra   coa 18% ~25h
  Antgrv  Neon        Carbon   Helium    back at 6pm
- OpnCde  Kimi K2.5 $   DeepSeek V3.2 $
-         Mistral Large 3 $   Qwen3 Coder local
+ OpnCde  Kimi K3 $   DeepSeek V4.1 Flash $
+         GLM 5.4 $   Mistral 5 Flash $
+         Search OpenRouter $   Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
  low  med  high  xhigh  max            U  Ultra off
@@ -2071,13 +2072,17 @@ mod tests {
 
  Antgrv  Neon    Carbon   Helium
 
- OpnCde  Kimi K2.5 $
+ OpnCde  Kimi K3 $
 
-         DeepSeek V3.2 $
+         DeepSeek V4.1 Flash $
 
-         Mistral Large 3 $
+         GLM 5.4 $
 
-         Qwen3 Coder local
+         Mistral 5 Flash $
+
+         Search OpenRouter $
+
+         Qwen4 35B local
 
  Mission  a manager picks
 
@@ -2178,8 +2183,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
         assert_eq!(t.beside(60), helium);
         t.press("down");
-        let mistral = "Mistral\nYou pay for each use, so it has no limit.\n";
-        assert_eq!(t.beside(60), mistral);
+        let glm = "GLM\nYou pay for each use, so it has no limit.\n";
+        assert_eq!(t.beside(60), glm);
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
         assert_eq!(t.beside(60), mission);

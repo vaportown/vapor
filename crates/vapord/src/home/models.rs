@@ -33,7 +33,7 @@ use vapor_proto::{AccountId, AccountRecord};
 use vapor_providers::at_limit::describe;
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
-use vapor_providers::opencode::routing::REVIEWED;
+use vapor_providers::opencode::routing::reviewed_by_id;
 use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_telemetry::fsutil::write_private_atomic;
 
@@ -506,10 +506,11 @@ fn display_name(offer: &Offer) -> String {
         label.push_str(&tag.replace('_', " "));
         return label;
     }
+    if offer.family == Family::OpenRouter && offer.release.is_empty() {
+        return "Search OpenRouter".into();
+    }
     if offer.family.client() == Client::OpenCode {
-        return REVIEWED
-            .iter()
-            .find(|model| model.id == offer.release)
+        return reviewed_by_id(&offer.release)
             .map_or(name, |model| model.name)
             .to_owned();
     }
@@ -1004,7 +1005,7 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
     let mut rows = read(&state);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].models.len(), 3);
+    assert_eq!(rows[0].models.len(), 5);
     let opus = Target::Model(Family::Opus);
     assert_eq!(choices(&state).default.target, opus);
 
@@ -1012,7 +1013,7 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     usual.effort = Some(Effort::High);
     set_default(&state, usual.clone()).await.unwrap();
     let before = std::fs::read(file(&state).unwrap()).unwrap();
-    for _ in 0..3 {
+    for _ in 0..rows[0].models.len() {
         rows[0].models.rotate_left(1);
         let family = rows[0].models[0].family;
         launch(&state, family, None).unwrap();
@@ -1094,6 +1095,8 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         Family::Local,
         Family::Kimi,
         Family::DeepSeek,
+        Family::Glm,
+        Family::OpenRouter,
     ];
     let mut shelf = Shelf {
         opencode: families
@@ -1112,15 +1115,21 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         row.models.iter().map(|m| m.family).collect::<Vec<_>>(),
         families
     );
-    for (family, reviewed) in [Family::Kimi, Family::DeepSeek, Family::Mistral]
-        .into_iter()
-        .zip(REVIEWED)
-    {
+    for (family, id) in [
+        (Family::Kimi, "moonshotai/kimi-k3"),
+        (Family::DeepSeek, "deepseek/deepseek-v4.1-flash-1214"),
+        (Family::Glm, "z-ai/glm-5.4"),
+        (Family::Mistral, "mistralai/mistral-5-flash"),
+    ] {
+        let reviewed = reviewed_by_id(id).unwrap();
         let model = shelf.model(family).unwrap();
         assert_eq!(model.release.as_deref(), Some(reviewed.id));
         assert_eq!(model.name(), reviewed.name);
         assert_eq!(model.cost, Some(Cost::PerRequest));
     }
+    let search = shelf.model(Family::OpenRouter).unwrap();
+    assert_eq!(search.name(), "Search OpenRouter");
+    assert_eq!(search.cost, Some(Cost::PerRequest));
     assert_eq!(row.models[1].cost, Some(Cost::Local));
     assert_eq!(row.models[1].name(), "Choose in pane");
     shelf.opencode[1].release = "qwen3-coder:latest".into();

@@ -682,13 +682,19 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
     let rows = read(&place.1);
     assert_eq!(rows[1].client, Client::OpenCode);
     let families: Vec<_> = rows[1].models.iter().map(|m| m.family).collect();
-    assert_eq!(families, [Family::Kimi, Family::DeepSeek, Family::Mistral]);
-    assert!(
-        rows[1]
-            .models
-            .iter()
-            .all(|m| m.room == Room::Ready && m.release.is_some())
+    assert_eq!(
+        families,
+        [
+            Family::DeepSeek,
+            Family::Kimi,
+            Family::Glm,
+            Family::Mistral,
+            Family::OpenRouter
+        ]
     );
+    assert!(rows[1].models.iter().all(|m| {
+        m.room == Room::Ready && (m.family == Family::OpenRouter || m.release.is_some())
+    }));
 }
 
 // [prompt.default]

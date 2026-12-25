@@ -56,6 +56,7 @@ pub(super) struct Cloud {
     pub login: Login,
     pub catalog: Catalog,
     pub model: String,
+    pub zdr: bool,
 }
 
 pub(super) enum Target {
@@ -168,7 +169,7 @@ impl Cloud {
         let (usage, balance, current) = tokio::try_join!(
             self.router.usage(&self.login),
             self.router.balance(&self.login),
-            self.router.catalog(&self.login)
+            self.router.catalog(&self.login, self.zdr)
         )?;
         let eligible = current.within_selection(&self.catalog);
         if eligible.get(&self.model).is_none() {

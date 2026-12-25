@@ -9,7 +9,8 @@
 
 use crate::host_identity::{load_host_id, local_hostname};
 use crate::mission_routing::{capture, claude_catalog, executable, local_catalogs};
-use crate::opencode::routing::REVIEWED;
+#[cfg(test)]
+use crate::opencode::routing::reviewed_by_id;
 use crate::stage::stage_atomic_with;
 use crate::{antigravity, claude_usage, codex_rpc};
 use serde::{Deserialize, Serialize};
@@ -62,8 +63,9 @@ impl Offer {
         let model = |id: &str| vec!["--model".to_owned(), id.to_owned()];
         let mut args = model(&self.release);
         match (self.family.client(), level) {
-            // OpenCode asks which local model to use when there are several.
+            // OpenCode asks which local or OpenRouter model to use in the pane.
             _ if self.family == Family::Local => args = vec!["--local".into()],
+            _ if self.family == Family::OpenRouter => args = Vec::new(),
             (Client::Claude, Some(level)) => {
                 args.extend(["--effort", level.name()].map(String::from));
             }
@@ -102,7 +104,13 @@ pub fn opencode(home: &Path) -> Vec<Family> {
     let setup = read_opencode::<Setup>(home, ".local/share/vapor-opencode/allowance.json", 8192);
     let mut families = Vec::new();
     if setup.and_then(|s| s.connection).is_some() {
-        families.extend([Family::Kimi, Family::DeepSeek, Family::Mistral]);
+        families.extend([
+            Family::DeepSeek,
+            Family::Kimi,
+            Family::Glm,
+            Family::Mistral,
+            Family::OpenRouter,
+        ]);
     }
     let set_up = !families.is_empty() || own.join("managed/ollama").is_dir();
     if set_up
@@ -357,7 +365,9 @@ impl Lists {
                             && (model == offer.release
                                 || offer.release.strip_suffix(":latest") == Some(model))
                     }
-                    ("openrouter", family) if family != Family::Local => model == offer.release,
+                    ("openrouter", family) if family != Family::Local => {
+                        !offer.release.is_empty() && model == offer.release
+                    }
                     _ => false,
                 })
                 .unwrap_or(usize::MAX)
@@ -524,9 +534,11 @@ const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
         Family::Carbon => ("gemini-4-carbon", &[Low, Medium, High]),
         Family::Neon => ("gemini-4-neon", GEMINI),
         Family::Helium => ("gemini-helium", GEMINI),
-        Family::Kimi => (REVIEWED[0].id, &[]),
-        Family::DeepSeek => (REVIEWED[1].id, &[]),
-        Family::Mistral => (REVIEWED[2].id, &[]),
+        Family::Kimi => ("moonshotai/kimi-k3", &[]),
+        Family::DeepSeek => ("deepseek/deepseek-v4.1-flash-1214", &[]),
+        Family::Glm => ("z-ai/glm-5.4", &[]),
+        Family::Mistral => ("mistralai/mistral-5-flash", &[]),
+        Family::OpenRouter => ("", &[]),
         Family::Local => ("", &[]),
     }
 }
@@ -875,12 +887,14 @@ mod tests {
             "--model deepseek/deepseek-v4.1-flash-1214"
         );
         assert_eq!(args(Family::Local, None), "--local");
+        assert_eq!(args(Family::OpenRouter, None), "");
         for (family, name) in [
             (Family::Kimi, "Kimi"),
             (Family::DeepSeek, "DeepSeek"),
+            (Family::Glm, "GLM"),
             (Family::Mistral, "Mistral"),
         ] {
-            let model = REVIEWED.iter().find(|m| m.id == guess(family).0).unwrap();
+            let model = reviewed_by_id(guess(family).0).unwrap();
             assert!(model.name.starts_with(name), "{}", model.name);
         }
     }
@@ -1140,18 +1154,18 @@ mod tests {
         let families = || rows().into_iter().map(|o| o.family).collect::<Vec<_>>();
         let config = ".config/opencode/opencode.jsonc";
         let state = ".local/state/opencode/model.json";
-        write(
-            config,
-            &format!(r#"{{"model":"openrouter/{}"}}"#, REVIEWED[2].id),
-        );
+        let kimi = guess(Family::Kimi).0;
+        let deepseek = guess(Family::DeepSeek).0;
+        let mistral = guess(Family::Mistral).0;
+        write(config, &format!(r#"{{"model":"openrouter/{mistral}"}}"#));
         write(
             state,
             &json!({"recent":[
-                {"providerID":"other","modelID":REVIEWED[0].id},
+                {"providerID":"other","modelID":kimi},
                 {"providerID":"openrouter","modelID":"unknown/other"},
-                {"providerID":"openrouter","modelID":REVIEWED[1].id},
-                {"providerID":"openrouter","modelID":REVIEWED[1].id},
-                {"providerID":"openrouter","modelID":REVIEWED[2].id}
+                {"providerID":"openrouter","modelID":deepseek},
+                {"providerID":"openrouter","modelID":deepseek},
+                {"providerID":"openrouter","modelID":mistral}
             ]})
             .to_string(),
         );
@@ -1160,8 +1174,8 @@ mod tests {
             ".local/share/vapor-opencode/allowance.json",
             r#"{"connection":{}}"#,
         );
-        use Family::{DeepSeek, Kimi, Local, Mistral};
-        assert_eq!(families(), [Mistral, DeepSeek, Kimi]);
+        use Family::{DeepSeek, Glm, Kimi, Local, Mistral, OpenRouter};
+        assert_eq!(families(), [Mistral, DeepSeek, Kimi, Glm, OpenRouter]);
 
         let model = ".ollama/models/manifests/registry.ollama.ai/library/qwen3-coder";
         write(&format!("{model}/latest"), "{}");
@@ -1173,16 +1187,25 @@ mod tests {
             "model": {"providerID":"ollama", "model":"qwen3-coder"}, /* default */
         }"#,
         );
-        assert_eq!(families(), [Local, DeepSeek, Mistral, Kimi]);
+        assert_eq!(
+            families(),
+            [Local, DeepSeek, Mistral, Kimi, Glm, OpenRouter]
+        );
         assert_eq!(rows()[0].release, "qwen3-coder:latest");
 
         // With two tags, OpenCode asks which one in the pane.
         write(&format!("{model}/30b"), "{}");
-        assert_eq!(families(), [DeepSeek, Mistral, Kimi, Local]);
-        assert!(rows()[3].release.is_empty());
+        assert_eq!(
+            families(),
+            [DeepSeek, Mistral, Kimi, Glm, OpenRouter, Local]
+        );
+        assert!(rows()[5].release.is_empty());
         write(config, r#"{"model":"unfinished"#);
         write(state, "null");
-        assert_eq!(families(), [Kimi, DeepSeek, Mistral, Local]);
+        assert_eq!(
+            families(),
+            [DeepSeek, Kimi, Glm, Mistral, OpenRouter, Local]
+        );
     }
 
     #[test]
@@ -1206,9 +1229,11 @@ mod tests {
         assert_eq!(
             opencode(&place.0),
             [
-                Family::Kimi,
                 Family::DeepSeek,
+                Family::Kimi,
+                Family::Glm,
                 Family::Mistral,
+                Family::OpenRouter,
                 Family::Local
             ]
         );

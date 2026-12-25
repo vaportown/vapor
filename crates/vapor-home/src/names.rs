@@ -107,7 +107,7 @@ impl Command {
 /// The order in which letters find a name: the model that each client starts with, the other
 /// models, a mission, and then the rest. It never follows what the person chose before, so a
 /// letter never changes its meaning.
-const MODELS: [Family; 11] = [
+const MODELS: [Family; 12] = [
     Family::Opus,
     Family::Sol,
     Family::Neon,
@@ -119,6 +119,7 @@ const MODELS: [Family; 11] = [
     Family::Carbon,
     Family::Helium,
     Family::Kimi,
+    Family::Glm,
 ];
 const EFFORTS: [Effort; 7] = [
     Effort::Low,
@@ -212,6 +213,7 @@ fn known(home: &Home) -> impl Iterator<Item = Word> {
     first
         .chain([Word::Target(Target::Mission)])
         .chain(Some(Family::Mistral).filter(offered).map(model))
+        .chain(Some(Family::OpenRouter).filter(offered).map(model))
         .chain(EFFORTS.into_iter().filter(level).map(Word::Effort))
         .chain(Some(Family::Local).filter(offered).map(model))
         .chain(clients)

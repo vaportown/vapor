@@ -573,7 +573,9 @@ fn a_session_started_by_hand_in_opencode_says_so() {
     for (model, family) in [
         ("gemma:2b", Some(Family::Local)),
         ("moonshotai/kimi-k3", Some(Family::Kimi)),
+        ("z-ai/glm-5.4", Some(Family::Glm)),
         ("qwen/qwen4-coder", None),
+        ("vendor/local-coder", None),
     ] {
         let mut task = task("a");
         task.account_id = Some(AccountId("opencode".into()));

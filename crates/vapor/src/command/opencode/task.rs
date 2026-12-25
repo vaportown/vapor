@@ -379,6 +379,7 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
         return Ok(if valid_model(&id) {
             Action::Start {
                 model: Some(id),
+                openrouter: true,
                 flags: LaunchFlags::default(),
             }
         } else {
@@ -397,6 +398,14 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     if saved.is_some() {
         return Ok(Action::Start {
             model: saved,
+            openrouter: true,
+            flags: LaunchFlags::default(),
+        });
+    }
+    if family == Family::OpenRouter {
+        return Ok(Action::Start {
+            model: None,
+            openrouter: true,
             flags: LaunchFlags::default(),
         });
     }
@@ -404,6 +413,7 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let offer = offer.ok_or_else(|| format!("OpenCode doesn't offer {}.", family.name()))?;
     Ok(Action::Start {
         model: Some(offer.release),
+        openrouter: true,
         flags: LaunchFlags::default(),
     })
 }
@@ -600,6 +610,7 @@ mod tests {
             of("opencode", &paid),
             Ok(Action::Start {
                 model: Some(paid.clone()),
+                openrouter: true,
                 flags: LaunchFlags::default(),
             })
         );
@@ -685,7 +696,16 @@ mod tests {
         else {
             panic!("Kimi has no release")
         };
+        assert_eq!(kimi, "moonshotai/kimi-k3");
         assert!(super::super::valid_model(&kimi), "{kimi}");
+        assert_eq!(
+            of("openrouter"),
+            Ok(Action::Start {
+                model: None,
+                openrouter: true,
+                flags: LaunchFlags::default(),
+            })
+        );
         assert!(of("opus").is_err());
     }
 
@@ -710,6 +730,7 @@ mod tests {
             action(Path::new("/"), &task),
             Ok(Action::Start {
                 model: Some("qwen/qwen4-coder".into()),
+                openrouter: true,
                 flags: LaunchFlags::default(),
             })
         );

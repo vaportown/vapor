@@ -35,19 +35,32 @@ use vapor_providers::opencode::{
     allowance::Usd,
     request::{Automation, Review},
     routing::{CONTEXT, OUTPUT, valid_model},
+    search::SearchFilter,
 };
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--here] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue] [--model <organization/model> | --local [model] | status [--json] | setup [login|credits|local|--json] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--here] [--no-zdr] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue] [--model <organization/model> | --local [model] | status [--json] | setup [login|credits|local|--json] | install | login | logout | models [query] [--all] [--no-zdr] [--max-price <USD|off>] [--min-bench <0-100>] [--open-weight] | usage | credits | budget <USD|off> | resolve]";
 const GONE: &str = "Automatic model choice is gone: run `vapor opencode --model ID` with an ID from `vapor opencode models`.";
 const POLICY: &str = include_str!("opencode/policy.json");
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchFlags {
     pub approvals: Option<ApprovalMode>,
     pub no_auto_approve: bool,
     pub no_auto_continue: bool,
+    pub zdr: bool,
+}
+
+impl Default for LaunchFlags {
+    fn default() -> Self {
+        Self {
+            approvals: None,
+            no_auto_approve: false,
+            no_auto_continue: false,
+            zdr: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +89,7 @@ pub(super) enum Action {
     Login,
     Logout,
     Models {
-        all: bool,
+        filter: SearchFilter,
     },
     Usage,
     Credits,
@@ -84,6 +97,7 @@ pub(super) enum Action {
     Resolve,
     Start {
         model: Option<String>,
+        openrouter: bool,
         flags: LaunchFlags,
     },
     Local {
@@ -181,6 +195,7 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
     let mut here = false;
     let mut flags = LaunchFlags::default();
     let mut has_session_flag = false;
+    let mut no_zdr = false;
     let mut rest = Vec::with_capacity(args.len());
     let mut want_approvals = false;
     for arg in args {
@@ -199,6 +214,10 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         }
         match arg.as_str() {
             "--here" => here = true,
+            "--no-zdr" => {
+                no_zdr = true;
+                flags.zdr = false;
+            }
             "--auto" => {
                 has_session_flag = true;
                 flags.approvals = Some(ApprovalMode::Auto);
@@ -224,15 +243,25 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
     if flags.no_auto_approve {
         flags.approvals = Some(ApprovalMode::Off);
     }
+    if rest.first().map(String::as_str) == Some("models") {
+        if here || has_session_flag {
+            return Err(USAGE.into());
+        }
+        let filter = parse_models_filter(&rest[1..], !no_zdr)?;
+        return Ok(Action::Models { filter });
+    }
     let action = match rest.as_slice() {
-        [] => Action::Start { model: None, flags },
+        [] => Action::Start {
+            model: None,
+            openrouter: false,
+            flags,
+        },
         [op] => match op.as_str() {
             "status" => Action::Status { json: false },
             "setup" => Action::Setup(assist::Page::Connect),
             "install" => Action::Install,
             "login" => Action::Login,
             "logout" => Action::Logout,
-            "models" => Action::Models { all: false },
             "usage" => Action::Usage,
             "credits" => Action::Credits,
             "resolve" => Action::Resolve,
@@ -242,7 +271,6 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             _ => return Err(USAGE.into()),
         },
         [cmd, flag] if cmd == "status" && flag == "--json" => Action::Status { json: true },
-        [cmd, flag] if cmd == "models" && flag == "--all" => Action::Models { all: true },
         [cmd, flag] if cmd == "setup" && flag == "--json" => {
             Action::Handoff(assist::Source::Choose)
         }
@@ -262,6 +290,7 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         }),
         [flag, id] if flag == "--model" && valid_model(id) => Action::Start {
             model: Some(id.clone()),
+            openrouter: true,
             flags,
         },
         [flag, id] if flag == "--local" && local::valid(id) => Action::Local {
@@ -272,12 +301,77 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
         _ => return Err(USAGE.into()),
     };
-    // Session flags apply only when starting OpenCode.
+    // Session flags apply only when starting OpenCode; --no-zdr applies only to OpenRouter.
     if (here || has_session_flag) && !matches!(action, Action::Start { .. } | Action::Local { .. })
     {
         return Err(USAGE.into());
     }
+    if no_zdr && !matches!(action, Action::Start { .. }) {
+        return Err(USAGE.into());
+    }
     Ok(action)
+}
+
+fn parse_models_filter(args: &[String], zdr_only: bool) -> Result<SearchFilter, String> {
+    let mut filter = SearchFilter {
+        zdr_only,
+        ..SearchFilter::default()
+    };
+    let mut query_parts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--all" {
+            filter.unrestricted = true;
+        } else if arg == "--open-weight" {
+            filter.open_weight_only = true;
+        } else if let Some(val) = arg.strip_prefix("--max-price=") {
+            apply_max_price(&mut filter, val)?;
+        } else if arg == "--max-price" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Err("flag `--max-price` requires a USD/M amount or off".into());
+            };
+            apply_max_price(&mut filter, val)?;
+        } else if let Some(val) = arg.strip_prefix("--min-bench=") {
+            filter.min_bench = Some(parse_bench(val)?);
+        } else if arg == "--min-bench" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Err("flag `--min-bench` requires an integer score from 0 to 100".into());
+            };
+            filter.min_bench = Some(parse_bench(val)?);
+        } else if arg.starts_with('-') {
+            return Err(USAGE.into());
+        } else {
+            query_parts.push(arg);
+        }
+        i += 1;
+    }
+    if !query_parts.is_empty() {
+        filter.query = Some(query_parts.join(" "));
+    }
+    Ok(filter)
+}
+
+fn apply_max_price(filter: &mut SearchFilter, raw: &str) -> Result<(), String> {
+    filter.default_price_cap = false;
+    if raw.eq_ignore_ascii_case("off") {
+        filter.max_output = None;
+        return Ok(());
+    }
+    let output = Usd::per_million_limit(raw).ok_or_else(|| {
+        "Enter a positive USD-per-million output cap such as 15, or off.".to_owned()
+    })?;
+    filter.max_output = Some(output);
+    Ok(())
+}
+
+fn parse_bench(raw: &str) -> Result<u16, String> {
+    raw.parse::<u16>()
+        .ok()
+        .filter(|n| *n <= 100)
+        .ok_or_else(|| "Enter an integer benchmark score from 0 to 100.".to_owned())
 }
 
 fn confirm(message: &str) -> Result<bool, String> {
@@ -551,6 +645,27 @@ async fn start_local(
     broker::start(profile, target, policy).await.map(Some)
 }
 
+/// Non-curated OpenRouter models get coding tools, but require interactive
+/// review in OpenCode unless the person explicitly passed `--auto`.
+fn effective_cloud_policy(
+    policy: SessionPolicy,
+    offer: &vapor_providers::opencode::routing::Offer,
+    explicit_auto: bool,
+) -> SessionPolicy {
+    if offer.reviewed().is_none() && !explicit_auto {
+        SessionPolicy {
+            automation: Automation {
+                auto_approve: false,
+                ..policy.automation
+            },
+            approval_mode: ApprovalMode::Off,
+        }
+    } else {
+        policy
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn start_cloud(
     root: &Path,
     account: &Account,
@@ -558,6 +673,8 @@ async fn start_cloud(
     pin: Option<String>,
     conversation: Option<Conversation>,
     policy: SessionPolicy,
+    zdr: bool,
+    explicit_auto: bool,
 ) -> Result<Option<Running>, String> {
     let router = account.router;
     let wallet = account.wallet.clone();
@@ -570,8 +687,8 @@ async fn start_cloud(
         ledger = wallet.read()?;
     }
     broker::ready(&ledger, login.id())?;
-    let (catalog, usage, balance) = tokio::try_join!(
-        router.catalog(&login),
+    let ((catalog, raw), usage, balance) = tokio::try_join!(
+        router.catalog_with_raw(&login, zdr),
         router.usage(&login),
         router.balance(&login)
     )?;
@@ -579,16 +696,29 @@ async fn start_cloud(
     let id = match pin {
         Some(id) => id,
         None => {
-            let Some(id) = account::choose_model(&catalog, model_query)? else {
+            let signals = router.search_signals(&login).await;
+            let Some(id) = account::choose_model(&catalog, &signals, zdr, model_query)? else {
                 return Ok(None);
             };
             id
         }
     };
     account::print_usage(usage, balance, &ledger);
-    let offer = catalog
-        .get(&id)
-        .ok_or("That model is unavailable. Run vapor opencode models --all for eligible IDs.")?;
+    let offer = match catalog.get(&id) {
+        Some(offer) => offer,
+        None if zdr && raw.get(&id).is_some() => {
+            return Err(
+                "That model has no OpenRouter Zero Data Retention endpoint. Pass --no-zdr to allow providers that may retain prompts."
+                    .into(),
+            );
+        }
+        None => {
+            return Err(
+                "That model is unavailable. Run vapor opencode models --all to search eligible IDs."
+                    .into(),
+            );
+        }
+    };
     account::print_offer(offer);
     let minimum = offer.maximum;
     if minimum > funds {
@@ -601,20 +731,34 @@ async fn start_cloud(
         };
         return Err(reason.into());
     }
+    let policy = effective_cloud_policy(policy, offer, explicit_auto);
+    let uncurated_manual = offer.reviewed().is_none() && !policy.automation.auto_approve;
     let target = Target::Cloud(Cloud {
         router,
         wallet,
         login,
         catalog,
         model: id,
+        zdr,
     });
-    eprintln!(
-        "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nPrompts and code can reach OpenRouter and its model hosts."
-    );
+    if zdr {
+        eprintln!(
+            "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nZero Data Retention is on: upstream providers are asked not to retain prompts, while OpenRouter safety checks apply."
+        );
+    } else {
+        eprintln!(
+            "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nZero Data Retention is off (--no-zdr): prompts and code can reach OpenRouter and model hosts that may retain data."
+        );
+    }
     eprintln!(
         "Folder · {:?}",
         std::env::current_dir().map_err(|e| e.to_string())?
     );
+    if uncurated_manual {
+        eprintln!(
+            "Non-curated OpenRouter model: review edits, commands, and web access in OpenCode (pass --auto to auto-approve)."
+        );
+    }
     describe(target.review(), policy.automation);
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
@@ -631,9 +775,16 @@ async fn setup(
     account: &Account,
     conversation: Option<Conversation>,
     policy: SessionPolicy,
+    zdr: bool,
+    explicit_auto: bool,
 ) -> Result<Option<Running>, String> {
+    let zdr_note = if zdr {
+        "ZDR on by default"
+    } else {
+        "ZDR off via --no-zdr"
+    };
     eprintln!(
-        "OpenCode honors Vapor's approval and continuation settings.\nNo subscription rotation. Weekly allowance applies to every OpenRouter step.\n  l  Ollama · local models on this computer\n  o  OpenRouter · paid per request\n  q  Cancel"
+        "OpenCode honors Vapor's approval and continuation settings.\nNo subscription rotation. Weekly allowance applies to every OpenRouter step.\n  l  Ollama · local models on this computer\n  o  OpenRouter · paid per request ({zdr_note})\n  q  Cancel"
     );
     loop {
         let Some(reply) = ask("Choose a source · Enter cancels")? else {
@@ -649,15 +800,28 @@ async fn setup(
     let Some(login) = account.login_or_connect().await? else {
         return Ok(None);
     };
-    connected(root, account, login, conversation, policy, checkout::open).await
+    connected(
+        root,
+        account,
+        login,
+        conversation,
+        policy,
+        zdr,
+        explicit_auto,
+        checkout::open,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connected(
     root: &Path,
     account: &Account,
     login: secrets::openrouter::Login,
     conversation: Option<Conversation>,
     policy: SessionPolicy,
+    zdr: bool,
+    explicit_auto: bool,
     mut open: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Running>, String> {
     use account::Next;
@@ -693,7 +857,17 @@ async fn connected(
         };
         next = match reply.to_ascii_lowercase().as_str() {
             "m" if next != Next::Review => {
-                return start_cloud(root, account, login, None, conversation, policy).await;
+                return start_cloud(
+                    root,
+                    account,
+                    login,
+                    None,
+                    conversation,
+                    policy,
+                    zdr,
+                    explicit_auto,
+                )
+                .await;
             }
             "c" if next != Next::Review => {
                 opened_checkout = true;
@@ -746,9 +920,13 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
   setup --json         Request the source chooser from a local app
   setup local --json   Request the Ollama terminal from a local app
   setup auto --json    Request the paid OpenRouter terminal from a local app
-  models       List suggested OpenRouter IDs, one per line
-  models --all Show eligible IDs, tool limits, and holds for this connection
-  --model ID   Start with an eligible open-weight model by ID
+  models [QUERY] Search OpenRouter models (defaults: ZDR, <=$15/M out, active traffic/benchmarks)
+  models --all Show all eligible OpenRouter IDs without default traffic/price filters
+  models --max-price USD|off  Override the output price ceiling in USD per million tokens
+  models --min-bench N  Require a coding benchmark score of at least N (0-100)
+  models --open-weight  Show open-weight models only
+  --model ID   Start with an eligible OpenRouter model by ID (ZDR enabled by default)
+  --no-zdr     Allow OpenRouter providers without Zero Data Retention
   --local [ID] Choose installed Ollama weights or pin one by ID
   --auto       Launch OpenCode in auto-approval mode
   --approvals MODE  Override approvals for this session (auto, review, or off)
@@ -829,14 +1007,26 @@ async fn personal(
             );
             return start_local(root, model, conversation, policy).await;
         }
-        Action::Start { model: None, flags } => {
+        Action::Start {
+            model: None,
+            openrouter: false,
+            flags,
+        } => {
             let policy = resolve_policy(
                 home.as_deref(),
                 |key| std::env::var(key).ok(),
                 flags,
                 saved_options,
             );
-            return setup(root, &account, conversation, policy).await;
+            return setup(
+                root,
+                &account,
+                conversation,
+                policy,
+                flags.zdr,
+                flags.approvals == Some(ApprovalMode::Auto),
+            )
+            .await;
         }
         Action::Login => {
             if let Some(login) = account.connect().await? {
@@ -853,6 +1043,9 @@ async fn personal(
         Action::Models { .. }
         | Action::Usage
         | Action::Credits
+        | Action::Start {
+            openrouter: true, ..
+        }
         | Action::Start { model: Some(_), .. } => {
             let login = if matches!(action, Action::Usage | Action::Models { .. }) {
                 let Some(login) = account.load()? else {
@@ -882,9 +1075,12 @@ async fn personal(
                 login
             };
             match action {
-                Action::Models { all } => {
-                    let catalog = account.router.catalog(&login).await?;
-                    account::print_models(&catalog, all, &mut io::stdout().lock())?;
+                Action::Models { filter } => {
+                    let (catalog, signals) = tokio::join!(
+                        account.router.catalog(&login, filter.zdr_only),
+                        account.router.search_signals(&login),
+                    );
+                    account::print_models(&catalog?, &signals, &filter, &mut io::stdout().lock())?;
                 }
                 Action::Usage => {
                     if account.status(&login).await? == account::Next::Fund {
@@ -894,18 +1090,24 @@ async fn personal(
                 Action::Credits => {
                     account.credits(&login, checkout::open).await?;
                 }
-                Action::Start {
-                    model: Some(id),
-                    flags,
-                } => {
+                Action::Start { model, flags, .. } => {
                     let policy = resolve_policy(
                         home.as_deref(),
                         |key| std::env::var(key).ok(),
                         flags,
                         saved_options,
                     );
-                    return start_cloud(root, &account, login, Some(id), conversation, policy)
-                        .await;
+                    return start_cloud(
+                        root,
+                        &account,
+                        login,
+                        model,
+                        conversation,
+                        policy,
+                        flags.zdr,
+                        flags.approvals == Some(ApprovalMode::Auto),
+                    )
+                    .await;
                 }
                 _ => unreachable!(),
             }
@@ -976,10 +1178,12 @@ mod tests {
             parse(vec!["--auto".into()]).unwrap(),
             Action::Start {
                 model: None,
+                openrouter: false,
                 flags: LaunchFlags {
                     approvals: Some(ApprovalMode::Auto),
                     no_auto_approve: false,
                     no_auto_continue: false,
+                    zdr: true,
                 },
             }
         );
@@ -987,6 +1191,7 @@ mod tests {
             parse(vec![
                 "--model".into(),
                 "a/b".into(),
+                "--no-zdr".into(),
                 "--approvals".into(),
                 "review".into(),
                 "--no-auto-continue".into(),
@@ -994,10 +1199,12 @@ mod tests {
             .unwrap(),
             Action::Start {
                 model: Some("a/b".into()),
+                openrouter: true,
                 flags: LaunchFlags {
                     approvals: Some(ApprovalMode::Review),
                     no_auto_approve: false,
                     no_auto_continue: true,
+                    zdr: false,
                 },
             }
         );
@@ -1009,12 +1216,44 @@ mod tests {
                     approvals: Some(ApprovalMode::Off),
                     no_auto_approve: true,
                     no_auto_continue: false,
+                    zdr: true,
                 },
             }
         );
+        // Models search and filter flags parse cleanly.
+        assert_eq!(
+            parse(vec![
+                "models".into(),
+                "glm".into(),
+                "--max-price".into(),
+                "5".into(),
+                "--min-bench".into(),
+                "40".into(),
+                "--open-weight".into(),
+                "--no-zdr".into(),
+            ])
+            .unwrap(),
+            Action::Models {
+                filter: SearchFilter {
+                    query: Some("glm".into()),
+                    zdr_only: false,
+                    default_price_cap: false,
+                    max_output: Usd::per_million_limit("5"),
+                    min_bench: Some(40),
+                    open_weight_only: true,
+                    ..SearchFilter::default()
+                },
+            }
+        );
+        // Trailing-dot price limits are rejected while whitespace around $ is accepted.
+        assert!(parse(vec!["models".into(), "--max-price".into(), "15.".into()]).is_err());
+        assert!(parse(vec!["models".into(), "--max-price".into(), " $5".into()]).is_ok());
         for bad in [
             vec!["login", "--auto"],
             vec!["usage", "--no-auto-continue"],
+            vec!["--local", "--no-zdr"],
+            vec!["models", "--max-price"],
+            vec!["models", "--min-bench", "101"],
             vec!["--approvals"],
             vec!["--approvals", "--model", "a/b"],
         ] {

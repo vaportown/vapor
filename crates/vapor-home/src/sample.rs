@@ -1168,10 +1168,12 @@ pub fn name_models(home: &mut Home) {
     models.push(local);
     for model in models {
         let name = match model.family {
-            Family::Kimi => "Kimi K2.5",
-            Family::DeepSeek => "DeepSeek V3.2",
-            Family::Mistral => "Mistral Large 3",
-            _ => "Qwen3 Coder",
+            Family::Kimi => "Kimi K3",
+            Family::DeepSeek => "DeepSeek V4.1 Flash",
+            Family::Glm => "GLM 5.4",
+            Family::Mistral => "Mistral 5 Flash",
+            Family::OpenRouter => "Search OpenRouter",
+            _ => "Qwen4 35B",
         };
         model.name = Some(name.into());
     }
