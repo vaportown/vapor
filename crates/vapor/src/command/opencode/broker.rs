@@ -234,7 +234,9 @@ impl Debit {
         }
         // When a stream finishes cleanly without an inline usage.cost chunk,
         // fetch the generation receipt before failing the completed turn.
-        if let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref()) {
+        if stream.has_finished()
+            && let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref())
+        {
             for wait_ms in [0_u64, 200, 400] {
                 if wait_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -530,7 +532,7 @@ impl Session {
                 };
                 let result = cloud
                     .router
-                    .chat(&cloud.login, data.into())
+                    .chat_interactive(&cloud.login, data.into())
                     .await
                     .map_err(|_| PENDING)?;
                 let status = result.status();

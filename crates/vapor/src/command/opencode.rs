@@ -146,13 +146,16 @@ pub(super) fn resolve_policy(
         && !flags.no_auto_continue;
 
     if let Some(options) = saved_options {
-        if let Some(saved_mode) = options["permissions"]
-            .as_str()
-            .and_then(ApprovalMode::parse)
-        {
-            mode = SessionPermissions::restrict(saved_mode, mode);
-        }
-        if options["retries"] == Value::Bool(false) {
+        let saved_mode = match options["permissions"].as_str() {
+            Some(raw) => match raw.strip_prefix("no-copy:").unwrap_or(raw) {
+                "fixed-auto" => ApprovalMode::Auto,
+                "fixed-review" => ApprovalMode::Review,
+                value => ApprovalMode::parse(value).unwrap_or(ApprovalMode::Off),
+            },
+            None => ApprovalMode::Off,
+        };
+        mode = SessionPermissions::restrict(saved_mode, mode);
+        if options["retries"] != Value::Bool(true) {
             continue_turns = false;
         }
     }
@@ -1053,7 +1056,8 @@ mod tests {
         assert_eq!(explicit.approval_mode, ApprovalMode::Auto);
         assert!(explicit.automation.auto_approve && !explicit.automation.continue_turns);
 
-        // Reopened sessions never widen saved restrictions.
+        // Reopened sessions never widen saved restrictions and fail closed on
+        // missing, legacy, or unrecognized saved options.
         let reopened = resolve_policy(
             None,
             |_| None,
@@ -1062,6 +1066,42 @@ mod tests {
         );
         assert_eq!(reopened.approval_mode, ApprovalMode::Off);
         assert!(!reopened.automation.auto_approve && !reopened.automation.continue_turns);
+
+        let no_copy_off = resolve_policy(
+            None,
+            |_| None,
+            LaunchFlags::default(),
+            Some(&json!({"permissions":"no-copy:off","retries":true})),
+        );
+        assert_eq!(no_copy_off.approval_mode, ApprovalMode::Off);
+        assert!(!no_copy_off.automation.auto_approve && no_copy_off.automation.continue_turns);
+
+        let fixed_review = resolve_policy(
+            None,
+            |_| None,
+            LaunchFlags::default(),
+            Some(&json!({"permissions":"fixed-review","retries":true})),
+        );
+        assert_eq!(fixed_review.approval_mode, ApprovalMode::Review);
+        assert!(!fixed_review.automation.auto_approve && fixed_review.automation.continue_turns);
+
+        for malformed in [
+            json!({"permissions":"future-mode","retries":true}),
+            json!({"permissions":123,"retries":true}),
+            json!({"retries":true}),
+            json!({"permissions":"auto"}),
+            json!({"permissions":"auto","retries":"yes"}),
+        ] {
+            let restricted =
+                resolve_policy(None, |_| None, LaunchFlags::default(), Some(&malformed));
+            if malformed["permissions"] == "auto" {
+                assert_eq!(restricted.approval_mode, ApprovalMode::Auto, "{malformed}");
+                assert!(!restricted.automation.continue_turns, "{malformed}");
+            } else {
+                assert_eq!(restricted.approval_mode, ApprovalMode::Off, "{malformed}");
+                assert!(!restricted.automation.auto_approve, "{malformed}");
+            }
+        }
 
         // Corrupt settings files fail closed.
         std::fs::write(config_dir.join("approvals.json"), "{").unwrap();

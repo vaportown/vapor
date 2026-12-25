@@ -247,14 +247,16 @@ impl Catalog {
     }
 
     /// A listing can change behind a stable alias. A refresh can lower the
-    /// rate or remove a choice. Even with unchanged unit prices a larger
-    /// context window must not increase the hold shown at launch.
+    /// rate or remove a choice. Even with unchanged or lower unit prices a
+    /// larger context or output window must not expand past the launch offer.
     pub fn within_selection(mut self, selected: &Self) -> Self {
         self.0.retain(|id, current| {
             selected.get(id).is_some_and(|approved| {
                 current.canonical == approved.canonical
                     && current.input <= approved.input
                     && current.output <= approved.output
+                    && current.context <= approved.context
+                    && current.max_output <= approved.max_output
                     && current.maximum <= approved.maximum
             })
         });
@@ -399,6 +401,40 @@ mod tests {
                 current.affordable(KIMI, Usd::MAX).unwrap().input
                     < approved.get(KIMI).unwrap().input
             );
+        }
+    }
+
+    #[test]
+    fn refresh_rejects_context_or_output_expansion_even_without_hold_increase() {
+        let mut free = fixture("lab/model:free", "0");
+        free["pricing"]["completion"] = json!("0");
+        let paid = fixture(DEEPSEEK, "2e-7");
+        let approved = Catalog::parse(&json!({"data":[free.clone(), paid.clone()]})).unwrap();
+
+        let mut free_wider_context = free.clone();
+        free_wider_context["context_length"] = json!(262_144);
+        let mut free_wider_output = free;
+        free_wider_output["top_provider"] = json!({"max_completion_tokens": 16_384});
+
+        let mut paid_wider_context = paid.clone();
+        paid_wider_context["pricing"]["prompt"] = json!("5e-8");
+        paid_wider_context["context_length"] = json!(262_144);
+        let mut paid_wider_output = paid;
+        paid_wider_output["pricing"]["prompt"] = json!("5e-8");
+        paid_wider_output["pricing"]["completion"] = json!("1e-7");
+        paid_wider_output["top_provider"] = json!({"max_completion_tokens": 16_384});
+
+        for expanded in [
+            free_wider_context,
+            free_wider_output,
+            paid_wider_context,
+            paid_wider_output,
+        ] {
+            let id = expanded["id"].as_str().unwrap().to_owned();
+            let current = Catalog::parse(&json!({"data":[expanded]}))
+                .unwrap()
+                .within_selection(&approved);
+            assert!(current.get(&id).is_none(), "{id}");
         }
     }
 

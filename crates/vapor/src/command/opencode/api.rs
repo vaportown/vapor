@@ -212,6 +212,15 @@ impl Router {
         login: &Login,
         body: Bytes,
     ) -> Result<Response<Incoming>, &'static str> {
+        self.request("/api/v1/chat/completions", Some(login), Some(body))
+            .await
+    }
+
+    pub(super) async fn chat_interactive(
+        self,
+        login: &Login,
+        body: Bytes,
+    ) -> Result<Response<Incoming>, &'static str> {
         self.request_with_timeout(
             "/api/v1/chat/completions",
             Some(login),

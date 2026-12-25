@@ -104,32 +104,60 @@ fn combined_charge(credits: &Value, byok: &Value, external: &Value) -> Option<Us
     }
 }
 
-fn generation_ended(data: &Value) -> bool {
-    finished(&data["finish_reason"])
-        || data["cancelled"] == true
-        || data["finish_reason"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-        || data["native_finish_reason"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-        || data["generation_time"].as_f64().is_some_and(|t| t > 0.0)
+fn terminal_reason(reason: &Value) -> bool {
+    let Some(s) = reason.as_str().map(str::trim) else {
+        return false;
+    };
+    !s.is_empty()
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "pending"
+                | "running"
+                | "in_progress"
+                | "in-progress"
+                | "queued"
+                | "none"
+                | "null"
+                | "incomplete"
+                | "streaming"
+                | "processing"
+                | "unknown"
+        )
+}
+
+fn generation_ended(data: &Value, charge: Usd) -> bool {
+    if data["cancelled"] == true
+        || terminal_reason(&data["finish_reason"])
+        || terminal_reason(&data["native_finish_reason"])
+    {
+        return true;
+    }
+    // If OpenRouter omitted both finish_reason fields on a dropped or failed
+    // generation, require a finite positive generation_time together with a
+    // non-zero settled charge so an initial $0 stub cannot clear the hold.
+    charge > Usd::ZERO
+        && data["generation_time"]
+            .as_f64()
+            .is_some_and(|t| t.is_finite() && t > 0.0)
 }
 
 pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str) -> Option<Usd> {
     let data = &response["data"];
     if !valid_generation(id)
         || data["id"] != id
-        || !generation_ended(data)
         || (data["model"] != model && data["model"] != canonical)
     {
         return None;
     }
-    combined_charge(
+    let charge = combined_charge(
         &data["total_cost"],
         &data["is_byok"],
         &data["upstream_inference_cost"],
-    )
+    )?;
+    if !generation_ended(data, charge) {
+        return None;
+    }
+    Some(charge)
 }
 
 pub const INVALID: &str =
@@ -607,11 +635,43 @@ mod tests {
 
     #[test]
     fn initial_cost_without_a_finish_signal_does_not_settle_a_hold() {
-        let response = json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
-            "cancelled":false,"finish_reason":null}});
+        for running in [
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
+                "cancelled":false,"finish_reason":null}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":124200.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":0.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":null,"generation_time":-5.0}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":" "}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"pending"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"in_progress"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"running"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"finish_reason":"null"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
+                "cancelled":false,"native_finish_reason":"incomplete"}}),
+        ] {
+            assert_eq!(
+                recovery_charge(&running, "gen-7", "a/model", "a/model-1"),
+                None,
+                "{running}"
+            );
+        }
         assert_eq!(
-            recovery_charge(&response, "gen-7", "a/model", "a/model-1"),
-            None
+            recovery_charge(
+                &json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
+                    "cancelled":true,"finish_reason":null}}),
+                "gen-7",
+                "a/model",
+                "a/model-1"
+            ),
+            Some(Usd::ZERO)
         );
         for terminated in [
             json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,"is_byok":false,
@@ -630,6 +690,26 @@ mod tests {
         let early=b"data: {\"id\":\"gen-7\",\"model\":\"a/model\",\"choices\":[],\"usage\":{\"cost\":0,\"is_byok\":false}}\n\ndata: [DONE]\n\n";
         stream.push(early, &offer()).unwrap();
         assert!(stream.receipt().is_none());
+    }
+
+    #[test]
+    fn sse_control_lines_survive_arbitrary_byte_splits() {
+        let offer = offer();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b": keep-alive\nevent: message\nid: evt-1\nretry: 3000\n");
+        wire.extend_from_slice(SSE);
+        let mut whole = Stream::default();
+        let expected = whole.push(&wire, &offer).unwrap();
+        let mut split = Stream::default();
+        let mut actual = Vec::new();
+        for chunk in wire.chunks(1) {
+            actual.extend(split.push(chunk, &offer).unwrap());
+        }
+        assert_eq!(expected, actual);
+        assert_eq!(whole.receipt(), split.receipt());
+        assert_eq!(whole.finished_receipt(), split.finished_receipt());
+        assert_eq!(whole.has_finished(), split.has_finished());
+        assert_eq!(whole.receipt(), Usd::charge(&json!(0.003)));
     }
 
     #[test]
@@ -677,6 +757,8 @@ mod tests {
             });
             prop_assert_eq!(expected,actual);
             prop_assert_eq!(whole.receipt(),split.receipt());
+            prop_assert_eq!(whole.finished_receipt(),split.finished_receipt());
+            prop_assert_eq!(whole.has_finished(),split.has_finished());
         }
     }
 }

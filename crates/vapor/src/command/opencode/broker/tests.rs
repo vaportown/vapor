@@ -40,6 +40,7 @@ enum Outcome {
     Complete,
     CompleteWithoutInlineUsage,
     CompleteWithoutDone,
+    DoneWithoutFinish,
     TrailingUsage,
     TrailingTruncated,
     TrailingToolCall,
@@ -242,7 +243,9 @@ impl Fixture {
                                                 "cost_details":{"upstream_inference_cost":0.03}});
                                         }
                                         let mut wire = format!("data: {event}\n\n");
-                                        if matches!(mode, Outcome::CompleteWithoutDone) {
+                                        if matches!(mode, Outcome::DoneWithoutFinish) {
+                                            wire.push_str("data: [DONE]\n\n");
+                                        } else if matches!(mode, Outcome::CompleteWithoutDone) {
                                             wire.push_str(&format!("data: {receipt}\n\n"));
                                         } else if matches!(
                                             mode,
@@ -1248,4 +1251,20 @@ async fn standalone_openrouter() {
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.003000000");
+}
+
+#[tokio::test]
+async fn done_without_finish_reason_does_not_settle_or_emit_done() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::DoneWithoutFinish).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert!(reply.contains("fixture-result"), "{reply}");
+    assert!(reply.contains("\"error\""), "{reply}");
+    assert!(reply.contains(PENDING), "{reply}");
+    let state = wallet.read().unwrap();
+    assert_eq!(state.spent, Usd::ZERO);
+    let held = state.pending.expect("pending hold");
+    assert_eq!(held.generation.as_deref(), Some("gen-fixture-0"));
 }

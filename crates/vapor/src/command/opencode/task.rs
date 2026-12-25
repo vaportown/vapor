@@ -82,7 +82,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let (reports, sender) = Reports::new(Some(id), &home, task.cwd.clone(), client);
     let resumes = task.facets.contains_key(vapor_proto::RESUME_FACET);
     reports.starting(resumes.then(|| native.clone()));
-    let saved_options = task.facets.get(vapor_providers::session_options::FACET);
+    let saved_options = saved_options(&task);
     let started = match action(&home, &task) {
         Ok(action) => personal(action, Some(conversation), saved_options).await,
         Err(why) => Err(why),
@@ -357,13 +357,18 @@ fn new_conversation() -> String {
     format!("ses_{}", &random[..26])
 }
 
+fn saved_options(task: &TaskRecord) -> Option<&serde_json::Value> {
+    task.facets
+        .get(vapor_proto::RESUME_FACET)
+        .and_then(|resume| resume.get("options"))
+        .or_else(|| task.facets.get(vapor_providers::session_options::FACET))
+}
+
 fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let family = Started::of(task).map(|started| started.family);
     let family = family.filter(|family| family.client() == Client::OpenCode);
     // The normal local and paid start paths still check availability and ask for confirmation.
-    let saved = task
-        .facets
-        .get(vapor_providers::session_options::FACET)
+    let saved = saved_options(task)
         .and_then(|options| options["model"].as_str())
         .map(str::to_owned);
     let Some(family) = family else {
@@ -682,5 +687,37 @@ mod tests {
         };
         assert!(super::super::valid_model(&kimi), "{kimi}");
         assert!(of("opus").is_err());
+    }
+
+    #[test]
+    fn reopened_sessions_read_saved_options_from_resume_facet() {
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+            "account_id": "opencode",
+            "facets": {
+                vapor_proto::RESUME_FACET: {
+                    "id": "ses_12345678901234567890123456",
+                    "options": {"model": "qwen/qwen4-coder", "permissions": "no-copy:off", "retries": false}
+                }
+            },
+        }))
+        .unwrap();
+        let opts = saved_options(&task).expect("resume options");
+        assert_eq!(opts["permissions"], "no-copy:off");
+        assert_eq!(
+            action(Path::new("/"), &task),
+            Ok(Action::Start {
+                model: Some("qwen/qwen4-coder".into()),
+                flags: LaunchFlags::default(),
+            })
+        );
+        // Resume options take precedence over session_options::FACET when both exist.
+        task.facets.insert(
+            vapor_providers::session_options::FACET.into(),
+            json!({"model": "other/model", "permissions": "auto", "retries": true}),
+        );
+        assert_eq!(saved_options(&task).unwrap()["permissions"], "no-copy:off");
     }
 }
