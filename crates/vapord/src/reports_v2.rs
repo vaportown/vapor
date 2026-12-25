@@ -371,7 +371,7 @@ fn accept_once(
                 .vapor_store()
                 .map_err(|e| e.to_string())
                 .and_then(|db| db.event_id_known(vapor_events::DAEMON_SOURCE, &id))
-                .map_err(&unreadable)?;
+                .map_err(unreadable)?;
         if !known {
             // A report whose event the log did not take counts in `log.lost` once,
             // from its first failed write until a repeat records it.

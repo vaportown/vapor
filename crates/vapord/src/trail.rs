@@ -123,28 +123,6 @@ pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity
     Identity::new(ProviderKind::Claude, &seat, claude_plan(status))
 }
 
-#[cfg(test)]
-mod plan_tests {
-    use super::*;
-    #[test]
-    fn native_max_tiers_refine_only_the_matching_subscription_family() {
-        for tier in ["max_5x", "max_20x"] {
-            let status = serde_json::json!({"subscriptionType":"max","planTier":tier});
-            assert_eq!(claude_plan(&status), Some(tier));
-        }
-        for status in [
-            serde_json::json!({"subscriptionType":"pro","planTier":"max_20x"}),
-            serde_json::json!({"subscriptionType":"pro"}),
-        ] {
-            assert_eq!(claude_plan(&status), Some("pro"));
-        }
-        assert_eq!(
-            claude_plan(&serde_json::json!({"planTier":"max_20x"})),
-            None
-        );
-    }
-}
-
 pub(crate) fn agy_identity(raw: &str) -> Option<Identity> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let data = v
@@ -428,4 +406,26 @@ pub(crate) async fn forecast_with_timeout(
     }
     let value: Value = serde_json::from_slice(&output.stdout).ok()?;
     (value.get("account")?.as_str()? == key).then_some(value)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    #[test]
+    fn native_max_tiers_refine_only_the_matching_subscription_family() {
+        for tier in ["max_5x", "max_20x"] {
+            let status = serde_json::json!({"subscriptionType":"max","planTier":tier});
+            assert_eq!(claude_plan(&status), Some(tier));
+        }
+        for status in [
+            serde_json::json!({"subscriptionType":"pro","planTier":"max_20x"}),
+            serde_json::json!({"subscriptionType":"pro"}),
+        ] {
+            assert_eq!(claude_plan(&status), Some("pro"));
+        }
+        assert_eq!(
+            claude_plan(&serde_json::json!({"planTier":"max_20x"})),
+            None
+        );
+    }
 }
