@@ -77,7 +77,16 @@ pub struct MissionRecord {
 pub const FACET: &str = "vapor.mission";
 
 pub fn facet(mission: &str, role: Role) -> serde_json::Value {
-    serde_json::json!({"mission_id": mission, "role": role})
+    facet_in(mission, role, None)
+}
+
+/// Like [`facet`], recording the mission's own folder when Vapor created a worktree for its
+/// worker.
+pub fn facet_in(mission: &str, role: Role, folder: Option<&str>) -> serde_json::Value {
+    match folder.filter(|folder| !folder.is_empty()) {
+        Some(folder) => serde_json::json!({"mission_id": mission, "role": role, "folder": folder}),
+        None => serde_json::json!({"mission_id": mission, "role": role}),
+    }
 }
 
 /// The mission that a session belongs to. Sessions from before 0.8 name no role: they all
@@ -89,6 +98,16 @@ pub fn mission_of(session: &TaskRecord) -> Option<(&str, Role)> {
         _ => Role::Worker,
     };
     Some((facet["mission_id"].as_str()?, role))
+}
+
+/// The mission's own folder recorded on a worker session started in a Vapor-managed worktree.
+pub fn mission_folder(session: &TaskRecord) -> Option<&str> {
+    session
+        .facets
+        .get(FACET)?
+        .get("folder")?
+        .as_str()
+        .filter(|folder| !folder.is_empty())
 }
 
 /// A session's short name within its mission: `w2`, or `chat`. A session that is opened again

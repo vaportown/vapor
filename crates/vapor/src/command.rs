@@ -2134,6 +2134,8 @@ async fn run_provider(
         config.knows_the_choice = opening.knows_the_choice;
         config.native_auto_review = opening.native_review;
         config.auto_followup = mission.is_none();
+        config.worker = mission == Some(Role::Worker);
+        config.mission_folder = opening.mission_folder;
         config.allow_cross_provider = opening.allow_cross_provider;
         config.resume = opening.resume;
     } else if let Some(tid) = task_id {
@@ -2190,9 +2192,16 @@ async fn run_provider(
         && let Some(task) = tasks
             .iter()
             .find(|task| task.session_id.as_ref() == Some(&item.session))
-        && vapor_proto::dispatch::Started::is_kept_up(task)
     {
-        config.take_choice(home, task, kept.as_mut().map(|kept| &mut kept.options));
+        if matches!(
+            vapor_proto::missions::mission_of(task),
+            Some((_, Role::Worker))
+        ) {
+            config.mission_folder = vapor_proto::missions::mission_folder(task).map(str::to_owned);
+        }
+        if vapor_proto::dispatch::Started::is_kept_up(task) {
+            config.take_choice(home, task, kept.as_mut().map(|kept| &mut kept.options));
+        }
     }
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
@@ -2552,6 +2561,7 @@ async fn run_provider(
             options: kept,
             native_review: config.native_auto_review,
             mission,
+            mission_folder: config.mission_folder.clone(),
             recoverable,
         });
         let carry_client = client.clone();
@@ -2733,6 +2743,10 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
     let mission = vapor_proto::missions::mission_of(task).map(|(_, role)| role);
     config.auto_followup = mission.is_none();
     config.worker = mission == Some(Role::Worker);
+    config.mission_folder = config
+        .worker
+        .then(|| vapor_proto::missions::mission_folder(task).map(str::to_owned))
+        .flatten();
     mission
 }
 
@@ -3099,6 +3113,23 @@ mod tests {
         assert_eq!(behavior(&task), (false, true));
         task.facets.insert(FACET.into(), facet("m-1", Role::Worker));
         assert_eq!(behavior(&task), (false, false));
+
+        // Only a worker record carries the mission's folder for worktree trust.
+        task.facets.insert(
+            FACET.into(),
+            vapor_proto::missions::facet_in("m-1", Role::Worker, Some("/src/app")),
+        );
+        let mut worker = RunnerConfig::new(ProviderKind::Codex, "/state/worktrees/m-1/app-m-1-w1");
+        follow_record(&mut worker, &task);
+        assert_eq!(worker.mission_folder.as_deref(), Some("/src/app"));
+
+        task.facets.insert(
+            FACET.into(),
+            vapor_proto::missions::facet_in("m-1", Role::Chat, Some("/src/app")),
+        );
+        let mut chat = RunnerConfig::new(ProviderKind::Codex, "/src/app");
+        follow_record(&mut chat, &task);
+        assert_eq!(chat.mission_folder, None);
     }
 
     #[test]

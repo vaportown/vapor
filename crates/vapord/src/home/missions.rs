@@ -455,6 +455,7 @@ pub(crate) async fn fresh_chat(
         effort: choice.effort,
         ultra: choice.ultra == Some(true),
         folder: mission.folder,
+        mission_folder: None,
         login: None,
         mission: Some((mission.id, Role::Chat)),
     };

@@ -150,6 +150,7 @@ impl DaemonState {
             effort: None,
             ultra: req.route.ultra,
             folder,
+            mission_folder: None,
             login: None,
             mission: None,
         };

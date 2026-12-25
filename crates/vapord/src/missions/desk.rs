@@ -798,6 +798,13 @@ impl Desk {
         let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
         let login = self.named_login(&rows, &start)?;
         let title = title_from_intent(&worker.brief).unwrap_or_default();
+        let (folder, mission_folder) = match copy {
+            Some(copy) => (
+                copy.folder.to_string_lossy().into_owned(),
+                Some(mission.folder.clone()),
+            ),
+            None => (mission.folder.clone(), None),
+        };
         self.hands.begin(NewSession {
             key: worker.key.clone(),
             prompt,
@@ -805,9 +812,8 @@ impl Desk {
             family: start.family,
             effort: start.effort,
             ultra: start.ultra == Some(true),
-            folder: copy.map_or(mission.folder.clone(), |copy| {
-                copy.folder.to_string_lossy().into_owned()
-            }),
+            folder,
+            mission_folder,
             login,
             mission: Some((mission.id.clone(), Role::Worker)),
         })

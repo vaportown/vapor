@@ -208,6 +208,8 @@ pub(crate) struct Opening {
     pub options: Option<vapor_providers::session_options::Saved>,
     pub native_review: bool,
     pub mission: Option<vapor_proto::home::Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_folder: Option<String>,
     pub recoverable: bool,
 }
 
@@ -546,6 +548,7 @@ mod tests {
                 ),
                 native_review: false,
                 mission: None,
+                mission_folder: Some("/work/mission-repo".into()),
                 recoverable: true,
             }),
             chosen: super::super::running::Kept::of(
@@ -566,6 +569,10 @@ mod tests {
         let opening = back.opening.as_ref().unwrap();
         assert_eq!(opening.task_id.as_deref(), Some("task-1"));
         assert_eq!(opening.receipt_fd, Some(10));
+        assert_eq!(
+            opening.mission_folder.as_deref(),
+            Some("/work/mission-repo")
+        );
         assert_eq!(opening.resume.as_ref().unwrap().id, "abc");
         let options = &opening.options.as_ref().unwrap().options;
         assert_eq!(options.permissions, "off");

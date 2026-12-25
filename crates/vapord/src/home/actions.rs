@@ -46,6 +46,8 @@ pub(crate) struct NewSession {
     pub(crate) ultra: bool,
     /// An absolute path.
     pub(crate) folder: String,
+    /// The mission's own folder when Vapor started this worker in a worktree of it.
+    pub(crate) mission_folder: Option<String>,
     /// The login to start on, and no other. Absent: the one that Vapor would take.
     pub(crate) login: Option<String>,
     /// The mission it works for. It opens in the Missions group.
@@ -167,6 +169,7 @@ pub(crate) async fn start(
         effort: choice.effort,
         ultra: choice.ultra,
         folder,
+        mission_folder: None,
         login: choice.login.clone(),
         mission: None,
     };
@@ -423,7 +426,10 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
         facets.insert(FIRST_LOGIN.into(), login.into());
     }
     if let Some((mission, role)) = &new.mission {
-        facets.insert(missions::FACET.into(), missions::facet(mission, *role));
+        facets.insert(
+            missions::FACET.into(),
+            missions::facet_in(mission, *role, new.mission_folder.as_deref()),
+        );
         if *role == Role::Worker {
             facets.insert(MISSION_KEY.into(), new.key.into());
         }

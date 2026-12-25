@@ -530,6 +530,8 @@ pub struct RunnerConfig {
     pub worker: bool,
     /// The chat or a worker of a mission. Its reports and messages say what comes next.
     pub mission: bool,
+    /// The mission's own folder when Vapor started this worker in a worktree of it.
+    pub mission_folder: Option<String>,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -621,6 +623,7 @@ impl RunnerConfig {
             first_login: None,
             worker: false,
             mission: false,
+            mission_folder: None,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -6864,7 +6867,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         started: Instant,
         moves: bool,
     ) -> FolderAnswerer {
-        let own = session_folders(&self.config.cwd, &client.cwd);
+        let own = session_folders(
+            &self.config.cwd,
+            &client.cwd,
+            self.config.mission_folder.as_deref(),
+        );
         let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own, moves));
         FolderAnswerer::new(asks, own.folders, started, self.config.pace)
             .for_repositories(own.roots)
@@ -6895,7 +6902,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let transport = Arc::clone(&self.transport);
         let needs_one = own.moved && own.roots.is_empty();
-        let (own, roots) = (own.folders.clone(), own.other_roots.clone());
+        // Check `own.roots` too so a Codex `untrusted` entry on a mission repository or a
+        // starting repository stops auto-approval even when the session works in a worktree.
+        let mut checked = own.folders.clone();
+        for root in &own.roots {
+            if !checked.contains(root) {
+                checked.push(root.clone());
+            }
+        }
+        let roots = own.other_roots.clone();
         let (found, trusted) = mpsc::channel();
         std::thread::spawn(move || {
             let logins = match transport.list_accounts() {
@@ -6917,7 +6932,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 folders.sort();
                 folders.dedup();
                 let home = home.as_deref();
-                vapor_providers::folder_trust::trusted(client, &folders, home, &own, &roots)
+                vapor_providers::folder_trust::trusted(client, &folders, home, &checked, &roots)
             };
             let Some(mut trusted) = on_logins_of(provider) else {
                 return;
@@ -9394,14 +9409,47 @@ struct SessionFolders {
 }
 
 impl SessionFolders {
+    fn has_root(&self, candidate: &str) -> bool {
+        self.roots
+            .iter()
+            .any(|root| Path::new(root) == Path::new(candidate))
+    }
+
+    fn same_folder(&self, other: &Self) -> bool {
+        self.folders.iter().any(|folder| {
+            other
+                .folders
+                .iter()
+                .any(|known| Path::new(known) == Path::new(folder))
+        })
+    }
+
+    /// Promotes any repository root around this folder that matches `mission`'s own roots
+    /// (such as a mission's repository when Vapor started a worker in a linked worktree of it).
+    /// Roots wider than `mission`, or `too_wide` folders omitted from `mission.roots`, stay in
+    /// `other_roots`.
+    fn allow_roots_from(&mut self, mission: &Self) {
+        let (allowed, other_roots) = std::mem::take(&mut self.other_roots)
+            .into_iter()
+            .partition(|root| mission.has_root(root));
+        self.other_roots = other_roots;
+        if allowed.is_empty() {
+            return;
+        }
+        for root in allowed.into_iter().chain(mission.roots.iter().cloned()) {
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
+    }
+
     /// The same for a session that the person started in the folder of `first`.
     fn since(self, first: &Self) -> Self {
-        let same = |folder| first.folders.contains(folder);
-        if self.folders.iter().any(same) {
+        if self.same_folder(first) {
             return self;
         }
         let around = self.roots.into_iter().chain(self.other_roots);
-        let (roots, other_roots) = around.partition(|root| first.roots.contains(root));
+        let (roots, other_roots) = around.partition(|root| first.has_root(root));
         Self {
             folders: self.folders,
             roots,
@@ -9411,12 +9459,43 @@ impl SessionFolders {
     }
 }
 
-/// What a launch question may name when a session that the person started in `first` works in
-/// `cwd`; see [`session_folders_in`].
-fn session_folders(first: &str, cwd: &str) -> SessionFolders {
+/// What a launch question may name when a session that the person started in `first` (or in a
+/// worktree Vapor made from `mission_folder`) works in `cwd`; see [`session_folders_in`].
+fn session_folders(first: &str, cwd: &str, mission_folder: Option<&str>) -> SessionFolders {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let of = |folder| session_folders_in(folder, home.as_deref());
-    of(cwd).since(&of(first))
+    session_folders_for(first, cwd, mission_folder, home.as_deref())
+}
+
+fn session_folders_for(
+    first: &str,
+    cwd: &str,
+    mission_folder: Option<&str>,
+    home: Option<&Path>,
+) -> SessionFolders {
+    let mut origin = session_folders_in(first, home);
+    let mission = mission_folder.map(|folder| session_folders_in(folder, home));
+    if let Some(mission) = &mission {
+        origin.allow_roots_from(mission);
+    }
+    let current = session_folders_in(cwd, home);
+    if current.same_folder(&origin) {
+        let mut current = current;
+        if let Some(mission) = &mission {
+            current.allow_roots_from(mission);
+        }
+        return current;
+    }
+    let mut moved = current.since(&origin);
+    if let Some(mission) = &mission
+        && moved.roots.iter().any(|root| mission.has_root(root))
+    {
+        for root in &mission.roots {
+            if !moved.roots.contains(root) {
+                moved.roots.push(root.clone());
+            }
+        }
+    }
+    moved
 }
 
 /// The session's folder, and the repositories it belongs to. In a subfolder and in a
@@ -13265,26 +13344,52 @@ mod tests {
         root: Option<&Path>,
         said: &[(ProviderKind, &Path, bool)],
     ) -> (bool, Option<crate::autopilot::LeftToPerson>) {
+        answers_for_with_mission(moves, client, [first, works_in], None, root, said)
+    }
+
+    fn answers_for_with_mission(
+        moves: bool,
+        client: ProviderKind,
+        [first, works_in]: [&Path; 2],
+        mission_folder: Option<&Path>,
+        root: Option<&Path>,
+        said: &[(ProviderKind, &Path, bool)],
+    ) -> (bool, Option<crate::autopilot::LeftToPerson>) {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let logins = tempfile::tempdir().unwrap();
         let store = LocalPoolStore::in_memory();
         for provider in [ProviderKind::Claude, ProviderKind::Codex] {
             let profile = logins.path().join(format!("{provider:?}"));
             fs::create_dir_all(&profile).unwrap();
-            for (_, folder, trusts) in said.iter().filter(|(said_to, ..)| *said_to == provider) {
+            let entries: Vec<_> = said
+                .iter()
+                .filter(|(said_to, ..)| *said_to == provider)
+                .collect();
+            if !entries.is_empty() {
                 let (file, says) = match provider {
                     ProviderKind::Codex => {
-                        let level = if *trusts { "trusted" } else { "untrusted" };
-                        let table = format!("[projects.\"{}\"]", text(folder));
-                        (
-                            "config.toml",
-                            format!("{table}\ntrust_level = \"{level}\"\n"),
-                        )
+                        let mut toml = String::new();
+                        for (_, folder, trusts) in &entries {
+                            let level = if *trusts { "trusted" } else { "untrusted" };
+                            toml.push_str(&format!(
+                                "[projects.\"{}\"]\ntrust_level = \"{level}\"\n",
+                                text(folder)
+                            ));
+                        }
+                        ("config.toml", toml)
                     }
                     _ => {
-                        let project = serde_json::json!({"hasTrustDialogAccepted": trusts});
-                        let projects = serde_json::json!({"projects": {text(folder): project}});
-                        (".claude.json", projects.to_string())
+                        let mut projects = serde_json::Map::new();
+                        for (_, folder, trusts) in &entries {
+                            projects.insert(
+                                text(folder),
+                                serde_json::json!({"hasTrustDialogAccepted": trusts}),
+                            );
+                        }
+                        (
+                            ".claude.json",
+                            serde_json::json!({"projects": projects}).to_string(),
+                        )
                     }
                 };
                 fs::write(profile.join(file), says).unwrap();
@@ -13294,7 +13399,9 @@ mod tests {
             login.provider = provider;
             store.upsert_account(login).unwrap();
         }
-        let runner = PtySessionRunner::new(RunnerConfig::new(client, text(first)), store);
+        let mut config = RunnerConfig::new(client, text(first));
+        config.mission_folder = mission_folder.map(text);
+        let runner = PtySessionRunner::new(config, store);
         let (mut next, _reader, _, _) = idle_handoff_client();
         (next.provider, next.cwd) = (client, text(works_in));
         let question = FolderQuestion {
@@ -13415,6 +13522,215 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    // [approvals.judge]
+    /// A mission worker starts in a worktree Vapor made from the mission's folder. The
+    /// mission's own repository counts as the starting folder, unless a Codex login marked it
+    /// untrusted, the mission lives in a subfolder below the repository root, or the folder is
+    /// the home directory itself.
+    #[test]
+    fn a_mission_worker_in_a_worktree_answers_for_the_missions_repository() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let (top, [repo, tree, below, other]) = places("mission-worktree");
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let tree_below = tree.join("crates");
+        fs::create_dir_all(&tree_below).unwrap();
+        // A second sibling worktree of the same repository.
+        let sibling = top.join("sibling");
+        let sibling_entry = repo.join(".git/worktrees/sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&sibling_entry).unwrap();
+        fs::write(sibling_entry.join("commondir"), "../..\n").unwrap();
+        fs::write(sibling_entry.join("gitdir"), text(&sibling.join(".git"))).unwrap();
+        fs::write(
+            sibling.join(".git"),
+            format!("gitdir: {}\n", text(&sibling_entry)),
+        )
+        .unwrap();
+        // An unrelated repository that a tampered worktree might point at.
+        let alien = top.join("alien");
+        fs::create_dir_all(alien.join(".git")).unwrap();
+
+        let [yes, no] = [true, false];
+        let mut wrong = Vec::new();
+        type Case<'a> = (
+            ProviderKind,
+            [&'a Path; 2],
+            Option<&'a Path>,
+            Option<&'a Path>,
+            Vec<(ProviderKind, &'a Path, bool)>,
+            bool,
+        );
+        let cases: &[Case<'_>] = &[
+            // Mission at repo root, worker in its worktree, no prior trust on any login.
+            (
+                Codex,
+                [&tree, &tree],
+                Some(&repo),
+                Some(&repo),
+                vec![],
+                true,
+            ),
+            (
+                Claude,
+                [&tree, &tree],
+                Some(&repo),
+                Some(&repo),
+                vec![],
+                true,
+            ),
+            (Antigravity, [&tree, &tree], Some(&repo), None, vec![], true),
+            // A Codex no on the mission's repository or the worktree still stops auto-approval.
+            (
+                Codex,
+                [&tree, &tree],
+                Some(&repo),
+                Some(&repo),
+                vec![(Codex, repo.as_path(), no)],
+                false,
+            ),
+            (
+                Codex,
+                [&tree, &tree],
+                Some(&repo),
+                Some(&repo),
+                vec![(Codex, tree.as_path(), no)],
+                false,
+            ),
+            // A regular moved session from `repo` into `tree` also honors a Codex no on `repo`.
+            (
+                Codex,
+                [&repo, &tree],
+                None,
+                Some(&repo),
+                vec![(Codex, repo.as_path(), no)],
+                false,
+            ),
+            // Mission in a subfolder below the repo root: do not escalate trust to the whole repo.
+            (
+                Codex,
+                [&tree_below, &tree_below],
+                Some(&below),
+                Some(&repo),
+                vec![],
+                false,
+            ),
+            (
+                Claude,
+                [&tree_below, &tree_below],
+                Some(&below),
+                Some(&repo),
+                vec![],
+                false,
+            ),
+            // If a login already trusts the wider repo, the subfolder mission can still use it.
+            (
+                Codex,
+                [&tree_below, &tree_below],
+                Some(&below),
+                Some(&repo),
+                vec![(Codex, repo.as_path(), yes)],
+                true,
+            ),
+            // Antigravity asks only about the subfolder checkout itself.
+            (
+                Antigravity,
+                [&tree_below, &tree_below],
+                Some(&below),
+                None,
+                vec![],
+                true,
+            ),
+            // Moving to a sibling worktree of the mission's repo keeps that repo authorized.
+            (
+                Codex,
+                [&tree, &sibling],
+                Some(&repo),
+                Some(&repo),
+                vec![],
+                true,
+            ),
+            // Moving to an unrelated folder still needs a login that trusts it.
+            (Codex, [&tree, &other], Some(&repo), None, vec![], false),
+            // A mission pointing at a different repo does not authorize `repo`.
+            (
+                Codex,
+                [&tree, &tree],
+                Some(&alien),
+                Some(&repo),
+                vec![],
+                false,
+            ),
+        ];
+        for (client, places, mission_folder, root, said, expected) in cases {
+            let found =
+                answers_for_with_mission(false, *client, *places, *mission_folder, *root, said);
+            if found.0 != *expected {
+                wrong.push((
+                    *client,
+                    *places,
+                    *mission_folder,
+                    *root,
+                    said.clone(),
+                    found,
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // A symlinked mission folder still authorizes the canonical repo root and catches
+        // an `untrusted` entry saved under the symlink spelling.
+        let link = top.join("repo-link");
+        vapor_os::update::symlink(&repo, &link).unwrap();
+        let allowed =
+            answers_for_with_mission(false, Codex, [&tree, &tree], Some(&link), Some(&repo), &[]);
+        assert!(
+            allowed.0,
+            "symlinked mission folder should answer: {allowed:?}"
+        );
+        let declined = answers_for_with_mission(
+            false,
+            Codex,
+            [&tree, &tree],
+            Some(&link),
+            Some(&repo),
+            &[(Codex, link.as_path(), no)],
+        );
+        assert!(
+            !declined.0,
+            "untrusted under symlink spelling must wait: {declined:?}"
+        );
+
+        // A home directory kept in git is never promoted into `roots` even for a mission.
+        let home_repo = top.join("fake-home");
+        let home_tree = top.join("fake-home-tree");
+        let home_entry = home_repo.join(".git/worktrees/home-tree");
+        for folder in [&home_repo, &home_tree, &home_entry] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(home_entry.join("commondir"), "../..\n").unwrap();
+        fs::write(home_entry.join("gitdir"), text(&home_tree.join(".git"))).unwrap();
+        fs::write(
+            home_tree.join(".git"),
+            format!("gitdir: {}\n", text(&home_entry)),
+        )
+        .unwrap();
+        let home_folders = session_folders_for(
+            &text(&home_tree),
+            &text(&home_tree),
+            Some(&text(&home_repo)),
+            Some(&home_repo),
+        );
+        assert!(
+            !home_folders
+                .roots
+                .iter()
+                .any(|root| Path::new(root) == home_repo),
+            "home repo must never be auto-trusted: {home_folders:?}"
+        );
+
         let _ = fs::remove_dir_all(&top);
     }
 
