@@ -490,6 +490,9 @@ async fn change(
         crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
             .await
             .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
+    if changes.approvals {
+        usage::items::refresh(state);
+    }
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
@@ -514,9 +517,6 @@ async fn change(
                 "Vapor saved the setting but couldn't let go of the models saved before. Try again.",
             ));
         }
-    }
-    if changes.approvals {
-        usage::items::refresh(state);
     }
     Ok(HomeReply::Done)
 }

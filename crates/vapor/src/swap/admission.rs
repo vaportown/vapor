@@ -95,6 +95,13 @@ impl LivePty {
         self.imports_lookup.is_some()
     }
 
+    /// What the person said on the login that the session leaves, when Claude Code asked
+    /// whether this project may import files from outside.
+    fn said_about_imports_from_leaves(&self) -> Option<bool> {
+        let login = provider_config_dir(self.leaves.as_ref()?, ProviderKind::Claude)?;
+        vapor_providers::folder_trust::imports(&login, Path::new(&self.cwd))
+    }
+
     /// What the person said on the login that the session leaves (or on another Claude login
     /// of this machine), when Claude Code asked whether this project may import files from
     /// outside.
@@ -115,11 +122,7 @@ impl LivePty {
                 }
             }
         }
-        let answer = self
-            .leaves
-            .as_ref()
-            .and_then(|leaves| provider_config_dir(leaves, ProviderKind::Claude))
-            .and_then(|login| vapor_providers::folder_trust::imports(&login, Path::new(&self.cwd)));
+        let answer = self.said_about_imports_from_leaves();
         self.imports_answer = Some(answer);
         answer
     }
@@ -280,14 +283,50 @@ pub(super) fn wait_for_replacement_admission(
         if rep.answer_unseen(now, &mut resumes, question.as_ref()) {
             continue;
         }
-        // A project that could import files on the last login (or another Claude login) can do
-        // so here, too. Wait if the background login lookup has not finished yet.
+        // A project that could import files on the last login (or another Claude login when
+        // approvals are on) can do so here, too. Cross-login answers require both session
+        // policy and live `approve_folder` settings; wait if the lookup has not finished yet.
         let imports_on_screen = vapor_vt::read_imports_question(&rep.screen);
-        let question = imports_on_screen
-            .and_then(|asked| rep.said_about_imports().map(|allow| asked.answered(allow)));
-        if rep.answer_unseen(now, &mut imports, question.as_ref())
-            || (imports_on_screen.is_some() && rep.imports_pending())
-        {
+        let mut cross_login_allowed = false;
+        let question = if let Some(asked) = imports_on_screen {
+            if let Some(allow) = rep.said_about_imports_from_leaves() {
+                Some(asked.answered(allow))
+            } else if policy.enabled
+                && (rep.imports_lookup.is_some() || rep.imports_answer.is_some())
+            {
+                match rep.allows(&mut pending_output, |s| s.approve_folder) {
+                    Allowed::Yes => {
+                        cross_login_allowed = true;
+                        rep.said_about_imports().map(|allow| asked.answered(allow))
+                    }
+                    Allowed::Unknown => continue,
+                    Allowed::No => {
+                        rep.imports_lookup = None;
+                        rep.imports_answer = Some(None);
+                        imports.key_withheld();
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let answering_imports = if cross_login_allowed {
+            match gate.if_current(policy, || {
+                rep.answer_unseen(now, &mut imports, question.as_ref())
+            }) {
+                Some(answering) => answering,
+                None => {
+                    imports.begin_again();
+                    true
+                }
+            }
+        } else {
+            rep.answer_unseen(now, &mut imports, question.as_ref())
+        };
+        if answering_imports || (cross_login_allowed && rep.imports_pending()) {
             continue;
         }
         if let Some(question) = StartQuestion::read(rep, &view) {

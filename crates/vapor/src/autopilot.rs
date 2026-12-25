@@ -502,7 +502,7 @@ impl TermModes {
 // ---------------------------------------------------------------------------
 
 /// How long after a client starts its folder question is still a launch question.
-const STARTUP_WINDOW: Duration = Duration::from_secs(300);
+pub(crate) const STARTUP_WINDOW: Duration = Duration::from_secs(300);
 /// Arrow keys sent in total before giving up.
 const MAX_MOVES: u32 = 4;
 
@@ -717,6 +717,12 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
         let mut answerer = Self::new(false, Vec::new(), now, Pace::default());
         answerer.answered = true;
         answerer
+    }
+
+    /// Whether this answerer is enabled for automatic replies.
+    #[must_use]
+    pub(crate) const fn enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Whether a question is on screen that this answerer is still going to answer. While

@@ -845,3 +845,58 @@ async fn turning_approve_permissions_on_settles_existing_login_files_question() 
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
     assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
 }
+
+// [usage.same-files]
+#[tokio::test(start_paused = true)]
+async fn review_or_unreadable_approvals_still_asks_before_sharing() {
+    for raw in [r#"{"mode":"review"}"#, "{not json"] {
+        let bed = Bed::auto(RULES).await;
+        let path = vapor_providers::judge::ApprovalSettings::path(bed.home.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, raw).unwrap();
+        bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+            .await;
+        look(&bed.state).await;
+        let asked = bed.asked();
+        assert!(
+            asked
+                .iter()
+                .any(|text| text.starts_with("Claude work has its own instructions.")),
+            "raw={raw}, asked={asked:?}"
+        );
+        assert_eq!(bed.uses("claude:work").await, "undecided", "raw={raw}");
+        assert_eq!(bed.read("work/CLAUDE.md"), "Work.", "raw={raw}");
+    }
+}
+
+// [usage.same-files]
+#[tokio::test(start_paused = true)]
+async fn auto_sharing_waits_for_live_watched_task_pid_and_reports_io_failure_safely() {
+    // Active watched task PID without an active lease must defer filesystem changes.
+    let bed = Bed::auto(RULES).await;
+    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    bed.task("claude:work", TaskState::Working);
+    look(&bed.state).await;
+    assert!(bed.asked().is_empty());
+    assert_eq!(bed.uses("claude:work").await, ".claude");
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
+    bed.ends("claude:work");
+    bed.settle().await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
+    assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
+
+    // If `sharing::share` fails on bad source settings, Vapor reports `login-files-failed:` and
+    // preserves the login's existing files untouched.
+    let bad = Bed::auto(&[("CLAUDE.md", "First."), ("settings.json", "{bad")]).await;
+    bad.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    look(&bad.state).await;
+    assert_eq!(bad.read("work/CLAUDE.md"), "Work.");
+    let asked = bad.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].starts_with("Claude work keeps its own instructions"),
+        "{asked:?}"
+    );
+}

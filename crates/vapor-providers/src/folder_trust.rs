@@ -103,14 +103,15 @@ pub fn trusted(
 }
 
 /// What the person said on the login in `folder` when Claude Code asked whether the project of
-/// `cwd` may import files from another folder. `None` if it never asked there.
+/// `cwd` may import files from another folder. `None` if it never asked there or if the record
+/// cannot be read cleanly.
 pub fn imports(folder: &Path, cwd: &Path) -> Option<bool> {
-    imports_in_file(&crate::claude_auth::settings_file(folder), cwd)
+    imports_in_file_checked(&crate::claude_auth::settings_file(folder), cwd).flatten()
 }
 
 /// What the person said on any of these Claude Code logins when asked whether the project of
-/// `cwd` may import files from another folder. Returns `None` if no login has a recorded answer
-/// or if two logins disagree.
+/// `cwd` may import files from another folder. Returns `None` if no login has a recorded answer,
+/// if two logins disagree, or if any login's settings file cannot be read cleanly (fail closed).
 pub fn imports_on_logins(
     logins: &[Option<PathBuf>],
     home: Option<&Path>,
@@ -119,10 +120,13 @@ pub fn imports_on_logins(
     let mut answer: Option<bool> = None;
     for login in logins {
         let file = match login.as_deref() {
-            Some(folder) => Some(crate::claude_auth::settings_file(folder)),
-            None => home.map(|home| home.join(".claude.json")),
+            Some(folder) => crate::claude_auth::settings_file(folder),
+            None => home?.join(".claude.json"),
         };
-        let Some(said) = file.and_then(|file| imports_in_file(&file, cwd)) else {
+        // Any unreadable, non-regular, oversized, corrupt, or internally conflicting record
+        // fails closed because it could hold an explicit refusal.
+        let said = imports_in_file_checked(&file, cwd)?;
+        let Some(said) = said else {
             continue;
         };
         match answer {
@@ -134,13 +138,49 @@ pub fn imports_on_logins(
     answer
 }
 
-fn imports_in_file(file: &Path, cwd: &Path) -> Option<bool> {
-    let mut projects = claude_projects(file);
-    let said = projects.remove(project(cwd)?.to_str()?)?;
-    let is_set = |answer: &str| said[answer].as_bool() == Some(true);
-    let allowed = is_set("hasClaudeMdExternalIncludesApproved");
-    let asked = is_set("hasClaudeMdExternalIncludesWarningShown");
-    (allowed || asked).then_some(allowed)
+/// Reads the external-imports answer for `cwd` from one Claude settings file.
+/// Returns `Some(Some(bool))` when answered, `Some(None)` when absent/unasked, and `None` on
+/// any read/parse/conflict error so callers can fail closed.
+fn imports_in_file_checked(file: &Path, cwd: &Path) -> Option<Option<bool>> {
+    #[derive(Default, serde::Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        projects: BTreeMap<String, serde_json::Value>,
+    }
+    let text = match text_of(file, RECORD) {
+        Ok(text) => text,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(None);
+        }
+        Err(_) => return None,
+    };
+    let settings: Settings = serde_json::from_str(&text).ok()?;
+    let Some(target) = project(cwd).and_then(|p| p.to_str().map(normalize_folder)) else {
+        return Some(None);
+    };
+    let mut found: Option<bool> = None;
+    for (root, said) in settings.projects {
+        if normalize_folder(&root) != target {
+            continue;
+        }
+        let is_set = |answer: &str| said[answer].as_bool() == Some(true);
+        let allowed = is_set("hasClaudeMdExternalIncludesApproved");
+        let asked = is_set("hasClaudeMdExternalIncludesWarningShown");
+        let Some(val) = (allowed || asked).then_some(allowed) else {
+            continue;
+        };
+        match found {
+            None => found = Some(val),
+            Some(prev) if prev == val => {}
+            Some(_) => return None,
+        }
+    }
+    Some(found)
 }
 
 /// Claude Code sets `projects[root].hasTrustDialogAccepted` in its settings file. It keeps no
@@ -551,5 +591,33 @@ mod tests {
         fs::write(a.join(".claude.json"), deny.to_string()).unwrap();
         fs::write(at.join(".claude.json"), "{}").unwrap();
         assert_eq!(imports_on_logins(&logins, Some(&at), &repo), Some(false));
+
+        // Corrupt JSON in any login fails closed even if another login approved.
+        fs::write(a.join(".claude.json"), allow.to_string()).unwrap();
+        fs::write(b.join(".claude.json"), "{corrupt").unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), None);
+
+        // A directory in place of `.claude.json` fails closed too.
+        fs::remove_file(b.join(".claude.json")).unwrap();
+        fs::create_dir(b.join(".claude.json")).unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), None);
+        fs::remove_dir(b.join(".claude.json")).unwrap();
+
+        // Trailing-slash keys are normalized so a refusal on `/repo/` conflicts with `/repo`.
+        let slashed_root = format!("{root}/");
+        let slashed_deny =
+            serde_json::json!({"projects": {slashed_root: {yes: false, shown: true}}});
+        fs::write(b.join(".claude.json"), slashed_deny.to_string()).unwrap();
+        assert_eq!(imports_on_logins(&logins, Some(&at), &repo), None);
+
+        // Conflicting normalized spellings inside a single settings file fail closed.
+        let both = serde_json::json!({
+            "projects": {
+                root: {yes: true, shown: true},
+                format!("{root}/"): {yes: false, shown: true},
+            }
+        });
+        fs::write(a.join(".claude.json"), both.to_string()).unwrap();
+        assert_eq!(imports(&a, &repo), None);
     }
 }

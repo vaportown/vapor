@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Which logins use the instructions and tools of the person's first one. Vapor sees to that by
-//! itself for a login that has nothing of its own, and asks about the others.
+//! itself for a login that has nothing of its own, and for undecided logins with their own files
+//! while automatic permission approval is on; otherwise it asks first.
 
 use super::items::name;
 use super::lock;
@@ -33,7 +34,8 @@ const CLIENTS: [ProviderKind; 2] = [ProviderKind::Claude, ProviderKind::Codex];
 struct Open {
     /// The folder whose files they could use.
     from: PathBuf,
-    /// Nothing changes for the person when these use them.
+    /// Logins Vapor brings into line without asking (nothing of their own, already linked,
+    /// or undecided while automatic permission approval is on).
     alike: Vec<AccountRecord>,
     /// These have something of their own, or a folder that the person made.
     ask: Vec<Asked>,
