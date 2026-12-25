@@ -1,6 +1,6 @@
 # Follow a mission
 
-You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`. In 0.8.4, start from the Vapor screen.
+You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`. In 0.8.4 and earlier, start from the Vapor screen.
 
 ```sh
 vapor mission list

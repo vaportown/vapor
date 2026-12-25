@@ -22,27 +22,27 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.4"
+version = "0.8.5"
 edition = "2024"
 license = "FSL-1.1-MIT"
 homepage = "https://vapor.town"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
-vapor = { version = "0.8.4", path = "crates/vapor" }
-vapor-proto = { version = "0.8.4", path = "crates/vapor-proto" }
-vapor-events = { version = "0.8.4", path = "crates/vapor-events" }
-vapor-notify = { version = "0.8.4", path = "crates/vapor-notify" }
-vapor-core = { version = "0.8.4", path = "crates/vapor-core" }
-vapor-vt = { version = "0.8.4", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.8.4", path = "crates/vapor-providers" }
-vapor-store = { version = "0.8.4", path = "crates/vapor-store" }
-vapor-search = { version = "0.8.4", path = "crates/vapor-search" }
-vapor-home = { version = "0.8.4", path = "crates/vapor-home" }
-vapor-os = { version = "0.8.4", path = "crates/vapor-os" }
-vapor-tls = { version = "0.8.4", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.8.4", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.8.4", path = "crates/vapor-update" }
+vapor = { version = "0.8.5", path = "crates/vapor" }
+vapor-proto = { version = "0.8.5", path = "crates/vapor-proto" }
+vapor-events = { version = "0.8.5", path = "crates/vapor-events" }
+vapor-notify = { version = "0.8.5", path = "crates/vapor-notify" }
+vapor-core = { version = "0.8.5", path = "crates/vapor-core" }
+vapor-vt = { version = "0.8.5", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.8.5", path = "crates/vapor-providers" }
+vapor-store = { version = "0.8.5", path = "crates/vapor-store" }
+vapor-search = { version = "0.8.5", path = "crates/vapor-search" }
+vapor-home = { version = "0.8.5", path = "crates/vapor-home" }
+vapor-os = { version = "0.8.5", path = "crates/vapor-os" }
+vapor-tls = { version = "0.8.5", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.8.5", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.8.5", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }

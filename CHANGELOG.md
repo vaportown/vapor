@@ -2,6 +2,15 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.5
+
+25 December 2026. Vapor 0.8.5 promotes the 0.8 series to the main release train and replaces 0.7.85 as the latest release.
+
+- **OpenCode curated models, OpenRouter search, and default ZDR.** Replaces the initial three OpenRouter choices with ten curated models across daily drivers and frontier options, defaulting to Kimi K3. Enables Zero Data Retention on OpenRouter by default (`--no-zdr` allows other hosts) and adds filtered OpenRouter search through `vapor opencode models [query]` and the prompt's **Search OpenRouter** row.
+- **OpenCode auto mode and stream recovery.** Runs curated OpenRouter models with automatic tool approval by default, requires manual review for non-curated OpenRouter models unless `--auto` is passed, and recovers interrupted OpenRouter streams.
+- **Start missions from a session.** Local Vapor sessions outside a mission can run `vapor mission create` directly. Vapor auto-approves folder trust for mission worktrees and backfills the worktree folder on reopen.
+- **Rex Remote Control guidance.** Keeps Rex Remote Control setup guidance visible on repeated opens.
+
 ## 0.8.4 (prerelease)
 
 24 December 2026. Vapor 0.7.85 stays the latest release.
