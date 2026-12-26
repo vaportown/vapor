@@ -3875,3 +3875,39 @@ fn the_arrows_continue_where_a_tap_or_wheel_left_a_long_request() {
         );
     }
 }
+
+// [queue.show-all] [screen.tap]
+#[test]
+fn switching_between_page_buttons_and_keys_never_skips_a_partial_page() {
+    for size in [(27, 14), (40, 20), (80, 24)] {
+        let steps: Vec<_> = (0..120).map(|i| format!("step-{i}")).collect();
+        let long = Need {
+            text: steps.join("\n"),
+            ..keys()
+        };
+        for (button, direction) in [("Next", Code::Down), ("Prev", Code::Up)] {
+            let mut screen = at_the_queue(size, feed([long.clone()]));
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            for (ms, label) in [
+                (3_500, if button == "Next" { "Top" } else { "End" }),
+                (4_000, button),
+                (4_500, button),
+            ] {
+                let (col, row) = place(screen.frame(), label).unwrap();
+                assert_eq!(answered(&mut screen, Input::Tap { col, row }, ms), NONE);
+            }
+            let mut shown =
+                (0..steps.len()).filter(|i| place(screen.frame(), &steps[*i]).is_some());
+            let next = if direction == Code::Down {
+                shown.next_back().unwrap() + 1
+            } else {
+                shown.next().unwrap() - 1
+            };
+            assert_eq!(answered(&mut screen, pressed(direction), 5_000), NONE);
+            assert!(
+                place(screen.frame(), &steps[next]).is_some(),
+                "{size:?} {direction:?} skipped {next}"
+            );
+        }
+    }
+}

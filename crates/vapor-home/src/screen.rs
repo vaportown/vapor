@@ -1846,20 +1846,28 @@ impl Screen {
         } else {
             self.focus
         };
-        if plain && free[0] && self.frame.pages.is_some() && self.frame.target().is_none() {
-            let mut rows = self
-                .frame
-                .rows
-                .iter()
-                .filter(|row| row.region == Region::Main && row.which == which && row.asks);
-            let edge = match key.code {
-                Code::Up | Code::PageUp => rows.next(),
-                Code::Down | Code::PageDown => rows.next_back(),
-                _ => None,
+        if plain
+            && free[0]
+            && self.frame.pages.is_some()
+            && self.frame.target().is_none()
+            && matches!(
+                key.code,
+                Code::Up | Code::Down | Code::PageUp | Code::PageDown
+            )
+        {
+            let down = matches!(key.code, Code::Down | Code::PageDown);
+            let cx = self.cx(which);
+            // A pinned title or note can stand between the edge and the request.
+            let mut rows = self.targets.visible(which);
+            let part = &mut self.parts[which as usize];
+            let resume = |(name, nth)| part.resume_page(name, nth, down, &cx);
+            let resumed = if down {
+                rows.rev().any(resume)
+            } else {
+                rows.any(resume)
             };
-            if let Some(row) = edge {
-                let cx = self.cx(which);
-                self.parts[which as usize].resume_page(&row.key, &cx);
+            if resumed {
+                return;
             }
         }
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {

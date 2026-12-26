@@ -1877,12 +1877,18 @@ impl Part for Queue {
         self.open || self.page.is_some() || self.finished().is_some()
     }
 
-    fn resume_page(&mut self, key: &str, cx: &Cx) {
-        if self.page.is_some()
-            && let Some((_, first)) = page_key(key)
-        {
-            self.page = Some((first, under(cx).width));
-        }
+    fn resume_page(&mut self, key: &str, nth: usize, down: bool, cx: &Cx) -> bool {
+        let (Some(page), Some((_, first))) = (&mut self.page, page_key(key)) else {
+            return false;
+        };
+        let edge = first + nth;
+        let next = if down {
+            edge + 1
+        } else {
+            edge.saturating_sub(1)
+        };
+        *page = (next, under(cx).width);
+        true
     }
 
     fn was_in_view(&mut self, key: &str, nth: usize) {

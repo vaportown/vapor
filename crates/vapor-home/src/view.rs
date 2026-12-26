@@ -732,9 +732,11 @@ pub trait Part {
         false
     }
 
-    /// A wheel or tap moved the highlight out of view. Before the next arrow key,
-    /// resume reading at the page on the visible edge in that direction.
-    fn resume_page(&mut self, _key: &str, _cx: &Cx) {}
+    /// A wheel or tap moved the highlight out of view. Return true if the arrow
+    /// resumed reading on the line immediately beyond the visible edge.
+    fn resume_page(&mut self, _key: &str, _nth: usize, _down: bool, _cx: &Cx) -> bool {
+        false
+    }
 
     /// A row with [`Line::asks`] has been in view for a moment: the nth of the rows with this
     /// key, counted from 0. The loop says so before the next key or tap, and more than once.
