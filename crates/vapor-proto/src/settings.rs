@@ -185,7 +185,9 @@ impl Quality {
 
     pub const fn says(self) -> &'static str {
         match self {
-            Self::Best => "New sessions start with each client's strongest model at its top level.",
+            Self::Best => {
+                "Codex uses persistent when available. Other models use their highest effort."
+            }
             Self::Balanced => "New sessions start with each client's strongest model at medium.",
         }
     }
@@ -207,8 +209,7 @@ pub struct QualityRow {
     /// Why the person can't change it here, as in [`Row::fixed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<String>,
-    /// What the clients that are set up start with, such as `Opus and Astra max, Neon xhigh`.
-    /// At most [`Self::WIDEST`] cells, and empty while no client is set up.
+    /// What each client starts with. Empty while no client is set up.
     #[serde(default)]
     pub best: String,
     #[serde(default)]
@@ -223,9 +224,6 @@ pub struct QualityRow {
 }
 
 impl QualityRow {
-    /// The longest text that a narrow screen shows whole.
-    pub const WIDEST: usize = 37;
-
     pub fn means(&self, quality: Quality) -> &str {
         match quality {
             Quality::Best => &self.best,

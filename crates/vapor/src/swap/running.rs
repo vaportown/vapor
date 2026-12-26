@@ -192,15 +192,15 @@ fn without_level(kind: ProviderKind, model: &str) -> (&str, Option<Effort>) {
     parts.unwrap_or((model, None))
 }
 
-/// The person picks a level in a client. Codex has its two switches among its levels, so
-/// there a plain one turns Ultra off.
+/// Codex keeps Ultra, persistent, and the numeric levels in the same setting.
+/// Picking any one replaces the others.
 fn pick(wish: &mut Started, kind: ProviderKind, level: Effort) {
     match level {
         Effort::Ultra => {
             wish.effort.get_or_insert(Effort::Max);
             (wish.ultra, wish.persistent) = (Some(true), false);
         }
-        Effort::Persistent => wish.persistent = true,
+        Effort::Persistent => (wish.ultra, wish.persistent) = (Some(false), true),
         step => {
             (wish.effort, wish.persistent) = (Some(step), false);
             if kind == ProviderKind::Codex {
@@ -434,6 +434,7 @@ impl Kept {
             wish.ultra = self.ultracode;
             // Claude Code thinks this hard when the switch is all that it was told.
             if self.ultracode == Some(true) {
+                wish.persistent = false;
                 wish.effort.get_or_insert(Effort::Xhigh);
             }
         }
@@ -770,6 +771,28 @@ mod tests {
             effort: Some(effort.into()),
             ..Kept::default()
         }
+    }
+
+    #[test]
+    fn codex_modes_replace_each_other_even_after_a_restart() {
+        let start = |effort| Started::new(Family::Astra, Some(effort));
+        let chosen = |before, word| {
+            kept("gpt-6.3-astra", word).wish_since(ProviderKind::Codex, &start(before))
+        };
+        let open = chosen(Effort::Ultra, "persistent");
+        assert_eq!(open.word(), Some(Effort::Persistent));
+        assert_eq!(open.ultra, Some(false));
+        let split = chosen(Effort::Persistent, "ultra");
+        assert_eq!(split.word(), Some(Effort::Ultra));
+        assert!(!split.persistent);
+        // Turning on the equivalent switch in Claude Code counts too.
+        let previous = kept("claude-opus-5-6", "max");
+        let mut changed = previous.clone();
+        changed.ultracode = Some(true);
+        let (back, _) = changed
+            .changed(&previous, ProviderKind::Claude, open)
+            .unwrap();
+        assert_eq!(back.word(), Some(Effort::Ultra));
     }
 
     #[test]

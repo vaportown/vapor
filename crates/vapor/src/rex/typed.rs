@@ -124,6 +124,40 @@ fn opens_a_screen(client: Client, args: &[String]) -> bool {
     true
 }
 
+/// A bare Codex start, optionally with a prompt. Let Codex interpret its own
+/// options, profiles, subcommands, and conversation references.
+pub(crate) fn fresh_codex(args: &[String]) -> bool {
+    match args {
+        [] => true,
+        [text] => {
+            !text.starts_with('-')
+                && !matches!(text.as_str(), "resume" | "fork")
+                && opens_a_screen(Client::Codex, args)
+        }
+        _ => false,
+    }
+}
+
+// [sessions.by-hand]
+#[test]
+fn codex_options_and_restores_keep_their_own_defaults() {
+    let fresh =
+        |args: &[&str]| fresh_codex(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(fresh(&[]));
+    assert!(fresh(&["Review this project"]));
+    for args in [
+        &["resume"][..],
+        &["fork"],
+        &["exec"],
+        &["--model=sol"],
+        &["-p", "work"],
+        &["-c", "model_reasoning_effort=low"],
+        &["resume", "--last"],
+    ] {
+        assert!(!fresh(args), "{args:?}");
+    }
+}
+
 /// Whether the client only prints its help or its version. It needs no session for that.
 pub(crate) fn asks_the_client(args: &[String]) -> bool {
     let words = ["-h", "--help", "-v", "-V", "--version"];

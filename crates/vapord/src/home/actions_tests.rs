@@ -1086,6 +1086,46 @@ async fn an_older_session_uses_current_settings_unless_the_person_turned_approva
 
 // [sessions.reopen]
 #[tokio::test]
+async fn a_persistent_draft_keeps_its_mode_even_after_a_change_of_default() {
+    let fake = FakeRex::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let state = fake.give(DaemonState::new(Default::default(), Some(path), None));
+    let state = with_logins(state).await;
+    let new = |ultra| NewSession {
+        family: Family::Astra,
+        effort: None,
+        ultra,
+        ..session("one", "Check the build")
+    };
+    let mut task = record(&state, "one".into(), new(false)).unwrap();
+    let requested = Started::of(&task).unwrap();
+    assert_eq!(requested.word(), Some(Effort::Persistent));
+    let other = record(&state, "two".into(), new(true)).unwrap();
+    let explicit = Started::of(&other).unwrap();
+    assert_eq!(explicit.word(), Some(Effort::Ultra));
+    assert!(!explicit.persistent);
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task);
+    let changed = Choice {
+        openrouter_model: None,
+        target: Target::Model(Family::Astra),
+        effort: Some(Effort::Low),
+        ultra: false,
+        folder: None,
+        login: None,
+    };
+    models::set_default(&state, changed).await.unwrap();
+    assert_eq!(models::usual(&state, Family::Astra), Some(Effort::Low));
+    let HomeReply::Draft { choice, .. } = open(&state, "one".into(), None).await.unwrap() else {
+        panic!("expected the original draft")
+    };
+    assert_eq!(choice.effort, Some(Effort::Persistent));
+    assert!(!choice.ultra);
+}
+
+// [sessions.reopen]
+#[tokio::test]
 async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;

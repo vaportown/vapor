@@ -71,6 +71,10 @@ fn openrouter_search_filters_the_catalog_and_keeps_the_draft_until_enter() {
         t.press("tab");
         t.tap("Search OpenRouter");
         assert!(t.drawn(width).contains("Loading OpenRouter"));
+        assert!(t.drawn(width).contains("effort:high"), "{}", t.drawn(width));
+        if width >= 54 {
+            assert!(t.drawn(width).contains("persistent"), "{}", t.drawn(width));
+        }
         t.paste("code");
         t.press("r enter");
         assert_eq!(t.text(), TEXT);

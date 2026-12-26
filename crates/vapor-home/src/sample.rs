@@ -412,7 +412,7 @@ fn settings() -> Settings {
         quality: Some(QualityRow {
             value: Quality::Best,
             fixed: None,
-            best: "Opus and Astra max, Neon xhigh".into(),
+            best: "Opus max, Astra persistent, Neon xhigh".into(),
             balanced: "Opus, Astra, and Neon at medium".into(),
             saved: None,
             note: None,

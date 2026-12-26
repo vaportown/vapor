@@ -302,6 +302,38 @@ fn uncertain_sign_in() -> No {
     )
 }
 
+impl NewPane {
+    // Share request construction between unconditional opens and mission
+    // workers, whose permission to send is checked at the last moment.
+    async fn request(
+        &self,
+        state: &DaemonState,
+        group: &str,
+        before: &Layout,
+        waiting: Option<&[u32]>,
+    ) -> Value {
+        let instead = self.instead.as_ref().and_then(|old| before.pane(old));
+        // Keep the name the person gave the old pane.
+        let title = instead
+            .and_then(|old| old.named.as_deref())
+            .unwrap_or(&self.title);
+        let mut ask = json!({
+            "group": group, "kind": self.group.name(), "key": self.key,
+            "title": label(title), "folder": self.folder,
+            "command": self.command, "closes": self.closes,
+        });
+        if let Some(old) = instead {
+            ask["instead"] = json!({"group": old.group, "block": old.block});
+        }
+        if self.group == OurGroup::Screen {
+            let pids = crate::home::screen_pids(state, waiting.unwrap_or_default(), SOON).await;
+            ask["screens"] = pids.into();
+            ask["recheck"] = waiting.is_some().into();
+        }
+        ask
+    }
+}
+
 /// Like [`open`], but `wanted` gets the function that sends the request, and calls it only when
 /// the pane is still wanted at that moment.
 pub(crate) async fn open_if(
@@ -313,22 +345,13 @@ pub(crate) async fn open_if(
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
     let before = layout(state).unwrap_or_default();
-    let instead = pane.instead.as_ref().and_then(|old| before.pane(old));
-    // The new pane keeps the name that a person gave the old one.
-    let title = instead.and_then(|old| old.named.clone());
-    let title = title.unwrap_or(pane.title);
-    let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
+    let mut waiting: Option<Vec<u32>> = None;
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
-        let mut ask = json!({
-            "group": group, "kind": pane.group.name(), "key": pane.key,
-            "title": label(&title), "folder": pane.folder,
-            "command": pane.command, "closes": pane.closes,
-        });
-        if let Some(old) = &instead {
-            ask["instead"] = old.clone();
-        }
+        let mut ask = pane
+            .request(state, &group, &before, waiting.as_deref())
+            .await;
         let mut sent = None;
         wanted(&mut || sent = Some(link.send(OPEN, "open", ask.take())));
         let done = match sent {
@@ -339,6 +362,16 @@ pub(crate) async fn open_if(
         };
         match done {
             Ok(done) => {
+                // A screen that survived an upgrade may be reconnecting.
+                // Check the pane again with fresh feeds and the same opening key.
+                if pane.group == OurGroup::Screen
+                    && waiting.is_none()
+                    && let Some(pids) = done["waiting"].as_array()
+                {
+                    let pids = pids.iter().map(|pid| u32::try_from(pid.as_u64()?).ok());
+                    waiting = Some(pids.collect::<Option<_>>().ok_or_else(silent)?);
+                    continue;
+                }
                 let text = |key: &str| done[key].as_str().map(str::to_owned);
                 let opened = text("group").zip(text("block"));
                 return Ok(

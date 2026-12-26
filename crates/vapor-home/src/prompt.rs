@@ -2214,8 +2214,39 @@ mod tests {
 
     // [prompt.models]
     #[test]
+    fn astra_offers_persistent_by_key_and_tap() {
+        for cols in [40, 60, 80] {
+            let mut t = drawing();
+            t.cx.width = cols;
+            let shown = t.drawn(cols);
+            assert!(
+                shown.lines().any(|line| line.contains("persistent")
+                    && !line.contains("Astra")
+                    && !line.contains("astra")),
+                "{shown}"
+            );
+            t.tap("max");
+            t.tap("persistent");
+            assert_eq!(
+                names::words(&t.prompt.pick.choice(&t.home)),
+                "Astra persistent"
+            );
+            t.press("shift+tab");
+            assert_eq!(
+                names::words(&t.prompt.pick.choice(&t.home)),
+                "Astra max Ultra"
+            );
+            t.press("shift+tab");
+            assert_eq!(names::words(&t.prompt.pick.choice(&t.home)), "Astra low");
+            t.press("esc");
+            assert_eq!(names::words(&t.prompt.pick.choice(&t.home)), "Opus max");
+        }
+    }
+
+    // [prompt.models]
+    #[test]
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
-        let want = " ♨︎ Codex · Astra 6.3 · max                                     coa 18% ~25h
+        let want = " ♨︎ Codex · Astra 6.3 · persistent                              coa 18% ~25h
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
  Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
@@ -2225,16 +2256,16 @@ mod tests {
               Mistral 5 Flash $   Search OpenRouter $   Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
- low  medium  high  xhigh  max                                   U  Ultra off
+ low  medium  high  xhigh  max  persistent                       U  Ultra off
  Recent       1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra max · Codex A                           Esc undo · Enter start
+ gpt-6.3-astra persistent · Codex A                    Esc undo · Enter start
 ";
         assert_eq!(drawing().drawn(80), want);
     }
 
     #[test]
     fn the_models_look_like_the_drawing_on_a_split_pane() {
-        let want = " ♨︎ Codex · Astra 6.3 · max           coa 18% ~25h
+        let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
  Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
@@ -2245,16 +2276,17 @@ mod tests {
          Search OpenRouter $   Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
- low  med  high  xhigh  max            U  Ultra off
+ low  med  high  xhigh  max
+ persistent  Ultra off
  Recent  1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra max · Codex A                ↵ start
+ gpt-6.3-astra persistent · Codex A         ↵ start
 ";
         assert_eq!(drawing().drawn(54), want);
     }
 
     #[test]
     fn the_models_leave_room_for_a_thumb_on_a_phone() {
-        let want = " ♨︎ Astra · max       coa 18% ~25h
+        let want = " ♨︎ Astra · persistent     coa 18%
  Fix the flaky upload test
  Models      ↵ start · ⌃S default
  Claude  Opus    Sonnet   Fable
@@ -2280,7 +2312,7 @@ mod tests {
  Effort                  ⇧⇥ cycle
  low  med  high  xhigh  max
 
- Ultra off
+ persistent  Ultra off
 
  Recent  1 Sol xhigh  2 Fable max
 
@@ -2476,7 +2508,14 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@astra space @ultra space @p enter", "Astra persistent"),
             ("tab left enter", "Fable max"),
             ("tab right enter", "Sonnet max"),
-            ("tab down enter", "Astra max"),
+            ("tab down enter", "Astra persistent"),
+            ("tab down shift+tab enter", "Astra max Ultra"),
+            ("@ultra space @astra enter", "Astra max Ultra"),
+            (
+                "@astra space @max space shift+tab enter",
+                "Astra persistent",
+            ),
+            ("@astra space @max enter", "Astra max"),
             ("tab down right enter", "Sol max"),
             ("tab right right right enter", "Fable max"),
             ("tab right right right left enter", "Fable xhigh"),
@@ -2484,7 +2523,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("tab u enter", "Opus max Ultra"),
             ("@s enter", "Sol max"),
             ("@n enter", "Neon xhigh"),
-            ("@a enter", "Astra max"),
+            ("@a enter", "Astra persistent"),
             ("@c enter", "Carbon high"),
             ("@d enter", "DeepSeek"),
             ("@f enter", "Fable max"),
@@ -2496,13 +2535,13 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("tab 2 enter", "Fable max"),
             ("tab 3 enter", "Terra low"),
             ("tab tab enter", "Opus max"),
-            ("tab down tab enter", "Astra max"),
+            ("tab down tab enter", "Astra persistent"),
             ("tab down esc enter", "Opus max"),
             ("tab up enter", "Mission"),
             ("@m enter", "Mission"),
             ("@m down enter", "Mistral"),
             ("@sol space @high space enter", "Sol high"),
-            ("@codex enter", "Astra max"),
+            ("@codex enter", "Astra persistent"),
         ] {
             let mut t = Try::new();
             t.press(words);
@@ -2558,7 +2597,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             (2, "Opus max Ultra, Sol xhigh"),
             (
                 3,
-                "Opus low, Fable max, Sonnet max, Astra max, Sol max, Terra max, Carbon high, \
+                "Opus low, Fable max, Sonnet max, Astra persistent, Sol max, Terra max, Carbon high, \
                  Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission, Terra low",
             ),
             (4, "Opus medium, Opus high, Mistral"),
@@ -3477,7 +3516,7 @@ Claude A   1 session                    resets Mon 7pm   71%
 
     #[test]
     fn letters_close_the_list_and_esc_undoes_it() {
-        const ASTRA: &str = "Codex · Astra 6.3 · max ";
+        const ASTRA: &str = "Codex · Astra 6.3 · persistent ";
         let mut t = Try::new();
         t.press("tab down x");
         assert!(matches!(t.prompt.under, Under::Nothing));
@@ -3794,7 +3833,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         for (words, starts) in [
             ("/model space sol enter", "Codex · Sol · max "),
             ("/ down up space fable space", "Claude · Fable · max "),
-            ("/model space codex tab", "Codex · Astra 6.3 · max "),
+            ("/model space codex tab", "Codex · Astra 6.3 · persistent "),
             ("/effort space h enter", "Claude · Opus 5.6 · high "),
             ("/effort space ultrac tab", "Claude · Opus 5.6 · max  Ultra"),
             ("/mis enter", "Mission"),

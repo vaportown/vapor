@@ -162,11 +162,12 @@ impl Search {
     }
 
     pub(crate) fn lines(&self, cx: &Cx) -> Vec<Line> {
-        let mut lines = self.field.lines(
-            "search",
-            "Find a model by name or ID",
-            &Cx { rows: 1, ..*cx },
-        );
+        let hint = if cx.width >= 46 {
+            "Find a model · try effort:high or persistent"
+        } else {
+            "Find a model or try effort:high"
+        };
+        let mut lines = self.field.lines("search", hint, &Cx { rows: 1, ..*cx });
         let width = usize::from(cx.width);
         if !self.ready {
             lines.push(Line::new(

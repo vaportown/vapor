@@ -988,6 +988,58 @@ fn listed(catalog: &Catalog, filter: &SearchFilter) -> Result<String, &'static s
 }
 
 #[test]
+fn model_search_lists_only_openrouter_capabilities_that_it_understands() {
+    let mut data = models();
+    data["data"][0]["reasoning"] = json!({
+        "supported_efforts": ["high", "low", "low", "ultra", "persistent", "\u{1b}unsafe"],
+        "persistent": true
+    });
+    let catalog = Catalog::parse(&data).unwrap();
+    let filter = SearchFilter {
+        query: Some("effort:high persistent".into()),
+        unrestricted: true,
+        zdr_only: false,
+        ..Default::default()
+    };
+    let text = listed(&catalog, &filter).unwrap();
+    assert!(
+        text.contains("OpenRouter effort low/high · OpenRouter persistent"),
+        "{text}"
+    );
+    assert!(!text.contains("unsafe") && !text.contains("ultra"));
+    let empty = SearchFilter {
+        query: Some("effort:ultra".into()),
+        ..filter
+    };
+    let none = listed(&catalog, &empty).unwrap();
+    assert!(
+        none.contains("0 matches") && none.contains("bound the cost"),
+        "{none}"
+    );
+    assert!(!none.contains("--model ID"));
+
+    // [prompt.models] The prompt uses the same terms and keeps the retention filter.
+    use vapor_home::openrouter::Catalog as _;
+    let screen = |catalog| crate::command::opencode::account::Models {
+        catalog,
+        signals: SearchSignals::default(),
+    };
+    let query = "effort:high persistent";
+    assert!(
+        screen(catalog.clone())
+            .search(query, true)
+            .models
+            .is_empty()
+    );
+    let zdr = ZdrDirectory::parse(&zdr_listing()).unwrap();
+    let ready = screen(catalog.apply_zdr(&zdr, true));
+    let matches = ready.search(query, true);
+    assert_eq!(matches.models.len(), 1);
+    assert_eq!(matches.models[0].id.as_str(), MODEL);
+    assert!(ready.search("effort:max", true).models.is_empty());
+}
+
+#[test]
 fn an_unreviewed_release_can_be_searched_and_listed() {
     let mut data = models();
     data["data"][0]["canonical_slug"] = json!("mistralai/unreviewed");
@@ -1521,4 +1573,21 @@ fn non_curated_openrouter_models_require_manual_review_unless_auto_is_explicit()
     );
     let explicit = super::super::effective_cloud_policy(default, &uncurated, true);
     assert!(explicit.automation.auto_approve);
+}
+
+// [prompt.models] A suggestion names one release and does not turn on automatic approval.
+#[test]
+fn glimmer_suggestion_is_pinned_and_keeps_interactive_review() {
+    let mut offer = catalog().get(MODEL).unwrap().clone();
+    offer.id = "meta/muse-glimmer-1.5".into();
+    offer.canonical = "meta/muse-glimmer-1.5-20261218".into();
+    assert_eq!(offer.reviewed().unwrap().name, "Muse Glimmer 1.5");
+    let default = SessionPolicy::default();
+    assert!(
+        !super::super::effective_cloud_policy(default, &offer, false)
+            .automation
+            .auto_approve
+    );
+    offer.canonical.push_str("-different");
+    assert!(offer.reviewed().is_none());
 }
