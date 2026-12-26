@@ -46,7 +46,7 @@ If the review shows an example, no visible row would change. Applying can affect
 vapor desktop
 ```
 
-- **macOS.** [Build and install Vapor.app](mac-app.md) and use the matching CLI. Choose **Open window** in the menu bar view or **Menu bar** in the full window. Command+Return moves the running screen between them. The **Layout** button opens the same review as Ctrl+O.
+- **macOS.** [Build and install Vapor.app](mac-app.md) and use the matching CLI. Click **More options** (⋯) and choose **Open window** in the menu bar view or **Menu bar** in the full window. Command+Return moves the running screen between them. The **Layout** button opens the same review as Ctrl+O.
 - **Linux.** Run the command in a graphical session with GTK 4, VTE for GTK 4, and PyGObject available to `/usr/bin/python3`. On Ubuntu 24.04, the packages are `python3-gi` and `gir1.2-vte-3.91`. Click **Session rows** to preview or the search icon to find a session. Ctrl+Shift+C copies a selection and Ctrl+Shift+V pastes.
 - **SSH.** Use `vapor --here` to keep the screen in the current terminal. Opening a session requires Rex on the machine running Vapor.
 
