@@ -126,9 +126,10 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return Vec::new();
     };
-    if choice.login.is_some()
-        && let Some(login) = login(choice, home)
-    {
+    if choice.login.is_some() {
+        let Some(login) = login(choice, home) else {
+            return vec![Token::new(Tone::Low, "unavailable")];
+        };
         // Another login with room doesn't help, because the person chose this one.
         let why = match login.state {
             LoginState::SignedOut => Some((Tone::Low, "signed out")),
@@ -194,11 +195,21 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
     ends.collect()
 }
 
+fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
+    if let Some(choice) = pick.shown(home) {
+        return who(&choice, home, cx, Tone::Caution);
+    }
+    picker::away(pick.choice(home).target, home, cx)
+        .map(|why| Token::new(Tone::Low, why))
+        .into_iter()
+        .collect()
+}
+
 /// The heading of the prompt.
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
     Head::of(Which::Prompt)
         .left(what(pick, home, cx))
-        .right(who(&pick.choice(home), home, cx, Tone::Caution))
+        .right(who_starts(pick, home, cx))
         .tap(Hit::Models.tap())
 }
 
@@ -206,7 +217,7 @@ pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
 pub(crate) fn head_of_voice(words: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx) -> Head {
     Head::of(Which::Prompt)
         .left(words)
-        .right(who(&pick.choice(home), home, cx, Tone::Caution))
+        .right(who_starts(pick, home, cx))
         .tap(Hit::Speak.tap())
 }
 
@@ -432,7 +443,8 @@ pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot 
             words.or(20, format!("{short}{level}")).or(40, "")
         }
     };
-    let name = login(&choice, home).map(|login| Token::new(Tone::Dim, &*login.name).or(10, ""));
+    let login = pick.shown(home).and_then(|c| login(&c, home));
+    let name = login.map(|login| Token::new(Tone::Dim, &*login.name).or(10, ""));
     Foot {
         left: [words].into_iter().chain(name).collect(),
         right: keys,
@@ -459,7 +471,9 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     let less = less.map(|why| in_short(&why, pick, home, cx));
     let left = match refusal(pick, home, cx).or(less) {
         Some(why) => vec![why],
-        None => written_out(&pick.choice(home), home),
+        None => pick
+            .shown(home)
+            .map_or_else(Vec::new, |c| written_out(&c, home)),
     };
     Foot {
         left,
