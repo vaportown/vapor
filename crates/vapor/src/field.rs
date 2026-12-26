@@ -14,9 +14,9 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let (action, json) = parse(args)?;
-    let page = match &action {
-        Action::Read(q) => q.page,
-        _ => 0,
+    let (page, suggest) = match &action {
+        Action::Read(q) => (q.page, q.suggest),
+        _ => (0, false),
     };
     let folder = std::env::current_dir()
         .ok()
@@ -37,7 +37,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     } else {
         println!(
             "{}",
-            shared::terminal_safe(&render(&board, page, "vapor field"))
+            shared::terminal_safe(&render(&board, page, suggest, "vapor field"))
         );
     }
     Ok(0)
