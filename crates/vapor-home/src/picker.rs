@@ -92,6 +92,9 @@ pub(crate) fn room(target: Target, home: &Home) -> Room {
 #[serde(default)]
 pub(crate) struct Pick {
     target: Option<Target>,
+    /// What the empty prompt offered when the person began writing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft: Option<Draft>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) openrouter_model: Option<OpenRouterModel>,
     /// The level they asked for. It stays while they look at a model that lacks it.
@@ -101,6 +104,28 @@ pub(crate) struct Pick {
     pub(crate) folder: Option<String>,
     /// The ID of the login that this start has to use.
     pub(crate) login: Option<String>,
+}
+
+/// Keep the models, never the state of their logins. A substitute must pass
+/// the daemon's checks again at Enter, even if the default has changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Draft {
+    default: Target,
+    instead: Option<(Target, Option<Effort>, bool)>,
+}
+
+impl Draft {
+    fn offered(home: &Home) -> Self {
+        let instead = home
+            .choices
+            .instead
+            .as_ref()
+            .map(|Instead { choice, .. }| (choice.target, choice.effort, choice.ultra));
+        Self {
+            default: home.choices.default.target,
+            instead,
+        }
+    }
 }
 
 /// A command naming only a client uses the same model as its name in the
@@ -149,6 +174,7 @@ impl Pick {
     pub(crate) fn of(choice: &Choice) -> Self {
         Self {
             target: Some(choice.target),
+            draft: None,
             openrouter_model: choice.openrouter_model.clone(),
             effort: choice.effort,
             ultra: Some(choice.ultra),
@@ -157,10 +183,24 @@ impl Pick {
         }
     }
 
+    pub(crate) fn drafting(&mut self, home: &Home, writing: bool) {
+        if !writing {
+            self.draft = None;
+        } else if self.target.is_none() && self.draft.is_none() && !home.models.is_empty() {
+            self.draft = Some(Draft::offered(home));
+        }
+    }
+
+    fn target(&self, home: &Home) -> Target {
+        self.target
+            .or(self.draft.map(|d| d.default))
+            .unwrap_or(home.choices.default.target)
+    }
+
     /// The login that the person chose, while Vapor has it and it runs the chosen model.
     pub(crate) fn named<'a>(&self, home: &'a Home) -> Option<&'a Login> {
         let id = self.login.as_ref()?;
-        let Target::Model(family) = self.target.unwrap_or(home.choices.default.target) else {
+        let Target::Model(family) = self.target(home) else {
             return None;
         };
         let logins = &mut home.usage.logins.iter();
@@ -190,46 +230,68 @@ impl Pick {
         instead.unwrap_or_else(|| self.wanted(home))
     }
 
+    /// Show which login would take an automatic switch without asking the
+    /// daemon to start on it by name. Never fill in for a missing named login.
+    pub(crate) fn shown(&self, home: &Home) -> Choice {
+        match self.instead(home) {
+            Some((choice, offer)) => Choice {
+                login: offer.and_then(|i| i.choice.login.clone()),
+                ..choice
+            },
+            None => Choice {
+                login: self.login.clone(),
+                ..self.wanted(home)
+            },
+        }
+    }
+
     /// What stands in for the default while that has no room, and why. Whoever names a model or
     /// a login gets that one or none.
-    pub(crate) fn instead<'a>(&self, home: &'a Home) -> Option<(Choice, &'a str)> {
-        let Instead { choice, why } = home.choices.instead.as_ref()?;
-        let wanted = self.wanted(home);
-        let (Target::Model(wish), Target::Model(family)) = (wanted.target, choice.target) else {
-            return None;
-        };
-        if self.target.is_some() || wanted.login.is_some() {
+    pub(crate) fn instead<'a>(&self, home: &'a Home) -> Option<(Choice, Option<&'a Instead>)> {
+        if self.target.is_some() || self.login.is_some() {
             return None;
         }
-        let (effort, ultra) = if self.effort.is_none() && self.ultra.is_none() {
-            (choice.effort, choice.ultra)
-        } else {
-            // The daemon spoke of the default's own level, and it checks another one like this.
-            let wish = Started {
-                ultra: Some(wanted.ultra),
-                ..Started::new(wish, wanted.effort)
-            };
-            let offered = |other| {
-                let model = find(home, family).filter(|_| other == family);
-                model.map(|model| model.efforts.clone())
-            };
-            let quality = Quality::Best;
-            let runs = strength::counterpart(&wish, family.client(), quality, offered)?.runs;
-            (runs.choice_effort(), runs.ultra == Some(true))
+        let (target, effort, ultra) = self.draft.unwrap_or_else(|| Draft::offered(home)).instead?;
+        let wanted = self.wanted(home);
+        let (Target::Model(wish), Target::Model(family)) = (wanted.target, target) else {
+            return None;
         };
+        let offered =
+            home.choices.instead.as_ref().filter(|i| {
+                home.choices.default.target == wanted.target && i.choice.target == target
+            });
+        // A missing row cannot supply levels. Keep the model so Enter explains
+        // why it can't start instead of falling through to another client.
+        let (effort, ultra) =
+            if (self.effort.is_none() && self.ultra.is_none()) || find(home, family).is_none() {
+                (effort, ultra)
+            } else {
+                // The daemon spoke of the default's own level, and it checks another one like this.
+                let wish = Started {
+                    ultra: Some(wanted.ultra),
+                    ..Started::new(wish, wanted.effort)
+                };
+                let offered = |other| {
+                    let model = find(home, family).filter(|_| other == family);
+                    model.map(|model| model.efforts.clone())
+                };
+                let quality = Quality::Best;
+                let runs = strength::counterpart(&wish, family.client(), quality, offered)?.runs;
+                (runs.choice_effort(), runs.ultra == Some(true))
+            };
         let choice = Choice {
-            target: choice.target,
+            target,
             effort,
             ultra,
             ..wanted
         };
-        Some((choice, why))
+        Some((choice, offered))
     }
 
     /// What the person asks for, whether or not it has room.
     pub(crate) fn wanted(&self, home: &Home) -> Choice {
         let default = &home.choices.default;
-        let target = self.target.unwrap_or(default.target);
+        let target = self.target(home);
         let (effort, ultra) = match target {
             Target::Mission => (None, false),
             Target::Model(family) => {
@@ -265,6 +327,7 @@ impl Pick {
     pub(crate) fn with(&self, target: Target) -> Self {
         Self {
             target: Some(target),
+            login: None,
             openrouter_model: None,
             ..self.clone()
         }
@@ -366,6 +429,9 @@ impl Pick {
             Word::Folder(path) => self.folder = Some(path.clone()),
             Word::Folders | Word::File(_) | Word::Command(_) => {}
         }
+        if matches!(word, Word::Target(_) | Word::Client(_)) && self.named(home).is_none() {
+            self.login = None;
+        }
     }
 }
 
@@ -412,8 +478,8 @@ pub(crate) fn full(family: Family, home: &Home) -> String {
 /// Why a start gets something else than usual: another model while the default has no room, an
 /// older release, or a lower level than the one that the person made its default.
 pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
-    if let Some((_, why)) = pick.instead(home) {
-        return Some(format!("{why}."));
+    if let Some((_, Some(offer))) = pick.instead(home) {
+        return Some(format!("{}.", offer.why));
     }
     let choice = pick.choice(home);
     let Target::Model(family) = choice.target else {
@@ -511,6 +577,10 @@ fn apart(target: Target, home: &Home) -> Option<&Login> {
     home.usage.logins.iter().find(|login| login.id == *first)
 }
 
+fn missing(target: Target, home: &Home) -> bool {
+    matches!(target, Target::Model(f) if find(home, f).is_none())
+}
+
 /// Why something can't start, or when it comes back.
 pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
     match room(target, home) {
@@ -518,6 +588,7 @@ pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
         Room::UsedUp { .. } if on_hold(target, home) => Some("on hold".into()),
         Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
         Room::UsedUp { until: None } => Some("no room".into()),
+        Room::NoLogin if missing(target, home) => Some("unavailable".into()),
         Room::NoLogin if apart(target, home).is_some() => Some("separate".into()),
         Room::NoLogin => Some("signed out".into()),
     }
@@ -540,8 +611,16 @@ fn refuses(login: &Login, model: &str) -> Option<String> {
 pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     let target = pick.choice(home).target;
     let name = Word::Target(target).text();
+    if missing(target, home) {
+        return Some(format!(
+            "{name} is unavailable. Press Tab to choose a model."
+        ));
+    }
     if let Some(login) = pick.named(home) {
         return refuses(login, &name);
+    }
+    if pick.login.is_some() {
+        return Some("That login is gone. Press Tab to choose a model.".into());
     }
     Some(match room(target, home) {
         Room::Ready => return None,
@@ -597,7 +676,7 @@ pub(crate) fn thumb(cx: &Cx) -> Option<Line> {
 /// it, in the order in which Vapor takes them, each with the curve of its week. With few rows,
 /// the curves go first.
 pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
-    let choice = pick.choice(home);
+    let choice = pick.shown(home);
     let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
     let about = |text: &str| {
         let rows = wrap(text, cx.width.into(), 0).into_iter();
@@ -619,8 +698,8 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         .iter()
         .flat_map(|m| m.order_for(choice.effort, choice.ultra));
     let login = |id: &String| all.iter().find(|login| login.id == *id);
-    let logins: Vec<_> = match pick.named(home) {
-        Some(only) => vec![only],
+    let logins: Vec<_> = match &choice.login {
+        Some(id) => login(id).into_iter().collect(),
         None => order.filter_map(login).collect(),
     };
     let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();

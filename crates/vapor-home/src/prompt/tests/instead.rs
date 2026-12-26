@@ -11,7 +11,7 @@ const WHY: &str = "Claude is full until 6pm";
 
 /// Every login of Claude is full, and the daemon would start this model.
 fn full(family: Family, effort: Effort) -> Try {
-    let mut t = Try::new();
+    let mut t = Try::empty();
     crate::sample::name_models(&mut t.home);
     for model in &mut t.home.models[0].models {
         model.room = Room::UsedUp {
@@ -19,6 +19,7 @@ fn full(family: Family, effort: Effort) -> Try {
         };
     }
     t.home.choices.instead = Some(stand_in(family, effort));
+    t.paste(TEXT);
     t
 }
 
@@ -56,6 +57,130 @@ fn starts(t: &Try) -> Vec<(String, Option<String>)> {
 
 fn instead(starts: &str, of: &str) -> (String, Option<String>) {
     (starts.into(), Some(of.into()))
+}
+
+// [prompt.choice] [screen.restart]
+#[test]
+fn a_refresh_cannot_change_the_client_of_a_draft() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = Try::empty();
+        t.cx.width = Margins::of(cols).width;
+        t.home.choices.instead = astra();
+        for model in &mut t.home.models[0].models {
+            model.room = Room::UsedUp { until: None };
+        }
+        t.press("fix space");
+        assert!(t.head().contains("Astra"));
+        // A new reading withdraws the alternative. The default is signed out.
+        t.home.choices.instead = None;
+        for model in &mut t.home.models[0].models {
+            model.room = Room::NoLogin;
+            model.order.clear();
+        }
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("the space test");
+        t.restart(None);
+        let head = t.head();
+        assert!(
+            head.contains("Astra") && !head.contains("signed out"),
+            "{head}"
+        );
+        assert!(t.sent.is_empty());
+        t.press("enter");
+        let [HomeRequest::Start { prompt, choice, .. }] = t.sent.as_slice() else {
+            panic!("{:?}", t.sent)
+        };
+        assert_eq!(prompt, "fix the test");
+        assert_eq!(names::words(choice), "Astra max");
+    }
+}
+
+// [prompt.choice] [prompt.default]
+#[test]
+fn a_new_fallback_waits_for_the_next_prompt() {
+    let mut t = Try::empty();
+    t.paste("Ask Claude about Codex");
+    let opus = &mut t.home.models[0].models[1];
+    opus.room = Room::UsedUp { until: None };
+    opus.order.clear();
+    t.home.choices.instead = astra();
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.head().contains("Opus"), "{}", t.head());
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), "Ask Claude about Codex");
+    t.press("ctrl+c");
+    assert!(t.head().contains("Astra"), "{}", t.head());
+    t.press("ask space @sol space enter");
+    assert_eq!(starts(&t), [("Sol max".into(), None)]);
+}
+
+// [prompt.choice]
+#[test]
+fn losing_a_named_login_cannot_turn_a_draft_into_an_automatic_start() {
+    let mut t = Try::empty();
+    picker::tests::all_logins(&mut t.home);
+    let tap = Tap(Hit::Login("claude-a".into()).tap());
+    t.prompt.tap(&tap, &t.home, &t.cx);
+    t.press("fix");
+    t.home.usage.logins.retain(|l| l.id != "claude-a");
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.head().contains("unavailable"), "{}", t.head());
+    t.press("enter");
+    assert!(t.sent.is_empty(), "{:?}", t.sent);
+    assert_eq!(t.text(), "fix");
+    t.press("space @codex space enter");
+    assert_eq!(t.starts().len(), 1);
+}
+
+// [prompt.choice]
+#[test]
+fn the_heading_uses_the_login_that_would_take_the_fallback() {
+    let mut t = full(Family::Astra, Effort::Max);
+    t.home.usage.logins = crate::sample::busy().usage.logins;
+    let astra = t.home.models[1]
+        .models
+        .iter_mut()
+        .find(|m| m.family == Family::Astra)
+        .unwrap();
+    astra.order = vec!["codex-a".into(), "codex-b".into()];
+    // The login that comes first for a named model may not take an automatic switch.
+    t.home.choices.instead.as_mut().unwrap().choice.login = Some("codex-b".into());
+    let login = t
+        .home
+        .usage
+        .logins
+        .iter()
+        .find(|l| l.id == "codex-b")
+        .unwrap();
+    assert!(t.head().contains(&login.code), "{}", t.head());
+    t.press("tab");
+    assert!(t.beside(60).contains("Uses Codex B."), "{}", t.beside(60));
+    t.press("enter");
+    assert_eq!(starts(&t), [instead("Astra max", "Opus max")]);
+}
+
+// [prompt.choice]
+#[test]
+fn a_missing_model_is_not_a_sign_out() {
+    let mut t = full(Family::Astra, Effort::Max);
+    t.press("shift+tab");
+    t.home.choices.instead = None;
+    let codex = t.home.models.remove(1);
+    t.prompt.changed(&t.home, &t.cx);
+    let head = t.head();
+    assert!(
+        head.contains("Astra") && head.contains("unavailable"),
+        "{head}"
+    );
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+    t.home.models.insert(1, codex);
+    t.home.choices.instead = astra();
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("enter");
+    assert_eq!(starts(&t), [instead("Astra max Ultra", "Opus max Ultra")]);
 }
 
 // [prompt.models]
@@ -158,8 +283,10 @@ fn a_model_that_somebody_names_starts_or_says_why_not() {
 #[test]
 fn opus_can_stand_in_for_another_model_of_its_client() {
     let mut t = full(Family::Opus, Effort::Max);
+    t.press("ctrl+c");
     t.home.models[0].models[1].room = Room::Ready;
     t.home.choices.default.target = Target::Model(Family::Fable);
+    t.paste(TEXT);
     assert!(
         t.head().starts_with("Claude · Opus 5.6 · max "),
         "{}",

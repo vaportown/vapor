@@ -126,9 +126,10 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return Vec::new();
     };
-    if choice.login.is_some()
-        && let Some(login) = login(choice, home)
-    {
+    if choice.login.is_some() {
+        let Some(login) = login(choice, home) else {
+            return vec![Token::new(Tone::Low, "unavailable")];
+        };
         // Another login with room doesn't help, because the person chose this one.
         let why = match login.state {
             LoginState::SignedOut => Some((Tone::Low, "signed out")),
@@ -198,7 +199,7 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
     Head::of(Which::Prompt)
         .left(what(pick, home, cx))
-        .right(who(&pick.choice(home), home, cx, Tone::Caution))
+        .right(who(&pick.shown(home), home, cx, Tone::Caution))
         .tap(Hit::Models.tap())
 }
 
@@ -206,7 +207,7 @@ pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
 pub(crate) fn head_of_voice(words: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx) -> Head {
     Head::of(Which::Prompt)
         .left(words)
-        .right(who(&pick.choice(home), home, cx, Tone::Caution))
+        .right(who(&pick.shown(home), home, cx, Tone::Caution))
         .tap(Hit::Speak.tap())
 }
 
@@ -422,7 +423,7 @@ pub(crate) fn all_keys() -> Token {
 
 /// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.
 pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot {
-    let choice = pick.choice(home);
+    let choice = pick.shown(home);
     let words = match choice.target {
         Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),
         Target::Model(family) => {
@@ -459,7 +460,7 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     let less = less.map(|why| in_short(&why, pick, home, cx));
     let left = match refusal(pick, home, cx).or(less) {
         Some(why) => vec![why],
-        None => written_out(&pick.choice(home), home),
+        None => written_out(&pick.shown(home), home),
     };
     Foot {
         left,
