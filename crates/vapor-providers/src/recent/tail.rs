@@ -105,9 +105,18 @@ impl Tail {
         let enough = || {
             use super::MomentKind::{Asked, Said};
             let mut requests = 0;
+            let mut answered = false;
             shelf.entries.iter().rev().any(|entry| {
                 requests += usize::from(entry.moment.kind == Asked);
-                entry.moment.kind == Said || requests >= ENOUGH
+                if shelf.detail {
+                    // A tool-heavy exchange can push its question out of the first window.
+                    if entry.moment.kind == Said {
+                        answered = true;
+                    }
+                    (answered && requests > 0) || requests >= ENOUGH
+                } else {
+                    entry.moment.kind == Said || requests >= ENOUGH
+                }
             })
         };
         if whole || (shelf.entries.len() >= ENOUGH && enough()) {

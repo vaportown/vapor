@@ -106,6 +106,8 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 ## Text Vapor types into this session
 
+Outside a session, the person can pipe `{}` to `vapor sessions input snapshot --stdin` to list open sessions. With `{"session":"ID"}`, the command returns that conversation and the available reply options. Keep the output private.
+
 Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. Best uses persistent on Codex models that offer it and the highest effort elsewhere. Balanced uses medium. A saved effort takes precedence. A fresh `vapor codex` with no options uses the same choice when the local service is available. With summaries on, `vapor settings summarize-sessions` names the clients that may read session text and their shared daily limit. If sessions wait an hour without a new summary, it explains why and when Vapor will try again.
 
 Turning summaries on from the command line lets Claude read new sessions. After the person accepts the notice naming all three clients, Codex or Antigravity can fill in when Claude cannot write. Summaries use the writer’s plan allowance. Vapor counts estimated usage across all three toward one daily limit of 20 cents.

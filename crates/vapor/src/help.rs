@@ -109,6 +109,7 @@ USAGE:
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                          List sessions
+  vapor sessions input --help             Read a conversation, reply, or check delivery
   vapor sessions approve --help           Read or change automatic approvals for one session
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Use an ID from `vapor sessions` to reopen a closed session from any client

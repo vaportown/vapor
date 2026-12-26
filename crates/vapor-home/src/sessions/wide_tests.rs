@@ -274,15 +274,11 @@ fn the_last_rows_show_the_sessions_outside_rex_and_the_closed_ones() {
 }
 
 #[test]
-fn enter_opens_the_pane_of_a_tile() {
+fn enter_opens_the_details_of_a_tile() {
     let home = busy();
     let mut part = Sessions::default();
     part.go_to("s5", &home, &cx(0));
-    let open = HomeRequest::Open {
-        session: "s5".into(),
-        from: None,
-    };
-    let did = Did::And(Then::Ask(open));
+    let did = Did::And(Then::Detail("s5".into()));
     assert_eq!(press(&mut part, &home, Code::Enter), did);
     let tile = part.tile("s5", &home, &cx(15));
     assert_eq!(part.tap(tile[9].tap.as_ref().unwrap(), &home, &cx(0)), did);
@@ -323,11 +319,7 @@ fn enter_opens_only_what_is_in_view() {
         ["s0"]
     );
     let did = part.key(Key::plain(Code::Enter), &home, &narrow());
-    let open = HomeRequest::Open {
-        session: "s0".into(),
-        from: None,
-    };
-    assert_eq!(did, Did::And(Then::Ask(open)));
+    assert_eq!(did, Did::And(Then::Detail("s0".into())));
 }
 
 #[test]

@@ -2,12 +2,15 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
-## 0.8.8
+## 0.8.10 (prerelease)
 
-- **Share a decision across worktrees.** Run `vapor field find --file src/upload.rs` to see the current decision, notes, and work on a file. [Vapor Field](docs/field.md) keeps this board on your computer.
 - **Check a fix against the case that failed.** Run `vapor field checks` in a project with a catalog. Inspect the example, its control, and the command. Replay the named cases and use `--review` to compare revisions before writing a pull request.
 - **Require tests before a mission finishes.** Use `--require-checks` with [mission create or edit](docs/missions.md#require-a-passing-test-before-a-mission-finishes). Only a pass reported from a terminal outside a session on the current clean revision counts. An interrupted replay or a replacement decision calls for a new run.
-- **Review work on a narrow screen.** Switch lists from the bottom tabs and tell projects in the same folder apart. Search OpenRouter from the model list before submitting your prompt.
+
+## 0.8.9 (prerelease)
+
+- **Reply from the session list.** Click a session or press Enter to read the latest response, review earlier turns, and type or dictate a reply. Press Ctrl+R to open the session in Rex.
+- **Reply from your iPhone.** Pair your phone in Vapor for Mac settings. In Nearby sessions on iPhone, open a session, review a draft, and send it to the Mac on the same network.
 
 ## 0.8.7
 

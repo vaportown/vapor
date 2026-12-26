@@ -1534,3 +1534,23 @@ fn totals_foreign_answers_and_the_previous_turn_do_not_light_up_a_session() {
     bench.read();
     assert_eq!(bench.record.output(1_767_225_600), 0);
 }
+
+// [sessions.open] Keep the complete answer when reading a selected conversation.
+#[test]
+fn session_detail_keeps_the_end_of_a_long_reply() {
+    let message = format!("{}Final instruction", "an earlier line\n".repeat(4096));
+    let log = lines(&[
+        asks("What next?"),
+        says(json!({"type":"text","text":message})),
+    ]);
+    let mut preview = Bench::new(ProviderKind::Claude);
+    preview.add(&log);
+    assert!(preview.read_far().last().unwrap().ends_with('…'));
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.record = bench.record.for_detail();
+    bench.add(&log);
+    bench.read_far();
+    let read = bench.record.moments();
+    assert_eq!(read.first().unwrap().text, "What next?");
+    assert_eq!(read.last().unwrap().text, message);
+}

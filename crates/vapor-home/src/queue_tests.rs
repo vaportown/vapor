@@ -2564,7 +2564,11 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         // What led to the request is what its session did.
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
-        assert!(asked(&mut screen).contains(&HomeRequest::Look { sessions, rows }));
+        assert!(asked(&mut screen).contains(&HomeRequest::Look {
+            sessions,
+            rows,
+            detail: false
+        }));
 
         let (col, row) = place(screen.frame(), "Allow once").unwrap();
         let answer = if taps {
