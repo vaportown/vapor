@@ -302,26 +302,34 @@ pub(crate) fn shepherd_key(folder: &str) -> String {
     format!("shepherd/{:x}", Sha256::digest(folder))
 }
 
-/// Chooses a low-effort model supported by a local login on this host, preferring Sol.
+/// Chooses a low-effort model supported by a usable local login on this host, preferring Sol.
 async fn default_shepherd_model(state: &DaemonState) -> Family {
-    use vapor_proto::ProviderKind;
+    use vapor_proto::{AccountReadiness, ProviderKind};
     let accounts = state.accounts().await;
-    let has = |provider: ProviderKind| {
+    let enrolled = |provider: ProviderKind, usable_only: bool| {
         accounts.iter().any(|row| {
             row.provider == provider
                 && crate::trail::local_enrollment(row, state.host_id())
                 && !vapor_providers::onboarding::is_retired_managed_codex(row)
+                && (!usable_only
+                    || matches!(
+                        row.readiness,
+                        AccountReadiness::Ready | AccountReadiness::Limited { .. }
+                    ))
         })
     };
-    if has(ProviderKind::Codex) {
-        Family::Sol
-    } else if has(ProviderKind::Claude) {
-        Family::Sonnet
-    } else if has(ProviderKind::Antigravity) {
-        Family::Neon
-    } else {
-        Family::Sol
+    for usable_only in [true, false] {
+        if enrolled(ProviderKind::Codex, usable_only) {
+            return Family::Sol;
+        }
+        if enrolled(ProviderKind::Claude, usable_only) {
+            return Family::Sonnet;
+        }
+        if enrolled(ProviderKind::Antigravity, usable_only) {
+            return Family::Neon;
+        }
     }
+    Family::Sol
 }
 
 /// Turns the default Shepherd mission on or off from Settings or first-run onboarding.
@@ -974,6 +982,11 @@ async fn answer(
             folder,
             schedule,
         } => {
+            if let Some(why) =
+                crate::settings::disabled_by_env_reason(vapor_proto::settings::Setting::Shepherd)
+            {
+                return Err(No::new(Refusal::Failed, why));
+            }
             let author = caller.starter(&brief)?;
             schedule
                 .check()

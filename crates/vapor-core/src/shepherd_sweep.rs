@@ -76,16 +76,34 @@ pub struct SessionFact {
     pub mission_status: Option<String>,
     pub mission_worker_reported: bool,
     pub is_shepherd_session: bool,
+    /// Whether this session is inside the caller's `--dir` filter. Out-of-scope sessions still
+    /// participate in supersession and active-checkout ownership before filtering findings.
+    pub in_scope: bool,
 }
 
 /// Pre-collected Git facts for one canonical worktree root.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeFact {
     pub evidence: WorktreeEvidence,
     pub head_sha: Option<String>,
     pub vapor_mission_id: Option<String>,
     pub vapor_worker_name: Option<String>,
     pub mission_status: Option<String>,
+    /// Whether this worktree is inside the caller's `--dir` filter.
+    pub in_scope: bool,
+}
+
+impl Default for WorktreeFact {
+    fn default() -> Self {
+        Self {
+            evidence: WorktreeEvidence::default(),
+            head_sha: None,
+            vapor_mission_id: None,
+            vapor_worker_name: None,
+            mission_status: None,
+            in_scope: true,
+        }
+    }
 }
 
 /// Pre-collected facts for one tracked pull request.
@@ -147,6 +165,8 @@ pub struct SweepInput {
     pub unknowns: Vec<SweepUnknown>,
     pub worktrees_unreadable: usize,
     pub truncated: bool,
+    /// False when mission worker log reports could not be read from `vapor.db`.
+    pub worker_reports_known: bool,
 }
 
 fn sanitize(raw: &str, max_chars: usize) -> String {
@@ -184,19 +204,42 @@ fn is_live_state(state: TaskState) -> bool {
 }
 
 fn is_merged_phase(phase: &str) -> bool {
-    phase.eq_ignore_ascii_case("merged")
+    matches!(phase.to_ascii_lowercase().as_str(), "merged" | "advisory")
 }
 
 fn is_closed_phase(phase: &str) -> bool {
-    phase.eq_ignore_ascii_case("closed")
+    matches!(phase.to_ascii_lowercase().as_str(), "abandoned" | "closed")
 }
 
 fn is_failed_or_blocked_landing(phase: &str, cancel_requested: bool) -> bool {
     cancel_requested
         || matches!(
             phase.to_ascii_lowercase().as_str(),
-            "checks_failed" | "conflicting" | "blocked" | "cancelled" | "failed" | "stopped"
+            "failed" | "checks_failed" | "conflicting" | "blocked" | "cancelled" | "stopped"
         )
+}
+
+fn landing_is_actionable(landing: &LandingFact, live_healthy_refs: &BTreeSet<String>) -> bool {
+    if is_merged_phase(&landing.phase) || is_closed_phase(&landing.phase) {
+        return false;
+    }
+    let failed = is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested);
+    if failed {
+        return true;
+    }
+    // Non-failed rows without a scheduled poll are no longer active.
+    if !landing.has_next_poll {
+        return false;
+    }
+    // Person-owned landings outside any session poll until finished without a session listener.
+    if landing.sessions.is_empty() {
+        return false;
+    }
+    // Session-owned active landings only need attention once every registered listener ended.
+    !landing
+        .sessions
+        .iter()
+        .any(|s| live_healthy_refs.contains(s))
 }
 
 fn worktree_reasons(wt: &WorktreeEvidence) -> Vec<SweepReason> {
@@ -324,40 +367,75 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         }
     }
 
-    // Build superseded set across ALL sessions (including excluded/old ones) so a resumed
-    // predecessor never produces a false positive.
-    let mut superseded: BTreeSet<String> = BTreeSet::new();
-    let mut by_conversation: BTreeMap<&str, Vec<&SessionFact>> = BTreeMap::new();
-    let by_id: BTreeMap<&str, &SessionFact> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    // Build superseded set across ALL sessions (including excluded and out-of-scope ones) using
+    // connected components across conversation IDs and `resumed_from` edges so transitive
+    // multi-hop chains and native conversation resumes never produce false positives.
+    let mut parent: Vec<usize> = (0..sessions.len()).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    let union = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    };
 
-    for s in &sessions {
-        if let Some(from) = s.resumed_from.as_deref()
-            && from != s.id
-            && let Some(earlier) = by_id.get(from)
-            && !is_live_state(earlier.state)
-            && (live_healthy_refs.contains(&s.id) || s.updated_at_secs >= earlier.updated_at_secs)
-        {
-            superseded.insert(earlier.id.clone());
+    let mut ref_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut conv_first: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, s) in sessions.iter().enumerate() {
+        ref_to_idx.entry(s.id.as_str()).or_insert(idx);
+        if let Some(w) = s.wrapper_session_id.as_deref().filter(|w| !w.is_empty()) {
+            ref_to_idx.entry(w).or_insert(idx);
         }
         if let Some(conv) = s.native_conversation.as_deref().filter(|c| !c.is_empty()) {
-            by_conversation.entry(conv).or_default().push(s);
+            if let Some(&first) = conv_first.get(conv) {
+                union(&mut parent, first, idx);
+            } else {
+                conv_first.insert(conv, idx);
+            }
         }
         for conv in &s.earlier_conversations {
             if !conv.is_empty() {
-                by_conversation.entry(conv.as_str()).or_default().push(s);
+                if let Some(&first) = conv_first.get(conv.as_str()) {
+                    union(&mut parent, first, idx);
+                } else {
+                    conv_first.insert(conv.as_str(), idx);
+                }
+            }
+        }
+    }
+    for (idx, s) in sessions.iter().enumerate() {
+        if let Some(from) = s.resumed_from.as_deref().filter(|f| !f.is_empty()) {
+            if let Some(&earlier) = ref_to_idx.get(from) {
+                union(&mut parent, earlier, idx);
+            }
+            if let Some(&conv_owner) = conv_first.get(from) {
+                union(&mut parent, conv_owner, idx);
             }
         }
     }
 
-    for group in by_conversation.values() {
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..sessions.len() {
+        let root = find(&mut parent, idx);
+        components.entry(root).or_default().push(idx);
+    }
+    let mut superseded: BTreeSet<String> = BTreeSet::new();
+    for group in components.values() {
         if group.len() < 2 {
             continue;
         }
-        // Winner prefers a genuinely alive session, then newest updated timestamp, then ID.
-        let winner = group
+        // Winner prefers a genuinely alive session, then any live state, then newest timestamp.
+        let &winner_idx = group
             .iter()
-            .copied()
-            .max_by_key(|s| {
+            .max_by_key(|&&idx| {
+                let s = &sessions[idx];
                 (
                     live_healthy_refs.contains(&s.id),
                     is_live_state(s.state),
@@ -366,8 +444,9 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 )
             })
             .expect("group has at least 2 entries");
-        for s in group {
-            if s.id != winner.id && !live_healthy_refs.contains(&s.id) {
+        for &idx in group {
+            let s = &sessions[idx];
+            if idx != winner_idx && !live_healthy_refs.contains(&s.id) {
                 superseded.insert(s.id.clone());
             }
         }
@@ -389,6 +468,9 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     }
 
     let is_excluded = |s: &SessionFact| -> bool {
+        if !s.in_scope {
+            return true;
+        }
         if !input.include_missions && s.mission_id.is_some() {
             return true;
         }
@@ -510,8 +592,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .landings
             .iter()
             .filter(|l| {
-                !is_merged_phase(&l.phase)
-                    && !is_closed_phase(&l.phase)
+                landing_is_actionable(l, &live_healthy_refs)
                     && l.sessions.iter().any(|ls| matches_session_ref(s, ls))
             })
             .collect();
@@ -634,7 +715,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             }
             None => {
                 // Ended session (`Exited` or `Failed`).
-                let mission_no_report = s.mission_role == Some(MissionSessionRole::Worker)
+                let mission_no_report = input.worker_reports_known
+                    && s.mission_role == Some(MissionSessionRole::Worker)
                     && !s.mission_worker_reported
                     && !s.is_shepherd_session;
                 match s.ended_reason {
@@ -683,6 +765,11 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                         }
                         if mission_no_report {
                             reasons.push(SweepReason::MissionWorkerNoReport);
+                        }
+                        if reasons.is_empty() {
+                            reasons.push(SweepReason::SessionFailed {
+                                exit_code: s.exit_code,
+                            });
                         }
                     }
                     Some(SessionEndKind::Exited) | None => {
@@ -801,7 +888,10 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     // Standalone orphaned worktrees (e.g. Vapor-managed mission worktrees whose session record
     // disappeared or whose mission was archived/paused, or unowned dirty/unmerged worktrees).
     for (root, wt) in &worktrees {
-        if covered_worktrees.contains(root) || wt.evidence.active_sessions_in_checkout > 0 {
+        if !wt.in_scope
+            || covered_worktrees.contains(root)
+            || wt.evidence.active_sessions_in_checkout > 0
+        {
             continue;
         }
         if !input.include_missions && wt.vapor_mission_id.is_some() {
@@ -957,19 +1047,11 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     // Standalone stalled landings whose listeners are all dead/closed or whose phase stopped.
     for landing in &input.landings {
         if covered_landings.contains(&landing.id)
-            || is_merged_phase(&landing.phase)
-            || is_closed_phase(&landing.phase)
+            || !landing_is_actionable(landing, &live_healthy_refs)
         {
             continue;
         }
-        let has_live_listener = landing
-            .sessions
-            .iter()
-            .any(|s| live_healthy_refs.contains(s));
         let failed = is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested);
-        if has_live_listener && !failed {
-            continue;
-        }
         let repo = sanitize(&landing.repo, 120);
         let phase = sanitize(&landing.phase, 40);
         let severity = if failed {
@@ -1085,7 +1167,7 @@ fn session_next_step(s: &SessionFact, kind: SweepKind, wt: Option<&WorktreeEvide
         SweepKind::OrphanedLiveProcess | SweepKind::OrphanedRexPane | SweepKind::StuckLaunching => {
             if s.resumable {
                 format!(
-                    "Verify the session ended cleanly, then reopen with `vapor sessions resume {id}` if work remains."
+                    "Verify the session has stopped, then reopen with `vapor sessions resume {id}` if work remains."
                 )
             } else {
                 format!(
@@ -1157,6 +1239,7 @@ mod tests {
             unknowns: Vec::new(),
             worktrees_unreadable: 0,
             truncated: false,
+            worker_reports_known: true,
         }
     }
 
@@ -1192,6 +1275,7 @@ mod tests {
             mission_status: None,
             mission_worker_reported: false,
             is_shepherd_session: false,
+            in_scope: true,
         }
     }
 
@@ -1213,6 +1297,7 @@ mod tests {
             vapor_mission_id: None,
             vapor_worker_name: None,
             mission_status: None,
+            in_scope: true,
         }
     }
 
@@ -1618,6 +1703,185 @@ mod tests {
         assert_eq!(report.findings.len(), 1, "{report:?}");
         assert_eq!(report.findings[0].session_id.as_deref(), Some("closed-dev"));
         assert_eq!(report.findings[0].kind, SweepKind::ClosedInRexWithWork);
+    }
+
+    #[test]
+    fn landing_phases_abandoned_advisory_and_person_owned_do_not_false_positive() {
+        let mut input = base_input();
+
+        // 1. Abandoned landing attached to an old ended session must not revive or flag it.
+        let mut old = session("old-sess", TaskState::Exited);
+        old.updated_at_secs = 10_000;
+        old.canonical_worktree = None;
+        input.sessions.push(old);
+        input.landings.push(LandingFact {
+            id: "land-abandoned".into(),
+            repo: "vaportown/vapor".into(),
+            pr: 101,
+            phase: vapor_proto::LandingPhase::Abandoned.as_str().into(),
+            merge_requested: false,
+            head_sha: Some("sha101".into()),
+            sessions: vec!["old-sess".into()],
+            updated_at_secs: 10_000,
+            has_next_poll: false,
+            cancel_requested: false,
+        });
+
+        // 2. Advisory landing (already merged while non-required checks run) clears its branch
+        //    and is not flagged as stalled.
+        let mut adv_sess = session("adv-sess", TaskState::Exited);
+        adv_sess.ended_reason = Some(SessionEndKind::ClosedInRex);
+        adv_sess.canonical_worktree = Some("/wt-adv".into());
+        input.sessions.push(adv_sess);
+        input.worktrees.push(WorktreeFact {
+            evidence: WorktreeEvidence {
+                root: "/wt-adv".into(),
+                branch: Some("feat/adv".into()),
+                base_ref: Some("origin/main".into()),
+                ahead_of_base: 1,
+                ..WorktreeEvidence::default()
+            },
+            head_sha: Some("sha102".into()),
+            ..WorktreeFact::default()
+        });
+        input.landings.push(LandingFact {
+            id: "land-advisory".into(),
+            repo: "vaportown/vapor".into(),
+            pr: 102,
+            phase: vapor_proto::LandingPhase::Advisory.as_str().into(),
+            merge_requested: true,
+            head_sha: Some("sha102".into()),
+            sessions: vec!["adv-sess".into()],
+            updated_at_secs: 99_800,
+            has_next_poll: true,
+            cancel_requested: false,
+        });
+
+        // 3. Healthy person-owned checking and merging landings (no session listeners) stay clear.
+        for (id, pr, phase) in [
+            (
+                "land-person-check",
+                103,
+                vapor_proto::LandingPhase::Checking,
+            ),
+            ("land-person-merge", 104, vapor_proto::LandingPhase::Merging),
+        ] {
+            input.landings.push(LandingFact {
+                id: id.into(),
+                repo: "vaportown/vapor".into(),
+                pr,
+                phase: phase.as_str().into(),
+                merge_requested: true,
+                head_sha: Some(format!("sha{pr}")),
+                sessions: Vec::new(),
+                updated_at_secs: 99_900,
+                has_next_poll: true,
+                cancel_requested: false,
+            });
+        }
+
+        // 4. Failed landing IS flagged as High StalledLanding.
+        input.landings.push(LandingFact {
+            id: "land-failed".into(),
+            repo: "vaportown/vapor".into(),
+            pr: 105,
+            phase: vapor_proto::LandingPhase::Failed.as_str().into(),
+            merge_requested: true,
+            head_sha: Some("sha105".into()),
+            sessions: Vec::new(),
+            updated_at_secs: 99_700,
+            has_next_poll: true,
+            cancel_requested: false,
+        });
+
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1, "{report:?}");
+        assert_eq!(report.findings[0].id, "landing:land-failed");
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        assert_eq!(report.findings[0].severity, SweepSeverity::High);
+    }
+
+    #[test]
+    fn out_of_scope_live_coowner_and_successor_prevent_dir_false_positives() {
+        let mut input = base_input();
+
+        // Active session in /repo/packages/web shares git root /repo with closed session in /repo/packages/api.
+        let mut active = session("active-web", TaskState::Working);
+        active.folder = "/repo/packages/web".into();
+        active.canonical_worktree = Some("/repo".into());
+        active.in_scope = false;
+
+        let mut closed_api = session("closed-api", TaskState::Exited);
+        closed_api.ended_reason = Some(SessionEndKind::ClosedInRex);
+        closed_api.folder = "/repo/packages/api".into();
+        closed_api.canonical_worktree = Some("/repo".into());
+        closed_api.in_scope = true;
+
+        // Ended session in /repo/packages/api resumed in /repo (out of --dir scope).
+        let mut ended_sub = session("ended-sub", TaskState::Failed);
+        ended_sub.folder = "/repo/packages/api".into();
+        ended_sub.canonical_worktree = None;
+        ended_sub.native_conversation = Some("conv-moved".into());
+        ended_sub.in_scope = true;
+
+        let mut live_root = session("live-root", TaskState::Launching);
+        live_root.folder = "/repo".into();
+        live_root.canonical_worktree = None;
+        live_root.native_conversation = None;
+        live_root.earlier_conversations = vec!["conv-moved".into()];
+        live_root.in_scope = false;
+
+        input
+            .sessions
+            .extend([active, closed_api, ended_sub, live_root]);
+        input.worktrees.push(dirty_wt("/repo"));
+
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn transitive_three_hop_resumed_from_chain_suppresses_all_predecessors_even_with_late_reap() {
+        let mut input = base_input();
+
+        // s1 <- s2 <- s3 where s3 is live healthy, s2 crashed earlier, and s1 had a newer reap timestamp.
+        let mut s1 = session("s1", TaskState::Failed);
+        s1.canonical_worktree = None;
+        s1.native_conversation = Some("conv-a".into());
+        s1.updated_at_secs = 95_000;
+
+        let mut s2 = session("s2", TaskState::Failed);
+        s2.canonical_worktree = None;
+        s2.native_conversation = Some("conv-b".into());
+        s2.resumed_from = Some("s1".into());
+        s2.updated_at_secs = 94_000;
+
+        let mut s3 = session("s3", TaskState::Working);
+        s3.canonical_worktree = None;
+        s3.native_conversation = Some("conv-c".into());
+        s3.resumed_from = Some("s2".into());
+        s3.updated_at_secs = 99_900;
+
+        input.sessions.extend([s1, s2, s3]);
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings.is_empty(), "{report:?}");
+        assert_eq!(report.summary.superseded_skipped, 2);
+    }
+
+    #[test]
+    fn lost_session_with_rex_recovery_flag_still_includes_reason() {
+        let mut input = base_input();
+        let mut lost = session("lost-rec", TaskState::Failed);
+        lost.canonical_worktree = None;
+        lost.ended_reason = Some(SessionEndKind::Lost);
+        lost.lost_without_recovery = false;
+        lost.recovery_exhausted = false;
+        lost.cut_off = false;
+        input.sessions.push(lost);
+
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1, "{report:?}");
+        assert!(!report.findings[0].reasons.is_empty(), "{report:?}");
     }
 
     proptest! {

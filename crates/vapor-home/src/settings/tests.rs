@@ -259,7 +259,7 @@ fn under_the_names_the_list_uses_the_room_there_is() {
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
         assert_eq!(shown, (used, blank, short), "{room}");
     }
-    // The button of the first run is a yes to all of the sentences, so none may go.
+    // When `may` is false, every first-run sentence stays visible.
     for (room, used) in [(26, 26), (25, 20), (20, 20), (4, 20)] {
         let rows = six.rows(&cx(50), room, false);
         assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");

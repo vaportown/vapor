@@ -188,7 +188,7 @@ impl<'a> Current<'a> {
         }
     }
 
-    /// Only summaries have a third state. Suggest yes, but wait for the answer.
+    /// Summaries and Shepherd wait for first-run confirmation before starting.
     fn stored(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
         let on = match setting {
             Setting::ApprovePermissions => self.approvals()?.0,
@@ -292,9 +292,14 @@ pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
     matches!(Current::new(state).value(setting), Ok((Some(true), _)))
 }
 
+/// Reason when the daemon environment explicitly disables `setting`.
+pub(crate) fn disabled_by_env_reason(setting: Setting) -> Option<String> {
+    disabled_by(setting, |name| std::env::var(name).ok())
+}
+
 /// True when the daemon environment explicitly disables `setting`.
 pub(crate) fn is_disabled_by_env(setting: Setting) -> bool {
-    disabled_by(setting, |name| std::env::var(name).ok()).is_some()
+    disabled_by_env_reason(setting).is_some()
 }
 
 pub(crate) fn report(state: &DaemonState) {
@@ -1631,6 +1636,18 @@ mod tests {
     async fn onboarding_shepherd_picks_available_client_model_when_codex_is_absent() {
         let dir = crate::TempDir::new("settings-shepherd-claude-only");
         let state = daemon(&dir);
+        let signed_out_codex: vapor_proto::AccountRecord =
+            serde_json::from_value(serde_json::json!({
+                "id": "codex:out",
+                "provider": "codex",
+                "label": "Signed Out Codex",
+                "host_id": state.host_id().0,
+                "readiness": "signed_out",
+                "active_sessions": 0,
+                "active_frontier_sessions": 0,
+                "supports_images": true
+            }))
+            .unwrap();
         let claude: vapor_proto::AccountRecord = serde_json::from_value(serde_json::json!({
             "id": "claude:only",
             "provider": "claude",
@@ -1643,6 +1660,7 @@ mod tests {
             "usage": {"observed_at_secs": 100, "groups": [], "earned_reset_available": false}
         }))
         .unwrap();
+        state.upsert_account(signed_out_codex).await.unwrap();
         state.upsert_account(claude).await.unwrap();
 
         let keep_all = Setting::FIRST_RUN.map(|s| (s, true));

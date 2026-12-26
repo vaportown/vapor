@@ -364,6 +364,14 @@ async fn monitor(action: DiskAction, json: bool) -> Result<i32, String> {
     Ok(0)
 }
 
+fn plural(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("{count} {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
 fn format_reason(reason: &SweepReason) -> String {
     match reason {
         SweepReason::ProcessDead { pid } => format!("process {pid} is dead"),
@@ -377,17 +385,31 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::SessionFailed { exit_code: None } => "session failed".into(),
         SweepReason::LostWithoutRecovery => "lost without recovery".into(),
         SweepReason::RecoveryExhausted => "automatic recovery exhausted".into(),
-        SweepReason::UncommittedChanges { count } => format!("{count} uncommitted change(s)"),
-        SweepReason::UntrackedFiles { count } => format!("{count} untracked file(s)"),
-        SweepReason::UnpushedCommits { count } => format!("{count} unpushed commit(s)"),
+        SweepReason::UncommittedChanges { count } => {
+            plural(*count, "uncommitted change", "uncommitted changes")
+        }
+        SweepReason::UntrackedFiles { count } => {
+            plural(*count, "untracked file", "untracked files")
+        }
+        SweepReason::UnpushedCommits { count } => {
+            plural(*count, "unpushed commit", "unpushed commits")
+        }
         SweepReason::UnmergedCommits {
             branch,
             base,
             count,
-        } => format!("{count} unmerged commit(s) on {branch} vs {base}"),
-        SweepReason::DetachedHeadUnmerged { base, count } => {
-            format!("{count} unmerged detached-HEAD commit(s) vs {base}")
-        }
+        } => format!(
+            "{} on {branch} vs {base}",
+            plural(*count, "unmerged commit", "unmerged commits")
+        ),
+        SweepReason::DetachedHeadUnmerged { base, count } => format!(
+            "{} vs {base}",
+            plural(
+                *count,
+                "unmerged detached-HEAD commit",
+                "unmerged detached-HEAD commits"
+            )
+        ),
         SweepReason::KeptIgnoredFiles { sample } => format!("kept ignored file ({sample})"),
         SweepReason::BrokenWorktree { detail } => format!("broken worktree ({detail})"),
         SweepReason::FolderMissing => "folder missing".into(),
@@ -450,21 +472,23 @@ fn describe_finding(f: &SweepFinding) -> String {
 
 fn describe_sweep(report: &SessionSweepReport) -> String {
     let rex = match report.rex_status {
-        SweepRexStatus::Connected { panes } => format!("Rex connected ({panes} panes)"),
+        SweepRexStatus::Connected { panes } => {
+            format!("Rex connected ({})", plural(panes, "pane", "panes"))
+        }
         SweepRexStatus::Disconnected => "Rex disconnected".into(),
         SweepRexStatus::Unknown => "Rex unknown".into(),
     };
     let s = &report.summary;
     let mut out = vec![format!(
-        "Session sweep: {} finding(s) ({} high, {} medium, {} low) across {} session(s), {} worktree(s), {} PR(s), {} landing(s). {}.",
-        s.findings_total,
+        "Session sweep: {} ({} high, {} medium, {} low) across {}, {}, {}, and {}. {}.",
+        plural(s.findings_total, "finding", "findings"),
         s.high,
         s.medium,
         s.low,
-        s.sessions_scanned,
-        s.worktrees_scanned,
-        s.prs_scanned,
-        s.landings_scanned,
+        plural(s.sessions_scanned, "session", "sessions"),
+        plural(s.worktrees_scanned, "worktree", "worktrees"),
+        plural(s.prs_scanned, "PR", "PRs"),
+        plural(s.landings_scanned, "landing", "landings"),
         rex
     )];
     for f in &report.findings {

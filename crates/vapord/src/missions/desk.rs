@@ -196,14 +196,13 @@ impl Desk {
         }
         let disabled_shepherds: HashSet<String> =
             if crate::settings::is_disabled_by_env(vapor_proto::settings::Setting::Shepherd) {
-                db.shepherd_missions()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|m| m.id)
-                    .collect()
+                db.shepherd_missions()?.into_iter().map(|m| m.id).collect()
             } else {
                 HashSet::new()
             };
+        for id in &disabled_shepherds {
+            self.follow(id, None);
+        }
         let mut all = usage::managed(&self.state, &db)?;
         // Whoever waits longest for usage goes first when some comes back.
         all.sort_by_cached_key(|m| {
@@ -220,7 +219,7 @@ impl Desk {
                 eprintln!("vapord: mission {id} doesn't come to rest");
             }
         }
-        self.group(&db, clock)?;
+        self.group(&db, clock, &disabled_shepherds)?;
         let mut tasks = Vec::new();
         let mut sessions = Vec::new();
         let mut problems = BTreeMap::new();
@@ -312,9 +311,17 @@ impl Desk {
     }
 
     /// The person closed the whole group in Rex, or answered what follows from that.
-    fn group(&self, db: &VaporStore, clock: Clock) -> Result<(), String> {
+    fn group(
+        &self,
+        db: &VaporStore,
+        clock: Clock,
+        disabled_shepherds: &HashSet<String>,
+    ) -> Result<(), String> {
         for _ in 0..ROUNDS {
-            let all = db.managed_missions()?.into_iter();
+            let all = db
+                .managed_missions()?
+                .into_iter()
+                .filter(|m| !disabled_shepherds.contains(&m.mission.id));
             let known: Vec<_> = all
                 .filter_map(|managed| self.know(managed, clock))
                 .collect();

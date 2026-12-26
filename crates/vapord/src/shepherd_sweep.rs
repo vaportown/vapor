@@ -67,9 +67,9 @@ async fn handle_sweep(
         Ok(writer) => writer,
         Err((status, _)) => return status.into_response(),
     };
-    if let Writer::Session { session } = caller {
-        // Always pin session callers to excluding only themselves so Shepherd never flags
-        // itself and no session can hide findings about another session.
+    if let Writer::Session { session } | Writer::Wrapper { session } = caller {
+        // Always pin session and wrapper callers to excluding only themselves so Shepherd
+        // never flags itself and no session can hide findings about another session.
         request.exclude_session = Some(session);
     }
     let daemon = state.clone();
@@ -138,162 +138,183 @@ pub(crate) fn collect_and_evaluate(
     });
 
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
-    let (open_notifs, landings, prs, revivals, mission_statuses, shepherd_ids, worker_reports) =
-        match state.vapor_store() {
-            Ok(db) => {
-                let notifs = match db.sessions_with_open_notifications() {
-                    Ok(list) => list.into_iter().collect::<BTreeSet<_>>(),
-                    Err(e) => {
-                        unknowns.push(SweepUnknown {
-                            scope: "notifications".into(),
-                            reason: format!("Could not read open notifications: {e}"),
-                        });
-                        BTreeSet::new()
+    let (
+        open_notifs,
+        landings,
+        prs,
+        revivals,
+        mission_statuses,
+        shepherd_ids,
+        worker_reports,
+        worker_reports_known,
+    ) = match state.vapor_store() {
+        Ok(db) => {
+            let notifs = match db.sessions_with_open_notifications() {
+                Ok(list) => list.into_iter().collect::<BTreeSet<_>>(),
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "notifications".into(),
+                        reason: format!("Could not read open notifications: {e}"),
+                    });
+                    BTreeSet::new()
+                }
+            };
+            let landings = match db.landings(&host_id.0, MAX_RECORDS) {
+                Ok(rows) => {
+                    if rows.len() >= MAX_RECORDS {
+                        truncated = true;
                     }
-                };
-                let landings = match db.landings(&host_id.0, MAX_RECORDS) {
-                    Ok(rows) => {
-                        if rows.len() >= MAX_RECORDS {
-                            truncated = true;
-                        }
-                        rows.into_iter()
-                            .map(|row| {
-                                let sessions = row
-                                    .sessions
-                                    .into_iter()
-                                    .flat_map(|s| {
-                                        std::iter::once(s.session).chain(s.wrapper_session)
-                                    })
-                                    .collect();
-                                LandingFact {
-                                    id: row.id,
-                                    repo: row.repo,
-                                    pr: row.pr,
-                                    phase: row.phase,
-                                    merge_requested: row.merge,
-                                    head_sha: row.head_sha,
-                                    sessions,
-                                    updated_at_secs: row.updated,
-                                    has_next_poll: row.next_poll.is_some(),
-                                    cancel_requested: row.cancel_requested.is_some(),
-                                }
-                            })
-                            .collect()
-                    }
-                    Err(e) => {
-                        unknowns.push(SweepUnknown {
-                            scope: "landings".into(),
-                            reason: format!("Could not read landings: {e}"),
-                        });
-                        Vec::new()
-                    }
-                };
-                let prs = match db.tracked_prs_list(&host_id.0, MAX_RECORDS) {
-                    Ok(rows) => {
-                        if rows.len() >= MAX_RECORDS {
-                            truncated = true;
-                        }
-                        rows.into_iter()
-                            .map(|r| PrFact {
-                                id: r.id,
-                                repo: r.repo,
-                                pr: r.pr,
-                                state: r.state,
-                                is_draft: r.is_draft,
-                                conflicting: r.conflicting,
-                                checks_failed: r.checks_failed,
-                                head_sha: r.head_sha,
-                                origin_session: r.origin_session,
-                                last_action: r.last_action,
-                                updated_at_secs: r.updated_at_secs,
-                            })
-                            .collect()
-                    }
-                    Err(e) => {
-                        unknowns.push(SweepUnknown {
-                            scope: "prs".into(),
-                            reason: format!("Could not read tracked pull requests: {e}"),
-                        });
-                        Vec::new()
-                    }
-                };
-                let revivals = match db.pr_revivals_list(&host_id.0, MAX_RECORDS) {
-                    Ok(rows) => {
-                        if rows.len() >= MAX_RECORDS {
-                            truncated = true;
-                        }
-                        rows.into_iter()
-                            .map(|r| RevivalFact {
-                                event_key: r.event_key,
-                                repo: r.repo,
-                                pr: r.pr,
-                                action: r.action,
-                                origin_session: r.origin_session,
-                                created_at_secs: now,
-                            })
-                            .collect()
-                    }
-                    Err(e) => {
-                        unknowns.push(SweepUnknown {
-                            scope: "pr_revivals".into(),
-                            reason: format!("Could not read pull request revivals: {e}"),
-                        });
-                        Vec::new()
-                    }
-                };
-                let mission_statuses: BTreeMap<String, String> = match db.mission_records() {
-                    Ok(rows) => rows
-                        .into_iter()
-                        .map(|m| {
-                            let status = match m.status {
-                                Status::Active => "active",
-                                Status::Paused => "paused",
-                                Status::Archived => "archived",
-                            };
-                            (m.id, status.to_owned())
+                    rows.into_iter()
+                        .map(|row| {
+                            let sessions = row
+                                .sessions
+                                .into_iter()
+                                .flat_map(|s| std::iter::once(s.session).chain(s.wrapper_session))
+                                .collect();
+                            LandingFact {
+                                id: row.id,
+                                repo: row.repo,
+                                pr: row.pr,
+                                phase: row.phase,
+                                merge_requested: row.merge,
+                                head_sha: row.head_sha,
+                                sessions,
+                                updated_at_secs: row.updated,
+                                has_next_poll: row.next_poll.is_some(),
+                                cancel_requested: row.cancel_requested.is_some(),
+                            }
                         })
-                        .collect(),
-                    Err(e) => {
-                        unknowns.push(SweepUnknown {
-                            scope: "missions".into(),
-                            reason: format!("Could not read missions: {e}"),
-                        });
-                        BTreeMap::new()
+                        .collect()
+                }
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "landings".into(),
+                        reason: format!("Could not read landings: {e}"),
+                    });
+                    Vec::new()
+                }
+            };
+            let prs = match db.tracked_prs_list(&host_id.0, MAX_RECORDS) {
+                Ok(rows) => {
+                    if rows.len() >= MAX_RECORDS {
+                        truncated = true;
                     }
-                };
-                let shepherd_ids: BTreeSet<String> = db
-                    .shepherd_missions()
-                    .unwrap_or_default()
+                    rows.into_iter()
+                        .map(|r| PrFact {
+                            id: r.id,
+                            repo: r.repo,
+                            pr: r.pr,
+                            state: r.state,
+                            is_draft: r.is_draft,
+                            conflicting: r.conflicting,
+                            checks_failed: r.checks_failed,
+                            head_sha: r.head_sha,
+                            origin_session: r.origin_session,
+                            last_action: r.last_action,
+                            updated_at_secs: r.updated_at_secs,
+                        })
+                        .collect()
+                }
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "prs".into(),
+                        reason: format!("Could not read tracked pull requests: {e}"),
+                    });
+                    Vec::new()
+                }
+            };
+            let revivals = match db.pr_revivals_with_created(&host_id.0, MAX_RECORDS) {
+                Ok(rows) => {
+                    if rows.len() >= MAX_RECORDS {
+                        truncated = true;
+                    }
+                    rows.into_iter()
+                        .map(|(r, created_at_secs)| RevivalFact {
+                            event_key: r.event_key,
+                            repo: r.repo,
+                            pr: r.pr,
+                            action: r.action,
+                            origin_session: r.origin_session,
+                            created_at_secs,
+                        })
+                        .collect()
+                }
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "pr_revivals".into(),
+                        reason: format!("Could not read pull request revivals: {e}"),
+                    });
+                    Vec::new()
+                }
+            };
+            let mission_statuses: BTreeMap<String, String> = match db.mission_records() {
+                Ok(rows) => rows
                     .into_iter()
-                    .map(|m| m.id)
-                    .collect();
-                let worker_reports = db.mission_workers_with_report().unwrap_or_default();
-                (
-                    notifs,
-                    landings,
-                    prs,
-                    revivals,
-                    mission_statuses,
-                    shepherd_ids,
-                    worker_reports,
-                )
-            }
-            Err(e) => {
-                unknowns.push(SweepUnknown {
-                    scope: "vapor.db".into(),
-                    reason: format!("Could not open Vapor store: {e}"),
-                });
-                (
-                    BTreeSet::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    BTreeMap::new(),
-                    BTreeSet::new(),
-                    BTreeSet::new(),
-                )
-            }
-        };
+                    .map(|m| {
+                        let status = match m.status {
+                            Status::Active => "active",
+                            Status::Paused => "paused",
+                            Status::Archived => "archived",
+                        };
+                        (m.id, status.to_owned())
+                    })
+                    .collect(),
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "missions".into(),
+                        reason: format!("Could not read missions: {e}"),
+                    });
+                    BTreeMap::new()
+                }
+            };
+            let shepherd_ids: BTreeSet<String> = match db.shepherd_missions() {
+                Ok(rows) => rows.into_iter().map(|m| m.id).collect(),
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "shepherd_missions".into(),
+                        reason: format!("Could not read Shepherd missions: {e}"),
+                    });
+                    BTreeSet::new()
+                }
+            };
+            let (worker_reports, worker_reports_known) = match db.mission_workers_with_report() {
+                Ok(rows) => (rows, true),
+                Err(e) => {
+                    unknowns.push(SweepUnknown {
+                        scope: "mission_log".into(),
+                        reason: format!("Could not read mission worker reports: {e}"),
+                    });
+                    (BTreeSet::new(), false)
+                }
+            };
+            (
+                notifs,
+                landings,
+                prs,
+                revivals,
+                mission_statuses,
+                shepherd_ids,
+                worker_reports,
+                worker_reports_known,
+            )
+        }
+        Err(e) => {
+            unknowns.push(SweepUnknown {
+                scope: "vapor.db".into(),
+                reason: format!("Could not open Vapor store: {e}"),
+            });
+            (
+                BTreeSet::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                false,
+            )
+        }
+    };
 
     // Discover Vapor-managed mission worktrees under ~/.local/state/vapor/worktrees.
     let state_dir = state.effective_home_dir().join(".local/state/vapor");
@@ -356,6 +377,7 @@ pub(crate) fn collect_and_evaluate(
                             vapor_mission_id: Some(m),
                             vapor_worker_name: Some(w),
                             mission_status: st,
+                            in_scope: true,
                         },
                     );
                     path_to_root.insert(key, Some(root.clone()));
@@ -412,6 +434,7 @@ pub(crate) fn collect_and_evaluate(
                             vapor_mission_id: Some(m),
                             vapor_worker_name: Some(w),
                             mission_status: st,
+                            in_scope: true,
                         },
                     );
                     path_to_root.insert(key, Some(root.clone()));
@@ -484,42 +507,81 @@ pub(crate) fn collect_and_evaluate(
         }
     }
 
-    // Build SessionFacts (apply folder filter ONLY after building canonical worktree / path).
-    let mut sessions = Vec::with_capacity(raw_tasks.len());
+    // Pass 1: inspect Git checkouts for in-scope tasks first so `inspected_roots` holds
+    // every canonical repository root touched by `--dir` (or all tasks when unfiltered).
+    let mut task_scope: Vec<(bool, bool, Option<PathBuf>)> = Vec::with_capacity(raw_tasks.len());
     for task in &raw_tasks {
         let cwd_path = Path::new(&task.cwd);
         let folder_missing = !task.cwd.trim().is_empty() && !cwd_path.exists();
-        let matches_dir = folder_filter.as_ref().is_none_or(|filter| {
-            let candidate = cwd_path
+        let canon_cwd = (!folder_missing && !task.cwd.trim().is_empty()).then(|| {
+            cwd_path
                 .canonicalize()
-                .unwrap_or_else(|_| cwd_path.to_path_buf());
+                .unwrap_or_else(|_| cwd_path.to_path_buf())
+        });
+        let in_scope = folder_filter.as_ref().is_none_or(|filter| {
+            let candidate = canon_cwd.as_deref().unwrap_or(cwd_path);
             candidate.starts_with(filter)
         });
-        if !matches_dir {
-            continue;
-        }
         let is_live = matches!(
             task.state,
             TaskState::Launching | TaskState::Working | TaskState::Waiting | TaskState::Idle
         );
         let age = now.saturating_sub(task.updated_at_secs);
-        // Only spend Git inspection budget on live sessions or ended sessions within lookback
-        // (plus ended sessions with a mission folder / unmerged candidate).
-        let should_inspect_git = !folder_missing
+        let should_inspect_git = in_scope
+            && !folder_missing
             && !task.cwd.trim().is_empty()
             && (is_live || request.since_secs == 0 || age <= request.since_secs);
-        let canonical_worktree = if task.cwd.trim().is_empty() {
-            None
-        } else {
+        if should_inspect_git {
             inspect_candidate(
                 cwd_path,
                 None,
-                !should_inspect_git,
+                false,
                 &mut inspected_roots,
                 &mut unknowns,
                 &mut worktrees_unreadable,
                 &mut truncated,
-            )
+            );
+        }
+        task_scope.push((in_scope, folder_missing, canon_cwd));
+    }
+
+    // Pass 2: build SessionFacts for ALL host tasks (marking `in_scope`) so supersession and
+    // active checkout co-ownership still see out-of-filter live or resuming sessions.
+    let inspected_root_paths: Vec<(PathBuf, String)> = inspected_roots
+        .keys()
+        .map(|root| (PathBuf::from(root), root.clone()))
+        .collect();
+    let mut sessions = Vec::with_capacity(raw_tasks.len());
+    for (task, (in_scope, folder_missing, canon_cwd)) in raw_tasks.iter().zip(task_scope) {
+        let cwd_path = Path::new(&task.cwd);
+        let is_live = matches!(
+            task.state,
+            TaskState::Launching | TaskState::Working | TaskState::Waiting | TaskState::Idle
+        );
+        let canonical_worktree = if task.cwd.trim().is_empty() {
+            None
+        } else if let Some(cached) = inspect_candidate(
+            cwd_path,
+            None,
+            true,
+            &mut inspected_roots,
+            &mut unknowns,
+            &mut worktrees_unreadable,
+            &mut truncated,
+        ) {
+            Some(cached)
+        } else if !in_scope
+            && is_live
+            && let Some(canon) = canon_cwd.as_deref()
+        {
+            // Out-of-filter live session sharing an inspected Git checkout root (zero extra git calls).
+            inspected_root_paths
+                .iter()
+                .filter(|(root_path, _)| canon.starts_with(root_path))
+                .max_by_key(|(root_path, _)| root_path.as_os_str().len())
+                .map(|(_, root)| root.clone())
+        } else {
+            None
         };
 
         let (pid_alive, pid_reused) = if is_live {
@@ -585,11 +647,11 @@ pub(crate) fn collect_and_evaluate(
         let resumed_from = task
             .facets
             .get(RESUME_FACET)
-            .and_then(|v| v["from"].as_str().or_else(|| v["id"].as_str()))
+            .and_then(|v| v["from"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let earlier_conversations = task
+        let mut earlier_conversations: Vec<String> = task
             .facets
             .get(crate::tasks::EARLIER)
             .and_then(|v| v.as_array())
@@ -600,6 +662,15 @@ pub(crate) fn collect_and_evaluate(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
+        if let Some(resumed_conv) = task
+            .facets
+            .get(RESUME_FACET)
+            .and_then(|v| v["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            earlier_conversations.push(resumed_conv.to_owned());
+        }
 
         let (mission_id, mission_role) = match mission_of(task) {
             Some((id, Role::Chat)) => (Some(id.to_owned()), Some(MissionSessionRole::Chat)),
@@ -654,12 +725,14 @@ pub(crate) fn collect_and_evaluate(
             mission_status,
             mission_worker_reported,
             is_shepherd_session,
+            in_scope,
         });
     }
 
     // Filter PRs, revivals, and landings when --dir scopes the sweep to a single folder.
     let scoped_session_ids: BTreeSet<String> = sessions
         .iter()
+        .filter(|s| s.in_scope)
         .flat_map(|s| std::iter::once(s.id.clone()).chain(s.wrapper_session_id.clone()))
         .collect();
     let (prs, revivals, landings) = if folder_filter.is_some() {
@@ -703,6 +776,7 @@ pub(crate) fn collect_and_evaluate(
         unknowns,
         worktrees_unreadable,
         truncated,
+        worker_reports_known,
     };
     evaluate_session_sweep(&input)
 }
@@ -815,9 +889,15 @@ fn inspect_worktree(
     }
 
     if !evidence.unborn_head {
+        if Instant::now() >= deadline {
+            return Err("Git inspection timed out before branch status completed.".into());
+        }
         evidence.has_remote = run_git(root, &["remote"], budget())
             .map(|r| !r.trim().is_empty())
             .unwrap_or(false);
+        if Instant::now() >= deadline {
+            return Err("Git inspection timed out before branch comparison completed.".into());
+        }
         if let Some(base) = detect_base_ref(root, budget()) {
             let on_default = evidence
                 .branch
@@ -829,8 +909,8 @@ fn inspect_worktree(
                 // ahead of the remote default branch.
                 if !evidence.has_upstream && base.starts_with("refs/remotes/") {
                     let range = format!("{base}..HEAD");
-                    if let Ok(count_str) = run_git(root, &["rev-list", "--count", &range], budget())
-                        && let Ok(ahead) = count_str.trim().parse::<usize>()
+                    let count_str = run_git(root, &["rev-list", "--count", &range], budget())?;
+                    if let Ok(ahead) = count_str.trim().parse::<usize>()
                         && ahead > 0
                     {
                         evidence.has_upstream = true;
@@ -839,9 +919,8 @@ fn inspect_worktree(
                 }
             } else {
                 let range = format!("{base}..HEAD");
-                if let Ok(count_str) = run_git(root, &["rev-list", "--count", &range], budget())
-                    && let Ok(ahead) = count_str.trim().parse::<usize>()
-                {
+                let count_str = run_git(root, &["rev-list", "--count", &range], budget())?;
+                if let Ok(ahead) = count_str.trim().parse::<usize>() {
                     evidence.ahead_of_base = ahead;
                     if ahead > 0
                         && ahead <= MAX_CHERRY_COMMITS
@@ -867,6 +946,7 @@ fn inspect_worktree(
         vapor_mission_id: None,
         vapor_worker_name: None,
         mission_status: None,
+        in_scope: true,
     })
 }
 
@@ -1299,5 +1379,59 @@ mod tests {
         let report: SessionSweepReport = serde_json::from_slice(&body).unwrap();
         assert_eq!(report.findings.len(), 1, "{report:?}");
         assert_eq!(report.findings[0].session_id.as_deref(), Some("other-sess"));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_dir_filter_respects_sibling_active_coowner_and_resume_facet_conversation() {
+        let dir = crate::TempDir::new("sweep-dir-scope");
+        let repo = dir.join("repo");
+        let api = repo.join("packages/api");
+        let web = repo.join("packages/web");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::create_dir_all(&web).unwrap();
+        init_repo(&repo);
+
+        // Dirty file in repo root while a live session works in packages/web.
+        std::fs::write(repo.join("README.md"), "in progress\n").unwrap();
+
+        let state = test_daemon(&dir);
+        let mut closed_api = task(&state, "t-closed-api", &api, TaskState::Exited);
+        closed_api.headline = crate::tasks::CLOSED_IN_REX.into();
+        let mut active_web = task(&state, "t-active-web", &web, TaskState::Working);
+        active_web.pid = Some(std::process::id());
+        active_web.rex_block = None;
+
+        // Ended session in packages/api resumed in repo root with RESUME_FACET["id"] while Launching.
+        let mut ended_resume = task(&state, "t-ended-resume", &api, TaskState::Failed);
+        ended_resume.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            serde_json::json!({"id": "conv-resumed-1", "account_id": "codex:a"}),
+        );
+        let mut launching_successor = task(&state, "t-launching-next", &repo, TaskState::Launching);
+        launching_successor.pid = Some(std::process::id());
+        launching_successor.rex_block = None;
+        launching_successor.updated_at_secs = DaemonState::now_secs();
+        launching_successor.facets.insert(
+            RESUME_FACET.into(),
+            serde_json::json!({"id": "conv-resumed-1", "account_id": "codex:a"}),
+        );
+
+        {
+            let mut tasks = state.hold_tasks();
+            tasks.upsert(closed_api);
+            tasks.upsert(active_web);
+            tasks.upsert(ended_resume);
+            tasks.upsert(launching_successor);
+        }
+
+        let report = collect_and_evaluate(
+            &state,
+            &SessionSweepRequest {
+                folder: Some(api.to_string_lossy().into_owned()),
+                ..SessionSweepRequest::default()
+            },
+        );
+        assert!(report.findings.is_empty(), "{report:?}");
     }
 }

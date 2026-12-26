@@ -582,10 +582,23 @@ impl VaporStore {
 
     /// Lists unacknowledged [`RevivalPacket`]s for `host`, oldest first.
     pub fn pr_revivals_list(&self, host: &str, limit: usize) -> Result<Vec<RevivalPacket>, String> {
+        Ok(self
+            .pr_revivals_with_created(host, limit)?
+            .into_iter()
+            .map(|(packet, _)| packet)
+            .collect())
+    }
+
+    /// Lists unacknowledged [`RevivalPacket`]s with their persisted `created_at_secs`, oldest first.
+    pub fn pr_revivals_with_created(
+        &self,
+        host: &str,
+        limit: usize,
+    ) -> Result<Vec<(RevivalPacket, u64)>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = &guard.conn;
         let rows = conn.query(
-            "SELECT packet_json FROM pr_revivals
+            "SELECT packet_json, created_at_secs FROM pr_revivals
              WHERE host = ?1 AND acked_at_secs IS NULL
              ORDER BY created_at_secs ASC
              LIMIT ?2",
@@ -596,7 +609,10 @@ impl VaporStore {
         )?;
         Ok(rows
             .iter()
-            .filter_map(|row| serde_json::from_str::<RevivalPacket>(&row.get_string(0)).ok())
+            .filter_map(|row| {
+                let packet = serde_json::from_str::<RevivalPacket>(&row.get_string(0)).ok()?;
+                Some((packet, row.get_u64(1)))
+            })
             .collect())
     }
 
