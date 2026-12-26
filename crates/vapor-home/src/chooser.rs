@@ -483,6 +483,11 @@ impl Chooser {
 
 /// `Models` and what the keys do here.
 fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
+    if pick.choice(home).searches_openrouter() {
+        let key = ends::key(cx, "Enter search", "↵ search");
+        return Line::heading(LIST, "Models")
+            .right(ends::keys(&[(key, Hit::Start), ("Esc undo", Hit::Undo)]));
+    }
     // With nothing written, Enter only keeps the choice.
     let does = if text { "start" } else { "choose" };
     let (enter, save) = match cx.width {
@@ -505,7 +510,9 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
 /// person chose one.
 fn listed(choice: &Choice, home: &Home) -> String {
     let mut words = words(choice);
-    if let Target::Model(family) = choice.target {
+    if choice.openrouter_model.is_none()
+        && let Target::Model(family) = choice.target
+    {
         words = words.replacen(family.name(), &picker::name(family, home), 1);
     }
     let chosen = choice

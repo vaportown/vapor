@@ -76,7 +76,7 @@ pub enum Family {
     DeepSeek,
     Glm,
     Mistral,
-    /// Search any OpenRouter model in the pane.
+    /// Search OpenRouter or run the model picked there.
     OpenRouter,
     /// A model that runs on this machine through OpenCode.
     Local,
@@ -191,9 +191,47 @@ pub enum Target {
     Mission,
 }
 
+/// The ID in a search result. The OpenCode pane checks availability and price again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct OpenRouterModel(Box<str>);
+
+impl OpenRouterModel {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OpenRouterModel {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        if !valid_openrouter_model(&id) {
+            return Err("Choose an OpenRouter model by organization/model.");
+        }
+        Ok(Self(id.into_boxed_str()))
+    }
+}
+
+pub fn valid_openrouter_model(id: &str) -> bool {
+    let id = id.strip_suffix(":free").unwrap_or(id);
+    id.len() <= 160
+        && id.split_once('/').is_some_and(|(org, name)| {
+            !matches!(org, "openrouter" | "vapor")
+                && [org, name].iter().all(|s| {
+                    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                })
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Choice {
     pub target: Target,
+    /// Only for an OpenRouter result. Older requests chose the model in the session pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_model: Option<OpenRouterModel>,
     /// Absent when the model sets its own effort, and for a mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
@@ -206,6 +244,12 @@ pub struct Choice {
     /// The login to start on, and no other. Absent means that Vapor chooses one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+}
+
+impl Choice {
+    pub fn searches_openrouter(&self) -> bool {
+        self.target == Target::Model(Family::OpenRouter) && self.openrouter_model.is_none()
+    }
 }
 
 /// Whether some login can run a model now.
@@ -1234,6 +1278,7 @@ impl Home {
             models: Vec::new(),
             choices: Choices {
                 default: Choice {
+                    openrouter_model: None,
                     target: Target::Model(Family::Opus),
                     effort: Some(Effort::Max),
                     ultra: false,
@@ -1802,6 +1847,7 @@ mod tests {
             key: "k".into(),
             prompt: "Fix it".into(),
             choice: Choice {
+                openrouter_model: None,
                 target: Target::Model(Family::DeepSeek),
                 effort: None,
                 ultra: false,

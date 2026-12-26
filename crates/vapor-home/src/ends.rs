@@ -82,6 +82,10 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
             _ => name.or(20, ""),
         });
     }
+    if let Some(id) = &choice.openrouter_model {
+        words.push(Token::title(Tone::Changed, id.as_str(), 18));
+        return words;
+    }
     let (full, name) = (picker::full(family, home), picker::name(family, home));
     let same = usual.target == choice.target && name == family.name();
     let model = Token::new(tone(same), &*full);
@@ -384,6 +388,7 @@ pub(crate) fn low_foot(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Enter {
     Start,
+    Search,
     /// A list is open, and nothing is written yet.
     Choose,
     /// It does what a command says.
@@ -396,6 +401,7 @@ pub(crate) enum Enter {
 pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let (does, hit) = match enter {
         Enter::Start => ("start", Hit::Start),
+        Enter::Search => ("search", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
         Enter::Run => ("run", Hit::Start),
         Enter::Open => ("open", Hit::Open),
@@ -421,7 +427,7 @@ pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot 
         Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),
         Target::Model(family) => {
             let level = level_in_words(choice.effort, choice.ultra);
-            let (long, short) = (release(family, home), picker::full(family, home));
+            let (long, short) = (release(&choice, family, home), picker::full(family, home));
             let words = Token::new(Tone::Dim, format!("{long}{level}"));
             words.or(20, format!("{short}{level}")).or(40, "")
         }
@@ -466,11 +472,19 @@ fn written_out(choice: &Choice, home: &Home) -> Vec<Token> {
         return vec![Token::new(Tone::Dim, "a manager picks the models")];
     };
     let login = login(choice, home);
-    whole(&release(family, home), choice.effort, choice.ultra, login)
+    whole(
+        &release(choice, family, home),
+        choice.effort,
+        choice.ultra,
+        login,
+    )
 }
 
 /// The release as its client writes it, once a login has said it.
-fn release(family: Family, home: &Home) -> String {
+fn release(choice: &Choice, family: Family, home: &Home) -> String {
+    if let Some(id) = &choice.openrouter_model {
+        return id.as_str().into();
+    }
     let release = picker::find(home, family).and_then(|m| m.release.clone());
     release.unwrap_or_else(|| picker::full(family, home))
 }
@@ -549,6 +563,9 @@ pub(crate) fn foot_of_started(
 
 /// `Opus max with Ultra` in a sentence.
 pub(crate) fn said(choice: &Choice, home: &Home) -> String {
+    if let Some(id) = &choice.openrouter_model {
+        return id.as_str().into();
+    }
     let Target::Model(family) = choice.target else {
         return "a mission".into();
     };

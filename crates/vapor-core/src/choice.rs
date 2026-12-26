@@ -50,7 +50,11 @@ pub fn first_model(choices: &Choices, client: Client) -> Family {
 /// The same model or mission at the same level, with the same switch, on the same login. The
 /// folder doesn't count.
 pub fn same(a: &Choice, b: &Choice) -> bool {
-    a.target == b.target && a.effort == b.effort && a.ultra == b.ultra && a.login == b.login
+    a.target == b.target
+        && a.openrouter_model == b.openrouter_model
+        && a.effort == b.effort
+        && a.ultra == b.ultra
+        && a.login == b.login
 }
 
 /// Makes a choice the default: its client, its model for that client, and its effort for
@@ -146,12 +150,33 @@ mod tests {
 
     fn model(family: Family, effort: Effort) -> Choice {
         Choice {
+            openrouter_model: None,
             target: Target::Model(family),
             effort: Some(effort),
             ultra: false,
             folder: None,
             login: None,
         }
+    }
+
+    #[test]
+    fn recent_choices_distinguish_two_openrouter_models() {
+        let mut choices = Home::empty().choices;
+        for id in ["lab/a", "lab/b", "lab/a"] {
+            let mut choice = model(Family::OpenRouter, Effort::Low);
+            choice.effort = None;
+            choice.openrouter_model = Some(id.to_owned().try_into().unwrap());
+            remember(&mut choices, &choice);
+        }
+        assert_eq!(choices.recent.len(), 2);
+        assert_eq!(
+            choices.recent[0]
+                .openrouter_model
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "lab/a"
+        );
     }
 
     #[test]
@@ -234,6 +259,7 @@ mod tests {
         make_default(
             &mut choices,
             &Choice {
+                openrouter_model: None,
                 target: Target::Mission,
                 effort: None,
                 ultra: false,

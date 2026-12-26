@@ -1252,6 +1252,7 @@ async fn a_full_group_keeps_its_tabs_and_reports_its_current_name() {
     });
     tests::until(&state, Rex::Connected).await;
     let session = |key: &str| NewSession {
+        openrouter_model: None,
         key: key.into(),
         prompt: "Fix the build".into(),
         title: None,

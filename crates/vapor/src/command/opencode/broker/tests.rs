@@ -1069,6 +1069,22 @@ fn pin_list_excludes_invalid_and_duplicate_entries_and_supports_search() {
     assert_eq!(all.matches("lab/").count(), 2);
     assert!(!all.contains("revision"));
 
+    // [prompt.models] The screen uses the CLI's filters, including the ZDR
+    // requirement when the person asks to see all matches.
+    use vapor_home::openrouter::Catalog as _;
+    let screen = crate::command::opencode::account::Models {
+        catalog: catalog.clone(),
+        signals: SearchSignals::default(),
+    };
+    let filtered = screen.search("lab/", false);
+    assert_eq!(filtered.hidden, 2);
+    assert!(filtered.models.is_empty());
+    let all = screen.search("LAB/ NEW", true);
+    assert_eq!(all.models.len(), 1);
+    assert_eq!(all.models[0].id.as_str(), "lab/new");
+    assert!(all.models[0].price.ends_with("/M"));
+    assert!(screen.search("duplicate", true).models.is_empty());
+
     let ow_only = listed(
         &catalog,
         &SearchFilter {
@@ -1147,6 +1163,28 @@ async fn the_interactive_picker_supports_curated_picks_and_live_openrouter_searc
         );
     }
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn openrouter_search_reads_the_catalog_without_starting_or_spending() {
+    use vapor_home::openrouter::Catalog as _;
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let before = wallet.read().unwrap();
+    for (mode, count) in [(Outcome::Complete, 1), (Outcome::NoZdr, 0)] {
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let account = super::super::Account {
+            wallet: wallet.clone(),
+            router: Router::Fixture(fixture.host),
+        };
+        let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+        let models = account.models(&login, true).await.unwrap();
+        for all in [false, true] {
+            assert_eq!(models.search("MiStral flash", all).models.len(), count);
+        }
+        assert_eq!(wallet.read().unwrap(), before);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

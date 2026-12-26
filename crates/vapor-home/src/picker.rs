@@ -17,8 +17,8 @@ use vapor_core::strength;
 use vapor_core::usage_outlook::{back, when};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, Room, Target,
-    Window,
+    Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, OpenRouterModel,
+    Room, Target, Window,
 };
 use vapor_proto::settings::Quality;
 
@@ -52,6 +52,8 @@ pub(crate) enum Hit {
     Keys,
     MakeDefault,
     Pick(Word),
+    OpenRouter(OpenRouterModel),
+    Filters,
     /// Chooses this login for the next start. Only its own page has it.
     Login(String),
 }
@@ -90,6 +92,8 @@ pub(crate) fn room(target: Target, home: &Home) -> Room {
 #[serde(default)]
 pub(crate) struct Pick {
     target: Option<Target>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) openrouter_model: Option<OpenRouterModel>,
     /// The level they asked for. It stays while they look at a model that lacks it.
     effort: Option<Effort>,
     /// Whether it may split large tasks among agents.
@@ -130,6 +134,7 @@ impl Pick {
     pub(crate) fn of(choice: &Choice) -> Self {
         Self {
             target: Some(choice.target),
+            openrouter_model: choice.openrouter_model.clone(),
             effort: choice.effort,
             ultra: Some(choice.ultra),
             folder: choice.folder.clone(),
@@ -224,6 +229,10 @@ impl Pick {
         };
         let folder = self.folder.as_ref().or(home.choices.folders.first());
         Choice {
+            openrouter_model: self
+                .openrouter_model
+                .clone()
+                .filter(|_| target == Target::Model(Family::OpenRouter)),
             target,
             effort,
             ultra,
@@ -236,6 +245,7 @@ impl Pick {
     pub(crate) fn with(&self, target: Target) -> Self {
         Self {
             target: Some(target),
+            openrouter_model: None,
             ..self.clone()
         }
     }
@@ -247,7 +257,7 @@ impl Pick {
             login: None,
             ..self.wanted(home)
         };
-        !choice::same(&choice, &Self::default().wanted(home))
+        !choice.searches_openrouter() && !choice::same(&choice, &Self::default().wanted(home))
     }
 
     /// One level up, then the highest one with Ultra, and then the lowest again. A model that
@@ -298,11 +308,13 @@ impl Pick {
         match word {
             Word::Again(choice) => {
                 self.target = Some(choice.target);
+                self.openrouter_model = choice.openrouter_model.clone();
                 self.effort = choice.effort;
                 self.ultra = Some(choice.ultra);
                 self.login = choice.login.clone();
             }
             Word::Client(client) => {
+                self.openrouter_model = None;
                 let usual = choice::first_model(&home.choices, *client);
                 let row = home.models.iter().find(|row| row.client == *client);
                 let families = || row.iter().flat_map(|r| &r.models).map(|m| m.family);
@@ -312,7 +324,10 @@ impl Pick {
                 let family = family.or_else(|| families().next());
                 self.target = family.map(Target::Model).or(self.target);
             }
-            Word::Target(target) => self.target = Some(*target),
+            Word::Target(target) => {
+                self.target = Some(*target);
+                self.openrouter_model = None;
+            }
             Word::Effort(Effort::Ultra) => {
                 self.ultra = Some(true);
                 if !self.wanted(home).effort.is_none_or(goes_with_ultra) {
@@ -582,6 +597,9 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
     let who = match (refusal(pick, home, cx), &names[..]) {
         (Some(why), _) => why,
+        (None, _) if choice.searches_openrouter() => {
+            "Press Enter to search. Choosing a model returns you to your draft.".into()
+        }
         (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
         (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
         (None, []) => String::new(),
@@ -646,7 +664,7 @@ fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
 // ---- The lists ----
 
 /// The part of a list that shows: a phone's keyboard covers the rest.
-fn shown(at: usize, len: usize, most: usize, cx: &Cx) -> std::ops::Range<usize> {
+pub(crate) fn shown(at: usize, len: usize, most: usize, cx: &Cx) -> std::ops::Range<usize> {
     let most = if cx.narrow() { 4 } else { most };
     let top = (at + 1).saturating_sub(most);
     top..len.min(top + most)
@@ -983,6 +1001,7 @@ pub(crate) mod tests {
 
     fn model(family: Family, effort: Effort) -> Choice {
         Choice {
+            openrouter_model: None,
             target: Target::Model(family),
             effort: Some(effort),
             ultra: false,
@@ -1002,6 +1021,7 @@ pub(crate) mod tests {
             model(Family::Sol, Effort::Max),
             model(Family::Astra, Effort::Low),
             Choice {
+                openrouter_model: None,
                 target: Target::Mission,
                 effort: None,
                 ultra: false,

@@ -25,6 +25,7 @@ fn full(family: Family, effort: Effort) -> Try {
 fn stand_in(family: Family, effort: Effort) -> Instead {
     Instead {
         choice: Choice {
+            openrouter_model: None,
             target: Target::Model(family),
             effort: Some(effort),
             ultra: false,

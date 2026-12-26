@@ -333,6 +333,7 @@ async fn create(
         })?;
         if first && new.by == Author::Person && schedule.is_none() {
             let choice = Choice {
+                openrouter_model: None,
                 target: Target::Mission,
                 effort: None,
                 ultra: false,
@@ -481,6 +482,7 @@ pub(crate) async fn fresh_chat(
     let (log, mission) = found.await?;
     let choice = mission_choice(state, &mission);
     let new = NewSession {
+        openrouter_model: None,
         key,
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),

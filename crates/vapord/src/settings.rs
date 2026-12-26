@@ -830,6 +830,7 @@ mod tests {
         let dir = crate::TempDir::new("settings-saved-model");
         let state = daemon(&dir);
         let start = |target, effort| Choice {
+            openrouter_model: None,
             target,
             effort,
             ultra: false,

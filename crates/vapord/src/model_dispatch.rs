@@ -143,6 +143,7 @@ impl DaemonState {
         let home = self.effective_home_dir();
         let folder = folder(&home, &choices, &req).map_err(|why| refuse(&why))?;
         let new = NewSession {
+            openrouter_model: None,
             key,
             prompt: req.prompt,
             title: None,
@@ -446,6 +447,7 @@ mod tests {
     fn choices(default: Target) -> Choices {
         let mut choices = Home::empty().choices;
         choices.default = Choice {
+            openrouter_model: None,
             target: default,
             effort: None,
             ultra: false,

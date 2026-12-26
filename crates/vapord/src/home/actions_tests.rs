@@ -31,6 +31,7 @@ pub(crate) async fn with_logins(state: DaemonState) -> DaemonState {
 
 fn session(key: &str, prompt: &str) -> NewSession {
     NewSession {
+        openrouter_model: None,
         key: key.into(),
         prompt: prompt.into(),
         title: None,
@@ -503,6 +504,40 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
 }
 
 #[tokio::test]
+async fn openrouter_keeps_the_chosen_model_in_the_task() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let profile = state
+        .effective_home_dir()
+        .join(".local/share/vapor-opencode");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join("allowance.json"),
+        r#"{"connection":{"kind":"test"}}"#,
+    )
+    .unwrap();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let id = "0123456789abcdef0123456789abcdef";
+    let request = serde_json::from_value(json!({
+        "do":"start", "key":id, "prompt":"Look around",
+        "choice":{"target":{"model":"openrouter"}, "openrouter_model":"lab/coder", "folder":"/"}
+    }))
+    .unwrap();
+    assert_eq!(
+        crate::home::carry_out(&state, request).await,
+        HomeReply::Started { id: id.into() }
+    );
+    let task = state.get_task(id).unwrap();
+    assert_eq!(
+        Started::of(&task).unwrap().release.as_deref(),
+        Some("lab/coder")
+    );
+    assert_eq!(task.prompt, "Look around");
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+#[tokio::test]
 async fn the_screen_hears_the_new_session() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -510,6 +545,7 @@ async fn the_screen_hears_the_new_session() {
     until(&state, Rex::Connected).await;
     let ask = async |key: &str| {
         let choice = Choice {
+            openrouter_model: None,
             target: vapor_proto::home::Target::Model(Family::Fable),
             effort: None,
             ultra: false,
@@ -615,6 +651,7 @@ async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
         state.upsert_account(row).await.unwrap();
     };
     let choice = |family, effort| Choice {
+        openrouter_model: None,
         target: Target::Model(family),
         effort: Some(effort),
         ultra: false,
@@ -1061,6 +1098,7 @@ async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() 
         HomeReply::Draft {
             prompt: task.prompt.clone(),
             choice: Choice {
+                openrouter_model: None,
                 target: vapor_proto::home::Target::Model(Family::Fable),
                 effort: Some(Effort::High),
                 ultra: false,
@@ -2001,6 +2039,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
     let first = "0123456789abcdef0123456789abcdef";
     let second = "fedcba9876543210fedcba9876543210";
     let choice = Choice {
+        openrouter_model: None,
         target: vapor_proto::home::Target::Model(Family::Fable),
         effort: Some(Effort::High),
         ultra: false,

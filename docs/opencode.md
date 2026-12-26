@@ -8,7 +8,11 @@ vapor opencode status --json
 
 Run `vapor opencode` in your own terminal. If that isn't a Rex pane, a new tab in Rex opens for it. Type `l` for local Ollama or `o` for paid OpenRouter. Press Enter at the source prompt to cancel. OpenCode runs outside the subscription pool. By default it starts in auto mode (`--auto`) and honors Vapor's `approve-permissions`, `continue-turns`, and weekly allowance settings; pass `--no-auto-approve`, `--approvals review|off`, or `--no-auto-continue` to restrict a session.
 
-After setup, run `vapor` to open the Vapor screen. Press Tab at the prompt to see the OpenCode row. Choose the model marked `local` for Ollama, a suggested OpenRouter model marked `$`, or **Search OpenRouter** to search OpenRouter models. After you send the prompt, open the session's pane to review the model, price ceiling, and folder before confirming the start.
+After setup, run `vapor` and press Tab at the prompt to see the OpenCode row. Choose the model marked `local` for Ollama, a suggested OpenRouter model marked `$`, or **Search OpenRouter**.
+
+In **Search OpenRouter**, type part of a model name or ID. Use ↑ and ↓ to move through the results. Press `*` to include models outside the default price and ranking filters. Press Enter to choose a model and return to your draft, or Esc to go back to the list. Your draft stays unsent.
+
+Press Enter at the work prompt to send it. Open the session's pane to review the model, price ceiling, and folder before confirming the start.
 
 To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
 

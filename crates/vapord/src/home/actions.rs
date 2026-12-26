@@ -20,7 +20,9 @@ use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
 use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role, Target};
+use vapor_proto::home::{
+    Choice, Client, Effort, Family, HomeReply, OpenRouterModel, Refusal, Role, Target,
+};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
     AccountRecord, FIRST_LOGIN, HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind,
@@ -41,6 +43,7 @@ pub(crate) struct NewSession {
     /// Absent: the prompt gives the title.
     pub(crate) title: Option<String>,
     pub(crate) family: Family,
+    pub(crate) openrouter_model: Option<OpenRouterModel>,
     pub(crate) effort: Option<Effort>,
     /// Splitting large tasks among agents, where the model can.
     pub(crate) ultra: bool,
@@ -162,6 +165,7 @@ pub(crate) async fn start(
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
     choice.folder = Some(folder.clone());
     let mut new = NewSession {
+        openrouter_model: choice.openrouter_model.clone(),
         key: key.as_str().into(),
         prompt,
         title: None,
@@ -223,6 +227,10 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
                 .unwrap_or_else(|| vapor_core::choice::first_model(&models::choices(state), client))
         });
         let choice = Choice {
+            openrouter_model: wanted
+                .as_ref()
+                .filter(|s| s.family == Family::OpenRouter)
+                .and_then(|s| s.release.clone()?.try_into().ok()),
             target: Target::Model(family),
             effort: wanted.as_ref().and_then(|s| s.effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
@@ -420,6 +428,15 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
     let effort = new.effort.or_else(|| models::usual(state, new.family));
     let mut started = Started::new(new.family, effort);
+    if let Some(id) = new.openrouter_model {
+        if new.family != Family::OpenRouter {
+            return Err(No::new(
+                Refusal::Failed,
+                "Choose an OpenRouter model in Search OpenRouter.",
+            ));
+        }
+        started.release = Some(id.as_str().to_owned());
+    }
     started.ultra = started.ultra.or(new.ultra.then_some(true));
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some(login) = new.login {

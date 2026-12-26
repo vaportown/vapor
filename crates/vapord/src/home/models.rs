@@ -324,6 +324,7 @@ impl Shelf {
         let (runs, login) = self.counterpart(state, &wish, None)?;
         Some(Instead {
             choice: Choice {
+                openrouter_model: None,
                 target: Target::Model(runs.family),
                 effort: runs.effort,
                 ultra: runs.ultra == Some(true),
@@ -1018,6 +1019,7 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
         let family = rows[0].models[0].family;
         launch(&state, family, None).unwrap();
         let paid = Choice {
+            openrouter_model: None,
             target: Target::Model(family),
             effort: None,
             ultra: false,

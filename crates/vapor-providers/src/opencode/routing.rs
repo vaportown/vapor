@@ -115,18 +115,7 @@ pub fn reviewed_by_id(id: &str) -> Option<&'static Reviewed> {
     REVIEWED.iter().find(|model| model.id == id)
 }
 
-pub fn valid_model(id: &str) -> bool {
-    let id = id.strip_suffix(":free").unwrap_or(id);
-    id.len() <= 160
-        && id.split_once('/').is_some_and(|(org, name)| {
-            !matches!(org, "openrouter" | "vapor")
-                && [org, name].iter().all(|s| {
-                    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-                        && s.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                })
-        })
-}
+pub use vapor_proto::home::valid_openrouter_model as valid_model;
 
 fn valid_tag(tag: &str) -> bool {
     !tag.is_empty()

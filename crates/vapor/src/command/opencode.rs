@@ -966,6 +966,29 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
     finish(personal(action, None, None).await?).await
 }
 
+/// Only a person opening search can request the catalog. The screen gets neither
+/// the login nor a way to start a session from a search query.
+pub(crate) async fn openrouter_models() -> Result<Box<dyn vapor_home::openrouter::Catalog>, String>
+{
+    crate::client::require_person_context("OpenCode")?;
+    let _ = secrets::protect_process();
+    let account = Account {
+        wallet: assist::inspect_wallet(&profile_path()?)?,
+        router: Router::OpenRouter,
+    };
+    let login = account
+        .load()?
+        .ok_or("OpenRouter is disconnected. Run vapor opencode login.")?;
+    let models = account.models(&login, true).await?;
+    if models.catalog.offers().next().is_none() {
+        return Err(
+            "No eligible OpenRouter models with Zero Data Retention. Check your OpenRouter access."
+                .into(),
+        );
+    }
+    Ok(Box::new(models))
+}
+
 async fn personal(
     action: Action,
     conversation: Option<Conversation>,
@@ -1076,11 +1099,13 @@ async fn personal(
             };
             match action {
                 Action::Models { filter } => {
-                    let (catalog, signals) = tokio::join!(
-                        account.router.catalog(&login, filter.zdr_only),
-                        account.router.search_signals(&login),
-                    );
-                    account::print_models(&catalog?, &signals, &filter, &mut io::stdout().lock())?;
+                    let models = account.models(&login, filter.zdr_only).await?;
+                    account::print_models(
+                        &models.catalog,
+                        &models.signals,
+                        &filter,
+                        &mut io::stdout().lock(),
+                    )?;
                 }
                 Action::Usage => {
                     if account.status(&login).await? == account::Next::Fund {

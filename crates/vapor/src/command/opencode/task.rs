@@ -365,7 +365,8 @@ fn saved_options(task: &TaskRecord) -> Option<&serde_json::Value> {
 }
 
 fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
-    let family = Started::of(task).map(|started| started.family);
+    let started = Started::of(task);
+    let family = started.as_ref().map(|started| started.family);
     let family = family.filter(|family| family.client() == Client::OpenCode);
     // The normal local and paid start paths still check availability and ask for confirmation.
     let saved = saved_options(task)
@@ -403,8 +404,12 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
         });
     }
     if family == Family::OpenRouter {
+        let model = started.and_then(|choice| choice.release);
+        if model.as_deref().is_some_and(|id| !valid_model(id)) {
+            return Err("Choose another model in Search OpenRouter.".into());
+        }
         return Ok(Action::Start {
-            model: None,
+            model,
             openrouter: true,
             flags: LaunchFlags::default(),
         });
@@ -707,6 +712,27 @@ mod tests {
             })
         );
         assert!(of("opus").is_err());
+    }
+
+    #[test]
+    fn openrouter_starts_with_the_model_chosen_in_the_prompt() {
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+            "facets": {Started::FACET: {"family": "openrouter", "release": "lab/coder"}},
+        }))
+        .unwrap();
+        assert_eq!(
+            action(Path::new("/"), &task),
+            Ok(Action::Start {
+                model: Some("lab/coder".into()),
+                openrouter: true,
+                flags: LaunchFlags::default(),
+            })
+        );
+        task.facets.get_mut(Started::FACET).unwrap()["release"] = json!("bad id");
+        assert!(action(Path::new("/"), &task).is_err());
     }
 
     #[test]

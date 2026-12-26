@@ -14,6 +14,7 @@ use crate::files::{Files, Found};
 use crate::fit::Token;
 use crate::history::History;
 use crate::names::{self, Command, Word};
+use crate::openrouter::{Reader, Search};
 use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
     Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
@@ -26,7 +27,9 @@ use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
 use vapor_core::choice;
-use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
+use vapor_proto::home::{
+    Choice, Family, Home, HomeReply, HomeRequest, OpenRouterModel, Secs, Target, TypedIn,
+};
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
@@ -61,6 +64,7 @@ pub struct Prompt {
     me: Option<String>,
     /// Only a running terminal looks up paths on disk.
     pub(crate) reader: Option<crate::run::FolderReader>,
+    pub(crate) openrouter: Reader,
     files: Option<Indexed>,
     /// Somebody may speak the prompt.
     voice: Dictation,
@@ -117,6 +121,7 @@ enum Under {
     },
     /// The folders, and the models to go back to.
     Folders(Folders, Option<Chooser>),
+    OpenRouter(Box<Search>, Option<Chooser>),
 }
 
 impl Under {
@@ -259,6 +264,7 @@ impl Default for Prompt {
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
+            openrouter: Reader::default(),
             files: None,
             voice: Dictation::default(),
             wish: None,
@@ -548,6 +554,7 @@ impl Prompt {
         }
         self.drop_typed();
         match word {
+            Word::Target(Target::Model(Family::OpenRouter)) => return self.search_openrouter(),
             Word::Folders => {
                 self.open_folders();
                 return Did::Done;
@@ -672,6 +679,50 @@ impl Prompt {
     fn open_models(&mut self, home: &Home) {
         self.taken.clear();
         self.under = Under::Models(Chooser::open(&self.pick, home));
+        // The highlighted row opens search again. Esc restores the chosen ID.
+        self.pick.openrouter_model = None;
+    }
+
+    fn search_openrouter(&mut self) -> Did {
+        let models = match mem::take(&mut self.under) {
+            Under::Models(models) => {
+                // An interrupted search leaves the draft with its earlier choice.
+                self.pick = models.before.clone();
+                Some(models)
+            }
+            _ => None,
+        };
+        self.started = None;
+        self.under = Under::OpenRouter(Box::new(Search::new(self.openrouter.load())), models);
+        Did::Done
+    }
+
+    fn choose_openrouter(&mut self, id: OpenRouterModel) {
+        self.pick = self.pick.with(Target::Model(Family::OpenRouter));
+        self.pick.openrouter_model = Some(id);
+        self.under = Under::Nothing;
+    }
+
+    fn search_key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let Under::OpenRouter(search, models) = &mut self.under else {
+            return Did::Pass;
+        };
+        if key.code == Code::Esc || (key.ctrl && key.code == Code::Char('c')) {
+            if let Some(models) = models {
+                self.pick = self.pick.with(Target::Model(Family::OpenRouter));
+                models.follow(&self.pick, home);
+            }
+            self.under = Under::back_to(models.take());
+        } else if key == Key::plain(Code::Enter) {
+            if search.failed() {
+                search.retry(self.openrouter.load());
+            } else if let Some(id) = search.chosen().cloned() {
+                self.choose_openrouter(id);
+            }
+        } else {
+            search.key(key, cx);
+        }
+        Did::Done
     }
 
     fn blank(&self) -> bool {
@@ -757,6 +808,10 @@ impl Prompt {
 
     fn insert_paste(&mut self, text: &str, home: &Home, cx: &Cx, whole: bool) -> Did {
         self.unsay(cx);
+        if let Under::OpenRouter(search, _) = &mut self.under {
+            search.paste(text);
+            return Did::Done;
+        }
         self.hear(home, cx);
         if self.voice.paste(text) {
             return Did::Done;
@@ -876,6 +931,9 @@ impl Prompt {
     }
 
     fn start(&mut self, home: &Home, cx: &Cx) -> Did {
+        if self.pick.choice(home).searches_openrouter() {
+            return self.search_openrouter();
+        }
         let prompt = self.field.text().trim_end().trim_start_matches('\n');
         if prompt.is_empty() {
             return match mem::take(&mut self.under) {
@@ -975,6 +1033,9 @@ impl Prompt {
     }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        if matches!(self.under, Under::OpenRouter(..)) {
+            return self.search_key(key, home, cx);
+        }
         let enter = key == Key::plain(Code::Enter);
         // The words came with this key, so nobody has read them yet.
         if self.hear(home, cx) && enter {
@@ -1014,6 +1075,13 @@ impl Prompt {
         match key.code {
             Code::Tab | Code::Enter if plain && !ready(home) => {
                 return Did::And(Then::Focus(Which::Setup));
+            }
+            Code::Enter | Code::Tab
+                if plain
+                    && matches!(self.under, Under::Models(_))
+                    && self.pick.choice(home).searches_openrouter() =>
+            {
+                return self.search_openrouter();
             }
             Code::Enter if plain && self.new_row() => self.typed(home),
             // A choice in a list waits for the next prompt when nothing is written yet.
@@ -1200,8 +1268,8 @@ impl Prompt {
             (_, Code::Char('s')) if key.ctrl => self.choose(&name, home),
             _ => return None,
         };
-        // The name was "folder", which opens the list.
-        matches!(self.under, Under::Folders(..)).then_some(Did::Done)
+        // A name that opened a list has already used Enter.
+        matches!(self.under, Under::Folders(..) | Under::OpenRouter(..)).then_some(Did::Done)
     }
 
     fn press_in_folders(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
@@ -1342,6 +1410,16 @@ impl News {
 
 impl Part for Prompt {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        if matches!(self.under, Under::OpenRouter(..)) {
+            return Some(
+                Head::of(Which::Prompt)
+                    .left(vec![Token::new(Tone::Changed, "Search OpenRouter")])
+                    .right(vec![
+                        Token::new(Tone::Dim, "ZDR · pay per use").or(10, "ZDR · $"),
+                    ])
+                    .tap(Hit::Undo.tap()),
+            );
+        }
         ready(home).then(|| match self.voice.now() {
             Some(now) => ends::head_of_voice(self.voice.head(&now), &self.pick, home, cx),
             None => ends::head(&self.shown(home), home, cx),
@@ -1349,6 +1427,9 @@ impl Part for Prompt {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if let Under::OpenRouter(search, _) = &self.under {
+            return search.foot(cx);
+        }
         if !ready(home) {
             return Foot::default();
         }
@@ -1377,6 +1458,7 @@ impl Part for Prompt {
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
             _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
+            _ if self.shown(home).choice(home).searches_openrouter() => Enter::Search,
             _ if open && blank => Enter::Choose,
             _ => Enter::Start,
         };
@@ -1403,7 +1485,7 @@ impl Part for Prompt {
         let pick = self.shown(home);
         let mut foot = match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
-            Under::Nothing if !cx.tall => {
+            Under::Nothing if !cx.tall && !matches!(enter, Enter::Search) => {
                 let keys = ends::of_prompt(cx, self.voice.hears());
                 ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
             }
@@ -1417,6 +1499,9 @@ impl Part for Prompt {
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if let Under::OpenRouter(search, _) = &self.under {
+            return search.lines(cx);
+        }
         let me = self.me.as_deref();
         // The text cursor stands where the keys go, and in the list of models they move the
         // highlight.
@@ -1458,7 +1543,7 @@ impl Part for Prompt {
             None => {}
         }
         match &self.under {
-            Under::Nothing => {}
+            Under::Nothing | Under::OpenRouter(..) => {}
             Under::Models(models) => {
                 let text = !self.field.text().trim().is_empty();
                 lines.extend(models.lines(&pick, home, cx, text));
@@ -1490,7 +1575,8 @@ impl Part for Prompt {
     }
 
     fn awaits_text(&self) -> bool {
-        let types = matches!(self.under, Under::Folders(..)) || self.voice.is_open();
+        let types = matches!(self.under, Under::Folders(..) | Under::OpenRouter(..))
+            || self.voice.is_open();
         self.field.is_empty() && !types
     }
 
@@ -1513,6 +1599,20 @@ impl Part for Prompt {
             self.unsay(cx);
         }
         self.now = cx.now;
+        if let Under::OpenRouter(search, _) = &mut self.under {
+            match hit {
+                Some(Hit::OpenRouter(id)) if search.contains(&id) => self.choose_openrouter(id),
+                Some(Hit::Filters) => {
+                    return self.search_key(Key::plain(Code::Char('*')), home, cx);
+                }
+                Some(Hit::Undo) => return self.search_key(Key::plain(Code::Esc), home, cx),
+                Some(Hit::Start) => return self.search_key(Key::plain(Code::Enter), home, cx),
+                _ => {
+                    search.field.tap(tap, cell, cx);
+                }
+            }
+            return Did::Done;
+        }
         // These three stand for their keys, whatever those do at the moment.
         let key = match hit {
             Some(Hit::Speak) => Some(Code::F2),
@@ -1568,7 +1668,9 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open
+            Hit::OpenRouter(_)
+            | Hit::Filters
+            | Hit::Open
             | Hit::Undo
             | Hit::Speak
             | Hit::Microphone
@@ -1632,6 +1734,9 @@ impl Part for Prompt {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        if let Under::OpenRouter(search, _) = &mut self.under {
+            search.completed();
+        }
         if let Under::Folders(folders, _) = &mut self.under {
             folders.completed();
         }
@@ -1641,10 +1746,10 @@ impl Part for Prompt {
             self.hush();
         }
         self.look_again(home);
-        // The choices go away with the last login, but the person may still be typing a path.
+        // Keep typing in the active search if the list of logins disappears.
         if !ready(home) {
             match &mut self.under {
-                Under::Folders(_, models) => *models = None,
+                Under::Folders(_, models) | Under::OpenRouter(_, models) => *models = None,
                 _ => self.under = Under::Nothing,
             }
         }
@@ -1820,6 +1925,7 @@ mod tests {
     mod flash;
     mod instead;
     mod limits;
+    mod openrouter;
     mod spoken;
 
     const TEXT: &str = "Fix the flaky upload test ";
@@ -2461,6 +2567,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn a_closed_request_waits_in_the_prompt_for_another_enter() {
         let choice = Choice {
+            openrouter_model: None,
             target: Target::Model(Family::Sol),
             effort: Some(Effort::Max),
             ultra: false,
@@ -2502,6 +2609,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let draft = HomeReply::Draft {
             prompt: "Fix".into(),
             choice: Choice {
+                openrouter_model: None,
                 target: Target::Model(Family::Sol),
                 effort: Some(Effort::High),
                 ultra: false,
@@ -2568,6 +2676,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                     0 | 1 => {
                         let open = HomeRequest::Open { session: word.clone(), from: None };
                         let choice = Choice {
+                            openrouter_model: None,
                             target: Target::Model(Family::Sol),
                             effort: None,
                             ultra: false,
@@ -3277,6 +3386,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(t.sent.is_empty(), "it is the default already");
         t.press("@sol shift+tab ctrl+s");
         let choice = Choice {
+            openrouter_model: None,
             target: Target::Model(Family::Sol),
             effort: Some(vapor_proto::home::Effort::Max),
             ultra: true,

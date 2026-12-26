@@ -139,6 +139,9 @@ pub(crate) fn last(path: &str) -> &str {
 
 /// A choice in as few words as it takes, such as `Sol xhigh`.
 pub(crate) fn words(choice: &Choice) -> String {
+    if let Some(id) = &choice.openrouter_model {
+        return id.as_str().into();
+    }
     let Target::Model(family) = choice.target else {
         return "Mission".into();
     };
@@ -420,6 +423,7 @@ mod tests {
             assert_eq!(typed(text).as_deref(), want, "{text}");
         }
         let again = Word::Again(Choice {
+            openrouter_model: None,
             target: Target::Model(Family::Opus),
             effort: Some(Effort::Max),
             ultra: true,

@@ -9,6 +9,7 @@ use super::{
     wallet::Wallet,
 };
 use std::io;
+use vapor_home::openrouter;
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
     allowance::{Ledger, Usd},
@@ -78,16 +79,20 @@ fn label(offer: &Offer) -> String {
         .map_or_else(|| offer.id.clone(), |model| model.name.to_owned())
 }
 
+fn price(offer: &Offer) -> String {
+    format!(
+        "{}/{}/M",
+        offer.input.per_million_compact(),
+        offer.output.per_million_compact()
+    )
+}
+
 fn format_tags(item: &RankedOffer<'_>) -> String {
     let mut parts = Vec::new();
     if let Some(reviewed) = item.reviewed {
         parts.push(reviewed.tier.label().to_owned());
     }
-    parts.push(format!(
-        "{}/{}/M",
-        item.offer.input.per_million_compact(),
-        item.offer.output.per_million_compact()
-    ));
+    parts.push(price(item.offer));
     if item.offer.zdr {
         parts.push(if item.offer.strict_zdr {
             "ZDR".into()
@@ -489,7 +494,49 @@ pub(super) struct Account {
     pub router: Router,
 }
 
+#[derive(Debug)]
+pub(super) struct Models {
+    pub(super) catalog: Catalog,
+    pub(super) signals: SearchSignals,
+}
+
+impl openrouter::Catalog for Models {
+    fn search(&self, query: &str, all: bool) -> openrouter::Matches {
+        let filter = SearchFilter {
+            query: Some(query.into()),
+            unrestricted: all,
+            ..SearchFilter::default()
+        };
+        let results = filter.search(&self.catalog, &self.signals);
+        let models = results
+            .matches
+            .into_iter()
+            .filter_map(|item| {
+                Some(openrouter::Model {
+                    id: item.offer.id.clone().try_into().ok()?,
+                    price: price(item.offer),
+                })
+            })
+            .collect();
+        openrouter::Matches {
+            models,
+            hidden: results.hidden_by_defaults,
+        }
+    }
+}
+
 impl Account {
+    pub(super) async fn models(&self, login: &Login, zdr: bool) -> Result<Models, String> {
+        let (catalog, signals) = tokio::join!(
+            self.router.catalog(login, zdr),
+            self.router.search_signals(login),
+        );
+        Ok(Models {
+            catalog: catalog?,
+            signals,
+        })
+    }
+
     pub(super) fn load(&self) -> Result<Option<Login>, String> {
         self.load_with(Login::load)
     }
