@@ -931,7 +931,7 @@ impl Walk {
             ])
         };
         let codex = serde_json::json!([
-            {"family": "astra", "release": "gpt-6.3-astra", "efforts": with_ultra},
+            {"family": "astra", "release": "gpt-6.3-astra", "efforts": ([&with_ultra[..], &["persistent"]].concat())},
             {"family": "sol", "release": "gpt-6.2-sol", "efforts": with_ultra},
         ]);
         let mut lists = serde_json::json!({});
@@ -1388,6 +1388,42 @@ fn start(
         ultra: Some(ultra),
         ..Started::new(family, Some(effort))
     }
+}
+
+// [sessions.options] [limit.other-client]
+#[test]
+fn persistent_follows_codex_across_a_restart_and_a_move_until_another_choice() {
+    use vapor_proto::home::{Effort, Family};
+    let astra = Started::new(Family::Astra, Some(Effort::Persistent));
+    let open = "gpt-6.3-astra persistent";
+    Walk::starts(ProviderKind::Codex, astra).goes(&[
+        ("codex:one", open, "runs gpt-6.3-astra persistent"),
+        ("again codex:one", open, ""),
+        (
+            "claude:one",
+            "claude-opus-5-6 max without",
+            "runs claude-opus-5-6 max",
+        ),
+        ("agy:one", "gemini-4-neon-xhigh xhigh", ""),
+        ("codex:two", open, "picks gpt-6.3-astra high"),
+        ("again codex:two", "gpt-6.3-astra high", ""),
+    ]);
+}
+
+// [sessions.options]
+#[test]
+fn picking_persistent_in_codex_turns_off_ultra() {
+    use vapor_proto::home::{Effort, Family};
+    let astra = Started::new(Family::Astra, Some(Effort::Ultra));
+    Walk::starts(ProviderKind::Codex, astra).goes(&[
+        (
+            "codex:one",
+            "gpt-6.3-astra ultra",
+            "picks gpt-6.3-astra persistent",
+        ),
+        ("claude:one", "claude-opus-5-6 max without", ""),
+        ("again codex:one", "gpt-6.3-astra persistent", ""),
+    ]);
 }
 
 /// Opus at max with Ultra goes on as Astra. What the person picks there is the choice for the

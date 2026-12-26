@@ -71,7 +71,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         chapters,
         closed,
         recently_closed,
-        settings: crate::settings::read(state),
+        settings: crate::settings::for_models(state, &models),
         needs,
         missions,
         usage,

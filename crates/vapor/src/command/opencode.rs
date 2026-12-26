@@ -921,6 +921,10 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
   setup local --json   Request the Ollama terminal from a local app
   setup auto --json    Request the paid OpenRouter terminal from a local app
   models [QUERY] Search OpenRouter models (defaults: ZDR, <=$15/M out, active traffic/benchmarks)
+  models effort:high  Find models that list high effort on OpenRouter
+  models persistent   Find models that list persistent mode
+  These filters show OpenRouter capabilities. They leave OpenCode settings alone.
+  Vapor skips models when it can't bound the cost of a request.
   models --all Show all eligible OpenRouter IDs without default traffic/price filters
   models --max-price USD|off  Override the output price ceiling in USD per million tokens
   models --min-bench N  Require a coding benchmark score of at least N (0-100)

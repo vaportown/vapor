@@ -375,6 +375,12 @@ fn matches_query(offer: &Offer, reviewed: Option<&Reviewed>, tokens: &[String]) 
     let rev_name = reviewed.map(|r| r.name.to_ascii_lowercase());
     let rev_note = reviewed.map(|r| r.note.to_ascii_lowercase());
     tokens.iter().all(|tok| {
+        if let Some(level) = tok.strip_prefix("effort:") {
+            return offer.reasoning.efforts.contains(&level);
+        }
+        if tok == "persistent" {
+            return offer.reasoning.persistent;
+        }
         id.contains(tok)
             || name.contains(tok)
             || rev_name.as_deref().is_some_and(|n| n.contains(tok))
@@ -456,6 +462,49 @@ mod tests {
         let got = bench.for_model("deepseek/deepseek-v4.1-flash").unwrap();
         assert_eq!(got.kind, BenchmarkKind::MirrorCode);
         assert_eq!(got.label(), "MC 64%");
+    }
+
+    #[test]
+    fn openrouter_effort_and_persistent_are_separate_search_terms() {
+        let mut long = fixture("test/long", "0.000001");
+        long["reasoning"] = json!({"supported_efforts":["high", "low", "persistent", "bogus"],
+            "default_effort":"low", "persistent":true});
+        let mut fixed = fixture("test/fixed", "0.000001");
+        fixed["reasoning"] = json!({"persistent":"true"});
+        let mut all = fixture("test/all", "0.000001");
+        all["reasoning"] = json!({"supported_efforts":null, "mandatory":true});
+        let raw = Catalog::parse(&json!({"data":[long, fixed, all]})).unwrap();
+        let zdr = ZdrDirectory::parse(&json!({"data":[
+            zdr_fixture("test/long", "a/1", "0.000001", "0.000001", true),
+            zdr_fixture("test/fixed", "a/2", "0.000001", "0.000001", true),
+            zdr_fixture("test/all", "a/3", "0.000001", "0.000001", true)
+        ]}))
+        .unwrap();
+        let catalog = raw.apply_zdr(&zdr, true);
+        let found = |query: &str| {
+            let filter = SearchFilter {
+                query: Some(query.into()),
+                unrestricted: true,
+                ..Default::default()
+            };
+            let result = filter.search(&catalog, &SearchSignals::default());
+            result
+                .matches
+                .into_iter()
+                .map(|m| m.offer.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("persistent"), ["test/long"]);
+        assert_eq!(found("long effort:HIGH"), ["test/long"]);
+        assert_eq!(found("effort:max"), ["test/all"]);
+        for invalid in [
+            "effort:none",
+            "effort:bogus",
+            "effort:persistent",
+            "effort:ultra",
+        ] {
+            assert!(found(invalid).is_empty(), "{invalid}");
+        }
     }
 
     #[test]

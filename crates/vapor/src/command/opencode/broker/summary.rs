@@ -85,6 +85,7 @@ fn quote(data: &Value, max_microfuel: u64) -> Option<Offer> {
         canonical: RELEASE.into(),
         name: MODEL.into(),
         open_weight: true,
+        reasoning: Default::default(),
         context: INPUT,
         max_output: OUTPUT,
         input,

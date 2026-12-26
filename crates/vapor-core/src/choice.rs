@@ -33,10 +33,25 @@ pub fn saved_level(choices: &Choices, family: Family) -> Option<Effort> {
         .or_else(|| own().map(|(_, effort)| *effort))
 }
 
-/// The level that a model starts with until the person picks one.
-pub fn usual(choices: &Choices, family: Family) -> Effort {
-    saved_level(choices, family)
-        .unwrap_or_else(|| strength::usual(family.client(), choices.quality))
+/// Resolve a fresh start in the same order for the prompt, login list, and launch.
+/// An empty list means the model sets its own level. A missing list means we don't know yet.
+pub fn effort(
+    choices: &Choices,
+    family: Family,
+    requested: Option<Effort>,
+    offered: Option<&[Effort]>,
+) -> Option<Effort> {
+    let want = requested.or_else(|| saved_level(choices, family));
+    let client = family.client();
+    match offered {
+        Some(levels) => match want {
+            Some(level) => fit(levels, level),
+            None => strength::initial(client, choices.quality, levels),
+        },
+        None => want.or_else(|| {
+            (client != Client::OpenCode).then(|| strength::usual(client, choices.quality))
+        }),
+    }
 }
 
 /// The model that a client's name picks. OpenCode's cost money for each request, so one of them
@@ -148,6 +163,10 @@ mod tests {
     use vapor_proto::home::Home;
     use vapor_proto::settings::Quality;
 
+    fn usual(choices: &Choices, family: Family) -> Effort {
+        effort(choices, family, None, None).unwrap()
+    }
+
     fn model(family: Family, effort: Effort) -> Choice {
         Choice {
             openrouter_model: None,
@@ -234,6 +253,9 @@ mod tests {
         assert_eq!(usual(&choices, Family::Opus), Effort::Medium);
         assert_eq!(usual(&choices, Family::Astra), Effort::Low);
         assert_eq!(usual(&choices, Family::Sol), Effort::Max);
+        let astra = |explicit| effort(&choices, Family::Astra, explicit, Some(&Effort::ALL));
+        assert_eq!(astra(None), Some(Effort::Low));
+        assert_eq!(astra(Some(Effort::Max)), Some(Effort::Max));
     }
 
     // [prompt.default]

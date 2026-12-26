@@ -138,12 +138,43 @@ fn clean_display_name(raw: Option<&str>, fallback: &str) -> String {
     }
 }
 
+/// OpenRouter's model catalog describes capabilities, independent of the
+/// variants installed in OpenCode. Only known labels reach the terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reasoning {
+    pub efforts: Vec<&'static str>,
+    pub persistent: bool,
+}
+
+impl Reasoning {
+    fn parse(info: &Value) -> Self {
+        // https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
+        // null accepts every gateway effort. An absent key offers no selector.
+        let levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let supports = |level: &&str| {
+            if *level == "none" && info["mandatory"] == true {
+                return false;
+            }
+            match info.get("supported_efforts") {
+                Some(Value::Null) => true,
+                Some(Value::Array(list)) => list.iter().any(|e| e == *level),
+                _ => false,
+            }
+        };
+        Self {
+            efforts: levels.into_iter().filter(supports).collect(),
+            persistent: info["persistent"] == true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub id: String,
     pub canonical: String,
     pub name: String,
     pub open_weight: bool,
+    pub reasoning: Reasoning,
     pub context: u64,
     pub max_output: u64,
     pub input: Usd,
@@ -345,6 +376,7 @@ impl Offer {
             canonical: canonical.into(),
             name: clean_display_name(item["name"].as_str(), id),
             open_weight: item["is_open_weight"] == true,
+            reasoning: Reasoning::parse(&item["reasoning"]),
             context,
             max_output,
             input,
@@ -417,6 +449,7 @@ impl Offer {
             canonical: self.canonical.clone(),
             name: self.name.clone(),
             open_weight: self.open_weight,
+            reasoning: self.reasoning.clone(),
             context,
             max_output,
             input,
@@ -919,6 +952,26 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn the_catalog_cannot_invent_an_effort_or_enable_persistent_by_name(
+            labels in prop::collection::vec(".{0,24}", 0..12),
+            required in any::<bool>(),
+        ) {
+            let mut offered = labels;
+            offered.extend(["none", "high", "high", "persistent"].map(str::to_owned));
+            let info = json!({"mandatory": required, "supported_efforts": offered});
+            let parsed = Reasoning::parse(&info);
+            prop_assert!(!parsed.persistent);
+            prop_assert_eq!(parsed.efforts.contains(&"none"), !required);
+            prop_assert!(parsed.efforts.contains(&"high"));
+            prop_assert!(!parsed.efforts.contains(&"persistent"));
+            prop_assert_eq!(parsed.efforts.len(), parsed.efforts.iter().collect::<BTreeSet<_>>().len());
+            for label in parsed.efforts {
+                prop_assert!(label.bytes().all(|b| b.is_ascii_lowercase()));
+                prop_assert!(offered.iter().any(|s| s == label));
+            }
+        }
+
         #[test]
         fn a_hold_covers_each_allowed_utc_rate(
             rates in prop::collection::vec((1u32..10_000, 1u32..50_000), 1..=10)

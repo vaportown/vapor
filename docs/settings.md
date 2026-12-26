@@ -27,7 +27,9 @@ Each summary uses the plan allowance of the login that writes it. Vapor uses Tra
 
 After you add a login, Vapor shows **Model quality** and the first five switches once. Press Enter to keep them, or select a row, press Space to change it, and choose **Keep these**. On a new installation, Vapor suggests **Best** and turns on all five switches. It waits for your choice before sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
 
-**Model quality** sets the default for new sessions when you don’t choose a model. **Best** selects each client’s strongest model. **Balanced** uses its usual level. Run `vapor settings model-quality` to see the current choice. Use `vapor settings model-quality balanced` to change it or `vapor settings model-quality best` to restore the default. Vapor saves the choice in `settings.json`.
+**Model quality** sets the effort for new sessions. **Best** uses persistent on Codex models that offer it and the highest effort otherwise. **Balanced** uses medium. A saved effort for the model takes precedence.
+
+Type `@astra @max` in the prompt to use max for one session. Choose `@persistent` to let Codex [spend longer on a turn](https://developers.openai.com/api/docs/guides/persistent-reasoning). Shift+Tab cycles through the choices. Ultra and persistent are separate choices. A fresh `vapor codex` with no options uses the same default when Vapor can reach the local service. Run `vapor settings model-quality` to see the current choice. Use `vapor settings model-quality balanced` to change it or `vapor settings model-quality best` to restore the default. Vapor saves the choice in `settings.json`.
 
 | Setting | What Vapor does and uses | When off | Where Vapor saves it |
 | --- | --- | --- | --- |

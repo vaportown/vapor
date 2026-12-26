@@ -35,9 +35,12 @@ To sign in separately, run `vapor opencode login`. Once connected, list suggeste
 ```sh
 vapor opencode models
 vapor opencode models glm
+vapor opencode models effort:high
 vapor opencode models --max-price 5 --min-bench 40
 vapor opencode models --all
 ```
+
+In Search OpenRouter or at the command line, type `effort:high` to find eligible models that list high effort. Search for `persistent` to find models that advertise it separately. The labels describe [OpenRouter capabilities](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens). Searching leaves [OpenCode variants](https://opencode.ai/docs/models/#variants) and requests unchanged. Even with `--all`, Vapor omits models when it can’t bound the cost of a request.
 
 Without arguments, `vapor opencode models` lists suggested daily drivers (DeepSeek V4.1 Flash, GLM 5.3 Flash, Mistral 5 Flash, and Qwen4 35B A3B) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
 

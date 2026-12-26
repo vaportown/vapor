@@ -65,8 +65,15 @@ fn levels(target: Target, home: &Home) -> (Vec<Effort>, bool) {
         return (Vec::new(), false);
     };
     let offered = find(home, family).map_or(&[][..], |m| &m.efforts);
-    let steps = offered.iter().copied().filter(|level| level.is_step());
-    (steps.collect(), offered.contains(&Effort::Ultra))
+    let mut steps: Vec<_> = offered
+        .iter()
+        .copied()
+        .filter(|level| level.is_step())
+        .collect();
+    if offered.contains(&Effort::Persistent) {
+        steps.push(Effort::Persistent);
+    }
+    (steps, offered.contains(&Effort::Ultra))
 }
 
 impl Chooser {
@@ -399,6 +406,19 @@ impl Chooser {
     /// The levels, each in its own place whether the chosen model has it or not, and Ultra.
     fn levels(&self, choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
         let (steps, ultra) = levels(choice.target, home);
+        let open = steps.contains(&Effort::Persistent);
+        let separate = cx.narrow()
+            || (cx.width < 56
+                && picker::models(home).any(|m| m.efforts.contains(&Effort::Persistent)));
+        let tone = |level| match self.at {
+            _ if choice.effort != Some(level) => Tone::Dim,
+            At::Level => Tone::On,
+            _ => Tone::Title,
+        };
+        let persistent = || {
+            let level = Effort::Persistent;
+            word(tone(level), level.name(), &Hit::Pick(Word::Effort(level)))
+        };
         let mut words = Vec::new();
         if steps.is_empty() {
             let who = match choice.target {
@@ -414,18 +434,16 @@ impl Chooser {
                     Effort::Medium if cx.width < WIDE => "med",
                     level => level.name(),
                 };
-                let tone = match self.at {
-                    _ if choice.effort != Some(level) => Tone::Dim,
-                    At::Level => Tone::On,
-                    _ => Tone::Title,
-                };
                 words.push(if steps.contains(&level) {
-                    word(tone, name, &Hit::Pick(Word::Effort(level)))
+                    word(tone(level), name, &Hit::Pick(Word::Effort(level)))
                 } else {
                     // A row that begins with a word to click starts one cell early.
                     let early = usize::from(words.is_empty());
                     Piece::new(Tone::Dim, " ".repeat(name.len() + 2 - early))
                 });
+            }
+            if open && !separate {
+                words.push(persistent());
             }
         }
         let high = choice.effort.is_none_or(picker::goes_with_ultra);
@@ -437,7 +455,9 @@ impl Chooser {
             };
             let name = match choice.ultra {
                 true => "Ultra on",
-                false if needs && !high => "Ultra needs xhigh",
+                false if needs && !high && choice.effort != Some(Effort::Persistent) => {
+                    "Ultra needs xhigh"
+                }
                 false => "Ultra off",
             };
             word(tone, name, &Hit::Ultra)
@@ -455,14 +475,20 @@ impl Chooser {
             marked: self.at == At::Level,
             ..Line::new("effort", words)
         };
-        if cx.narrow() {
+        if separate {
+            let selected = self.at == At::Level && choice.effort == Some(Effort::Persistent);
+            row.marked &= !selected;
             lines.push(row);
             lines.extend(thumb(cx));
             // Its row stays for the models without it, so that nothing moves.
+            let mut modes: Vec<_> = open.then(persistent).into_iter().collect();
+            if ultra {
+                modes.push(state(!open || cx.width >= 34));
+            }
             lines.push(Line {
-                marked: self.at == At::Ultra,
-                tap: ultra.then(|| Tap(Hit::Ultra.tap())),
-                ..Line::new("ultra", ultra.then(|| state(true)).into_iter().collect())
+                marked: selected || self.at == At::Ultra,
+                tap: (ultra && !open).then(|| Tap(Hit::Ultra.tap())),
+                ..Line::new("ultra", modes)
             });
             lines.extend(thumb(cx));
         } else {

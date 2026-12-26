@@ -71,8 +71,47 @@ fn check(status: u16) -> Result<(), String> {
     }
 }
 
+/// A command can also run without a daemon. In that case leave the model to Codex.
+pub(super) async fn codex_start(
+    daemon: &VaporClient,
+) -> Option<(std::path::PathBuf, vapor_proto::dispatch::Started)> {
+    client::require_person_context("Model choice").ok()?;
+    let path = vapor_os::paths::local_client_home()?;
+    // Only use the managed service's local credential with that service.
+    let token = match daemon.bearer_token() {
+        Some(explicit) => explicit.to_owned(),
+        None => {
+            client::local_person_home("Model choice").ok()?;
+            client::local_actor_token(Some(PERSON)).ok()?
+        }
+    };
+    let home = tokio::time::timeout(Duration::from_secs(1), read(daemon, &token))
+        .await
+        .ok()?
+        .ok()?;
+    let start = vapor_home::picker::client_start(&home, wire::Client::Codex)?;
+    Some((path, start))
+}
+
+// [prompt.default] [sessions.by-hand]
+#[test]
+fn a_fresh_codex_command_uses_the_same_choice_as_the_prompt() {
+    use vapor_proto::home::{Effort, Family};
+    let mut home = vapor_home::sample::busy();
+    let level = |home: &wire::Home| {
+        vapor_home::picker::client_start(home, wire::Client::Codex).and_then(|s| s.word())
+    };
+    assert_eq!(level(&home), Some(Effort::Persistent));
+    home.choices.quality = Quality::Balanced;
+    assert_eq!(level(&home), Some(Effort::Medium));
+    home.choices.efforts.push((Family::Astra, Effort::High));
+    assert_eq!(level(&home), Some(Effort::High));
+    home.models.clear();
+    assert_eq!(level(&home), None);
+}
+
 /// The feed stays open. Stop at the first complete line, even if more arrive together.
-async fn read(daemon: &VaporClient, token: &str) -> Result<Settings, String> {
+async fn read(daemon: &VaporClient, token: &str) -> Result<Box<wire::Home>, String> {
     let endpoint = daemon.endpoint().ok_or(START)?;
     let socket = client::local_stream(endpoint).await.map_err(|_| START)?;
     let mut sender = crate::http1::sender(socket).await.map_err(|_| LOST)?;
@@ -98,7 +137,7 @@ async fn read(daemon: &VaporClient, token: &str) -> Result<Settings, String> {
             line.extend_from_slice(&data[..end]);
             return match serde_json::from_slice(&line) {
                 Ok(HomeEvent::All(home)) if home.settings.rows.is_empty() => Err(OLD.into()),
-                Ok(HomeEvent::All(home)) => Ok(home.settings),
+                Ok(HomeEvent::All(home)) => Ok(home),
                 _ => Err(LOST.into()),
             };
         }
@@ -195,9 +234,10 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
         }
     }
     // Show what the daemon now uses, including any service override.
-    let settings = tokio::time::timeout(WAIT, read(&daemon, &token))
+    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
         .await
         .map_err(|_| LOST)??;
+    let settings = home.settings;
     // An earlier service can accept Set while ignoring the new field.
     if let Action::Quality(requested) = action {
         let row = settings.quality.as_ref().ok_or(OLD)?;

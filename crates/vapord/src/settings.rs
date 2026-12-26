@@ -13,7 +13,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 use vapor_core::strength;
 use vapor_notify::{Need, Reason};
-use vapor_proto::home::{HomeReply, Refusal};
+use vapor_proto::dispatch::Started;
+use vapor_proto::home::{HomeReply, ModelRow, Refusal};
 use vapor_proto::settings::{
     Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
 };
@@ -293,8 +294,9 @@ pub(crate) fn restore_client_limit(state: &DaemonState) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn read(state: &DaemonState) -> Settings {
-    list(&Current::new(state))
+    for_models(state, &models::read(state))
 }
 
 /// How strong new sessions start. A file that can't be read, or a word from a later Vapor,
@@ -305,7 +307,11 @@ pub(crate) fn quality(state: &DaemonState) -> Quality {
     saved.unwrap_or_default()
 }
 
-fn list(current: &Current<'_>) -> Settings {
+pub(crate) fn for_models(state: &DaemonState, rows: &[ModelRow]) -> Settings {
+    list(&Current::new(state), rows)
+}
+
+fn list(current: &Current<'_>, rows: &[ModelRow]) -> Settings {
     let (confirmed, value, later, fixed) = match current.saved() {
         Ok(file) => (
             file.confirmed.is_some(),
@@ -315,9 +321,14 @@ fn list(current: &Current<'_>) -> Settings {
         ),
         Err(why) => (false, Quality::default(), false, Some(why)),
     };
-    let clients = models::clients(current.state);
     let means = |quality| {
-        let starts = clients.iter().filter_map(|c| strength::start(*c, quality));
+        let starts = rows.iter().filter_map(|row| {
+            let model = strength::models(row.client)
+                .iter()
+                .find_map(|f| row.models.iter().find(|m| m.family == *f))?;
+            let level = strength::initial(row.client, quality, &model.efforts);
+            Some(Started::new(model.family, level))
+        });
         strength::words(&starts.collect::<Vec<_>>())
     };
     let quality = QualityRow {
@@ -1458,7 +1469,7 @@ mod tests {
             "VAPOR_APPROVALS" => Some("review".into()),
             _ => Some("0".into()),
         };
-        let settings = list(&current);
+        let settings = list(&current, &[]);
         let overrides = [
             (ClaimResets, "VAPOR_AUTO_CLAIM_RESET"),
             (SwitchLogins, "VAPOR_AUTO_SWITCH_SLOT"),
@@ -1484,7 +1495,7 @@ mod tests {
         assert_eq!(file, Saved::read(Some(saved)).unwrap());
         assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
         current.env = |_| Some("on".into());
-        let restored = list(&current);
+        let restored = list(&current, &[]);
         for (setting, _) in overrides {
             let row = restored.row(setting).unwrap();
             assert!(row.on && row.fixed.is_none());

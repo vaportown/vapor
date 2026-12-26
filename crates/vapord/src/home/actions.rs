@@ -232,7 +232,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
                 .filter(|s| s.family == Family::OpenRouter)
                 .and_then(|s| s.release.clone()?.try_into().ok()),
             target: Target::Model(family),
-            effort: wanted.as_ref().and_then(|s| s.effort),
+            effort: wanted.as_ref().and_then(Started::choice_effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
             login: first_login(&task),
             folder: Some(task.cwd),
@@ -427,6 +427,12 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     }
     check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
     let effort = new.effort.or_else(|| models::usual(state, new.family));
+    // A dispatch can ask for Ultra without choosing a level. Codex takes
+    // only one mode, so that request supersedes a persistent default.
+    let effort = match effort {
+        Some(Effort::Persistent) if new.ultra => Some(Effort::Max),
+        other => other,
+    };
     let mut started = Started::new(new.family, effort);
     if let Some(id) = new.openrouter_model {
         if new.family != Family::OpenRouter {

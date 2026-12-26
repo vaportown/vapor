@@ -76,7 +76,7 @@ pub(super) fn stands_in(
     }
     let found = shelf.counterpart(state, &wish, Some(shown.target));
     let found = found.filter(|(runs, _)| {
-        shown.effort == runs.effort && shown.ultra == (runs.ultra == Some(true))
+        shown.effort == runs.choice_effort() && shown.ultra == (runs.ultra == Some(true))
     });
     found.map(|(_, login)| login).ok_or_else(|| {
         changed(format!(
@@ -326,7 +326,7 @@ impl Shelf {
             choice: Choice {
                 openrouter_model: None,
                 target: Target::Model(runs.family),
-                effort: runs.effort,
+                effort: runs.choice_effort(),
                 ultra: runs.ultra == Some(true),
                 folder: None,
                 login: Some(login.0),
@@ -434,7 +434,7 @@ impl Shelf {
                 .map(|login| login.0)
                 .collect::<Vec<_>>()
         };
-        let usual = choice::fit(&efforts, choice::usual(&self.choices, family));
+        let usual = choice::effort(&self.choices, family, None, Some(&efforts));
         let mut order = ranked(usual);
         let mut by_effort = Vec::new();
         if order.len() > 1 {
@@ -719,15 +719,16 @@ pub(crate) fn choices(state: &DaemonState) -> Choices {
 /// it, or what the setting says, and never more than the model offers.
 pub(crate) fn usual(state: &DaemonState, family: Family) -> Option<Effort> {
     let rows = read(state);
-    let level = choice::usual(&choices_for(state, &rows), family);
-    match rows
+    let model = rows
         .iter()
         .flat_map(|row| &row.models)
-        .find(|m| m.family == family)
-    {
-        Some(model) => choice::fit(&model.efforts, level),
-        None => (family.client() != Client::OpenCode).then_some(level),
-    }
+        .find(|m| m.family == family);
+    choice::effort(
+        &choices_for(state, &rows),
+        family,
+        None,
+        model.map(|m| m.efforts.as_slice()),
+    )
 }
 
 /// Whether some login offers this model with the switch that splits large tasks among agents.
@@ -750,13 +751,6 @@ pub(crate) fn saved_start(state: &DaemonState) -> Option<Started> {
     let mut start = Started::new(family, choices.default.effort);
     start.ultra = start.ultra.or(choices.default.ultra.then_some(true));
     chosen.then_some(start)
-}
-
-/// The clients that a login is set up for.
-pub(crate) fn clients(state: &DaemonState) -> Vec<Client> {
-    let logins = logins(state, DaemonState::now_secs());
-    let has = |c: &Client| logins.iter().any(|l| model_cache::client(l.provider) == *c);
-    Client::ALL.into_iter().filter(has).collect()
 }
 
 /// The person chose how strong the models are. That says something about every model, so what
@@ -824,11 +818,12 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
             || wanted.clone().next().unwrap_or(preferred),
             |model| model.family,
         );
-        let level = choice::usual(&choices, family);
-        choices.default.effort = match offered {
-            Some(model) => choice::fit(&model.efforts, level),
-            None => Some(level),
-        };
+        choices.default.effort = choice::effort(
+            &choices,
+            family,
+            None,
+            offered.map(|m| m.efforts.as_slice()),
+        );
         // The switch belongs to the model that it was saved with.
         choices.default.ultra &= family == preferred;
         choices.default.target = Target::Model(family);

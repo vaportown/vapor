@@ -126,7 +126,7 @@ fn a_sentence_stands_beside_its_name_or_under_it() {
     // person, and who reads their text at what price.
     let beside = "\
 Model quality for new sessions     Best uses up your limits sooner.
-(•) Best                           Opus and Astra max, Neon xhigh.
+(•) Best                           Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced                       Opus, Astra, and Neon at medium.
 
 Vapor does these without asking.
@@ -144,7 +144,7 @@ Vapor does these without asking.
     let under = "\
 Model quality for new sessions
 Best uses up your limits sooner.
-(•) Best      Opus and Astra max, Neon xhigh.
+(•) Best   Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
 
 Vapor does these without asking.
@@ -167,7 +167,8 @@ Model quality for new sessions
 Best uses up your limits sooner.
 
 (•) Best
-    Opus and Astra max, Neon xhigh.
+    Opus max, Astra persistent,
+    Neon xhigh.
 
 ( ) Balanced
     Opus, Astra, and Neon at medium.
@@ -193,8 +194,8 @@ Best uses up your
 limits sooner.
 
 (•) Best
-    Opus and Astra max,
-    Neon xhigh.
+    Opus max, Astra
+    persistent, Neon xhigh.
 ";
     assert!(shown.starts_with(start), "{shown}");
     let wrapped = "
@@ -264,7 +265,7 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     // What nobody may miss has its place in the shortest one, too.
     let shortest = "\
 Model quality for new sessions
-(•) Best      Opus and Astra max, Neon xhigh.
+(•) Best   Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
 
 Vapor does these without asking.
@@ -385,7 +386,7 @@ fn the_last_row_never_leaves_an_end_to_the_screen() {
 fn nothing_moves_when_somebody_chooses() {
     let models = [
         (
-            "Opus and Astra max, Neon xhigh",
+            "Opus max, Astra persistent, Neon xhigh",
             "Opus, Astra, and Neon at medium",
         ),
         ("Opus max", "Opus at medium"),
@@ -442,7 +443,7 @@ fn the_quality_shows_what_new_sessions_start_with() {
     let none = Chosen::default();
     let best = "\
 Model quality for new sessions  Best uses up your limits sooner.
-(•) Best                        Opus and Astra max, Neon xhigh.
+(•) Best                        Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced                    Opus, Astra, and Neon at medium.";
     let balanced = best.replace("(•) Best", "( ) Best");
     let balanced = balanced.replace("( ) Balanced", "(•) Balanced");
@@ -455,7 +456,7 @@ Model quality for new sessions  Best uses up your limits sooner.
     let saved = "\
 Model quality for new sessions  You saved Opus high. Best or Balanced
                                 replaces it.
-( ) Best                        Opus and Astra max, Neon xhigh.
+( ) Best                        Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced                    Opus, Astra, and Neon at medium.";
     assert_eq!(shown(&settings, &none), saved);
     for (quality, then) in [(Quality::Best, best), (Quality::Balanced, &balanced)] {
@@ -630,7 +631,7 @@ fn one_that_is_fixed_says_why_and_keeps_its_value() {
         "\
 Model quality for new sessions
 Set in the service.
-(•) Best      Opus and Astra max, Neon xhigh.
+(•) Best Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
 
 Vapor does these without asking.
