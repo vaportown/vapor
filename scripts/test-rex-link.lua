@@ -239,9 +239,9 @@ rex_3.stop()
 -- [sessions.rex-untouched] Older groups, a lookalike, and a name the person chose.
 local function ours()
   return {
-    { name = "Vapor", label = "≋ Vapor", id = "v" },
-    { name = "Sessions", label = "◎ Sessions", id = "s" },
-    { name = "Missions", label = "△ Missions", id = "m" },
+    { name = "Vapor", label = "≋ Vapor", id = "v", legacy = true },
+    { name = "Sessions", label = "◎ Sessions", id = "s", legacy = true },
+    { name = "Missions", label = "△ Missions", id = "m", legacy = true },
   }
 end
 local function group(id, name) return { session_id = id, label = name } end
@@ -255,6 +255,7 @@ local old = start({}, ours(), {
 })
 local wanted = "v:≋ Vapor, s:◎ Sessions, m:△ Missions, a:vapor, b:Sessions"
 assert(titles(old) == wanted, titles(old))
+assert(old.said[1].labeled == "v" and old.said[2].labeled == "s" and old.said[3].labeled == "m")
 old.calls = {}
 old.pass()
 assert(not old.did("session.set_label") and not old.did("session.move"), "a change made itself again")
@@ -262,6 +263,13 @@ table.insert(old.sessions, 1, table.remove(old.sessions, 5))
 old.moved("b")
 old.pass()
 assert(titles(old) == "v:≋ Vapor, s:◎ Sessions, m:△ Missions, b:Sessions, a:vapor", titles(old))
+-- Removing only the icon counts as a rename, even on a group that once needed it.
+local renamed = table.remove(old.sessions, 2)
+renamed.label = "Sessions"
+table.insert(old.sessions, renamed)
+old.moved("s")
+old.pass()
+assert(titles(old) == "v:≋ Vapor, m:△ Missions, b:Sessions, a:vapor, s:Sessions", titles(old))
 old.stop()
 
 local mine = start({}, ours(), { group("a", "Vapor"), group("s", "Agent work"), group("b", "△ Missions") })
@@ -279,16 +287,20 @@ recovered.stop()
 -- A mission can arrive first. A refused move must leave the group usable.
 local new = start({}, ours(), { group("a", "Work") })
 new.refuses = "code=conflict"
-local function make(name)
-  local done = new.ask({ run = "group", name = name, key = name }).done
+local function make(name, label)
+  local done = new.ask({ run = "group", name = name, key = name, label = label }).done
   assert(done.group == "made-" .. name)
   new.pass()
 end
-make("Missions")
+make("Missions", "△ Missions")
 assert(titles(new) == "a:Work, made-Missions:△ Missions", titles(new))
 assert(new.said[#new.said].layout.groups[1].id == "a", "it reported a move that Rex refused")
 new.refuses = nil
-make("Vapor")
-make("Sessions")
+make("Vapor", "≋ Vapor")
+make("Sessions", "◎ Sessions")
 assert(titles(new) == "made-Vapor:≋ Vapor, made-Sessions:◎ Sessions, made-Missions:△ Missions, a:Work", titles(new))
+new.sessions[2].label = "Sessions"
+new.changed()
+new.pass()
+assert(titles(new) == "made-Vapor:≋ Vapor, made-Missions:△ Missions, made-Sessions:Sessions, a:Work", titles(new))
 new.stop()

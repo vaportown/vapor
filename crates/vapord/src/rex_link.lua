@@ -72,17 +72,27 @@ local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
 
 -- Only the IDs that Vapor saved or created here count. A person can have another
 -- group with the same name, or give one of ours a name of their own.
-local ours = rex.args.groups
+local managed = rex.args.groups
+local function default_label(group, session)
+  if group.legacy then
+    if session.label == group.name then
+      if not rex.call("session.set_label", { session_id = group.id, label = group.label }) then
+        return false
+      end
+      session.label = group.label
+    end
+    -- Removing the icon counts as a rename too.
+    group.legacy = false
+    say({ labeled = group.id })
+  end
+  return session.label == group.label
+end
+
 local function place_groups(sessions)
   local next_slot = 1
-  for _, group in ipairs(ours) do
+  for _, group in ipairs(managed) do
     for i, session in ipairs(sessions) do
-      if session.session_id == group.id and (session.label == group.name or session.label == group.label) then
-        if session.label == group.name and rex.call("session.set_label", {
-          session_id = group.id, label = group.label,
-        }) then
-          session.label = group.label
-        end
+      if session.session_id == group.id and default_label(group, session) then
         -- Use the order after each successful move as the starting point for the next one.
         if i > next_slot and rex.call("session.move", {
           session_id = group.id, before_session_id = sessions[next_slot].session_id,
@@ -268,7 +278,7 @@ end
 
 -- The name in a daemon request identifies a role, never a label read from Rex.
 local function by_name(name)
-  for _, group in ipairs(ours) do
+  for _, group in ipairs(managed) do
     if group.name == name then return group end
   end
 end
@@ -278,8 +288,11 @@ end
 function run.group(ask)
   local group = by_name(ask.name)
   if not group then return nil, "unknown group" end
-  local made, why = rex.call("session.create", { label = group.label, idempotency_key = ask.key })
-  if made then group.id = made.session_id end
+  local made, why = rex.call("session.create", { label = ask.label, idempotency_key = ask.key })
+  if made then
+    group.id = made.session_id
+    group.legacy = ask.label == group.name
+  end
   return made and { group = made.session_id }, why
 end
 

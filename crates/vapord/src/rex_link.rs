@@ -403,7 +403,7 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<Closing, N
         .now()
         .marks
         .kind(&pane.group)
-        .is_some_and(|kind| name == kind.name() || name == kind.label());
+        .is_some_and(|kind| name == kind.label());
     let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
     match state.rex_link().ask(JUMP, "close", ask).await {
         Ok(done) if done["stays"] == true => Ok(Closing::Shell),
@@ -664,7 +664,7 @@ impl Link {
 
     /// The group that Vapor opens in. It makes one when it has none.
     async fn our_group(&self, file: &Path, kind: OurGroup) -> Result<String, Miss> {
-        let (made, layout) = {
+        let (mut made, layout) = {
             let mut now = self.now();
             let made = now.marks.of(kind).clone();
             (made, now.layout.clone().unwrap_or_default())
@@ -672,13 +672,17 @@ impl Link {
         if let Some(id) = made.id {
             return Ok(id);
         }
-        let mut asked = made.asked.unwrap_or_else(|| Asked {
+        // A retry keeps the label that went with that key, even across an upgrade.
+        let fresh = made.asked.is_none();
+        if fresh {
+            made.label = Some(kind.label());
+        }
+        let asked = made.asked.get_or_insert_with(|| Asked {
             key: random(),
             before: layout.groups.iter().map(|g| g.id.clone()).collect(),
-            label: None,
         });
         // Rex may have made it without Vapor hearing so, and it forgets a key within minutes.
-        let expected = asked.label.as_deref().unwrap_or_else(|| kind.name());
+        let expected = made.label.as_deref().unwrap_or_else(|| kind.name());
         let mut matches = layout
             .groups
             .iter()
@@ -686,16 +690,19 @@ impl Link {
         let id = if let (Some(group), None) = (matches.next(), matches.next()) {
             group.id.clone()
         } else {
-            let ask = json!({"name": kind.name(), "key": asked.key});
-            asked.label = Some(kind.label());
-            self.mark(file, |marks| *marks.of(kind) = Made::due(asked));
+            let ask = json!({"name": kind.name(), "key": asked.key, "label": expected});
+            if fresh {
+                self.mark(file, |marks| *marks.of(kind) = made.clone());
+            }
             let done = self.ask(OPEN, "group", ask).await;
-            if matches!(done, Err(Miss::No(_))) {
+            if matches!(done, Err(Miss::No(_))) || (fresh && done == Err(Miss::Unsent)) {
                 self.mark(file, |marks| *marks.of(kind) = Made::default());
             }
             done?["group"].as_str().ok_or(Miss::Lost)?.to_owned()
         };
-        self.mark(file, |marks| *marks.of(kind) = Made::is(&id));
+        made.id = Some(id.clone());
+        made.asked = None;
+        self.mark(file, |marks| *marks.of(kind) = made);
         Ok(id)
     }
 
@@ -735,6 +742,9 @@ struct Marks {
 #[serde(default)]
 struct Made {
     id: Option<String>,
+    /// The label Vapor asked for. Absent for panes and groups from before icons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
     /// Present while Rex's answer is due. If it is lost, a group with the right name that
     /// wasn't there `before` is the one.
     asked: Option<Asked>,
@@ -744,23 +754,20 @@ struct Made {
 struct Asked {
     key: String,
     before: Vec<String>,
-    /// Older pending requests used the group name without its sign.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
 }
 
 impl Made {
     fn is(id: &str) -> Self {
         Self {
             id: Some(id.into()),
-            asked: None,
+            ..Self::default()
         }
     }
 
     fn due(asked: Asked) -> Self {
         Self {
-            id: None,
             asked: Some(asked),
+            ..Self::default()
         }
     }
 }
@@ -811,6 +818,8 @@ fn marks_file(home: &Path) -> PathBuf {
 struct Said {
     up: Option<Up>,
     too_old: bool,
+    /// Rex has finished the one-time label update for this group.
+    labeled: Option<String>,
     layout: Option<Seen>,
     /// The command that `done` or `no` answers.
     to: Option<u64>,
@@ -1035,10 +1044,10 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
-    let groups =
-        state.rex_link().now().marks.groups().map(
-            |(kind, group)| json!({"id": group.id, "name": kind.name(), "label": kind.label()}),
-        );
+    let groups = state.rex_link().now().marks.groups().map(|(kind, group)| {
+        let legacy = group.label.is_none() && (group.id.is_some() || group.asked.is_some());
+        json!({"id": group.id, "name": kind.name(), "label": kind.label(), "legacy": legacy})
+    });
     // As an argument, the script would fill every list of processes.
     let mut rex = Command::new(program)
         .args(["--autostart=false", "do", "-", "--all", "--args"])
@@ -1099,6 +1108,13 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         link.now().started = up.started.as_deref().and_then(parse_rfc3339_to_unix_secs);
     }
     ended.too_old |= said.too_old;
+    if let Some(id) = said.labeled {
+        link.mark(&marks_file(&state.effective_home_dir()), |marks| {
+            if let Some(kind) = marks.kind(&id) {
+                marks.of(kind).label = Some(kind.label());
+            }
+        });
+    }
     if let Some(seen) = said.layout {
         let shown = labels(&seen);
         let given = state.pane_labels(&shown);
