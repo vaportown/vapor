@@ -15054,6 +15054,48 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_question_counts_before_the_original_size_returns() {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/");
+        config.pace.idle_settle = Duration::ZERO;
+        let (tx, rx) = mpsc::channel();
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_event_callback(move |event| {
+                if let PoolEvent::ScreenRedrawn(redraw) = event {
+                    tx.send((redraw.why, redraw.helped)).unwrap();
+                }
+            });
+        let observe = |client: &mut LivePty| {
+            let view = ScreenView::read(client);
+            runner.look_again(client, &view, None, |_| None)
+        };
+        client
+            .draw(b"\x1b[2J\x1b[H\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07");
+        assert!(observe(&mut client));
+        assert!(client.redraw_restore.is_some());
+
+        // Neither a blank screen nor an incomplete frame proves recovery.
+        client.draw(b"\x1b[2J\x1b[H");
+        assert!(!observe(&mut client));
+        assert!(rx.try_recv().is_err());
+        client.draw(b"\x1b[?2026h");
+        client.draw(vapor_vt::samples::CLAUDE_ACCOUNT_COPY_CONFIRM.as_bytes());
+        assert!(!observe(&mut client));
+        assert!(rx.try_recv().is_err());
+        client.draw(b"\x1b[?2026l");
+        assert!(ScreenView::read(&client).account_copy.is_some());
+        assert!(!observe(&mut client));
+        assert_eq!(rx.try_recv(), Ok((vapor_proto::ScreenDoubt::Dialog, true)));
+        assert!(client.redraw_restore.is_some());
+        client.redraw_restore = Some(Instant::now());
+        assert!(client.regains(runner.size.get()));
+        client.draw(vapor_vt::samples::CLAUDE_ACCOUNT_COPY_CONFIRM.as_bytes());
+        assert!(!observe(&mut client));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(written.text(), "");
+    }
+
+    #[test]
     fn resets_and_switches_check_continue_turns_before_paste_and_enter() {
         use vapor_proto::settings::Saved;
         struct StopAfterPaste(BufWriter, PathBuf);

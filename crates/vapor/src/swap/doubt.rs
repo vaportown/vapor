@@ -69,6 +69,17 @@ impl Doubts {
     }
 }
 
+impl ScreenView {
+    // A wrong picture can look like a menu too, so one without a name doesn't count.
+    fn shows_question(&self) -> bool {
+        self.dialog.is_some()
+            || self.approval.is_some()
+            || self.folder_question.is_some()
+            || self.account_copy.is_some()
+            || self.model_change
+    }
+}
+
 impl LivePty {
     /// What the client or its record says and the picture of its screen doesn't show.
     pub(super) fn doubt(
@@ -77,12 +88,7 @@ impl LivePty {
         limit: impl FnOnce(&Self) -> Option<u64>,
         now: Instant,
     ) -> Option<Doubt> {
-        // A wrong picture can look like a menu too, so one without a name doesn't count.
-        let asks = view.dialog.is_some()
-            || view.approval.is_some()
-            || view.folder_question.is_some()
-            || view.account_copy.is_some()
-            || view.model_change
+        let asks = view.shows_question()
             || is_limit_state(view.classification).is_some()
             || self.stop_screen.get().is_some();
         let works = at_work(view.classification);
@@ -141,13 +147,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if !client.screen.frame_complete()
             || !client.screen.drawn_since_resize()
             || !client.output_current()
-            || client.redraw_restore.is_some()
             || client.looks.on()
         {
             return false;
         }
         let now = Instant::now();
-        let doubt = client.doubt(view, limit, now);
+        // A question on the shorter screen can be answered before the size returns.
+        // Only a recognized question settles a missing dialog here. Wait for the
+        // full size to judge any other change or request another redraw.
+        let doubt = if client.redraw_restore.is_some() {
+            if !matches!(client.doubts.open, Some((ScreenDoubt::Dialog, _)))
+                || !view.shows_question()
+            {
+                return false;
+            }
+            None
+        } else {
+            client.doubt(view, limit, now)
+        };
         if let Some((why, helped)) = client.doubts.note(doubt, now) {
             let moves = client.screen.unread_moves();
             let known = std::mem::replace(&mut client.doubts.named, moves) == moves;
@@ -161,6 +178,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 helped,
                 at_secs: now_secs(),
             }));
+        }
+        if client.redraw_restore.is_some() {
+            return false;
         }
         let quiet = Duration::from_millis(INBOX_PERSON_QUIET_MS);
         let typing = person.is_some_and(|router| {
