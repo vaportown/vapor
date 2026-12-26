@@ -53,18 +53,23 @@ pub fn active_slot_account<'a>(
     )
 }
 
-fn active_member<'a>(
-    mut local: impl Iterator<Item = &'a AccountRecord>,
-) -> Option<&'a AccountRecord> {
-    let first = local.next()?;
-    let mut others = local.peekable();
-    if others.peek().is_none() && ExclusiveSlotMeta::from_record(first).is_none() {
-        return Some(first);
+fn active_member<'a>(local: impl Iterator<Item = &'a AccountRecord>) -> Option<&'a AccountRecord> {
+    let mut legacy = None;
+    let mut count = 0usize;
+    let mut owner = None;
+    for row in local {
+        count += 1;
+        if !row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET) {
+            legacy = Some(row);
+            continue;
+        }
+        match ExclusiveSlotMeta::from_record(row)?.state {
+            ExclusiveSlotState::Parked => {}
+            ExclusiveSlotState::Active if owner.is_none() => owner = Some(row),
+            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
+        }
     }
-    std::iter::once(first).chain(others).find(|acc| {
-        ExclusiveSlotMeta::from_record(acc)
-            .is_some_and(|meta| meta.state == ExclusiveSlotState::Active)
-    })
+    owner.or(if count == 1 { legacy } else { None })
 }
 
 /// Plans whether `host_id`'s exclusive login slot for `provider` should stay put,
@@ -219,9 +224,9 @@ fn can_keep_active(acc: &AccountRecord, now_secs: u64) -> bool {
     match &acc.readiness {
         AccountReadiness::SignedOut | AccountReadiness::Held { .. } => false,
         AccountReadiness::Ready => earned_reset || has_available_or_reset_quota(acc, now_secs),
-        AccountReadiness::Limited { resets_at_secs, .. } => {
-            resets_at_secs.is_some_and(|reset| reset <= now_secs)
-                || (earned_reset && !crate::ranking::timed_hold(&acc.readiness))
+        AccountReadiness::Limited { .. } => {
+            has_available_or_reset_quota(acc, now_secs)
+                || (earned_reset && !slot_on_hold(acc, now_secs))
         }
     }
 }
@@ -586,6 +591,124 @@ mod tests {
             plan_local_slot_switch(&[row], 0, 1_000, &[]),
             SlotSwitchPlan::WaitForReset { .. }
         ));
+    }
+
+    #[test]
+    fn switches_when_expired_limit_leaves_full_meter_without_earned_reset() {
+        let mut a = agy_harness(
+            "antigravity:one",
+            "one@example.com",
+            ExclusiveSlotState::Active,
+            100,
+            false,
+            Some(2_000),
+        );
+        let b = agy_harness(
+            "antigravity:two",
+            "two@example.com",
+            ExclusiveSlotState::Parked,
+            0,
+            false,
+            None,
+        );
+        for readiness in [
+            crate::ranking::hold_readiness("pause".into(), Some(1_600)),
+            AccountReadiness::Limited {
+                resets_at_secs: Some(1_600),
+                reason: crate::ranking::LIMIT_SEEN.into(),
+            },
+        ] {
+            a.readiness = readiness;
+            let plan = plan_slot_switch(
+                &[a.clone(), b.clone()],
+                &[],
+                ProviderKind::Antigravity,
+                &HostId("mac".into()),
+                1_600,
+                &[],
+            );
+            assert_eq!(
+                plan,
+                SlotSwitchPlan::SwitchTo {
+                    from: Some(a.id.clone()),
+                    to: b.id.clone(),
+                    email: Some("two@example.com".into()),
+                    browser_profile: "antigravity:two".into(),
+                }
+            );
+        }
+        // Once the meter window also resets, the expired limit keeps the active login.
+        assert_eq!(
+            plan_slot_switch(
+                &[a.clone(), b],
+                &[],
+                ProviderKind::Antigravity,
+                &HostId("mac".into()),
+                2_000,
+                &[],
+            ),
+            SlotSwitchPlan::KeepActive { account_id: a.id }
+        );
+    }
+
+    #[test]
+    fn active_slot_account_rejects_duplicate_active_switching_and_malformed_facet() {
+        let host = HostId("mac".into());
+        let active = |rows: &[AccountRecord]| {
+            active_slot_account(rows, ProviderKind::Antigravity, &host).map(|a| a.id.clone())
+        };
+        let a = agy_harness(
+            "a",
+            "one@example.com",
+            ExclusiveSlotState::Active,
+            0,
+            false,
+            None,
+        );
+        let b_active = agy_harness(
+            "b",
+            "two@example.com",
+            ExclusiveSlotState::Active,
+            0,
+            false,
+            None,
+        );
+        let b_switching = agy_harness(
+            "b",
+            "two@example.com",
+            ExclusiveSlotState::Switching,
+            0,
+            false,
+            None,
+        );
+        let b_parked = agy_harness(
+            "b",
+            "two@example.com",
+            ExclusiveSlotState::Parked,
+            0,
+            false,
+            None,
+        );
+        let mut legacy = a.clone();
+        legacy.id = AccountId("antigravity:local".into());
+        legacy.facets.clear();
+
+        // Duplicate Active or Active beside Switching has no unambiguous owner.
+        assert_eq!(active(&[a.clone(), b_active]), None);
+        assert_eq!(active(&[a.clone(), b_switching]), None);
+
+        // Sole record with malformed slot facet must not fall back to legacy ownership.
+        let mut malformed = legacy.clone();
+        malformed.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!("not-an-object"),
+        );
+        assert_eq!(active(&[malformed]), None);
+
+        // Named Active wins over legacy alias in either order; Parked beside legacy has no owner.
+        assert_eq!(active(&[legacy.clone(), a.clone()]), Some(a.id.clone()));
+        assert_eq!(active(&[a, legacy.clone()]), Some(AccountId("a".into())));
+        assert_eq!(active(&[legacy, b_parked]), None);
     }
 
     proptest! {

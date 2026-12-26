@@ -23,6 +23,12 @@ python3 -B specs/rotation-replay.py
 
 The witness configurations force TLC to find a renewal that extends a deadline and a promotion that changes the serving lease. The faulty configurations keep both leases or retain an expired one. See also the [Rust and Lean comparison](../crates/vapor-core/tests/lean_oracle.rs).
 
+## Switching an exclusive host slot
+
+[ExclusiveSlot](ExclusiveSlot.tla) models one host-exclusive provider slot (such as Antigravity) with three named local logins and a legacy unnamed alias. It tracks `Active`, `Parked`, and `Switching` slot states, active leases, the drain admission gate, sign-out and sign-in phases, and daemon restart recovery.
+
+At most one named login can be `Active` at any time. Leases belong only to that `Active` owner, never to the legacy alias and never during `Switching`, and sign-out never runs while any lease is active. When an active login stays exhausted beside a ready standby, leases drain and fair switch steps activate a standby. An unowned slot recovers after a failed switch or mid-switch daemon restart. The four faulty configurations allow sign-out while leased, leak a lease to the legacy alias, admit leases onto an exhausted login during draining, or leave logins stuck in `Switching` across a restart.
+
 ## Answering a question once
 
 [NotificationRecord](NotificationRecord.tla) interleaves reports, retries, answers, and resolution. A request ID belongs to one writer. An answer must match the record version it names, and a resolved record cannot change. The faulty configuration lets a second writer take the same request ID.

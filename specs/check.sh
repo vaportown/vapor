@@ -48,6 +48,7 @@ passes PoolLease PoolLease
 passes PoolLease PoolLeaseHandoff
 passes NotificationRecord NotificationRecord
 passes QuestionRecovery QuestionRecovery
+passes ExclusiveSlot ExclusiveSlot
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -61,3 +62,10 @@ fails QuestionRecovery QuestionRecoveryLostWrite WriteAccountedFor '<Storage.*<R
 fails QuestionRecovery QuestionRecoveryLostRead ReadAccountedFor '<Report.*<Read'
 fails QuestionRecovery QuestionRecoveryStale NeverRewind '<Report.*<Claim.*<Report.*<Commit'
 fails QuestionRecovery QuestionRecoveryQuiet CatchesUp '<Read.*<Storage'
+fails ExclusiveSlot ExclusiveSlotMutantSwitchWhileLeased NoMidTurnKickout \
+  '<AcquireLease.*<MarkExhausted.*<BeginSwitch.*<SignOut'
+fails ExclusiveSlot ExclusiveSlotMutantAliasLeak NoLegacyAliasLease '<AcquireLease.*legacy'
+fails ExclusiveSlot ExclusiveSlotMutantDrainStarve DrainAndSwitchLiveness \
+  '<MarkExhausted.*<AcquireLease.*Back to state'
+fails ExclusiveSlot ExclusiveSlotMutantRestartStuck DrainAndSwitchLiveness \
+  '<MarkExhausted.*<BeginSwitch.*<DaemonRestart'

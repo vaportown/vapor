@@ -14,9 +14,10 @@ Compile-time audit inspired by `dafny audit`:
    (`._native.native_decide.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 2. Rejects `unsafe` definitions and native code-generation overrides
    (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) in the audited namespace.
-3. Checks the names and declaration kind of 44 specification theorems and four
-   witnesses. `Signatures` and `auditSignaturePin` independently check the 44
-   expected types. The examples cover the order, selection, and meter differences.
+3. Checks the names and declaration kind of 67 specification theorems and five
+   witnesses. `Signatures` and `auditSignaturePin` independently check the 67
+   expected types. The examples cover the order, selection, meter differences,
+   and quota history reset accounting.
 
 These checks depend on the definitions used in the statements. They do not
 verify code generation or Rust. `proofs/check.sh` separately compares the
@@ -170,8 +171,32 @@ def requiredTheorems : List Name :=
   , ``VaporProofs.expire_preserves_fencing_monotonic
   , ``VaporProofs.expire_preserves_tokensUnique
   , ``VaporProofs.expire_never_adds
+  , ``VaporProofs.windowReset_non_falling_none
+  , ``VaporProofs.windowReset_zero_use_immune
+  , ``VaporProofs.windowReset_observed_jitter_immune
+  , ``VaporProofs.windowReset_large_drop_triggers
+  , ``VaporProofs.windowReset_rollover_triggers
+  , ``VaporProofs.windowReset_claimed_full_triggers
+  , ``VaporProofs.windowReset_claimed_subsumes_observed
+  , ``VaporProofs.windowReset_soundness
+  , ``VaporProofs.earlyBy_u64_saturating_equiv
+  , ``VaporProofs.detectResets_none_before
+  , ``VaporProofs.detectResets_rejects_backwards_clock
+  , ``VaporProofs.detectResets_marks_valid
+  , ``VaporProofs.limitReached_window_precedence
+  , ``VaporProofs.compareSummaryKey_eq_iff
+  , ``VaporProofs.compareSummaryKey_swap
+  , ``VaporProofs.summaryKeyLt_trans
+  , ``VaporProofs.summaryKeyLt_irrefl
+  , ``VaporProofs.roundedMean_le_full
+  , ``VaporProofs.roundedMean_list_le_full
+  , ``VaporProofs.summarize_row_invariants
+  , ``VaporProofs.summarize_strictly_sorted
+  , ``VaporProofs.summarize_conserves_counts
+  , ``VaporProofs.summarize_append_monotone
   , ``VaporProofs.Witnesses.auditSignaturePin
   , ``VaporProofs.Witnesses.witness_meter_differences
+  , ``VaporProofs.Witnesses.witness_quota_history
   , ``VaporProofs.Witnesses.witness_rank_order
   , ``VaporProofs.Witnesses.witness_selectCandidate_choices
   ]
