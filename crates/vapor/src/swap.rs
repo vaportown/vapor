@@ -6322,6 +6322,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 tracker.set_base(status);
             }
+            if active.screen.frame_complete() && active.screen.drawn_since_resize() {
+                tracker.working_question(view.working_question);
+            }
             active.sync_permission(
                 &mut tracker,
                 active.pending_question(&view, answering),
@@ -9403,6 +9406,7 @@ struct ScreenView {
     folder_question: Option<FolderQuestion>,
     /// A choice panel can leave an editor visible beneath it or in another pane.
     dialog: Option<vapor_vt::ClientDialog>,
+    working_question: bool,
     /// Only the person can accept the proposed model.
     model_change: bool,
     /// Codex's yearly recap card. Escape closes it and changes nothing else.
@@ -9429,6 +9433,7 @@ impl Default for ScreenView {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
             dialog: None,
+            working_question: false,
             model_change: false,
             recap_card: false,
             approval: None,
@@ -9519,6 +9524,7 @@ impl ScreenView {
                 classification,
                 folder_question: None,
                 dialog: None,
+                working_question: false,
                 model_change: false,
                 recap_card: false,
                 approval: None,
@@ -9550,12 +9556,16 @@ impl ScreenView {
         if is_stop_screen(classification) {
             pty.refused.set(true);
         }
-        let dialog = vapor_vt::client_dialog_lines(provider, &lines);
+        let vapor_vt::ClientPrompts {
+            dialog,
+            working_question,
+        } = vapor_vt::client_prompts(provider, &lines);
         let approval = vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines);
         let whole = approval.as_ref().and_then(|menu| pty.looks.whole(menu));
         let view = Self {
             classification,
             dialog,
+            working_question,
             folder_question: read_folder_question_lines(provider, &lines, cols),
             model_change: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_model_change_lines(&lines),
@@ -15041,6 +15051,48 @@ mod tests {
             ..Pace::default()
         };
         (pty, tx, written, pace)
+    }
+
+    #[test]
+    fn a_recovered_question_counts_before_the_original_size_returns() {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/");
+        config.pace.idle_settle = Duration::ZERO;
+        let (tx, rx) = mpsc::channel();
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_event_callback(move |event| {
+                if let PoolEvent::ScreenRedrawn(redraw) = event {
+                    tx.send((redraw.why, redraw.helped)).unwrap();
+                }
+            });
+        let observe = |client: &mut LivePty| {
+            let view = ScreenView::read(client);
+            runner.look_again(client, &view, None, |_| None)
+        };
+        client
+            .draw(b"\x1b[2J\x1b[H\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07");
+        assert!(observe(&mut client));
+        assert!(client.redraw_restore.is_some());
+
+        // Neither a blank screen nor an incomplete frame proves recovery.
+        client.draw(b"\x1b[2J\x1b[H");
+        assert!(!observe(&mut client));
+        assert!(rx.try_recv().is_err());
+        client.draw(b"\x1b[?2026h");
+        client.draw(vapor_vt::samples::CLAUDE_ACCOUNT_COPY_CONFIRM.as_bytes());
+        assert!(!observe(&mut client));
+        assert!(rx.try_recv().is_err());
+        client.draw(b"\x1b[?2026l");
+        assert!(ScreenView::read(&client).account_copy.is_some());
+        assert!(!observe(&mut client));
+        assert_eq!(rx.try_recv(), Ok((vapor_proto::ScreenDoubt::Dialog, true)));
+        assert!(client.redraw_restore.is_some());
+        client.redraw_restore = Some(Instant::now());
+        assert!(client.regains(runner.size.get()));
+        client.draw(vapor_vt::samples::CLAUDE_ACCOUNT_COPY_CONFIRM.as_bytes());
+        assert!(!observe(&mut client));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(written.text(), "");
     }
 
     #[test]

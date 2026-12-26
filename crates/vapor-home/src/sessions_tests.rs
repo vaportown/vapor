@@ -1206,3 +1206,20 @@ fn what_the_person_folded_survives_a_restart() {
     after.restore(Value::Null);
     assert!(!after.by_time);
 }
+
+#[test]
+fn a_session_without_chapters_can_open_its_view_by_key_or_tap() {
+    let mut home = busy();
+    home.chapters.clear();
+    let subject = vapor_proto::views::Subject::Session("s0".into());
+    home.views.push(crate::views::proposal(subject.clone()));
+    let mut part = opened(&home);
+    press(&mut part, &home, &[Code::Right]);
+    let action = Did::And(Then::View(subject));
+    assert!(draw(&part, &home, 40).contains("Review view"));
+    assert_eq!(press(&mut part, &home, &[Code::Down, Code::Enter]), action);
+    assert_eq!(part.tap(&Tap("view s0".into()), &home, &cx(40)), action);
+    press(&mut part, &home, &[Code::Left]);
+    assert_eq!(part.at, Item::Session("s0".into()));
+    assert_eq!(press(&mut part, &home, &[Code::Enter]), open(&home, "s0"));
+}

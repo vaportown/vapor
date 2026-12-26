@@ -682,6 +682,53 @@ public let strippedSessionEnvKeys: [String] = [
     "NO_COLOR",
 ]
 
+// Each connection starts with a full snapshot. Keep the last good state on a
+// disconnect, but never use it as the base for a new connection's first delta.
+struct HomeFeedStream {
+    private var fragment = Data()
+    private let newline = Data([0x0A])
+    private let limit: Int
+    private(set) var receivedSnapshot = false
+    var awaitingFrame: Bool { !receivedSnapshot || !fragment.isEmpty }
+
+    init(limit: Int = maxBodyBytes) {
+        self.limit = limit
+    }
+
+    // Scan only new bytes, even when a snapshot spans thousands of reads.
+    // A bad frame can contain the only update for a question. Reopen the feed
+    // immediately instead of waiting for another change to reveal a gap.
+    mutating func receive(
+        _ bytes: Data, state: inout HomeFeedState, decoder: JSONDecoder,
+        publish: (HomeFeedState) -> Void
+    ) -> Bool {
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            let end = bytes.range(of: newline, in: start..<bytes.endIndex)?.lowerBound
+            let piece = bytes[start..<(end ?? bytes.endIndex)]
+            guard piece.count <= limit - fragment.count else { return false }
+            fragment.append(piece)
+            guard let end else { break }
+            start = bytes.index(after: end)
+            if fragment.isEmpty { continue }
+            guard let event = try? decoder.decode(HomeEvent.self, from: fragment) else { return false }
+            fragment = Data()
+            switch event {
+            case .all:
+                guard state.apply(event) else { return false }
+                receivedSnapshot = true
+            case .change(let change):
+                guard receivedSnapshot, state.apply(event) else { return false }
+                // Consume every version, but avoid waking the main thread for
+                // unrelated activity, text, and usage changes.
+                if change.needs == nil && change.rex == nil && change.missions == nil { continue }
+            }
+            publish(state)
+        }
+        return true
+    }
+}
+
 /// Persistent background subscriber to `GET /v1/home/feed` using `homeWireFormat` (NDJSON).
 public final class HomeFeedWatcher: @unchecked Sendable {
     private let client: DaemonClient
@@ -825,53 +872,27 @@ public final class HomeFeedWatcher: @unchecked Sendable {
             return .offline("Daemon error (HTTP \(head.status)).")
         }
 
-        // A quiet feed sends nothing until state changes, so remove the read timeout for streaming.
-        socket.setReadTimeout(seconds: 0)
-
-        var receivedAny = false
-        var lineBuffer = head.bodyPrefix
-        let newline: UInt8 = 0x0A
-
-        func drainLines() -> Bool {
-            while let nlIndex = lineBuffer.firstIndex(of: newline) {
-                let lineData = Data(lineBuffer[..<nlIndex])
-                lineBuffer.removeSubrange(...nlIndex)
-                if lineData.isEmpty {
-                    continue
-                }
-                if let event = try? decoder.decode(HomeEvent.self, from: lineData) {
-                    if !state.apply(event) {
-                        return false
-                    }
-                    receivedAny = true
-                    onStateChange(state, .connected(rex: state.rex))
-                }
+        // Keep the handshake timeout through the first snapshot. A feed can
+        // stay quiet between frames, but a partial question must finish.
+        var timed = true
+        var stream = HomeFeedStream()
+        func receive(_ bytes: Data) -> Bool {
+            stream.receive(bytes, state: &state, decoder: decoder) { snapshot in
+                onStateChange(snapshot, .connected(rex: snapshot.rex))
             }
-            if lineBuffer.count > maxBodyBytes {
-                return false
-            }
-            return true
         }
 
-        if !drainLines() {
-            return receivedAny ? .receivedData : .offline("Feed out of sync.")
-        }
-
+        guard receive(head.bodyPrefix) else { return .offline("Feed out of sync.") }
         while isRunning() {
-            guard let chunk = socket.readChunk(maxBytes: 8192) else {
-                break
+            if timed != stream.awaitingFrame {
+                timed = stream.awaitingFrame
+                socket.setReadTimeout(seconds: timed ? 10 : 0)
             }
-            if !chunk.bytes.isEmpty {
-                lineBuffer.append(chunk.bytes)
-                if !drainLines() {
-                    break
-                }
-            }
-            if chunk.eof {
-                break
-            }
+            guard let chunk = socket.readChunk(maxBytes: 8192) else { break }
+            guard receive(chunk.bytes) else { return .offline("Feed out of sync.") }
+            if chunk.eof { break }
         }
-        return receivedAny ? .receivedData : .offline("Lost connection to Vapor.")
+        return stream.receivedSnapshot ? .receivedData : .offline("Lost connection to Vapor.")
     }
 
     private func sleepInterruptibly(seconds: TimeInterval) {

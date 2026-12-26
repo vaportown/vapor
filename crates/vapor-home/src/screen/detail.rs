@@ -109,6 +109,12 @@ impl Replies {
         }
     }
 
+    pub(super) fn restored(&mut self) {
+        if let Some(reader) = &mut self.reader {
+            reader.changed = Some(Since::Pending);
+        }
+    }
+
     pub(super) fn disconnected(&mut self) {
         if let Some(reader) = &mut self.reader {
             reader.offer = None;
@@ -254,7 +260,6 @@ impl Replies {
 }
 
 impl Screen {
-    #[cfg(test)]
     pub(crate) fn reading_session(&self) -> Option<&str> {
         self.replies.reader.as_ref().map(|r| r.id.as_str())
     }
@@ -525,6 +530,9 @@ impl Screen {
                     if hit.tap.0 == "back" || hit.tap.0 == "review-paste" {
                         self.paste_notice = None;
                     }
+                    return true;
+                }
+                if self.view_tap(&hit.tap.0) {
                     return true;
                 }
                 let cx = self.reply_cx();

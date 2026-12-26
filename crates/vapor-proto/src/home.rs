@@ -1189,6 +1189,9 @@ pub struct Home {
     pub settings: Settings,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
+    /// Only a short preview travels with the screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<crate::views::Card>,
     pub missions: Vec<Mission>,
     pub usage: Usage,
     pub models: Vec<ModelRow>,
@@ -1233,6 +1236,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<crate::views::Card>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelRow>>,
@@ -1272,6 +1277,7 @@ impl Home {
             settings: Settings::default(),
             needs: Vec::new(),
             missions: Vec::new(),
+            views: Vec::new(),
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
@@ -1351,6 +1357,7 @@ impl Home {
         put(&mut self.settings, change.settings);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
+        put(&mut self.views, change.views);
         put(&mut self.usage, change.usage);
         put(&mut self.models, change.models);
         put(&mut self.choices, change.choices);
@@ -1399,6 +1406,7 @@ impl Home {
             settings: new(&self.settings, &next.settings),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
+            views: new(&self.views, &next.views),
             usage: new(&self.usage, &next.usage),
             models: new(&self.models, &next.models),
             choices: new(&self.choices, &next.choices),
@@ -1520,6 +1528,11 @@ pub enum SessionInput {
 pub enum HomeRequest {
     Input {
         action: SessionInput,
+    },
+    /// Read an attachment or change the exact version the person reviewed.
+    View {
+        subject: crate::views::Subject,
+        edit: Option<(u64, crate::views::Edit)>,
     },
     /// Only the person on this host can set or inspect a disk watch.
     DiskWatch {
@@ -1660,6 +1673,9 @@ pub enum HomeReply {
     },
     Delivery {
         receipt: Receipt,
+    },
+    View {
+        item: Box<crate::views::View>,
     },
     DiskWatch {
         watch: Option<DiskReport>,

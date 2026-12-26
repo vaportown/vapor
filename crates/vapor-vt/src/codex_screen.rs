@@ -954,10 +954,9 @@ pub fn codex_holds_messages(lines: &[String]) -> bool {
     editor(lines).is_some_and(|editor| holds_above(lines, editor.row, ""))
 }
 
-/// A collapsed question is a wait only when work has stopped. Require
-/// all three adjacent rows in their live position. A status update or
+/// Require all three adjacent rows in their live position. A status update or
 /// later turn below the shortcut puts the old queue back in history.
-fn waiting_above(lines: &[String], editor: usize) -> bool {
+fn question_above(lines: &[String], editor: usize) -> bool {
     let Some(end) = history_bottom(lines, editor) else {
         return false;
     };
@@ -982,7 +981,7 @@ fn waiting_above(lines: &[String], editor: usize) -> bool {
     else {
         return false;
     };
-    let valid = match noun {
+    match noun {
         "question" => count == "1",
         "questions" => {
             !count.starts_with('0')
@@ -990,17 +989,32 @@ fn waiting_above(lines: &[String], editor: usize) -> bool {
                 && count.parse::<u32>().is_ok_and(|n| n > 1)
         }
         _ => false,
-    };
-    valid && !working_above(lines, editor)
+    }
 }
 
-pub(crate) fn queued_question(lines: &[String]) -> bool {
-    lines
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum QueuedQuestion {
+    Idle,
+    Working,
+}
+
+pub(crate) fn queued_question(lines: &[String]) -> Option<QueuedQuestion> {
+    if !lines
         .iter()
         .rev()
         .take(EDITOR_REACH + ACTIVITY_REACH)
         .any(|line| line.trim_end().ends_with("    ⇧← to answer"))
-        && editor(lines).is_some_and(|e| waiting_above(lines, e.row))
+    {
+        return None;
+    }
+    let row = editor(lines)?.row;
+    question_above(lines, row).then(|| {
+        if working_above(lines, row) {
+            QueuedQuestion::Working
+        } else {
+            QueuedQuestion::Idle
+        }
+    })
 }
 
 /// `    ▸ Ran …` or `    ▸ N tool calls · Ran …`: Codex appends a collapsed command summary
@@ -1200,7 +1214,8 @@ const DIALOG_LABELS: [&str; 8] = [
 /// Whether a dialog's choices or key hint sit directly above the editor. Such an editor is
 /// not ready for a prompt: the keyboard may belong to the dialog.
 fn dialog_above(lines: &[String], editor: usize) -> bool {
-    if editor < lines.len() && waiting_above(lines, editor) {
+    // A question alongside a running turn does not own the keyboard.
+    if editor < lines.len() && question_above(lines, editor) && !working_above(lines, editor) {
         return true;
     }
     // The rows within reach of the editor, nearest first, rules not counted.

@@ -31,6 +31,7 @@ mod template;
 pub mod usage_readings;
 pub mod used;
 pub mod verification;
+pub mod views;
 mod wrappers;
 
 use std::collections::BTreeMap;
