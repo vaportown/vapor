@@ -283,6 +283,22 @@ fn one_item_is_open_and_the_others_have_a_row_each() {
     assert_eq!(draw(&Queue::default(), &Home::empty(), WIDE), "");
 }
 
+// [queue.first] [screen.foot]
+#[test]
+fn a_browser_step_does_not_count_as_a_sign_in() {
+    let login = Need {
+        kind: NeedKind::SignIn,
+        ..login()
+    };
+    let mut browser = step();
+    browser.text = "Select an element in Vapor Browser.".into();
+    let home = home([browser, login]);
+    let queue = entered(&home);
+    assert!(heading(&queue, &home, 94).contains("1 sign-in · 1 browser step"));
+    assert!(foot(&queue, &home, WIDE).contains("Browser"));
+    assert!(draw(&queue, &home, PHONE).contains("Open browser"));
+}
+
 #[test]
 fn the_heading_says_how_many_wait_for_what() {
     let sign_in = Need {

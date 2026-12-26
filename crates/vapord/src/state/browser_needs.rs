@@ -323,6 +323,11 @@ impl Poll {
         for id in changed.union(&retries) {
             crate::notifications_v2::browser_changed(state, id);
         }
+        // [queue.changed] A replacement or a new count can leave the
+        // notification text alone. Idle screens need the current action.
+        if !changed.is_empty() {
+            crate::home::touch(state);
+        }
         for id in changed {
             // Re-read under the publication lock so a late reply cannot
             // revive a removed row. The notification records the transition
@@ -369,10 +374,15 @@ impl DaemonState {
             .then(|| need.kind.message())
     }
 
-    /// Names the step in Vapor Browser that this session waits for. Every step has its own name.
-    pub(crate) fn browser_step(&self, task: &TaskRecord) -> Option<String> {
+    /// Read the action and the words from one snapshot. A pick can replace a
+    /// handoff while its notification row is being read.
+    pub(crate) fn browser_step(&self, task: &TaskRecord) -> Option<(String, String, u64)> {
         let waits = self.inner.runtime.browser.pending(task, self.host_id())?;
-        Some(waits.request_id)
+        let mut message = waits.kind.message().to_owned();
+        if waits.count > 1 {
+            message.push_str(&format!(" {} steps pending.", waits.count));
+        }
+        Some((waits.request_id, message, waits.since_secs))
     }
 
     /// Brings the window of exactly this step forward. The agent goes on waiting for it.
@@ -388,11 +398,12 @@ impl DaemonState {
         #[derive(Deserialize)]
         struct Reply {
             ok: bool,
+            data: bool,
         }
         let ask = json!({"focusSessionRequest": {"link": waits.link, "requestId": step}});
         let reply = tokio::time::timeout(ANSWER, call(port, ask.to_string())).await;
         let reply = reply.ok().flatten();
-        if reply.is_some_and(|r| serde_json::from_slice(&r).is_ok_and(|r: Reply| r.ok)) {
+        if reply.is_some_and(|r| serde_json::from_slice(&r).is_ok_and(|r: Reply| r.ok && r.data)) {
             return Raised::Yes;
         }
         // It gives one kind of answer for a step that is done and for a call it doesn't know.

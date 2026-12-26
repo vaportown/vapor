@@ -458,6 +458,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     notification_clock.abort();
     reaper.abort();
     panes.abort();
+    state.rex_link().close();
     if let Some(browser) = browser {
         browser.abort();
     }
