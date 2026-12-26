@@ -17999,6 +17999,15 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    // [limit.wait] The handoff tests need a refusal without a reset time. The
+    // sample's 3:13 PM would make Vapor wait on the original login from 3:03.
+    fn handoff_limit_file(dir: &Path) -> String {
+        let (refusal, editor) = vapor_vt::samples::CODEX_USAGE_LIMIT
+            .split_once(" Try again at 3:13 PM.")
+            .expect("the Codex sample names its reset time");
+        frame_file(dir, "limit", &format!("{refusal}{editor}"))
+    }
+
     // Both halves of these exchanges read until the other client wins
     // or exits. A missed handoff must fail the test with the terminal
     // evidence instead of leaving the entire workspace waiting on read.
@@ -21218,7 +21227,7 @@ esac
                 "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  cat '{limit}'\n\
                  while IFS= read -r line; do :; done\n",
-                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+                limit = handoff_limit_file(&dir)
             ),
         );
 
@@ -21596,7 +21605,7 @@ esac
                  printf '\\033[?1049h\\033[?1000h'\n\
                  cat '{limit}'\n\
                  while IFS= read -r line; do :; done\n",
-                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+                limit = handoff_limit_file(&dir)
             ),
         );
         let script_b = dir.join("mock_b.sh");
@@ -21907,7 +21916,7 @@ esac
                 "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  cat '{limit}'\n\
                  while IFS= read -r line; do :; done\n",
-                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+                limit = handoff_limit_file(&dir)
             ),
         );
         let script_b = dir.join("mock_b.sh");
