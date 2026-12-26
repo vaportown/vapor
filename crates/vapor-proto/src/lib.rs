@@ -732,6 +732,7 @@ pub enum SessionActivity {
 /// Fixed, public working states. Unknown work carries no inference timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LiveActivity {
+    TurnEnd(home::TurnEnd),
     Working,
     Thinking,
     ReadingFiles,
@@ -745,6 +746,7 @@ pub enum LiveActivity {
 impl LiveActivity {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::TurnEnd(end) => end.label(),
             Self::Working => "Working",
             Self::Thinking => "Thinking",
             Self::ReadingFiles => "Reading files",

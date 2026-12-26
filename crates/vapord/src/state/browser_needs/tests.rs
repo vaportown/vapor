@@ -213,6 +213,32 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     }));
 }
 
+// [queue.changed] A terminal and the Mac menu can both be idle between two handoffs.
+#[tokio::test]
+async fn idle_screens_follow_replaced_browser_requests_and_counts() {
+    let state = DaemonState::new(Default::default(), None, None);
+    adopted(&state, "wrapper").await;
+    let mut poll = Poll::default();
+    let handoff = |id| one(id, "handoff", false, json!({"sessionId":"wrapper"}));
+    observe(&state, &mut poll, &[handoff("a")], 10);
+    let mut screen = state.home_signal().subscribe();
+    observe(&state, &mut poll, &[handoff("b")], 11);
+    assert!(screen.has_changed().unwrap());
+    screen.borrow_and_update();
+    let needs = crate::home::needs::read(&state);
+    assert_eq!(needs[0].seen, "b".repeat(64));
+    assert_eq!(needs[0].since, 11);
+
+    observe(&state, &mut poll, &[handoff("b"), handoff("c")], 12);
+    assert!(screen.has_changed().unwrap());
+    screen.borrow_and_update();
+    let needs = crate::home::needs::read(&state);
+    assert_eq!(needs[0].seen, "b".repeat(64));
+    assert!(needs[0].text.contains("2 steps pending"));
+    observe(&state, &mut poll, &[handoff("c"), handoff("b")], 13);
+    assert!(!screen.has_changed().unwrap());
+}
+
 #[tokio::test]
 async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -237,6 +263,14 @@ async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     assert_eq!(displayed["kind"], "handoff");
     assert_eq!(displayed["request_id"], "b".repeat(64));
     assert_eq!(displayed["count"], 3);
+    assert_eq!(
+        state.browser_step(&task),
+        Some((
+            "b".repeat(64),
+            "Continue in Vapor Browser. 3 steps pending.".into(),
+            3
+        ))
+    );
     assert_eq!(rows(&state, false).len(), 1);
 
     let ask = TaskAttention {

@@ -73,8 +73,7 @@ pub(super) fn offer(
             let Some(waits) = task.and_then(|task| state.browser_step(task)) else {
                 return;
             };
-            // The next step of the same session has the same words.
-            need.seen = waits;
+            (need.seen, need.text, need.since) = waits;
             need.kind = NeedKind::SignIn;
             answers = vec![opens(OPEN, "Open browser")];
         }

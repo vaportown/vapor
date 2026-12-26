@@ -1225,6 +1225,39 @@ async fn a_second_yes_keeps_the_limits_a_person_chose() {
     );
 }
 
+// [sessions.live] [sessions.search]
+#[tokio::test]
+async fn a_turn_review_changes_only_the_idle_prompt_and_never_creates_a_request() {
+    use vapor_proto::home::TurnEnd;
+    let book = Book::new();
+    let state = &book.state;
+    let mut row = task("one");
+    row.session_id = Some(SessionId("one".into()));
+    put(state, &row);
+    let report = |activity, end: Option<TurnEnd>, at| {
+        let event = PoolEvent::SessionStatus {
+            session_id: SessionId("one".into()),
+            activity,
+            attention: None,
+            detail: end.map(|end| end.label().into()),
+        };
+        state.hold_tasks().apply_pool_event(&event, at);
+        let s = &open(state, None).1[0];
+        assert!(state.get_task("one").unwrap().attention.is_none());
+        (s.state, s.turn_end)
+    };
+    let (checking, input) = (Some(TurnEnd::Checking), Some(TurnEnd::Input));
+    let idle = SessionActivity::Idle;
+    assert_eq!(report(idle, checking, 30), (SessionState::Done, checking));
+    assert_eq!(report(idle, input, 40), (SessionState::Done, input));
+    assert_eq!(report(idle, None, 50), (SessionState::Done, None));
+    assert_eq!(report(idle, checking, 60), (SessionState::Done, checking));
+    assert_eq!(
+        report(SessionActivity::Working, None, 70),
+        (SessionState::Working, None)
+    );
+}
+
 // [field.project]
 #[tokio::test]
 async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {

@@ -315,6 +315,18 @@ impl Paper {
         }
     }
 
+    /// The crest of a shimmer. Use the actual background even where the
+    /// terminal supplies it, so the same light works on an unselected row.
+    pub(crate) fn glow(&self, base: Look) -> Look {
+        let mut look = Look { bold: true, ..base };
+        if let (Some(i), Some(Paint::Rgb(ink))) = (self.inks, base.ink) {
+            let shade = i.colors.paper.toward(ink, 0.22);
+            look.paper = Some(Paint::Rgb(shade));
+            look.ink = Some(Paint::Rgb(shade.opposite()));
+        }
+        look
+    }
+
     /// Lines that carry no words, such as the one through a heading, the empty part of a bar,
     /// or the edge of a longer list.
     pub fn line(&self) -> Look {
@@ -352,6 +364,29 @@ impl Paper {
         };
         match (tone, self.inks) {
             (Tone::Text | Tone::Title | Tone::Name, _) => plain,
+            (Tone::Project(n), Some(i)) => {
+                // Reserve the status colors for the signs. Give the label its
+                // own background even on the highlighted row.
+                let colors = [
+                    Rgb([90, 165, 255]),
+                    Rgb([207, 135, 250]),
+                    Rgb([47, 193, 194]),
+                    Rgb([240, 133, 192]),
+                    Rgb([134, 141, 255]),
+                    Rgb([68, 192, 242]),
+                    Rgb([174, 142, 247]),
+                    Rgb([88, 194, 166]),
+                ];
+                let tint = colors[usize::from(n) % colors.len()];
+                let paper = i.colors.paper.toward(tint, 0.14);
+                let badge = Colors { paper, ..i.colors };
+                Look {
+                    ink: Some(Paint::Rgb(badge.apart(tint, READABLE))),
+                    paper: Some(Paint::Rgb(paper)),
+                    ..plain
+                }
+            }
+            (Tone::Project(n), None) => own([4, 5, 6][usize::from(n) % 3]),
             (Tone::Match, _) => Look {
                 bold: true,
                 ..plain
@@ -380,6 +415,10 @@ impl Paper {
                 },
                 None => plain,
             },
+            (Tone::Spin(_) | Tone::Flow, Some(i)) => self.ink(i.good),
+            (Tone::Spin(_) | Tone::Flow, None) => own(2),
+            (Tone::Pulse, Some(i)) => self.ink(i.caution),
+            (Tone::Pulse, None) => own(3),
             (Tone::Good | Tone::Working | Tone::Added, Some(i)) => self.ink(i.good),
             (Tone::Good | Tone::Working, None) => own(2),
             (Tone::Caution | Tone::Changed | Tone::Soon, Some(i)) => self.ink(i.caution),
@@ -520,6 +559,12 @@ mod tests {
                     let Some(Paint::Rgb(words)) = on.look(tone).ink else { panic!() };
                     prop_assert!(words.contrast(paper) >= 4.5, "{tone:?} {words:?}");
                     prop_assert_eq!(on.look(tone).paper, on.fill.map(Paint::Rgb));
+                }
+                for index in 0..8 {
+                    let tag = on.look(Tone::Project(index));
+                    let (Some(Paint::Rgb(words)), Some(Paint::Rgb(fill))) = (tag.ink, tag.paper)
+                    else { panic!() };
+                    prop_assert!(words.contrast(fill) >= 4.5, "{index} {words:?} on {fill:?}");
                 }
                 // A pill stands out from what is around it, and its words from the pill.
                 let pill = on.look(Tone::On);

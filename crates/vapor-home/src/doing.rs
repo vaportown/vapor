@@ -9,7 +9,7 @@
 
 use crate::ends;
 use crate::fit::{self, Token};
-use crate::tiles::{doing, folder};
+use crate::tiles::{doing, folder, handoff};
 use crate::view::{CellWidth, Cx, Line, Tone};
 use vapor_proto::home::{Changing, Home, Live, PullState, Session, SessionState};
 
@@ -33,7 +33,11 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
         SessionState::Working => now(session, live),
         SessionState::Done | SessionState::Closed => {
             let mut left = pulls(live);
-            if !session.summary.is_empty() {
+            if let (SessionState::Done, Some(end)) = (session.state, session.turn_end) {
+                let label =
+                    Token::title(handoff(end).0, end.label(), end.label().width().min(LEAST));
+                left.insert(0, label);
+            } else if !session.summary.is_empty() {
                 left.push(words(&session.summary));
             }
             (left, Vec::new())
@@ -82,7 +86,7 @@ pub(crate) fn each(session: &Session, home: &Home) -> (Vec<Token>, Vec<Token>) {
     let live = home.live(&session.id);
     match (change(live, home), session.state) {
         (Some(change), _) => (vec![change], Vec::new()),
-        (None, SessionState::Working) => goes_on(live),
+        (None, SessionState::Working) => goes_on(session, live),
         (None, SessionState::Done | SessionState::Closed) => (pulls(live), Vec::new()),
         (None, _) => (Vec::new(), Vec::new()),
     }
@@ -90,7 +94,7 @@ pub(crate) fn each(session: &Session, home: &Home) -> (Vec<Token>, Vec<Token>) {
 
 /// What the client and the daemon say now, or where the session is.
 fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
-    let (mut left, right) = goes_on(live);
+    let (mut left, right) = goes_on(session, live);
     if left.is_empty() {
         left = place(session);
     } else if let Some(branch) = &session.branch {
@@ -100,11 +104,20 @@ fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
 }
 
 /// What runs, and how much runs beside it, which stands at the right end.
-fn goes_on(live: &[Live]) -> (Vec<Token>, Vec<Token>) {
+fn goes_on(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
     let mut left: Vec<Token> = Vec::new();
     let mut right = Vec::new();
     for live in live {
         match live {
+            Live::Output { at, count } if *count == 0 || *at < session.updated => {}
+            Live::Output { count, .. } => {
+                let seconds = vapor_proto::home::OUTPUT_WINDOW;
+                right.push(
+                    Token::new(Tone::Flow, format!("{count} output tokens/{seconds}s"))
+                        .or(2, format!("{count} out/{seconds}s"))
+                        .or(5, ""),
+                );
+            }
             Live::Beside(0) => {}
             Live::Beside(count) => right.push(
                 Token::new(Tone::Dim, format!("{count} in the background"))
@@ -158,7 +171,7 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
             Some(if nth == 0 { word } else { word.or(7, "") })
         }
         Live::Doing(what) => Some(words(what)),
-        Live::Changing(_) | Live::Beside(_) => None,
+        Live::Changing(_) | Live::Beside(_) | Live::Output { .. } => None,
     }
 }
 

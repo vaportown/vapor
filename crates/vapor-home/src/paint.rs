@@ -13,6 +13,38 @@ use crate::view::{CellWidth, FIELD, Form, Ground, Mark, Tone};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
+/// Only single-cell marks and the letters of short status labels move.
+/// Keep the original colors so a highlight never builds up across frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Moving {
+    at: (u16, u16),
+    tone: Tone,
+    base: Look,
+    lit: Look,
+    offset: usize,
+}
+
+impl Moving {
+    fn draw(self, grid: &mut Grid, step: usize) -> bool {
+        let y = self.at.1;
+        let mut changed = false;
+        let light = match self.tone {
+            Tone::Working => return grid.turn(self.at, motion::sign(step, y)),
+            Tone::Spin(spinner) => {
+                if self.offset == 0 {
+                    changed = grid.turn(self.at, spinner.frame(step, y));
+                }
+                spinner.lit(step, y.wrapping_add(self.offset as u16))
+            }
+            Tone::Flow => step.wrapping_sub(self.offset) % 16 < 3,
+            Tone::Pulse => step % 10 < 3,
+            _ => return false,
+        };
+        let look = if light { self.lit } else { self.base };
+        grid.light(self.at, look) || changed
+    }
+}
+
 /// Everything on screen, before it becomes bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canvas {
@@ -20,7 +52,7 @@ pub struct Canvas {
     pub pictures: Vec<Shown>,
     pub cursor: Option<(u16, u16)>,
     /// The cells with the sign of something that works.
-    works: Vec<(u16, u16)>,
+    works: Vec<Moving>,
 }
 
 impl Canvas {
@@ -81,8 +113,14 @@ impl Canvas {
 
     /// Moves the sign of everything that works on to this step.
     pub fn turn(&mut self, step: usize) {
-        for at in &self.works {
-            self.grid.turn(*at, motion::sign(step, at.1));
+        self.advance(step, |_| {});
+    }
+
+    fn advance(&mut self, step: usize, mut changed: impl FnMut((u16, u16))) {
+        for cell in &self.works {
+            if cell.draw(&mut self.grid, step) {
+                changed(cell.at);
+            }
         }
     }
 
@@ -136,12 +174,49 @@ impl Canvas {
                     put(0, text, look);
                 }
                 let word = text.as_str().trim_start();
-                if *tone == Tone::Working && word.trim_end() == "●" {
+                if matches!(tone, Tone::Working | Tone::Spin(_)) && word.trim_end() == "●" {
                     let before = &text.as_str()[..text.as_str().len() - word.len()];
                     let x = spot.x.saturating_add(before.width() as u16);
                     if x < end {
-                        self.works.push((x, y));
+                        let mark = Moving {
+                            at: (x, y),
+                            tone: *tone,
+                            base: look,
+                            lit: paper.glow(look),
+                            offset: 0,
+                        };
+                        self.works.push(mark);
+                        // Only a measured answer lights up the empty space
+                        // between the title and its right-aligned details.
+                        if matches!(tone, Tone::Spin(spin) if spin.has_output())
+                            && row.form == Form::Row
+                        {
+                            for pair in row.spots.windows(2) {
+                                let from = pair[0].x.saturating_add(pair[0].width);
+                                let gap = pair[1].x.saturating_sub(from);
+                                if gap >= 5 {
+                                    for offset in [1, 3] {
+                                        self.works.push(Moving {
+                                            at: (from + gap / 4 * offset, y),
+                                            base: paper.plain(),
+                                            offset: usize::from(offset),
+                                            ..mark
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
+                } else if matches!(tone, Tone::Flow | Tone::Pulse) {
+                    let lit = paper.glow(look);
+                    self.works
+                        .extend((spot.x..end).enumerate().map(|(offset, x)| Moving {
+                            at: (x, y),
+                            tone: *tone,
+                            base: look,
+                            lit,
+                            offset,
+                        }));
                 }
                 if art.is_none() {
                     return;
@@ -448,8 +523,12 @@ impl Painter {
             return out;
         }
         if let Some(shown) = &mut self.shown {
-            shown.turn(self.step);
-            shown.grid.only(&shown.works, &mut out);
+            let mut changed = Vec::new();
+            shown.advance(self.step, |at| changed.push(at));
+            if changed.is_empty() {
+                return out;
+            }
+            shown.grid.only(&changed, &mut out);
             if let Some((x, y)) = shown.cursor {
                 let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
             }
@@ -852,6 +931,42 @@ mod tests {
             ..Stack::default()
         }
         .place(30, 6, &mut Scroll::default())
+    }
+
+    // [screen.fast] [sessions.live]
+    #[test]
+    fn only_measured_output_lights_the_gap_and_no_letter_changes() {
+        let frame = |output| {
+            let spin = motion::Spinner::new(vapor_proto::home::Client::Codex, None, output);
+            let row = Line::new(
+                "s",
+                vec![
+                    Piece::new(Tone::Spin(spin), "●"),
+                    Piece::new(Tone::Title, " Task"),
+                ],
+            )
+            .right(vec![Piece::new(Tone::Dim, "now")]);
+            Stack {
+                parts: vec![(Which::Sessions, vec![row])],
+                ..Stack::default()
+            }
+            .place(48, 6, &mut Scroll::default())
+        };
+        let waiting = Canvas::new(&frame(0), 6, &moving());
+        assert_eq!(waiting.works.len(), 1);
+        let frame = frame(230);
+        let mut canvas = Canvas::new(&frame, 6, &moving());
+        assert_eq!(canvas.works.len(), 3);
+        let gap = &canvas.works[1..];
+        assert!(gap.iter().all(|cell| (9..43).contains(&cell.at.0)));
+        for step in 0..32 {
+            canvas.turn(step);
+            let mut fresh = Canvas::new(&frame, 6, &moving());
+            fresh.turn(step);
+            assert_eq!(canvas.grid, fresh.grid);
+            let text = canvas.grid.text();
+            assert!(text.contains(" Task") && text.contains("now"));
+        }
     }
 
     // [screen.fast]

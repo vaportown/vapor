@@ -1309,3 +1309,28 @@ async fn only_the_person_can_look() {
     drop(again);
     assert!(closed());
 }
+
+// [sessions.live] [screen.fast]
+#[tokio::test(start_paused = true)]
+async fn visible_work_shows_recent_output_once_and_stops_at_turn_end() {
+    let bed = Bed::new().await;
+    let at = clock();
+    let row = json!({
+        "type": "assistant", "timestamp": vapor_update::rfc3339(at),
+        "message": {"role": "assistant", "id": "response", "content": [],
+                    "usage": {"input_tokens": 2900, "output_tokens": 127}}
+    });
+    for _ in 0..2 {
+        bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"), &row);
+    }
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [Live::Output { at, count: 127 }]);
+    let mut rests = talks("a", "claude", TALK);
+    rests.state = TaskState::Idle;
+    bed.put(rests);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert!(screen.home.live.is_empty());
+}

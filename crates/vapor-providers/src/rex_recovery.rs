@@ -165,6 +165,21 @@ pub struct Options {
     pub primer: bool,
 }
 
+impl Options {
+    /// Turning off automatic actions never grants permission to copy a conversation.
+    pub fn turn_off_approvals(&mut self) {
+        self.permissions = if self.permissions.starts_with("no-copy:") {
+            "no-copy:off".into()
+        } else {
+            "off".into()
+        };
+        self.native_review = false;
+        self.launch_questions = false;
+        self.retries = false;
+        self.followup = false;
+    }
+}
+
 /// The UUID is a lookup key, never a credential. Deriving it from the local
 /// session lets the reaper find one file without walking a directory.
 pub fn reference(session: &SessionId) -> String {

@@ -115,11 +115,19 @@ const fn in_rex(session: &Session) -> bool {
     matches!(session.place, Place::Rex { .. })
 }
 
+/// The prompt can be idle while Vapor checks the turn. A decision that
+/// hands it back to the person stays in Done, with its own sign.
+fn unfinished(session: &Session) -> bool {
+    session.state.counts_as_working()
+        || session.state == SessionState::Done
+            && session.turn_end == Some(vapor_proto::home::TurnEnd::Checking)
+}
+
 /// How many are working, and how many are done.
 fn tally<'a>(sessions: impl Iterator<Item = &'a Session>) -> (usize, usize) {
     let (mut working, mut done) = (0, 0);
     for session in sessions {
-        if session.state.counts_as_working() {
+        if unfinished(session) {
             working += 1;
         } else {
             done += 1;
@@ -213,8 +221,8 @@ impl Sessions {
     fn shows(&self, session: &Session) -> bool {
         let fits = match self.show {
             Show::All => true,
-            Show::Working => session.state.counts_as_working(),
-            Show::Done => session.state == SessionState::Done,
+            Show::Working => unfinished(session),
+            Show::Done => session.state == SessionState::Done && !unfinished(session),
             Show::Closed => session.state == SessionState::Closed,
         };
         fits && (!self.searches() || self.found.contains_key(&session.id))
@@ -354,7 +362,15 @@ impl Sessions {
                 (_, true) => "· ",
                 _ => " · ",
             };
-            let tone = if here { Tone::On } else { Tone::Dim };
+            let tone = if here {
+                Tone::On
+            } else if show == Show::Working
+                && open_in_rex(home).any(|s| s.state == SessionState::Working)
+            {
+                Tone::Flow
+            } else {
+                Tone::Dim
+            };
             let mut token = Token::new(tone, pill(&words));
             if show == Show::Working {
                 token = token.or(3, pill(&format!("{working} work")));
@@ -417,11 +433,6 @@ impl Sessions {
 // ---- What the person does ----
 
 impl Sessions {
-    fn items(&self, home: &Home, cx: &Cx) -> Vec<Item> {
-        let rows = self.places(home, cx).into_iter();
-        rows.filter_map(|(item, _)| item).collect()
-    }
-
     fn go(&mut self, to: usize, items: &[Item]) {
         self.index = to.min(items.len().saturating_sub(1));
         self.at = items.get(self.index).cloned().unwrap_or_default();

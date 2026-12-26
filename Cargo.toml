@@ -23,28 +23,28 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.6"
+version = "0.8.7"
 edition = "2024"
 license = "FSL-1.1-MIT"
 homepage = "https://vapor.town"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
-vapor = { version = "0.8.6", path = "crates/vapor" }
-vapor-proto = { version = "0.8.6", path = "crates/vapor-proto" }
-vapor-events = { version = "0.8.6", path = "crates/vapor-events" }
-vapor-notify = { version = "0.8.6", path = "crates/vapor-notify" }
-vapor-core = { version = "0.8.6", path = "crates/vapor-core" }
-vapor-vt = { version = "0.8.6", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.8.6", path = "crates/vapor-providers" }
-vapor-field = { version = "0.8.6", path = "crates/vapor-field" }
-vapor-store = { version = "0.8.6", path = "crates/vapor-store" }
-vapor-search = { version = "0.8.6", path = "crates/vapor-search" }
-vapor-home = { version = "0.8.6", path = "crates/vapor-home" }
-vapor-os = { version = "0.8.6", path = "crates/vapor-os" }
-vapor-tls = { version = "0.8.6", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.8.6", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.8.6", path = "crates/vapor-update" }
+vapor = { version = "0.8.7", path = "crates/vapor" }
+vapor-proto = { version = "0.8.7", path = "crates/vapor-proto" }
+vapor-events = { version = "0.8.7", path = "crates/vapor-events" }
+vapor-notify = { version = "0.8.7", path = "crates/vapor-notify" }
+vapor-core = { version = "0.8.7", path = "crates/vapor-core" }
+vapor-vt = { version = "0.8.7", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.8.7", path = "crates/vapor-providers" }
+vapor-field = { version = "0.8.7", path = "crates/vapor-field" }
+vapor-store = { version = "0.8.7", path = "crates/vapor-store" }
+vapor-search = { version = "0.8.7", path = "crates/vapor-search" }
+vapor-home = { version = "0.8.7", path = "crates/vapor-home" }
+vapor-os = { version = "0.8.7", path = "crates/vapor-os" }
+vapor-tls = { version = "0.8.7", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.8.7", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.8.7", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
@@ -206,9 +206,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-# Keep the I/O code small. Optimize routing and approval checks for speed.
-# Size optimization in the terminal parser keeps the shared image within
-# the package limits. The throughput check covers that tradeoff.
+# Keep the shared runtime small, including the terminal parser. The release
+# jobs check parser throughput alongside image size. Routing and approval
+# checks keep their speed setting.
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
@@ -216,9 +216,6 @@ strip = "symbols"
 
 [profile.release.package.vapor-core]
 opt-level = 2
-
-[profile.release.package.vapor-vt]
-opt-level = "s"
 
 # With "z", a key in a full prompt took 5.6 to 8.1 ms in the static builds, and with "s" 3.7
 # to 5.0 ms. The programs grow by 0.23 to 0.38 MiB.

@@ -999,6 +999,7 @@ fn updated(task: &TaskRecord, closed: bool) -> Secs {
 
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
     use vapor_proto::dispatch::Launched;
+    use vapor_proto::home::TurnEnd;
     let (client, started) = (client(task), started(task));
     let launch = task
         .facets
@@ -1034,6 +1035,9 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         ultra,
         launch,
         cut_off: crate::tasks::cut_off(task),
+        turn_end: [TurnEnd::Checking, TurnEnd::Input]
+            .into_iter()
+            .find(|end| state == SessionState::Done && task.headline == end.label()),
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
         folder: task.cwd.clone(),
         state,

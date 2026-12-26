@@ -45,7 +45,7 @@ use vapor_proto::home::{
 const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--frame N] [--state busy|activity|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -55,6 +55,7 @@ look --all FOLDER";
 struct Shot {
     cols: u16,
     rows: u16,
+    frame: usize,
     light: bool,
     /// As in a terminal that shows no pictures.
     plain: bool,
@@ -74,6 +75,7 @@ impl Default for Shot {
     fn default() -> Self {
         Self {
             cols: 80,
+            frame: 0,
             rows: 30,
             light: false,
             plain: false,
@@ -95,6 +97,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value.\n{HELP}"));
         match arg.as_str() {
+            "--frame" => shot.frame = value()?.parse()?,
             "--width" => shot.cols = value()?.parse()?,
             "--height" => shot.rows = value()?.parse()?,
             "--dark" => shot.light = false,
@@ -129,6 +132,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // The name, the state, what to tap, the keys, and where the pointer is.
     let small = [
         ("busy", "busy", "", "", ""),
+        ("activity", "activity", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("keys", "busy", "", "down ?", ""),
         ("first-run", "first-run", "", "", ""),
@@ -152,6 +156,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     ];
     let large = [
         ("busy", "busy", "", "", ""),
+        ("activity", "activity", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("many", "many", "", "", ""),
         ("morning", "morning", "", "", ""),
@@ -520,6 +525,7 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "team" => (team(), ""),
+            "activity" => (activity(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
             "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" | "voice-denied" => (people(), ""),
@@ -615,10 +621,15 @@ impl Shot {
         if !self.tap.is_empty() {
             // The words may be below the end of a short pane. A high one has other words.
             let rows = self.rows.max(HIGH - 1);
-            screen.resize(self.cols, rows);
-            // The letters of a login are in other rows as well. Its own has the bar after them.
-            let own = find(&mut screen, rows, &format!("{tap}━"));
-            let (col, row) = own.or_else(|_| find(&mut screen, rows, &tap))?;
+            // Wrapping can put a session below the last visible row.
+            // Try a taller window before giving up on a capture.
+            let mut locate = |rows| {
+                screen.resize(self.cols, rows);
+                // A login has the bar after its letters.
+                find(&mut screen, rows, &format!("{tap}━"))
+                    .or_else(|_| find(&mut screen, rows, &tap))
+            };
+            let (col, row) = locate(rows).or_else(|_| locate(rows.max(2 * HIGH)))?;
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
@@ -659,7 +670,9 @@ impl Shot {
         };
         screen.show_pictures(theme.draws());
         let mut canvas = Canvas::new(screen.frame(), self.rows, &theme);
-        canvas.turn(0);
+        if self.state != "offline" {
+            canvas.turn(self.frame);
+        }
         Ok((canvas, theme))
     }
 }
@@ -730,6 +743,80 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// Two destinations with the same title prefix. Compare a reported burst
+/// with a quieter turn, a review in progress, and a hand back to the person.
+fn activity() -> Home {
+    use vapor_proto::home::{Live, Now, TurnEnd};
+    let mut home = sample::busy();
+    home.missions.clear();
+    home.sessions.truncate(7);
+    home.recently_closed = 0;
+    home.needs
+        .retain(|need| need.session.as_deref() == Some("s2"));
+    home.live.clear();
+    home.recent.clear();
+    home.chapters.clear();
+    for (i, s) in home.sessions.iter_mut().enumerate() {
+        let (folder, title) = [
+            (
+                "uploads",
+                "Check the upload worker after the retry on staging",
+            ),
+            (
+                "uploads",
+                "Check the upload worker after the retry on production",
+            ),
+            ("api", "Add rate limits to the public API"),
+            ("site", "Choose a layout for the settings page"),
+            ("maps", "Compare the two map libraries"),
+            ("site", "Publish the release notes"),
+            ("api", "Check the migration on a fresh database"),
+        ][i];
+        s.folder = format!("/src/{folder}");
+        s.title = title.into();
+        s.branch = None;
+        s.summary.clear();
+        match i {
+            2 => continue,
+            3 | 5 | 6 => {
+                s.state = SessionState::Done;
+                if i == 6 {
+                    s.updated = sample::NOW - 4;
+                }
+                s.turn_end = match i {
+                    3 => Some(TurnEnd::Input),
+                    6 => Some(TurnEnd::Checking),
+                    _ => None,
+                };
+            }
+            _ => {
+                s.state = SessionState::Working;
+                let mut live = vec![Live::Doing(
+                    [
+                        "Checking retries",
+                        "Checking retries",
+                        "",
+                        "",
+                        "Running tests",
+                    ][i]
+                        .into(),
+                )];
+                if i < 2 {
+                    live.push(Live::Output {
+                        at: sample::NOW - 2,
+                        count: [410, 68][i],
+                    });
+                }
+                home.live.push(Now {
+                    id: s.id.clone(),
+                    live,
+                });
+            }
+        }
+    }
     home
 }
 

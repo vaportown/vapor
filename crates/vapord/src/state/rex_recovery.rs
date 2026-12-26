@@ -135,7 +135,10 @@ impl DaemonState {
             // The new wrapper may end before it saves a record. Then this one brings the session
             // back, and it says that no turn was under way, because none may run twice.
             let birth = vapor_os::peer::process_birth(req.pid).ok_or_else(conflict)?;
-            let run = Checkpoint {
+            let approved = prior
+                .as_ref()
+                .is_some_and(|task| approvals_enabled(task, &db));
+            let mut run = Checkpoint {
                 session: req.session.clone(),
                 server: Some(view.server),
                 wrapper: req.pid,
@@ -145,12 +148,14 @@ impl DaemonState {
                 earlier_terminal: None,
                 ..item.clone()
             };
+            if !approved {
+                run.options.turn_off_approvals();
+            }
             files.save(&run).map_err(|_| conflict())?;
             let settings = files.consume(&item).map_err(|_| conflict())?;
             let allowed = settings.continue_work
-                && prior
-                    .as_ref()
-                    .is_some_and(|task| interrupted(task, &item, &db));
+                && approved
+                && prior.as_ref().is_some_and(|task| had_work(task, &item));
             // The earlier service can discard a terminal while Rex is closed.
             // Reserve the conversation under a new registration before releasing
             // the lock. Never resurrect the deleted row or infer work from it.
@@ -312,6 +317,10 @@ fn reopen(
 /// Whether the session has a turn to finish: one was under way, or the client stood at a limit.
 /// The limit may still hold. Then the wrapper waits for it, as it does for every other session.
 fn interrupted(task: &TaskRecord, run: &Checkpoint, db: &vapor_store::VaporStore) -> bool {
+    had_work(task, run) && approvals_enabled(task, db)
+}
+
+fn had_work(task: &TaskRecord, run: &Checkpoint) -> bool {
     let lost = |what: &str| {
         task.state == TaskState::Failed
             && task
@@ -327,21 +336,22 @@ fn interrupted(task: &TaskRecord, run: &Checkpoint, db: &vapor_store::VaporStore
         .attention
         .as_ref()
         .is_some_and(|attention| attention.kind == AttentionKind::Limit);
-    let waited = run.options.retries && (limited || lost("limit"));
+    worked || (run.options.retries && (limited || lost("limit")))
+}
+
+fn approvals_enabled(task: &TaskRecord, db: &vapor_store::VaporStore) -> bool {
     let (Some(host), Some(session)) = (&task.host_id, &task.session_id) else {
         return false;
     };
     // The person's Off can land after the wrapper's last checkpoint.
     // Read the old binding while holding the task write lock.
-    (worked || waited)
-        && db
-            .session_approval(&vapor_proto::session_approval::Subject {
-                host_id: host.0.clone(),
-                task_id: task.id.clone(),
-                created_at_secs: task.created_at_secs,
-                session_id: session.0.clone(),
-            })
-            .is_ok_and(|(_, enabled)| enabled)
+    db.session_approval(&vapor_proto::session_approval::Subject {
+        host_id: host.0.clone(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: session.0.clone(),
+    })
+    .is_ok_and(|(_, enabled)| enabled)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -733,6 +743,63 @@ mod tests {
         task.rex_block = Some(run.block.clone());
         state.hold_tasks().upsert(task);
         run
+    }
+
+    // [sessions.reopen] The new wrapper may end before writing its own checkpoint.
+    #[tokio::test]
+    async fn the_first_checkpoint_respects_off_even_if_the_old_terminal_is_gone() {
+        for retained in [false, true] {
+            let fake = FakeRex::new();
+            let pid = std::process::id();
+            let mut pane = seen(&server("local", "second"), Some(false));
+            pane["pane"]["foreground"] = pid.into();
+            let state = fake.daemon().with_rex_client(Arc::new(Says(pane)));
+            let files = Recovery::new(&state.effective_home_dir());
+            files.configure(Some(true)).unwrap();
+            let mut run = checkpoint(&files.settings().unwrap().generation, &state.host_id().0);
+            run.earlier_terminal = Some("session-original".into());
+            run.options.permissions = "fixed-auto".into();
+            run.options.native_review = true;
+            run.options.launch_questions = true;
+            files.save(&run).unwrap();
+            if retained {
+                let mut task = working();
+                task.host_id = Some(run.host.clone());
+                task.pid = Some(run.wrapper);
+                task.rex_block = Some(run.block.clone());
+                let subject = vapor_proto::session_approval::Subject {
+                    host_id: run.host.0.clone(),
+                    task_id: task.id.clone(),
+                    created_at_secs: task.created_at_secs,
+                    session_id: run.session.0.clone(),
+                };
+                let db = state.vapor_store().unwrap();
+                assert_eq!(
+                    db.change_session_approval(&subject, 1, false).unwrap(),
+                    Some((2, false))
+                );
+                state.hold_tasks().upsert(task);
+            }
+            let session = SessionId("after".into());
+            let claim = Claim {
+                reference: reference(&run.session),
+                session: session.clone(),
+                block: run.block.clone(),
+                pid,
+                digest: run.digest(),
+            };
+            assert!(!state.claim_rex_restore(claim).await.unwrap());
+            let saved = files.get(&reference(&session)).unwrap();
+            assert!(!saved.working);
+            assert_eq!(saved.conversation, run.conversation);
+            let opts = saved.options;
+            assert_eq!(opts.permissions, "off", "retained={retained}");
+            assert!(
+                !opts.native_review && !opts.launch_questions && !opts.retries && !opts.followup
+            );
+            assert!(opts.primer);
+            assert_eq!(opts.mode, run.options.mode);
+        }
     }
 
     // [sessions.reopen] The old service kept a lost Claude terminal with only a timestamp.

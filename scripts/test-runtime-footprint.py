@@ -56,6 +56,8 @@ class Child:
         self.exit_code = None
         self.peak_mib = None
         env = {"HOME": str(home), "TMPDIR": str(home), "PATH": os.defpath, "LC_ALL": "C"}
+        if (home / "rex").is_file():
+            env["PATH"] = str(home) + os.pathsep + os.defpath
         argv = [str(executable), *args]
         actions = [
             (os.POSIX_SPAWN_DUP2, devnull.fileno(), 0),
@@ -228,6 +230,25 @@ def daemon(binary, home, version):
         return elapsed, child.peak_mib
 
 
+def stop_during_rex_startup(binary, home):
+    """A slow reader of the initial Rex script must not outlive the daemon."""
+    home.mkdir()
+    os.mkfifo(home / "blocked")
+    rex = home / "rex"
+    rex.write_text('#!/bin/sh\n: > "$HOME/ready"\nread -r line < "$HOME/blocked"\n')
+    rex.chmod(0o700)
+    args = ["--socket", str(home / "api.sock"), "--state", str(home / "pool.json"),
+            "--probe-interval-secs", "0"]
+    with launch(binary, args, home) as (child, _):
+        while not (home / "ready").exists():
+            if child.poll() is not None or time.monotonic() > child.start + DEADLINE_SECONDS:
+                raise RuntimeError("the daemon did not start its Rex helper")
+            time.sleep(0.01)
+        os.kill(child.pid, signal.SIGTERM)
+        child.wait(time.monotonic() + DEADLINE_SECONDS)
+        assert child.exit_code == 0
+
+
 class LimitExceeded(RuntimeError):
     pass
 
@@ -341,6 +362,7 @@ def main():
                             str(Path(__file__).with_name("runtime-footprint-child.c").resolve()),
                             "-o", str(NATIVE_METER)], check=True, timeout=30)
         calibrate(root)
+        stop_during_rex_startup(args.package.resolve() / "vapord", root / "slow")
         candidate = exercise(args.package.resolve(), root / "candidate", "candidate", version)
         if args.baseline:
             baseline = exercise(args.baseline.resolve(), root / "baseline", "baseline")

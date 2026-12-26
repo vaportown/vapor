@@ -567,7 +567,7 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
     ends(
         "s7",
         50,
-        "● Split billing into its own…  max·u  Cld·clb   1m",
+        "● Split billing into its own  max·u  Cld·clb   1m",
     );
     ends(
         "s2",
@@ -779,7 +779,7 @@ fn a_search_reads_titles_and_every_chapter() {
    Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
  ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high   14m
    Chapter 2 of 2, Collect the fixes. Notes the new upload lock.
- ↺ Make uploads resumable        Cld·clb Opus high   3 Dec
+ ↺ Make uploads resumable  ops   Cld·clb Opus high   3 Dec
    Chapter 5 of 5, Locking. One writer for each file."
     );
     // Esc empties the search, keeps the highlight, and then closes the list.
@@ -1046,6 +1046,7 @@ fn a_session_that_closes_is_looked_up_again() {
 
 thread_local! {
     pub(super) static LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TITLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // [sessions.search]
@@ -1090,6 +1091,24 @@ fn a_key_that_moves_the_highlight_writes_the_words_only_once() {
             let places = keys(part.places(&home, &cx));
             assert_eq!(places, keys(part.rows(&home, &cx)));
         }
+    }
+}
+
+// [screen.fast] [sessions.search]
+#[test]
+fn arrows_skip_title_layout_when_only_the_stops_matter() {
+    let mut home = busy();
+    home.sessions[0].title = "Check the upload worker after the retry on production".into();
+    let mut part = opened(&home);
+    for width in [37, 75] {
+        let cx = cx(width);
+        let drawn = part.rows(&home, &cx);
+        let stops: Vec<_> = drawn.into_iter().filter_map(|(item, _)| item).collect();
+        TITLES.set(0);
+        assert_eq!(part.items(&home, &cx), stops);
+        part.key(Key::plain(Code::Down), &home, &cx);
+        assert_eq!(part.at, stops[part.index]);
+        assert_eq!(TITLES.get(), 0, "navigating at {width} columns");
     }
 }
 

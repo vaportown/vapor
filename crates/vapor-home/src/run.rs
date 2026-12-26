@@ -697,6 +697,7 @@ fn drive_loop<'a>(
             }
         }
         painter.elsewhere = screen.elsewhere();
+        painter.theme.motion = options.motion && screen.connected();
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);

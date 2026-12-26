@@ -183,8 +183,7 @@ impl Act {
         }
     }
 
-    /// What the last row of the screen says while this has the highlight. The first login has the
-    /// screen to itself, without that row.
+    /// What the last row of the screen says while this has the highlight.
     fn foot(&self, cx: &Cx) -> Foot {
         let (words, short) = match self {
             Self::Turn(item) => return item.foot(false, cx),
@@ -1079,8 +1078,22 @@ impl Part for FirstRun {
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         let (stops, at) = self.stops(home, cx);
-        let stop = stops.get(at);
-        stop.map_or_else(Foot::default, |stop| stop.act.foot(cx))
+        let Some(stop) = stops.get(at) else {
+            return Foot::default();
+        };
+        let mut foot = stop.act.foot(cx);
+        if matches!(
+            stop.act,
+            Act::Add(_) | Act::SignIn(_) | Act::Install(_) | Act::Service
+        ) {
+            if stops.len() > 1 {
+                foot.left
+                    .push(Token::new(Tone::Dim, "↑↓ choose").or(1, "↑↓").or(3, ""));
+            }
+            foot.left
+                .push(Token::new(Tone::Dim, "? keys").or(2, "").tap("help"));
+        }
+        foot
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -1123,6 +1136,9 @@ impl Part for FirstRun {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if tap.0 == "help" {
+            return Did::And(Then::Keys);
+        }
         if tap.0 == "close" {
             // The same as Esc: the list waits as a single row.
             return Did::And(Then::Focus(Which::Prompt));

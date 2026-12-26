@@ -60,9 +60,30 @@ impl Marked {
     #[must_use]
     pub fn searched(mut self, text: &str, kind: Text, query: &Query, how: How) -> Self {
         let from = self.text.len();
-        let marks = query.marks(text, kind, how).into_iter();
-        self.marks
-            .extend(marks.map(|mark| from + mark.start..from + mark.end));
+        let mut marks = query.marks(text, kind, how);
+        // A match can be a single code point of a joined emoji. Changing
+        // color inside it would turn a two-cell glyph into several glyphs.
+        if !text.is_ascii() {
+            let mut letters = text.grapheme_indices(true).peekable();
+            for mark in &mut marks {
+                while let Some(&(at, letter)) = letters.peek() {
+                    let end = at + letter.len();
+                    if (at..end).contains(&mark.start) {
+                        mark.start = at;
+                    }
+                    if mark.end <= end {
+                        mark.end = end;
+                        break;
+                    }
+                    letters.next();
+                }
+            }
+        }
+        self.marks.extend(
+            marks
+                .into_iter()
+                .map(|mark| from + mark.start..from + mark.end),
+        );
         self.text.push_str(text);
         self
     }
@@ -82,8 +103,15 @@ impl Marked {
     /// The line in at most `most` rows. When its first match is further down, they end with the
     /// row that has it.
     pub fn rows(&self, tone: Tone, width: usize, most: usize) -> Vec<Vec<Piece>> {
-        // One cell stays free for the sign that words are missing.
-        let rows = wrapped(&self.text, width.saturating_sub(1));
+        if most == 0 || width == 0 || self.text.is_empty() {
+            return Vec::new();
+        }
+        // A one-row match may need both ellipses on the same line.
+        if most == 1 || width < 3 {
+            return vec![self.last(tone, 0, width)];
+        }
+        // Each edge row can have one ellipsis.
+        let rows = wrapped(&self.text, width - 1);
         let first = self.marks.first().map_or(0, |mark| mark.start);
         let at = rows.iter().position(|row| first < row.end);
         let from = (at.unwrap_or_default() + 1).saturating_sub(most);
@@ -96,6 +124,75 @@ impl Marked {
             before.into_iter().chain(words).chain(after).collect()
         };
         (from..to).map(row).collect()
+    }
+
+    /// The first line shares its cells with the age and project. Under it the
+    /// entire width is free. Keep offsets in the original title for search.
+    pub(crate) fn title(
+        &self,
+        tone: Tone,
+        first: usize,
+        next: usize,
+    ) -> (Vec<Piece>, Option<Vec<Piece>>) {
+        if next > 0 && first > 0 && self.text.width() > first {
+            let mut end = prefix(&self.text, first);
+            if !self.text[end..].starts_with(char::is_whitespace)
+                && let Some(space) = self.text[..end].rfind(char::is_whitespace)
+                && space > 0
+                && self.text[space..]
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.width() <= next)
+            {
+                end = space;
+            }
+            let from = self.text.len() - self.text[end..].trim_start().len();
+            let top = self.between(0..self.text[..end].trim_end().len(), tone);
+            if from < self.text.len() {
+                return (top, Some(self.last(tone, from, next)));
+            }
+        }
+        (self.last(tone, 0, first), None)
+    }
+
+    /// When the list is full, the end often tells two similar titles apart.
+    /// In searches the matched words take priority over both ends.
+    fn last(&self, tone: Tone, from: usize, width: usize) -> Vec<Piece> {
+        let text = &self.text[from..];
+        if text.width() <= width {
+            return self.between(from..self.text.len(), tone);
+        }
+        if width == 0 {
+            return Vec::new();
+        }
+        let (head, tail) = title_ends(text, width);
+        // Keep the entire destination when the suffix contains the match.
+        if let Some(hit) = self.marks.iter().find(|m| m.end > from)
+            && hit.start < from + tail
+        {
+            let start = if self.text[from..hit.end].width() <= width {
+                from
+            } else {
+                from.max(hit.start)
+            };
+            let before = start > from && width > 1;
+            let room = width - usize::from(before);
+            let rest = &self.text[start..];
+            let after = rest.width() > room && self.text[start..hit.end].width() < room;
+            let end = start + prefix(rest, room - usize::from(after));
+            let mut row = self.between(start..end, tone);
+            if before {
+                row.insert(0, Piece::new(tone, "…"));
+            }
+            if after {
+                row.push(Piece::new(tone, "…"));
+            }
+            return row;
+        }
+        let mut row = self.between(from..from + head, tone);
+        row.push(Piece::new(tone, "…"));
+        row.extend(self.between(from + tail..self.text.len(), tone));
+        row
     }
 
     /// A part of the line in pieces.
@@ -142,6 +239,51 @@ impl Marked {
             .last()
             .map_or(first.start, |(at, _)| at)
     }
+}
+
+/// Prefer whole words on both sides. For a path or a script without
+/// spaces the first and last graphemes are the best clues.
+fn title_ends(text: &str, width: usize) -> (usize, usize) {
+    let edges @ (_, tail) = ends(text, width);
+    let before = text[..tail].rfind(' ');
+    let after = text[tail..].find(' ').map(|at| tail + at);
+    for at in [before, after].into_iter().flatten() {
+        let suffix = text[at..].width();
+        if suffix < width / 4 || suffix >= width {
+            continue;
+        }
+        let fit = prefix(text, width - 1 - suffix);
+        if let Some(space) = text[..fit].rfind(' ')
+            && text[..space].width() >= width / 4
+        {
+            return (space + 1, at);
+        }
+    }
+    edges
+}
+
+/// Keep both ends of a long label, with a cell between them for an ellipsis.
+pub(crate) fn ends(text: &str, width: usize) -> (usize, usize) {
+    let mut left = width.saturating_sub(1);
+    let mut tail = text.len();
+    for (at, letter) in text.grapheme_indices(true).rev() {
+        if left < width / 2 + letter.width() {
+            break;
+        }
+        left -= letter.width();
+        tail = at;
+    }
+    (prefix(text, left), tail)
+}
+
+fn prefix(text: &str, width: usize) -> usize {
+    let mut used = 0;
+    text.grapheme_indices(true)
+        .find_map(|(at, letter)| {
+            used += letter.width();
+            (used > width).then_some(at)
+        })
+        .unwrap_or(text.len())
 }
 
 /// Where each row begins and ends when the words of a text wrap.
@@ -263,7 +405,31 @@ mod tests {
         assert_eq!(long, ["See src/uplo", "ad/queue.rs:", "1184 here"]);
     }
 
+    // [sessions.search] [screen.widths]
+    #[test]
+    fn searching_for_a_prefix_keeps_the_destination_in_view() {
+        let line = Marked::default().searched(
+            "Check the upload worker after the retry on production",
+            Text::Title,
+            &Query::new("prod"),
+            How::Start,
+        );
+        let (_, next) = line.title(Tone::Title, 16, 35);
+        let last = show(&next.unwrap());
+        assert!(last.ends_with("[prod]uction"), "{last}");
+    }
+
     proptest! {
+        // [screen.widths] [sessions.search]
+        #[test]
+        fn titles_stay_inside_both_rows(text in r"[a-z 鍵é👩‍🚀]{1,90}", first in 0usize..50, next in 0usize..70) {
+            let marked = Marked::default().searched(&text, Text::Title, &Query::new("a"), How::Start);
+            let (top, more) = marked.title(Tone::Title, first, next);
+            for (line, width) in [(top,first),(more.unwrap_or_default(),next)] {
+                prop_assert!(line.iter().map(Piece::width).sum::<usize>() <= width, "{line:?} {width}");
+            }
+        }
+
         #[test]
         fn any_text_wraps_without_losing_a_letter(
             text in r"[a-z \n鍵é👩‍🚀-]{0,90}",

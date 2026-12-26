@@ -12,6 +12,7 @@
 //! its summary.
 
 use crate::ends::{self, tight_ultra, with_ultra};
+use crate::find::{self, Marked};
 use crate::fit::{self, Token};
 use crate::picker::short;
 use crate::view::{self, CellWidth, Cx, Ground, Head, Line, Piece, Tap, Tone, age, cut, wrap};
@@ -21,8 +22,8 @@ use std::path::Path;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Client, Family, Home, LineKind, Login, Moment, MomentKind, Need, NeedKind, Recent,
-    Secs, Session, SessionState,
+    Chapter, Client, Family, Home, LineKind, Live, Login, Moment, MomentKind, Need, NeedKind,
+    Recent, Secs, Session, SessionState, TurnEnd,
 };
 
 pub(crate) mod activity;
@@ -44,6 +45,16 @@ pub(crate) type Mark<'a> = dyn Fn(&str, Text, Tone) -> Vec<Piece> + 'a;
 
 /// A session among the others, in at most `cx.rows` rows.
 pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) -> Vec<Line> {
+    in_group(session, recent, home, cx, None)
+}
+
+pub(crate) fn in_group(
+    session: &Session,
+    recent: Option<&Recent>,
+    home: &Home,
+    cx: &Cx,
+    group: Option<&str>,
+) -> Vec<Line> {
     let height = usize::from(cx.rows);
     // The closed ones stand in a list, and none of them waits for anyone.
     let tone = match session.state {
@@ -56,50 +67,74 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
         true => doing::above(session, home, cx.width.saturating_sub(2)),
         false => None,
     };
+    let needs = current_subtitle(session);
+    let name = Marked::default().plain(&session.title);
+    let wrap = room > usize::from(launch.is_some()) + usize::from(needs);
+    let mut rows = label(session, name, home, cx, group, tone, wrap);
+    let room = room.saturating_sub(rows.len() - 1);
+    let room = room.saturating_sub(usize::from(launch.is_some()));
+    let now = now.filter(|_| room > usize::from(needs));
     let room = room - usize::from(now.is_some());
-    let mut below = subtitle(session, home, cx, room, Tone::Dim);
+    rows.extend(now.map(|line| Line { indent: 2, ..line }));
+    let below = subtitle(session, home, cx, room, Tone::Dim);
+    rows.extend(below.into_iter().map(row));
     if let Some(words) = launch {
-        below.truncate(room - 1);
-        below.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
+        rows.push(row(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]));
     }
-    // A new session has no summary yet, so a long title can go on there.
-    let mut name = session.title.clone();
-    let mut more = Vec::new();
-    if below.is_empty() && room > 0 {
-        let width = under(cx).saturating_sub(AGE);
-        let mut rows = start(&name, width, room + 1).into_iter();
-        name = rows.next().unwrap_or_default();
-        more.extend(rows.map(|row| vec![Piece::new(tone, row)]));
-    }
-    let now = now.map(|line| Line { indent: 2, ..line });
-    let about = more.into_iter().map(row).chain(now);
-    let about = about.chain(below.into_iter().map(row)).collect();
-    let name = vec![Piece::new(tone, name)];
     if height < LOWEST {
-        return low(session, name, about, home, cx);
+        return low(session, rows, cx);
     }
-    let mut rows = head(session, name, about, home, cx);
     rows.resize(HEAD, Line::blank());
     rows.extend(body(session, past(session, recent), cx, height - HEAD));
     whole(session, rows, height)
 }
 
-fn head(session: &Session, name: Vec<Piece>, about: Vec<Line>, home: &Home, cx: &Cx) -> Vec<Line> {
-    let mut rows = vec![title(session, name, home, cx)];
-    rows.extend(about);
+/// The age always fits. Keep space for the group in search and time order,
+/// and for the project if it leaves at least 16 cells for the title.
+pub(crate) fn label(
+    session: &Session,
+    name: Marked,
+    home: &Home,
+    cx: &Cx,
+    group: Option<&str>,
+    tone: Tone,
+    wrap: bool,
+) -> Vec<Line> {
+    let mut top = title(session, Vec::new(), home, cx);
+    let mut width = under(cx).saturating_sub(top.right[0].width() + 2);
+    let mut badge = project(session);
+    if let Some(group) = group.filter(|name| !name.is_empty()) {
+        let tone = badge
+            .take_if(|(_, name)| name.eq_ignore_ascii_case(group))
+            .map_or(Tone::Dim, |(tone, _)| tone);
+        // The group can be longer than a whole tile after a resize.
+        let name = cut(group, width.saturating_sub(4));
+        if !name.is_empty() {
+            width -= name.width() + 3;
+            top.right
+                .splice(0..0, [Piece::new(tone, name), Piece::new(Tone::Dim, "   ")]);
+        }
+    }
+    if let Some((color, badge)) = badge
+        && width >= badge.width() + 18
+    {
+        width -= badge.width() + 2;
+        top.right.splice(
+            0..0,
+            [Piece::new(color, badge), Piece::new(Tone::Dim, "  ")],
+        );
+    }
+    let next = if wrap { under(cx) } else { 0 };
+    let (first, rest) = name.title(tone, width, next);
+    top.left.extend(first);
+    let mut rows = vec![top];
+    rows.extend(rest.map(row));
     rows
 }
 
 /// A tile that has room for its title and what stands under it, and for nothing else.
-pub(crate) fn low(
-    session: &Session,
-    name: Vec<Piece>,
-    about: Vec<Line>,
-    home: &Home,
-    cx: &Cx,
-) -> Vec<Line> {
+pub(crate) fn low(session: &Session, mut rows: Vec<Line>, cx: &Cx) -> Vec<Line> {
     let height = usize::from(cx.rows);
-    let mut rows = head(session, name, about, home, cx);
     if height > 2 {
         rows.resize(height, Line::blank());
         rows = on(ground(session), 0, under(cx), rows);
@@ -144,16 +179,18 @@ fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Li
 
 /// The heading above the preview of a session: its title and its age, as in its row.
 pub(crate) fn heading(session: &Session, home: &Home, cx: &Cx) -> Head {
-    let title = session.title.width().min(headroom(session, cx));
+    let title = session.title.width().min(headroom(session, home, cx));
     let title = Token::title(Tone::Title, &*session.title, title);
-    let when = Token::new(Tone::Dim, updated(session, cx));
+    let (tone, when) = updated(session, home.live(&session.id), cx);
+    let when = Token::new(tone, when);
     let head = Head::about(sign(session, home), vec![title]).right(vec![when]);
     head.tap(open(session).0)
 }
 
 /// The cells for the title in that heading.
-fn headroom(session: &Session, cx: &Cx) -> usize {
-    usize::from(Head::room(cx.width)).saturating_sub(updated(session, cx).width() + 2)
+fn headroom(session: &Session, home: &Home, cx: &Cx) -> usize {
+    usize::from(Head::room(cx.width))
+        .saturating_sub(updated(session, home.live(&session.id), cx).1.width() + 2)
 }
 
 /// More about a session: its title, where it runs, what goes on, its chapters, and what it did
@@ -189,13 +226,22 @@ pub(crate) fn found(
 ) -> Vec<Line> {
     let mut name = Vec::new();
     // The list and the heading cut a long title, so here is the place to read it.
-    if session.title.width() > headroom(session, cx) {
+    if session.title.width() > headroom(session, home, cx) {
         name = start(&session.title, under(cx), 3);
     }
     let name = name
         .iter()
         .map(|text| row(mark(text, Text::Title, Tone::Title)));
     about(name.collect(), session, recent, chapters, home, cx, mark)
+}
+
+/// A current wait or turn decision takes precedence over the session history.
+fn current_subtitle(session: &Session) -> bool {
+    match session.state {
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => true,
+        SessionState::Done => session.turn_end.is_some(),
+        _ => false,
+    }
 }
 
 /// Adds everything that stands under the title.
@@ -221,9 +267,10 @@ fn about(
     let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
     let subtitle: Vec<_> = subtitle.map(row).collect();
     // What it waits for goes on now. Its summary is about what it did.
-    let (asks, did) = match session.state {
-        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => (subtitle, Vec::new()),
-        _ => (Vec::new(), subtitle),
+    let (asks, did) = if current_subtitle(session) {
+        (subtitle, Vec::new())
+    } else {
+        (Vec::new(), subtitle)
     };
     let now = now(session, home, cx, asks, !chapters.is_empty());
     let moments = past(session, recent);
@@ -376,6 +423,9 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             }
             None => "No usage left.".into(),
         },
+        SessionState::Done => session
+            .turn_end
+            .map_or_else(|| session.summary.clone(), |end| end.label().into()),
         _ => session.summary.clone(),
     }
 }
@@ -423,6 +473,10 @@ fn open(session: &Session) -> Tap {
 
 /// The sign before a session, the same in every list. The last row of the screen writes it out.
 pub(crate) fn sign(session: &Session, home: &Home) -> Piece {
+    sign_with(session, home, home.live(&session.id))
+}
+
+pub(crate) fn sign_with(session: &Session, home: &Home, live: &[Live]) -> Piece {
     let (tone, sign) = match session.state {
         // The sign of its request, as in the queue. Without one it stays amber, because red is
         // for a high risk.
@@ -433,12 +487,27 @@ pub(crate) fn sign(session: &Session, home: &Home) -> Piece {
         // As a closed one, it goes on where it was.
         _ if session.cut_off => (Tone::Low, "↺"),
         SessionState::Closed => (Tone::Dim, "↺"),
-        SessionState::Working => (Tone::Working, "●"),
+        SessionState::Working => {
+            let output = reported(session, live).1;
+            let spinner = crate::motion::Spinner::new(session.client, session.family, output);
+            (Tone::Spin(spinner), "●")
+        }
         SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
-        SessionState::Done if unseen(session, home) => (Tone::Good, "✓"),
-        SessionState::Done => (Tone::Done, "○"),
+        SessionState::Done => match session.turn_end {
+            Some(end) => handoff(end),
+            None if unseen(session, home) => (Tone::Good, "✓"),
+            None => (Tone::Done, "○"),
+        },
     };
     Piece::new(tone, sign)
+}
+
+/// Keep the label and its one-cell form in the same color.
+pub(crate) fn handoff(end: TurnEnd) -> (Tone, &'static str) {
+    match end {
+        TurnEnd::Checking => (Tone::Flow, "◌"),
+        TurnEnd::Input => (Tone::Caution, "↵"),
+    }
 }
 
 /// Its work is finished, and nobody has looked at it so far.
@@ -451,15 +520,63 @@ fn unseen(session: &Session, home: &Home) -> bool {
 fn title(session: &Session, name: Vec<Piece>, home: &Home, cx: &Cx) -> Line {
     let mut left = vec![sign(session, home), Piece::new(Tone::Text, " ")];
     left.extend(name);
-    Line::new("", left).right(vec![Piece::new(Tone::Dim, updated(session, cx))])
+    let (tone, when) = updated(session, home.live(&session.id), cx);
+    Line::new("", left).right(vec![Piece::new(tone, when)])
 }
 
-/// The age of a session, or when it was closed.
-fn updated(session: &Session, cx: &Cx) -> String {
-    match session.state {
-        SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
-        _ => age(cx.now, session.updated),
+pub(crate) fn project_name(session: &Session) -> Option<&str> {
+    let name = Path::new(&session.folder).file_name()?.to_str()?.trim();
+    (!name.is_empty() && name != "~").then_some(name)
+}
+
+/// A badge uses the same folder name as a new session. Hash the entire name
+/// before shortening it so a resize or a change of parent keeps its color.
+pub(crate) fn project_color(name: &str) -> Tone {
+    let hash = name.to_lowercase().bytes().fold(2166136261_u32, |h, byte| {
+        (h ^ u32::from(byte)).wrapping_mul(16777619)
+    });
+    Tone::Project((hash ^ (hash >> 16)) as u8)
+}
+
+pub(crate) fn project(session: &Session) -> Option<(Tone, String)> {
+    let name = project_name(session)?;
+    let tone = project_color(name);
+    let label = if name.width() > 12 {
+        let (head, tail) = find::ends(name, 12);
+        format!("{}…{}", &name[..head], &name[tail..])
+    } else {
+        name.to_owned()
+    };
+    Some((tone, label))
+}
+
+/// Activity advances the visible age without moving a row, even in time
+/// order. Don't carry reports across a stop or a new working interval.
+fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
+    if session.state == SessionState::Working {
+        for item in live {
+            if let Live::Output { at, count } = item
+                && *at >= session.updated
+            {
+                return (*at, *count);
+            }
+        }
     }
+    (session.updated, 0)
+}
+
+/// Let recent changes stand out without borrowing a status color.
+pub(crate) fn updated(session: &Session, live: &[Live], cx: &Cx) -> (Tone, String) {
+    let at = reported(session, live).0;
+    if session.state == SessionState::Closed {
+        return (Tone::Dim, time(at, cx.now, cx.utc_offset));
+    }
+    let tone = if cx.now.saturating_sub(at) < 300 {
+        Tone::Text
+    } else {
+        Tone::Dim
+    };
+    (tone, age(cx.now, at))
 }
 
 /// Cells for words under the title.
@@ -519,8 +636,13 @@ pub(crate) fn subtitle(
         }
         _ => start(&doing(session, home, cx), under(cx), most),
     };
-    let rows = rows.into_iter();
-    rows.map(|row| vec![Piece::new(tone, row)]).collect()
+    let tone = match (session.state, session.turn_end) {
+        (SessionState::Done, Some(end)) => handoff(end).0,
+        _ => tone,
+    };
+    rows.into_iter()
+        .map(|row| vec![Piece::new(tone, row)])
+        .collect()
 }
 
 /// The request that stops a session.
@@ -990,8 +1112,11 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
             Some(until) => format!("waits for usage until {}", at(until)),
             None => "waits for usage".into(),
         },
-        SessionState::Done if unseen(session, home) => "done, not looked at".into(),
-        SessionState::Done => "done".into(),
+        SessionState::Done => match session.turn_end {
+            Some(end) => end.label().to_lowercase(),
+            None if unseen(session, home) => "done, not looked at".into(),
+            None => "done".into(),
+        },
         SessionState::Closed => {
             format!("closed {}", time(session.updated, cx.now, cx.utc_offset))
         }

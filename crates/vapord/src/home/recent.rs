@@ -259,6 +259,7 @@ impl Eyes {
             let place = place.filter(|place| place.current(&self.state, &id));
             if place.is_none() {
                 facts.doing = None;
+                facts.output = None;
             }
             self.lines.read(&id, facts);
             // It may be just a row by now.
@@ -511,6 +512,10 @@ impl Seen {
             }),
             runs,
             doing: self.record.as_ref().and_then(Record::doing),
+            output: self
+                .record
+                .as_ref()
+                .and_then(|record| record.last_output(clock())),
             beside: beside.max(recorded),
         }
     }
