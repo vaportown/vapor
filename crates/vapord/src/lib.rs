@@ -95,6 +95,7 @@ mod reports_v2;
 mod resets;
 pub mod rex_client;
 mod rex_link;
+mod rex_scripts;
 mod slot_switch;
 mod standstill;
 pub mod state;

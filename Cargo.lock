@@ -1721,6 +1721,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "miniz_oxide 0.9.1",
  "nix",
  "portable-pty",
  "proptest",
