@@ -853,6 +853,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public func unmarkText() {
         if markedTextStorage.length > 0 {
             markedTextStorage = NSMutableAttributedString()
+            keyDownHandledByIME = true
             needsDisplay = true
         }
     }

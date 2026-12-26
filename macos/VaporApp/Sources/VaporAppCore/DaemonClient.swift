@@ -269,11 +269,10 @@ final class LocalSocket: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelled = true
-        let currentFD = fd
-        lock.unlock()
-        if currentFD >= 0 {
-            _ = Darwin.shutdown(currentFD, SHUT_RDWR)
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
         }
+        lock.unlock()
     }
 
     /// Closes the underlying file descriptor. Must be called only by the I/O-owning thread or `deinit`.
@@ -282,9 +281,11 @@ final class LocalSocket: @unchecked Sendable {
         cancelled = true
         let currentFD = fd
         fd = -1
-        lock.unlock()
         if currentFD >= 0 {
             _ = Darwin.shutdown(currentFD, SHUT_RDWR)
+        }
+        lock.unlock()
+        if currentFD >= 0 {
             _ = Darwin.close(currentFD)
         }
     }

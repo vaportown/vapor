@@ -9,6 +9,187 @@ public enum PTYSessionError: Error, Equatable {
     case spawnFailed(Int32)
 }
 
+/// Coordinates child process monitoring, signaling, and reaping independently of `PTYSession`
+/// so `PTYSession.deinit` never resurrects `self` and async `SIGKILL` escalation always reaps
+/// the child after `PTYSession` is dropped.
+private final class ProcessReaper: @unchecked Sendable {
+    private let lock = NSLock()
+    private let waitQueue = DispatchQueue(label: "town.vapor.app.pty.wait", qos: .utility)
+
+    private var childPID: pid_t
+    private var reaped = false
+    private var stopped = false
+    private var processSource: DispatchSourceProcess?
+    private var killEscalationWork: DispatchWorkItem?
+    private var onExit: ((Int32) -> Void)?
+    private var onReaped: (() -> Void)?
+
+    init(
+        pid: pid_t,
+        onExit: @escaping (Int32) -> Void
+    ) {
+        self.childPID = pid
+        self.onExit = onExit
+    }
+
+    var pid: pid_t {
+        lock.lock()
+        defer { lock.unlock() }
+        return childPID
+    }
+
+    func start(onReaped: @escaping () -> Void) {
+        lock.lock()
+        let pid = childPID
+        guard pid > 0, !reaped, processSource == nil else {
+            lock.unlock()
+            return
+        }
+        self.onReaped = onReaped
+        let source = DispatchSource.makeProcessSource(
+            identifier: pid,
+            eventMask: .exit,
+            queue: waitQueue
+        )
+        processSource = source
+        // Retain `self` until `reapIfExited()` collects the child and cancels `source`.
+        source.setEventHandler { [self] in
+            self.reapIfExited()
+        }
+        lock.unlock()
+
+        source.resume()
+        // Handle the case where the child exited before the kqueue filter attached.
+        waitQueue.async { [self] in
+            self.reapIfExited()
+        }
+    }
+
+    func signalWindowChange() {
+        lock.lock()
+        if !reaped && childPID > 0 {
+            _ = Darwin.kill(-childPID, SIGWINCH)
+        }
+        lock.unlock()
+    }
+
+    func stop(waitForExit: Bool) {
+        var shouldWait = false
+
+        lock.lock()
+        if !stopped {
+            stopped = true
+            onExit = nil
+            onReaped = nil
+            if !reaped && childPID > 0 {
+                _ = Darwin.kill(-childPID, SIGHUP)
+                if !waitForExit {
+                    let work = DispatchWorkItem { [self] in
+                        self.escalateKill()
+                    }
+                    killEscalationWork = work
+                    waitQueue.asyncAfter(deadline: .now() + 0.4, execute: work)
+                }
+            }
+        }
+        shouldWait = waitForExit && !reaped
+        lock.unlock()
+
+        if shouldWait {
+            if !waitUntilReaped(timeoutSeconds: 0.4) {
+                escalateKill()
+                _ = waitUntilReaped(timeoutSeconds: 1.0)
+            }
+        }
+    }
+
+    private func escalateKill() {
+        lock.lock()
+        killEscalationWork = nil
+        if !reaped && childPID > 0 {
+            _ = Darwin.kill(-childPID, SIGKILL)
+        }
+        lock.unlock()
+    }
+
+    @discardableResult
+    private func reapIfExited() -> Bool {
+        var exitCodeToReport: Int32?
+        var exitCallback: ((Int32) -> Void)?
+        var reapedCallback: (() -> Void)?
+
+        lock.lock()
+        if reaped {
+            lock.unlock()
+            return true
+        }
+        let pid = childPID
+        guard pid > 0 else {
+            reaped = true
+            let pSource = processSource
+            processSource = nil
+            killEscalationWork?.cancel()
+            killEscalationWork = nil
+            onExit = nil
+            onReaped = nil
+            lock.unlock()
+            pSource?.setEventHandler(handler: nil)
+            pSource?.cancel()
+            return true
+        }
+
+        var status: Int32 = 0
+        var rc: pid_t
+        repeat {
+            rc = Darwin.waitpid(pid, &status, WNOHANG)
+        } while rc == -1 && errno == EINTR
+
+        if rc == pid || (rc == -1 && errno == ECHILD) {
+            reaped = true
+            childPID = -1
+            let pSource = processSource
+            processSource = nil
+            killEscalationWork?.cancel()
+            killEscalationWork = nil
+            if !stopped {
+                if (status & 0x7F) == 0 {
+                    exitCodeToReport = (status >> 8) & 0xFF
+                } else {
+                    exitCodeToReport = 128 + (status & 0x7F)
+                }
+                exitCallback = onExit
+                reapedCallback = onReaped
+            }
+            onExit = nil
+            onReaped = nil
+            lock.unlock()
+
+            pSource?.setEventHandler(handler: nil)
+            pSource?.cancel()
+            reapedCallback?()
+            if let exitCodeToReport {
+                exitCallback?(exitCodeToReport)
+            }
+            return true
+        }
+
+        lock.unlock()
+        return false
+    }
+
+    @discardableResult
+    private func waitUntilReaped(timeoutSeconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if reapIfExited() {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return reapIfExited()
+    }
+}
+
 /// Manages a child process (`vapor --here`) attached to a POSIX PTY via `posix_spawn`.
 ///
 /// Uses `POSIX_SPAWN_SETSID` + `FD_CLOEXEC` (no `fork()` in multithreaded Swift), acquires a
@@ -18,19 +199,14 @@ public final class PTYSession: @unchecked Sendable {
     private let lock = NSLock()
     private let readQueue = DispatchQueue(label: "town.vapor.app.pty.read", qos: .userInteractive)
     private let writeQueue = DispatchQueue(label: "town.vapor.app.pty.write", qos: .userInteractive)
-    private let waitQueue = DispatchQueue(label: "town.vapor.app.pty.wait", qos: .utility)
 
     private var masterFD: Int32 = -1
-    private var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
-    private var processSource: DispatchSourceProcess?
-    private var killEscalationWork: DispatchWorkItem?
     private var readingStarted = false
-    private var reaped = false
-    private var stopped = false
+    private var closed = false
+    private let reaper: ProcessReaper
 
     private let onOutput: (Data) -> Void
-    private let onExit: (Int32) -> Void
 
     public init(
         executablePath: String,
@@ -46,7 +222,6 @@ public final class PTYSession: @unchecked Sendable {
         onExit: @escaping (Int32) -> Void
     ) throws {
         self.onOutput = onOutput
-        self.onExit = onExit
 
         var ws = winsize(
             ws_row: max(1, rows),
@@ -56,13 +231,14 @@ public final class PTYSession: @unchecked Sendable {
         )
         var master: Int32 = -1
         var slave: Int32 = -1
-        guard openpty(&master, &slave, nil, nil, &ws) == 0 else {
+        var nameBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard openpty(&master, &slave, &nameBuf, nil, &ws) == 0 else {
             throw PTYSessionError.openPTYFailed(errno)
         }
         setCloseOnExec(master)
         setCloseOnExec(slave)
 
-        let slavePath = ptsname(master).map { String(cString: $0) }
+        let slavePath = nameBuf[0] != 0 ? String(cString: nameBuf) : nil
         let masterFlags = fcntl(master, F_GETFL)
         if masterFlags >= 0 {
             _ = fcntl(master, F_SETFL, masterFlags | O_NONBLOCK)
@@ -87,29 +263,30 @@ public final class PTYSession: @unchecked Sendable {
 
         _ = Darwin.close(slave)
         self.masterFD = master
-        self.childPID = pid
+        self.reaper = ProcessReaper(pid: pid, onExit: onExit)
 
-        startProcessMonitor()
+        reaper.start { [weak self] in
+            self?.closeMasterFD()
+        }
         if autoStart {
             start()
         }
     }
 
     deinit {
-        stop(waitForExit: false)
+        closeMasterFD()
+        reaper.stop(waitForExit: false)
     }
 
     public var pid: pid_t {
-        lock.lock()
-        defer { lock.unlock() }
-        return childPID
+        reaper.pid
     }
 
     /// Begins streaming PTY output to `onOutput`. Call after wiring `onWritePTY` back to this session
     /// when created with `autoStart: false` so initial terminal capability queries are never dropped.
     public func start() {
         lock.lock()
-        guard !readingStarted, !stopped, masterFD >= 0 else {
+        guard !readingStarted, !closed, masterFD >= 0 else {
             lock.unlock()
             return
         }
@@ -142,62 +319,36 @@ public final class PTYSession: @unchecked Sendable {
 
     public func resize(cols: UInt16, rows: UInt16, widthPx: UInt16, heightPx: UInt16) {
         lock.lock()
-        defer { lock.unlock() }
-        guard masterFD >= 0 else { return }
+        let fd = masterFD
+        if fd >= 0 {
+            var ws = winsize(
+                ws_row: max(1, rows),
+                ws_col: max(1, cols),
+                ws_xpixel: widthPx,
+                ws_ypixel: heightPx
+            )
+            _ = ioctl(fd, TIOCSWINSZ, &ws)
+        }
+        lock.unlock()
 
-        var ws = winsize(
-            ws_row: max(1, rows),
-            ws_col: max(1, cols),
-            ws_xpixel: widthPx,
-            ws_ypixel: heightPx
-        )
-        _ = ioctl(masterFD, TIOCSWINSZ, &ws)
-        if !reaped && childPID > 0 {
-            _ = Darwin.kill(-childPID, SIGWINCH)
+        if fd >= 0 {
+            reaper.signalWindowChange()
         }
     }
 
     /// Stops the child (`SIGHUP` to its process group, escalating to `SIGKILL` after 400 ms)
     /// and schedules safe closure of the PTY master descriptor.
     public func stop(waitForExit: Bool = false) {
-        var shouldWait = false
-
-        lock.lock()
-        if !stopped {
-            stopped = true
-            closeMasterFDLocked()
-            if !reaped && childPID > 0 {
-                _ = Darwin.kill(-childPID, SIGHUP)
-                if !waitForExit {
-                    // Retain `self` in the escalation item until the process exits or SIGKILL runs
-                    // so `deinit`/teardown never orphans a SIGHUP-ignoring child.
-                    let work = DispatchWorkItem { [self] in
-                        self.escalateKill()
-                    }
-                    killEscalationWork = work
-                    waitQueue.asyncAfter(deadline: .now() + 0.4, execute: work)
-                }
-            }
-        }
-        shouldWait = waitForExit && !reaped
-        lock.unlock()
-
-        if shouldWait {
-            if !waitUntilReaped(timeoutSeconds: 0.4) {
-                escalateKill()
-                _ = waitUntilReaped(timeoutSeconds: 1.0)
-            }
-        }
+        closeMasterFD()
+        reaper.stop(waitForExit: waitForExit)
     }
 
-    // MARK: - Internal I/O & Reaping
+    // MARK: - Internal I/O
 
-    private func escalateKill() {
+    private func closeMasterFD() {
         lock.lock()
-        killEscalationWork = nil
-        if !reaped && childPID > 0 {
-            _ = Darwin.kill(-childPID, SIGKILL)
-        }
+        closed = true
+        closeMasterFDLocked()
         lock.unlock()
     }
 
@@ -210,7 +361,8 @@ public final class PTYSession: @unchecked Sendable {
             source.cancel()
         } else {
             // `start()` was never called, so no read source owns `fd`.
-            writeQueue.async {
+            let wQueue = writeQueue
+            wQueue.async {
                 _ = Darwin.close(fd)
             }
         }
@@ -233,18 +385,14 @@ public final class PTYSession: @unchecked Sendable {
                     break
                 }
             } else if n == 0 {
-                lock.lock()
-                closeMasterFDLocked()
-                lock.unlock()
+                closeMasterFD()
                 break
             } else if errno == EAGAIN || errno == EWOULDBLOCK {
                 break
             } else if errno == EINTR {
                 continue
             } else {
-                lock.lock()
-                closeMasterFDLocked()
-                lock.unlock()
+                closeMasterFD()
                 break
             }
         }
@@ -288,93 +436,6 @@ public final class PTYSession: @unchecked Sendable {
                 }
             }
         }
-    }
-
-    private func startProcessMonitor() {
-        lock.lock()
-        let pid = childPID
-        guard pid > 0 else {
-            lock.unlock()
-            return
-        }
-        let source = DispatchSource.makeProcessSource(
-            identifier: pid,
-            eventMask: .exit,
-            queue: waitQueue
-        )
-        processSource = source
-        source.setEventHandler { [weak self] in
-            self?.reapIfExited()
-        }
-        lock.unlock()
-
-        source.resume()
-        // Handle the edge case where the child exited before the kqueue filter attached.
-        waitQueue.async { [weak self] in
-            self?.reapIfExited()
-        }
-    }
-
-    @discardableResult
-    private func reapIfExited() -> Bool {
-        var exitCodeToReport: Int32?
-
-        lock.lock()
-        if reaped {
-            lock.unlock()
-            return true
-        }
-        let pid = childPID
-        guard pid > 0 else {
-            reaped = true
-            lock.unlock()
-            return true
-        }
-
-        var status: Int32 = 0
-        var rc: pid_t
-        repeat {
-            rc = Darwin.waitpid(pid, &status, WNOHANG)
-        } while rc == -1 && errno == EINTR
-
-        if rc == pid || (rc == -1 && errno == ECHILD) {
-            reaped = true
-            childPID = -1
-            let pSource = processSource
-            processSource = nil
-            killEscalationWork?.cancel()
-            killEscalationWork = nil
-            closeMasterFDLocked()
-            let wasStopped = stopped
-            if !wasStopped {
-                if (status & 0x7F) == 0 {
-                    exitCodeToReport = (status >> 8) & 0xFF
-                } else {
-                    exitCodeToReport = 128 + (status & 0x7F)
-                }
-            }
-            lock.unlock()
-            pSource?.cancel()
-            if let exitCodeToReport {
-                onExit(exitCodeToReport)
-            }
-            return true
-        }
-
-        lock.unlock()
-        return false
-    }
-
-    @discardableResult
-    private func waitUntilReaped(timeoutSeconds: Double) -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            if reapIfExited() {
-                return true
-            }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        return reapIfExited()
     }
 
     // MARK: - Spawning

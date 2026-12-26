@@ -786,7 +786,7 @@ final class VaporAppTests: XCTestCase {
         let captured = LockedBox<String>("")
         let ready = XCTestExpectation(description: "Child armed SIGHUP trap")
 
-        let session = try PTYSession(
+        var session: PTYSession? = try PTYSession(
             executablePath: "/bin/sh",
             arguments: ["-c", "trap '' HUP; printf 'TRAPPED\\n'; sleep 30"],
             cols: 60,
@@ -806,13 +806,56 @@ final class VaporAppTests: XCTestCase {
         )
 
         wait(for: [ready], timeout: 3.0)
-        let pid = session.pid
+        let pid = session!.pid
         XCTAssertGreaterThan(pid, 0)
 
-        // Non-blocking teardown must escalate to SIGKILL after 400ms and reap the child.
-        session.stop(waitForExit: false)
+        // Drop `PTYSession` immediately after async stop (mirroring popover teardown):
+        // the detached reaper must still escalate to SIGKILL after 400 ms and reap the zombie.
+        session?.stop(waitForExit: false)
+        session = nil
 
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            if Darwin.kill(pid, 0) == -1 && errno == ESRCH {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(Darwin.kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+    }
+
+    func testPTYSessionDeinitWithoutExplicitStopDoesNotCrashAndReapsChild() throws {
+        let captured = LockedBox<String>("")
+        let ready = XCTestExpectation(description: "Unstopped child armed SIGHUP trap")
+        var pid: pid_t = -1
+
+        try autoreleasepool {
+            let session = try PTYSession(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "trap '' HUP; printf 'ALIVE\\n'; sleep 30"],
+                cols: 60,
+                rows: 20,
+                widthPx: 960,
+                heightPx: 640,
+                onOutput: { data in
+                    let matched = captured.withLock { acc -> Bool in
+                        acc += String(decoding: data, as: UTF8.self)
+                        return acc.contains("ALIVE")
+                    }
+                    if matched {
+                        ready.fulfill()
+                    }
+                },
+                onExit: { _ in }
+            )
+            wait(for: [ready], timeout: 3.0)
+            pid = session.pid
+            XCTAssertGreaterThan(pid, 0)
+            // Intentionally let `session` deallocate without calling `stop()`.
+        }
+
+        let deadline = Date().addingTimeInterval(2.5)
         while Date() < deadline {
             if Darwin.kill(pid, 0) == -1 && errno == ESRCH {
                 break
