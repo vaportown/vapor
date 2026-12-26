@@ -17,11 +17,12 @@ use vapor_events::Trust;
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_os::disk::{self, Space};
 use vapor_proto::home::{DiskAction, DiskReport, HomeReply, Refusal};
-use vapor_store::disk_watch::Watch;
+use vapor_store::disk_watch::{Incident, Watch};
 use vapor_store::notifications::{Write, fresh_id};
 
 const PERIOD: Duration = Duration::from_secs(60);
 const MAX_AGE_MS: u64 = 90_000;
+const RETRY_MS: u64 = 300_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Monitor {
@@ -36,13 +37,30 @@ struct Sample {
     generation: String,
     at: u64,
     available: Option<u64>,
-    retry_after: Option<u64>,
+    pending: Option<Pending>,
+}
+
+// A missing or stale reading interrupts recovery, but cannot undo an observed
+// transition. Keep the target until it is committed or superseded.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    low_since_ms: Option<u64>,
+    retry_after: u64,
 }
 
 impl Sample {
-    fn fresh(&self, watch: &Watch, at: u64) -> bool {
-        self.generation == watch.generation
-            && at.checked_sub(self.at).is_some_and(|age| age <= MAX_AGE_MS)
+    fn fresh(&self, at: u64) -> bool {
+        at.checked_sub(self.at).is_some_and(|age| age <= MAX_AGE_MS)
+    }
+}
+
+impl Monitor {
+    fn missed_reading(&self) {
+        self.last.send_modify(|last| {
+            if let Some(s) = last {
+                s.available = None;
+            }
+        });
     }
 }
 
@@ -69,14 +87,16 @@ async fn load(state: &DaemonState) -> Result<Option<Watch>, No> {
 fn report(state: &DaemonState, w: Option<Watch>) -> HomeReply {
     let watch = w.map(|w| {
         let last = state.home_signal().disk.last.borrow();
-        let sample = last.as_ref().filter(|s| s.fresh(&w, now().millis()));
+        let last = last.as_ref().filter(|s| s.generation == w.generation);
+        let pending = last.and_then(|s| s.pending);
+        let sample = last.filter(|s| s.fresh(now().millis()));
         DiskReport {
+            low_since_ms: pending.map_or(w.low_since_ms(), |p| p.low_since_ms),
             directory: w.directory,
             reserve_bytes: w.reserve,
             recover_bytes: w.recover,
-            low_since_ms: w.low_since_ms,
             sampled_at_ms: sample.map(|s| s.at),
-            update_pending: sample.is_some_and(|s| s.retry_after.is_some()),
+            update_pending: pending.is_some(),
             available_bytes: sample.and_then(|s| s.available),
         }
     });
@@ -116,7 +136,7 @@ fn change(state: &DaemonState, old: Option<&Watch>, next: Option<&Watch>) -> Res
         trust: Trust::Internal,
         now: now(),
     };
-    let content = next.filter(|w| w.low_since_ms.is_some()).map(|_| warning());
+    let content = next.filter(|w| w.incident.is_some()).map(|_| warning());
     if !db
         .set_disk_watch(write, old, next, content)
         .map_err(failed)?
@@ -189,7 +209,7 @@ pub(super) async fn act(state: &DaemonState, action: DiskAction) -> Reply {
                 identity: space.identity,
                 reserve: reserve_bytes,
                 recover: recover_bytes,
-                low_since_ms: None,
+                incident: None,
             })
         }
     };
@@ -225,37 +245,61 @@ fn warning() -> Content {
     }
 }
 
+fn save_incident(state: &DaemonState, w: &Watch, low_since_ms: Option<u64>) -> Result<(), No> {
+    let mut next = w.clone();
+    next.incident = match low_since_ms {
+        Some(since_ms) => Some(Incident {
+            notification_id: fresh_id().map_err(failed)?,
+            since_ms,
+        }),
+        None => None,
+    };
+    change(state, Some(w), Some(&next))
+}
+
 fn record(state: &DaemonState, w: &Watch, at: u64, available: Option<u64>) -> Result<(), No> {
     let last = &state.home_signal().disk.last;
-    let (prev, retry) = last
-        .borrow()
-        .as_ref()
-        .filter(|s| s.fresh(w, at) && s.at < at)
-        .map(|s| (s.available, s.retry_after))
-        .unwrap_or_default();
-    let low = w.low_since_ms.is_some();
-    let mut next = w.clone();
-    next.low_since_ms = match observe(low, w.reserve, w.recover, prev, available) {
-        Change::Open => Some(at),
-        Change::Recover => None,
-        Change::Keep => w.low_since_ms,
+    let (prev, retry) = {
+        let sample = last.borrow();
+        let same = sample.as_ref().filter(|s| s.generation == w.generation);
+        let prev = same
+            .filter(|s| s.at < at && s.fresh(at))
+            .and_then(|s| s.available);
+        (prev, same.and_then(|s| s.pending))
     };
-    // A full disk can prevent writing the warning itself. Keep reporting
-    // readings, but space out writes until either recovery or a successful save.
+    let since = retry.map_or(w.low_since_ms(), |p| p.low_since_ms);
+    let retry_after = retry.map_or(at, |p| p.retry_after);
+    let mut pending = match observe(since.is_some(), w.reserve, w.recover, prev, available) {
+        Change::Keep => retry,
+        Change::Open => Some(Pending {
+            low_since_ms: Some(at),
+            retry_after,
+        }),
+        // If opening failed and we recovered before the retry, there is
+        // nothing on disk to close.
+        Change::Recover => w.incident.as_ref().map(|_| Pending {
+            low_since_ms: None,
+            retry_after,
+        }),
+    };
+    // A full disk can prevent saving the warning. Space out retries, but
+    // let a backwards clock jump trigger a fresh attempt.
     let mut result = Ok(());
-    let retry_after = if next == *w {
-        None
-    } else if retry.is_some_and(|deadline| at < deadline) {
-        retry
-    } else {
-        result = change(state, Some(w), Some(&next));
-        result.is_err().then(|| at.saturating_add(300_000))
-    };
+    if let Some(p) = pending.as_mut()
+        && !(1..=RETRY_MS).contains(&p.retry_after.saturating_sub(at))
+    {
+        result = save_incident(state, w, p.low_since_ms);
+        if result.is_ok() {
+            pending = None;
+        } else {
+            p.retry_after = at.saturating_add(RETRY_MS);
+        }
+    }
     last.send_replace(Some(Sample {
         generation: w.generation.clone(),
         at,
         available,
-        retry_after,
+        pending,
     }));
     result
 }
@@ -286,12 +330,10 @@ pub(crate) async fn run(state: DaemonState) {
                     .await
                     .is_err()
                 {
-                    monitor.last.send_replace(None);
+                    monitor.missed_reading();
                 }
             }
-            Err(_) => {
-                monitor.last.send_replace(None);
-            }
+            Err(_) => monitor.missed_reading(),
         }
         tokio::select! {
             _ = monitor.wake.notified() => (),
@@ -364,14 +406,14 @@ mod tests {
         let state = new();
         sample(&state, 6, Some(1)).await;
         assert!(needs::read(&state).is_empty());
-        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms, Some(2));
+        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms(), Some(2));
         sample(&state, 7, Some(40)).await;
         sample(&state, 8, None).await;
         sample(&state, 9, Some(43)).await;
         sample(&state, 9, Some(43)).await;
-        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms, Some(2));
+        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms(), Some(2));
         sample(&state, 10, Some(40)).await;
-        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms, None);
+        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms(), None);
         sample(&state, 11, Some(29)).await;
         assert_ne!(needs::read(&state)[0].id, one[0].id);
         assert!(
@@ -391,32 +433,140 @@ mod tests {
         assert_eq!(load(&state).await.unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn failed_warning_preserves_the_reading_and_spaces_out_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
-        act(&state, enable(dir.path())).await.unwrap();
+    const REFUSE_OPEN: &str = "CREATE TRIGGER refuse_open BEFORE INSERT ON notifications
+        BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END";
+
+    async fn fail_open(dir: &Path) -> DaemonState {
+        let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None);
+        act(&state, enable(dir)).await.unwrap();
         let watch = load(&state).await.unwrap().unwrap();
         let raw =
             vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
-        raw.execute_batch(
-            "CREATE TRIGGER refuse_open BEFORE INSERT ON notifications
-             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
-        )
-        .unwrap();
-        assert!(record(&state, &watch, 1, Some(1)).is_err());
+        raw.execute_batch(REFUSE_OPEN).unwrap();
+        assert!(record(&state, &watch, 1, Some(29)).is_err());
         assert_eq!(load(&state).await.unwrap().unwrap(), watch);
         raw.execute_batch("DROP TRIGGER refuse_open").unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn failed_warning_preserves_the_reading_and_spaces_out_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fail_open(dir.path()).await;
         for tick in 1..5 {
             sample(&state, 1 + tick * 60_000, Some(2)).await;
             assert!(needs::read(&state).is_empty());
             let last = state.home_signal().disk.last.borrow();
             let sample = last.as_ref().unwrap();
             assert_eq!(sample.available, Some(2));
-            assert_eq!(sample.retry_after, Some(300_001));
+            assert_eq!(sample.pending.unwrap().retry_after, 300_001);
         }
         sample(&state, 300_001, Some(3)).await;
         assert_eq!(needs::read(&state).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_open_survives_a_missing_reading_and_a_partial_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fail_open(dir.path()).await;
+        state.home_signal().disk.missed_reading();
+        let HomeReply::DiskWatch {
+            watch: Some(status),
+        } = act(&state, DiskAction::Status).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(status.update_pending);
+        assert_eq!(status.low_since_ms, Some(1));
+        sample(&state, 60_001, Some(35)).await;
+        sample(&state, 120_001, Some(40)).await;
+        sample(&state, 180_001, None).await;
+        sample(&state, 240_001, Some(40)).await;
+        assert!(needs::read(&state).is_empty());
+        sample(&state, 300_001, Some(35)).await;
+        assert_eq!(needs::read(&state).len(), 1);
+        assert_eq!(load(&state).await.unwrap().unwrap().low_since_ms(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn recovery_or_pause_cancels_a_warning_that_never_opened() {
+        for pause in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = fail_open(dir.path()).await;
+            sample(&state, 60_001, Some(40)).await;
+            if pause {
+                act(&state, DiskAction::Pause).await.unwrap();
+                act(&state, enable(dir.path())).await.unwrap();
+            } else {
+                sample(&state, 120_001, Some(40)).await;
+            }
+            sample(&state, 300_001, Some(35)).await;
+            assert!(needs::read(&state).is_empty());
+            assert!(
+                state
+                    .home_signal()
+                    .disk
+                    .last
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .pending
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_cannot_carry_a_dismissal_to_the_next_incident() {
+        for dismiss in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state =
+                DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+            act(&state, enable(dir.path())).await.unwrap();
+            sample(&state, 1, Some(29)).await;
+            let first = needs::read(&state).pop().unwrap();
+            if dismiss {
+                needs::answer(
+                    &state,
+                    first.id.clone(),
+                    first.seen.clone(),
+                    Given::One("dismiss".into()),
+                )
+                .await
+                .unwrap();
+            }
+            let watch = load(&state).await.unwrap().unwrap();
+            let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap())
+                .unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER refuse_recovery BEFORE INSERT ON disk_watch
+                 BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+            )
+            .unwrap();
+            sample(&state, 60_001, Some(40)).await;
+            assert!(record(&state, &watch, 120_001, Some(40)).is_err());
+            raw.execute_batch("DROP TRIGGER refuse_recovery").unwrap();
+            assert_eq!(load(&state).await.unwrap().unwrap(), watch);
+            sample(&state, 180_001, Some(29)).await;
+            if !dismiss {
+                // A second failure must roll back both the close and the new open.
+                raw.execute_batch(REFUSE_OPEN).unwrap();
+                assert!(record(&state, &watch, 420_001, Some(35)).is_err());
+                assert_eq!(needs::read(&state)[0].id, first.id);
+                assert_eq!(load(&state).await.unwrap().unwrap(), watch);
+                raw.execute_batch("DROP TRIGGER refuse_open").unwrap();
+                sample(&state, 720_001, None).await;
+            } else {
+                sample(&state, 420_001, Some(35)).await;
+            }
+            let reopened = needs::read(&state);
+            assert_eq!(reopened.len(), 1);
+            assert_ne!(reopened[0].id, first.id);
+            assert_eq!(
+                load(&state).await.unwrap().unwrap().low_since_ms(),
+                Some(180_001)
+            );
+        }
     }
 
     #[tokio::test]

@@ -19,7 +19,19 @@ pub struct Watch {
     pub identity: (u64, u64),
     pub reserve: u64,
     pub recover: u64,
-    pub low_since_ms: Option<u64>,
+    pub incident: Option<Incident>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incident {
+    pub notification_id: String,
+    pub since_ms: u64,
+}
+
+impl Watch {
+    pub fn low_since_ms(&self) -> Option<u64> {
+        self.incident.as_ref().map(|i| i.since_ms)
+    }
 }
 
 fn read(db: &SqliteConn) -> Result<Option<Watch>, String> {
@@ -35,7 +47,7 @@ impl VaporStore {
     }
 
     /// Return false when a reading was superseded. A dismissed notification
-    /// stays dismissed until a recovery clears low_since_ms, even on restart.
+    /// stays dismissed for the same incident, even on restart.
     pub fn set_disk_watch(
         &self,
         w: Write<'_>,
@@ -56,14 +68,19 @@ impl VaporStore {
             } else {
                 db.execute("DELETE FROM disk_watch WHERE slot=1", &[])?;
             }
-            let was_low = expected.and_then(|w| w.low_since_ms).is_some();
-            let low = next.and_then(|w| w.low_since_ms).is_some();
-            if low && !was_low {
-                let content = warning.ok_or("missing disk warning")?;
-                content.check().map_err(|why| format!("{why:?}"))?;
-                notifications::open_in(db, &w, &notifications::fresh_id()?, KEY, content)?;
-            } else if was_low && !low {
-                notifications::clear_in(db, &w, KEY)?;
+            // A recovery and the next drop can both happen while writes fail.
+            // Close the old item before opening its successor in the same transaction.
+            let before = expected.and_then(|w| w.incident.as_ref());
+            let after = next.and_then(|w| w.incident.as_ref());
+            if before != after {
+                if before.is_some() {
+                    notifications::clear_in(db, &w, KEY)?;
+                }
+                if let Some(incident) = after {
+                    let content = warning.ok_or("missing disk warning")?;
+                    content.check().map_err(|why| format!("{why:?}"))?;
+                    notifications::open_in(db, &w, &incident.notification_id, KEY, content)?;
+                }
             }
             Ok(true)
         })
@@ -94,10 +111,13 @@ mod tests {
             identity: (5, 2),
             reserve: 30,
             recover: 40,
-            low_since_ms: None,
+            incident: None,
         };
         let low = Watch {
-            low_since_ms: Some(10),
+            incident: Some(Incident {
+                notification_id: notifications::fresh_id().unwrap(),
+                since_ms: 10,
+            }),
             ..watch.clone()
         };
         assert!(
