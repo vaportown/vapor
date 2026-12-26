@@ -908,6 +908,11 @@ mod tests {
         use crate::fit::Token;
         use crate::view::Head;
 
+        assert_eq!(Mark::SIGN, "♨︎");
+        assert_eq!(
+            Safe::new(Mark::SIGN).width(),
+            usize::from(Mark::Vapor.cells())
+        );
         for (tall, y, sign) in [(false, 0, 3), (true, 1, 1)] {
             let canvas = |theme: Theme| {
                 let head = Head::of(Which::Prompt).left(vec![Token::new(Tone::Title, "Claude")]);
@@ -922,12 +927,12 @@ mod tests {
             let row = |canvas: &Canvas| canvas.grid.text().lines().nth(y).unwrap().to_owned();
             let words = canvas(theme());
             assert!(words.pictures.is_empty());
-            let at = row(&words).chars().position(|c| c == '≋');
+            let at = crate::view::letters(&row(&words)).position(|(c, _)| c == Mark::SIGN);
             assert_eq!(at, Some(sign), "{}", row(&words));
 
             // The picture is a little wider than the sign. All words stay where they are.
             let drawn = canvas(with_pictures());
-            assert_eq!(row(&drawn), row(&words).replace('≋', " "));
+            assert_eq!(row(&drawn), row(&words).replace(Mark::SIGN, " "));
             let [mark] = &drawn.pictures[..] else {
                 panic!("{:?}", drawn.pictures);
             };

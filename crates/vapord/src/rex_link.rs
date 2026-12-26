@@ -1045,8 +1045,9 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
     let groups = state.rex_link().now().marks.groups().map(|(kind, group)| {
-        let legacy = group.label.is_none() && (group.id.is_some() || group.asked.is_some());
-        json!({"id": group.id, "name": kind.name(), "label": kind.label(), "legacy": legacy})
+        // The original releases used the bare name. Later ones recorded their own label.
+        let previous = group.label.as_deref().unwrap_or_else(|| kind.name());
+        json!({"id": group.id, "name": kind.name(), "label": kind.label(), "previous": previous})
     });
     // As an argument, the script would fill every list of processes.
     let mut rex = Command::new(program)

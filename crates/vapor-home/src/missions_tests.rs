@@ -755,14 +755,14 @@ fn the_heading_counts_them_and_leads_to_the_archived_ones() {
     home.missions[0].fuel = fuel(0, 610);
     assert_eq!(
         heading(&home, 60),
-        "△ Missions · 2 active · 1 paused  1 archived"
+        "❖ Missions · 2 active · 1 paused  1 archived"
     );
     assert_eq!(
         heading(&home, 48),
-        "△ Missions · 2 active · 1 paused  1 archived"
+        "❖ Missions · 2 active · 1 paused  1 archived"
     );
-    assert_eq!(heading(&home, 40), "△ Missions · 2 active  1 archived");
-    assert_eq!(heading(&home, 34), "△ Missions · 2 active");
+    assert_eq!(heading(&home, 40), "❖ Missions · 2 active  1 archived");
+    assert_eq!(heading(&home, 34), "❖ Missions · 2 active");
 
     // It has the highlight above the first mission, because the archived ones have no row.
     let cx = tall(76, 5);
@@ -803,7 +803,7 @@ fn the_heading_counts_them_and_leads_to_the_archived_ones() {
             mission.state = MissionState::Paused;
         }
     }
-    assert_eq!(heading(&home, 60), "△ Missions · 3 paused  1 archived");
+    assert_eq!(heading(&home, 60), "❖ Missions · 3 paused  1 archived");
     home.missions.clear();
     assert_eq!(heading(&home, 60), "");
     assert_eq!(Missions::default().lines(&home, &cx), []);
@@ -1365,7 +1365,7 @@ fn the_last_archived_mission_stays_within_reach_for_seven_days() {
         home.missions[0].updated = NOW - WEEK + 1;
         let mut part = entered(&home, &cx);
         assert_eq!(part.lines(&home, &cx), []);
-        assert_eq!(heading(&home, width), "△ Missions  1 archived");
+        assert_eq!(heading(&home, width), "❖ Missions  1 archived");
         assert_eq!(part.key(Key::plain(Code::Up), &home, &cx), Did::Pass);
         part.key(Key::plain(Code::Enter), &home, &cx);
         assert!(text(&part.lines(&home, &cx)).contains("▾ 1 archived\n ○ Last year"));

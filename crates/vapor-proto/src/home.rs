@@ -375,9 +375,9 @@ pub enum OurGroup {
 impl OurGroup {
     pub const fn heading(self) -> (&'static str, &'static str) {
         match self {
-            Self::Screen => ("≋", "Vapor"),
+            Self::Screen => ("♨︎", "Vapor"),
             Self::Sessions => ("◎", "Sessions"),
-            Self::Missions => ("△", "Missions"),
+            Self::Missions => ("❖", "Missions"),
         }
     }
 
