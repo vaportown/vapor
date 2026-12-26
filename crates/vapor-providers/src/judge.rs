@@ -37,6 +37,7 @@ use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 use crate::digest::agy::forget;
 
+pub mod agent;
 mod reply;
 pub(crate) use reply::decode as strict_frame;
 
@@ -990,7 +991,6 @@ const OUTPUT_LIMIT: &str = "the reviewer exceeded its output limit";
 // Keep the request's lifetime separate from the session's standby. When a
 // menu leaves review, its worker goes away without clearing the next one.
 impl<'a> Review<'a> {
-    #[cfg(test)]
     const fn watch(current: &'a dyn Fn() -> bool) -> Self {
         Self {
             current,
@@ -2689,7 +2689,6 @@ fn read_final_output_with<T: PartialEq>(
     }
 }
 
-#[cfg(test)]
 fn run_process(
     command: Command,
     prompt: &str,
@@ -3044,6 +3043,10 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
 /// web search, MCP, browser, computer-use, apps, and plugin tools disabled.
 #[must_use]
 pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> {
+    isolated_codex_argv(model, Some(schema_path))
+}
+
+fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<String> {
     let mut argv = vec![
         "exec".into(),
         "--sandbox".into(),
@@ -3072,9 +3075,13 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
     ] {
         argv.extend(["--disable".into(), capability.into()]);
     }
+    if let Some(path) = schema_path {
+        argv.extend([
+            "--output-schema".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+    }
     argv.extend([
-        "--output-schema".into(),
-        schema_path.to_string_lossy().into_owned(),
         "--json".into(),
         "-c".into(),
         "mcp_servers={}".into(),

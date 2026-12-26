@@ -118,6 +118,7 @@ With **Approve routine permissions** on, Vapor answers the trust question for th
 
 ## This session
 
+- `vapor agent setup` installs the local service if needed, starts it, and opens Vapor in Rex so the person can add a login. A desktop app can check a login and send one text request with `vapor agent <claude|codex|agy> --stdio` over private pipes. This command refuses requests from an agent session.
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
 - `vapor doctor` checks the daemon, Rex, the logins, the last updates of Antigravity and Codex, and the settings files. It names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - Run `vapor sessions resume <id>` only when the person asks. A Vapor session ID reopens a closed session from any client if it has a saved conversation. An earlier ID of a Claude conversation leads to where it went on. If the agent went on in more than one copy, the command lists them, and the person picks one. Without an ID, the command lists only lost Claude sessions with saved conversations. `--all` reopens that list.
