@@ -199,6 +199,11 @@ fn rows(need: &Need, cx: &Cx) -> String {
     format!("{} {}", key(need), cx.width)
 }
 
+fn page_key(key: &str) -> Option<(&str, usize)> {
+    let (rows, first) = key.rsplit_once('/')?;
+    Some((rows, first.parse().ok()?))
+}
+
 /// Whether the rows with this name belong to the item. Each page of a long request has a name
 /// of its own, which starts with the item's.
 fn has(need: &Need, name: &str) -> bool {
@@ -1420,7 +1425,7 @@ impl Part for Queue {
                         .or(1, format!("{all} lines")),
                 ],
                 right: vec![
-                    dim("↓ more").or(2, ""),
+                    dim("↑↓ page").or(2, ""),
                     dim("Esc back").or(3, "Back").tap("Esc"),
                 ],
             };
@@ -1872,10 +1877,16 @@ impl Part for Queue {
         self.open || self.page.is_some() || self.finished().is_some()
     }
 
-    fn was_in_view(&mut self, key: &str, nth: usize) {
-        if let Some((rows, first)) = key.rsplit_once('/')
-            && let Ok(first) = first.parse::<usize>()
+    fn resume_page(&mut self, key: &str, cx: &Cx) {
+        if self.page.is_some()
+            && let Some((_, first)) = page_key(key)
         {
+            self.page = Some((first, under(cx).width));
+        }
+    }
+
+    fn was_in_view(&mut self, key: &str, nth: usize) {
+        if let Some((rows, first)) = page_key(key) {
             let read = self.read.entry(rows.to_owned()).or_default();
             read.insert(first + nth);
         }

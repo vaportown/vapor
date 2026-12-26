@@ -3839,3 +3839,39 @@ fn writing_above_a_long_question_does_not_hide_later_or_open() {
         assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_500), NONE);
     }
 }
+
+// [queue.show-all] [screen.tap] [screen.guard]
+#[test]
+fn the_arrows_continue_where_a_tap_or_wheel_left_a_long_request() {
+    for size in [(27, 14), (40, 20), (80, 24)] {
+        let long = Need {
+            text: (0..100)
+                .map(|i| format!("step-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..keys()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        let (col, row) = place(screen.frame(), "End").unwrap();
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_500), NONE);
+        for ms in [4_000, 4_500] {
+            assert!(place(screen.frame(), "step-99").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Down), ms), NONE);
+            assert!(place(screen.frame(), "step-99").is_some(), "{size:?}");
+            if ms == 4_000 {
+                // Return to reading, then scroll independently of the keyboard.
+                assert_eq!(answered(&mut screen, pressed(Code::Up), 4_100), NONE);
+                assert_eq!(
+                    answered(&mut screen, Input::Wheel { col: 4, by: 100 }, 4_200),
+                    NONE
+                );
+            }
+        }
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), NONE);
+        assert!(
+            place(screen.frame(), "step-99").is_none(),
+            "skipped rows still need review"
+        );
+    }
+}

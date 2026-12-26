@@ -1846,6 +1846,22 @@ impl Screen {
         } else {
             self.focus
         };
+        if plain && free[0] && self.frame.pages.is_some() && self.frame.target().is_none() {
+            let mut rows = self
+                .frame
+                .rows
+                .iter()
+                .filter(|row| row.region == Region::Main && row.which == which && row.asks);
+            let edge = match key.code {
+                Code::Up | Code::PageUp => rows.next(),
+                Code::Down | Code::PageDown => rows.next_back(),
+                _ => None,
+            };
+            if let Some(row) = edge {
+                let cx = self.cx(which);
+                self.parts[which as usize].resume_page(&row.key, &cx);
+            }
+        }
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
