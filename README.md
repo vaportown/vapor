@@ -160,13 +160,13 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 ### Share a decision between agents
 
-In a [source build](#build-from-source), look up a file before a second agent edits it. [Vapor Field](docs/field.md) shows the work in progress, the current decision, and any session chapters that explain it.
+Look up a file before a second agent edits it. [Vapor Field](docs/field.md) shows the work in progress, the current decision, and any session chapters that explain it.
 
 ```sh
 vapor field find --file src/upload.rs
 ```
 
-Git worktrees share one board on this computer. For a board without Rex or a running Vapor service, [build the standalone command](docs/field.md#use-field-on-its-own).
+Git worktrees share one board on this computer. For a board without Rex or a running Vapor service, [install the standalone command](docs/field.md#use-field-on-its-own).
 
 ## Update
 
