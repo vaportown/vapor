@@ -177,12 +177,24 @@ def check(installer, pair):
         try:
             finish(install(version, "initial"))
             assert_installed(directory, initial, version)
-            daemon = subprocess.Popen([str(directory / "vapord"), "--socket", str(endpoint),
+            # Keep the installed daemon on its release. After two update checks
+            # a moving link can restart it into a version-only stand-in.
+            # test-daemon-restart.py exercises the restart with a working daemon.
+            daemon = subprocess.Popen([str((directory / "vapord").resolve()), "--socket", str(endpoint),
                                       "--state", str(root / "pool.json"),
                                       "--probe-interval-secs", "0"], env=environment,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            wait_for(endpoint, daemon)
-            health(endpoint)
+            # bind creates the socket before listen accepts a connection. Only
+            # startup may wait. An outage during publication must fail at once.
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    health(endpoint)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
             a = install(newer[0], "a", "before")
             wait_for(root / "a.publishing", a)
             assert not lock_available(directory), "publisher does not own the destination lock"

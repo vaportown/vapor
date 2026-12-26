@@ -63,6 +63,19 @@ fn automatic(task: &TaskRecord, key: &str) -> bool {
             .is_some_and(|run| reference(run) == key)
 }
 
+/// The 0.7.35 service retained a lost Claude terminal with only the time
+/// of the loss. Rex can restore that exact terminal after an upgrade. A
+/// later decision or a refusal has other fields and stays in effect.
+fn retained_terminal(task: &TaskRecord, item: &Checkpoint) -> bool {
+    task.origin == vapor_proto::TaskOrigin::Terminal
+        && task.attention.is_none()
+        && item.earlier_terminal.as_deref() == Some(task.id.as_str())
+        && task.resumable_conversation() == Some(item.conversation.as_str())
+        && task.facets.get(LOST_FACET).is_some_and(|lost| {
+            lost.as_object().is_some_and(|fields| fields.len() == 1) && lost["at"].is_u64()
+        })
+}
+
 fn conflict() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
@@ -111,7 +124,10 @@ impl DaemonState {
                 if exhausted(task) || !record_recovery(task, now) {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, STOPPED));
                 }
-                if task.state == TaskState::Failed && !pending(task) {
+                if task.state == TaskState::Failed
+                    && !pending(task)
+                    && !(after_upgrade && retained_terminal(task, &item))
+                {
                     return Err(conflict());
                 }
             }
@@ -717,6 +733,79 @@ mod tests {
         task.rex_block = Some(run.block.clone());
         state.hold_tasks().upsert(task);
         run
+    }
+
+    // [sessions.reopen] The old service kept a lost Claude terminal with only a timestamp.
+    #[tokio::test]
+    async fn a_retained_terminal_after_an_upgrade_reopens_once_without_a_prompt() {
+        let fake = FakeRex::new();
+        let pid = std::process::id();
+        let mut pane = seen(&server("local", "second"), Some(false));
+        pane["pane"]["foreground"] = pid.into();
+        let state = fake.daemon().with_rex_client(Arc::new(Says(pane)));
+        let files = Recovery::new(&state.effective_home_dir());
+        files.configure(Some(true)).unwrap();
+        let mut run = checkpoint(&files.settings().unwrap().generation, &state.host_id().0);
+        let mut task = working();
+        task.origin = vapor_proto::TaskOrigin::Terminal;
+        task.id = "session-original".into();
+        task.host_id = Some(run.host.clone());
+        task.pid = Some(run.wrapper);
+        task.rex_block = Some(run.block.clone());
+        crate::tasks::note_conversation(
+            &mut task,
+            run.provider,
+            &run.account,
+            Some(&run.conversation),
+        );
+        task.state = TaskState::Failed;
+        let claim = |run: &Checkpoint| Claim {
+            reference: reference(&run.session),
+            session: SessionId("after".into()),
+            block: run.block.clone(),
+            pid,
+            digest: run.digest(),
+        };
+        for (earlier, lost) in [
+            (None, json!({"at":10})),
+            (Some("session-other"), json!({"at":10})),
+            (Some("session-original"), json!({"at":"invalid"})),
+            (
+                Some("session-original"),
+                json!({"at":10,"rex_recovery":false}),
+            ),
+            (
+                Some("session-original"),
+                json!({"at":10,"reason":"Stopped"}),
+            ),
+            (Some("session-original"), json!({"at":10,"working":true})),
+        ] {
+            run.earlier_terminal = earlier.map(str::to_owned);
+            files.save(&run).unwrap();
+            task.facets.insert(LOST_FACET.into(), lost);
+            state.hold_tasks().upsert(task.clone());
+            assert!(state.claim_rex_restore(claim(&run)).await.is_err());
+        }
+        run.earlier_terminal = Some(task.id.clone());
+        files.save(&run).unwrap();
+        task.facets.insert(LOST_FACET.into(), json!({"at":10}));
+        // The earlier service cleared attention. A stray limit could otherwise
+        // let a retry run a turn after the upgrade.
+        task.attention = attention(AttentionKind::Limit);
+        state.hold_tasks().upsert(task.clone());
+        assert!(state.claim_rex_restore(claim(&run)).await.is_err());
+        task.attention = None;
+        let mut same = seen(&server("local", "first"), Some(false));
+        same["pane"]["foreground"] = pid.into();
+        let before = state.clone().with_rex_client(Arc::new(Says(same)));
+        state.hold_tasks().upsert(task.clone());
+        assert!(before.claim_rex_restore(claim(&run)).await.is_err());
+        assert!(!state.claim_rex_restore(claim(&run)).await.unwrap());
+        assert!(state.claim_rex_restore(claim(&run)).await.is_err());
+        let restored = state.get_task(&task.id).unwrap();
+        assert_eq!(restored.session_id, Some(SessionId("after".into())));
+        assert_eq!(restored.state, TaskState::Launching);
+        assert!(!restored.facets.contains_key(LOST_FACET));
     }
 
     // [sessions.reopen] Count attempts in a rolling window, even after a clock rollback.

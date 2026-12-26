@@ -5,7 +5,7 @@
 
 Use a private Rex socket, a temporary home, and three synthetic clients. The
 test never sends input to, interrupts, or restarts the person's Rex server.
-Pass a second bin directory with the 0.7.35 service to test an upgrade
+Pass a second bin directory with the 0.7.35 CLI and service to test an upgrade
 while Rex is closed.
 """
 
@@ -49,13 +49,18 @@ if resume:
     conversation = args[args.index(option) + 1]
 elif "--session-id" in args:
     conversation = args[args.index("--session-id") + 1]
+elif name == "codex":
+    # The reader locates the day's folder by the timestamp in the UUID.
+    conversation = "01a29d31-8d00-7" + str(uuid.uuid4())[15:]
 else:
     conversation = str(uuid.uuid4())
 if name == "codex":
-    file = Path(os.environ["CODEX_HOME"]) / "sessions/2026" / ("rollout-test-" + conversation + ".jsonl")
+    day = Path(os.environ["CODEX_HOME"]) / "sessions/2026/12/22"
+    file = day / ("rollout-2026-12-22T10-00-00-" + conversation + ".jsonl")
     if not resume or (root / ".local/state/vapor/rex-recovery/enabled").exists():
         assert args[args.index("--model" if resume else "-m") + 1] == "fixture"
-        assert "model_reasoning_effort=persistent" in args
+        levels = [a for a in args if a.startswith("model_reasoning_effort=")]
+        assert levels in (["model_reasoning_effort=persistent"], ['model_reasoning_effort="persistent"'])
 elif name == "claude":
     slug = "".join(c if c.isalnum() else "-" for c in os.getcwd())
     profile = Path(os.environ.get("CLAUDE_CONFIG_DIR", root / ".claude"))
@@ -69,6 +74,23 @@ file.parent.mkdir(parents=True, exist_ok=True)
 handle = file.open("a")
 data = dict(model_provider="openai", cwd=os.getcwd(), id=conversation, source="cli", thread_source="user")
 print(json.dumps(dict(type="session_meta", payload=data)), file=handle, flush=True)
+# A session without a request is discarded when it ends. Write the first
+# request once, in the record each client uses, and keep it on resume.
+if not resume:
+    if name == "codex":
+        item = dict(type="UserMessage", content=[dict(type="text", text="Original prompt")])
+        row = dict(type="event_msg", payload=dict(type="item_completed", item=item))
+        print(json.dumps(row), file=handle, flush=True)
+    elif name == "claude":
+        row = dict(type="user", message=dict(role="user", content="Original prompt"))
+        print(json.dumps(row), file=handle, flush=True)
+    else:
+        logs = profile / "brain" / conversation / ".system_generated/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        row = dict(step_index=0, type="USER_INPUT", status="DONE",
+                   content="<USER_REQUEST>\nOriginal prompt\n</USER_REQUEST>")
+        for transcript in ("transcript.jsonl", "transcript_full.jsonl"):
+            (logs / transcript).write_text(json.dumps(row) + "\n")
 visit = dict(name=name, id=conversation, pid=os.getpid(), wrapper=os.getppid(), resume=resume,
              block=os.environ["REX_BLOCK"], session=os.environ["VAPOR_SESSION_ID"],
              prompts=sum("Continue the interrupted turn" in a for a in args),
@@ -119,7 +141,7 @@ def gone(pid):
     return False
 
 
-def exercise(root):
+def exercise(root, scenario):
     home = root / ".config/vapor"
     home.mkdir(mode=0o700, parents=True)
     (home / "host-id").write_text("fixture-host\n")
@@ -149,8 +171,8 @@ exec """
     (tools / "rex").chmod(0o700)
     profiles = dict(agy=".gemini/antigravity-cli", codex=".codex", claude=".claude")
 
-    def cli(*args):
-        return subprocess.check_output([BIN / "vapor", *args], env=env, cwd=work, timeout=15, text=True)
+    def cli(*args, directory=BIN):
+        return subprocess.check_output([directory / "vapor", *args], env=env, cwd=work, timeout=15, text=True)
 
     def rex(*args, optional=False):
         result = subprocess.run([tools / "rex", "--timeout=3s", *args], cwd=root,
@@ -321,8 +343,9 @@ exec """
                 literal = re.search(r'pub const ' + key + r': &str = (".*?");', SAMPLES, re.S)[1]
                 (root / (name + "-" + view)).write_text(ast.literal_eval(literal))
             (root / (name + ".state")).write_text("IDLE" if name == "claude" else "WORKING")
+            # The old service predates the login API used by the new CLI.
             cli("harness", "add", "--id", name + ":fixture", "--provider", name,
-                "--label", name, "--config-dir", profile)
+                "--label", name, "--config-dir", profile, directory=PREVIOUS or BIN)
             launch(name)
 
         first = ready(3)
@@ -346,7 +369,7 @@ exec """
                 assert visit["block"] == first[name]["block"] and not visit["replayed"]
                 assert visit["prompts"] <= int(name in working)
             for record in records():
-                assert record["options"]["permissions"] == "auto" and record["options"]["retries"]
+                assert record["options"]["permissions"] == "fixed-auto" and record["options"]["retries"]
             stop(terminal)
             # The earlier reaper removes terminal sessions except for a
             # resumable Claude conversation. Let it finish before upgrading.
@@ -385,16 +408,18 @@ exec """
         working = {"codex", "claude"}
         wait_for(lambda: recorded(current.values()) and "waiting" in cli("sessions"),
                  "missing activity or pending approval")
-        crash()
-        start_rex()
-        def restoring():
-            return all((rex("block", "call", "-b", v["block"], "process", optional=True) or {})
-                       .get("foreground", {}).get("name") == "vapor" for v in current.values())
-        wait_for(restoring, "Rex did not start the three wrappers before the service")
-        assert len(visits()) == 6, "reopened a client without the service"
-        start_host()
-        current = verify(9, same=True)
-        print("Restart with a late service kept all conversations and prompted only working clients.")
+        if scenario == "late service":
+            crash()
+            start_rex()
+            def restoring():
+                return all((rex("block", "call", "-b", v["block"], "process", optional=True) or {})
+                           .get("foreground", {}).get("name") == "vapor" for v in current.values())
+            wait_for(restoring, "Rex did not start the three wrappers before the service")
+            assert len(visits()) == 6, "reopened a client without the service"
+            start_host()
+            verify(9, same=True)
+            print("Restart with a late service kept all conversations and prompted only working clients.")
+            return
 
         old = current["codex"]
         block = old["block"]
@@ -404,15 +429,16 @@ exec """
         interrupt(old)
         wait_for(lambda: process(block).get("foreground", {}).get("pid") == shell, "shell not ready")
         rex("send", "-b", block, "DRAFT TEXT TO KEEP")
-        wait_for(lambda: len(visits()) >= 10, "the lost session was not opened again")
+        wait_for(lambda: len(visits()) >= 7, "the lost session was not opened again")
         new = visits()[-1]
         assert new["id"] == old["id"] and new["block"] != block and new["resume"]
         assert new["prompts"] == 1 and not new["replayed"]
         assert "DRAFT TEXT TO KEEP" in rex("capture", "-b", block, "--trim")
         assert rex("block", "inspect", block, "--json")["block"]["label"] == meta["block"]["label"]
         assert group(block)["active_window_id"] == before["active_window_id"]
-        assert group(new["block"])["label"] == "Sessions"
-        assert len(visits()) == 10 and rows() == original
+        # The 0.8.5 archive predates the Rex group icons.
+        assert group(new["block"])["label"] in ("Sessions", "◎ Sessions")
+        assert len(visits()) == 7 and rows() == original
         print("A lost session opened in Vapor's group and left the old shell, draft, focus, and label alone.")
 
         # Stop the service after it wrote down the opening, and before Rex heard of it.
@@ -423,13 +449,13 @@ exec """
                  "the service did not write down the opening")
         crash()
         os.kill(rex_link, signal.SIGKILL)
-        assert len(visits()) == 10
+        assert len(visits()) == 7
         # Withhold the disposable server's layout, keeping its machine identity
         # and normal resume support. --restore=false would disable reporting.
         (root / "state/servers").rename(root / "lost-layout")
         start_rex()
         start_host()
-        current = verify(13, same=False)
+        current = verify(10, same=False)
         print("A fresh layout recovered each conversation once, including an interrupted opening.")
 
         # Rex closes a pane with a hangup. So a pane whose program ended by another signal was
@@ -445,7 +471,7 @@ exec """
         wait_for(lambda: gone(old["wrapper"]), "the signal did not end the wrapper")
         rex("block", "close", old["block"])
         start_host()
-        wait_for(lambda: len(visits()) >= 14, "the session that a signal ended was not reopened")
+        wait_for(lambda: len(visits()) >= 11, "the session that a signal ended was not reopened")
         new = visits()[-1]
         assert new["name"] == "claude" and new["id"] == old["id"] and new["resume"]
         assert new["block"] != old["block"] and not new["prompts"] and not new["replayed"]
@@ -453,7 +479,7 @@ exec """
         working = {"codex"}
         wait_for(lambda: recorded([current["codex"], current["agy"], new]) and not any(marks.glob("*.ended")),
                  "the reopened session did not replace the marked record")
-        assert len(visits()) == 14 and rows() == original
+        assert len(visits()) == 11 and rows() == original
         current["claude"] = new
         print("A session whose wrapper a signal ended opened again after its pane was gone.")
 
@@ -465,7 +491,7 @@ exec """
         interrupt(current["claude"])
         wait_for(lambda: "working" not in cli("sessions") and "idle " not in cli("sessions"),
                  "service did not observe the last wrapper exit")
-        assert len(visits()) == 14
+        assert len(visits()) == 11
         print("Normal exit, pane close, and opt-out stayed closed.")
 
         # Nothing opens by itself from here on. One item offers the sessions that end with Rex,
@@ -474,14 +500,14 @@ exec """
         for name in CLIENTS:
             (root / (name + ".state")).write_text("IDLE")
             launch(name)
-        before = running(17)
+        before = running(14)
         stop(terminal)
         start_rex()
         wait_for(offers, "nothing offered the sessions that ended with Rex")
         wait_for(lambda: [item["title"] for item in offers()] == ["3 sessions ended with Rex."],
                  "the item counted the wrong sessions")
         answer("approve")
-        after = running(20)
+        after = running(17)
         for name, visit in after.items():
             assert visit["resume"] and visit["id"] == before[name]["id"]
             assert visit["block"] != before[name]["block"]
@@ -499,7 +525,7 @@ exec """
         assert offers() == shown
         answer("dismiss")
         wait_for(lambda: not undecided(), "the dismissed sessions were not settled")
-        assert not offers() and len(visits()) == 20
+        assert not offers() and len(visits()) == 17
         print("Without recovery, one item offered the sessions that ended with Rex and opened each once.")
     finally:
         try:
@@ -512,5 +538,9 @@ if __name__ == "__main__":
     if not REX:
         raise SystemExit("Install Rex to run the recovery test.")
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix="vapor-rex-", dir="/tmp") as temp:
-        exercise(Path(temp).resolve())
+    # A fourth automatic reopen in ten minutes stops. Give each sequence
+    # its own conversations and server, keeping the limit in effect.
+    scenarios = ["upgrade"] if PREVIOUS else ["late service", "lost layout"]
+    for scenario in scenarios:
+        with tempfile.TemporaryDirectory(prefix="vapor-rex-", dir="/tmp") as temp:
+            exercise(Path(temp).resolve(), scenario)
