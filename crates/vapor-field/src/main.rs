@@ -13,6 +13,7 @@ use vapor_store::{VaporStore, default_vapor_db_path};
 const HELP: &str = "\
 Share decisions and reserve files with other agents on this computer.
 
+  vapor-field --version
   vapor-field [--file PATH] [--topic TOPIC] [--history]
   vapor-field ask QUESTION [--file PATH]
   vapor-field find [TEXT] [--since DATE] [--until DATE]
@@ -39,6 +40,9 @@ Git has its own board. Work reserves one file for an hour or until done.
 Run vapor field in Vapor to search and cite chapters from sessions.";
 
 fn run(args: &[String]) -> Result<String, String> {
+    if args == ["--version"] {
+        return Ok(concat!("vapor-field ", env!("CARGO_PKG_VERSION")).into());
+    }
     if args == ["--help"] || args == ["-h"] {
         return Ok(HELP.into());
     }

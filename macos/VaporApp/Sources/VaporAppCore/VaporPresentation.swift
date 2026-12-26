@@ -66,7 +66,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         let previous = window
         window = nil
         popover = panel
-        attach(to: container.view, inWindow: false)
+        attach(to: container.view, desktop: nil)
         if let previous {
             savedFrame = previous.frame
             previous.close()
@@ -86,6 +86,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
             backing: .buffered, defer: false
         )
         desktop.title = "Vapor"
+        desktop.titleVisibility = .hidden
         desktop.isReleasedWhenClosed = false
         desktop.tabbingMode = .disallowed
         desktop.contentMinSize = NSSize(width: PopoverSizePreset.narrow.size.width, height: 320)
@@ -108,12 +109,12 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         let previous = popover
         popover = nil
         window = desktop
-        attach(to: container, inWindow: true)
+        attach(to: container, desktop: desktop)
         previous?.close()
         presentWindow(desktop)
     }
 
-    private func attach(to container: NSView, inWindow: Bool) {
+    private func attach(to container: NSView, desktop: NSWindow?) {
         // A transfer keeps focus in Vapor. Do not send a terminal blur and focus pair.
         screen.terminalView.movingBetweenHosts = screen.view.window != nil
         defer { screen.terminalView.movingBetweenHosts = false }
@@ -122,7 +123,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         screen.view.frame = container.bounds
         screen.view.autoresizingMask = [.width, .height]
         container.addSubview(screen.view)
-        screen.screenDidOpen(inWindow: inWindow)
+        screen.screenDidOpen(in: desktop)
     }
 
     func close() {
@@ -144,11 +145,6 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         savedFrame = closed.frame
         window = nil
         detach()
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        guard let resized = notification.object as? NSWindow, resized === window else { return }
-        screen.updatePresetButton()
     }
 
     private func detach() {

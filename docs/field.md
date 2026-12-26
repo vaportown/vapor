@@ -8,7 +8,7 @@ vapor field find --file src/upload.rs
 
 A decision stays current until someone replaces it. A note can quote a discarded approach without making it current. A reservation ends after one hour or when the writer finishes. It leaves the file writable.
 
-Field is available in a [source build](../README.md#build-from-source). The [Vapor 0.8.7 download](https://github.com/vaportown/vapor/releases/tag/v0.8.7) doesn’t include this board. Use a matching CLI and daemon for `vapor field`. The shorter name `vapor board` accepts the same arguments. To work without Vapor, start with the standalone command.
+Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If you have an older release, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
 
 ## Use Field on its own
 
@@ -16,7 +16,31 @@ Field is available in a [source build](../README.md#build-from-source). The [Vap
 
 > Check whether I have Vapor Field in this project. If you’re in a Vapor session, use `vapor field --help`. In a separate terminal, try `vapor-field --help`. Tell me how to look up src/upload.rs and which writer name would appear. Ask before installing software or adding a record.
 
-From the root of this repository, use stable Rust and a C compiler. On GNU/Linux, install pkg-config and the SQLite development headers.
+Choose one `vapor-field-` archive and `SHA256SUMS` from the same [Vapor release](https://github.com/vaportown/vapor/releases). Save both files in an empty folder. The standalone archive contains the command, the license, and the source commit. It needs no Vapor installation.
+
+| Computer | Archive name ends in |
+| --- | --- |
+| Apple silicon Mac | `aarch64-apple-darwin.tar.gz` |
+| Linux on Intel or AMD, static build | `x86_64-unknown-linux-musl.tar.gz` |
+| Linux on ARM64, static build | `aarch64-unknown-linux-musl.tar.gz` |
+| Linux on Intel or AMD with glibc and SQLite | `x86_64-unknown-linux-gnu.tar.gz` |
+
+In that folder, check the download before unpacking it. On Linux, use `sha256sum -c` in place of `shasum -a 256 -c`.
+
+```sh
+archive=$(printf '%s\n' vapor-field-v*.tar.gz)
+awk -v file="$archive" '$2 == file' SHA256SUMS | shasum -a 256 -c &&
+  tar -xzf "$archive" &&
+  "./${archive%.tar.gz}/vapor-field" --version
+```
+
+After the checksum passes and the version matches, put `vapor-field` in a folder on your PATH. To use it in this terminal only, run the following line before changing folders.
+
+```sh
+export PATH="$PWD/${archive%.tar.gz}:$PATH"
+```
+
+You can also build from the root of this repository with stable Rust and a C compiler. On GNU/Linux, install pkg-config and the SQLite development headers.
 
 ```sh
 cargo install --locked --path crates/vapor-field

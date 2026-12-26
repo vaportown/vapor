@@ -1,4 +1,5 @@
 /target
+/field-dist/
 /.build/
 /.swiftpm/
 /macos/VaporApp/.build/
