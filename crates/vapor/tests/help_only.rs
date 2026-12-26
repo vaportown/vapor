@@ -563,3 +563,26 @@ fn view_samples_and_previews_share_the_document_format_without_a_daemon() {
     }
     assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
 }
+
+// [shepherd.disk] Grid handles admission separately from the disk check.
+#[tokio::test]
+async fn grid_forwards_the_command_without_opening_vapor() {
+    let dir = programs();
+    let missing = run(dir.path(), "grid status".into()).await;
+    assert_ne!(missing.exit(), Some(0));
+    assert!(missing.complained().contains("https://vapor.town/grid"));
+    assert!(missing.touched_nothing());
+    write_executable(
+        dir.path().join("vapor-grid"),
+        "#!/bin/sh\nprintf '<%s>' \"$@\"\nexit 75\n",
+        0o755,
+    );
+    let ran = run(dir.path(), "grid run -- echo * --help".into()).await;
+    assert_eq!(ran.said(), "<run><--><echo><*><--help>");
+    assert_eq!(ran.exit(), Some(75));
+    assert!(ran.touched_nothing());
+    let help = run(dir.path(), "grid run --help".into()).await;
+    assert!(help.said().contains("vapor grid"));
+    assert_eq!(help.exit(), Some(0));
+    assert!(help.touched_nothing());
+}

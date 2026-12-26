@@ -191,7 +191,7 @@ jobs:
         run: |
           terminal=$(python3 -I scripts/desktop-fixture.py)
           VAPOR_MAC_TEST_TERMINAL="$terminal" swift test --package-path macos/VaporApp
-          bash scripts/build-mac-app.sh "$RUNNER_TEMP/Vapor.app"
+          bash scripts/build-mac-app.sh --app-only "$RUNNER_TEMP/Vapor.app"
           python3 scripts/test-mac-app-install.py "$RUNNER_TEMP/Vapor.app"
           "$RUNNER_TEMP/Vapor.app/Contents/MacOS/Vapor" --self-test
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
