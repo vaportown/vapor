@@ -146,6 +146,7 @@ USAGE:
       With --continue, ask the client to finish an interrupted turn if retries are on.
   vapor rex recovery off
       Revoke saved recoveries and stop recording new ones.
+  vapor bug [--json]                      Print a link to a GitHub issue draft
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
   vapor telemetry [status | enable | disable | reset]

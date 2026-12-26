@@ -16,6 +16,10 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
+## Report a problem with Vapor
+
+`vapor bug --json` prints a GitHub issue draft with the build version, operating system, and architecture. It sends nothing. Show the person the link and a short reproduction with invented data. Leave submission to them. For a security problem, give them the private reporting instructions in `security_url` instead.
+
 ## Message another session
 
 - `vapor msg send <session-id> "<text>" --expect-reply` asks another session on this host. `vapor sessions` lists them.

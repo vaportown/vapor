@@ -3752,6 +3752,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// The home folder that holds what each login offers.
     fn lists_folder(&self) -> Option<PathBuf> {
         let own = self.config.started.as_ref().map(|(home, _)| home.clone());
+        // Unit tests supply a folder when they need offers. Otherwise even an
+        // unrelated login in the developer's cache changes the newest model.
+        if cfg!(test) {
+            return own;
+        }
         own.or_else(vapor_os::paths::local_client_home)
     }
 

@@ -159,6 +159,7 @@ jobs:
         run: |
           swift test --package-path macos/VaporApp
           bash scripts/build-mac-app.sh "$RUNNER_TEMP/Vapor.app"
+          python3 scripts/test-mac-app-install.py "$RUNNER_TEMP/Vapor.app"
           "$RUNNER_TEMP/Vapor.app/Contents/MacOS/Vapor" --self-test
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
         if: matrix.part == 'core'

@@ -12,6 +12,8 @@ bash scripts/build-mac-app.sh
 
 The script compiles `macos/VaporApp`, verifies the pinned `libghostty-vt` XCFramework checksum, generates the app icon, and writes a signed bundle to `target/Vapor.app`. Add `--install` to copy the bundle to `/Applications/Vapor.app`.
 
+If that path is taken, the installer leaves it alone. Before moving an older app, [check whether Vapor Browser runs from its bundle](https://vapor.town/docs/mac-app) and install a standalone copy if needed. A custom output path must also be free.
+
 ```sh
 bash scripts/build-mac-app.sh --install
 ```

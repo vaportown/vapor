@@ -441,7 +441,7 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                         screen.daemon(FromDaemon::Reply(number, answer(number)), ms);
                     }
                     Effect::Edit(part, text) => screen.edited(part, Ok(text + WORDS[3])),
-                    Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::End(_) => {}
+                    Effect::Bug | Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::End(_) => {}
                 }
             }
             let (cols, rows) = (screen.cols, screen.rows);
@@ -758,7 +758,7 @@ fn the_last_row_is_about_a_dim_switch_and_not_its_mark() {
     }
 }
 
-// [settings.first-run] [screen.guard]
+// [settings.first-run] [screen.guard] [screen.foot]
 #[test]
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
     for (cols, rows) in [(30, 20), (40, 24), (60, 20), (80, 16)] {
@@ -768,10 +768,13 @@ fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button
             screen.resize(cols, rows);
             let first = text(&mut screen);
             assert!(first.contains("Model quality") && !first.contains("Keep these"));
+            let foot = first.lines().last().unwrap();
+            assert!(foot.contains("review") && !foot.contains("keep"), "{first}");
         }
         assert_eq!(press(&mut screen, Code::Enter, 1_000), []);
         let then = text(&mut screen);
         assert!(then.contains("Keep these") && then.contains("Summarize sessions"));
+        assert!(then.lines().last().unwrap().contains("keep"), "{then}");
         keeps(&press(&mut screen, Code::Enter, 2_000));
     }
 }
@@ -1211,6 +1214,50 @@ fn nothing_gets_lost_while_the_headings_get_tall_and_short_again() {
 /// The page with the keys is open.
 fn has_keys(screen: &mut Screen) -> bool {
     text(screen).contains("KEYS")
+}
+
+// [screen.tap] [screen.guard]
+#[test]
+fn a_bug_draft_only_opens_from_the_visible_keys() {
+    for cols in [30, 40, 60, 80, 128] {
+        for click in [false, true] {
+            let mut screen = opened(sample::busy(), true, cols, 24);
+            let key = Input::Key(Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('b'))
+            });
+            screen.input(key.clone(), 500);
+            assert!(!screen.effects().contains(&Effect::Bug));
+            let before = draft(&screen);
+            press(&mut screen, ASKS, 1_000);
+            let words = text(&mut screen);
+            assert!(words.contains("GitHub"), "{cols}: {words}");
+            let tap = screen
+                .frame()
+                .rows
+                .iter()
+                .find_map(|row| {
+                    let spot = row
+                        .spots
+                        .iter()
+                        .find(|s| s.tap.as_ref().is_some_and(|t| t.0 == "bug"))?;
+                    Some(Input::Tap {
+                        col: spot.x,
+                        row: row.y,
+                    })
+                })
+                .unwrap();
+            if click {
+                screen.input(tap.clone(), 1_100);
+                assert!(!screen.effects().contains(&Effect::Bug));
+                press(&mut screen, ASKS, 3_000);
+            }
+            screen.input(if click { tap } else { key }, 4_000);
+            assert_eq!(screen.effects(), [Effect::Bug], "{cols}");
+            assert!(!has_keys(&mut screen));
+            assert_eq!(draft(&screen), before);
+        }
+    }
 }
 
 // [screen.letters]

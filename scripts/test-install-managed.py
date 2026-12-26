@@ -45,13 +45,14 @@ printf '%s' "$ANSWER"
 
         staged = {"latest": latest, "rolloutPercent": 0}
         withdrawn = {"blocked": [installed]}
-        for method, hint in [("brew", "brew uninstall vapor && curl"), ("npm", "npm update"),
+        for method, hint in [("brew", "brew upgrade vaportown/tap/vapor"), ("npm", "npm update"),
                              ("pip", "pipx upgrade"), ("source", "cargo install")]:
             for answer, version, args in [
                 ({"latest": latest}, offered, []), (staged, offered, []),
                 (withdrawn, installed, []), ({}, offered, ["--version", offered]),
             ]:
                 message = run(method, answer, "--check", *args)
+                assert "brew uninstall" not in message, message
                 assert version in message and hint in message and "vapor update" not in message, (method, message)
             for args in [[], ["--yes", "--version", offered], ["--rollback"]]:
                 assert hint in run(method, {}, *args)

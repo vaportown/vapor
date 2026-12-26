@@ -2,6 +2,8 @@
 
 Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts each agent in its own [Rex](https://www.superlogical.com/rex) pane, shows which ones need an answer, and says when your usage will run out.
 
+[Install Vapor](#install) with one coding client. If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/screen-light.png">
   <img alt="Vapor in a wide Rex pane. At the left, the prompt, four requests, the sessions, missions, and the usage of nine logins. One session is highlighted. At the right, its chapters and last steps, with the lines of code it changed." src="docs/images/screen.png">
@@ -19,7 +21,7 @@ At 92 columns, a preview opens on the right for the row you point at. For a sess
 
 ## Install
 
-You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there, and sign in to the client.
+You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
 
 ### Ask your agent
 
@@ -30,19 +32,20 @@ You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](ht
 The installer fetches a [published release](https://github.com/vaportown/vapor/releases). To run this checkout instead, [build from source](#build-from-source).
 
 ```sh
-(setup=$(curl -fsSL https://vapor.town/install.sh) &&
-  sh -c "${setup:?}" sh --open)
+(setup=$(curl -fsSL https://vapor.town/install.sh) && sh -c "${setup:?}" sh)
 ```
 
 The installer checks the release against the withdrawal list from vapor.town. If it can't read the list, try again later. It downloads the archive and its SHA-256 checksum over HTTPS and checks that they match. The first install relies on those checks. Later, `vapor update` verifies the release manifest's signature.
 
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
+For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. Skip the login steps below.
+
 ## Add your logins
 
-The installer opens Vapor and shows which clients are signed in. Press Enter to add those logins or sign in to a client. Adding a login starts a service that runs while you are logged in to the computer.
+Run `vapor` in your project folder, or use the command the installer printed if your shell finds another copy. Vapor shows which clients are signed in. Press Enter to add those logins or sign in to a client. Adding a login starts a service that runs while you are logged in to the computer.
 
-After you add a login, review [what Vapor does by itself](docs/settings.md). Press Enter to keep the choices. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
+After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
 A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 
@@ -57,6 +60,12 @@ vapor doctor
 ```
 
 `vapor doctor` names the fix for each problem it finds. On Linux without a systemd user session, run `vapord --state ~/.config/vapor/pool.json` in a second terminal in place of `vapor daemon install`, and leave it running.
+
+To allow switches between logins of the same client while keeping a session from moving to another client, run `vapor settings other-clients off` before starting a session. [Summaries](docs/settings.md) have their own switch.
+
+### Report a problem
+
+In a [source build](#build-from-source), press `?` at an empty prompt, then Ctrl+B to open a GitHub issue draft. From a shell, `vapor bug` prints the link even if the service won’t start. The link includes the Vapor version, operating system, and architecture. On 0.8.5, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new). Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
 
 ## Start a session
 

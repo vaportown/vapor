@@ -380,6 +380,28 @@ fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
 }
 
 #[test]
+#[ignore = "waits for the terminal and browser stand-in (scripts/long-tests.sh)"]
+fn an_issue_draft_can_start_before_a_login_and_survives_a_missing_browser() {
+    let (_folder, daemon) = Daemon::start(false);
+    let home = &daemon.home;
+    let mut screen = daemon.vapor();
+    screen.until(|text| text.contains("Sign in to Claude Code"));
+    let draft = "opened https://github.com/vaportown/vapor/issues/new?body=";
+    screen.press("?");
+    screen.until(|text| text.contains("GitHub bug"));
+    screen.press("\x1b");
+    screen.until(|text| text.contains("Sign in to Claude Code"));
+    assert_eq!(home.calls(draft), 0);
+    fs::write(home.0.join("no-browser"), "").unwrap();
+    screen.press("?");
+    screen.until(|text| text.contains("GitHub bug"));
+    screen.press("\x02");
+    screen.until(|text| text.contains("vapor bug"));
+    assert_eq!(home.calls(draft), 1);
+    assert!(home.logins().is_empty());
+}
+
+#[test]
 #[ignore = "waits for the screen to accept Enter (scripts/long-tests.sh)"]
 fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     let (_folder, daemon) = Daemon::start(false);

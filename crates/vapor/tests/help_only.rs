@@ -159,6 +159,53 @@ fn commands() -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_bug_draft_uses_only_build_facts_and_cannot_submit() {
+    for ran in
+        run_all(["bug", "bug --json", "bug --send", "bug --json private"].map(String::from)).await
+    {
+        assert!(ran.touched_nothing(), "{}", ran.typed);
+        match ran.typed.as_str() {
+            "bug" => {
+                assert_eq!(ran.exit(), Some(0));
+                assert!(
+                    ran.said()
+                        .contains("https://github.com/vaportown/vapor/issues/new?")
+                );
+                assert!(
+                    ran.said()
+                        .contains("https://github.com/vaportown/vapor/security/policy")
+                );
+            }
+            "bug --json" => {
+                assert_eq!(ran.exit(), Some(0));
+                let draft: serde_json::Value = serde_json::from_str(&ran.said()).unwrap();
+                let body = format!(
+                    "<!-- Public issue. Leave out private text, paths, logs, and credentials. -->\n\
+                     Vapor {} on {} ({})\n\n## Steps to reproduce\n\n1. \n\n## Expected\n\n\n## Actual\n\n",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                );
+                assert_eq!(draft["body_md"], body);
+                let query = draft["issue_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("https://github.com/vaportown/vapor/issues/new?")
+                    .unwrap();
+                let fields: Vec<_> = form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+                assert_eq!(fields, [("body".to_owned(), body)]);
+            }
+            _ => {
+                assert_eq!(ran.exit(), Some(2));
+                assert!(ran.said().is_empty() && !ran.complained().contains("private"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn every_command_prints_its_help_and_does_nothing_else() {
     let typed = commands().into_iter().map(|command| command + " --help");
     let typed = typed.chain(
