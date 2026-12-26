@@ -65,7 +65,9 @@ To allow switches between logins of the same client while keeping a session from
 
 ### Report a problem
 
-In a [source build](#build-from-source), press `?` at an empty prompt, then Ctrl+B to open a GitHub issue draft. From a shell, `vapor bug` prints the link even if the service won’t start. The link includes the Vapor version, operating system, and architecture. On 0.8.5, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new). Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
+Press `?` at an empty prompt. If you see **GitHub bug** at the top, press Ctrl+B to open an issue draft. If the shortcut is missing, as on 0.8.5, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
+
+In builds with the shortcut, `vapor bug` prints the draft link even if the service won’t start. An agent can read the same draft with `vapor bug --json`. It includes the Vapor version, operating system, and architecture. Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
 
 ## Start a session
 

@@ -323,6 +323,11 @@ impl Poll {
         for id in changed.union(&retries) {
             crate::notifications_v2::browser_changed(state, id);
         }
+        // [queue.changed] A replacement or a new count can leave the
+        // notification text alone. Idle screens need the current action.
+        if !changed.is_empty() {
+            crate::home::touch(state);
+        }
         for id in changed {
             // Re-read under the publication lock so a late reply cannot
             // revive a removed row. The notification records the transition
