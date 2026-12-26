@@ -74,6 +74,7 @@ public final class NotificationCoordinator {
     private var seeded = false
     private var seenKeys: Set<SeenKey> = []
     private var delivered: [SeenKey: String] = [:]
+    private(set) var hasDeferredQuestions = false
 
     public init(deliverer: NotificationDelivering) {
         self.deliverer = deliverer
@@ -96,34 +97,37 @@ public final class NotificationCoordinator {
         isPopoverVisible: Bool,
         isRexFrontmost: Bool
     ) -> BadgeState {
-        let blockingCount = needs.filter(\.isBlocking).count
-        let reviewCount = needs.count - blockingCount
-        let failedCount = needs.filter(\.failed).count
-
-        guard hasSnapshot else {
-            return BadgeState(
-                blockingCount: blockingCount,
-                reviewCount: reviewCount,
-                failedCount: failedCount,
-                connection: connection
-            )
+        var blockingCount = 0
+        var failedCount = 0
+        for need in needs {
+            if need.isBlocking { blockingCount += 1 }
+            if need.failed { failedCount += 1 }
         }
+        let badge = BadgeState(
+            blockingCount: blockingCount,
+            reviewCount: needs.count - blockingCount,
+            failedCount: failedCount,
+            connection: connection
+        )
+        guard hasSnapshot, case .connected = connection else { return badge }
 
-        if case .connected = connection {
-            // Only seed, prune, and notify against live connected snapshots.
-        } else {
-            return BadgeState(
-                blockingCount: blockingCount,
-                reviewCount: reviewCount,
-                failedCount: failedCount,
-                connection: connection
-            )
+        // [queue.changed] Keep a new unanswered question eligible while the screen is
+        // in front. A replacement or withdrawal retires the previous version.
+        let quiet = isPopoverVisible || isRexFrontmost
+        var active: Set<SeenKey> = []
+        var fresh: Set<SeenKey> = []
+        hasDeferredQuestions = false
+        for need in needs {
+            let key = SeenKey(id: need.id, seen: need.seen)
+            if seeded && !seenKeys.contains(key) {
+                if quiet && need.kind == .question {
+                    hasDeferredQuestions = true
+                    continue
+                }
+                if !quiet { fresh.insert(key) }
+            }
+            active.insert(key)
         }
-
-        // [queue.changed] A new question can reuse the same session and notification ID.
-        // A visible replacement overwrites the banner. A suppressed one must retire it.
-        let active = Set(needs.map { SeenKey(id: $0.id, seen: $0.seen) })
-        var fresh = seeded && !isPopoverVisible && !isRexFrontmost ? active.subtracting(seenKeys) : []
         let replacing = Set(fresh.map(\.id))
         let stale = delivered.keys.filter { !active.contains($0) }
         let removed = stale.compactMap { key -> String? in
@@ -143,12 +147,7 @@ public final class NotificationCoordinator {
             deliverer.deliver(payload)
         }
 
-        return BadgeState(
-            blockingCount: blockingCount,
-            reviewCount: reviewCount,
-            failedCount: failedCount,
-            connection: connection
-        )
+        return badge
     }
 
     public static func makePayload(for need: Need) -> NotificationPayload {
@@ -220,9 +219,64 @@ public final class NoOpNotificationDeliverer: NotificationDelivering {
     public func removeDelivered(identifiers: [String]) {}
 }
 
+/// Retry an explicit failure once. Reuse the request identifier so a replacement
+/// can cancel a delayed attempt. All callbacks run on the main queue.
+final class BannerSubmissions {
+    enum Result { case accepted, denied, failed }
+    typealias Submit = (@escaping (Result) -> Void) -> Void
+
+    private var pending: [String: UUID] = [:]
+    private var ready: [String: Submit] = [:]
+    private let schedule: (@escaping () -> Void) -> Void
+    var mayRetry: () -> Bool = { true }
+    var hasDeferredRetries: Bool { !ready.isEmpty }
+
+    init(schedule: @escaping (@escaping () -> Void) -> Void) {
+        self.schedule = schedule
+    }
+
+    func cancel(_ identifiers: [String]) {
+        for id in identifiers {
+            pending.removeValue(forKey: id)
+            ready.removeValue(forKey: id)
+        }
+    }
+
+    // The timer can fire after the feed disconnects or the person opens Rex.
+    // A new snapshot retires obsolete requests before it releases retries.
+    func resume() {
+        guard !ready.isEmpty, mayRetry() else { return }
+        let batch = ready
+        ready.removeAll()
+        for submit in batch.values { submit { _ in } }
+    }
+
+    func send(_ id: String, submit: @escaping Submit) {
+        let version = UUID()
+        ready.removeValue(forKey: id)
+        pending[id] = version
+        submit { [weak self] result in
+            guard let self, self.pending[id] == version else { return }
+            guard case .failed = result else {
+                self.pending.removeValue(forKey: id)
+                return
+            }
+            self.schedule { [weak self] in
+                guard let self, self.pending[id] == version else { return }
+                self.pending.removeValue(forKey: id)
+                self.ready[id] = submit
+                self.resume()
+            }
+        }
+    }
+}
+
 /// Real `UNUserNotificationCenter` deliverer active when running inside `Vapor.app`.
 public final class MacUserNotificationDeliverer: NSObject, NotificationDelivering, UNUserNotificationCenterDelegate {
     private let center: UNUserNotificationCenter
+    let submissions = BannerSubmissions { retry in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
+    }
     private let onActivateTarget: (String?) -> Void
 
     public static var isAvailableInCurrentProcess: Bool {
@@ -260,11 +314,23 @@ public final class MacUserNotificationDeliverer: NSObject, NotificationDeliverin
             content: content,
             trigger: nil
         )
-        center.add(request, withCompletionHandler: nil)
+        submissions.send(request.identifier) { [center] finish in
+            center.add(request) { error in
+                let result: BannerSubmissions.Result
+                if let error {
+                    result = (error as? UNError)?.code == .notificationsNotAllowed ? .denied : .failed
+                } else {
+                    result = .accepted
+                }
+                DispatchQueue.main.async { finish(result) }
+            }
+        }
     }
 
     public func removeDelivered(identifiers: [String]) {
         guard !identifiers.isEmpty else { return }
+        submissions.cancel(identifiers)
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
     }
 

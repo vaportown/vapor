@@ -299,7 +299,7 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
         version = try container.decode(UInt64.self, forKey: .version)
         wake = try container.decodeIfPresent(WakeState.self, forKey: .wake)
         rex = try container.decodeIfPresent(RexState.self, forKey: .rex) ?? .unknown
-        needs = try container.decodeIfPresent([Need].self, forKey: .needs) ?? []
+        needs = try container.decode([Need].self, forKey: .needs)
         missions = try container.decodeIfPresent([MissionSummary].self, forKey: .missions) ?? []
     }
 }
@@ -384,7 +384,7 @@ public struct HomeFeedState: Equatable, Sendable {
             hasSnapshot = true
             return true
         case .change(let delta):
-            guard hasSnapshot, delta.version == version + 1 else {
+            guard hasSnapshot, version < UInt64.max, delta.version == version + 1 else {
                 return false
             }
             version = delta.version

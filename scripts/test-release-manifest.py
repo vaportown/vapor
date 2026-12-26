@@ -2,7 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""The release manifest lists every archive with its target, URL, SHA-256, and size; no network."""
+"""The release manifest lists every Vapor runtime archive with its target, URL, SHA-256, and size; no network."""
 import hashlib
 import json
 from pathlib import Path
@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-manifest-test-") as temporary:
     for target, body in archives.items():
         (dist / f"vapor-v0.8.0-{target}.tar.gz").write_bytes(body)
     (dist / "vapor-v0.7.9-aarch64-apple-darwin.tar.gz").write_bytes(b"another release")
+    (dist / "vapor-field-v0.8.0-aarch64-apple-darwin.tar.gz").write_bytes(b"standalone Field")
     (dist / "VaporAppCore.xcframework.zip").write_bytes(b"not a CLI archive")
     subprocess.run([sys.executable, "-I", str(script), "v0.8.0", "vaportown/vapor", str(dist),
                     "2026-12-09T00:00:00Z"], check=True, stdout=subprocess.DEVNULL)

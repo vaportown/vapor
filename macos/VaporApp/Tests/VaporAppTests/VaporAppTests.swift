@@ -243,6 +243,69 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(NotificationCoordinator.makePayload(for: login).subtitle, "Needs sign-in")
     }
 
+    // [queue.next] A question asked while another pane is in front can outlive that pane.
+    func testUnansweredQuestionsReturnOnceAfterLeavingRexOrVapor() {
+        for (popover, rex) in [(true, false), (false, true), (true, true)] {
+            let deliverer = RecordingDeliverer()
+            let coordinator = NotificationCoordinator(deliverer: deliverer)
+            func ask(_ id: String, _ seen: String) -> Need {
+                Need(id: id, kind: .question, from: "Build", text: "Choose \(seen)", seen: seen)
+            }
+            func show(_ needs: [Need], quiet: Bool = false, connected: Bool = true) {
+                let badge = coordinator.process(
+                    needs: needs, connection: connected ? .connected(rex: .connected) : .connecting,
+                    isPopoverVisible: quiet && popover, isRexFrontmost: quiet && rex
+                )
+                XCTAssertEqual(badge.blockingCount, needs.count)
+            }
+
+            let old = ask("old", "original")
+            show([old])
+            show([old, ask("q", "one"), ask("gone", "removed")], quiet: true)
+            let pending = [ask("q", "two"), old]
+            show(pending, quiet: true)
+            show([], connected: false)
+            XCTAssertTrue(deliverer.delivered.isEmpty)
+            show(pending)
+            show(pending)
+            show(pending, quiet: true)
+            show(pending)
+            XCTAssertEqual(deliverer.delivered.map(\.body), ["Choose two"])
+            show([])
+            XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+        }
+    }
+
+    // [queue.changed] The first delta after reconnect has no base on that connection.
+    func testReconnectCannotApplyADeltaToThePreviousConnection() throws {
+        let attempt = LockedBox(0)
+        let server = try MockLoopbackServer { _, fd in
+            let n = attempt.withLock { $0 += 1; return $0 }
+            let headers = "HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n"
+            let initial = #"{"all":{"version":1,"rex":"connected","needs":[]}}"#
+            let update = #"{"change":{"version":2,"needs":[{"id":"q","kind":"question","from":"Test","text":"Which file?","seen":"1"}]}}"#
+            switch n {
+            case 1: sendText(fd, headers + initial + "\n")
+            case 2: sendText(fd, headers + update + "\n")
+            default: sendText(fd, headers + initial + "\n" + update + "\n")
+            }
+        }
+        defer { server.stop() }
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test" })
+        let ready = XCTestExpectation(description: "A question after the next full snapshot")
+        let received = LockedBox<[Int]>([])
+        let watcher = HomeFeedWatcher(client: client) { state, connection in
+            guard case .connected = connection, state.needs.first?.id == "q" else { return }
+            let n = attempt.withLock { $0 }
+            received.withLock { $0.append(n) }
+            if n == 3 { ready.fulfill() }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+        wait(for: [ready], timeout: 8)
+        XCTAssertEqual(received.withLock { $0 }, [3])
+    }
+
     func testNotificationsDeduplicateSuppressAndClearResolved() {
         let deliverer = RecordingDeliverer()
         let coordinator = NotificationCoordinator(deliverer: deliverer)
@@ -374,6 +437,127 @@ final class VaporAppTests: XCTestCase {
         }
     }
 
+    // [queue.changed] Delayed submissions belong to the version that failed.
+    func testFailedBannersRetryOnceUnlessReplacedWithdrawnOrDenied() {
+        var later: [() -> Void] = []
+        let submissions = BannerSubmissions { later.append($0) }
+        var attempts: [String] = []
+        func send(_ id: String, _ result: BannerSubmissions.Result) {
+            submissions.send(id) { completion in
+                attempts.append(id)
+                completion(result)
+            }
+        }
+        send("retry", .failed)
+        send("gone", .failed)
+        send("changed", .failed)
+        send("denied", .denied)
+        send("ok", .accepted)
+        submissions.cancel(["gone"])
+        send("changed", .accepted)
+        XCTAssertEqual(later.count, 3)
+        let first = later
+        later.removeAll()
+        first.forEach { $0() }
+        XCTAssertTrue(later.isEmpty)
+        XCTAssertEqual(attempts, ["retry", "gone", "changed", "denied", "ok", "changed", "retry"])
+    }
+
+    // [queue.changed] Enumerate every order consistent with two asynchronous failures,
+    // the two deadlines, a replacement, a withdrawal, a disconnect, and a visibility change.
+    // A deadline can pass even if a stale callback correctly scheduled nothing.
+    func testEveryBannerRetryInterleaving() {
+        enum Event: CaseIterable {
+            case failA, dueA, replace, failB, dueB, withdraw, hide, show, disconnect, reconnect
+
+            var after: Event? {
+                switch self {
+                case .dueA: return .failA
+                case .failB, .withdraw: return .replace
+                case .dueB: return .failB
+                case .show: return .hide
+                case .reconnect: return .disconnect
+                default: return nil
+                }
+            }
+        }
+
+        var schedule: [Event] = []
+        var count = 0
+        func replay() -> Bool {
+            var quiet = false, online = true
+            var current: Int? = 0
+            var due = [false, false], used = [false, false]
+            var timers: [Int: () -> Void] = [:]
+            var responses: [Int: (BannerSubmissions.Result) -> Void] = [:]
+            var attempts: [Int] = []
+            var responding = 0
+            let submissions = BannerSubmissions { timers[responding] = $0 }
+            submissions.mayRetry = { online && !quiet }
+            func send(_ revision: Int) {
+                var first = true
+                submissions.send("question") { completion in
+                    if first {
+                        first = false
+                        responses[revision] = completion
+                    } else {
+                        attempts.append(revision)
+                        completion(.failed)
+                    }
+                }
+            }
+            send(0)
+            for event in schedule {
+                switch event {
+                case .failA, .failB:
+                    responding = event == .failA ? 0 : 1
+                    responses.removeValue(forKey: responding)?(.failed)
+                case .dueA, .dueB:
+                    let index = event == .dueA ? 0 : 1
+                    due[index] = true
+                    timers.removeValue(forKey: index)?()
+                case .replace:
+                    current = 1
+                    send(1)
+                case .withdraw:
+                    current = nil
+                    submissions.cancel(["question"])
+                case .hide: quiet = true
+                case .show: quiet = false; submissions.resume()
+                case .disconnect: online = false
+                case .reconnect: online = true; submissions.resume()
+                }
+
+                // The reference rule has no timers, UUIDs, or pending submissions.
+                if let i = current, online && !quiet && due[i] && !used[i] {
+                    guard attempts == [i] else { return false }
+                    used[i] = true
+                } else if !attempts.isEmpty {
+                    return false
+                }
+                attempts.removeAll()
+            }
+            submissions.resume()
+            return attempts.isEmpty && timers.isEmpty
+        }
+
+        func explore() -> Bool {
+            if schedule.count == Event.allCases.count {
+                count += 1
+                return replay()
+            }
+            for event in Event.allCases where !schedule.contains(event) {
+                if let prior = event.after, !schedule.contains(prior) { continue }
+                schedule.append(event)
+                if !explore() { return false }
+                schedule.removeLast()
+            }
+            return true
+        }
+        guard explore() else { return XCTFail("Wrong retry in \(schedule)") }
+        XCTAssertEqual(count, 56_700)
+    }
+
     // MARK: Daemon HTTP/1.0 Client & Feed Watcher
 
     func testDaemonClientOpenInRexHandlesGoneFallbackAndAuthRetry() throws {
@@ -416,7 +600,68 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(rexOpened.withLock { $0 }, 1)
     }
 
-    func testFeedWatcherSkipsBadLinesHandlesReconnectAndStopsCleanly() throws {
+    // [queue.first] The socket can split a question or its UTF-8 characters at any byte.
+    func testEverySplitOfAQuestionAndItsWithdrawal() {
+        let snapshot = #"{"all":{"version":1,"needs":[]}}"#
+        let open = #"{"change":{"version":2,"needs":[{"id":"n","kind":"question","from":"Task","text":"Café? 🌿","seen":"1"}]}}"#
+        let close = #"{"change":{"version":3,"needs":[]}}"#
+        let bytes = Data((snapshot + "\n\n" + open + "\n" + close + "\n").utf8)
+        let decoder = JSONDecoder()
+        for split in 0...bytes.count {
+            var stream = HomeFeedStream(limit: open.utf8.count)
+            var state = HomeFeedState()
+            var published: [String] = []
+            for chunk in [bytes[..<split], bytes[split...]] {
+                XCTAssertTrue(stream.receive(chunk, state: &state, decoder: decoder) {
+                    published.append($0.needs.first?.text ?? "")
+                })
+            }
+            XCTAssertEqual(published, ["", "Café? 🌿", ""], "at byte \(split)")
+        }
+    }
+
+    // [queue.changed] An invalid update must not clear a question or wait for a later update.
+    func testOnlyACompleteSnapshotOrChangeAllowsAnIndefiniteWait() {
+        var stream = HomeFeedStream()
+        var state = HomeFeedState()
+        let decoder = JSONDecoder()
+        func receive(_ text: String) {
+            XCTAssertTrue(stream.receive(Data(text.utf8), state: &state, decoder: decoder) { _ in })
+        }
+        XCTAssertTrue(stream.awaitingFrame)
+        receive("\n")
+        XCTAssertTrue(stream.awaitingFrame)
+        receive("{\"all\":{\"version\":1,\"needs\":[]}}\n")
+        XCTAssertFalse(stream.awaitingFrame)
+        receive("{\"change\":{\"version\":")
+        XCTAssertTrue(stream.awaitingFrame)
+        receive("2,\"needs\":[]}}\n")
+        XCTAssertFalse(stream.awaitingFrame)
+    }
+
+    func testBrokenFeedKeepsLastGoodQueueAndRequiresFreshSnapshot() {
+        let snapshot = #"{"all":{"version":1,"needs":[{"id":"n","kind":"question","text":"Wait?","seen":"1","from":"Test"}]}}"#
+        let decoder = JSONDecoder()
+        for broken in [
+            "{bad", #"{"change":{"version":3,"needs":[]}}"#, #"{"all":{"version":2}}"#,
+            #"{"change":{"version":2,"needs":[{}]}}"#, String(repeating: "a", count: 201)
+        ] {
+            var state = HomeFeedState()
+            var stream = HomeFeedStream(limit: 200)
+            XCTAssertFalse(stream.receive(Data((snapshot + "\n" + broken + "\n").utf8),
+                                          state: &state, decoder: decoder) { _ in })
+            XCTAssertEqual(state.needs.first?.id, "n")
+            XCTAssertEqual(state.version, 1)
+        }
+        var state = HomeFeedState()
+        var stream = HomeFeedStream(limit: 8)
+        XCTAssertTrue(stream.receive(Data("12345678".utf8), state: &state, decoder: decoder) { _ in })
+        XCTAssertFalse(stream.receive(Data("9".utf8), state: &state, decoder: decoder) { _ in })
+        XCTAssertTrue(state.apply(.all(HomeSnapshot(version: .max))))
+        XCTAssertFalse(state.apply(.change(HomeChange(version: 0))))
+    }
+
+    func testFeedWatcherReopensAfterBadLineAndStopsCleanly() throws {
         let attempt = LockedBox<Int>(0)
         let server = try MockLoopbackServer { request, fd in
             guard request.hasPrefix("GET /v1/home/feed?format=\(homeWireFormat) HTTP/1.0\r\n") else { return }
@@ -458,6 +703,30 @@ final class VaporAppTests: XCTestCase {
         watcher.start()
         wait(for: [expectation], timeout: 4.0)
         watcher.stop()
+    }
+
+    // [queue.first] Unrelated session updates advance the feed without redrawing the badge.
+    func testQuestionAfterBurstOnlyPublishesChangesTheMenuBarReads() throws {
+        let updates = (2...501).map { "{\"change\":{\"version\":\($0),\"live\":[]}}\n" }.joined()
+        let server = try MockLoopbackServer { _, fd in
+            sendText(fd, "HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n" +
+                "{\"all\":{\"version\":1,\"rex\":\"connected\",\"needs\":[]}}\n" + updates +
+                "{\"change\":{\"version\":502,\"needs\":[{\"id\":\"q\",\"kind\":\"question\",\"from\":\"Work\",\"text\":\"Choose?\",\"seen\":\"2\"}]}}\n"
+            )
+        }
+        defer { server.stop() }
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test" })
+        let ready = XCTestExpectation(description: "A question after 500 unrelated changes")
+        let received = LockedBox(0)
+        let watcher = HomeFeedWatcher(client: client) { state, connection in
+            guard case .connected = connection else { return }
+            received.withLock { $0 += 1 }
+            if state.version == 502, state.needs.first?.id == "q" { ready.fulfill() }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+        wait(for: [ready], timeout: 5)
+        XCTAssertEqual(received.withLock { $0 }, 2)
     }
 
     func testFeedWatcherReportsFormatMismatchOn426() throws {

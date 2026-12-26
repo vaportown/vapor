@@ -508,3 +508,58 @@ async fn layout_inspection_works_offline_without_writing_a_preference() {
         }
     }
 }
+
+#[test]
+fn view_samples_and_previews_share_the_document_format_without_a_daemon() {
+    use std::io::Write;
+    let programs = programs();
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], data: &[u8]| {
+        let mut child = std::process::Command::new(programs.path().join("vapor"))
+            .arg("view")
+            .args(args)
+            .env_clear()
+            .env("PATH", programs.path())
+            .env("HOME", home.path())
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let inspect = run(&["inspect"], &[]);
+    let contract: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    for (i, kind) in ["compare", "choices"].iter().enumerate() {
+        let sample = run(&["sample", kind], &[]);
+        assert!(sample.status.success(), "{sample:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&sample.stdout).unwrap(),
+            contract["examples"][i]
+        );
+        let preview = run(
+            &[
+                "preview", "--size", "27x12", "--size", "92x30", "--size", "144x40", "--json",
+            ],
+            &sample.stdout,
+        );
+        assert!(preview.status.success(), "{preview:?}");
+        let conversation = run(
+            &["preview", "--conversation", "--json", "--size", "40x24"],
+            &sample.stdout,
+        );
+        let screen: serde_json::Value = serde_json::from_slice(&conversation.stdout).unwrap();
+        assert_eq!(screen[0]["panel_width"], 37);
+        assert!(screen[0]["inline_items"].as_u64().unwrap() > 0);
+        let pages: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(pages[0]["inline_items"], 0);
+        assert_eq!(pages[1]["panel_width"], 40);
+        assert!(pages[2]["inline_items"].as_u64().unwrap() > 0);
+    }
+    for args in [&["preview", "--size", "0x1"][..], &["accept"], &["publish"]] {
+        assert!(!run(args, &[]).status.success());
+    }
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+}

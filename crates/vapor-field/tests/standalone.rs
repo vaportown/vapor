@@ -14,6 +14,20 @@ fn board(output: Output) -> Board {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn release_version_needs_no_project_or_database() {
+    let version = Command::new(env!("CARGO_BIN_EXE_vapor-field"))
+        .env_clear()
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        version.stdout,
+        concat!("vapor-field ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+}
+
 // [field.project]
 #[test]
 fn open_the_same_database_before_and_after_starting_vapor() {

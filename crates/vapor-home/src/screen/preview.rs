@@ -446,7 +446,7 @@ impl Screen {
         }
     }
 
-    fn reset_layout_targets(&mut self) {
+    pub(super) fn reset_layout_targets(&mut self) {
         self.targets = Targets::default();
         self.shown_at = None;
         self.before = None;
