@@ -15,6 +15,7 @@ const _: () = assert!(vapor_os::secrets::TEST_BUILD);
 pub mod approvals;
 pub mod approve_hook;
 pub mod autopilot;
+mod bug;
 pub mod client;
 pub mod completions;
 pub mod daemon;

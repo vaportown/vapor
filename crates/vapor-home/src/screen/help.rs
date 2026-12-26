@@ -115,7 +115,13 @@ impl Form {
 
 fn page(width: u16, rows: u16, tall: bool, hears: bool) -> Stack {
     let sign = Piece::new(Tone::Title, "?");
-    let head = Head::about(sign, vec![Token::new(Tone::Name, "Keys")]).rows(width, tall, true);
+    let bug = Token::new(Tone::Dim, "Ctrl+B GitHub bug draft")
+        .or(1, "^B GitHub bug")
+        .or(2, "")
+        .tap("bug");
+    let head = Head::about(sign, vec![Token::new(Tone::Name, "Keys")])
+        .right(vec![bug])
+        .rows(width, tall, true);
     let room = usize::from(rows).saturating_sub(head.len());
     let form = Form::of(width.into(), room);
     let mut lines = form.rows(EVERYWHERE);
@@ -193,6 +199,22 @@ impl Screen {
         let Some(scroll) = &mut self.help else {
             return false;
         };
+        let bug = match input {
+            Input::Key(key) => {
+                *key == (Key {
+                    ctrl: true,
+                    ..Key::plain(Code::Char('b'))
+                })
+            }
+            Input::Tap { col, row } => crate::targets::hit(&self.frame, *col, *row)
+                .is_some_and(|hit| hit.tap.0 == "bug" && self.targets.settled(hit.row, arrived)),
+            _ => false,
+        };
+        if bug {
+            self.close_help(input, arrived);
+            self.effects.push(super::Effect::Bug);
+            return true;
+        }
         let by = match input {
             Input::Point { .. } | Input::Focus(_) => 0,
             Input::Wheel { by, .. } => *by,

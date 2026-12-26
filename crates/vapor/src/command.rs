@@ -66,6 +66,9 @@ enum Command {
     ApproveHook(Vec<String>),
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
+    Bug {
+        json: bool,
+    },
     Settings(Vec<String>),
     Mission(Vec<String>),
     Search {
@@ -236,6 +239,12 @@ where
             Ok(Command::Ask(args))
         }
         "report" => Err(vapor_notify::REPORT_GONE.into()),
+        "bug" => match (iter.next().as_deref(), iter.next()) {
+            (None, None) => Ok(Command::Bug { json: false }),
+            (Some("--json"), None) => Ok(Command::Bug { json: true }),
+            (Some("--help"), None) => Ok(Command::Help),
+            _ => Err("usage: vapor bug [--json]".into()),
+        },
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
@@ -1076,7 +1085,7 @@ pub async fn run_from_env() -> ExitCode {
     // display bundled information, before opening any personal state.
     if env::var_os(opencode::CHILD).is_some() {
         let result = match parse_args(args) {
-            Ok(cmd @ (Command::Guide | Command::Help | Command::Version
+            Ok(cmd @ (Command::Guide | Command::Bug { .. } | Command::Help | Command::Version
                 | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
         };
@@ -1087,12 +1096,17 @@ pub async fn run_from_env() -> ExitCode {
         || matches!(
             parsed,
             Ok(Command::Help
+                | Command::Bug { .. }
                 | Command::AskClient { .. }
                 | Command::OpenCode(opencode::Action::Version))
         );
     let parsed = match parsed {
         // Nothing is opened, asked, or written down for it.
         Ok(cmd) if only_a_text && handed.is_none() => return exit_code(run_command(cmd).await),
+        Err(error) if args.first().is_some_and(|arg| arg == "bug") => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
         parsed => parsed,
     };
     let telemetry = crate::telemetry::begin(&args);
@@ -1387,6 +1401,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::ApproveHook(args) => crate::approve_hook::run(&args).await,
         Command::Guide => {
             print!("{}", crate::embedded_text::guide()?);
+            Ok(0)
+        }
+        Command::Bug { json } => {
+            crate::bug::print(json);
             Ok(0)
         }
         Command::Settings(args) => settings::run(&args).await,

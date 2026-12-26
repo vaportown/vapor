@@ -280,7 +280,12 @@ impl Computer for ThisComputer {
     }
 
     fn show_page(&self, program: Program) -> Result<(), String> {
+        let issue;
         let page = match program {
+            Program::BugReport => {
+                issue = crate::bug::draft();
+                issue.issue_url.as_str()
+            }
             Program::Rex => REX_PAGE,
             Program::Client(client) => CLIENTS
                 .iter()
@@ -600,6 +605,9 @@ mod tests {
         alone(|home| async move {
             let computer = computer(&home);
             let codex = Program::Client(Client::Codex);
+            let issue = crate::bug::draft().issue_url;
+            assert_eq!(apart(|| computer.show_page(Program::BugReport)), Ok(()));
+            assert_eq!(home.calls(&format!("opened {issue}")), 1);
             assert_eq!(apart(|| computer.show_page(Program::Rex)), Ok(()));
             assert_eq!(apart(|| computer.show_page(codex)), Ok(()));
             assert_eq!(home.calls(&format!("opened {REX_PAGE}")), 1);

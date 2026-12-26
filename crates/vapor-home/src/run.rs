@@ -142,6 +142,8 @@ pub enum Event {
     Daemon(u64, FromDaemon),
     /// A background reader finished, so the screen can show its answer.
     Learned,
+    /// The system couldn't open GitHub. Offer the terminal command instead.
+    BugFailed,
 }
 
 /// One reader, started on the first Tab in a path. A slow mount must never
@@ -498,7 +500,7 @@ fn drive_loop<'a>(
     let mut feed = Feed::new(into.clone(), options.feed.clone().unwrap_or_default());
     feed.open(link);
     let (replies, answered) = channel();
-    forward(answered, into, None);
+    forward(answered, into.clone(), None);
     let keeper = options.saved.clone().map(|path| {
         let (into, saves) = channel();
         let replies = replies.clone();
@@ -563,6 +565,7 @@ fn drive_loop<'a>(
                     screen.daemon(from, ms);
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
+                Event::BugFailed => screen.bug_failed(),
                 Event::Learned => {
                     if edits.learned(&mut screen, ms) {
                         keep_due = keep_due.or(Some(ms + KEEP));
@@ -650,6 +653,16 @@ fn drive_loop<'a>(
                         }
                     }
                     Effect::Reopen => feed.open(link),
+                    Effect::Bug => {
+                        let computer = options.setup.clone();
+                        let into = into.clone();
+                        std::thread::spawn(move || {
+                            let page = crate::first_run::Program::BugReport;
+                            if !computer.is_some_and(|host| host.show_page(page).is_ok()) {
+                                let _ = into.send(Event::BugFailed);
+                            }
+                        });
+                    }
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
                         tell_time(&mut screen);
