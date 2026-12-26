@@ -433,11 +433,6 @@ impl Sessions {
 // ---- What the person does ----
 
 impl Sessions {
-    fn items(&self, home: &Home, cx: &Cx) -> Vec<Item> {
-        let rows = self.places(home, cx).into_iter();
-        rows.filter_map(|(item, _)| item).collect()
-    }
-
     fn go(&mut self, to: usize, items: &[Item]) {
         self.index = to.min(items.len().saturating_sub(1));
         self.at = items.get(self.index).cloned().unwrap_or_default();

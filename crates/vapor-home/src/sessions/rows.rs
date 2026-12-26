@@ -52,6 +52,15 @@ const fn extras(room: usize, titles: usize, rest: usize, names: usize, after: us
     }
 }
 
+/// Moving the highlight needs only the stops. Scrolling needs their
+/// vertical positions, and drawing also needs the words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Stops,
+    Positions,
+    Paint,
+}
+
 /// What every row of one frame needs.
 struct Draw<'a> {
     home: &'a Home,
@@ -61,8 +70,7 @@ struct Draw<'a> {
     inline: HashMap<&'a str, Vec<Line>>,
     /// What goes on in each session. [`Home::live`] looks through all of them each time.
     live: HashMap<&'a str, &'a [Live]>,
-    /// Somebody reads the rows. Without this, only their number and their places count.
-    words: bool,
+    layout: Layout,
     /// Groups already labeled with their project's badge.
     projects: HashSet<&'a str>,
 }
@@ -72,13 +80,20 @@ impl Sessions {
     pub(super) fn rows(&self, home: &Home, cx: &Cx) -> Vec<Row> {
         #[cfg(test)]
         super::tests::LISTS.with(|lists| lists.update(|n| n + 1));
-        self.mark(self.list(home, cx, true), cx)
+        self.mark(self.list(home, cx, Layout::Paint), cx)
     }
 
     /// The same rows without the words of the sessions. Nobody reads those while the highlight
     /// moves, and among hundreds of sessions they take most of the time.
     pub(super) fn places(&self, home: &Home, cx: &Cx) -> Vec<Row> {
-        self.mark(self.list(home, cx, false), cx)
+        self.mark(self.list(home, cx, Layout::Positions), cx)
+    }
+
+    pub(super) fn items(&self, home: &Home, cx: &Cx) -> Vec<Item> {
+        self.list(home, cx, Layout::Stops)
+            .into_iter()
+            .filter_map(|(item, _)| item)
+            .collect()
     }
 
     fn mark(&self, mut rows: Vec<Row>, cx: &Cx) -> Vec<Row> {
@@ -97,7 +112,7 @@ impl Sessions {
         rows
     }
 
-    fn list(&self, home: &Home, cx: &Cx, words: bool) -> Vec<Row> {
+    fn list(&self, home: &Home, cx: &Cx, layout: Layout) -> Vec<Row> {
         let sections = self.sections(home);
         // Rows that lead to the sessions outside Rex and to the closed ones. They stand at the
         // end, and no search or filter needs them.
@@ -138,7 +153,7 @@ impl Sessions {
                 tiles::activity::inline(session, recent, width, room.saturating_sub(reserve));
             inline.insert(id.as_str(), lines);
         }
-        let live = home.live.iter().filter(|_| words);
+        let live = home.live.iter().filter(|_| layout == Layout::Paint);
         let mut draw = Draw {
             projects: HashSet::new(),
             home,
@@ -146,7 +161,7 @@ impl Sessions {
             chapters,
             inline,
             live: live.map(|now| (&*now.id, &*now.live)).collect(),
-            words,
+            layout,
         };
         let told: usize = shown.iter().map(|s| self.told_rows(&draw, s)).sum();
         let names = if named { groups.len() } else { 0 };
@@ -180,7 +195,7 @@ impl Sessions {
             Vec::new()
         };
         rows.reserve(2 * shown.len());
-        if extras.names {
+        if extras.names && layout != Layout::Stops {
             draw.projects = groups
                 .iter()
                 .filter(|g| project_tone(g).is_some())
@@ -317,14 +332,13 @@ impl Sessions {
         spare: &mut usize,
     ) -> Vec<(Line, Option<Line>)> {
         let cx = draw.cx;
-        // Moving through a full list needs no text. With space to wrap,
-        // navigation and painting must agree on which titles overflow.
-        if !draw.words
-            && (*spare == 0
-                || cx.width >= 30 && sessions.iter().all(|s| s.title.width() <= 18 && !s.ultra))
-        {
+        // Continuations are never stops. Only scrolling and painting
+        // need to agree on which titles use an extra row.
+        if draw.layout == Layout::Stops || (draw.layout == Layout::Positions && *spare == 0) {
             return Vec::new();
         }
+        #[cfg(test)]
+        super::tests::TITLES.with(|n| n.update(|count| count + sessions.len()));
         let words = sessions
             .iter()
             .map(|s| self.title(draw, s, *spare > 0))
@@ -447,7 +461,7 @@ impl Sessions {
         rows: &mut Vec<Row>,
     ) {
         let id = &*session.id;
-        let tap = draw.words.then(|| Tap(["open ", id].concat()));
+        let tap = (draw.layout == Layout::Paint).then(|| Tap(["open ", id].concat()));
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));
         if let Some(mut more) = continuation {
@@ -467,8 +481,8 @@ impl Sessions {
                 }
             }
             self.chapter_rows(draw, session, rows);
-        } else if second {
-            let line = if draw.words {
+        } else if second && draw.layout != Layout::Stops {
+            let line = if draw.layout == Layout::Paint {
                 self.second(draw, session)
             } else {
                 Line::default()
