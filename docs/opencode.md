@@ -6,7 +6,7 @@ From your project folder, check the OpenCode installation and saved OpenRouter s
 vapor opencode status --json
 ```
 
-Run `vapor opencode` in your own terminal. If that isn't a Rex pane, a new tab in Rex opens for it. Type `l` for local Ollama or `o` for paid OpenRouter. Press Enter at the source prompt to cancel. OpenCode runs outside the subscription pool. By default it starts in auto mode (`--auto`) and honors Vapor's `approve-permissions`, `continue-turns`, and weekly allowance settings; pass `--no-auto-approve`, `--approvals review|off`, or `--no-auto-continue` to restrict a session.
+Run `vapor opencode` in your own terminal. If that isn't a Rex pane, a new tab in Rex opens for it. Type `l` for local Ollama or `o` for paid OpenRouter. Press Enter at the source prompt to cancel. OpenCode runs outside the subscription pool. Vapor applies your `approve-permissions`, `continue-turns`, and weekly allowance settings. Pass `--no-auto-approve`, `--approvals review|off`, or `--no-auto-continue` to restrict a session.
 
 After setup, run `vapor` and press Tab at the prompt to see the OpenCode row. Choose the model marked `local` for Ollama, a suggested OpenRouter model marked `$`, or **Search OpenRouter**.
 
@@ -21,6 +21,15 @@ To return to an OpenCode conversation, open the row under the sessions on the Va
 Run `vapor opencode --local` to use Ollama without an OpenRouter login. If you have one model installed, Vapor selects it. With several models, enter a number or type part of a name to filter the list. Press Enter on an empty line to cancel.
 
 To skip the list, replace `ID` in `vapor opencode --local ID` with an installed model ID. Check the model and folder before confirming.
+
+On a Mac with at least 32 GB of memory, try [Muse Glimmer 1.5](https://ollama.com/library/muse-glimmer-1.5). This build requires Ollama 0.40.25 or later. Start Ollama and run these commands. The download is about 19 GB on Apple silicon.
+
+```sh
+ollama pull muse-glimmer-1.5:30b
+vapor opencode --local muse-glimmer-1.5:30b
+```
+
+Vapor lists the recognized `30b` and `latest` builds first. OpenCode asks you to review edits, commands, and web access unless you pass `--auto`. A different build under either tag gets read-only tools.
 
 An agent can run `vapor opencode setup local` to request a separate terminal. Choose the model and approve the start there. A terminal opening confirms only the handoff.
 
@@ -42,9 +51,9 @@ vapor opencode models --all
 
 In Search OpenRouter or at the command line, type `effort:high` to find eligible models that list high effort. Search for `persistent` to find models that advertise it separately. The labels describe [OpenRouter capabilities](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens). Searching leaves [OpenCode variants](https://opencode.ai/docs/models/#variants) and requests unchanged. Even with `--all`, Vapor omits models when it can’t bound the cost of a request.
 
-Without arguments, `vapor opencode models` lists suggested daily drivers (DeepSeek V4.1 Flash, GLM 5.3 Flash, Mistral 5 Flash, and Qwen4 35B A3B) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
+Without arguments, `vapor opencode models` lists suggested daily drivers (DeepSeek V4.1 Flash, GLM 5.3 Flash, Mistral 5 Flash, Qwen4 35B A3B, and Muse Glimmer 1.5) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
 
-Use `vapor opencode --model ID` (add `--no-zdr` for models without a ZDR host) with an ID from the list. Curated models start in `--auto` mode by default. Other OpenRouter models ask for approval in OpenCode unless you pass `--auto`. Review the model, price, ZDR policy, and folder before confirming. A hold reserves room for one request, and the final charge can exceed the hold.
+Use `vapor opencode --model ID` (add `--no-zdr` for models without a ZDR host) with an ID from the list. Muse Glimmer 1.5 and models outside the suggested list ask for approval in OpenCode unless you pass `--auto`. Other suggested models default to `--auto`. Review the model, price, ZDR policy, and folder before confirming. A hold reserves room for one request, and the final charge can exceed the hold.
 
 ## Disconnect OpenRouter or revoke a key
 
