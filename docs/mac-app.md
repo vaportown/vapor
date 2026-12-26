@@ -38,11 +38,13 @@ Set `VAPOR_SIGN_IDENTITY` to sign with a Developer ID certificate instead of an 
 
 ## Use the window and menu bar
 
-Click the menu bar icon to open the small view. Choose **Open window** or press Command+Return to move it into the full window. **Menu bar** moves it back. Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
+Click the menu bar icon to open the small view. Press Command+Return to move the screen to a window and back. With a mouse, click **More options** (⋯) and choose **Open window** or **Menu bar**.
+
+Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
 
 Click **Layout** or press Ctrl+O to [preview session rows](session-layout.md). Try a check count in both views before applying it. You can move the screen during the review. Finish composing text before opening the review.
 
-Choose **Open Vapor in Rex** to bring the Rex workspace forward. Right-click the menu bar icon for **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
+Open **More options** and choose **Open Vapor in Rex** or press Command+O to bring the Rex workspace forward. Right-click the menu bar icon for the same menu, including **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
 
 ## Notifications
 

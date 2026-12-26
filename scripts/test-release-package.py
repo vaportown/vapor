@@ -42,6 +42,32 @@ assert commands == ['run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REP
 assert "make_latest" not in release
 
 
+def check_field_downloads():
+    step = release.split("      - name: Compute SHA256SUMS\n", 1)[1].split("\n      - name:", 1)[0]
+    generate = textwrap.dedent(step.split("        run: |\n", 1)[1])
+    with tempfile.TemporaryDirectory(prefix="field-pair-") as tmp:
+        root = Path(tmp)
+        runtime = root / (PREFIX + ".tar.gz")
+        field = root / f"vapor-field-{TAG}-{TARGET}.tar.gz"
+        runtime.write_bytes(b"runtime")
+        # Use a local checksum utility on both BSD and GNU systems.
+        shell = 'sha256sum() { shasum -a 256 "$@"; }\n' if not shutil.which("sha256sum") else ""
+        def compute():
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", shell + generate],
+                                  env={"GITHUB_REF_NAME": TAG, "PATH": os.environ["PATH"]}, cwd=root).returncode
+        assert compute() != 0 and not (root / "SHA256SUMS").exists()
+        field.write_bytes(b"")
+        assert compute() != 0 and not (root / "SHA256SUMS").exists()
+        field.write_bytes(b"standalone")
+        assert compute() == 0
+        assert set((root / "SHA256SUMS").read_text().splitlines()) == {
+            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}" for f in (runtime, field)
+        }
+
+
+check_field_downloads()
+
+
 def named_step(name):
     return WORKFLOW.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
 

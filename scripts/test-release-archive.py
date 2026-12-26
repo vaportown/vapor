@@ -71,6 +71,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
             sys.executable, "scripts/check-apple-sqlite-abi.py",
             extracted / "vapor", extracted / "vapor-plugin-host",
             extracted / trail,
+            *(["--field", Path("target") / target / "release/vapor-field"] if args.package_only else []),
         ], check=True, timeout=45)
         # The job that built `vapor` still has the helpers that it put inside.
         if args.package_only:
