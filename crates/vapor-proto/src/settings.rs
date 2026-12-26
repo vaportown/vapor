@@ -44,13 +44,14 @@ pub enum Setting {
     /// Belongs to [`Self::SwitchLogins`], and does nothing without it.
     OtherClients,
     RenewSignIns,
+    FocusNeeds,
     /// Only in a Set request. An older screen sends SummarizeSessions
     /// even when it confirms the whole list. Both answer the same switch.
     SummarizeWithClaudeCodexAntigravity,
 }
 
 impl Setting {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
@@ -58,6 +59,7 @@ impl Setting {
         Self::SummarizeSessions,
         Self::OtherClients,
         Self::RenewSignIns,
+        Self::FocusNeeds,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
@@ -93,6 +95,7 @@ impl Setting {
             Self::SummarizeSessions => "summarize-sessions",
             Self::OtherClients => "other-clients",
             Self::RenewSignIns => "renew-sign-ins",
+            Self::FocusNeeds => "focus-needs",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
     }
@@ -112,6 +115,7 @@ impl Setting {
             }
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
+            Self::FocusNeeds => "Focus Needs you when idle",
         }
     }
 
@@ -132,6 +136,7 @@ impl Setting {
             Self::OtherClients => {
                 "When one client's logins are used up. The next one gets recent turns and output."
             }
+            Self::FocusNeeds => "Rex on macOS waits six seconds.",
             Self::RenewSignIns => {
                 "For Claude, with Vapor Browser. Signs in again before a sign-in ends."
             }
@@ -296,6 +301,8 @@ pub struct Saved {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renew_sign_ins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_needs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_quality: Option<Word<Quality>>,
     /// When the person kept or changed the list of the first run, in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,6 +333,7 @@ impl Saved {
             continue_turns: Some(false),
             switch_logins: Some(false),
             renew_sign_ins: Some(false),
+            focus_needs: Some(false),
             ..Self::default()
         }
     }
@@ -345,6 +353,7 @@ impl Saved {
             Setting::ContinueTurns => self.continue_turns,
             Setting::SwitchLogins => self.switch_logins,
             Setting::RenewSignIns => self.renew_sign_ins,
+            Setting::FocusNeeds => self.focus_needs,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -362,6 +371,7 @@ impl Saved {
             Setting::ContinueTurns => &mut self.continue_turns,
             Setting::SwitchLogins => &mut self.switch_logins,
             Setting::RenewSignIns => &mut self.renew_sign_ins,
+            Setting::FocusNeeds => &mut self.focus_needs,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity

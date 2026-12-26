@@ -14,6 +14,52 @@ use crate::state::DaemonState;
 use std::path::{Path, PathBuf};
 use vapor_proto::home::{HomeReply, Refusal};
 
+/// [queue.first] A missing screen, an unknown foreground app, or an unanswered
+/// check leaves the item for the person. Never open a pane or retry this jump.
+pub(crate) async fn show_need(
+    state: &DaemonState,
+    block: &str,
+    id: &str,
+    seen: &str,
+) -> Option<HomeReply> {
+    use crate::home::needs::idle_source;
+    use std::time::Duration;
+    use vapor_proto::home::IDLE_MS;
+    use vapor_proto::settings::Setting;
+
+    let link = state.rex_link();
+    let _turn = link.screen_turn.try_lock().ok()?;
+    if link.now().screen.as_deref() != Some(block)
+        || !crate::settings::is_on(state, Setting::FocusNeeds)
+    {
+        return None;
+    }
+    let from = idle_source(state, id, seen, crate::notifications_v2::now())?;
+    let layout = layout(state)?;
+    let target = layout.pane(block)?;
+    let source = layout.pane(&from)?;
+    if source.group == target.group {
+        return None;
+    }
+    let group = source.group.clone();
+    let check = crate::blocking::run(move || {
+        vapor_os::host::idle_rex(&group, Duration::from_millis(IDLE_MS))
+    });
+    let pid = check.await.ok()??;
+    if idle_source(state, id, seen, crate::notifications_v2::now())? != from
+        || link.now().screen.as_deref() != Some(block)
+    {
+        return None;
+    }
+    let ask = serde_json::json!({"group":source.group,"from":from,"block":block,"screen":target.group,
+        "pid":pid,"until_time":DaemonState::now_secs()+1});
+    let done = link.ask(Duration::from_secs(1), "review", ask).await.ok()?;
+    (done["shown"] == true).then(|| HomeReply::Shown {
+        group: target.group.clone(),
+        say: None,
+    })
+}
+
 /// Makes sure that the screen is open. The app that shows the block `from` goes there. Without
 /// a block, no app moves, unless the person asks for it in `front`.
 pub(crate) async fn show(state: &DaemonState, from: Option<String>, front: bool) -> Reply {

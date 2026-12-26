@@ -75,6 +75,8 @@ pub struct Queue {
     index: usize,
     /// Which of the item's choices is highlighted, once the person has moved.
     on: Option<Choice>,
+    /// A request that came forward by itself takes no default answer.
+    neutral: Option<(String, String)>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself. This is the row with the highlight, or the number
@@ -862,7 +864,8 @@ impl Queue {
                 shown.choices = choices(need, Some(long));
             }
         }
-        let free = !need.care && !need.unchecked;
+        let free =
+            !need.care && !need.unchecked && !self.neutral.as_ref().is_some_and(|v| is(need, v));
         let first = (free || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
         // Another width can offer other choices, and then the same place is another answer.
         let mut places = shown.choices.iter();
@@ -1792,6 +1795,14 @@ impl Part for Queue {
         Did::Done
     }
 
+    fn go_to(&mut self, key: &str, home: &Home, cx: &Cx) {
+        if let Some(index) = self.items(home, cx).iter().position(|n| n.id == key) {
+            self.stand(index, home, cx);
+            self.neutral = self.at.clone();
+            self.writing = false;
+        }
+    }
+
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         if self.finished().is_some() {
             return;
@@ -1825,6 +1836,10 @@ impl Part for Queue {
             let read = self.read.entry(rows.to_owned()).or_default();
             read.insert(first + nth);
         }
+    }
+
+    fn has_draft(&self) -> bool {
+        !self.finished.is_empty() || self.written.values().any(|field| !field.is_empty())
     }
 
     fn is_busy(&self) -> bool {

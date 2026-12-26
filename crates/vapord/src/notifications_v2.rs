@@ -352,6 +352,16 @@ fn take_step(
         if let Step::Answer { given, .. } = step
             && receipt.applied
         {
+            if row.content.origin.signal == "mission_edit"
+                && given.action == "allow_once"
+                && let Some(id) = row.content.refs.mission.as_ref()
+                && let Ok(Some(mission)) = db.mission_record(id)
+            {
+                let state = state.clone();
+                crate::spawn_background(async move {
+                    crate::home::missions::name_chat(&state, &mission).await;
+                });
+            }
             crate::claude_login::answered(state, &row.key, &given.action);
             crate::resets::answered(state, &row.key, &given.action);
             needs::lost::answered(state, &row.key, &given.action);

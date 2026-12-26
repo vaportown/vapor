@@ -30,7 +30,7 @@ use vapor_store::locks::{Mutex, MutexGuard};
 mod screen;
 mod shell;
 mod typed;
-pub(crate) use screen::show;
+pub(crate) use screen::{show, show_need};
 pub(crate) use shell::clear as clear_shell;
 pub(crate) use typed::run;
 pub(crate) use vapor_proto::home::OurGroup;

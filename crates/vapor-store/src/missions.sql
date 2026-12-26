@@ -49,3 +49,13 @@ CREATE INDEX IF NOT EXISTS core_tasks_mission ON core_tasks(
     CASE WHEN json_valid(facets_json) THEN json_extract(facets_json,'$."vapor.mission".mission_id') END,
     CASE WHEN json_valid(facets_json) THEN json_extract(facets_json,'$."vapor.mission".role') END
 );
+
+-- One unresolved edit per mission. The notification and the edit close together.
+CREATE TABLE IF NOT EXISTS mission_edits (
+    mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+    notification TEXT NOT NULL UNIQUE,
+    session TEXT NOT NULL,
+    edit TEXT NOT NULL,
+    base TEXT NOT NULL,
+    host TEXT NOT NULL
+) WITHOUT ROWID;

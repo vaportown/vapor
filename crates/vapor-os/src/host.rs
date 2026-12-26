@@ -154,6 +154,27 @@ mod cf {
     }
 }
 
+/// [queue.first] Only a foreground local Rex group with no recent keyboard or
+/// pointer input. Missing permission, another app, or another OS means unknown.
+pub fn idle_rex(group: &str, quiet: std::time::Duration) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn vapor_idle_rex(group: *const std::ffi::c_char, seconds: f64) -> i32;
+        }
+        let group = std::ffi::CString::new(group).ok()?;
+        // SAFETY: the string lives through the synchronous call. The helper
+        // neither retains it nor returns a pointer into the autorelease pool.
+        let pid = unsafe { vapor_idle_rex(group.as_ptr(), quiet.as_secs_f64()) };
+        (pid > 0).then_some(pid as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (group, quiet);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +191,11 @@ mod tests {
         } else {
             assert!(version.is_none());
         }
+    }
+
+    #[test]
+    fn an_invalid_rex_group_never_counts_as_present() {
+        assert_eq!(idle_rex("session:\0", std::time::Duration::ZERO), None);
     }
 
     #[test]

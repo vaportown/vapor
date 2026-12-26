@@ -56,6 +56,8 @@ whether to extend or end the mission as failed, defaulting to ending as failed i
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
+From a session outside a mission, edit asks you in Needs you before changing a title,
+brief, schedule, or worker count. Each approval applies once.
 A limit is the most fuel that a mission may use in seven days. One fuel is one US cent at the
 price of the API. A mission's chat can lower the limit, and Vapor asks you before it goes up.
 Write - in place of TEXT or BRIEF to read it from standard input.";
@@ -556,6 +558,15 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
         (_, Reply::Mission { mission }) => {
             format!("{}: {}", mission.mission.title, state(mission, now, offset))
         }
+        (
+            _,
+            Reply::Proposed {
+                mission,
+                notification,
+            },
+        ) => format!(
+            "The edit to {mission} is waiting in Needs you. Check the answer with vapor notification show {notification}."
+        ),
         (_, Reply::Logged { seq }) => format!("Entry {seq}."),
         (Request::TellWorker { .. }, Reply::Worker { name }) => format!("Told {name}."),
         (Request::StopWorker { .. }, Reply::Worker { name }) => format!("Stopping {name}."),

@@ -200,8 +200,31 @@ async fn an_agent_can_start_a_mission_and_retry_without_becoming_its_owner() {
             ..Edit::default()
         },
     };
-    assert!(refused(&ask(&state, &agent, &edit).await));
+    let Said::Proposed { notification, .. } = ask(&state, &agent, &edit).await else {
+        panic!()
+    };
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .mission_record(&m.id)
+            .unwrap()
+            .unwrap()
+            .brief,
+        m.brief
+    );
     assert!(!refused(&ask(&state, "person", &edit).await));
+    assert!(
+        state
+            .vapor_store()
+            .unwrap()
+            .notification(&notification)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .is_some()
+    );
     let before = log(&state, &m.id);
     let Said::Mission { mission } = ask(&state, &agent, &request).await else {
         panic!()
@@ -458,7 +481,12 @@ async fn only_the_person_and_its_own_chat_change_a_mission() {
     let before = state.vapor_store().unwrap().mission_record(&one).unwrap();
     for request in &changes {
         for token in [&worker, &neighbour, &stranger] {
-            assert!(refused(&ask(&state, token, request).await), "{request:?}");
+            let result = ask(&state, token, request).await;
+            if token == &stranger && matches!(request, Request::Edit { .. }) {
+                assert!(matches!(result, Said::Proposed { .. }));
+            } else {
+                assert!(refused(&result), "{request:?}");
+            }
         }
     }
     let after = state.vapor_store().unwrap().mission_record(&one).unwrap();
@@ -1588,4 +1616,135 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     assert!(row2.failed);
     // Chat still cannot resume after a failed auto-stop.
     assert!(refused(&ask(&state, &chat2_token, &chat_resume).await));
+}
+
+// [missions.chat] Two attempts from a regular session reach one decision in Needs you.
+#[tokio::test]
+async fn an_agent_edit_waits_for_the_person_and_applies_only_once() {
+    use super::super::needs;
+    use vapor_proto::home::Given;
+    let (_home, state) = state();
+    let id = new_mission(&state, "docs").await;
+    let (source, agent) = session(&state, "outside", None).await;
+    let (_, worker) = session(&state, "worker", Some((&id, Role::Worker))).await;
+    let db = state.vapor_store().unwrap();
+    let mut task = state.get_task(&source).unwrap();
+    task.rex_block = Some("block:chat".into());
+    db.upsert_task(&task).unwrap();
+    state.reload_tasks();
+    db.set_mission("here", &id, MissionAct::Pause, 1).unwrap();
+    let read = || db.mission_record(&id).unwrap().unwrap();
+    let before = read();
+    let edit = |edit| Request::Edit {
+        mission: Some(id.clone()),
+        edit,
+    };
+    let request = edit(Edit {
+        title: Some("Documentation".into()),
+        brief: Some("Check only the Rust examples.".into()),
+        schedule: Some(Schedule::Every {
+            secs: 172800,
+            next: DaemonState::now_secs() + 600,
+        }),
+        max_workers: Some(1),
+        ..Edit::default()
+    });
+    assert!(refused(&ask(&state, &worker, &request).await));
+    for blocked in [
+        Edit {
+            folder: Some(folder(&state)),
+            ..Edit::default()
+        },
+        Edit {
+            limit: Some(Limit::Off),
+            ..Edit::default()
+        },
+        Edit {
+            models: Some(vec![]),
+            ..Edit::default()
+        },
+        Edit {
+            max_workers: Some(0),
+            ..Edit::default()
+        },
+        Edit::default(),
+    ] {
+        assert!(refused(&ask(&state, &agent, &edit(blocked)).await));
+    }
+    assert!(needs::read(&state).is_empty());
+    let (a, b) = tokio::join!(ask(&state, &agent, &request), ask(&state, &agent, &request));
+    assert!(!refused(&a), "{a:?}");
+    assert_eq!(a, b);
+    assert_eq!(read(), before);
+    let pending = needs::read(&state);
+    assert_eq!(pending.len(), 1);
+    let n = &pending[0];
+    assert!(n.unchecked);
+    assert!(n.text.contains("Check only the Rust examples."));
+    assert!(n.text.contains("Ship it on Friday."));
+    assert_eq!(n.session.as_ref(), Some(&source));
+    // [queue.first] The same permission is actionable only for a short time,
+    // from the pane that asked, with the version on the screen.
+    let pane = |ms, seen: &str| {
+        let at = vapor_events::Timestamp::from_millis(n.since * 1000 + ms);
+        needs::idle_source(&state, &n.id, seen, at)
+    };
+    assert_eq!(pane(5_999, &n.seen), None);
+    assert_eq!(pane(6_000, &n.seen).as_deref(), Some("block:chat"));
+    assert_eq!(pane(6_000, "old"), None);
+    assert_eq!(pane(9_001, &n.seen), None);
+    let answer = |n: &Need, action: &str| {
+        needs::answer(
+            &state,
+            n.id.clone(),
+            n.seen.clone(),
+            Given::One(action.into()),
+        )
+    };
+    answer(n, "reject_once").await.unwrap();
+    assert_eq!(pane(6_000, &n.seen), None);
+    assert_eq!(read(), before);
+    assert!(needs::read(&state).is_empty());
+    assert!(!refused(&ask(&state, &agent, &request).await));
+    let second = needs::read(&state).remove(0);
+    assert_ne!(n.id, second.id);
+    assert!(answer(n, "allow_once").await.is_err());
+    assert_eq!(read(), before);
+    answer(&second, "allow_once").await.unwrap();
+    let after = read();
+    assert_eq!(after.title, "Documentation");
+    assert_eq!(after.max_workers, 1);
+    assert_eq!(after.every_secs, Some(172800));
+    assert_eq!(after.status, Status::Paused);
+    assert_eq!(after.check_at, None);
+    assert_eq!(after.brief, "Check only the Rust examples.");
+    assert!(
+        log(&state, &id)
+            .iter()
+            .any(|e| e.author == Author::Agent(source.clone()) && e.text == after.brief)
+    );
+    assert!(answer(&second, "allow_once").await.is_err());
+    assert_eq!(read(), after);
+}
+
+// [missions.chat] The removed lines also go into the review.
+#[tokio::test]
+async fn review_keeps_sensitive_lines_out_of_needs_you() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "docs").await;
+    let (_, agent) = session(&state, "outside", None).await;
+    let request = |brief: &str| Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            brief: Some(brief.into()),
+            ..Edit::default()
+        },
+    };
+    let private = request("Password: sample-value");
+    assert!(refused(&ask(&state, &agent, &private).await));
+    assert!(!refused(&ask(&state, "person", &private).await));
+    assert!(refused(
+        &ask(&state, &agent, &request("Check the examples.")).await
+    ));
+    assert!(super::super::needs::read(&state).is_empty());
 }

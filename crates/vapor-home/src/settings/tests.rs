@@ -243,13 +243,13 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 29, 8, false),
-        (29, 29, 8, false),
-        (28, 22, 1, false),
-        (22, 22, 1, false),
-        (21, 16, 1, true),
+        (60, 32, 9, false),
+        (32, 32, 9, false),
+        (31, 24, 1, false),
+        (24, 24, 1, false),
+        (23, 17, 1, true),
         // Fewer have to scroll.
-        (4, 16, 1, true),
+        (4, 17, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
@@ -275,6 +275,7 @@ Vapor does these without asking.
 [✓] Continue incomplete turns
 [✓] Switch logins at usage limits
   [✓] Also switch to another client
+[✓] Focus Needs you when idle
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.

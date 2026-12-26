@@ -9,6 +9,14 @@ fn main() {
     cc::Build::new()
         .file("src/process/macos_writers.c")
         .compile("vapor_macos_writers");
+    println!("cargo:rerun-if-changed=src/rex_presence.m");
+    cc::Build::new()
+        .file("src/rex_presence.m")
+        .flag("-fobjc-arc")
+        .compile("vapor_rex_presence");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Carbon");
+    println!("cargo:rustc-link-lib=objc");
     #[cfg(feature = "secrets")]
     {
         println!("cargo:rerun-if-changed=src/secrets/openrouter.m");

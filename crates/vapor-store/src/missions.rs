@@ -6,6 +6,8 @@
 //! Every function here is one transaction. The database itself refuses an active mission
 //! without a next check, because that check is what keeps a mission from stopping.
 
+mod proposal;
+
 use crate::VaporStore;
 use crate::notifications::{self, NotificationRow, Write};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
@@ -843,9 +845,13 @@ pub(crate) fn settled(
         return Ok(());
     };
     let now_secs = now.millis() / 1000;
+    if content.origin.signal == "mission_edit" && question.key == format!("mission/{id}/edit") {
+        return proposal::settle(conn, id, question, end, now_secs);
+    }
     let notice_prefix = notice_key(id, "");
     if question.key.starts_with(&notice_prefix) {
         if end.reason == Reason::Answered && words(end) == "Archive" && status != "archived" {
+            proposal::withdraw(conn, id, now_secs)?;
             withdraw_all(conn, host, id, now_secs)?;
             conn.execute_cached(
                 "UPDATE missions SET status='archived',check_at=NULL,busy=1,updated=?2
@@ -1145,6 +1151,11 @@ impl VaporStore {
         session: Option<&str>,
         now: Secs,
     ) -> Result<MissionRecord, String> {
+        Self::validate_edit(edit, now)?;
+        self.write_missions(|conn| Self::edit_in(conn, id, edit, by, session, now))
+    }
+
+    fn validate_edit(edit: &Edit, now: Secs) -> Result<(), String> {
         edit.title.as_deref().map(check_title).transpose()?;
         edit.brief.as_deref().map(check_brief).transpose()?;
         edit.folder.as_deref().map(check_folder).transpose()?;
@@ -1169,91 +1180,101 @@ impl VaporStore {
                 return Err("An auto-stop deadline must be in the future.".into());
             }
         }
-        self.write_missions(|conn| {
-            let old = get(conn, id)?;
-            let title = edit.title.as_deref().unwrap_or(&old.title).trim();
-            let folder = edit.folder.as_deref().unwrap_or(&old.folder);
-            let max_workers = edit.max_workers.unwrap_or(old.max_workers);
-            let models = edit.models.as_ref().unwrap_or(&old.models);
-            let limit = edit.limit.map_or(old.limit, Limit::fuel);
-            let auto_stop = edit
-                .auto_stop
-                .map_or(old.auto_stop, |change| change.apply(old.auto_stop));
-            if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
-                return Err("Only the person can raise a mission's limit or take it away.".into());
-            }
-            if by != Author::Person && edit.auto_stop.is_some_and(|new| new.loosens(old.auto_stop))
-            {
-                return Err("Only the person can turn auto-stop off or relax its bounds.".into());
-            }
-            let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
-            let (every, run_at) = match edit.schedule {
-                Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
-                Some(Schedule::Off) => (None, None),
-                None => (old.every_secs, old.run_at),
-            };
+        Ok(())
+    }
 
-            // A retry reads the new revision. The log tells it which decisions
-            // came after the manager started, even if someone undid an edit.
-            let mut changes = Vec::new();
-            if title != old.title {
-                changes.push("Changed the title.");
-            }
-            if folder != old.folder {
-                changes.push("Changed the folder.");
-            }
-            if (every, run_at) != (old.every_secs, old.run_at) {
-                changes.push("Changed the schedule.");
-            }
-            if max_workers != old.max_workers {
-                changes.push("Changed the worker limit.");
-            }
-            if models != &old.models {
-                changes.push("Changed the allowed models.");
-            }
-            let words;
-            if limit != old.limit {
-                words = limit.map_or(Limit::Off, Limit::Fuel).logged();
-                changes.push(&words);
-                set_limit(conn, id, limit)?;
-            }
-            let stop_words;
-            if auto_stop != old.auto_stop {
-                stop_words = AutoStop::logged_policy(auto_stop);
-                changes.push(&stop_words);
-                set_auto_stop(conn, id, auto_stop)?;
-            }
-            if changes.is_empty() && brief.is_none() {
-                return Ok(old);
-            }
-            let log = |kind, text| {
-                append(
-                    conn,
-                    id,
-                    &NewEntry {
-                        author: by.clone(),
-                        kind,
-                        text,
-                        session: session.map(str::to_owned),
-                        key: None,
-                    },
-                    now,
-                )
-            };
-            if !changes.is_empty() {
-                log(EntryKind::Decision, changes.join(" "))?;
-            }
-            if let Some(brief) = brief {
-                log(EntryKind::Brief, brief.clone())?;
-            }
-            let check_at = old.check_at.map(|at| {
-                let at = if brief.is_some() { now } else { at };
-                let at = run_at.map_or(at, |run| at.min(run));
-                auto_stop
-                    .and_then(|p| p.until)
-                    .map_or(at, |until| at.min(until))
-            });
-            conn.execute_cached(
+    fn edit_in(
+        conn: &SqliteConn,
+        id: &str,
+        edit: &Edit,
+        by: Author,
+        session: Option<&str>,
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        let old = get(conn, id)?;
+        let title = edit.title.as_deref().unwrap_or(&old.title).trim();
+        let folder = edit.folder.as_deref().unwrap_or(&old.folder);
+        let max_workers = edit.max_workers.unwrap_or(old.max_workers);
+        let models = edit.models.as_ref().unwrap_or(&old.models);
+        let limit = edit.limit.map_or(old.limit, Limit::fuel);
+        let auto_stop = edit
+            .auto_stop
+            .map_or(old.auto_stop, |change| change.apply(old.auto_stop));
+        if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
+            return Err("Only the person can raise a mission's limit or take it away.".into());
+        }
+        if by != Author::Person && edit.auto_stop.is_some_and(|new| new.loosens(old.auto_stop)) {
+            return Err("Only the person can turn auto-stop off or relax its bounds.".into());
+        }
+        let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
+        let (every, run_at) = match edit.schedule {
+            Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
+            Some(Schedule::Off) => (None, None),
+            None => (old.every_secs, old.run_at),
+        };
+
+        // A retry reads the new revision. The log tells it which decisions
+        // came after the manager started, even if someone undid an edit.
+        let mut changes = Vec::new();
+        if title != old.title {
+            changes.push("Changed the title.");
+        }
+        if folder != old.folder {
+            changes.push("Changed the folder.");
+        }
+        if (every, run_at) != (old.every_secs, old.run_at) {
+            changes.push("Changed the schedule.");
+        }
+        if max_workers != old.max_workers {
+            changes.push("Changed the worker limit.");
+        }
+        if models != &old.models {
+            changes.push("Changed the allowed models.");
+        }
+        let words;
+        if limit != old.limit {
+            words = limit.map_or(Limit::Off, Limit::Fuel).logged();
+            changes.push(&words);
+            set_limit(conn, id, limit)?;
+        }
+        let stop_words;
+        if auto_stop != old.auto_stop {
+            stop_words = AutoStop::logged_policy(auto_stop);
+            changes.push(&stop_words);
+            set_auto_stop(conn, id, auto_stop)?;
+        }
+        if changes.is_empty() && brief.is_none() {
+            return Ok(old);
+        }
+        proposal::withdraw(conn, id, now)?;
+        let log = |kind, text| {
+            append(
+                conn,
+                id,
+                &NewEntry {
+                    author: by.clone(),
+                    kind,
+                    text,
+                    session: session.map(str::to_owned),
+                    key: None,
+                },
+                now,
+            )
+        };
+        if !changes.is_empty() {
+            log(EntryKind::Decision, changes.join(" "))?;
+        }
+        if let Some(brief) = brief {
+            log(EntryKind::Brief, brief.clone())?;
+        }
+        let check_at = old.check_at.map(|at| {
+            let at = if brief.is_some() { now } else { at };
+            let at = run_at.map_or(at, |run| at.min(run));
+            auto_stop
+                .and_then(|p| p.until)
+                .map_or(at, |until| at.min(until))
+        });
+        conn.execute_cached(
                 "UPDATE missions SET title=?2,brief=?3,folder=?4,every_secs=?5,run_at=?6,
                      check_at=?7,max_workers=?8,models=?9,done=CASE WHEN ?10 THEN 0 ELSE done END,
                      revision=revision+1,
@@ -1275,8 +1296,7 @@ impl VaporStore {
                     now.into(),
                 ],
             )?;
-            get(conn, id)
-        })
+        get(conn, id)
     }
 
     /// Pauses, resumes, archives, or reopens a mission. Doing it twice changes nothing.
@@ -1304,6 +1324,7 @@ impl VaporStore {
                 }
                 _ => return Ok(old),
             };
+            proposal::withdraw(conn, id, now)?;
             let status_line = match (old.status, status) {
                 (Status::Archived, Status::Paused) => OPENED,
                 // Its next line comes from the manager.
@@ -1581,6 +1602,13 @@ impl VaporStore {
                 clear_notices(conn, host, &step.id, now)?;
             }
             let run_at = old.every_secs.and(step.run_at.or(old.run_at));
+            if old.status != step.status
+                || old.run_at != run_at
+                || step.limit.is_some()
+                || step.auto_stop.is_some()
+            {
+                proposal::withdraw(conn, &step.id, now)?;
+            }
             let check_at = step.check_at.map(|at| run_at.map_or(at, |run| at.min(run)));
             conn.execute_cached(
                 "UPDATE missions SET manager=?2,busy=?3,status=?4,status_line=?5,done=?6,

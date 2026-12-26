@@ -1662,6 +1662,10 @@ impl Part for Prompt {
         self.voice.hears()
     }
 
+    fn has_draft(&self) -> bool {
+        !self.free()
+    }
+
     fn is_busy(&self) -> bool {
         self.voice.is_open()
     }

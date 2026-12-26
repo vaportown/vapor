@@ -1478,3 +1478,141 @@ fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_pa
     let after2 = db.mission_record(&m2.id).unwrap().unwrap();
     assert_eq!(after2.status, Status::Paused);
 }
+
+// [missions.chat] A check may finish during review. A pause or edit must
+// cancel the request, even when the person later restores the same settings.
+#[test]
+fn mission_edits_compare_settings_and_bind_one_immutable_request() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = mission.id.as_str();
+    let edit = Edit {
+        max_workers: Some(2),
+        ..Edit::default()
+    };
+    let ask = || {
+        db.propose_mission_edit(HOST, &mission, "outside", &edit, NOW)
+            .unwrap()
+    };
+    let first = ask();
+    assert!(
+        db.propose_mission_edit(HOST, &mission, "another", &edit, NOW)
+            .is_err()
+    );
+    assert!(
+        db.propose_mission_edit(
+            HOST,
+            &mission,
+            "outside",
+            &Edit {
+                title: Some("Other".into()),
+                ..Edit::default()
+            },
+            NOW
+        )
+        .is_err()
+    );
+    db.set_mission(HOST, id, MissionAct::Pause, NOW + 1)
+        .unwrap();
+    db.set_mission(HOST, id, MissionAct::Resume, NOW + 2)
+        .unwrap();
+    let recalled = db.notification(&first).unwrap().unwrap();
+    assert_eq!(recalled.life.resolution.unwrap().reason, Reason::Cleared);
+    let second = ask();
+    assert_ne!(first, second);
+    let current = db.mission_record(id).unwrap().unwrap();
+    assert!(db.step_mission(HOST, &step(&current), NOW + 3).unwrap());
+    let pending = db.notification(&second).unwrap().unwrap();
+    answer(&db, &pending, "allow_once", None);
+    assert_eq!(db.mission_record(id).unwrap().unwrap().max_workers, 2);
+    assert!(!db.step_mission(HOST, &step(&current), NOW + 10).unwrap());
+}
+
+#[test]
+fn a_missed_start_expires_a_mission_edit_and_releases_its_place() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = mission.id.as_str();
+    let edit = Edit {
+        schedule: Some(Schedule::Every {
+            secs: 120,
+            next: NOW + 1,
+        }),
+        ..Edit::default()
+    };
+    let request = db
+        .propose_mission_edit(HOST, &mission, "outside", &edit, NOW)
+        .unwrap();
+    let given = Given {
+        action: "allow_once".into(),
+        value: None,
+        text: None,
+    };
+    let answer = Step::Answer { given, seen: None };
+    assert!(
+        db.notification_step(by_vapor(HOST, NOW + 1), &request, &answer)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        db.notification(&request)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap()
+            .reason,
+        Reason::Expired
+    );
+    assert_eq!(db.mission_record(id).unwrap().unwrap(), mission);
+    let later = Edit {
+        title: Some("Tomorrow".into()),
+        ..Edit::default()
+    };
+    assert!(
+        db.propose_mission_edit(HOST, &mission, "outside", &later, NOW + 2)
+            .is_ok()
+    );
+}
+
+#[test]
+fn mission_review_shows_changed_lines_even_in_large_briefs() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = mission.id.as_str();
+    let long = "Same line.\n".repeat(700);
+    let before = Edit {
+        brief: Some(format!("{long}Only the old text.\nDone.")),
+        ..Edit::default()
+    };
+    db.edit_mission(id, &before, Author::Person, None, NOW)
+        .unwrap();
+    let mission = db.mission_record(id).unwrap().unwrap();
+    let ask = |brief| {
+        db.propose_mission_edit(
+            HOST,
+            &mission,
+            "outside",
+            &Edit {
+                brief: Some(brief),
+                ..Edit::default()
+            },
+            NOW,
+        )
+    };
+    assert!(ask("🚀".repeat(5000)).is_err());
+    let request = ask(format!("{long}New text.\n\u{202e}Title\nDone.")).unwrap();
+    let row = db.notification(&request).unwrap().unwrap();
+    let body = row.content.body.as_ref().unwrap();
+    assert!(body.contains("701"));
+    assert!(body.contains("Only the old text.") && body.contains("New text."));
+    assert!(!body.contains("Same line.") && !body.contains('\u{202e}'));
+    answer(&db, &row, "allow_once", None);
+    assert!(
+        db.mission_record(id)
+            .unwrap()
+            .unwrap()
+            .brief
+            .contains("New text.")
+    );
+}

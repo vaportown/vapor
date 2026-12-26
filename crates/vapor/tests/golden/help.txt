@@ -34,7 +34,7 @@ USAGE:
   vapor settings claim-resets|approve-permissions [<on|off>] [--json]
   vapor settings continue-turns|switch-logins [<on|off>] [--json]
   vapor settings summarize-sessions|other-clients [<on|off>] [--json]
-  vapor settings renew-sign-ins [<on|off>] [--json]
+  vapor settings renew-sign-ins|focus-needs [<on|off>] [--json]
       See or change what Vapor does by itself. Run outside an agent session.
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.

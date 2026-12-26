@@ -221,6 +221,34 @@ local function show_soon(tab, tries)
   return { shown = false }
 end
 
+-- [queue.first] Check the active pane again when the command reaches Rex.
+-- Never fall back to another app or change which pane is active in a group.
+local function active(group, block)
+  local view = rex.call("session.view", { session_id = group })
+  for _, window in ipairs(view and view.windows or {}) do
+    if window.window_id == view.active_window_id and window.focused_block_id == block then
+      for _, layer in ipairs(window.layers or {}) do
+        for _, pane in ipairs(layer.blocks or {}) do
+          if pane.block_id == block then return window.window_id, pane.owner end
+        end
+      end
+    end
+  end
+end
+
+function run.review(ask)
+  local listed = rex.call("client.list", { kinds = { "app" } })
+  local clients = listed and listed.clients or {}
+  local client = clients[1]
+  if #clients ~= 1 or client.connection_state ~= "connected" or not client.principal or
+     client.principal.transport ~= "unix" or client.principal.pid ~= ask.pid then return {} end
+  local tab, owner = active(ask.screen, ask.block)
+  local source, here = active(ask.group, ask.from)
+  if not tab or not source or owner ~= client.client_id or here ~= client.client_id or
+     os.time() > ask.until_time then return {} end
+  return show({ session_id = ask.screen, window_id = tab }, { client.client_id })
+end
+
 function run.focus(ask)
   local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
   if not focused then return nil, why end
