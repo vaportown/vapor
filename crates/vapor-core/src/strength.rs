@@ -30,7 +30,7 @@ const fn deepest(client: Client) -> Effort {
     }
 }
 
-/// The level that a session starts at when the person chose none.
+/// The numeric level for comparisons, including moves between clients.
 pub const fn usual(client: Client, quality: Quality) -> Effort {
     match quality {
         Quality::Best => deepest(client),
@@ -38,8 +38,18 @@ pub const fn usual(client: Client, quality: Quality) -> Effort {
     }
 }
 
-/// What a session starts with when the person chose nothing. OpenCode's models cost money for
-/// each request, so nothing starts there by itself.
+/// A fresh session can use Codex's long-running mode. Never infer it from the
+/// strength of a session that is moving between logins or clients.
+pub fn initial(client: Client, quality: Quality, offered: &[Effort]) -> Option<Effort> {
+    if client == Client::Codex && quality == Quality::Best && offered.contains(&Effort::Persistent)
+    {
+        return Some(Effort::Persistent);
+    }
+    level(usual(client, quality), offered)
+}
+
+/// Baseline for comparing clients when the session hasn't reported a model.
+/// A new session with a model list uses [`initial`].
 pub fn start(client: Client, quality: Quality) -> Option<Started> {
     let first = models(client).first()?;
     Some(Started::new(*first, Some(usual(client, quality))))
@@ -135,12 +145,11 @@ pub fn counterpart(
     Some(Counterpart { runs, fit })
 }
 
-/// What the starts have in common, in the words of the settings: `Opus and Astra max, Neon
-/// xhigh`, or `Opus, Astra, and Neon at medium`.
+/// Group the models that start with the same choice in Settings.
 pub fn words(starts: &[Started]) -> String {
     let mut groups: Vec<(Effort, Vec<&str>)> = Vec::new();
     for start in starts {
-        let Some(level) = start.effort else { continue };
+        let Some(level) = start.word() else { continue };
         match groups.iter_mut().find(|(at, _)| *at == level) {
             Some((_, names)) => names.push(start.family.name()),
             None => groups.push((level, vec![start.family.name()])),
@@ -155,17 +164,13 @@ pub fn words(starts: &[Started]) -> String {
     if let [(level, names)] = &groups[..] {
         return format!("{} at {}", list(names), level.name());
     }
-    let single = groups.iter().all(|(_, names)| names.len() == 1);
+    let pair = groups.len() == 2 && groups.iter().all(|(_, names)| names.len() == 1);
     let parts: Vec<_> = groups
         .iter()
         .map(|(level, names)| format!("{} {}", list(names), level.name()))
         .collect();
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();
-    if single {
-        list(&parts)
-    } else {
-        parts.join(", ")
-    }
+    if pair { list(&parts) } else { parts.join(", ") }
 }
 
 #[cfg(test)]
@@ -356,18 +361,29 @@ mod tests {
 
     #[test]
     fn the_settings_name_what_starts() {
+        let open = Started::new(Family::Astra, Some(Persistent));
+        assert_eq!(words(&[open]), "Astra at persistent");
         let clients = [Client::Claude, Client::Codex, Client::Antigravity];
         let says = |quality, clients: &[Client]| {
-            let starts: Vec<_> = clients.iter().filter_map(|c| start(*c, quality)).collect();
+            let starts: Vec<_> = clients
+                .iter()
+                .filter_map(|c| {
+                    let family = *models(*c).first()?;
+                    Some(Started::new(
+                        family,
+                        initial(*c, quality, &everything(family)?),
+                    ))
+                })
+                .collect();
             words(&starts)
         };
         assert_eq!(
             says(Quality::Best, &clients),
-            "Opus and Astra max, Neon xhigh"
+            "Opus max, Astra persistent, Neon xhigh"
         );
         assert_eq!(
             says(Quality::Best, &clients[1..]),
-            "Astra max and Neon xhigh"
+            "Astra persistent and Neon xhigh"
         );
         assert_eq!(says(Quality::Best, &clients[..1]), "Opus at max");
         assert_eq!(
@@ -375,6 +391,34 @@ mod tests {
             "Opus, Astra, and Neon at medium"
         );
         assert_eq!(says(Quality::Best, &[Client::OpenCode]), "");
+    }
+
+    // [prompt.default]
+    #[test]
+    fn only_a_fresh_codex_start_can_default_to_persistent() {
+        let codex = Client::Codex;
+        assert_eq!(
+            initial(codex, Quality::Best, &Effort::ALL),
+            Some(Persistent)
+        );
+        assert_eq!(
+            initial(codex, Quality::Balanced, &Effort::ALL),
+            Some(Medium)
+        );
+        assert_eq!(
+            initial(codex, Quality::Best, &[Xhigh, Max, Ultra]),
+            Some(Max)
+        );
+        assert_eq!(initial(codex, Quality::Best, &[High, Ultra]), Some(High));
+        assert_eq!(
+            initial(Client::Claude, Quality::Best, &Effort::ALL),
+            Some(Max)
+        );
+        assert_eq!(
+            initial(Client::Antigravity, Quality::Best, &Effort::ALL),
+            Some(Xhigh)
+        );
+        assert_eq!(initial(Client::OpenCode, Quality::Best, &[]), None);
     }
 
     #[test]

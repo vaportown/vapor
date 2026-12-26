@@ -213,7 +213,7 @@ pub struct Started {
     /// nobody chose, and then it doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ultra: Option<bool>,
-    /// The person told Codex to keep the turn open.
+    /// Codex keeps the turn open for long-running work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
     /// The exact release, only when the person typed one.
@@ -268,12 +268,19 @@ impl Started {
         }
     }
 
+    /// The picker shows Ultra separately and persistent in place of a level.
+    pub fn choice_effort(&self) -> Option<Effort> {
+        if self.persistent && self.family.client() == crate::home::Client::Codex {
+            Some(Effort::Persistent)
+        } else {
+            self.effort
+        }
+    }
+
     /// `Opus high`, `Astra max with Ultra`, or only the model when it sets its own level.
     pub fn words(&self) -> String {
         let mut words = self.family.name().to_owned();
-        let level = self.effort.filter(|_| !self.persistent);
-        let level = level.or(self.persistent.then_some(Effort::Persistent));
-        if let Some(level) = level {
+        if let Some(level) = self.choice_effort() {
             words.push(' ');
             words.push_str(level.name());
         }

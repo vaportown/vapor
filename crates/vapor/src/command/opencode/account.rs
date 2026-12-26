@@ -21,6 +21,7 @@ use vapor_providers::opencode::{
 const CONNECT: &str = "Connect OpenRouter with vapor opencode login.";
 pub(super) const NONE_SUGGESTED: &str = "No suggested model is available. Run vapor opencode models --all to see available OpenRouter IDs.";
 const NO_MODELS: &str = "No eligible OpenRouter models. Check OpenRouter access or pass --no-zdr.";
+const SEARCH: &str = "Try a model name, effort:high, or persistent. Vapor skips models when it can’t bound the cost.";
 const STORE: &str = "Could not open the system password store. Unlock Keychain or install secret-tool and unlock Secret Service on Linux.";
 const BUDGET: &str = "Enter a positive USD amount with up to two decimal places, or type off.";
 const BALANCE_ERROR: &str = "Could not refresh the OpenRouter balance. Check your connection and review https://openrouter.ai/activity before paying.";
@@ -115,6 +116,13 @@ fn format_tags(item: &RankedOffer<'_>) -> String {
     if let Some(bench) = item.benchmark {
         parts.push(bench.label());
     }
+    let reasoning = &item.offer.reasoning;
+    if !reasoning.efforts.is_empty() {
+        parts.push(format!("OpenRouter effort {}", reasoning.efforts.join("/")));
+    }
+    if reasoning.persistent {
+        parts.push("OpenRouter persistent".into());
+    }
     parts.join(" · ")
 }
 
@@ -150,7 +158,7 @@ fn write_models(
         writeln!(
             output,
             "Suggested OpenRouter models · ZDR enabled by default\n\
-             Search OpenRouter: vapor opencode models <query>\n\
+             Search OpenRouter: vapor opencode models <query>\n  {SEARCH}\n\
              Filters: --max-price USD|off · --min-bench N · --open-weight · --no-zdr · --all\n"
         )?;
         for offer in catalog.reviewed() {
@@ -179,10 +187,15 @@ fn write_models(
         "filtered by active traffic, benchmarks, and price"
     };
     let zdr_label = if filter.zdr_only { "ZDR on" } else { "ZDR off" };
+    let hint = if result.matches.is_empty() {
+        SEARCH
+    } else {
+        "Run vapor opencode --model ID to start one."
+    };
     writeln!(
         output,
         "OpenRouter ({zdr_label} · {mode}) · {} match{}\n\
-         Run vapor opencode --model ID to start one.\n",
+         {hint}\n",
         result.matches.len(),
         if result.matches.len() == 1 { "" } else { "es" }
     )?;
@@ -282,7 +295,7 @@ pub(super) fn choose_model(
             );
         }
         if visible.is_empty() {
-            eprintln!("No matches. Type another filter, * for all models, or / to reset.");
+            eprintln!("No matches. {SEARCH}");
         } else {
             for (i, item) in visible.iter().enumerate() {
                 eprintln!("  {}  {} · {}", i + 1, label(item.offer), format_tags(item));

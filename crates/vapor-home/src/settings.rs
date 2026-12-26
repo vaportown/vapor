@@ -362,12 +362,17 @@ impl List {
         let width = usize::from(cx.width);
         let is_value = |item: &&Item| matches!(item.what, What::Quality(_));
         let values = self.items.iter().take_while(is_value).count();
-        // The values are short words, so their models have room beside them in more panes.
-        let models = beside.or_else(|| {
-            let values = &self.items[..values];
-            let at = values.iter().map(Item::ends).max()? + GAP;
-            let fit = values.iter().all(|item| at + item.says.width() <= width);
-            fit.then_some(at)
+        // Keep the model lists aligned when they fit. Best has a shorter label
+        // than Balanced, so its longer list can start a few cells earlier.
+        let labels = &self.items[..values];
+        let aligned = beside.or_else(|| {
+            let fit = labels.iter().all(|v| v.ends() + v.says.width() < width);
+            labels
+                .iter()
+                .map(Item::ends)
+                .max()
+                .filter(|_| fit)
+                .map(|at| at + GAP)
         });
         let airy = matches!(look, Look::Whole | Look::Airy);
         let mut lines = self.heading(beside, width, look);
@@ -389,7 +394,13 @@ impl List {
                 }
             }
             at.push(lines.len());
-            lines.extend(item.lines(if n < values { models } else { beside }, width, look));
+            let column = if n < values {
+                aligned
+                    .map(|at| at.min(width.saturating_sub(item.says.width()).max(item.ends() + 1)))
+            } else {
+                beside
+            };
+            lines.extend(item.lines(column, width, look));
         }
         Rows {
             lines,

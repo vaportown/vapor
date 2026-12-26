@@ -716,6 +716,56 @@ fn local_is_the_default_when_it_is_the_only_model() {
 
 // [prompt.default]
 #[tokio::test]
+async fn best_uses_persistent_only_where_codex_offers_it() {
+    let place = Place::new();
+    place
+        .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
+        .await;
+    let levels = |efforts: &[&str]| {
+        place.write(
+            ".cache/vapor/models.json",
+            &json!({
+                "codex:a": {"folder": "", "program": "", "asked": 1, "read": 1,
+                    "offers": [{"login": "codex:a", "family": "astra",
+                        "release": "gpt-6.3-astra", "efforts": efforts}]}
+            }),
+        );
+    };
+    let state = &place.1;
+    let expect = |level| {
+        let start = choices(state).default;
+        assert_eq!(start.effort, Some(level));
+        assert_eq!(usual(state, Family::Astra), Some(level));
+        let settings = crate::settings::read(state).quality.unwrap();
+        assert_eq!(
+            settings.means(settings.value),
+            format!("Astra at {}", level.name())
+        );
+        let offer = Lists::read(place.0.path())
+            .offer(&AccountId("codex:a".into()), Family::Astra)
+            .unwrap();
+        let args = offer.args(&wish(&start).unwrap());
+        assert_eq!(
+            args[3],
+            format!("model_reasoning_effort=\"{}\"", level.name())
+        );
+    };
+    levels(&["medium", "max", "ultra", "persistent"]);
+    expect(Effort::Persistent);
+    levels(&["medium", "xhigh", "max", "ultra"]);
+    expect(Effort::Max);
+    levels(&["medium", "high"]);
+    expect(Effort::High);
+    levels(&["medium", "max", "persistent"]);
+    place.write(
+        ".config/vapor/settings.json",
+        &json!({"model-quality": "balanced"}),
+    );
+    expect(Effort::Medium);
+}
+
+// [prompt.default]
+#[tokio::test]
 async fn the_default_follows_the_logins_until_the_person_sets_one() {
     let place = Place::new();
     let default = |state: &DaemonState| choices(state).default;
@@ -724,7 +774,7 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
         .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
         .await;
     assert_eq!(default(&place.1).target, Target::Model(Family::Astra));
-    assert_eq!(default(&place.1).effort, Some(Effort::Max));
+    assert_eq!(default(&place.1).effort, Some(Effort::Persistent));
 
     let astra = choice(Family::Astra, Effort::Max, "/src/api");
     assert_eq!(

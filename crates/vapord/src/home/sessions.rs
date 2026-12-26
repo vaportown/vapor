@@ -1030,7 +1030,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         },
         effort: match &launch {
             Some(ran) => ran.effort,
-            None => started.and_then(|started| started.effort),
+            None => started.as_ref().and_then(Started::choice_effort),
         },
         ultra,
         launch,

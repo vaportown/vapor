@@ -454,6 +454,19 @@ fn a_registration_shows_what_ran_without_changing_the_request() {
 
 // [sessions.options]
 #[test]
+fn persistent_is_visible_before_the_first_launch_report() {
+    let mut row = task("one");
+    row.provider = ProviderKind::Codex;
+    let wanted = Started::new(Family::Astra, Some(Effort::Persistent));
+    row.facets.insert(Started::FACET.into(), json!(wanted));
+    assert_eq!(
+        session(&row, &Panes::of(None)).effort,
+        Some(Effort::Persistent)
+    );
+}
+
+// [sessions.options]
+#[test]
 fn a_resumed_session_does_not_show_a_level_the_client_did_not_get() {
     use vapor_proto::dispatch::Launched;
     let mut row = task("one");

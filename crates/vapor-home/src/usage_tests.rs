@@ -1467,7 +1467,7 @@ fn the_settings_take_the_place_of_the_logins() {
     assert_eq!(
         text(&part.lines(&home, &alone)),
         " Model quality for new sessions
->(•) Best      Opus and Astra max, Neon xhigh.
+>(•) Best   Opus max, Astra persistent, Neon xhigh.
  ( ) Balanced  Opus, Astra, and Neon at medium.
 
  Vapor does these without asking.

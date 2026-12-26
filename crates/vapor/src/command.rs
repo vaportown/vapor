@@ -2267,6 +2267,13 @@ async fn run_provider(
     } else if restore.is_none() && handover.is_none() {
         let shown = vapor_providers::model_cache::client(provider);
         config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
+        if provider == ProviderKind::Codex
+            && !reopens
+            && config.first_login.is_none()
+            && crate::rex::typed::fresh_codex(&extra_args)
+        {
+            config.started = settings::codex_start(&client).await;
+        }
     }
     // The checkpoint has only what the last login made of the person's choice.
     if let Some(item) = &restore
