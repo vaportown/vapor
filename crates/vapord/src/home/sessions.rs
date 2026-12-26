@@ -163,28 +163,13 @@ fn matching_in(
     let layout = rex_link::layout(state);
     let panes = Panes::of(layout.as_deref());
     let is_closed = |session: &Session| session.state == SessionState::Closed;
-    let mut rows = Vec::new();
-    state.with_tasks(|tasks| {
-        for task in tasks.records().filter(|task| is_here(state, task)) {
-            let (mut session, source) = (session(task, &panes), Source::of(task));
-            if open_too {
-                // It can repeat a client's question, and every program can read what this finds.
-                session.summary = vapor_core::activity::shorten_message(&session.summary);
-            }
-            // Older records can name a conversation to search without its login to reopen it.
-            let history = open_too && session.role.is_none() && source.conversation.is_some();
-            if !is_closed(&session) || history || can_reopen(task) {
-                rows.push((session, source));
-            }
+    let mut rows = searchable(state, open_too, |task| {
+        let mut session = session(task, &panes);
+        if open_too {
+            // It can repeat a client's question, and every program can read what this finds.
+            session.summary = vapor_core::activity::shorten_message(&session.summary);
         }
-    });
-    rows.sort_by_key(|(session, _)| (is_closed(session), Reverse(session.updated)));
-    // A conversation may have a record for each time it was resumed. The open one stands for
-    // all, or else the newest.
-    let mut seen = HashSet::new();
-    rows.retain(|(_, source)| match &source.conversation {
-        Some(id) => seen.insert(id.clone()),
-        None => true,
+        session
     });
     rows.retain(|(session, _)| {
         (open_too || is_closed(session))
@@ -224,11 +209,65 @@ fn matching_in(
     (sessions.collect(), chapters)
 }
 
+/// The open session stands for a resumed conversation, or else the newest.
+/// Choose it before filtering by project. A second folder may have an old record.
+fn searchable<T>(
+    state: &DaemonState,
+    open_too: bool,
+    row: impl Fn(&TaskRecord) -> T,
+) -> Vec<(T, Source)> {
+    let mut rows = Vec::new();
+    state.with_tasks(|tasks| {
+        for task in tasks.records().filter(|task| is_here(state, task)) {
+            let source = Source::of(task);
+            let closed = state_of(task) == SessionState::Closed;
+            // Older records can name a conversation to search without its login to reopen it.
+            let history = open_too && mission_of(task).is_none() && source.conversation.is_some();
+            if !closed || history || can_reopen(task) {
+                let order = (closed, Reverse(updated(task, closed)));
+                rows.push((order, row(task), source));
+            }
+        }
+    });
+    rows.sort_by_key(|(order, ..)| *order);
+    let mut seen = HashSet::new();
+    rows.into_iter()
+        .filter(|(_, _, source)| {
+            source
+                .conversation
+                .as_ref()
+                .is_none_or(|id| seen.insert(id.clone()))
+        })
+        .map(|(_, row, source)| (row, source))
+        .collect()
+}
+
 /// A mission lists its workers itself. Its chat can lead back to the mission.
 fn can_reopen(task: &TaskRecord) -> bool {
     match mission_of(task) {
         Some((_, role)) => role != Role::Worker,
         None => actions::conversation(task).is_some() || !task.prompt.trim().is_empty(),
+    }
+}
+
+/// Search only the summaries that belong to this project. Leave the task lock
+/// before resolving folders and never copy the prompt or the client output.
+pub(crate) fn project_chapters(
+    state: &DaemonState,
+    session: Option<&str>,
+    mut belongs: impl FnMut(&str) -> bool,
+    mut visit: impl FnMut(Chapter),
+) {
+    let sources: Vec<_> = searchable(state, true, |task| task.cwd.clone())
+        .into_iter()
+        .filter(|(folder, source)| session.is_none_or(|id| id == source.session) && belongs(folder))
+        .map(|(_, source)| source)
+        .collect();
+    for batch in sources.chunks(16) {
+        let stories = state.home_kept().read_stories(state, batch, false);
+        for (source, story) in batch.iter().zip(stories) {
+            story.numbered(&source.session).for_each(&mut visit);
+        }
     }
 }
 
@@ -411,7 +450,7 @@ fn chapter_title(
     let mut first = None;
     for source in talks {
         let lane = shelf.lane(&state.host_id().0, &source);
-        if shelf.lanes.get(&source)?.checked != shelf.revision {
+        if !shelf.current(&source) {
             return None;
         }
         for chapter in &lane.chapters {
@@ -536,6 +575,15 @@ impl Kept {
         state: &DaemonState,
         sources: impl IntoIterator<Item = &'a Source>,
     ) -> Vec<Story> {
+        self.read_stories(state, sources, true)
+    }
+
+    fn read_stories<'a>(
+        &self,
+        state: &DaemonState,
+        sources: impl IntoIterator<Item = &'a Source>,
+        allow_stale: bool,
+    ) -> Vec<Story> {
         let mut past = lock(&self.past);
         let talks = sources.into_iter().map(|of| of.talks(state, &mut past));
         let talks: Vec<_> = talks.collect();
@@ -544,8 +592,14 @@ impl Kept {
         shelf.check(state);
         let host = &state.host_id().0;
         let stories = talks.iter().map(|talks| {
-            let lanes = talks.iter().map(|id| shelf.lane(host, id));
-            Story(lanes.collect())
+            let lanes = talks.iter().map(|id| shelf.lane(host, id)).collect();
+            // A screen can keep its last view if a read fails. A citation needs
+            // a current summary and the complete sequence for its chapter number.
+            if allow_stale || talks.iter().all(|id| shelf.current(id)) {
+                Story(lanes)
+            } else {
+                Story(Vec::new())
+            }
         });
         stories.collect()
     }
@@ -628,6 +682,14 @@ impl Shelf {
             // It can't be read now. Show what is known, and open it again next time.
             _ => self.index = None,
         }
+    }
+
+    fn current(&self, id: &str) -> bool {
+        self.index.is_some()
+            && self
+                .lanes
+                .get(id)
+                .is_some_and(|lane| lane.checked == self.revision)
     }
 
     fn lane(&mut self, host: &str, id: &str) -> Arc<Lane> {
@@ -914,6 +976,14 @@ pub(super) fn started(task: &TaskRecord) -> Option<Started> {
     })
 }
 
+fn updated(task: &TaskRecord, closed: bool) -> Secs {
+    if closed {
+        task.updated_at_secs
+    } else {
+        crate::tasks::state_since(task)
+    }
+}
+
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
     use vapor_proto::dispatch::Launched;
     let (client, started) = (client(task), started(task));
@@ -959,11 +1029,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             _ => panes.place(task),
         },
         started: task.created_at_secs,
-        updated: if state == SessionState::Closed {
-            task.updated_at_secs
-        } else {
-            crate::tasks::state_since(task)
-        },
+        updated: updated(task, state == SessionState::Closed),
         summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,

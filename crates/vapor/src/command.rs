@@ -73,6 +73,7 @@ enum Command {
     },
     Settings(Vec<String>),
     Mission(Vec<String>),
+    Field(Vec<String>),
     Search {
         query: String,
         project: Option<String>,
@@ -187,7 +188,6 @@ enum Command {
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
 /// is what an agent acts on, so it says what to do instead. They go after one release.
 const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
-const FIELD_GONE: &str = "Field left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
 const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -253,7 +253,7 @@ where
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => Err(FORUM_GONE.into()),
-        "field" => Err(FIELD_GONE.into()),
+        "field" => Ok(Command::Field(iter.collect())),
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
         gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
@@ -1420,6 +1420,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::Settings(args) => settings::run(&args).await,
+        Command::Field(args) => crate::field::run(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
             println!("{}", crate::embedded_text::help()?);
@@ -3973,12 +3974,11 @@ mod tests {
     }
 
     #[test]
-    fn forum_field_and_files_say_what_to_use_now() {
+    fn retired_commands_say_what_to_use() {
         for (args, say) in [
             (&["forum"][..], FORUM_GONE),
             (&["forum", "post", "--title", "x"], FORUM_GONE),
             (&["ask", "--forum", "Which one?"], FORUM_GONE),
-            (&["field", "select", "x"], FIELD_GONE),
             (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
             (&["report", "--help"], vapor_notify::REPORT_GONE),
             (&["files", "add", "report.md"], FILES_GONE),

@@ -666,7 +666,7 @@ fn a_session_without_usage_says_when_it_returns() {
     }
 }
 
-// [sessions.filter]
+// [sessions.search]
 #[test]
 fn the_filter_shows_the_working_the_done_and_the_closed_ones() {
     let home = busy();
@@ -690,7 +690,7 @@ fn the_filter_shows_the_working_the_done_and_the_closed_ones() {
     assert_eq!((pill(&part, &home), part.show), (None, Show::All));
 }
 
-// [sessions.filter] [screen.tap]
+// [sessions.search] [screen.tap]
 #[test]
 fn a_tap_on_a_count_filters_and_a_second_one_shows_all_again() {
     let home = busy();
@@ -714,7 +714,7 @@ fn a_tap_on_a_count_filters_and_a_second_one_shows_all_again() {
     assert_eq!((part.show, part.open()), (Show::All, false));
 }
 
-// [sessions.filter]
+// [sessions.search]
 #[test]
 fn a_filter_that_shows_nothing_says_so() {
     let mut home = busy();
@@ -730,7 +730,7 @@ fn a_filter_that_shows_nothing_says_so() {
     assert!(draw(&part, &home, 75).ends_with("\n>No closed sessions."));
 }
 
-// [sessions.filter]
+// [sessions.search]
 #[test]
 fn the_last_update_puts_the_newest_first() {
     let home = busy();

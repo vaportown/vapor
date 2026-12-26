@@ -1,0 +1,236 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A project shares one decision per topic and at most one hour of work per file.
+//! The writer checks both under SQLite's write lock. A reader can ask what was
+//! current before a given time, even after a decision changed or work ended.
+
+use crate::{
+    VaporStore,
+    sqlite_ffi::{SqlRow, SqlVal, SqliteConn},
+};
+use std::collections::HashSet;
+use vapor_proto::field::{Draft, Entry, Kind, PAGE, Query, chapter_id, valid_id};
+
+pub struct FieldPage {
+    pub entries: Vec<Entry>,
+    pub more: bool,
+    /// A chapter can match even if its record is on another page or uses
+    /// different words. Read both under the same lock before a writer can
+    /// replace a decision and change its source.
+    pub sources: HashSet<String>,
+}
+
+const SELECT: &str =
+    "SELECT id,at,session,kind,topic,body,file,source,replaces,expires,ended FROM field_entries";
+
+fn entry(row: &SqlRow, as_of: u64) -> Result<Entry, String> {
+    let number = |i| (row.get_u64(i) != 0).then(|| row.get_u64(i));
+    let expires = number(9);
+    let ended = number(10).or(expires).filter(|end| *end <= as_of);
+    Ok(Entry {
+        id: row.get_u64(0),
+        at: row.get_u64(1),
+        session: row.get_opt_string(2),
+        draft: Draft {
+            kind: match row.text(3) {
+                "decision" => Kind::Decision,
+                "note" => Kind::Note,
+                "work" => Kind::Work,
+                _ => return Err("Unknown Field entry.".into()),
+            },
+            topic: row.get_string(4),
+            text: row.get_string(5),
+            file: row.get_opt_string(6),
+            source: row.get_opt_string(7),
+            replaces: number(8),
+        },
+        expires,
+        ended,
+    })
+}
+
+fn one(conn: &SqliteConn, project: &str, id: u64, at: u64) -> Result<Entry, String> {
+    let rows = conn.query(
+        &format!("{SELECT} WHERE project=?1 AND id=?2"),
+        &[project.into(), id.into()],
+    )?;
+    entry(rows.first().ok_or("No such entry in this project.")?, at)
+}
+
+impl VaporStore {
+    pub fn field_write(
+        &self,
+        project: &str,
+        session: Option<&str>,
+        draft: &Draft,
+        now: impl FnOnce() -> u64,
+    ) -> Result<Entry, String> {
+        draft.check()?;
+        self.lock().conn.with_tx(|conn| {
+            let at = now();
+            let mut expires = SqlVal::Null;
+            let mut file = draft.file.clone();
+            match draft.kind {
+                Kind::Decision => {
+                    let current = conn.query(
+                        "SELECT id,session,file FROM field_entries WHERE project=?1 AND topic=?2 AND kind='decision' AND ended IS NULL",
+                        &[project.into(), draft.topic.as_str().into()])?;
+                    if let Some(row) = current.first() {
+                        let id = row.get_u64(0);
+                        if row.get_opt_string(1).is_none() && session.is_some() {
+                            return Err("Only the person can replace this decision. Add a note instead.".into());
+                        }
+                        if draft.replaces != Some(id) {
+                            return Err(format!("Read decision #{id} before using --replaces {id}."));
+                        }
+                        file = file.or_else(|| row.get_opt_string(2));
+                        conn.execute("UPDATE field_entries SET ended=?1 WHERE id=?2", &[at.into(), id.into()])?;
+                    } else if draft.replaces.is_some() {
+                        return Err("This topic has no decision to replace.".into());
+                    }
+                }
+                Kind::Work => {
+                    let active = conn.query(
+                        "SELECT id FROM field_entries WHERE project=?1 AND file=?2 AND kind='work' AND ended IS NULL AND expires>?3 LIMIT 1",
+                        &[project.into(), file.clone().into(), at.into()])?;
+                    if let Some(row) = active.first() {
+                        return Err(format!("Work #{} is in progress. Run vapor field to see who is working on the file.", row.get_u64(0)));
+                    }
+                    expires = (at + 3600).into();
+                }
+                Kind::Note => {
+                    // A retry after a lost reply returns the writer's last identical note.
+                    let last = conn.query(&format!("{SELECT} WHERE project=?1 AND topic=?2 AND session IS ?3 AND kind='note' ORDER BY id DESC LIMIT 1"),
+                        &[project.into(), draft.topic.as_str().into(), session.map(str::to_owned).into()])?;
+                    if let Some(row) = last.first() {
+                        let last = entry(row, at)?;
+                        if last.draft == *draft {
+                            return Ok(last);
+                        }
+                    }
+                }
+            }
+            let saved = conn.query(
+                "INSERT INTO field_entries(project,session,at,kind,topic,body,file,source,replaces,expires)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) RETURNING id",
+                &[project.into(), session.map(str::to_owned).into(), at.into(), draft.kind.name().into(),
+                  draft.topic.as_str().into(), draft.text.as_str().into(), file.into(), draft.source.clone().into(),
+                  draft.replaces.map_or(SqlVal::Null, Into::into), expires])?;
+            one(conn, project, saved[0].get_u64(0), at)
+        })
+    }
+
+    pub fn field_done(
+        &self,
+        project: &str,
+        session: Option<&str>,
+        id: u64,
+        now: impl FnOnce() -> u64,
+    ) -> Result<Entry, String> {
+        if !valid_id(id) {
+            return Err("Give the number of the work to finish.".into());
+        }
+        self.lock().conn.with_tx(|conn| {
+            let at = now();
+            let found = one(conn, project, id, at)?;
+            if found.draft.kind != Kind::Work
+                || found.ended.is_some()
+                || (session.is_some() && session != found.session.as_deref())
+            {
+                return Err(
+                    "Only the session doing this work or the person can finish active work.".into(),
+                );
+            }
+            conn.execute(
+                "UPDATE field_entries SET ended=?1 WHERE id=?2",
+                &[at.into(), id.into()],
+            )?;
+            one(conn, project, id, at)
+        })
+    }
+
+    pub fn field_read(&self, project: &str, q: &Query, now: u64) -> Result<FieldPage, String> {
+        q.check()?;
+        let at = q.until.map_or(now, |until| now.min(until - 1));
+        let mut sql = format!("{SELECT} WHERE project=?1 AND at>=?2 AND at<=?3");
+        let mut args = vec![project.into(), q.since.into(), at.into()];
+        if !q.history {
+            sql.push_str(" AND (ended IS NULL OR ended>?3) AND (expires IS NULL OR expires>?3)");
+        }
+        for (column, value) in [
+            ("kind", q.kind.map(Kind::name)),
+            ("file", q.file.as_deref()),
+            ("topic", q.topic.as_deref()),
+            ("session", q.session.as_deref()),
+            ("source", q.source.as_deref()),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(&format!(" AND {column}=?"));
+                args.push(value.into());
+            }
+        }
+        if !q.words.is_empty() {
+            sql.push_str(" AND instr(lower(topic||char(10)||body||char(10)||coalesce(file,'')||char(10)||coalesce(source,'')),lower(?))>0");
+            args.push(q.words.as_str().into());
+        }
+        if !q.history && q.words.is_empty() {
+            sql.push_str(
+                " ORDER BY CASE kind WHEN 'work' THEN 0 WHEN 'decision' THEN 1 ELSE 2 END, id DESC",
+            );
+        } else {
+            sql.push_str(" ORDER BY id DESC");
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
+        args.push((PAGE as u64 + 1).into());
+        args.push((u64::from(q.page) * PAGE as u64).into());
+        let store = self.lock();
+        let rows = store.conn.query(&sql, &args)?;
+        let sources = if q.chapters
+            && q.kind.is_none()
+            && (q.file.is_some() || q.topic.is_some())
+            && q.source.as_deref().is_none_or(chapter_id)
+        {
+            field_sources(&store.conn, project, q, at)?
+        } else {
+            HashSet::new()
+        };
+        drop(store);
+        let entries = rows
+            .iter()
+            .take(PAGE)
+            .map(|row| entry(row, at))
+            .collect::<Result<_, _>>()?;
+        Ok(FieldPage {
+            entries,
+            more: rows.len() > PAGE,
+            sources,
+        })
+    }
+}
+
+fn field_sources(
+    conn: &SqliteConn,
+    project: &str,
+    q: &Query,
+    at: u64,
+) -> Result<HashSet<String>, String> {
+    let rows = conn.query(
+        "SELECT DISTINCT source FROM field_entries
+             WHERE project=?1 AND source GLOB 'ch-*' AND at<=?2
+               AND (?3 OR ended IS NULL OR ended>?2)
+               AND (?3 OR expires IS NULL OR expires>?2)
+               AND (?4 IS NULL OR file=?4) AND (?5 IS NULL OR topic=?5)",
+        &[
+            project.into(),
+            at.into(),
+            q.history.into(),
+            q.file.clone().into(),
+            q.topic.clone().into(),
+        ],
+    )?;
+    Ok(rows.into_iter().map(|row| row.get_string(0)).collect())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1224,3 +1224,169 @@ async fn a_second_yes_keeps_the_limits_a_person_chose() {
         ("claude", 50_000_000)
     );
 }
+
+// [field.project]
+#[tokio::test]
+async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use vapor_proto::field::ROUTE;
+
+    let book = Book::new();
+    let state = &book.state;
+    state.set_local_token("person".into());
+    let folder = book._dir.path().join("app");
+    let other = book._dir.path().join("other/app");
+    for path in [&folder, &other] {
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+    }
+    let mut writer = task("writer");
+    writer.cwd = folder.display().to_string();
+    writer.session_id = Some(SessionId("one".into()));
+    writer.host_id = Some(state.host_id().clone());
+    let talk = book.talk(&mut writer, 1);
+    let (wrapper, agent) = state.tokens().issue("one", "report").unwrap().unwrap();
+    let mut earlier = task("earlier");
+    earlier.cwd = folder.display().to_string();
+    earlier.state = TaskState::Exited;
+    let before = book.talk(&mut earlier, 3);
+    book.write_at(
+        &before,
+        1,
+        90,
+        "Change src/lexer.rs:42, skip src/lexer.rs.bak",
+        None,
+    );
+    let mut elsewhere = task("elsewhere");
+    elsewhere.cwd = other.display().to_string();
+    let second = book.talk(&mut elsewhere, 2);
+    book.write_at(&talk, 1, 101, "Server asks for a delay", None);
+    book.write_at(&second, 1, 102, "Delay in another project", None);
+
+    let app = crate::http::router(state.clone());
+    let send = |who: &str, root: &Path, action: Value| {
+        let req = Request::post(ROUTE)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {who}"))
+            .body(Body::from(
+                json!({"folder":root,"action":action}).to_string(),
+            ))
+            .unwrap();
+        let reply = app.clone().oneshot(req);
+        async move {
+            let r = reply.await.unwrap();
+            let status = r.status();
+            let body = to_bytes(r.into_body(), 65536).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let read = json!({"read":{"words":"delay", "chapters":true, "since":101, "until":103}});
+    assert_eq!(
+        send("unknown", &folder, read.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&wrapper, &folder, read.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // A session's request cannot name a second project, even one with the same folder name.
+    let (status, seen) = send(&agent, &other, read.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["chapters"].as_array().unwrap().len(), 1);
+    let chapter = &seen["chapters"][0];
+    assert_eq!(chapter["session"], "writer");
+    assert_eq!(chapter["number"], 1);
+    assert!(!seen.to_string().contains(&writer.prompt));
+
+    let (_, mention) = send(
+        "person",
+        &folder,
+        json!({"read":{"file":"src/lexer.rs", "chapters":true}}),
+    )
+    .await;
+    assert_eq!(mention["chapters"][0]["session"], "earlier");
+    assert_eq!(mention["chapters"][0]["file_mention"], true);
+    let (_, miss) = send(
+        "person",
+        &folder,
+        json!({"read":{"file":"lexer.rs", "chapters":true}}),
+    )
+    .await;
+    assert!(miss["chapters"].as_array().unwrap().is_empty());
+
+    let note = json!({"write":{"kind":"note","topic":"retries","file":"src/parser.rs",
+        "text":"Wait before trying again.","source":chapter["source"]}});
+    let (status, written) = send(&agent, &other, note.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["entries"][0]["session"], "writer");
+    assert_eq!(
+        send("person", &other, note.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let file = json!({"read":{"file":"src/parser.rs","chapters":true}});
+    let (_, board) = send("person", &folder, file.clone()).await;
+    assert_eq!(board["chapters"][0], *chapter);
+    assert_eq!(board["entries"], written["entries"]);
+    let (_, unrelated) = send("person", &other, file.clone()).await;
+    assert!(unrelated["entries"].as_array().unwrap().is_empty());
+    assert!(unrelated["chapters"].as_array().unwrap().is_empty());
+    let (_, hit) = send(
+        "person",
+        &folder,
+        json!({"read":{"topic":"retries","words":"delay","chapters":true}}),
+    )
+    .await;
+    assert_eq!(hit["chapters"][0], *chapter);
+    assert!(hit["entries"].as_array().unwrap().is_empty());
+
+    book.write_at(&talk, 2, 102, "Use a delay only on overload", None);
+    let (_, changed) = send("person", &folder, file).await;
+    assert_eq!(changed["entries"], written["entries"]);
+    assert!(changed["chapters"].as_array().unwrap().is_empty());
+    assert_eq!(
+        send(&agent, &folder, note.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    book.index
+        .history_forget(&state.host_id().0, &talk)
+        .unwrap();
+    let (_, forgotten) = send(&agent, &folder, read.clone()).await;
+    assert!(forgotten["chapters"].as_array().unwrap().is_empty());
+
+    let mut forged = note;
+    forged["write"]["session"] = json!("somebody");
+    assert_eq!(
+        send(&agent, &folder, forged).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    writer.state = TaskState::Exited;
+    put(state, &writer);
+    assert_eq!(send(&agent, &folder, read).await.0, StatusCode::FORBIDDEN);
+}
+
+// [field.project]
+#[test]
+fn field_uses_the_same_visible_conversations_as_session_search() {
+    let book = Book::new();
+    let mut older = task("previous");
+    older.state = TaskState::Exited;
+    let talk = book.talk(&mut older, 1);
+    book.write(&talk, 1, "Upload failed", None);
+    book.talk(&mut task("resumed"), 1);
+    let mut worker = task("worker");
+    worker.state = TaskState::Exited;
+    worker
+        .facets
+        .insert(missions::FACET.into(), missions::facet("one", Role::Worker));
+    let hidden = book.talk(&mut worker, 2);
+    book.write(&hidden, 1, "Upload in a mission", None);
+
+    let mut result = Vec::new();
+    project_chapters(&book.state, None, |_| true, |c| result.push(c.session));
+    assert_eq!(result, ["resumed"]);
+    assert_eq!(search(&book.state, "Upload").0.len(), 1);
+}
