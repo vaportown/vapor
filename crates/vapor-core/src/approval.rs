@@ -3387,7 +3387,9 @@ pub(crate) fn carries_credential(kind: ApprovalActionKind, request: &str) -> boo
     if keyed {
         return true;
     }
-    if kind != ApprovalActionKind::Command {
+    // Every credential option below needs a literal dash. Joining lines and
+    // removing quotes can bring characters together, but cannot add a dash.
+    if kind != ApprovalActionKind::Command || !request.contains('-') {
         return false;
     }
     let line = join_continuations(request);
@@ -3612,6 +3614,23 @@ mod tests {
 
     fn floor(command: &str) -> Option<&'static str> {
         hard_floor(Command, command, CWD, HOME)
+    }
+
+    // [approvals.person]
+    #[test]
+    fn credential_checks_keep_keys_without_dashes_and_split_options() {
+        for prefix in KEY_PREFIXES {
+            let request = format!("echo {prefix}{}", "a".repeat(9));
+            assert_eq!(floor(&request), Some(SECRETS), "{prefix}");
+        }
+        for command in [
+            "curl -\\\nH 'Authorization: example'",
+            "curl '-'u name:example",
+            "echo ok && curl --he'ad'er='Cookie: example'",
+        ] {
+            assert_eq!(floor(command), Some(SECRETS), "{command}");
+        }
+        assert_eq!(floor("cat notes.txt"), None);
     }
 
     #[test]
