@@ -72,6 +72,24 @@ final class RexDistributionTests: XCTestCase {
     }
     #endif
 
+    // [settings.first-run] Finder doesn't source a shell profile.
+    func testFinderAndSetupUseTheSameRexCommand() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let command = root.appendingPathComponent(".local/bin/rex")
+        try FileManager.default.createDirectory(at: command.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data().write(to: command)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
+        let finder = ["HOME": root.path, "PATH": "/usr/bin:/bin:/custom"]
+        let env = PTYSession.buildChildEnvironment(inherited: finder, bundled: true)
+        let path = try XCTUnwrap(env["PATH"]).components(separatedBy: ":")
+        XCTAssertEqual(path.first, command.deletingLastPathComponent().path)
+        XCTAssertTrue(path.contains("/opt/homebrew/bin"))
+        XCTAssertEqual(path.last, "/custom")
+        XCTAssertEqual(RexInstaller.installedURL(application: root.appendingPathComponent("Rex.app"),
+                                                 searchDirectories: path), command)
+        XCTAssertEqual(PTYSession.buildChildEnvironment(inherited: finder, bundled: false)["PATH"], finder["PATH"])
+    }
 
     func testRexDiscoveryAndInstallRequireAnExecutableServer() async throws {
         let files = FileManager.default

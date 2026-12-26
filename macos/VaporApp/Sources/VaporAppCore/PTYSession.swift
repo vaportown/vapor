@@ -440,8 +440,21 @@ public final class PTYSession: @unchecked Sendable {
 
     // MARK: - Spawning
 
-    public static func buildChildEnvironment(overrides: [String: String]? = nil) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+    public static func buildChildEnvironment(
+        overrides: [String: String]? = nil,
+        inherited: [String: String] = ProcessInfo.processInfo.environment,
+        bundled: Bool = FileManager.default.isExecutableFile(
+            atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/vapor").path)
+    ) -> [String: String] {
+        var env = inherited
+        if bundled {
+            // Finder has no shell profile. Keep Rex discovery in the embedded
+            // screen consistent with setup and the managed service.
+            let home = env["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
+            let managed = RexInstaller.managedCommandDirectories(home: home)
+            let extra = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { !managed.contains($0) }
+            env["PATH"] = (managed + extra).joined(separator: ":")
+        }
         for key in strippedSessionEnvKeys {
             env.removeValue(forKey: key)
         }

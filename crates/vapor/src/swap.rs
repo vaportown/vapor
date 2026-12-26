@@ -942,6 +942,22 @@ const HOLDS_A_MESSAGE: &str = "Codex holds a message that it hasn't sent. Take i
 const NEW_CONVERSATION: &str =
     "Codex refused the conversation of another login. The work goes on in a new one.";
 
+// A drag install has no shell links. The client must be able to run the
+// commands in its primer, even when Rex started the wrapper by absolute path.
+fn bundled_cli_on_path(cmd: &mut CommandBuilder, program: &Path) {
+    let Some(helpers) = vapor_os::paths::app_helpers(program) else {
+        return;
+    };
+    let inherited = cmd
+        .get_env("PATH")
+        .into_iter()
+        .flat_map(std::env::split_paths);
+    let dirs = std::iter::once(helpers.to_path_buf()).chain(inherited.filter(|dir| dir != helpers));
+    if let Ok(path) = std::env::join_paths(dirs) {
+        cmd.env("PATH", path);
+    }
+}
+
 impl LivePty {
     fn spawn(
         spec: &SpawnSpec,
@@ -997,6 +1013,9 @@ impl LivePty {
         }
         for (k, v) in &spec.env {
             cmd.env(k, v);
+        }
+        if let Ok(program) = std::env::current_exe() {
+            bundled_cli_on_path(&mut cmd, &program);
         }
         renderer::only_one(&mut cmd, spec);
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
@@ -11966,6 +11985,26 @@ mod tests {
     mod second_reading;
     mod wish;
     mod worker;
+
+    #[test]
+    fn a_session_from_the_app_can_find_its_own_cli() {
+        let mut cmd = CommandBuilder::new("claude");
+        cmd.env("PATH", "/usr/bin:/bin");
+        bundled_cli_on_path(&mut cmd, Path::new("/usr/local/bin/vapor"));
+        assert_eq!(cmd.get_env("PATH").unwrap(), "/usr/bin:/bin");
+        let program = Path::new("/Applications/Vapor.app/Contents/Helpers/vapor");
+        bundled_cli_on_path(&mut cmd, program);
+        bundled_cli_on_path(&mut cmd, program);
+        let paths: Vec<_> = std::env::split_paths(cmd.get_env("PATH").unwrap()).collect();
+        assert_eq!(
+            paths,
+            [
+                program.parent().unwrap(),
+                Path::new("/usr/bin"),
+                Path::new("/bin")
+            ]
+        );
+    }
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {

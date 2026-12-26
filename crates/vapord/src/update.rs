@@ -102,12 +102,7 @@ pub fn forget_start() {
 // Sparkle updates this whole directory. The service follows its command
 // through the same quiet restart as an installer-managed update.
 fn app_runtime(program: &Path) -> bool {
-    program.ends_with("Contents/Helpers/vapord")
-        && program
-            .ancestors()
-            .nth(3)
-            .and_then(Path::extension)
-            .is_some_and(|ext| ext == "app")
+    program.ends_with("vapord") && vapor_os::paths::app_helpers(program).is_some()
 }
 
 /// Remembers the command this daemon runs as, when it is an installed release: the
