@@ -264,6 +264,31 @@ assert(not close("runs").done.stays and rex_2.did("block.close").block_id == "ru
 assert(not close("packaged").done.stays and rex_2.did("block.close").block_id == "packaged")
 assert(close("daemon").done.stays and not rex_2.did("block.close"))
 assert(not close("over").done.stays and rex_2.did("block.close").block_id == "over")
+-- [sessions.rex-untouched] A sweep can race a restart, including in a pane
+-- whose previous program left an exit code. Never send the new program input.
+local function collect(info)
+  rex_2.panes.old = info
+  local reply = rex_2.ask({ run = "close", group = "g", block = "old", ended_only = true })
+  assert(not rex_2.did("session.destroy"))
+  for _, call in ipairs(rex_2.calls) do
+    assert(call.method ~= "block.method" or call.p.method == "process")
+  end
+  return rex_2.did("block.close"), reply
+end
+for _, info in ipairs({
+  vapor, installed, shell("$ "), { child = { name = "env" } }, {}, { last_exit = {} },
+  { last_exit = "unknown" }, { last_exit = { exit_code = "0" } },
+  { last_exit = { exit_code = 0.5 } }, { last_exit = ended.last_exit, child = false },
+  { last_exit = ended.last_exit, child = vapor.child },
+  { last_exit = ended.last_exit, foreground = vapor.foreground },
+}) do
+  assert(not collect(info), "collected a live or unconfirmed pane")
+end
+rex_2.timeout = "old"
+assert(not collect(ended))
+rex_2.timeout = nil
+assert(collect(ended).block_id == "old")
+assert(collect({ last_exit = { exit_code = -1 } }).block_id == "old")
 rex_2.stop()
 
 local rex_3 = start({})
@@ -277,6 +302,13 @@ end
 assert(not stays("after_success", 0), "nobody needs the tab of a finished sign-in")
 assert(stays("after_success", 1), "nobody can read why the sign-in failed")
 assert(stays("never", 0) and stays("never", 1) and not stays("always", 1))
+-- A lost open reply must not make us forget a session pane. Screens and
+-- sign-ins have their own lifetime and never enter this list.
+local recorded = {}
+for _, message in ipairs(rex_3.said) do
+  if message.session_pane then recorded[#recorded + 1] = message.session_pane end
+end
+assert(#recorded == 2 and recorded[1].group == "g" and recorded[1].block == "new tab")
 -- A label from Vapor would count as the person's own, so a tab without a title gets none.
 for title, label in pairs({ ["Fix it"] = "Fix it", [""] = false }) do
   rex_3.ask({ run = "open", group = "g", closes = "never", title = title })

@@ -198,18 +198,32 @@ fn release(file: &File) -> io::Result<()> {
 
 /// Removes what sessions left here that nobody has started for `age`.
 pub fn sweep(home: &Path, age: Duration) -> io::Result<()> {
-    for entry in fs::read_dir(starts(home))? {
-        let entry = entry?;
-        let old = entry.metadata()?.modified()?.elapsed().unwrap_or_default() >= age;
-        if old
-            && let Some(session) = entry.file_name().to_str()
+    let old = |info: &fs::Metadata| -> io::Result<bool> {
+        Ok(info.modified()?.elapsed().unwrap_or_default() >= age)
+    };
+    let clean = |entry: fs::DirEntry| {
+        if let Some(session) = entry.file_name().to_str()
+            && path(home, session).is_ok()
+            && let Some(info) = private_file::owned_single_file(&entry.path())?
+            && old(&info)?
             && let Some((file, _)) = locked(home, session)?
         {
-            fs::remove_file(entry.path())?;
+            // A reopen can write a fresh claim between the scan and the lock.
+            if old(&file.metadata()?)? {
+                fs::remove_file(entry.path())?;
+            }
             release(&file)?;
         }
+        Ok(())
+    };
+    // An unreadable entry must not keep every later session's record.
+    let mut result = Ok(());
+    for entry in fs::read_dir(starts(home))? {
+        if let Err(error) = entry.and_then(clean) {
+            result = Err(error);
+        }
     }
-    Ok(())
+    result
 }
 
 fn starts(home: &Path) -> PathBuf {
@@ -256,11 +270,21 @@ fn open(home: &Path, session: &str) -> io::Result<File> {
 
 /// The session's file and what it holds, or nothing while another process has it.
 fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
-    let mut file = open(home, session)?;
+    lock_opened(home, session, open(home, session)?)
+}
+
+fn lock_opened(home: &Path, session: &str, mut file: File) -> io::Result<Option<(File, String)>> {
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(error),
+    }
+    // A sweep can unlink a file between open and try_lock. A claim on the
+    // unlinked file would let another wrapper start under the same name.
+    if let Some(id) = private_file::file_identity(&file.metadata()?)
+        && private_file::file_identity(&fs::symlink_metadata(path(home, session)?)?) != Some(id)
+    {
+        return Err(ErrorKind::NotFound.into());
     }
     let mut mark = String::new();
     (&mut file).take(LONGEST).read_to_string(&mut mark)?;
@@ -424,6 +448,34 @@ mod tests {
             assert!(!fence(&home, bad), "{bad:?}");
         }
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn a_wrapper_cannot_claim_a_receipt_removed_between_open_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let old = open(home, "one").unwrap();
+        sweep(home, Duration::ZERO).unwrap();
+        let _next = hold(home, "one", "one", 42).unwrap().unwrap();
+        assert!(lock_opened(home, "one", old).is_err());
+        assert!(holds(home, "one", 42));
+    }
+
+    #[test]
+    fn sweep_skips_unrelated_entries_and_files_with_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        prepare(home, "ended").unwrap();
+        prepare(home, "other").unwrap();
+        let dir = starts(home);
+        fs::hard_link(dir.join("other"), dir.join("alias")).unwrap();
+        fs::create_dir(dir.join("directory")).unwrap();
+        fs::write(dir.join(".tool"), "").unwrap();
+        sweep(home, Duration::ZERO).unwrap();
+        assert!(!dir.join("ended").exists());
+        for name in ["other", "alias", "directory", ".tool"] {
+            assert!(dir.join(name).exists(), "{name}");
+        }
     }
 
     #[test]
