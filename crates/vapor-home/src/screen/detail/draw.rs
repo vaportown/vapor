@@ -296,6 +296,13 @@ impl Screen {
                 .as_ref()
                 .unwrap_or(&draft.field)
                 .lines("reply", "Reply to this session…", &cx);
+        if draft.pending.is_some() {
+            // This is the outgoing message. It has no editable prompt.
+            for row in &mut input {
+                row.tap = None;
+                row.edge = row.edge.map(|_| '↑');
+            }
+        }
         let timing = session.and_then(|s| reader.timing(s));
         let question = session.and_then(|s| tiles::need(s, &self.home));
         let available = self.away.is_none() && !self.missed;
@@ -304,11 +311,7 @@ impl Screen {
         } else if !available {
             "Offline. Draft kept."
         } else if let Some(p) = &draft.pending {
-            match p.phase {
-                Some(Phase::Queued) => "Queued for the next turn",
-                Some(Phase::OutcomeUnknown) => "Unconfirmed. Check Rex first.",
-                _ => "Sending…",
-            }
+            p.status()
         } else if !draft.note.is_empty() {
             &draft.note
         } else if !draft.field.text().trim().is_empty()
@@ -357,7 +360,7 @@ impl Screen {
                     if narrow { " Check " } else { " Ctrl+L Check " },
                     "check",
                 ));
-                if p.phase == Some(Phase::Queued) {
+                if p.progress == Progress::Queued {
                     buttons.push(Piece::tap(
                         Tone::Text,
                         if narrow {
@@ -367,7 +370,7 @@ impl Screen {
                         },
                         "cancel",
                     ));
-                } else if p.phase == Some(Phase::OutcomeUnknown) && p.checks >= 4 {
+                } else if p.progress == Progress::Unconfirmed {
                     buttons.push(Piece::tap(
                         Tone::Text,
                         if narrow {
@@ -420,14 +423,31 @@ impl Screen {
                     ));
                 }
             }
-            let wide_note = buttons.iter().map(Piece::width).sum::<usize>() + notice.len() + 2
+            let mut label = Vec::new();
+            let mut tone = Tone::Dim;
+            if let Some(p) = &draft.pending {
+                if !available || p.progress == Progress::Unconfirmed {
+                    tone = Tone::Caution;
+                } else if self.paste_notice.is_none() {
+                    label.push(Piece::new(Tone::Working, "● "));
+                    tone = Tone::Text;
+                }
+            } else if notice == SUBMITTED {
+                tone = Tone::Good;
+            }
+            label.push(Piece::new(tone, notice));
+            let wide_note = buttons
+                .iter()
+                .chain(&label)
+                .map(Piece::width)
+                .sum::<usize>()
+                + 2
                 > usize::from(cx.width);
             if wide_note && !buttons.is_empty() && self.rows >= 10 {
-                input.insert(0, words(Tone::Caution, notice));
+                input.insert(0, Line::new("delivery", label));
                 input.push(Line::new("buttons", Vec::new()).right(buttons));
             } else {
-                input
-                    .push(Line::new("buttons", vec![Piece::new(Tone::Dim, notice)]).right(buttons));
+                input.push(Line::new("buttons", label).right(buttons));
             }
         }
         let bottom = self.rows.saturating_sub(input.len() as u16);

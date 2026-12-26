@@ -28,10 +28,56 @@ struct Draft {
     pending: Option<Pending>,
 }
 
+const SUBMITTED: &str = "✓ Submitted";
+
 struct Pending {
     key: InputKey,
-    phase: Option<Phase>,
-    checks: u8,
+    timing: Timing,
+    progress: Progress,
+    last_reply: u64,
+}
+
+// A claim removes the queued text before the terminal sees it. During that
+// interval the same request reads as outcome_unknown, even on a healthy link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Sending,
+    Queued,
+    Confirming { since: u64 },
+    Unconfirmed,
+}
+
+impl Pending {
+    fn status(&self) -> &'static str {
+        match self.progress {
+            Progress::Sending => "Sending",
+            Progress::Queued if self.timing == Timing::Queue => "Queued for the next turn",
+            Progress::Queued => "Waiting for the session",
+            Progress::Confirming { .. } => "Confirming submission",
+            Progress::Unconfirmed => "Unconfirmed. Check Rex.",
+        }
+    }
+
+    fn confirming(&self, ms: u64) -> Progress {
+        // Allow for a late echo, a late redraw after Enter, and the host
+        // reporting the result. Time in the queue uses none of this window.
+        match self.progress {
+            Progress::Confirming { since } if ms.saturating_sub(since) >= 75_000 => {
+                Progress::Unconfirmed
+            }
+            Progress::Confirming { .. } | Progress::Unconfirmed => self.progress,
+            _ => Progress::Confirming { since: ms },
+        }
+    }
+
+    fn next_check(&self, ms: u64) -> Option<u64> {
+        match self.progress {
+            Progress::Unconfirmed => None,
+            Progress::Queued if self.timing == Timing::Queue => Some(ms + 2_000),
+            Progress::Confirming { since } if ms.saturating_sub(since) >= 3_000 => Some(ms + 2_000),
+            _ => Some(ms + 500),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -221,6 +267,8 @@ impl Replies {
         else {
             return;
         };
+        // Reopening the reader can start a status read before the original
+        // response arrives. An older observation must not restore Cancel.
         let phase = match reply {
             HomeReply::Delivery { receipt } if receipt.request_id == *request_id => receipt.phase,
             HomeReply::Refused {
@@ -229,32 +277,38 @@ impl Replies {
             } if matches!(action, SessionInput::Send { .. }) => Phase::Refused,
             _ => Phase::OutcomeUnknown,
         };
-        pending.phase = Some(phase);
-        draft.note = match phase {
+        if number < pending.last_reply && matches!(phase, Phase::Queued | Phase::OutcomeUnknown) {
+            return;
+        }
+        pending.last_reply = number;
+        match phase {
+            Phase::Queued if pending.timing != Timing::Steer => pending.progress = Progress::Queued,
+            Phase::Queued | Phase::OutcomeUnknown => pending.progress = pending.confirming(ms),
             Phase::Submitted => {
                 draft.field.take();
                 draft.pending = None;
-                "Sent".into()
+                draft.note = SUBMITTED.into();
             }
-            Phase::Queued => "Queued for the next turn".into(),
-            Phase::OutcomeUnknown => "Delivery unconfirmed".into(),
             Phase::Refused | Phase::Expired | Phase::Cancelled => {
                 draft.pending = None;
-                if phase == Phase::Cancelled {
-                    "Cancelled. Draft kept."
-                } else {
-                    "Not sent. Check the session."
+                draft.note = match phase {
+                    Phase::Cancelled => "Cancelled. Draft kept.",
+                    Phase::Expired => "Expired. Draft kept.",
+                    _ => "Not sent. Check the session.",
                 }
-                .into()
+                .into();
             }
-        };
+        }
         if let Some(reader) = self
             .reader
             .as_mut()
             .filter(|r| r.id == *session && r.query.is_none())
         {
             reader.offer = None;
-            reader.next = Some(ms + 500);
+            reader.next = draft
+                .pending
+                .as_ref()
+                .map_or(Some(ms + 500), |p| p.next_check(ms));
         }
     }
 }
@@ -289,9 +343,13 @@ impl Screen {
         let Some(reader) = self.replies.reader.take() else {
             return;
         };
-        self.replies
-            .drafts
-            .retain(|_, d| !d.field.is_empty() || d.pending.is_some());
+        // A reply can finish while another session is open. Retire its
+        // confirmation only when leaving the session that owns it.
+        if self.replies.drafts[&reader.id].field.is_empty()
+            && self.replies.drafts[&reader.id].pending.is_none()
+        {
+            self.replies.drafts.remove(&reader.id);
+        }
         // A quick visit can end before a new look goes out. Keep the old
         // preview in that case, since the feed has no reason to send it twice.
         if self.look.sent.as_ref().is_some_and(|look| look.detail) {
@@ -324,12 +382,7 @@ impl Screen {
             return;
         }
         let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
-        if let Some(pending) = &mut draft.pending {
-            if pending.phase == Some(Phase::OutcomeUnknown) && pending.checks >= 4 {
-                reader.next = None;
-                return;
-            }
-            pending.checks = pending.checks.saturating_add(1);
+        if let Some(pending) = &draft.pending {
             let key = pending.key.clone();
             self.input_request(SessionInput::Check { key, cancel: false });
         } else if self.home.session(&reader.id).is_some_and(can_receive) {
@@ -395,10 +448,11 @@ impl Screen {
                 subject: input.target.subject.clone(),
                 request_id: input.request_id.clone(),
             },
-            phase: None,
-            checks: 0,
+            timing,
+            progress: Progress::Sending,
+            last_reply: 0,
         });
-        draft.note = "Sending…".into();
+        draft.note.clear();
         self.pressed = Some(arrived);
         self.input_request(SessionInput::Send { input });
     }
@@ -411,7 +465,7 @@ impl Screen {
         let Some(pending) = &self.replies.drafts[&reader.id].pending else {
             return;
         };
-        if cancel && pending.phase != Some(Phase::Queued) {
+        if cancel && pending.progress != Progress::Queued {
             return;
         }
         self.input_request(SessionInput::Check {
@@ -477,9 +531,11 @@ impl Screen {
             // A missing receipt must never turn a repeated Enter into a retry.
             Code::Char('n')
                 if key.ctrl
-                    && draft.pending.as_ref().is_some_and(|p| {
-                        p.phase == Some(Phase::OutcomeUnknown) && p.checks >= 4
-                    }) =>
+                    && reader.query.is_none()
+                    && draft
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.progress == Progress::Unconfirmed) =>
             {
                 draft.pending = None;
                 draft.field = Field::default();
