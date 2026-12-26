@@ -51,6 +51,8 @@ passes QuestionRecovery QuestionRecovery
 passes ExclusiveSlot ExclusiveSlot
 passes UpdateLifecycle UpdateLifecycle
 passes InboxDelivery InboxDelivery
+passes HomeFeedSync HomeFeedSync
+passes HomeFeedSync HomeFeedSyncMultiRow
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -91,3 +93,13 @@ fails InboxDelivery InboxDeliveryMutantLostClaim AtLeastOnceAccounting \
   '<Queue\(.*<Claim.*<WrapperCrash'
 fails InboxDelivery InboxDeliveryMutantNoExpiry EventuallySettled \
   '<Claim.*<WrapperCrash.*<WrapperRestart'
+fails HomeFeedSync HomeFeedSyncMutantStaleDelta SnapshotBeforeDelta \
+  '<Disconnect.*<OpenFeed.*<InjectStaleFirstDelta.*<ClientReceive'
+fails HomeFeedSync HomeFeedSyncMutantSeqGap SnapshotBeforeDelta \
+  '<DaemonEmitChange.*<CorruptOrGapWire.*<ClientReceive'
+fails HomeFeedSync HomeFeedSyncMutantDroppedLook EventualStateEquivalence \
+  '<ClientLook\(\{\}\).*<ClientLook\(\{"a"\}\).*<ApplyLook'
+fails HomeFeedSync HomeFeedSyncMutantSilentMismatch FormatMismatchSafe \
+  '<ToggleFormat.*<OpenFeed'
+fails HomeFeedSync HomeFeedSyncMutantLostCoalesce WakeAccountedFor \
+  '<DaemonEmitAll.*<DaemonMutate'

@@ -24,6 +24,9 @@ pub(crate) mod usage;
 pub(crate) mod used;
 pub(crate) mod views;
 
+#[cfg(test)]
+mod sync_formal_tests;
+
 pub(crate) use live::sight;
 pub(crate) use recent::screen_pids;
 
