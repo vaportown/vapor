@@ -15,8 +15,8 @@ use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Raise this when an earlier screen could not read a new feed, and in each release that changes
-/// the screen: one that is open changes to the new program only when the daemon refuses its format.
+/// Raise this for an incompatible feed and in each release that changes the screen.
+/// Older screens rely on a 426 response to start the installed program.
 pub const FORMAT: u32 = 6;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
