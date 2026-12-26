@@ -2318,6 +2318,33 @@ fn sessions_that_went_away_with_rex_come_back() {
     assert_eq!(bed.worker("w1").failed, 0);
 }
 
+// [missions.recover]
+#[test]
+fn a_codex_workspace_timeout_before_the_first_turn_keeps_the_brief_through_a_pause() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.act(Author::Chat, tell("w1", "Include tests.")).unwrap();
+    bed.does(
+        W1,
+        Doing::Closed(How::StartTimedOut {
+            why: "Workspace timeout".into(),
+            unsent: None,
+        }),
+    );
+    bed.look();
+    bed.wait(29);
+    assert!(bed.todo().is_empty());
+    bed.set(Status::Paused);
+    bed.wait(60);
+    assert!(bed.todo().is_empty());
+    bed.set(Status::Active);
+    let worker = bed.worker("w1");
+    assert!(!worker.ran);
+    assert_eq!(worker.brief, "Fix it.\n\nInclude tests.");
+    assert_eq!(worker.say, None);
+    assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+}
+
 #[test]
 fn a_failed_resume_cannot_finish_work_with_an_old_turn() {
     let mut bed = Bed::checked();

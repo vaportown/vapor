@@ -65,6 +65,7 @@ const RESERVE: Secs = 6 * HOUR;
 const FAILURES: u32 = 3;
 /// Retry a worker once. The chat also gets a fresh conversation.
 const WORKER_FAILURES: u32 = 2;
+const RETRY_DELAY: Secs = 30;
 const CHAT_FAILURES: u32 = WORKER_FAILURES + 1;
 const SESSION_FAILURE: &str = "failure/";
 /// How many turns in a row the workers' own lines may void.
@@ -448,6 +449,11 @@ pub enum How {
     Quit,
     /// The wrapper failed before it attached to this opening.
     LaunchFailed(String),
+    /// The wrapper attached, but the client timed out before it could take the prompt.
+    StartTimedOut {
+        why: String,
+        unsent: Option<String>,
+    },
     Crashed(String),
     /// The pane went away with its Rex server.
     Lost,
@@ -463,7 +469,7 @@ impl SeenSession {
 /// Remember its turn so it can't count as progress after a retry or restart.
 fn remember_old_turn(session: Option<&SeenSession>, last: &mut Option<String>) {
     if let Some(SeenSession {
-        doing: Doing::Opening | Doing::Closed(How::LaunchFailed(_)),
+        doing: Doing::Opening | Doing::Closed(How::LaunchFailed(_) | How::StartTimedOut { .. }),
         turn: Some((id, _)),
         ..
     }) = session
@@ -1530,13 +1536,17 @@ impl<'a> Work<'a> {
                 self.group_closed();
             }
             How::Quit => chat.dealt = true,
-            How::LaunchFailed(why) | How::Crashed(why) if active => self.chat_failed(why),
+            How::LaunchFailed(why) | How::StartTimedOut { why, .. } | How::Crashed(why)
+                if active =>
+            {
+                self.chat_failed(why)
+            }
             How::Lost if active => {
                 chat.dealt = true;
                 self.open_chat();
             }
             // A paused mission starts nothing. It deals with this when it goes on.
-            How::LaunchFailed(_) | How::Crashed(_) | How::Lost => {}
+            How::LaunchFailed(_) | How::StartTimedOut { .. } | How::Crashed(_) | How::Lost => {}
         }
     }
 
@@ -1794,6 +1804,21 @@ impl<'a> Work<'a> {
             How::Person => Why::Closed,
             How::Group => Why::Group,
             How::LaunchFailed(why) => return self.failed(i, why),
+            How::StartTimedOut { why, unsent } => {
+                // Registration can precede the timeout by a minute. Restore the
+                // opening's prompt before keep_words adds any later instruction.
+                if let Some(prompt) = unsent {
+                    worker.say = Some(prompt.clone());
+                } else if worker.reported.is_none() {
+                    worker.ran = false;
+                }
+                self.failed(i, why);
+                let worker = &mut self.step.manager.workers[i];
+                if worker.failed == 1 {
+                    worker.retry_at = self.view.now.saturating_add(RETRY_DELAY);
+                }
+                return;
+            }
             How::Quit if owes && worker.tell.as_ref().is_none_or(|t| t.delivered) => Why::Finished,
             // Nothing is lost when its work was done.
             _ if !owes && worker.tell.is_none() => Why::Finished,
@@ -2528,12 +2553,12 @@ impl<'a> Work<'a> {
     }
 }
 
-/// The first retry is immediate. Further tries without a finished turn wait longer.
+/// A startup timeout also waits on the first retry.
 fn retry_at(now: Secs, failures: u32) -> Secs {
     if failures < 2 {
         return 0;
     }
-    let delay = 30_u64.saturating_mul(2_u64.saturating_pow(failures - 2));
+    let delay = RETRY_DELAY.saturating_mul(2_u64.saturating_pow(failures - 2));
     now.saturating_add(delay.min(6 * HOUR))
 }
 
