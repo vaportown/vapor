@@ -124,6 +124,39 @@ fn openrouter_search_filters_the_catalog_and_keeps_the_draft_until_enter() {
 }
 
 #[test]
+fn openrouter_keeps_the_folder_chosen_in_the_model_list() {
+    let mut t = Try::new();
+    t.cx.tall = true;
+    crate::sample::name_models(&mut t.home);
+    let answer = Arc::new(OnceLock::new());
+    t.prompt.openrouter.pending = Arc::downgrade(&answer);
+    t.press("tab");
+    t.tap("~/src/api");
+    t.tap("~/src/site");
+    assert_eq!(folder(&t), SITE);
+    t.tap("Search OpenRouter");
+    answer.set(Ok(Box::new(Offers))).unwrap();
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("coder enter enter");
+    let [HomeRequest::Start { choice, .. }] = &t.sent[..] else {
+        panic!("{:?}", t.sent);
+    };
+    assert_eq!(choice.folder.as_deref(), Some(SITE));
+}
+
+#[test]
+fn a_second_terminal_cannot_redirect_the_openrouter_query_into_an_empty_prompt() {
+    let mut t = Try::empty();
+    t.press("@openrouter enter lab");
+    t.typed_in(SITE, 1);
+    t.press("coder enter");
+    assert!(t.text().is_empty());
+    assert!(t.sent.is_empty());
+    assert_eq!(folder(&t), API);
+    assert!(t.drawn(54).contains("labcoder"));
+}
+
+#[test]
 fn openrouter_retries_with_the_query_and_never_selects_a_hidden_or_stale_row() {
     let mut t = Try::new();
     let failed = Arc::new(OnceLock::new());
@@ -194,7 +227,14 @@ fn openrouter_on_a_fresh_screen_accepts_a_tap_then_returns_to_the_prompt() {
     use crate::theme::Theme;
     use vapor_proto::home::HomeEvent;
 
-    for cols in [40, 54, 60, 80, 120] {
+    for (cols, draft) in [
+        (40, false),
+        (54, false),
+        (54, true),
+        (60, false),
+        (80, false),
+        (120, false),
+    ] {
         let (wake, events) = std::sync::mpsc::channel();
         let mut prompt = Prompt::default();
         prompt.openrouter.source = Some((|| Ok(Box::new(Offers)), wake));
@@ -216,11 +256,14 @@ fn openrouter_on_a_fresh_screen_accepts_a_tap_then_returns_to_the_prompt() {
                     _ => None,
                 })
             });
-            s.input(
-                cell.unwrap_or_else(|| panic!("{cols} {words}\n{shown}")),
-                ms,
-            );
+            let input = cell.unwrap_or_else(|| panic!("{cols} {words}\n{shown}"));
+            s.input(input.clone(), ms);
+            input
         };
+        let work = "Review the build";
+        if draft {
+            screen.input(Input::Paste(work.into()), 500);
+        }
         screen.input(Input::Key(Key::plain(Code::Tab)), 1_000);
         tap(&mut screen, "Search OpenRouter", 2_000);
         let search = frame(&mut screen);
@@ -237,10 +280,17 @@ fn openrouter_on_a_fresh_screen_accepts_a_tap_then_returns_to_the_prompt() {
             results.contains("Esc back") && results.contains("choose"),
             "{results}"
         );
-        tap(&mut screen, "lab/coder-pro", 5_000);
+        if draft {
+            screen.input(Input::Key(Key::plain(Code::Down)), 4_500);
+            let again = tap(&mut screen, "↵ choose", 5_000);
+            let _ = frame(&mut screen);
+            screen.input(again, 5_100);
+        } else {
+            tap(&mut screen, "lab/coder-pro", 5_000);
+        }
         let chosen = frame(&mut screen).grid.text();
         assert!(
-            chosen.contains("lab/coder-pro") && chosen.contains(HINT),
+            chosen.contains("lab/coder-pro") && chosen.contains(if draft { work } else { HINT }),
             "{chosen}"
         );
         assert!(
@@ -249,10 +299,12 @@ fn openrouter_on_a_fresh_screen_accepts_a_tap_then_returns_to_the_prompt() {
                 .iter()
                 .any(|e| matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
         );
-        screen.input(Input::Paste("Review the build".into()), 6_000);
+        if !draft {
+            screen.input(Input::Paste(work.into()), 6_000);
+        }
         screen.input(Input::Key(Key::plain(Code::Enter)), 7_000);
         assert!(screen.effects().iter().any(|e| matches!(e,
             Effect::Ask(_, HomeRequest::Start { prompt, choice, .. })
-                if prompt == "Review the build" && choice.openrouter_model.as_ref().unwrap().as_str() == "lab/coder-pro")));
+                if prompt == work && choice.openrouter_model.as_ref().unwrap().as_str() == "lab/coder-pro")));
     }
 }

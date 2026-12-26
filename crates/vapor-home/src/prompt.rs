@@ -288,6 +288,10 @@ fn ready(home: &Home) -> bool {
     !home.models.is_empty()
 }
 
+pub(crate) fn is_enter(tap: &Tap) -> bool {
+    Hit::read(tap) == Some(Hit::Start)
+}
+
 /// `Codex Sol max`, or `Mission`.
 fn named(choice: &Choice) -> String {
     match choice.target {
@@ -348,7 +352,9 @@ impl Prompt {
             return;
         }
         self.came_from = Some(shell.clone());
-        if self.field.is_empty() && !matches!(self.under, Under::Folders(..)) {
+        if self.field.is_empty()
+            && !matches!(self.under, Under::Folders(..) | Under::OpenRouter(..))
+        {
             // The folder has to show, so nothing else may stand in its place.
             self.leave();
             self.pick.folder = Some(shell.folder.clone());
@@ -686,8 +692,10 @@ impl Prompt {
     fn search_openrouter(&mut self) -> Did {
         let models = match mem::take(&mut self.under) {
             Under::Models(models) => {
-                // An interrupted search leaves the draft with its earlier choice.
+                // Keep a folder picked in the list. Only Esc undoes that choice.
+                let folder = self.pick.folder.take();
                 self.pick = models.before.clone();
+                self.pick.folder = folder;
                 Some(models)
             }
             _ => None,

@@ -1731,6 +1731,10 @@ impl Screen {
         }
     }
 
+    fn pressed_again(&self, arrived: u64) -> bool {
+        self.pressed.is_some_and(|at| arrived < at + HOLD)
+    }
+
     fn key(&mut self, key: Key, arrived: u64) {
         let plain = key == Key::plain(key.code);
         let hidden = self.hidden_request().is_some();
@@ -1747,7 +1751,7 @@ impl Screen {
                 .frame
                 .target()
                 .is_none_or(|at| self.frame.rows[at].is_summary_offer());
-        let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
+        let again = self.pressed_again(arrived);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
@@ -2008,6 +2012,7 @@ impl Screen {
                 return;
             }
         }
+        let repeated = self.pressed_again(arrived);
         self.pressed = Some(arrived);
         self.quitting = false;
         // Somebody aimed at what stood here before the words came.
@@ -2017,6 +2022,11 @@ impl Screen {
         let Some(hit) = hit else {
             return;
         };
+        // A tap on Enter follows the same rule as the key. A double tap on
+        // "choose" must not send the draft when "start" takes its place.
+        if repeated && hit.which == Which::Prompt && prompt::is_enter(&hit.tap) {
+            return;
+        }
         let again = self
             .tapped
             .replace((arrived, hit.clone()))
