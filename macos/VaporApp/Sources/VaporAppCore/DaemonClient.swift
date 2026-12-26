@@ -682,7 +682,7 @@ public let strippedSessionEnvKeys: [String] = [
     "NO_COLOR",
 ]
 
-/// Persistent background subscriber to `GET /v1/home/feed?format=6` (NDJSON).
+/// Persistent background subscriber to `GET /v1/home/feed` using `homeWireFormat` (NDJSON).
 public final class HomeFeedWatcher: @unchecked Sendable {
     private let client: DaemonClient
     private let queue = DispatchQueue(label: "town.vapor.app.home-feed", qos: .utility)
