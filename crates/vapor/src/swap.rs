@@ -34,6 +34,7 @@ mod own_login;
 mod paid;
 mod program_status;
 mod prompt;
+mod readings;
 mod recap;
 mod renderer;
 mod renewal;
@@ -716,6 +717,7 @@ struct LivePty {
     /// connected after the reader thread exits.
     eof_seen: bool,
     screen: VtScreen,
+    readings: readings::Readings,
     account: AccountRecord,
     provider: ProviderKind,
     /// Input modes the client has switched on, which decide how keys must be encoded.
@@ -1240,6 +1242,7 @@ impl LivePty {
             reads,
             absorbed_reads: 0,
             eof_seen: false,
+            readings: readings::Readings::default(),
             screen: VtScreen::new(
                 usize::from(rows.max(1)),
                 usize::from(cols.max(1)),
@@ -1536,6 +1539,9 @@ impl LivePty {
     /// The person has said yes to these folders in this session. Says whether the question
     /// about one of them needs nobody else.
     fn answer_added(&mut self, now: Instant, selection: Option<MenuSelection<'_>>) -> bool {
+        if self.adds.is_empty() {
+            return false;
+        }
         let Some(question) = vapor_vt::read_added_folder(&self.screen) else {
             return false;
         };
@@ -6429,7 +6435,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && view.dialog.is_none()
                         && active.blocked_handoff.is_none()
                         && !router.has_draft()
-                        && !offers_paid_usage(&active.screen),
+                        && !active.readings.offers_paid_usage(&active.screen),
                     ..seen
                 };
                 if followup.typing() {
@@ -6597,7 +6603,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || view.model_change
                     || view.dialog.is_some()
                     || active.blocked_handoff.is_some()
-                    || offers_paid_usage(&active.screen)
+                    || active.readings.offers_paid_usage(&active.screen)
                     || router.has_draft()
                     || approver.engaged()
                     || answerer.answering(now)
@@ -6611,7 +6617,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && !view.model_change
                     && view.dialog.is_none()
                     && is_limit_state(view.classification).is_none()
-                    && !offers_paid_usage(&active.screen);
+                    && !active.readings.offers_paid_usage(&active.screen);
                 if let Some(recorder) = &mut recovery {
                     let working = tracker.is_working()
                         && !followup_blocked
@@ -9556,10 +9562,11 @@ impl ScreenView {
         if is_stop_screen(classification) {
             pty.refused.set(true);
         }
+        let editor = pty.readings.editor(provider, &pty.screen, &lines);
         let vapor_vt::ClientPrompts {
             dialog,
             working_question,
-        } = vapor_vt::client_prompts(provider, &lines);
+        } = editor.prompts;
         let approval = vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines);
         let whole = approval.as_ref().and_then(|menu| pty.looks.whole(menu));
         let view = Self {
@@ -9569,8 +9576,7 @@ impl ScreenView {
             folder_question: read_folder_question_lines(provider, &lines, cols),
             model_change: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_model_change_lines(&lines),
-            recap_card: pty.provider == ProviderKind::Codex
-                && vapor_vt::codex_recap_card_lines(&lines),
+            recap_card: editor.recap_card,
             remembered: whole.is_some(),
             approval: whole.or(approval),
             account_copy: (pty.provider == ProviderKind::Claude)
@@ -9581,8 +9587,7 @@ impl ScreenView {
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
             menu: false,
-            at_empty_working_composer: dialog.is_none()
-                && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
+            at_empty_working_composer: editor.empty_while_working,
             mode: mode::on_screen(pty.provider, &lines),
         };
         if pty.declinable.get().is_none() {
@@ -12870,6 +12875,57 @@ mod tests {
     }
 
     #[test]
+    fn codex_animation_forwards_every_read_without_rescanning_the_editor() {
+        use vapor_vt::samples::CODEX_WORKING;
+        let (mut pty, _, _, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.draw(CODEX_WORKING.as_bytes());
+        let mut out = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..8 {
+            for chunk in [
+                "\x1b]0;⠧ task\x07",
+                "\x1b[?2026h\x1b[39m\x1b[49m\x1b[0m\x1b[3;3H\x1b[?25h",
+                "\x1b[?2026l",
+            ] {
+                pty.show(&mut out, chunk.as_bytes()).unwrap();
+                expected.extend_from_slice(chunk.as_bytes());
+                pty.draw(chunk.as_bytes());
+                let view = ScreenView::read(&pty);
+                assert_eq!(at_work(view.classification), pty.screen.frame_complete());
+                assert_eq!(view.at_empty_working_composer, pty.screen.frame_complete());
+                assert!(pty.output_current());
+            }
+        }
+        assert_eq!(out, expected);
+        assert_eq!(pty.readings.scans.get(), 1);
+
+        // [queue.first] Title changes leave a queued question in place until Codex removes it.
+        let asking = CODEX_WORKING.replace(
+            "\r\n\r\n›",
+            "\r\n• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n\r\n›",
+        );
+        pty.draw(asking.as_bytes());
+        assert!(ScreenView::read(&pty).working_question);
+        pty.draw(b"\x1b]0;working\x07");
+        assert!(ScreenView::read(&pty).working_question);
+        assert_eq!(pty.readings.scans.get(), 2);
+        pty.draw(CODEX_WORKING.as_bytes());
+        assert!(!ScreenView::read(&pty).working_question);
+
+        // A key changes the editor. A partial redraw cannot confirm another empty one.
+        pty.draw(b"\x1b[3;3H\x1b[Kdraft");
+        assert!(!ScreenView::read(&pty).at_empty_working_composer);
+        pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
+        assert!(!ScreenView::read(&pty).at_empty_working_composer);
+        pty.draw(approval_screens()[1].1.as_bytes());
+        pty.draw(b"\x1b[?2026l");
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_some());
+        assert!(!view.at_empty_working_composer);
+    }
+
+    #[test]
     fn a_question_above_the_editor_leaves_the_editor_its_keys() {
         use vapor_vt::samples::*;
         let (mut pty, _reader, _written, _) = idle_handoff_client();
@@ -14992,6 +15048,7 @@ mod tests {
             reads: Arc::clone(&reads),
             absorbed_reads: 0,
             eof_seen: false,
+            readings: readings::Readings::default(),
             screen: VtScreen::new(24, 100, SCREEN_SCROLLBACK),
             account,
             provider: ProviderKind::Claude,
