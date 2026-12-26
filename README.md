@@ -137,6 +137,16 @@ Reviews of requests, mission managers, and the summaries that you allow run on y
 
 Run `vapor guide` for [the instructions available inside a session](docs/agents.md). Use `vapor land --no-merge` to [watch GitHub checks](docs/landing.md) without authorizing a merge. The [event log](docs/events.md) distinguishes a request someone saw from one they answered.
 
+### Share a decision between agents
+
+In a [source build](#build-from-source), look up a file before a second agent edits it. [Vapor Field](docs/field.md) shows the work in progress, the current decision, and any session chapters that explain it.
+
+```sh
+vapor field find --file src/upload.rs
+```
+
+Git worktrees share one board on this computer. For a board without Rex or a running Vapor service, [build the standalone command](docs/field.md#use-field-on-its-own).
+
 ## Update
 
 With the default script installation, `vapord` checks for updates 2 to 10 minutes after it starts, then every 12 to 24 hours. It installs signed releases in the background. Your sessions keep running while `vapord` restarts. To get notifications without automatic installs, add this setting to `~/.config/vapor/config.toml`.

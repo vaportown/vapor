@@ -8,6 +8,7 @@ members = [
     "crates/vapor-vt",
     "crates/vapor-providers",
     "crates/vapor-store",
+    "crates/vapor-field",
     "crates/vapor-search",
     "crates/vapor-home",
     "crates/vapord",
@@ -36,6 +37,7 @@ vapor-notify = { version = "0.8.7", path = "crates/vapor-notify" }
 vapor-core = { version = "0.8.7", path = "crates/vapor-core" }
 vapor-vt = { version = "0.8.7", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.8.7", path = "crates/vapor-providers" }
+vapor-field = { version = "0.8.7", path = "crates/vapor-field" }
 vapor-store = { version = "0.8.7", path = "crates/vapor-store" }
 vapor-search = { version = "0.8.7", path = "crates/vapor-search" }
 vapor-home = { version = "0.8.7", path = "crates/vapor-home" }

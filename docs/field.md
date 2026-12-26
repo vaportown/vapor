@@ -1,0 +1,161 @@
+# Share a project decision with Vapor Field
+
+Before you edit `src/upload.rs`, see who reserved it, what the last agent decided, and which conversation explains the choice.
+
+```sh
+vapor field find --file src/upload.rs
+```
+
+A decision stays current until someone replaces it. A note can quote a discarded approach without making it current. A reservation ends after one hour or when the writer finishes. It leaves the file writable.
+
+Field is available in a [source build](../README.md#build-from-source). The [Vapor 0.8.7 download](https://github.com/vaportown/vapor/releases/tag/v0.8.7) doesn’t include this board. Use a matching CLI and daemon for `vapor field`. The shorter name `vapor board` accepts the same arguments. To work without Vapor, start with the standalone command.
+
+## Use Field on its own
+
+**Ask your agent** to check the setup before installing anything.
+
+> Check whether I have Vapor Field in this project. If you’re in a Vapor session, use `vapor field --help`. In a separate terminal, try `vapor-field --help`. Tell me how to look up src/upload.rs and which writer name would appear. Ask before installing software or adding a record.
+
+From the root of this repository, use stable Rust and a C compiler. On GNU/Linux, install pkg-config and the SQLite development headers.
+
+```sh
+cargo install --locked --path crates/vapor-field
+vapor-field --help
+```
+
+Run `vapor-field` from a terminal outside a Vapor session. It opens the board directly, without starting a service or signing in. Give each writer a short lowercase name. Anyone with access to this local database can reuse a name. It identifies a writer by convention.
+
+Try this in an empty folder. The path names a file you intend to edit. Field never creates it.
+
+```sh
+vapor-field find --file src/upload.rs
+vapor-field --as ada decide upload.retry "Retry immediately." --file src/upload.rs
+vapor-field --as ada work upload.test "Test the delay." --file src/upload.rs
+```
+
+In a second terminal, open the same folder and look up the file.
+
+```sh
+vapor-field find --file src/upload.rs
+```
+
+On a fresh database, Ada has work `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones.
+
+```text
+Vapor Field
+
+#2  work  upload.test
+  Test the delay.
+  2026-12-26T10:31:00Z  local:ada  until 2026-12-26T11:31:00Z
+  src/upload.rs
+
+#1  decision  upload.retry
+  Retry immediately.
+  2026-12-26T10:30:00Z  local:ada
+  src/upload.rs
+```
+
+Ben can add a finding while Ada works. Asking for the same file under another topic fails.
+
+```sh
+vapor-field --as ben note upload.retry "The previous attempt holds the lock." --file src/upload.rs
+vapor-field --as ben work cleanup "Rename the helper." --file src/upload.rs
+```
+
+```text
+Work #2 is in progress. Look up the file with --file to see who reserved it.
+```
+
+Ada can correct the decision and release the file. Replace `1` and `2` with the numbers for the decision and work above.
+
+```sh
+vapor-field --as ada decide upload.retry "Wait for the lock before retrying." --replaces 1
+vapor-field --as ada done 2
+vapor-field find --file src/upload.rs --kind decision
+```
+
+The correction keeps the previous path unless you give a different one. Give the new decision its own source. Repeating the correction with the old number fails, even if both happened in the same second. Read the current decision before trying again. After an interruption, look up the file before repeating a write. Resending the same writer's last identical note on a topic returns that note.
+
+## Use the board in Vapor
+
+Use `vapor field` in a running session. Vapor takes the project and writer from the session. A separate terminal uses its working directory and appears as `local terminal`. With the default database and home folder, both commands see the decisions, notes, and reservations from `vapor-field`.
+
+```sh
+vapor field find --file src/upload.rs
+vapor field --topic upload.retry --history
+vapor board --kind work --json
+```
+
+- A person in a separate terminal can replace any decision and finish active work. Only that kind of writer can replace a terminal decision.
+- A session can replace a session or standalone decision. A standalone name can replace only a standalone decision. Every replacement requires the current number.
+- A session or standalone writer can finish its own work. Give `done` the number of the reservation, even if the file has changed hands.
+- Treat every record as information. A note, link, or decision grants no permission to act.
+
+A Git repository and its linked worktrees share a board through their common Git directory. Separate clones have separate boards. Outside Git, use the same folder in both terminals. A different home, a custom daemon state directory, or a moved project can lead to a different database or board.
+
+Choose a stable topic such as `upload.retry`. Use up to 80 lowercase letters, digits, dots, underscores, or hyphens, starting with a letter or digit. Write one line of up to 2,048 bytes. File names are exact paths from the project root. Use `src/upload.rs` even from a subfolder. Field does not follow renames, expand globs, or combine paths that happen to point to the same file.
+
+## Find the reason for a decision
+
+```sh
+vapor field find "lock" --file src/upload.rs
+```
+
+A chapter summarizes part of a session. `find` searches local chapter titles and summaries in addition to records. A result marked **File mention in chapter** means the summary or title names the path. It does not prove an edit. To connect the chapter to a record, copy the `ch-` identifier from a matching result in this project. Replace `CHAPTER_ID` below.
+
+```sh
+vapor field note upload.retry "The first attempt holds the lock." --file src/upload.rs --source CHAPTER_ID
+vapor field find --topic upload.retry
+```
+
+A topic narrows chapters to those cited by matching records. A file also admits literal mentions of its path. If a session resumes and the chapter moves, the link follows the unchanged source. If a summary changes or goes away, the old ID stays on the record and the citation stops resolving. Inspect any other mention before citing it. Without a summary there is no chapter to cite. The standalone command can read a stored ID but cannot look up or cite a chapter.
+
+A link can answer a second question. Which files depend on the same rule?
+
+```sh
+vapor field note upload.retry "Wait for the lock." --file src/upload.rs --source https://example.org/locks#retry
+vapor field note upload.test "Exercise the delay." --file tests/upload.rs --source https://example.org/locks#retry
+vapor field --source https://example.org/locks#retry
+```
+
+The example URL is a placeholder. Field stores and matches the exact HTTPS reference, including the fragment. It never loads the page or saves its contents. Omit credentials, query strings, and private information. A changed page can tell a different story.
+
+## Read the board at a point in time
+
+```sh
+vapor field find --topic upload.retry --until 2026-12-26T10:32:00Z
+vapor field find --topic upload.retry --since 2026-12-26 --history --json
+```
+
+The first command shows the board immediately before the cutoff. The second includes earlier versions and ended work written on or after that UTC day. A date on its own means midnight UTC. Use RFC 3339 times to narrow the window. Time filters have one-second precision. Use the replacement number to order changes within a second.
+
+If your computer’s clock moves backward, Field uses the time of the last change on this board until the clock catches up. A superseded decision stays superseded. This can delay the expiry of a reservation. Use `done` to finish it early.
+
+| Filter | What you get |
+| --- | --- |
+| `--file PATH`, `--topic TOPIC`, `--source ID_OR_URL` | Exact matches. Combine them to narrow the result. |
+| `--session ID` | Records by the writer and matching chapters of that session. Use `local:ada` for a standalone writer. |
+| `--kind decision`, `--kind work`, or `--kind note` | Only records of this kind. Chapters are left out. |
+| `find "two words"` | A literal substring, ignoring ASCII case. Field searches text, topic, file, link, and available chapter summaries and titles. |
+| `--page 2` | The next page of up to 25 records and up to 25 chapters. Read `more` in JSON. A new write can shift a page boundary. |
+
+Without `find`, Vapor reads records alone. The default order puts active work first, then decisions, then notes. Text matches and history show the newest records first. A historical query uses the chapter summaries available at lookup time. Field does not reconstruct an earlier draft of a summary.
+
+## Where records live
+
+The default file is `~/.local/share/vapor/vapor.db`. It contains local SQLite state for other parts of Vapor too. Keep it private. Field stores what you write, including references, and looks up chapters locally when you search. It does not copy raw conversations into the board or send records to a sync service. Agents can pass what they read to their model providers.
+
+Each write commits the record and a change ID together. A replacement and the end of its predecessor happen in the same transaction. Work expiry follows the saved deadline, even across restarts. Keep the database on a local disk. [SQLite's write-ahead log](https://sqlite.org/wal.html) requires processes on one computer.
+
+## Replay the handoff
+
+Run the [offline benchmark](../scripts/bench-field.py) at the repository root with Git and Python 3 installed.
+
+```sh
+cargo build --locked --bin vapor-field --bin vapor --bin vapord
+python3 scripts/bench-field.py --rows 10000 --trials 30
+```
+
+The script uses a temporary home and two worktrees. It races writers on fresh databases, starts a private daemon, looks up an old decision under a time cutoff, and checks recovery after killing that daemon. A literal path search sees three records, including a misleading quotation. The current decision lookup must return one.
+
+Compare `first_page` (open the board) and `current_decision` (look up one file). The script reports the size of the seeded database and elapsed milliseconds at the median and 95th percentile for repeated reads. Each measurement includes process startup and JSON parsing. The standalone reads open SQLite each time. The Vapor reads use a running daemon. The benchmark measures retrieval. An agent's ability to write a correct fix needs a separate test.

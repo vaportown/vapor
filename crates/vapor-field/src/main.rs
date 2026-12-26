@@ -1,0 +1,104 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Open the local board directly, without starting Vapor or reading client history.
+
+#![forbid(unsafe_code)]
+
+use std::{env, path::PathBuf, process::ExitCode};
+use vapor_field::{check_draft, parse, project, render};
+use vapor_proto::field::Action;
+use vapor_store::{VaporStore, default_vapor_db_path};
+
+const HELP: &str = "\
+Share decisions and reserve files with other agents on this computer.
+
+  vapor-field [--file PATH] [--topic TOPIC] [--history]
+  vapor-field find [TEXT] [--since DATE] [--until DATE]
+  vapor-field --as NAME note TOPIC TEXT [--file PATH] [--source URL]
+  vapor-field --as NAME decide TOPIC TEXT [--file PATH] [--source URL] [--replaces NUMBER]
+  vapor-field --as NAME work TOPIC TEXT --file PATH
+  vapor-field --as NAME done NUMBER
+
+  vapor-field --as ada work upload \"Test retries.\" --file src/upload.rs
+  vapor-field find --file src/upload.rs
+
+Use a short lowercase name for each writer. Anyone can reuse a local name.
+Reads accept --file, --topic, --source, --session local:NAME, --kind decision|note|work,
+--since, --until, --history, and --page N. Add --json to any command.
+Use UTC dates or RFC 3339 times. --until shows the board before that time.
+Use --history for replaced decisions and past work. Use an HTTPS source without a query.
+A replacement needs the number of the current decision on its topic.
+
+Worktrees share one board. Use paths from the project root. Each folder outside
+Git has its own board. Work reserves one file for an hour or until done.
+Run vapor field in Vapor to search and cite chapters from sessions.";
+
+fn run(args: &[String]) -> Result<String, String> {
+    if args == ["--help"] || args == ["-h"] {
+        return Ok(HELP.into());
+    }
+    if env::var_os("VAPOR_SESSION_ID").is_some() {
+        return Err("Use vapor field in a Vapor session to keep your session ID.".into());
+    }
+    let (name, args) = match args {
+        [flag, name, rest @ ..] if flag == "--as" => (Some(name.as_str()), rest),
+        _ => (None, args),
+    };
+    if name.is_some_and(|value| vapor_core::secrets::redact_secrets(value) != value) {
+        return Err("Leave private values out of shared records.".into());
+    }
+    let (action, json) = parse(args).map_err(|e| e.replace("vapor field", "vapor-field"))?;
+    let page = match &action {
+        Action::Read(q) => q.page,
+        Action::Write(draft) => {
+            check_draft(draft)?;
+            0
+        }
+        Action::Done(_) => 0,
+    };
+    let folder = env::current_dir()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .and_then(|path| project(&path))
+        .ok_or("Field could not find the project folder.")?;
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("Set HOME to the full path of your home folder.")?;
+    let board = VaporStore::field_local(
+        &default_vapor_db_path(&home),
+        &folder,
+        name,
+        action,
+        vapor_os::time::now_secs,
+    )?;
+    if json {
+        serde_json::to_string(&board).map_err(|e| e.to_string())
+    } else {
+        Ok(render(&board, page, "vapor-field"))
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Result<Vec<String>, _> = env::args_os().skip(1).map(|s| s.into_string()).collect();
+    let result = args
+        .map_err(|_| "Use UTF-8 for Field arguments.".to_owned())
+        .and_then(|args| run(&args));
+    let safe = |s: String| -> String {
+        s.chars()
+            .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+            .collect()
+    };
+    match result {
+        Ok(text) => {
+            println!("{}", safe(text));
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{}", safe(message));
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -18,37 +18,7 @@ const QUICK: Duration = Duration::from_secs(20);
 const CHECKOUT: Duration = Duration::from_secs(300);
 const MOST: usize = 1024 * 1024;
 
-/// Only a missing entry rules out a repository. A broken link or an unreadable
-/// directory must never give a worker permission to use the original folder.
-pub(super) fn dot_git(folder: &Path) -> std::io::Result<Option<PathBuf>> {
-    for at in folder.canonicalize()?.ancestors() {
-        let dot = at.join(".git");
-        match dot.symlink_metadata() {
-            Ok(_) => return Ok(Some(dot)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(None)
-}
-
-/// The folder that every worktree of a repository shares, such as `/src/app/.git`. It costs a
-/// few looks at the disk, so the program may ask at every check.
-pub(crate) fn repository(folder: &Path) -> Option<PathBuf> {
-    let dot = dot_git(folder).ok()??;
-    if dot.is_dir() {
-        return dot.canonicalize().ok();
-    }
-    let text = std::fs::read_to_string(&dot).ok()?;
-    let own = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let own = dot.parent()?.join(own);
-    let shared = match std::fs::read_to_string(own.join("commondir")) {
-        Ok(shared) => own.join(shared.trim()),
-        // A submodule has a repository of its own.
-        Err(_) => own,
-    };
-    shared.canonicalize().ok()
-}
+pub(crate) use vapor_os::paths::{dot_git, repository};
 
 /// Whether there is a commit that a worktree can start from. Nothing when Git fails, because
 /// then nobody knows. A warning is no failure.

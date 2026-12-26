@@ -22,6 +22,7 @@ pub mod daemon;
 pub mod doctor;
 mod embedded_text;
 pub mod event_cli;
+mod field;
 mod followup;
 mod history_cli;
 mod home_link;

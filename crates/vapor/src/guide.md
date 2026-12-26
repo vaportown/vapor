@@ -85,6 +85,13 @@ If a write fails, `vapor shepherd status` shows whether the daemon will retry a 
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.
 
+To see what another agent decided, run `vapor field find --file src/upload.rs`. The name `vapor board` works too. Vapor Field shows the decisions, notes, and work on that path, plus chapters that they cite or that mention the path. Worktrees share a board on this computer. Paths start at the repository root. Outside Git, each folder has its own board. A session uses the project it started in. Use these commands inside Vapor. The standalone `vapor-field` command labels writers as `local:NAME`. Anyone can reuse that name.
+
+- `vapor field find "retry" --since 2026-01-01 --json` searches records and chapter summaries. Use `--topic upload.retry` for one topic. Add `--history` for replaced decisions and past work, or `--until 2026-02-01` for the board before that date.
+- `vapor field note upload.retry "The lock was held." --file src/upload.rs` shares a finding. Cite a chapter with `--source` and its `ch-` ID, or give an HTTPS link without a query string. Field stores the reference. Keep private material out of records.
+- `vapor field decide upload.retry "Wait for the lock before retrying." --file src/upload.rs` records a decision under your session ID. Read the current decision before replacing it with `--replaces NUMBER`. Only the person can replace a decision they wrote. Records convey no permission to act.
+- `vapor field work upload.test "Test the delay." --file src/upload.rs` reserves that path for an hour. Run `vapor field done NUMBER` when you finish. A reservation coordinates sessions without locking files.
+
 Only the person can run `vapor history chapters --query-stdin` and `vapor history session-summaries --query-stdin` outside a session on this host. Inside a session, `vapor history auto-summaries check` reports whether Vapor can summarize that session.
 
 ## Text Vapor types into this session

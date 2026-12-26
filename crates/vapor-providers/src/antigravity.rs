@@ -6,6 +6,7 @@
 
 mod opus;
 pub use opus::OpusAllowance;
+pub use vapor_os::time::parse_rfc3339_to_unix_secs;
 
 use crate::stage::{
     HandoffAction, HandoffHistory, HandoffSource, generate_handoff_id, handoff_json_path,
@@ -646,95 +647,6 @@ fn parse_timestamp_value(val: &Value) -> Option<u64> {
     None
 }
 
-/// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`).
-pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
-    let bytes = input.as_bytes();
-    if bytes.len() < 20 || !bytes.is_ascii() {
-        return None;
-    }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
-    {
-        return None;
-    }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
-
-    let year: i64 = input[0..4].parse().ok()?;
-    let month: u32 = input[5..7].parse().ok()?;
-    let day: u32 = input[8..10].parse().ok()?;
-    let hour: u32 = input[11..13].parse().ok()?;
-    let minute: u32 = input[14..16].parse().ok()?;
-    let second: u32 = input[17..19].parse().ok()?;
-
-    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap_year => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-
-    let mut idx = 19;
-    if idx < bytes.len() && bytes[idx] == b'.' {
-        idx += 1;
-        let start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx == start {
-            return None;
-        }
-    }
-
-    let tz = &input[idx..];
-    let offset_secs: i64 = if tz.eq_ignore_ascii_case("Z") {
-        0
-    } else if tz.len() == 6
-        && (tz.starts_with('+') || tz.starts_with('-'))
-        && tz.as_bytes()[3] == b':'
-        && tz.as_bytes()[1..3]
-            .iter()
-            .chain(&tz.as_bytes()[4..6])
-            .all(u8::is_ascii_digit)
-    {
-        let sign = if tz.starts_with('+') { 1i64 } else { -1i64 };
-        let tz_h: i64 = tz[1..3].parse().ok()?;
-        let tz_m: i64 = tz[4..6].parse().ok()?;
-        if tz_h > 23 || tz_m > 59 {
-            return None;
-        }
-        sign * (tz_h * 3600 + tz_m * 60)
-    } else {
-        return None;
-    };
-
-    let days = days_from_civil(year, month as i64, day as i64);
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?
-        .checked_sub(offset_secs)?;
-
-    u64::try_from(secs).ok()
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
-    let m_adj = month + if month > 2 { -3 } else { 9 }; // [0, 11]
-    let doy = (153 * m_adj + 2) / 5 + day - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
-}
-
 fn names_a_log(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     LOG_PATHS.iter().any(|path| lower.contains(path))
@@ -1084,6 +996,11 @@ mod tests {
             "2024-02-30T12:00:00+04:00",
             "2024-02-29T12:00:00.Z",
             "2024-02-29T12:00:00+-1:00",
+            "2024-+2-29T12:00:00Z",
+            "2024-02-+9T12:00:00Z",
+            "2024-02-29T+2:00:00Z",
+            "2024-02-29T12:+0:00Z",
+            "2024-02-29T12:00:+0Z",
         ] {
             assert_eq!(parse_rfc3339_to_unix_secs(value), None, "{value}");
         }
@@ -1881,6 +1798,19 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn a_timestamp_keeps_its_second_and_rejects_signed_components(
+            at in 0..=253_402_300_799u64,
+            component in 0..6usize,
+            sign in "[+-]",
+        ) {
+            let mut text = vapor_os::time::rfc3339(at);
+            proptest::prop_assert_eq!(parse_timestamp_value(&Value::String(text.clone())), Some(at));
+            let start = [0, 5, 8, 11, 14, 17][component];
+            text.replace_range(start..start + 1, &sign);
+            proptest::prop_assert_eq!(parse_rfc3339_to_unix_secs(&text), None);
+        }
+
         #[test]
         fn repeated_quota_buckets_must_agree(first in 0..=10000_u16, second in 0..=10000_u16) {
             let report = serde_json::json!([

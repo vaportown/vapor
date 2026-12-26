@@ -1,0 +1,220 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Vapor Field connects a project's decisions and work to the chapters that explain them.
+
+use crate::home::Chapter;
+use serde::{Deserialize, Serialize};
+
+pub const ROUTE: &str = "/v1/field";
+pub const PAGE: usize = 25;
+pub const TEXT_BYTES: usize = 2048;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// Only for a terminal outside a session. A session uses its registered folder.
+    pub folder: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Read(Query),
+    Write(Draft),
+    Done(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Decision,
+    Note,
+    Work,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Note => "note",
+            Self::Work => "work",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub kind: Kind,
+    pub topic: String,
+    pub text: String,
+    pub file: Option<String>,
+    pub source: Option<String>,
+    pub replaces: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Query {
+    pub words: String,
+    pub kind: Option<Kind>,
+    pub topic: Option<String>,
+    pub file: Option<String>,
+    pub source: Option<String>,
+    pub session: Option<String>,
+    pub since: u64,
+    pub until: Option<u64>,
+    pub history: bool,
+    pub chapters: bool,
+    pub page: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    pub at: u64,
+    /// None for a terminal outside an agent session. A standalone writer
+    /// has a self-chosen `local:NAME` label, never a session identity.
+    pub session: Option<String>,
+    pub expires: Option<u64>,
+    pub ended: Option<u64>,
+    #[serde(flatten)]
+    pub draft: Draft,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Citation {
+    /// The summary names the path, but no matching record cites this chapter.
+    pub file_mention: bool,
+    pub source: String,
+    #[serde(flatten)]
+    pub chapter: Chapter,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Board {
+    pub entries: Vec<Entry>,
+    pub chapters: Vec<Citation>,
+    pub more: bool,
+}
+
+fn line(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value == value.trim()
+        && !value.chars().any(char::is_control)
+}
+
+pub fn valid_topic(topic: &str) -> bool {
+    line(topic, 80)
+        && topic.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn fields(
+    topic: Option<&str>,
+    file: Option<&str>,
+    source: Option<&str>,
+) -> Result<(), &'static str> {
+    if topic.is_some_and(|t| !valid_topic(t)) {
+        return Err(
+            "Start a topic with a letter or digit. Use up to 80 lowercase letters, digits, dots, underscores, or hyphens.",
+        );
+    }
+    if let Some(file) = file
+        && (!line(file, 512)
+            || file.contains(['\\', ':'])
+            || file.starts_with(['~', '-'])
+            || file
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".." | ".git")))
+    {
+        return Err("Use a path from the project root, such as src/parser.rs.");
+    }
+    if let Some(source) = source
+        && !chapter_id(source)
+        && !web_link(source)
+    {
+        return Err("Use a chapter ID or an HTTPS link without credentials or a query string.");
+    }
+    Ok(())
+}
+
+pub fn chapter_id(value: &str) -> bool {
+    value.strip_prefix("ch-").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// A reference to display and look up literally. Vapor never opens it.
+fn web_link(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '#']).next().unwrap_or_default();
+    line(value, 1024)
+        && !value.contains(['?', '\\', '@'])
+        && !value.contains(char::is_whitespace)
+        && host.contains('.')
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+pub fn valid_id(n: u64) -> bool {
+    n != 0 && n <= i64::MAX as u64
+}
+
+impl Draft {
+    pub fn check(&self) -> Result<(), &'static str> {
+        fields(
+            Some(&self.topic),
+            self.file.as_deref(),
+            self.source.as_deref(),
+        )?;
+        if !line(&self.text, TEXT_BYTES) {
+            return Err("Write one line of up to 2,048 bytes.");
+        }
+        if self
+            .replaces
+            .is_some_and(|id| !valid_id(id) || self.kind != Kind::Decision)
+        {
+            return Err("Only a decision can replace a decision. Give its number with --replaces.");
+        }
+        if self.kind == Kind::Work && self.file.is_none() {
+            return Err("Name the file you plan to edit with --file.");
+        }
+        Ok(())
+    }
+}
+
+impl Query {
+    pub fn check(&self) -> Result<(), &'static str> {
+        fields(
+            self.topic.as_deref(),
+            self.file.as_deref(),
+            self.source.as_deref(),
+        )?;
+        if (!self.words.is_empty() && !line(&self.words, 512))
+            || self.session.as_deref().is_some_and(|s| !line(s, 256))
+        {
+            return Err("Use up to 512 bytes of search text and a session ID of up to 256 bytes.");
+        }
+        if self.since > i64::MAX as u64
+            || self.until.is_some_and(|n| n <= self.since || !valid_id(n))
+        {
+            return Err("Use a start time before the end time.");
+        }
+        Ok(())
+    }
+}

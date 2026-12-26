@@ -315,12 +315,33 @@ impl SqliteConn {
         Ok(self)
     }
     fn configure(conn: Connection) -> Result<Self, String> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(text)?;
-        conn.execute_batch(
-            "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
-        )
-        .map_err(text)?;
+        use std::time::{Duration, Instant};
+
+        // On a new file, two processes can both hold a read lock and try
+        // to switch to WAL. SQLite can skip the busy handler to avoid a
+        // deadlock. Retry only connection setup, never a user's transaction.
+        let timeout = Duration::from_secs(5);
+        let start = Instant::now();
+        let mut left = timeout;
+        loop {
+            conn.busy_timeout(left).map_err(text)?;
+            match conn.execute_batch(
+                "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+            ) {
+                Ok(()) => break,
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    if start.elapsed() >= timeout {
+                        return Err(text(e));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    left = timeout.saturating_sub(start.elapsed());
+                }
+                Err(e) => return Err(text(e)),
+            }
+        }
+        if left != timeout {
+            conn.busy_timeout(timeout).map_err(text)?;
+        }
         Ok(Self(conn))
     }
     /// Sets how long a statement waits for another connection's lock.
@@ -378,6 +399,17 @@ impl SqliteConn {
         let tx = self.immediate();
         self.set_busy_timeout(std::time::Duration::from_millis(ms))?;
         tx
+    }
+
+    /// Keep multiple reads on the same WAL snapshot while another process writes.
+    pub(crate) fn with_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self.0.unchecked_transaction().map_err(text)?;
+        let value = read(self)?;
+        tx.commit().map_err(text)?;
+        Ok(value)
     }
 
     pub fn with_tx<T>(&self, apply: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {

@@ -21,6 +21,7 @@ mod claude_login;
 mod client_update;
 mod connections;
 pub mod events_v2;
+mod field;
 mod forge_client;
 mod handoffs;
 mod home;

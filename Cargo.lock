@@ -1482,6 +1482,7 @@ dependencies = [
  "tokio-tungstenite",
  "vapor-core",
  "vapor-events",
+ "vapor-field",
  "vapor-home",
  "vapor-notify",
  "vapor-os",
@@ -1514,6 +1515,18 @@ dependencies = [
  "serde",
  "serde_json",
  "vapor-proto",
+]
+
+[[package]]
+name = "vapor-field"
+version = "0.8.7"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "vapor-core",
+ "vapor-os",
+ "vapor-proto",
+ "vapor-store",
 ]
 
 [[package]]
@@ -1724,6 +1737,7 @@ dependencies = [
  "vapor",
  "vapor-core",
  "vapor-events",
+ "vapor-field",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",

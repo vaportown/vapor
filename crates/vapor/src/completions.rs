@@ -77,6 +77,27 @@ pub struct CommandSpec {
     flags: &'static [&'static str],
 }
 
+const FIELD: CommandSpec = CommandSpec {
+    name: "field",
+    description: "Read project decisions, notes, and work in progress",
+    subcommands: &["find", "note", "decide", "work", "done"],
+    flags: &[
+        "--file",
+        "--source",
+        "--replaces",
+        "--topic",
+        "--session",
+        "--kind",
+        "--since",
+        "--until",
+        "--history",
+        "--page",
+        "--json",
+        "-h",
+        "--help",
+    ],
+};
+
 const PROVIDER_FLAGS: &[&str] = &[
     "--here",
     "--session",
@@ -337,6 +358,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Check Rex status, print a key for Rex, and configure session recovery",
         subcommands: &["status", "key", "open", "recovery"],
         flags: &["--continue", "-h", "--help"],
+    },
+    FIELD,
+    CommandSpec {
+        name: "board",
+        ..FIELD
     },
     CommandSpec {
         name: "search",

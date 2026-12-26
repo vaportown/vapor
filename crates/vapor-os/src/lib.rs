@@ -12,6 +12,7 @@
 //! - [`peer`]: which local process is on the other end of a connection, and whose
 //!   descendant it is.
 //! - [`terminal`]: the terminal a full-screen program draws in, and the time on the wall.
+//! - [`time`]: Unix seconds and UTC timestamps shared by local tools and clients.
 //! - [`terminal_input`]: waiting for keys and detecting a terminal hangup.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
@@ -73,6 +74,7 @@ pub mod secrets;
 pub mod service;
 pub mod terminal;
 pub mod terminal_input;
+pub mod time;
 pub mod update;
 
 /// Runs a descriptor ownership fixture without other tests forking while it owns

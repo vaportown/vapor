@@ -52,11 +52,11 @@
     }
   },
   "trailExecutableMiB": 6.25,
-  "releaseTargetsNote": "Provisional until the rebuild is complete, then set these limits close to its size. On 2026-12-23 each went up by 1 MiB. Before: 15.75 and 16 for x86-64 glibc, 12.5 and 12.75 for macOS, 17 and 17.5 for x86-64 musl, 14 and 14.5 for arm64 musl. From 12:00 to 17:20 UTC the images grew from 14.85 to 15.80, 11.80 to 12.48, 16.13 to 17.08, and 13.28 to 14.03 MiB, while Vapor's own code grew by 16,000 lines (12%) and Cargo.lock didn't change. At 18:45 UTC each went up by another 1.25 MiB for 0.8.0: the official build of 758ef52be had 16.56 of 16.75 MiB for x86-64 glibc and 17.82 of 18 for x86-64 musl, after 0.35 MiB in half an hour. At 21:40 UTC the two for x86-64 went up by another 0.5 MiB, from 18 and 18.25 for glibc and from 19.25 and 19.75 for musl: 7973b1698 had 17.72 and 18.99 MiB, and the screen's code grows by 0.23 MiB because it is built for speed. On 2026-12-24 macOS went up by 0.25 MiB, from 14.75 and 15: its CI archive had 14.53 MiB in 0.8.2 and 14.77 MiB in 0.8.3, which adds shared instructions, long requests, and one rule for the next login.",
+  "releaseTargetsNote": "Provisional until the rebuild is complete, then set these limits close to its size. On 2026-12-23 each went up by 1 MiB. Before: 15.75 and 16 for x86-64 glibc, 12.5 and 12.75 for macOS, 17 and 17.5 for x86-64 musl, 14 and 14.5 for arm64 musl. From 12:00 to 17:20 UTC the images grew from 14.85 to 15.80, 11.80 to 12.48, 16.13 to 17.08, and 13.28 to 14.03 MiB, while Vapor's own code grew by 16,000 lines (12%) and Cargo.lock didn't change. At 18:45 UTC each went up by another 1.25 MiB for 0.8.0: the official build of 758ef52be had 16.56 of 16.75 MiB for x86-64 glibc and 17.82 of 18 for x86-64 musl, after 0.35 MiB in half an hour. At 21:40 UTC the two for x86-64 went up by another 0.5 MiB, from 18 and 18.25 for glibc and from 19.25 and 19.75 for musl: 7973b1698 had 17.72 and 18.99 MiB, and the screen's code grows by 0.23 MiB because it is built for speed. On 2026-12-24 macOS went up by 0.25 MiB, from 14.75 and 15: its CI archive had 14.53 MiB in 0.8.2 and 14.77 MiB in 0.8.3, which adds shared instructions, long requests, and one rule for the next login. On 2026-12-26, Field added 114,000 bytes to the x86-64 glibc image, 122,880 to x86-64 musl, and 65,536 to arm64 musl (162fb6b9f to 825a6b056). Raise the three Linux image limits and the glibc installation limit by 64 KiB each. The largest excess was 53,440 bytes. Keep the routing and approval speed setting.",
   "releaseTargets": {
-    "x86_64-unknown-linux-gnu": {"imageMiB": 18.5, "executablesMiB": 18.75},
+    "x86_64-unknown-linux-gnu": {"imageMiB": 18.5625, "executablesMiB": 18.8125},
     "aarch64-apple-darwin": {"imageMiB": 15, "executablesMiB": 15.25},
-    "x86_64-unknown-linux-musl": {"imageMiB": 19.75, "executablesMiB": 20.25},
-    "aarch64-unknown-linux-musl": {"imageMiB": 16.25, "executablesMiB": 16.75}
+    "x86_64-unknown-linux-musl": {"imageMiB": 19.8125, "executablesMiB": 20.25},
+    "aarch64-unknown-linux-musl": {"imageMiB": 16.3125, "executablesMiB": 16.75}
   }
 }

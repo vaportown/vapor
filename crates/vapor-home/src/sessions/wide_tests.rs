@@ -493,7 +493,7 @@ fn matching_prefixes_keep_their_endings_in_the_list_and_tiles() {
     assert_eq!(bold(&part.lines(&home, &small)), ["production"]);
 }
 
-// [sessions.live] [sessions.filter] [sessions.count]
+// [sessions.live] [sessions.search] [sessions.count]
 #[test]
 fn activity_review_input_and_finish_agree_in_both_views() {
     use vapor_proto::home::{Live, Now, TurnEnd};

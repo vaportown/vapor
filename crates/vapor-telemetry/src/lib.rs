@@ -22,7 +22,7 @@ pub mod policy;
 pub mod scrub;
 pub mod spool;
 pub mod state;
-pub mod time;
+pub use vapor_os::time;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

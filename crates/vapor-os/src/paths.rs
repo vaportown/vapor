@@ -201,6 +201,38 @@ pub fn config_dir() -> Option<PathBuf> {
     Folders::current().map(|f| f.config)
 }
 
+/// Only a missing entry rules out a repository. A broken link or an unreadable
+/// directory must never give a worker permission to use the original folder.
+pub fn dot_git(folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    for at in folder.canonicalize()?.ancestors() {
+        let dot = at.join(".git");
+        match dot.symlink_metadata() {
+            Ok(_) => return Ok(Some(dot)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// The folder that every worktree of a repository shares, such as `/src/app/.git`. It costs a
+/// few looks at the disk, so the program may ask at every check.
+pub fn repository(folder: &Path) -> Option<PathBuf> {
+    let dot = dot_git(folder).ok()??;
+    if dot.is_dir() {
+        return dot.canonicalize().ok();
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let own = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let own = dot.parent()?.join(own);
+    let shared = match std::fs::read_to_string(own.join("commondir")) {
+        Ok(shared) => own.join(shared.trim()),
+        // A submodule has a repository of its own.
+        Err(_) => own,
+    };
+    shared.canonicalize().ok()
+}
+
 /// Default database path relative to `$HOME`: `~/.local/share/vapor/vapor.db`.
 #[must_use]
 pub fn default_vapor_db_path(home_dir: &Path) -> PathBuf {
@@ -241,6 +273,27 @@ mod tests {
 
     fn nothing_exists(_: &Path) -> bool {
         false
+    }
+
+    #[test]
+    fn linked_worktrees_share_one_repository_even_with_relative_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let peer = root.path().join("peer");
+        let common = main.join(".git");
+        let own = common.join("worktrees/peer");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(peer.join("src")).unwrap();
+        std::fs::write(peer.join(".git"), "gitdir: ../main/.git/worktrees/peer\n").unwrap();
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        let expected = Some(common.canonicalize().unwrap());
+        assert_eq!(repository(&main), expected);
+        assert_eq!(repository(&peer.join("src")), expected);
+        let other = root.path().join("other/main");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(repository(&other), None);
+        std::fs::create_dir(other.join(".git")).unwrap();
+        assert_ne!(repository(&other), expected);
     }
 
     #[test]

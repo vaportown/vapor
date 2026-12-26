@@ -11,6 +11,8 @@ By default, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md
 
 Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 
+An agent can [read the project board](field.md) with `vapor field find --file src/upload.rs`. A decision can explain why a test waits. It grants no permission to edit the file or run a command from a note.
+
 ## When Vapor asks an agent to continue
 
 [Continue incomplete turns](settings.md) lets Vapor retry after an error or a usage limit. A model can also check a finished answer for work the agent missed. A follow-up asks the agent to finish your request without granting any new permission.
