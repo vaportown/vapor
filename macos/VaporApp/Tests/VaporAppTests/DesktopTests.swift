@@ -505,6 +505,17 @@ final class DesktopTests: XCTestCase {
         awaitText("USAGE", in: engine)
 
         let noRange = NSRange(location: NSNotFound, length: 0)
+        func awaitNoText(_ text: String, in engine: GhosttyTerminalEngine,
+                         file: StaticString = #filePath, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(5)
+            while engine.plainTextLines().joined(separator: "\n").contains(text) {
+                if Date() >= deadline {
+                    XCTFail("Expected '\(text)' to clear", file: file, line: line)
+                    return
+                }
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+        }
         func clickBlankBelowPrompt(marker: String, in window: NSWindow) throws {
             owner.view.layoutSubtreeIfNeeded()
             try display(owner.view)
@@ -515,8 +526,8 @@ final class DesktopTests: XCTestCase {
                 lines[row].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             })
             let local = NSPoint(
-                x: 6 + (4 + 0.5) * terminal.metrics.widthPt,
-                y: 4 + (CGFloat(blankRow) + 0.5) * terminal.metrics.heightPt
+                x: terminal.contentPadding.x + (4 + 0.5) * terminal.metrics.widthPt,
+                y: terminal.contentPadding.y + (CGFloat(blankRow) + 0.5) * terminal.metrics.heightPt
             )
             let point = terminal.convert(local, to: nil)
             let down = try XCTUnwrap(NSEvent.mouseEvent(
@@ -531,24 +542,28 @@ final class DesktopTests: XCTestCase {
             terminal.mouseUp(with: up)
         }
 
-        // Menu bar popover: move focus to Usage, click empty space below prompt, type again.
+        // Menu bar popover: put cursor at start, move focus to Usage, click empty space below
+        // prompt, confirm the click itself moved focus off Usage, then type at the end.
         terminal.insertText("abc", replacementRange: noRange)
         awaitText("abc", in: engine)
-        owner.pty?.write(Data("\u{1b}[B".utf8))
+        owner.pty?.write(Data("\u{1b}[H\u{1b}[B".utf8))
         awaitText("▸", in: engine)
         try clickBlankBelowPrompt(marker: "abc", in: compact)
+        awaitNoText("▸", in: engine)
         terminal.insertText("Z", replacementRange: noRange)
         awaitText("abcZ", in: engine)
 
-        // Desktop window: move focus to Usage, click empty space below prompt, type again.
+        // Desktop window: put cursor at start, move focus to Usage, click empty space below
+        // prompt, confirm the click itself moved focus off Usage, then type at the end.
         let menu = owner.buildContextMenu()
         let open = try XCTUnwrap(menu.item(withTitle: "Open window"))
         menu.performActionForItem(at: menu.index(of: open))
         let desktop = try XCTUnwrap(host.window)
         awaitText("abcZ", in: engine)
-        owner.pty?.write(Data("\u{1b}[B".utf8))
+        owner.pty?.write(Data("\u{1b}[H\u{1b}[B".utf8))
         awaitText("▸", in: engine)
         try clickBlankBelowPrompt(marker: "abcZ", in: desktop)
+        awaitNoText("▸", in: engine)
         terminal.insertText("!", replacementRange: noRange)
         awaitText("abcZ!", in: engine)
     }

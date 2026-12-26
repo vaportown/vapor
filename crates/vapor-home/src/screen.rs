@@ -2065,7 +2065,7 @@ impl Screen {
         let hit = targets::hit(frame, col, row);
         let empty = hit
             .is_none()
-            .then(|| self.empty_tap_target(frame, col, row))
+            .then(|| self.empty_tap_target(frame, targets, before, col, row, arrived))
             .flatten();
         let is = |check: fn(&Targets, usize, u64) -> bool| {
             hit.as_ref()
@@ -2189,55 +2189,131 @@ impl Screen {
     }
 
     /// Which part's text field owns a tap that missed every row and button.
-    fn empty_tap_target(&self, frame: &Frame, col: u16, row: u16) -> Option<Which> {
-        if row >= self.high() || self.starting() || self.open == Some(Which::Setup) {
+    fn empty_tap_target(
+        &self,
+        frame: &Frame,
+        targets: &Targets,
+        before: Option<&(Frame, Targets)>,
+        col: u16,
+        row: u16,
+        arrived: u64,
+    ) -> Option<Which> {
+        if frame.cols != self.cols
+            || row >= self.high()
+            || self.starting()
+            || self.open == Some(Which::Setup)
+        {
             return None;
         }
+        let same_in_current =
+            |idx: usize| -> bool {
+                let Some((was_frame, was_targets)) = before else {
+                    return true;
+                };
+                let was = &was_frame.rows[idx];
+                self.frame.rows.iter().enumerate().any(|(at, r)| {
+                    r.item() == was.item() && self.targets.same(at, was_targets, idx)
+                })
+            };
         match self.columns.region(col) {
             Region::Side => None,
-            Region::Tiles => (row >= self.head_rows()
-                && self.parts[Which::Sessions as usize]
-                    .has_input(&self.home, &self.cx(Which::Sessions)))
-            .then_some(Which::Sessions),
+            Region::Tiles => {
+                if row < self.head_rows()
+                    || !self.parts[Which::Sessions as usize]
+                        .has_input(&self.home, &self.cx(Which::Sessions))
+                {
+                    return None;
+                }
+                let search = frame.rows.iter().enumerate().find(|(_, r)| {
+                    r.region == Region::Tiles && r.which == Which::Sessions && r.cursor.is_some()
+                });
+                let (idx, _) = search?;
+                (targets.settled(idx, arrived) && same_in_current(idx)).then_some(Which::Sessions)
+            }
             Region::Main => {
+                if col >= self.columns.main.end() {
+                    return None;
+                }
                 let non_empty =
                     |r: &Row| !r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row;
+                let list_y = frame
+                    .rows
+                    .iter()
+                    .find(|r| {
+                        r.region == Region::Main
+                            && r.y < self.high()
+                            && r.which == Which::Prompt
+                            && r.key == LIST
+                    })
+                    .map(|r| r.y);
                 match frame.at(col, row).map(|i| &frame.rows[i]) {
-                    Some(r) if non_empty(r) && r.which == Which::Prompt && r.key != LIST => {
+                    Some(r)
+                        if non_empty(r)
+                            && r.which == Which::Prompt
+                            && list_y.is_none_or(|ly| r.y < ly) =>
+                    {
                         Some(Which::Prompt)
                     }
                     Some(r) if non_empty(r) && r.key == "empty" => Some(Which::Prompt),
                     Some(r) if non_empty(r) => None,
                     _ => {
-                        let body = |r: &&Row| {
+                        let body = |(_, r): &(usize, &Row)| {
                             r.region == Region::Main && r.y < self.high() && non_empty(r)
                         };
                         let above = frame
                             .rows
                             .iter()
+                            .enumerate()
                             .filter(body)
-                            .filter(|r| r.y < row)
-                            .max_by_key(|r| r.y);
+                            .filter(|(_, r)| r.y < row)
+                            .max_by_key(|(_, r)| r.y);
                         let below = frame
                             .rows
                             .iter()
+                            .enumerate()
                             .filter(body)
-                            .filter(|r| r.y > row)
-                            .min_by_key(|r| r.y);
-                        match above.map(|r| (r.which, r.key.as_str(), r.y)) {
-                            None | Some((Which::Prompt, _, _)) | Some((_, "empty", _)) => {
+                            .filter(|(_, r)| r.y > row)
+                            .min_by_key(|(_, r)| r.y);
+                        if list_y.is_some() && below.is_some_and(|(_, b)| b.which == Which::Prompt)
+                        {
+                            return None;
+                        }
+                        match above {
+                            None => Some(Which::Prompt),
+                            Some((_, r)) if r.which == Which::Prompt || r.key == "empty" => {
                                 Some(Which::Prompt)
                             }
-                            Some((which @ (Which::Sessions | Which::Queue), _, _))
-                                if self.parts[which as usize]
-                                    .has_input(&self.home, &self.cx(which)) =>
-                            {
-                                Some(which)
-                            }
-                            Some((_, _, above_y)) => {
+                            Some((idx, r)) if r.which == Which::Queue => {
+                                if !targets.settled(idx, arrived) || !same_in_current(idx) {
+                                    return None;
+                                }
+                                if self.parts[Which::Queue as usize]
+                                    .has_input(&self.home, &self.cx(Which::Queue))
+                                {
+                                    return Some(Which::Queue);
+                                }
                                 let gap = below
-                                    .map_or(self.high(), |b| b.y)
-                                    .saturating_sub(above_y + 1);
+                                    .map_or(self.high(), |(_, b)| b.y)
+                                    .saturating_sub(r.y + 1);
+                                (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
+                            }
+                            Some((idx, r)) if r.which == Which::Sessions => {
+                                if targets.settled(idx, arrived)
+                                    && same_in_current(idx)
+                                    && self.parts[Which::Sessions as usize]
+                                        .has_input(&self.home, &self.cx(Which::Sessions))
+                                {
+                                    return Some(Which::Sessions);
+                                }
+                                let gap = below
+                                    .map_or(self.high(), |(_, b)| b.y)
+                                    .saturating_sub(r.y + 1);
+                                (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
+                            }
+                            Some((_, r)) => {
+                                let gap = below
+                                    .map_or(self.high(), |(_, b)| b.y)
+                                    .saturating_sub(r.y + 1);
                                 (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
                             }
                         }
@@ -2260,7 +2336,10 @@ impl Screen {
         self.side.pointed = None;
         self.hush();
         if self.focus != target {
-            if target == Which::Queue {
+            if self.focus == Which::Sessions && self.has_tiles() && self.tiles.back == Some(target)
+            {
+                self.go_back();
+            } else if target == Which::Queue {
                 self.move_from(Which::Queue, From::Above);
             } else {
                 self.move_to(target);

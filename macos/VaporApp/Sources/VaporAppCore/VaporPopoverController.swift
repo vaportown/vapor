@@ -419,8 +419,8 @@ public final class VaporPopoverController: NSViewController {
     @objc private func showOptionsMenu(_ sender: NSButton) {
         let menu = buildContextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
-        if terminalView.window === view.window {
-            view.window?.makeFirstResponder(terminalView)
+        if isOpen, let window = view.window, window.isKeyWindow {
+            window.makeFirstResponder(terminalView)
         }
     }
 

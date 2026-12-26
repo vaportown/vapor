@@ -2811,9 +2811,8 @@ fn clicking_empty_space_below_the_prompt_focuses_the_input() {
             (top + 2 < bottom).then(|| (4, (top + bottom) / 2))
         };
 
-    // Exact screenshot layout (wide pane: sessions in tiles, empty queue, tall headings,
-    // large empty area between the prompt and Missions/Usage anchored at the bottom),
-    // plus medium widths with no sessions/queue.
+    // Wide panes with sessions in tiles and empty queue (leaving empty space between the prompt
+    // and Missions/Usage anchored at the bottom), plus medium widths with no sessions or queue.
     for (cols, rows) in [(60, 40), (80, 40), (120, 40), (240, 40)] {
         let mut home = sample::busy();
         home.needs.clear();
@@ -2823,7 +2822,7 @@ fn clicking_empty_space_below_the_prompt_focuses_the_input() {
         }
         let mut screen = opened(home, true, cols, rows);
         screen.frame();
-        // Move focus down into Missions, just like the screenshot.
+        // Move focus down into Missions.
         press(&mut screen, Code::Down, 1_000);
         assert_eq!(screen.focus, Which::Missions, "{cols}x{rows}");
 
@@ -3061,6 +3060,7 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     for cols in [80, 240] {
         let mut screen = opened(home.clone(), true, cols, 40);
         screen.frame();
+        screen.shown(0);
         screen.input(
             Input::Key(Key {
                 ctrl: true,
@@ -3070,6 +3070,7 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
         );
         screen.input(Input::Paste("abc".into()), 1_100);
         press(&mut screen, Code::Home, 1_200);
+        screen.shown(1_200);
         let tap_col = if cols >= 219 {
             screen.columns.tiles.unwrap().0.left + 4
         } else {
@@ -3080,10 +3081,10 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
                 col: tap_col,
                 row: 25,
             },
-            1_500,
+            1_700,
         );
         assert_eq!(screen.focus, Which::Sessions, "search focus at {cols}");
-        screen.input(Input::Key(Key::plain(Code::Char('Z'))), 1_600);
+        screen.input(Input::Key(Key::plain(Code::Char('Z'))), 1_800);
         assert!(
             text(&mut screen).contains("abcZ"),
             "search cursor at end at {cols}\n{}",
@@ -3091,8 +3092,8 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
         );
     }
 
-    // 3. Queue text input: clicking empty space below a text question focuses its answer input,
-    // without ever sending an answer.
+    // 3. Queue text input: clicking empty space below a settled text question focuses its answer
+    // input, without ever sending an answer.
     let mut home = sample::quiet();
     home.needs = sample::busy()
         .needs
@@ -3102,10 +3103,12 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
         .collect();
     let mut screen = opened(home, true, 80, 40);
     screen.frame();
+    screen.shown(0);
     press(&mut screen, Code::Down, 1_000);
     assert_eq!(screen.focus, Which::Queue);
     screen.input(Input::Paste("ans".into()), 1_100);
     press(&mut screen, Code::Home, 1_200);
+    screen.shown(1_200);
     // Find blank row directly below Queue and above Missions/Usage.
     let q_end = screen
         .frame()
@@ -3126,11 +3129,11 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
             col: 4,
             row: q_end + 2,
         },
-        1_500,
+        1_700,
     );
     assert_eq!(screen.focus, Which::Queue);
     assert!(screen.effects().is_empty(), "must not send answer");
-    screen.input(Input::Key(Key::plain(Code::Char('!'))), 1_600);
+    screen.input(Input::Key(Key::plain(Code::Char('!'))), 1_800);
     assert!(text(&mut screen).contains("ans!"), "{}", text(&mut screen));
 
     // 3b. Clicking Usage's border rule (tall) or a 1-row separator between Missions and Usage
@@ -3230,13 +3233,21 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     home.recently_closed = 0;
     let mut screen = opened(home.clone(), true, 80, 40);
     screen.frame();
+    screen.shown(0);
     press(&mut screen, Code::Down, 1_000);
+    screen.shown(1_000);
     assert_eq!(screen.focus, Which::Missions);
+    let high = screen.high();
     let empty_y = screen
         .frame()
         .rows
         .iter()
-        .filter(|r| r.region == Region::Main && r.which == Which::Prompt && !r.spots.is_empty())
+        .filter(|r| {
+            r.region == Region::Main
+                && r.y < high
+                && r.which == Which::Prompt
+                && !r.spots.is_empty()
+        })
         .map(|r| r.y)
         .max()
         .unwrap()
@@ -3257,4 +3268,265 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     );
     assert!(answered(&screen.effects()).is_empty());
     assert_eq!(screen.focus, Which::Prompt);
+
+    // 6. Newly arrived Reply::Text question (< 400 ms) must not take focus or cursor on empty tap.
+    let mut home = sample::quiet();
+    home.needs.clear();
+    let mut screen = opened(home.clone(), true, 80, 40);
+    screen.frame();
+    screen.shown(0);
+    press(&mut screen, Code::Down, 1_000);
+    screen.shown(1_000);
+    let before_focus = screen.focus;
+    assert_ne!(before_focus, Which::Queue);
+    let mut arrived = home.clone();
+    arrived.version += 1;
+    arrived.needs = sample::busy()
+        .needs
+        .into_iter()
+        .filter(|n| n.reply == Reply::Text)
+        .take(1)
+        .collect();
+    screen.daemon(all(arrived), 1_900);
+    screen.frame();
+    screen.shown(1_900);
+    let high = screen.high();
+    let q_end = screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|r| {
+            r.region == Region::Main
+                && r.y < high
+                && r.which == Which::Queue
+                && (!r.spots.is_empty() || r.tap.is_some())
+        })
+        .map(|r| r.y)
+        .max()
+        .unwrap();
+    // 100 ms after Queue arrived (< HOLD = 400 ms): must not move cursor into the new question.
+    screen.input(
+        Input::Tap {
+            col: 4,
+            row: q_end + 2,
+        },
+        2_000,
+    );
+    assert_eq!(
+        screen.focus, before_focus,
+        "unsettled Queue must not take focus on empty tap"
+    );
+
+    // 7. Unseen replacement of a Queue permission with a Reply::Text question must not focus Queue.
+    let perm = sample::busy()
+        .needs
+        .into_iter()
+        .find(|n| matches!(n.reply, Reply::One { .. }))
+        .unwrap();
+    let text_need = sample::busy()
+        .needs
+        .into_iter()
+        .find(|n| n.reply == Reply::Text)
+        .unwrap();
+    let mut perm_home = sample::quiet();
+    perm_home.needs = vec![perm];
+    let mut screen = opened(perm_home.clone(), true, 80, 40);
+    screen.frame();
+    screen.shown(0);
+    press(&mut screen, Code::Down, 1_000);
+    screen.shown(1_000);
+    assert_eq!(screen.focus, Which::Queue);
+    let high = screen.high();
+    let q_end = screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|r| {
+            r.region == Region::Main
+                && r.y < high
+                && r.which == Which::Queue
+                && (!r.spots.is_empty() || r.tap.is_some())
+        })
+        .map(|r| r.y)
+        .max()
+        .unwrap();
+    let mut swapped = perm_home;
+    swapped.version += 1;
+    swapped.needs = vec![text_need.clone()];
+    screen.daemon(all(swapped), 2_000);
+    screen.prepare();
+    // Tap arrived before the replacement frame was shown -> must not put cursor into new question.
+    screen.input_at(
+        Input::Tap {
+            col: 4,
+            row: q_end + 2,
+        },
+        2_050,
+        2_010,
+    );
+    assert!(
+        !screen
+            .frame()
+            .rows
+            .iter()
+            .any(|r| r.which == Which::Queue && r.cursor.is_some()),
+        "unseen Queue replacement must not place cursor"
+    );
+
+    // 8. Interior non-button gaps and narrow thumb gaps inside Models must not dismiss Models.
+    let mut screen = opened(sample::quiet(), true, 80, 40);
+    screen.frame();
+    screen.shown(0);
+    press(&mut screen, Code::Tab, 1_000);
+    screen.shown(1_000);
+    assert!(screen.board);
+    let high = screen.high();
+    let list_y = screen
+        .frame()
+        .rows
+        .iter()
+        .find(|r| {
+            r.region == Region::Main && r.y < high && r.which == Which::Prompt && r.key == LIST
+        })
+        .map(|r| r.y)
+        .unwrap();
+    // Click non-button gap on a Models body row (such as the usage column or Effort heading).
+    let frame = screen.frame();
+    let body_gap = frame
+        .rows
+        .iter()
+        .filter(|r| {
+            r.region == Region::Main && r.y > list_y && r.y < high && r.which == Which::Prompt
+        })
+        .find_map(|r| {
+            (r.margins.left..r.margins.left + r.margins.width)
+                .find(|&c| targets::hit(frame, c, r.y).is_none())
+                .map(|c| (c, r.y))
+        })
+        .expect("expected a non-button gap inside Models");
+    screen.input(
+        Input::Tap {
+            col: body_gap.0,
+            row: body_gap.1,
+        },
+        1_500,
+    );
+    screen.frame();
+    assert!(
+        screen.board,
+        "clicking gap inside Models must keep Models open"
+    );
+
+    // Narrow pane (40x30): blank thumb rows between Models rows must not dismiss Models.
+    let mut narrow = opened(sample::quiet(), true, 40, 30);
+    narrow.frame();
+    narrow.shown(0);
+    press(&mut narrow, Code::Tab, 1_000);
+    narrow.shown(1_000);
+    assert!(narrow.board);
+    let high = narrow.high();
+    let list_y = narrow
+        .frame()
+        .rows
+        .iter()
+        .find(|r| {
+            r.region == Region::Main && r.y < high && r.which == Which::Prompt && r.key == LIST
+        })
+        .map(|r| r.y)
+        .unwrap();
+    let last_prompt = narrow
+        .frame()
+        .rows
+        .iter()
+        .filter(|r| {
+            r.region == Region::Main
+                && r.y > list_y
+                && r.y < high
+                && r.which == Which::Prompt
+                && (!r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row)
+        })
+        .map(|r| r.y)
+        .max()
+        .unwrap();
+    let frame = narrow.frame();
+    let narrow_gap = (list_y + 1..last_prompt).find_map(|y| {
+        let row_blank = frame
+            .at(4, y)
+            .is_none_or(|i| frame.rows[i].spots.is_empty() && frame.rows[i].tap.is_none());
+        if !row_blank {
+            return None;
+        }
+        (4..36)
+            .find(|&c| targets::hit(frame, c, y).is_none())
+            .map(|c| (c, y))
+    });
+    if let Some((col, row)) = narrow_gap {
+        narrow.input(Input::Tap { col, row }, 1_500);
+        narrow.frame();
+        assert!(
+            narrow.board,
+            "narrow thumb gap inside Models must keep Models open"
+        );
+    }
+
+    // 9. Wide pane (240x40): returning from Sessions tiles via empty space below Queue preserves
+    // Queue's open item (#1 Reply::Text) instead of resetting to item #0 (permission).
+    let perm = sample::busy()
+        .needs
+        .into_iter()
+        .find(|n| matches!(n.reply, Reply::One { .. }))
+        .unwrap();
+    let mut wide_home = sample::busy();
+    wide_home.needs = vec![perm, text_need];
+    wide_home.missions.clear();
+    let mut wide = opened(wide_home, true, 240, 40);
+    wide.frame();
+    wide.shown(0);
+    press(&mut wide, Code::Down, 1_000);
+    assert_eq!(wide.focus, Which::Queue);
+    // Select item #1 (Reply::Text), paste text, move cursor to start, then move to tiles.
+    press(&mut wide, Code::Down, 1_100);
+    wide.input(Input::Paste("reply".into()), 1_200);
+    press(&mut wide, Code::Home, 1_300);
+    wide.frame();
+    assert!(text(&mut wide).contains("reply"));
+    // Leave Queue to Sessions tiles (move_to preserves Queue's state in tiles.back).
+    wide.move_to(Which::Sessions);
+    assert_eq!(wide.focus, Which::Sessions);
+    assert_eq!(wide.tiles.back, Some(Which::Queue));
+    wide.frame();
+    wide.shown(1_800);
+    let high = wide.high();
+    let q_end = wide
+        .frame()
+        .rows
+        .iter()
+        .filter(|r| {
+            r.region == Region::Main
+                && r.y < high
+                && r.which == Which::Queue
+                && (!r.spots.is_empty() || r.tap.is_some())
+        })
+        .map(|r| r.y)
+        .max()
+        .unwrap();
+    wide.effects();
+    wide.input(
+        Input::Tap {
+            col: 4,
+            row: q_end + 2,
+        },
+        2_300,
+    );
+    assert_eq!(wide.focus, Which::Queue);
+    assert!(
+        wide.effects().is_empty(),
+        "must not send or approve permission"
+    );
+    wide.input(Input::Key(Key::plain(Code::Char('!'))), 2_400);
+    assert!(
+        text(&mut wide).contains("reply!"),
+        "must preserve Queue item #1 and move cursor to end:\n{}",
+        text(&mut wide)
+    );
 }

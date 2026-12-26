@@ -923,9 +923,10 @@ impl Queue {
         let index = self.current(&items);
         let need = items.get(index)?;
         let shown = self.shown(need, home, cx);
+        let writes = cx.focused && self.writing && shown.choice() == Some(Choice::Write);
         let visible = self.can_choose(&shown, cx)
             && shown.choices.contains(&Choice::Write)
-            && (self.writing
+            && (writes
                 || need.reply == Reply::Text
                 || self
                     .written
@@ -1721,7 +1722,13 @@ impl Part for Queue {
         if let Some(index) = items.iter().position(|need| *tap == item(need)) {
             if !self.is_at(items[index]) {
                 self.stand(index, home, cx);
-            } else if items[index].reply == Reply::Text && self.page.is_none() {
+            } else if items[index].reply == Reply::Text
+                && self.page.is_none()
+                && self
+                    .shown(items[index], home, cx)
+                    .choices
+                    .contains(&Choice::Write)
+            {
                 self.on = Some(Choice::Write);
                 self.writing = true;
             }
