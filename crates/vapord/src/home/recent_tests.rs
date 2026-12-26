@@ -135,6 +135,7 @@ impl Bed {
 pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
     let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
     View {
+        detail: false,
         tiles: own(tiles),
         rows: own(rows),
         count: 0,
@@ -1315,7 +1316,12 @@ async fn only_the_person_can_look() {
     };
     let look = |token| {
         let (sessions, rows) = (vec!["a".to_owned()], vec!["b".to_owned()]);
-        let look = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
+        let look = serde_json::to_vec(&HomeRequest::Look {
+            sessions,
+            rows,
+            detail: false,
+        })
+        .unwrap();
         ask(Request::post(ACT), token, Body::from(look))
     };
     let feed = Request::get(format!("{FEED}?format={FORMAT}"));
@@ -1323,7 +1329,12 @@ async fn only_the_person_can_look() {
     let id = feed.headers()["x-vapor-feed"].to_str().unwrap().to_owned();
     let numbered = async |number: u64, sessions| {
         let rows = Vec::new();
-        let body = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
+        let body = serde_json::to_vec(&HomeRequest::Look {
+            sessions,
+            rows,
+            detail: false,
+        })
+        .unwrap();
         let request = Request::post(ACT).header("x-vapor-look", format!("{id}.{number}"));
         let response = ask(request, "fixture", Body::from(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1395,4 +1406,94 @@ async fn visible_work_shows_recent_output_once_and_stops_at_turn_end() {
     touch(&bed.state);
     assert!(screen.next().await);
     assert!(screen.home.live.is_empty());
+}
+
+// [sessions.open] Pinning and leaving change the amount read even when
+// the file and selected session haven't changed.
+#[tokio::test(start_paused = true)]
+async fn session_detail_reads_the_whole_answer_only_while_pinned() {
+    let bed = Bed::new().await;
+    let message = format!("{}End of the answer", "line of text\n".repeat(640));
+    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":message}]}}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let preview = screen.words("a").last().unwrap().to_string();
+    assert!(preview.ends_with('…'));
+    let mut detail = view(&["a"], &[]);
+    detail.detail = true;
+    bed.state.home_signal().looks.update(None, detail, None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", message.as_str()]);
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", preview.as_str()]);
+}
+
+// [sessions.open]
+#[tokio::test]
+async fn phone_snapshot_needs_a_local_person_and_only_reads_the_chosen_session() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    bed.asks(OTHER, "Private second task");
+    bed.asks(TALK, &"large answer ".repeat(1500));
+    let app = crate::http::router_with_auth(bed.state.clone(), Some("fixture".into()));
+    let ask = |body: Value, local: bool, token: &str| {
+        let mut request = Request::post("/v1/home/sessions")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if local {
+            request = request.extension(axum::extract::ConnectInfo(Peer::Process(
+                std::process::id(),
+            )));
+        }
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+    };
+    assert_eq!(
+        ask(json!({}), false, "fixture").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ask(json!({}), true, "other").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for query in [
+        json!({"session":"missing"}),
+        json!({"session":""}),
+        json!({"command":"send"}),
+    ] {
+        assert!(
+            ask(query, true, "fixture")
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    for (query, count) in [(json!({}), 2), (json!({"session":"a"}), 1)] {
+        let reply = ask(query, true, "fixture").await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(reply.into_body(), 100_000)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sessions"].as_array().unwrap().len(), count);
+        assert!(value["sessions"][0].get("login").is_none());
+        assert!(!value.to_string().contains("Private second task"));
+        if count == 1 {
+            assert_eq!(value["sessions"][0]["id"], "a");
+            assert!(
+                value["moments"].as_array().unwrap().last().unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .len()
+                    > 16000
+            );
+        } else {
+            assert_eq!(value["moments"], json!([]));
+        }
+    }
 }

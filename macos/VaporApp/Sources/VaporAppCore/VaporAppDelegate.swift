@@ -31,8 +31,10 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private let actionQueue = DispatchQueue(label: "town.vapor.app.actions", qos: .userInitiated)
     private var statusBarController: StatusBarController?
     private var notificationCoordinator: NotificationCoordinator?
-    private var notificationDeliverer: NotificationDelivering?
+    private var bannerSubmissions: BannerSubmissions?
+    private var feedIsLive = false
     private var feedWatcher: HomeFeedWatcher?
+    private var deferredFeed: (HomeFeedState, DaemonConnectionState)?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var launch: VaporLaunch
 
@@ -62,11 +64,15 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
             self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
         }) {
+            macDeliverer.submissions.mayRetry = { [weak self] in
+                guard let self, self.feedIsLive, let bar = self.statusBarController else { return false }
+                return !bar.isScreenInFront && !Self.isRexFrontmostApp()
+            }
+            bannerSubmissions = macDeliverer.submissions
             deliverer = macDeliverer
         } else {
             deliverer = NoOpNotificationDeliverer()
         }
-        self.notificationDeliverer = deliverer
 
         let coordinator = NotificationCoordinator(deliverer: deliverer)
         coordinator.requestAuthorization()
@@ -92,6 +98,12 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
                 self?.handleFeedUpdate(feedState, connection: connection)
             }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(visibilityChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+        for name in [NSWindow.didResignKeyNotification, NSPopover.didCloseNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged), name: name, object: nil)
+        }
         self.feedWatcher = watcher
         watcher.start()
 
@@ -116,12 +128,29 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
+        deferredFeed = nil
+        feedIsLive = false
         feedWatcher?.stop()
         feedWatcher = nil
         statusBarController?.shutdown()
     }
 
     // MARK: - Feed & Actions
+
+    // A quiet feed may send nothing after the person leaves the window or Rex.
+    @objc private func visibilityChanged(_ notification: Notification) {
+        guard deferredFeed != nil || bannerSubmissions?.hasDeferredRetries == true else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let (feed, connection) = self.deferredFeed {
+                self.handleFeedUpdate(feed, connection: connection)
+            } else {
+                self.bannerSubmissions?.resume()
+            }
+        }
+    }
 
     private func handleFeedUpdate(_ feedState: HomeFeedState, connection: DaemonConnectionState) {
         guard let coordinator = notificationCoordinator,
@@ -137,6 +166,14 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             isPopoverVisible: statusBar.isScreenInFront,
             isRexFrontmost: isRexFront
         )
+        if case .connected = connection, feedState.hasSnapshot {
+            feedIsLive = true
+            deferredFeed = coordinator.hasDeferredQuestions ? (feedState, connection) : nil
+            bannerSubmissions?.resume()
+        } else {
+            feedIsLive = false
+            deferredFeed = nil
+        }
         statusBar.updateBadge(badge)
     }
 

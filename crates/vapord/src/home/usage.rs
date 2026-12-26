@@ -22,7 +22,8 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
-    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage, Uses,
+    Change, Changed, Choices, Curve, Family, HomeReply, ModelRow, Outlook, Refusal, Room, Secs,
+    Usage, Uses,
 };
 use vapor_proto::missions::Status;
 use vapor_proto::settings::Setting;
@@ -202,11 +203,32 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
     }
 }
 
+/// A busy ledger leaves both parts of the screen on the last reading. Starts
+/// check the ledger again and never use the cached rows.
+pub(super) fn screen(
+    state: &DaemonState,
+    now: Secs,
+    logins: Option<Vec<AccountRecord>>,
+) -> (Usage, Vec<ModelRow>, Choices) {
+    let (usage, rows) = display(state, now, logins);
+    let (models, choices) = super::models::board(state, now, &rows);
+    (usage, models, choices)
+}
+
 /// The screen asks many times a second while sessions work. The history is read again when a
 /// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
-    let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
-    let facts = state.logins_now(now).map(|mut rows| {
+    let now = DaemonState::now_secs();
+    display(state, now, state.logins_now(now)).0
+}
+
+fn display(
+    state: &DaemonState,
+    now: Secs,
+    logins: Option<Vec<AccountRecord>>,
+) -> (Usage, Vec<AccountRecord>) {
+    let notes = state.usage_notes();
+    let facts = logins.map(|mut rows| {
         let latest = vapor_store::usage_readings::latest_reading_time(now);
         for row in &mut rows {
             if row
@@ -272,15 +294,19 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
         (Some(last), None) => last,
         // Without the logins, the help for a new person would be wrong.
         (None, None) => {
-            return Usage {
-                outlook: Outlook::NotRead,
-                logins: Vec::new(),
-                clients: Vec::new(),
-                curve: None,
-            };
+            return (
+                Usage {
+                    outlook: Outlook::NotRead,
+                    logins: Vec::new(),
+                    clients: Vec::new(),
+                    curve: None,
+                },
+                Vec::new(),
+            );
         }
     };
-    shown.insert(last).usage.clone()
+    let last = shown.insert(last);
+    (last.usage.clone(), last.facts.rows.clone())
 }
 
 /// Keeps each time that the screen shows, until it has moved by enough. Once every login is
@@ -1022,6 +1048,33 @@ mod tests {
             .await
             .unwrap();
         assert!(gets_a_login(&restarted).await);
+    }
+
+    // [prompt.choice] [usage.login]
+    #[tokio::test]
+    async fn usage_and_the_prompt_share_one_read_even_when_a_refresh_is_interrupted() {
+        let dir = crate::TempDir::new("vapord-prompt-logins");
+        let state = start(&dir).with_home_dir(dir.to_path_buf());
+        let now = DaemonState::now_secs();
+        let mut row = login("codex:a", 5_000, 3_600);
+        state.upsert_account(row.clone()).await.unwrap();
+        let ready = state.logins_now(now);
+        // A sign-out arrives between reading the logins and drawing the screen.
+        row.readiness = AccountReadiness::SignedOut;
+        state.upsert_account(row).await.unwrap();
+        let first = screen(&state, now, ready);
+        assert_eq!(first.1[0].models[0].room, Room::Ready);
+        // A busy store has no new reading. A start must use fresh data anyway.
+        assert_eq!(screen(&state, now, None), first);
+        assert!(crate::home::models::launch(&state, Family::Astra, None).is_err());
+        let next = screen(&state, now, state.logins_now(now));
+        assert_eq!(
+            next.0.logins[0].state,
+            vapor_proto::home::LoginState::SignedOut
+        );
+        assert_eq!(next.1[0].models[0].room, Room::NoLogin);
+        let empty = screen(&state, now, Some(Vec::new()));
+        assert!(empty.0.logins.is_empty() && empty.1.is_empty());
     }
 
     #[tokio::test]

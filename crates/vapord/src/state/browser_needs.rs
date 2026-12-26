@@ -319,9 +319,9 @@ impl Poll {
         }
         let changed = state.inner.runtime.browser.replace(next);
         drop(tasks);
-        let retries = crate::notifications_v2::browser_retries(state);
+        let retries = crate::notifications_v2::session_retries(state);
         for id in changed.union(&retries) {
-            crate::notifications_v2::browser_changed(state, id);
+            crate::notifications_v2::refresh_session(state, id);
         }
         // [queue.changed] A replacement or a new count can leave the
         // notification text alone. Idle screens need the current action.

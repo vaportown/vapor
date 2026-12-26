@@ -278,7 +278,7 @@ impl Default for Prompt {
 }
 
 /// Two screens may start something in the same second, so the key is random.
-fn new_key() -> String {
+pub(crate) fn new_key() -> String {
     let random = || RandomState::new().build_hasher().finish();
     format!("{:016x}{:016x}", random(), random())
 }
@@ -850,6 +850,7 @@ impl Prompt {
         for name in names {
             self.pick.take(name, home);
         }
+        self.keep_choice(home);
         if !fits {
             self.say(Tone::Low, TOO_LONG, 0);
         }
@@ -955,8 +956,7 @@ impl Prompt {
             return Did::Done;
         }
         let choice = self.pick.choice(home);
-        let instead = self.pick.instead(home).is_some();
-        let instead_of = instead.then(|| self.pick.wanted(home));
+        let instead_of = self.pick.instead(home).map(|_| self.pick.wanted(home));
         let from = self.from.clone();
         let same = |s: &Start| {
             (s.prompt == prompt && s.from == from)
@@ -1026,6 +1026,11 @@ impl Prompt {
     }
 
     // ---- Keys ----
+
+    fn keep_choice(&mut self, home: &Home) {
+        self.pick
+            .drafting(home, !self.field.is_empty() || self.voice.is_open());
+    }
 
     /// The model of the next session, how many wait to start, and whether it gets Ultra.
     fn ultra(&self, home: &Home) -> ((Target, usize), bool) {
@@ -1575,6 +1580,7 @@ impl Part for Prompt {
         self.now = cx.now;
         self.note_ultra(home);
         let did = self.press(key, home, cx);
+        self.keep_choice(home);
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
             self.started = None;
@@ -1630,7 +1636,9 @@ impl Part for Prompt {
         };
         if let Some(code) = key.filter(|_| ready(home)) {
             self.started = None;
-            return self.press(Key::plain(code), home, cx);
+            let did = self.press(Key::plain(code), home, cx);
+            self.keep_choice(home);
+            return did;
         }
         self.hear(home, cx);
         if self.voice.sends() {
@@ -1765,6 +1773,7 @@ impl Part for Prompt {
             self.come_from(shell);
         }
         self.bring_back(cx.now + READ);
+        self.keep_choice(home);
     }
 
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
@@ -2800,13 +2809,14 @@ Claude A   1 session                    resets Mon 7pm   71%
     // [prompt.default]
     #[test]
     fn enter_starts_local_when_it_is_the_only_choice() {
-        let mut t = Try::new();
+        let mut t = Try::empty();
         t.home.models.retain(|row| row.client == Client::OpenCode);
         let row = &mut t.home.models[0];
         row.models.truncate(1);
         row.models[0].family = Family::Local;
         t.home.choices.default.target = Target::Model(Family::Local);
         t.home.choices.default.effort = None;
+        t.paste(TEXT);
         t.press("enter");
         assert!(
             matches!(t.sent.as_slice(), [HomeRequest::Start {choice, ..}]
@@ -4175,6 +4185,8 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = if away { drawing() } else { Try::new() };
             if full {
                 t.home.choices.instead = instead::astra();
+                t.press("ctrl+c");
+                t.paste(TEXT);
             }
             t.cx.width = Margins::of(cols).width;
             for (key, works) in pressed {
@@ -4185,13 +4197,24 @@ Claude A   1 session                    resets Mon 7pm   71%
                 match t.sent.pop() {
                     Some(HomeRequest::Start { prompt, choice, instead_of, .. }) => {
                         prop_assert!(!prompt.trim().is_empty());
+                        let mut home = t.home.clone();
                         if let Some(wanted) = &instead_of {
                             prop_assert_eq!(choice.target, Target::Model(Family::Astra));
                             prop_assert_eq!(wanted.target, t.home.choices.default.target);
+                            prop_assert!(choice.login.is_none());
+                            // Only the daemon's proposal for these levels predicts
+                            // a login. Editing the default can withdraw it.
+                            let proposed = home.choices.instead.as_ref().map(|i| &i.choice);
+                            let login = proposed.filter(|c| c.effort == choice.effort && c.ultra == choice.ultra)
+                                .and_then(|c| c.login.clone());
+                            let astra = home.models.iter_mut().flat_map(|r| &mut r.models)
+                                .find(|m| m.family == Family::Astra).unwrap();
+                            astra.order = login.into_iter().collect();
+                            astra.by_effort.clear();
                         }
                         let mut cx = t.cx;
                         cx.now -= READ;
-                        let started = ends::head(&Pick::of(&choice), &t.home, &cx);
+                        let started = ends::head(&Pick::of(&choice), &home, &cx);
                         let started = started.rows(t.cx.width, false, true).remove(0).text();
                         prop_assert_eq!(started.trim_start_matches("♨︎ "), &line);
                         let away = matches!(

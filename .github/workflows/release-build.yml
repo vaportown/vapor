@@ -87,10 +87,25 @@ jobs:
         env:
           VAPOR_OFFICIAL_BUILD: ${{ github.event_name == 'push' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
         run: |
-          cargo build --release --locked --target "$TARGET" --bin vapor-runtime --bin vapor-plugin-host
+          cargo build --release --locked --target "$TARGET" --bin vapor-runtime --bin vapor-plugin-host --bin vapor-field
           mode=standard
           if [[ "$VAPOR_OFFICIAL_BUILD" == 1 ]]; then mode=official; fi
           echo "VAPOR_SIZE_MODE=$mode" >> "$GITHUB_ENV"
+
+      - name: Package and test standalone Field
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: python3 -IB scripts/package-field.py "$TAG" "$TARGET"
+
+      # Release assets share SHA256SUMS and provenance. Keep Field separate from the
+      # runtime archives that older versions of vapor update and the installer expect.
+      - name: Keep standalone Field for the release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-field-${{ matrix.target }}
+          path: field-dist/vapor-field-${{ steps.tag.outputs.value }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
       - name: Package release archive
         env:

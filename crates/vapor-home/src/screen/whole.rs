@@ -1488,7 +1488,7 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
         screen.settle(1_000);
         let mut effects = screen.effects().into_iter();
         let look = effects.find_map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => Some((sessions, rows)),
+            Effect::Ask(_, HomeRequest::Look { sessions, rows, .. }) => Some((sessions, rows)),
             _ => None,
         });
         let (sessions, rows) = look.unwrap();
@@ -1509,7 +1509,7 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
             .effects()
             .into_iter()
             .find_map(|effect| match effect {
-                Effect::Ask(_, HomeRequest::Look { sessions, rows }) => Some((sessions, rows)),
+                Effect::Ask(_, HomeRequest::Look { sessions, rows, .. }) => Some((sessions, rows)),
                 _ => None,
             })
             .unwrap()
@@ -1564,12 +1564,6 @@ fn enter_never_opens_what_took_the_place_of_a_session_that_ended() {
     let mut home = sample::busy();
     home.needs.clear();
     let mut screen = opened(home.clone(), true, 80, 40);
-    let opens = |effects: Vec<Effect>| {
-        effects.into_iter().find_map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Open { session, .. }) => Some(session),
-            _ => None,
-        })
-    };
     press(&mut screen, Code::Down, 1_000);
     let mut ended = |home: &mut Home, nth: usize, ms| {
         let id = home.sessions[nth].id.clone();
@@ -1580,10 +1574,13 @@ fn enter_never_opens_what_took_the_place_of_a_session_that_ended() {
         screen.settle(ms);
         screen.frame();
         // The person has aimed at the one that ended.
-        assert_eq!(opens(press(&mut screen, Code::Enter, ms + 399)), None);
+        press(&mut screen, Code::Enter, ms + 399);
+        assert_eq!(screen.reading_session(), None);
         screen.frame();
-        let now = opens(press(&mut screen, Code::Enter, ms + 900));
+        press(&mut screen, Code::Enter, ms + 900);
+        let now = screen.reading_session().map(str::to_owned);
         assert_ne!(now, Some(id));
+        press(&mut screen, Code::Esc, ms + 1500);
         now
     };
     assert_eq!(ended(&mut home, 0, 2_000), Some("s1".into()));
@@ -1986,21 +1983,17 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     };
     assert!(text(&mut screen).contains("✓ All clear"));
     let (col, row) = session(&mut screen).unwrap();
-    let opens = |screen: &mut Screen, ms| {
-        screen.input(Input::Tap { col, row }, ms);
-        let mut effects = screen.effects().into_iter();
-        effects.find_map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Open { session, .. }) => Some(session),
-            _ => None,
-        })
-    };
     screen.clock(sample::NOW + 2, 0);
-    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s0"));
+    screen.input(Input::Tap { col, row }, 4_000);
+    screen.frame();
+    assert_eq!(screen.reading_session(), Some("s0"));
+    // A second click must not act on the newly pinned controls.
+    screen.input(Input::Tap { col, row }, 4_150);
+    assert_eq!(screen.reading_session(), Some("s0"));
+    press(&mut screen, Code::Esc, 4_600);
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
-    // The second half of a double-click hits a row that nobody aimed at.
-    assert_eq!(opens(&mut screen, 4_150), None);
-    let other = opens(&mut screen, 5_000);
-    assert!(other.is_some_and(|other| other != "s0"));
+    screen.input(Input::Tap { col, row }, 5_500);
+    assert!(screen.reading_session().is_some_and(|other| other != "s0"));
 }
 
 /// The requests of a tap, and where the highlight stands after it.
@@ -2015,7 +2008,10 @@ fn tapped(screen: &mut Screen, (col, row): (u16, u16), arrived: u64) -> (Vec<Str
             Effect::Ask(_, request) => Some(format!("{request:?}")),
             _ => None,
         });
-    let asked = asked.collect();
+    let mut asked: Vec<_> = asked.collect();
+    if let Some(id) = screen.reading_session() {
+        asked.push(format!("Details {id}"));
+    }
     let frame = screen.frame();
     let at = frame.target().map(|at| frame.rows[at].item());
     (asked, format!("{at:?}"))
@@ -2695,4 +2691,79 @@ fn returning_through_the_count_keeps_an_answer_that_arrived_too_late() {
         "{back}"
     );
     assert!(answered(&screen.effects()).is_empty());
+}
+
+// [sessions.open] [screen.tap]
+#[test]
+fn session_detail_opens_here_and_keeps_the_new_session_draft() {
+    for cols in [40, 60, 80, 120, 240] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        let mut screen = opened(home, true, cols, 40);
+        screen.input(Input::Paste("New work".into()), 1000);
+        let row = screen
+            .frame()
+            .rows
+            .iter()
+            .find(|r| {
+                r.tap.as_ref().is_some_and(|tap| tap.0.starts_with("open "))
+                    && r.which == Which::Sessions
+            })
+            .unwrap();
+        let tap = Input::Tap {
+            col: row.margins.left + 4,
+            row: row.y,
+        };
+        screen.input(tap, 2000);
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::Open { .. }))),
+            "{cols}"
+        );
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Rex") && shown.contains("Reply"),
+            "{cols}\n{shown}"
+        );
+        screen.input(Input::Paste("Continue this work".into()), 3000);
+        assert!(text(&mut screen).contains("Continue this work"));
+        press(&mut screen, Code::Esc, 4000);
+        assert_eq!(draft(&screen), "New work");
+    }
+}
+
+mod replies;
+
+// [sessions.open] When the last tile disappears, focus stays on the reader
+// until Escape, including across a resize to a single column.
+#[test]
+fn session_detail_keeps_the_highlight_when_the_last_tile_disappears() {
+    let here = Here {
+        clients: vec![Client::Claude, Client::Codex, Client::Antigravity]
+            .into_iter()
+            .map(|client| (client, Found::NotInstalled))
+            .collect(),
+        ..computer(false)
+    };
+    let first = Day {
+        home: 0,
+        words: vec![(5, 1), (5, 15), (1, 5)],
+        counts: [2, 3, 4, 2],
+    };
+    let empty = Day {
+        home: 1,
+        words: vec![],
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Tap(0, 15),
+        Act::Day(empty),
+        Act::Wait(400),
+        Act::Resize(20, 8),
+        Act::Key(Key::plain(Code::Esc)),
+    ];
+    walk(1, Just((here, first, acts, false)));
 }

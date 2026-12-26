@@ -38,15 +38,19 @@ Set `VAPOR_SIGN_IDENTITY` to sign with a Developer ID certificate instead of an 
 
 ## Use the window and menu bar
 
-Click the menu bar icon to open the small view. Choose **Open window** or press Command+Return to move it into the full window. **Menu bar** moves it back. Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
+Click the menu bar icon to open the small view. Press Command+Return to move the screen to a window and back. With a mouse, click **More options** (⋯) and choose **Open window** or **Menu bar**.
+
+Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
 
 Click **Layout** or press Ctrl+O to [preview session rows](session-layout.md). Try a check count in both views before applying it. You can move the screen during the review. Finish composing text before opening the review.
 
-Choose **Open Vapor in Rex** to bring the Rex workspace forward. Right-click the menu bar icon for **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
+Open **More options** and choose **Open Vapor in Rex** or press Command+O to bring the Rex workspace forward. Right-click the menu bar icon for the same menu, including **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
 
 ## Notifications
 
-The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. Clicking a banner focuses that session or mission in Rex. Answered or archived items lose their banners. Banners stay quiet with the menu bar view open or the window or Rex in front.
+The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. Clicking a banner focuses that session or mission in Rex. Answered or archived items lose their banners.
+
+The first connection updates the badge without announcing earlier requests. Banners stay quiet with the menu bar view open or the window or Rex in front. If a new question arrives then, the app requests a banner when you leave those views, provided the question remains open. Check **Needs you** for the full queue even when macOS silences banners.
 
 ## Memory and terminal lifecycle
 

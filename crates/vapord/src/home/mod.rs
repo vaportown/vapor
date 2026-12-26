@@ -19,8 +19,10 @@ pub(crate) mod models;
 pub(crate) mod needs;
 mod recent;
 pub(crate) mod sessions;
+mod snapshot;
 pub(crate) mod usage;
 pub(crate) mod used;
+pub(crate) mod views;
 
 pub(crate) use live::sight;
 pub(crate) use recent::screen_pids;
@@ -63,8 +65,8 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let needs = needs::read(state);
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
-    let usage = usage::read(state);
-    let (models, choices) = models::board(state);
+    let now = DaemonState::now_secs();
+    let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -75,6 +77,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         recently_closed,
         settings: crate::settings::for_models(state, &models),
         needs,
+        views: views::cards(state),
         missions,
         usage,
         choices,
@@ -86,11 +89,17 @@ pub(crate) fn read(state: &DaemonState) -> Home {
 
 /// Merge these behind `events_v2::guarded_read`, on the local listener only.
 pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new().route(wire::FEED, get(feed::open)).route(
-        wire::ACT,
-        // A prompt may hold a pasted file.
-        post(act).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
-    )
+    Router::new()
+        .route(
+            "/v1/home/sessions",
+            post(snapshot::read).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(wire::FEED, get(feed::open))
+        .route(
+            wire::ACT,
+            // A prompt may hold a pasted file.
+            post(act).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
 }
 
 async fn act(
@@ -104,6 +113,20 @@ async fn act(
     let peer = peer.map(|p| p.0.0);
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
+    }
+    if let HomeRequest::Input { action } = request {
+        if peer.is_none() {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        }
+        let reply = crate::session_approval::input::for_screen(state.clone(), action).await;
+        if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
+            return refused;
+        }
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(reply),
+        )
+            .into_response();
     }
     if let HomeRequest::ShowNeed {
         group,
@@ -120,10 +143,16 @@ async fn act(
         let reply = crate::rex_link::show_need(&state, group, block, need, seen, pid).await;
         return Json(reply.unwrap_or(HomeReply::Done)).into_response();
     }
-    if let HomeRequest::Look { sessions, rows } = &request {
+    if let HomeRequest::Look {
+        sessions,
+        rows,
+        detail,
+    } = &request
+    {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
+            detail: *detail && sessions.len() == 1,
             tiles: sessions.clone(),
             rows: rows.clone(),
             count: 0,
@@ -136,6 +165,9 @@ async fn act(
 
 pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
     let result = match request {
+        // Input also requires the originating process, checked in act.
+        HomeRequest::Input { .. } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
+        HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
             key,

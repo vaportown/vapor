@@ -1036,7 +1036,7 @@ impl AccountCopier {
 pub struct Status {
     pub activity: SessionActivity,
     detail: Option<LiveActivity>,
-    /// Present exactly when `activity` is `NeedsYou`.
+    /// A wait, or a question that the person can answer while the turn continues.
     pub attention: Option<(AttentionKind, String)>,
 }
 
@@ -1345,6 +1345,8 @@ pub struct StatusTracker {
     sign_in_hold: Duration,
     /// What the client last reported, or what the screen last showed.
     base: Option<Status>,
+    /// A queued question changes the report without blocking the editor.
+    working_question: Option<Status>,
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
@@ -1373,6 +1375,7 @@ impl StatusTracker {
             needs_you_hold: pace.needs_you_hold,
             sign_in_hold: pace.sign_in_hold,
             base: None,
+            working_question: None,
             hold: None,
             notice: None,
             panel_question: false,
@@ -1421,6 +1424,19 @@ impl StatusTracker {
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
     pub(crate) fn forget_base(&mut self) {
         self.base = None;
+        self.working_question = None;
+    }
+
+    pub(crate) fn working_question(&mut self, visible: bool) {
+        if visible != self.working_question.is_some() {
+            self.working_question = visible.then(|| Status {
+                attention: Some((
+                    AttentionKind::Question,
+                    ScreenQuestion::Answer.message().into(),
+                )),
+                ..Status::working()
+            });
+        }
     }
 
     pub fn set_hold(&mut self, status: Option<Status>) {
@@ -1533,7 +1549,13 @@ impl StatusTracker {
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
         let notice = self.notice.as_ref().filter(|_| self.is_idle());
-        let desired = (self.hold.as_ref()).or(notice).or(self.base.as_ref());
+        let question = self.working_question.as_ref().filter(|_| self.is_working());
+        let desired = self
+            .hold
+            .as_ref()
+            .or(notice)
+            .or(question)
+            .or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
             self.desired_since = now;
@@ -1565,7 +1587,7 @@ impl StatusTracker {
         }
         // A confirmed approval handoff must not wait on an unrelated
         // launch answerer's grace period.
-        if desired.activity == SessionActivity::NeedsYou && !self.hold_immediate {
+        if desired.attention.is_some() && !self.hold_immediate {
             if answering {
                 self.desired_since = now;
                 return None;
@@ -3656,6 +3678,30 @@ mod tests {
         tracker.set_base(Status::working());
         let t5 = t4 + Duration::from_secs(5);
         assert_eq!(tracker.poll(t5, 109, false), None, "still working, as sent");
+    }
+
+    #[test]
+    fn a_working_question_reports_once_and_clears_without_a_hold() {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        tracker.set_base(Status::working());
+        assert!(tracker.poll(start, 100, false).is_some());
+        tracker.working_question(true);
+        assert!(tracker.poll(start, 100, false).is_none());
+        let due = start + NEEDS_YOU_HOLD;
+        let (activity, question) = status_event(tracker.poll(due, 101, false)).unwrap();
+        assert_eq!(activity, SessionActivity::Working);
+        assert_eq!(question.unwrap().kind, AttentionKind::Question);
+        assert!(tracker.is_working());
+        assert_eq!(tracker.hold_kind(), None);
+        tracker.set_base(Status::working());
+        tracker.working_question(true);
+        assert!(tracker.poll(due, 102, false).is_none());
+        tracker.working_question(false);
+        assert_eq!(
+            status_event(tracker.poll(due, 103, false)),
+            Some((SessionActivity::Working, None))
+        );
     }
 
     #[test]

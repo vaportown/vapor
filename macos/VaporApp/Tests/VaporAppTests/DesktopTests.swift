@@ -180,6 +180,95 @@ final class DesktopTests: XCTestCase {
         }
     }
 
+    private func visibleSubviews(in view: NSView) -> [NSView] {
+        if view.isHidden { return [] }
+        return [view] + view.subviews.flatMap { visibleSubviews(in: $0) }
+    }
+
+    // [screen.widths] Keep both hosts usable at the narrow preset, including when the feed fails.
+    func testHeaderKeepsOneRowAndPutsSecondaryActionsInMore() throws {
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { nil }, openRexHandler: { false })
+        let screen = VaporPopoverController(daemonClient: client)
+        let host = VaporPresentation(screen: screen, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        var openedRex = false
+        screen.onRequestOpenInRex = { openedRex = true }
+        screen.updateBadge(BadgeState(connection: .connected(rex: .connected)))
+        host.showPopover()
+
+        func headerViews() -> [NSView] {
+            let roots = host.window?.titlebarAccessoryViewControllers.map(\.view)
+                ?? screen.view.subviews.filter { $0 is ScreenHeader }
+            return roots.flatMap { visibleSubviews(in: $0) }
+        }
+        func labels() -> [NSTextField] {
+            headerViews().compactMap { $0 as? NSTextField }
+        }
+        func checkControls(_ window: NSWindow, line: UInt = #line) throws {
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(screen.view.frame.width, window.contentView?.bounds.width, line: line)
+            let buttons = headerViews().compactMap { $0 as? NSButton }
+            XCTAssertEqual(buttons.count, 2)
+            let more = try XCTUnwrap(buttons.first { $0.toolTip == "More options" })
+            for button in [screen.layoutButton, more] {
+                XCTAssertTrue(button.window === window)
+                let rect = button.convert(button.bounds, to: nil)
+                XCTAssertLessThanOrEqual(rect.maxX, window.frame.width, line: line)
+                XCTAssertGreaterThanOrEqual(rect.width, 22)
+                XCTAssertGreaterThanOrEqual(rect.height, 20)
+            }
+        }
+        try checkControls(compact)
+        let compactTitle = try XCTUnwrap(labels().first { $0.stringValue == "Vapor" })
+        XCTAssertEqual(labels().count, 1)
+        XCTAssertLessThanOrEqual(compactTitle.convert(compactTitle.bounds, to: nil).minX, 14)
+        XCTAssertLessThanOrEqual(screen.view.bounds.height - screen.terminalView.frame.height, 32)
+        let menu = screen.buildContextMenu()
+        let rex = try XCTUnwrap(menu.item(withTitle: "Open Vapor in Rex"))
+        XCTAssertEqual(rex.keyEquivalent, "o")
+        menu.performActionForItem(at: menu.index(of: rex))
+        XCTAssertTrue(openedRex)
+        let move = try XCTUnwrap(menu.item(withTitle: "Open window"))
+        XCTAssertEqual(move.keyEquivalent, "\r")
+        menu.performActionForItem(at: menu.index(of: move))
+
+        let window = try XCTUnwrap(host.window)
+        XCTAssertEqual(window.title, "Vapor")
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+        for size in [PopoverSizePreset.narrow.size, PopoverSizePreset.wide.size] {
+            window.setContentSize(size)
+            screen.updateBadge(BadgeState(connection: .formatMismatch))
+            try checkControls(window)
+            let title = try XCTUnwrap(labels().first { $0.stringValue == "Vapor" })
+            let status = try XCTUnwrap(labels().first { $0.stringValue == "Update Vapor to sync notifications" })
+            let lights = zoom.convert(zoom.bounds, to: nil)
+            XCTAssertGreaterThan(title.convert(title.bounds, to: nil).minX, lights.maxX)
+            for view in [title, status, screen.layoutButton] {
+                XCTAssertEqual(view.convert(view.bounds, to: nil).midY, lights.midY, accuracy: 1)
+            }
+            XCTAssertGreaterThanOrEqual(status.frame.width + 1, status.intrinsicContentSize.width)
+            XCTAssertLessThan(status.convert(status.bounds, to: nil).maxX,
+                              screen.layoutButton.convert(screen.layoutButton.bounds, to: nil).minX)
+            XCTAssertEqual(screen.terminalView.frame, screen.view.bounds)
+            XCTAssertEqual(screen.buildContextMenu().item(withTitle: "Wide layout")?.state,
+                           size == PopoverSizePreset.wide.size ? .on : .off)
+        }
+        screen.updateBadge(BadgeState(connection: .connected(rex: .connected)))
+        XCTAssertFalse(labels().contains { $0.stringValue.contains("notifications") })
+        let back = screen.buildContextMenu()
+        let returnItem = try XCTUnwrap(back.item(withTitle: "Menu bar"))
+        back.performActionForItem(at: back.index(of: returnItem))
+        XCTAssertNil(host.window)
+        try checkControls(compact)
+        screen.updateBadge(BadgeState(reviewCount: 1, connection: .connected(rex: .connected)))
+        XCTAssertTrue(labels().contains { $0.stringValue == "1 review" })
+    }
+
     // The default child echoes bytes. To exercise the Rust screen, set VAPOR_MAC_TEST_TERMINAL
     // to the executable built by cargo test -p vapor-home --test terminal --no-run.
     func testOneTerminalMovesBetweenHostsAndClosesOnlyWhenHidden() throws {
@@ -227,8 +316,9 @@ final class DesktopTests: XCTestCase {
         XCTAssertLessThan(narrowCols, 92)
         owner.updateBadge(BadgeState(blockingCount: 4, connection: .connected(rex: .connected)))
         owner.view.layoutSubtreeIfNeeded()
-        let header = try XCTUnwrap(owner.moveButton.superview)
-        for label in header.subviews.compactMap({ $0 as? NSTextField }) {
+        let labels = visibleSubviews(in: owner.view).compactMap { $0 as? NSTextField }
+        XCTAssertTrue(labels.contains { $0.stringValue == "Needs you · 4" })
+        for label in labels {
             XCTAssertGreaterThanOrEqual(label.frame.width + 1, label.intrinsicContentSize.width)
         }
         try display(owner.view)
@@ -242,7 +332,9 @@ final class DesktopTests: XCTestCase {
         let write = terminal.onWriteInput
         var bytes = Data()
         terminal.onWriteInput = { bytes.append($0); write?($0) }
-        owner.moveButton.performClick(nil)
+        let menu = owner.buildContextMenu()
+        let open = try XCTUnwrap(menu.item(withTitle: "Open window"))
+        menu.performActionForItem(at: menu.index(of: open))
         let desktop = try XCTUnwrap(host.window)
         XCTAssertTrue(desktop.styleMask.contains(.resizable))
         XCTAssertTrue(desktop.firstResponder === terminal)

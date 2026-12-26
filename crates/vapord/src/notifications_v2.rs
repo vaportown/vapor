@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -83,7 +84,9 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 #[derive(Debug, Default)]
 pub(crate) struct NotificationNotes {
     seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
-    browser_retries: StdMutex<BTreeSet<String>>,
+    retries: StdMutex<BTreeSet<String>>,
+    missed_read: AtomicBool,
+    retry_due: tokio::sync::Notify,
     // A long poll and the clock can find the same answer at once.
     ask_delivery: StdMutex<HashMap<String, usize>>,
     pub(crate) menus: needs::Menus,
@@ -106,22 +109,42 @@ impl NotificationNotes {
         self.menus.forget(id);
     }
 
-    fn retry_browser(&self, id: &str) {
-        self.browser_retries
+    // Save only IDs. A retry must read the current task under the report lock.
+    fn retry_session(&self, id: &str) {
+        self.retries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_owned());
+        self.retry_due.notify_one();
+    }
+
+    pub(crate) fn retry_read(&self) {
+        self.missed_read.store(true, Ordering::Relaxed);
+        self.retry_due.notify_one();
     }
 }
 
-pub(crate) fn browser_retries(state: &DaemonState) -> BTreeSet<String> {
+pub(crate) fn session_retries(state: &DaemonState) -> BTreeSet<String> {
     std::mem::take(
         &mut *state
             .notifications()
-            .browser_retries
+            .retries
             .lock()
             .unwrap_or_else(|e| e.into_inner()),
     )
+}
+
+fn retry_failed(state: &DaemonState) {
+    for session in session_retries(state) {
+        refresh_session(state, &session);
+    }
+    if state
+        .notifications()
+        .missed_read
+        .swap(false, Ordering::Relaxed)
+    {
+        crate::home::touch(state);
+    }
 }
 
 pub(crate) fn now() -> Timestamp {
@@ -213,18 +236,14 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         })
         .flatten();
     let notes = state.notifications();
-    let browser = {
+    {
         let seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
         if !ended && seen.get(&task.id) == Some(&current) {
             return;
         }
-        matches!(seen.get(&task.id), Some(Some((Need::Handoff, _))))
-            || matches!(current, Some((Need::Handoff, _)))
-    };
+    }
     let Ok(db) = state.vapor_store() else {
-        if browser {
-            notes.retry_browser(&task.id);
-        }
+        notes.retry_session(&task.id);
         return;
     };
     let record = current.as_ref().map(|(need, message)| {
@@ -241,9 +260,7 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
             .map(|(key, content)| (key.as_str(), content.clone())),
         ended,
     ) {
-        if browser {
-            notes.retry_browser(&task.id);
-        }
+        notes.retry_session(&task.id);
         eprintln!(
             "vapord: the notification for session {} was not recorded: {err}",
             task.id
@@ -261,13 +278,15 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     wake_readers(state, &db);
 }
 
-/// Serialize with wrapper reports. A Browser poll may finish after the
-/// person has answered a terminal request or the session has ended.
-/// The tab is the only place that accepts the browser action.
-pub(crate) fn browser_changed(state: &DaemonState, id: &str) {
+/// Serialize with wrapper reports. A browser poll or a retry can finish
+/// after the person answered a request or the session ended.
+pub(crate) fn refresh_session(state: &DaemonState, id: &str) {
     let _reports = state.report_lock();
     if let Some(task) = state.get_task(id)
-        && task.host_id.as_ref() == Some(state.host_id())
+        && task
+            .host_id
+            .as_ref()
+            .is_none_or(|host| host == state.host_id())
     {
         session_changed(state, &task);
         return;
@@ -290,7 +309,7 @@ pub(crate) fn browser_changed(state: &DaemonState, id: &str) {
                 .remove(id);
             wake_readers(state, &db);
         } else {
-            notes.retry_browser(id);
+            notes.retry_session(id);
         }
     }
 }
@@ -399,6 +418,7 @@ pub(crate) fn reset_asks(
 /// One clock tick at `at`: every record whose expiry or snooze end has come takes its
 /// step. Withdraw requests that ended with their session. Return how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
+    retry_failed(state);
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let mut changed = 0;
     for id in db.notifications_due(at, DUE_BATCH)? {
@@ -490,14 +510,30 @@ impl DaemonState {
         crate::spawn_background(async move {
             let mut every = tokio::time::interval(TICK);
             loop {
-                every.tick().await;
+                // Keep the normal clock quiet. Coalesce failures across sessions
+                // and feeds, and limit retries during a persistent outage.
+                let retry = tokio::select! {
+                    _ = every.tick() => false,
+                    _ = state.notifications().retry_due.notified() => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        true
+                    }
+                };
                 if state.event_log().is_closing() {
                     return;
                 }
                 let at = now();
                 let ticked = {
                     let state = state.clone();
-                    crate::blocking::run(move || tick(&state, at)).await
+                    crate::blocking::run(move || {
+                        if retry {
+                            retry_failed(&state);
+                            Ok(0)
+                        } else {
+                            tick(&state, at)
+                        }
+                    })
+                    .await
                 };
                 match ticked {
                     Ok(Err(err)) => {
@@ -1197,7 +1233,14 @@ mod tests {
     use vapor_store::notifications::NotificationRow;
 
     async fn adopted(session: &str) -> (DaemonState, String) {
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        adopt(
+            DaemonState::new(RoutingPolicy::default(), None, None),
+            session,
+        )
+        .await
+    }
+
+    async fn adopt(state: DaemonState, session: &str) -> (DaemonState, String) {
         let task = state
             .adopt_session(AdoptSessionRequest {
                 pid: std::process::id(),
@@ -1230,6 +1273,71 @@ mod tests {
             }),
             detail: None,
         });
+    }
+
+    // [queue.first] The wrapper sends a change once. Recover even if it then goes quiet.
+    #[tokio::test]
+    async fn a_terminal_question_survives_failed_open_and_clear_without_a_second_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+        let (state, _) = adopt(state, "s1").await;
+        let db = state.vapor_store().unwrap();
+        let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+        let fail = |operation| {
+            raw.execute_batch(&format!(
+                "CREATE TRIGGER fail_write BEFORE {operation} ON notifications
+                 BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+            ))
+            .unwrap();
+        };
+        fail("INSERT");
+        status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        tick(&state, now()).unwrap();
+        assert!(db.needs_you().unwrap().is_empty());
+        raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+        tick(&state, now()).unwrap();
+        tick(&state, now()).unwrap();
+        assert_eq!(db.needs_you().unwrap().len(), 1);
+        assert_eq!(
+            db.needs_you().unwrap()[0].content.body.as_deref(),
+            Some("Which file?")
+        );
+
+        fail("UPDATE");
+        status(&state, "s1", None);
+        assert_eq!(db.needs_you_count().unwrap(), 1);
+        raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+        tick(&state, now()).unwrap();
+        assert_eq!(db.needs_you_count().unwrap(), 0);
+        assert_eq!(rows(&state, true).len(), 1);
+    }
+
+    // [queue.changed] Never replay the failed write after a different report won.
+    #[tokio::test]
+    async fn a_retry_uses_the_live_question_after_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+        let (state, _) = adopt(state, "s1").await;
+        let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_write BEFORE INSERT ON notifications
+             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
+        )
+        .unwrap();
+        status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        // Replay QuestionRecoveryStale. Claim before the replacement, commit after it.
+        let claimed = session_retries(&state);
+        assert_eq!(claimed.len(), 1);
+        raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+        status(
+            &state,
+            "s1",
+            Some((AttentionKind::Question, "Which folder?")),
+        );
+        refresh_session(&state, claimed.first().unwrap());
+        assert!(session_retries(&state).is_empty());
+        assert_eq!(rows(&state, true).len(), 1);
+        assert_eq!(needs::read(&state)[0].text, "Which folder?");
     }
 
     fn rows(state: &DaemonState, all: bool) -> Vec<NotificationRow> {

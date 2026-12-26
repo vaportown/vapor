@@ -47,7 +47,7 @@ pub use codex_screen::{
     codex_logo_frame, codex_model_change_lines, codex_model_offer, codex_recap_card_lines,
     codex_reply_ambiguous, codex_working_session,
 };
-pub use dialog::{ClientDialog, client_dialog_lines};
+pub use dialog::{ClientDialog, ClientPrompts, client_dialog_lines, client_prompts};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
     trust_can_be_declined,

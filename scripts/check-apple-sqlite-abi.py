@@ -28,17 +28,20 @@ def main():
     parser.add_argument("runtime", type=Path)
     parser.add_argument("host", type=Path)
     parser.add_argument("trail", type=Path)
+    parser.add_argument("--field", type=Path)
     args = parser.parse_args()
 
-    for path in (args.runtime, args.host):
+    for path in (args.runtime, args.host, args.field):
+        if path is None:
+            continue
         dylibs = subprocess.check_output(["otool", "-L", path], text=True)
         if re.search(r"^\s*\S*/libsqlite3[^/ ]*\.dylib ", dylibs, re.M):
             raise SystemExit(f"{path} links system SQLite")
         if external := imports(path):
             raise SystemExit(f"{path} imports SQLite symbols {sorted(external)}")
-    # Only the runtime needs a database. The compatibility helper can omit SQLite.
-    if SOURCE_ID not in args.runtime.read_bytes():
-        raise SystemExit(f"{args.runtime} lacks the locked bundled SQLite source ID")
+        # The compatibility helper can omit SQLite.
+        if path != args.host and SOURCE_ID not in path.read_bytes():
+            raise SystemExit(f"{path} lacks the locked bundled SQLite source ID")
 
     symbols = imports(args.trail)
     if not symbols:

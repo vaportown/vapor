@@ -86,9 +86,11 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(db) = state.vapor_store() else {
+        state.notifications().retry_read();
         return last.clone();
     };
     let Ok(mut rows) = db.needs_you() else {
+        state.notifications().retry_read();
         return last.clone();
     };
     // One item speaks for all of them when no login has room for hours.
@@ -617,6 +619,13 @@ async fn an_unreadable_queue_keeps_the_question_until_a_good_read_says_it_is_gon
 
     raw.execute_batch("ALTER TABLE unavailable RENAME TO notifications")
         .unwrap();
+    // Without a new session report, a quiet feed must wake up to try the read again.
+    let mut wake = state.home_signal().subscribe();
+    records::tick(&state, now()).unwrap();
+    assert!(wake.has_changed().unwrap());
+    wake.borrow_and_update();
+    records::tick(&state, now()).unwrap();
+    assert!(!wake.has_changed().unwrap());
     assert_eq!(read(&state), shown);
     crate::claude_login::settle(&state, "page");
     assert!(read(&state).is_empty());

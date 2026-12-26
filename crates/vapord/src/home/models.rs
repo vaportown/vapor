@@ -50,8 +50,12 @@ pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
 }
 
 /// The rows, and the choices with what stands in for the default while that has no room.
-pub(super) fn board(state: &DaemonState) -> (Vec<ModelRow>, Choices) {
-    let shelf = Shelf::read(state);
+pub(super) fn board(
+    state: &DaemonState,
+    now: Secs,
+    accounts: &[AccountRecord],
+) -> (Vec<ModelRow>, Choices) {
+    let shelf = Shelf::new(state, now, local(state, accounts));
     let rows = shelf.rows();
     let mut choices = choices_for(state, &rows);
     choices.instead = shelf.instead(state, &choices.default);
@@ -66,7 +70,7 @@ pub(super) fn stands_in(
     shown: &Choice,
 ) -> Result<AccountId, No> {
     let changed = |say| No::new(Refusal::Changed, say);
-    let shelf = Shelf::read(state);
+    let shelf = Shelf::for_start(state)?;
     let wish = wish(default).ok_or_else(|| changed("The default has changed.".into()))?;
     let name = wish.family.name();
     if !shelf.lacks_room(&wish) {
@@ -143,7 +147,7 @@ pub(super) fn resets(state: &DaemonState) -> (Vec<Reset>, Vec<AccountId>) {
 /// Whether some login can start this model at once, or the one login that the person chose. If
 /// none can, the words say why, and nothing else starts in its place.
 pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) -> Result<(), No> {
-    let shelf = Shelf::read(state);
+    let shelf = Shelf::for_start(state)?;
     if let Some(only) = only {
         return shelf.starts_on(only, family);
     }
@@ -199,8 +203,23 @@ struct Shelf {
 
 impl Shelf {
     fn read(state: &DaemonState) -> Self {
-        let (home, now) = (state.effective_home_dir(), DaemonState::now_secs());
-        let mut logins = logins(state, now);
+        let now = DaemonState::now_secs();
+        Self::new(state, now, logins(state, now))
+    }
+
+    fn for_start(state: &DaemonState) -> Result<Self, No> {
+        let now = DaemonState::now_secs();
+        let logins = try_logins(state, now).ok_or_else(|| {
+            No::new(
+                Refusal::Failed,
+                "Vapor couldn't read your logins. Press Enter to try again.",
+            )
+        })?;
+        Ok(Self::new(state, now, logins))
+    }
+
+    fn new(state: &DaemonState, now: Secs, mut logins: Vec<AccountRecord>) -> Self {
+        let home = state.effective_home_dir();
         logins.sort_by_cached_key(|login| rank_key(login, now));
         let lists = Lists::read(&home);
         Self {
@@ -558,16 +577,26 @@ const fn back(room: Room) -> Secs {
 /// This machine's logins. Async code calls this too, where waiting for the lock would panic,
 /// so it tries for a moment.
 pub(crate) fn logins(state: &DaemonState, now: Secs) -> Vec<AccountRecord> {
+    try_logins(state, now).unwrap_or_default()
+}
+
+fn try_logins(state: &DaemonState, now: Secs) -> Option<Vec<AccountRecord>> {
     for _ in 0..200 {
         if let Ok(ledger) = state.ledger().try_read() {
             let all: Vec<_> = ledger.accounts_at(now).collect();
             drop(ledger);
-            let mine = local_catalogs(&all, Some(state.host_id()), &local_hostname());
-            return mine.into_iter().cloned().collect();
+            return Some(local(state, &all));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    Vec::new()
+    None
+}
+
+fn local(state: &DaemonState, accounts: &[AccountRecord]) -> Vec<AccountRecord> {
+    local_catalogs(accounts, Some(state.host_id()), &local_hostname())
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// Asks the logins for their models whenever a list is old, so that the picker never waits.

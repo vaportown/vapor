@@ -781,7 +781,14 @@ impl TaskStore {
                     (SessionActivity::NeedsYou | SessionActivity::Idle, _) => {
                         (TaskState::Idle, None)
                     }
-                    (SessionActivity::Working, _) => (TaskState::Working, None),
+                    // An agent can continue its turn while a question waits above the editor.
+                    (SessionActivity::Working, attention) => (
+                        TaskState::Working,
+                        attention
+                            .as_ref()
+                            .filter(|a| a.kind == AttentionKind::Question)
+                            .cloned(),
+                    ),
                 };
                 let headline = match (&attention, detail) {
                     (Some(attention), _) => attention.message.clone(),
@@ -1500,6 +1507,31 @@ mod tests {
             }),
             detail: detail.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn session_status_keeps_a_queued_question_while_work_continues() {
+        let mut store = attached_store();
+        let report = status(
+            SessionActivity::Working,
+            Some((AttentionKind::Question, "Open the question")),
+            Some("Working"),
+        );
+        let asked = store.apply_pool_event(&report, 200).unwrap();
+        assert_eq!(asked.state, TaskState::Working);
+        assert_eq!(
+            asked.attention.as_ref().map(|a| a.kind),
+            Some(AttentionKind::Question)
+        );
+        assert!(store.apply_pool_event(&report, 201).is_none());
+        let cleared = store
+            .apply_pool_event(
+                &status(SessionActivity::Working, None, Some("Working")),
+                202,
+            )
+            .unwrap();
+        assert_eq!(cleared.state, TaskState::Working);
+        assert!(cleared.attention.is_none());
     }
 
     #[test]

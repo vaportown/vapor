@@ -11,6 +11,7 @@
 //! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
 //! 426 and the screen restarts itself, so no type here needs to accept unknown values.
 
+use crate::session_input::{Availability, InputKey, Receipt, SendInput};
 use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1186,6 +1187,9 @@ pub struct Home {
     pub settings: Settings,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
+    /// Only a short preview travels with the screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<crate::views::Card>,
     pub missions: Vec<Mission>,
     pub usage: Usage,
     pub models: Vec<ModelRow>,
@@ -1230,6 +1234,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<crate::views::Card>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelRow>>,
@@ -1269,6 +1275,7 @@ impl Home {
             settings: Settings::default(),
             needs: Vec::new(),
             missions: Vec::new(),
+            views: Vec::new(),
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
@@ -1348,6 +1355,7 @@ impl Home {
         put(&mut self.settings, change.settings);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
+        put(&mut self.views, change.views);
         put(&mut self.usage, change.usage);
         put(&mut self.models, change.models);
         put(&mut self.choices, change.choices);
@@ -1396,6 +1404,7 @@ impl Home {
             settings: new(&self.settings, &next.settings),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
+            views: new(&self.views, &next.views),
             usage: new(&self.usage, &next.usage),
             models: new(&self.models, &next.models),
             choices: new(&self.choices, &next.choices),
@@ -1503,9 +1512,26 @@ pub struct DiskReport {
     pub available_bytes: Option<u64>,
 }
 
+/// The same person-only actions as the local session input API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionInput {
+    Read { session: String },
+    Send { input: Box<SendInput> },
+    Check { key: InputKey, cancel: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum HomeRequest {
+    Input {
+        action: SessionInput,
+    },
+    /// Read an attachment or change the exact version the person reviewed.
+    View {
+        subject: crate::views::Subject,
+        edit: Option<(u64, crate::views::Edit)>,
+    },
     /// Only the person on this host can set or inspect a disk watch.
     DiskWatch {
         action: DiskAction,
@@ -1574,6 +1600,9 @@ pub enum HomeRequest {
     /// The daemon forgets it with the feed, so a screen sends it again after each
     /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
     Look {
+        /// Only one selected conversation gets the full text of its latest exchange.
+        #[serde(default, skip_serializing_if = "is_false")]
+        detail: bool,
         /// Their tile or preview is in view. The feed has a [`Recent`] and a [`Now`] for each.
         sessions: Vec<String>,
         /// Only their row is in view. The feed has a [`Now`] for each. An earlier daemon passes
@@ -1637,6 +1666,15 @@ pub enum Refusal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
+    Input {
+        offer: Box<Availability>,
+    },
+    Delivery {
+        receipt: Receipt,
+    },
+    View {
+        item: Box<crate::views::View>,
+    },
     DiskWatch {
         watch: Option<DiskReport>,
     },
@@ -1933,7 +1971,14 @@ mod tests {
         let look: HomeRequest = serde_json::from_value(wire["look"].clone()).unwrap();
         let sessions = vec!["s0".into(), "s13".into()];
         let rows = vec!["s5".into()];
-        assert_eq!(look, HomeRequest::Look { sessions, rows });
+        assert_eq!(
+            look,
+            HomeRequest::Look {
+                sessions,
+                rows,
+                detail: false
+            }
+        );
         assert_eq!(serde_json::to_value(&look).unwrap(), wire["look"]);
         let event: HomeEvent = serde_json::from_value(wire["event"].clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), wire["event"]);

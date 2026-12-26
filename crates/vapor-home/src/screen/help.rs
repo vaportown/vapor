@@ -66,6 +66,7 @@ const EVERYWHERE: &[Does] = &[
     ("↵", "Enter", "do what the row says"),
     ("Esc", "Esc", "go one step back"),
     ("^F", "Ctrl+F", "search the sessions"),
+    ("^T", "Ctrl+T", "open views"),
     ("^O", "Ctrl+O", "preview session rows"),
     ("?", "?", "show these keys"),
 ];
@@ -105,6 +106,7 @@ const PARTS: [(Which, &[Does]); 5] = [
             ("⇥", "Tab", "show only some"),
             ("⇧⇥", "Shift+Tab", "change the order"),
             ("→", "→", "show the chapters"),
+            ("↵", "Enter", "read and reply"),
         ],
     ),
     (Which::Missions, &[("→", "→", "details and actions")]),

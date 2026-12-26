@@ -43,6 +43,7 @@ use vapor_providers::session_options::Saved;
 // Screen commands can launch a window or inspect a sample before connecting to vapord.
 mod desktop;
 mod layout;
+mod views;
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -77,6 +78,7 @@ enum Command {
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
     Layout(Vec<String>),
+    View(Vec<String>),
     Desktop(Vec<String>),
     Bug {
         json: bool,
@@ -284,6 +286,7 @@ where
             Some("-h" | "--help") => Ok(Command::Help),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor guide`")),
         },
+        "view" => Ok(Command::View(iter.collect())),
         "layout" => Ok(Command::Layout(iter.collect())),
         "desktop" => Ok(Command::Desktop(iter.collect())),
         "settings" => Ok(Command::Settings(iter.collect())),
@@ -1123,6 +1126,7 @@ pub async fn run_from_env() -> ExitCode {
     }
     let parsed = parse_args(args.clone());
     let only_a_text = asks_for_help(&args)
+        || matches!(&parsed, Ok(Command::View(a)) if views::offline(a))
         || matches!(
             parsed,
             Ok(Command::Help
@@ -1446,6 +1450,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::Layout(args) => layout::run(&args),
+        Command::View(args) => views::run(&args).await,
         Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
         Command::Field(args) => crate::field::run(&args).await,

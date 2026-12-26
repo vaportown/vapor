@@ -30,6 +30,7 @@ const MISSING: Duration = Duration::from_secs(2);
 /// What a screen shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct View {
+    pub(super) detail: bool,
     /// These have room for what the session did last.
     pub(super) tiles: Vec<String>,
     /// These have a row, and a live line in it.
@@ -233,6 +234,7 @@ impl Eyes {
         let mut seen = std::mem::take(&mut self.seen);
         let mut turn = std::mem::take(&mut self.turn);
         let tiles = look.borrow().tiles.clone();
+        let detail = look.borrow().detail;
         for id in turn.iter().filter(|id| tiles.contains(id)) {
             self.visible.entry(id.clone()).or_default();
         }
@@ -243,6 +245,7 @@ impl Eyes {
                 && let Some(id) = turn.pop()
             {
                 let session = seen.entry(id.clone()).or_insert_with(Seen::new);
+                session.detail = detail && tiles.contains(&id);
                 let recent = session.read(&state, &id, tiles.contains(&id));
                 let facts = session.facts(&state, &id);
                 found.push((id, recent, facts));
@@ -399,6 +402,22 @@ impl Eyes {
     }
 }
 
+/// The local companion reads one bounded transcript without leaving a screen open.
+pub(super) fn conversation(
+    state: &DaemonState,
+    id: &str,
+) -> Option<Vec<vapor_proto::home::Moment>> {
+    let place = Place::at(state, id)?;
+    let mut record = place.find(state)?.for_detail();
+    for _ in 0..3 {
+        record.read(true).ok()?;
+        if !record.more() {
+            break;
+        }
+    }
+    place.current(state, id).then(|| record.moments())
+}
+
 /// The time in whole seconds, as the records have it.
 fn clock() -> Secs {
     crate::events_v2::now().millis() / 1000
@@ -497,6 +516,7 @@ pub(super) fn is_unused(state: &DaemonState, session: &str) -> bool {
 
 /// What was read of one session.
 struct Seen {
+    detail: bool,
     place: Option<Place>,
     record: Option<Record>,
     changes: Changes,
@@ -513,6 +533,7 @@ impl Seen {
     fn new() -> Self {
         let now = Instant::now();
         Self {
+            detail: false,
             place: None,
             record: None,
             changes: Changes::default(),
@@ -525,6 +546,9 @@ impl Seen {
 
     /// Whether it is still in view. One that lost its tile gets its words again with the next.
     fn stays(&mut self, id: &String, look: &View) -> bool {
+        if self.detail != (look.detail && look.tiles.contains(id)) {
+            return false;
+        }
         self.tile &= look.tiles.contains(id);
         look.contains(id)
     }
@@ -549,6 +573,15 @@ impl Seen {
         }
     }
 
+    fn find(&self, state: &DaemonState) -> Option<Record> {
+        let record = self.place.as_ref()?.find(state)?;
+        Some(if self.detail {
+            record.for_detail()
+        } else {
+            record
+        })
+    }
+
     /// Reads what is new, and gives the words of a session that has a tile when they changed.
     fn read(&mut self, state: &DaemonState, session: &str, tile: bool) -> Option<Recent> {
         // What was read for the row is enough to begin with. The next reading goes further back.
@@ -565,10 +598,13 @@ impl Seen {
         }
         if self.record.is_none() && self.last >= self.again {
             self.again = self.last + MISSING;
-            self.record = self.place.as_ref()?.find(state);
+            self.record = self.find(state);
         }
         let record = self.record.as_mut()?;
-        record.follow_rollout(|| self.place.as_ref()?.find(state));
+        record.follow_rollout(|| {
+            let next = self.place.as_ref()?.find(state)?;
+            Some(if self.detail { next.for_detail() } else { next })
+        });
         let moments = match record.read(tile && !opened) {
             Ok(new) if tile && (new || opened) => record.moments(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
