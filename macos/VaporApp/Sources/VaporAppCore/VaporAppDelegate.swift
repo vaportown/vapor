@@ -137,6 +137,11 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             isPopoverVisible: statusBar.isScreenInFront,
             isRexFrontmost: isRexFront
         )
+        if case .connected = connection {
+            statusBar.popoverController.wake = feedState.wake
+        } else {
+            statusBar.popoverController.wake = nil
+        }
         statusBar.updateBadge(badge)
     }
 

@@ -5,10 +5,96 @@
 //! The system drops the request when the daemon ends.
 
 use crate::home::sessions::{reset_times, state_of};
+use crate::home::{self, No, Reply};
 use crate::state::DaemonState;
 use std::time::Duration;
 use vapor_os::keep_awake::{IdleInhibitor, Power};
-use vapor_proto::home::{Secs, SessionState};
+use vapor_proto::home::{HomeReply, Refusal, Secs, SessionState, Wake, WakeMode, WakeSupport};
+use vapor_store::locks::Mutex;
+
+/// All screens share this request. Closing a popover or losing a feed
+/// cannot drop it. A service restart always returns to automatic behavior.
+#[derive(Debug, Default)]
+pub(crate) struct Manual(Mutex<Option<(WakeMode, IdleInhibitor)>>);
+
+fn support() -> WakeSupport {
+    if IdleInhibitor::DISPLAY {
+        WakeSupport::Display
+    } else if IdleInhibitor::SUPPORTED {
+        WakeSupport::System
+    } else {
+        WakeSupport::Unavailable
+    }
+}
+
+fn status<G>(held: Option<&(WakeMode, G)>, support: WakeSupport) -> Wake {
+    Wake {
+        mode: held.map_or(WakeMode::Automatic, |(mode, _)| *mode),
+        support,
+    }
+}
+
+impl Manual {
+    pub(crate) fn read(&self) -> Wake {
+        status(
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
+            support(),
+        )
+    }
+
+    fn lost(&self) -> bool {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.take_if(|(_, guard)| !guard.is_held()).is_some()
+    }
+}
+
+fn change<G>(
+    held: &mut Option<(WakeMode, G)>,
+    from: WakeMode,
+    to: WakeMode,
+    support: WakeSupport,
+    acquire: impl FnOnce(WakeMode) -> std::io::Result<G>,
+) -> Reply {
+    let current = status(held.as_ref(), support);
+    if current.mode != from || !current.allows(to) {
+        return Err(No::new(
+            Refusal::Changed,
+            "Check the current Keep awake switch and try again.",
+        ));
+    }
+    // Keep the previous request until the replacement succeeds.
+    *held = match to {
+        WakeMode::Automatic => None,
+        _ => Some((
+            to,
+            acquire(to).map_err(|_| {
+                No::new(
+                    Refusal::Failed,
+                    "The system refused the sleep request. Check power settings and try again.",
+                )
+            })?,
+        )),
+    };
+    Ok(HomeReply::Done)
+}
+
+pub(crate) async fn set(state: &DaemonState, from: WakeMode, to: WakeMode) -> Reply {
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let manual = &state.home_signal().manual;
+        let mut held = manual.0.lock().unwrap_or_else(|e| e.into_inner());
+        let reply = change(&mut held, from, to, support(), |mode| match mode {
+            WakeMode::Unlocked => IdleInhibitor::with_display(),
+            _ => IdleInhibitor::acquire(),
+        })?;
+        drop(held);
+        // Update every feed even if the requesting screen has disconnected.
+        home::touch(&state);
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| No::new(Refusal::Failed, "Could not change Keep awake. Try again."))?
+}
 
 /// Whoever starts some work has just touched the computer, so there is no hurry to notice it.
 const LOOK: Duration = Duration::from_secs(20);
@@ -29,6 +115,9 @@ pub(crate) fn start(state: &DaemonState) {
             // Both reading the meters and asking the system can take a moment.
             let reader = state.clone();
             let looked = crate::blocking::run(move || {
+                if reader.home_signal().manual.lost() {
+                    home::touch(&reader);
+                }
                 let wanted = request(&reader, DaemonState::now_secs());
                 if wanted.is_some_and(|power| !power.available()) {
                     return Awake::default();
@@ -123,6 +212,36 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::io;
+
+    // [screen.foot]
+    #[test]
+    fn a_manual_request_changes_only_from_the_mode_that_was_shown() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        use WakeSupport::{Display, System};
+        let mut held = None;
+        let mut set = |from, to, support, fail| {
+            let result = change(&mut held, from, to, support, |mode| {
+                if fail {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(mode)
+                }
+            });
+            (result.is_ok(), held)
+        };
+        assert_eq!(set(Automatic, Unlocked, Display, false), (false, None));
+        assert_eq!(set(Automatic, Awake, Display, true), (false, None));
+        let awake = Some((Awake, Awake));
+        assert_eq!(set(Automatic, Awake, Display, false), (true, awake));
+        assert_eq!(set(Awake, Unlocked, System, false), (false, awake));
+        assert_eq!(set(Awake, Unlocked, Display, true), (false, awake));
+        let both = Some((Unlocked, Unlocked));
+        assert_eq!(set(Awake, Unlocked, Display, false), (true, both));
+        assert_eq!(set(Awake, Automatic, Display, false), (false, both));
+        assert_eq!(set(Unlocked, Awake, Display, false), (true, awake));
+        assert_eq!(set(Awake, Unlocked, Display, false), (true, both));
+        assert_eq!(set(Unlocked, Automatic, Display, true), (true, None));
+    }
 
     #[test]
     fn the_request_stays_through_a_short_rest_and_ends_with_the_work() {

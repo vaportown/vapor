@@ -133,8 +133,12 @@ pub enum Piece {
     /// The mark of a product. Without pictures, Vapor's own is a sign, and the cells of a
     /// client's stay empty.
     Mark(Mark),
-    /// A macOS-style toggle switch illustration, four cells wide.
-    Switch { on: bool, tone: Tone },
+    /// A four-cell switch. A diagram has no tap.
+    Switch {
+        on: bool,
+        tone: Tone,
+        tap: Option<Tap>,
+    },
     /// A keyboard shortcut cap (such as `⌘,` or `⌘J`).
     Keycap(String),
 }
@@ -180,7 +184,11 @@ impl Piece {
     }
 
     pub const fn switch(on: bool, tone: Tone) -> Self {
-        Self::Switch { on, tone }
+        Self::Switch {
+            on,
+            tone,
+            tap: None,
+        }
     }
 
     /// Cells it takes on screen.
@@ -488,8 +496,9 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
-    /// Speaks where somebody can type. No other function key does anything.
+    /// Speaks where somebody can type.
     F2,
+    F12,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.

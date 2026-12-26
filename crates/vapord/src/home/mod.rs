@@ -45,6 +45,7 @@ pub(crate) struct Signal {
     looks: recent::Looks,
     sights: live::Sights,
     disk: disk::Monitor,
+    pub(crate) manual: crate::awake::Manual,
 }
 
 impl Signal {
@@ -74,6 +75,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         closed,
         recently_closed,
         settings: crate::settings::for_models(state, &models),
+        wake: state.home_signal().manual.read(),
         needs,
         missions,
         usage,
@@ -155,6 +157,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         },
         HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
         HomeRequest::Later { need } => needs::later(state, need).await,
+        HomeRequest::SetWake { from, to } => crate::awake::set(state, from, to).await,
         HomeRequest::SetDefault { choice } => models::set_default(state, choice).await,
         HomeRequest::Mission { id, act } => missions::act(state, id, act).await,
         HomeRequest::Login { id, act } => usage::act(state, id, act).await,

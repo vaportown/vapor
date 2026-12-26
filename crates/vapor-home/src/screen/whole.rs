@@ -1632,6 +1632,193 @@ fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
     assert!(!after.contains(words), "{after}");
 }
 
+// [screen.foot] [screen.guard] [screen.widths]
+#[test]
+fn the_wake_switch_and_its_label_share_one_guarded_action() {
+    use vapor_proto::home::{Wake, WakeMode::*, WakeSupport};
+    for cols in [27, 30, 40, 60, 80, 120, 240] {
+        for (mode, to, which) in [
+            (Automatic, Awake, 0),
+            (Awake, Automatic, 0),
+            (Awake, Unlocked, 1),
+            (Unlocked, Awake, 1),
+            (Unlocked, Automatic, 0),
+        ] {
+            let mut home = sample::quiet();
+            home.wake = Wake {
+                mode,
+                support: WakeSupport::Display,
+            };
+            let mut screen = opened(home, true, cols, 24);
+            screen.input(Input::Paste("Keep this draft".into()), 0);
+            let before = draft(&screen);
+            let row = screen
+                .frame()
+                .rows
+                .iter()
+                .find(|r| {
+                    r.spots
+                        .iter()
+                        .any(|s| matches!(s.what, What::Switch { .. }))
+                })
+                .unwrap();
+            let switches: Vec<_> = row
+                .spots
+                .iter()
+                .filter(|s| matches!(s.what, What::Switch { .. }))
+                .collect();
+            assert_eq!(
+                switches.len(),
+                if mode == Automatic { 1 } else { 2 },
+                "{cols} {mode:?}"
+            );
+            let spot = switches[which];
+            let label = row
+                .spots
+                .iter()
+                .find(|s| matches!(s.what, What::Words(..)) && s.tap == spot.tap)
+                .unwrap();
+            let input = Input::Tap {
+                col: spot.x + 2,
+                row: row.y,
+            };
+            let repeated = Input::Tap {
+                col: label.x,
+                row: row.y,
+            };
+            screen.effects();
+            for (ms, input) in [(10, input.clone()), (600, input), (650, repeated)] {
+                screen.input(input, ms);
+                screen.frame();
+                let asks: Vec<_> = screen
+                    .effects()
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        Effect::Ask(_, HomeRequest::SetWake { from, to }) => Some((from, to)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(asks, if ms == 600 { vec![(mode, to)] } else { vec![] });
+            }
+            assert_eq!(draft(&screen), before);
+        }
+    }
+}
+
+// [screen.foot] [screen.guard]
+#[test]
+fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
+    use crate::pictures::Picture;
+    use vapor_proto::home::{WakeMode::*, WakeSupport};
+    let mut home = sample::quiet();
+    home.wake.support = WakeSupport::Display;
+    let mut screen = opened(home.clone(), true, 80, 24);
+    assert!(text(&mut screen).contains("F12 Keep awake [○─]"));
+    let change = |screen: &mut Screen, ms, shift| {
+        let key = Key {
+            shift,
+            ..Key::plain(Code::F12)
+        };
+        screen.input(Input::Key(key), ms);
+        screen.frame();
+        screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::SetWake { from, to }) => Some((n, from, to)),
+                _ => None,
+            })
+    };
+    assert_eq!(change(&mut screen, 500, true), None);
+    let (n, from, to) = change(&mut screen, 1_000, false).unwrap();
+    assert_eq!((from, to), (Automatic, Awake));
+    assert_eq!(change(&mut screen, 1_500, false), None);
+    // The feed can arrive before the answer to the request.
+    home.wake.mode = Awake;
+    home.version += 1;
+    screen.daemon(all(home.clone()), 1_700);
+    screen.settle(1_900);
+    screen.frame();
+    assert_eq!(change(&mut screen, 2_300, true), None);
+    screen.daemon(FromDaemon::Reply(n, HomeReply::Done), 2_400);
+    let theme = Theme {
+        colors: Some(Colors {
+            ink: Rgb([20; 3]),
+            paper: Rgb([250; 3]),
+        }),
+        pictures: true,
+        ..Theme::default()
+    };
+    let canvas = Canvas::new(screen.frame(), 24, &theme);
+    let switches: Vec<_> = canvas
+        .pictures
+        .iter()
+        .filter_map(|shown| match shown.picture {
+            Picture::Switch { on, .. } => Some(on),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches, [true, false]);
+    let (lost, from, to) = change(&mut screen, 3_000, true).unwrap();
+    assert_eq!((from, to), (Awake, Unlocked));
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Disconnected".into(),
+            stuck: true,
+        },
+        3_100,
+    );
+    screen.settle(3_500);
+    assert!(!text(&mut screen).contains("Keep awake ["));
+    // After a lost reply, use the live feed. A late reply cannot change the new screen.
+    home.wake.mode = Unlocked;
+    home.version += 1;
+    screen.daemon(all(home.clone()), 3_600);
+    screen.frame();
+    screen.daemon(FromDaemon::Reply(lost, HomeReply::Done), 3_700);
+    let (_, from, to) = change(&mut screen, 4_100, false).unwrap();
+    assert_eq!((from, to), (Unlocked, Automatic));
+    home.wake = Default::default();
+    home.version += 1;
+    screen.daemon(all(home), 4_600);
+    assert!(!text(&mut screen).contains("Keep awake ["));
+    assert_eq!(change(&mut screen, 5_100, false), None);
+}
+
+// [screen.tap] [screen.widths]
+#[test]
+fn help_pages_by_tap_without_closing_or_changing_the_draft() {
+    for width in [27, 40, 80] {
+        let mut screen = opened(sample::quiet(), true, width, 14);
+        screen.frame();
+        press(&mut screen, Code::Char('?'), 1_000);
+        let first = text(&mut screen);
+        for (ms, action) in [(1_500, "Next"), (2_000, "End"), (2_500, "Top")] {
+            let input = screen
+                .frame()
+                .rows
+                .iter()
+                .find_map(|row| {
+                    let spot = row
+                        .spots
+                        .iter()
+                        .find(|s| s.tap.as_ref().is_some_and(|t| t.0 == action))?;
+                    Some(Input::Tap {
+                        col: spot.x + 1,
+                        row: row.y,
+                    })
+                })
+                .unwrap_or_else(|| panic!("{width} {action} {first}"));
+            screen.input(input, ms);
+            let page = text(&mut screen);
+            assert_eq!(page == first, action == "Top", "{width} {action} {page}");
+            assert!(screen.help.is_some());
+        }
+        press(&mut screen, Code::Esc, 3_000);
+        assert_eq!(draft(&screen), "");
+    }
+}
+
 #[test]
 fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     let find = Key {
@@ -1665,11 +1852,15 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         let before = ask(&mut screen, 0, 2_000);
         let line = usize::from(rows) - 2;
         assert_ne!(before[line - 1], "", "it fills the pane");
-        assert_eq!(before[line], "─".repeat(80));
+        assert!(before[line].contains("Next"), "{before:?}");
         for (count, words) in [(1, " ! 1 needs you"), (3, " ! 3 need you")] {
             let now = ask(&mut screen, count, 3_000);
-            let words = format!("{words:─>77} ──");
-            assert_eq!((&now[..line], &now[line]), (&before[..line], &words));
+            assert_eq!(now[..line], before[..line]);
+            assert!(
+                now[line].contains("Next") && now[line].ends_with(&format!("{words} ──")),
+                "{}",
+                now[line]
+            );
         }
         // It leads to the first one.
         let tap = Input::Tap {
@@ -2331,7 +2522,9 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         home.version += 1;
         screen.daemon(feed(home), 2_000);
         let mut rows = screen.frame().rows.iter();
-        let foot = rows.find(|row| row.key == HIDDEN_COUNT).unwrap();
+        let foot = rows
+            .find(|row| row.tap.as_ref().is_some_and(|tap| tap.0 == HIDDEN_COUNT))
+            .unwrap();
         let count = foot.spots.iter().find(|spot| {
             matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == "1 needs you")
         }).unwrap();

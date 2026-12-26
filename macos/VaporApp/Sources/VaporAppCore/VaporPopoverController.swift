@@ -84,6 +84,11 @@ public final class VaporPopoverController: NSViewController {
     private var isOpen = false
     private var inDesktopWindow = false
     private var currentBadge = BadgeState()
+    var wake: WakeState? {
+        didSet { if oldValue != wake { wakeError = nil } }
+    }
+    private var wakeError: String?
+    private var changingWake = false
 
     public init(
         daemonClient: DaemonClient,
@@ -619,6 +624,30 @@ public final class VaporPopoverController: NSViewController {
 
         menu.addItem(.separator())
 
+        if let wake, wake.support == "display" || wake.support == "system" {
+            func add(_ title: String, on: Bool, to: WakeMode, help: String) {
+                let item = NSMenuItem(title: title, action: #selector(changeWake(_:)), keyEquivalent: "")
+                item.target = self
+                item.state = on ? .on : .off
+                item.toolTip = help
+                // The feed can advance while the menu is open.
+                item.representedObject = HomeRequest.setWake(from: wake.mode, to: to)
+                menu.addItem(item)
+            }
+            let awake = wake.mode != .automatic
+            add("Keep awake", on: awake, to: awake ? .automatic : .awake,
+                help: "Keep this Mac awake until you turn this off or the Vapor service restarts.")
+            if awake && wake.support == "display" {
+                let lit = wake.mode == .unlocked
+                add("Keep unlocked", on: lit, to: lit ? .awake : .unlocked,
+                    help: "Keep the display on while idle. Your Mac can lock for other reasons.")
+            }
+            if let wakeError {
+                menu.addItem(NSMenuItem(title: wakeError, action: nil, keyEquivalent: ""))
+            }
+            menu.addItem(.separator())
+        }
+
         let loginItem = NSMenuItem(title: "Launch at login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.target = self
         loginItem.state = (isLaunchAtLoginEnabled?() ?? false) ? .on : .off
@@ -635,6 +664,27 @@ public final class VaporPopoverController: NSViewController {
         menu.addItem(quit)
 
         return menu
+    }
+
+    @objc private func changeWake(_ sender: NSMenuItem) {
+        guard !changingWake, let request = sender.representedObject as? HomeRequest,
+              case .setWake(let from, _) = request, wake?.mode == from else { return }
+        changingWake = true
+        DispatchQueue.global(qos: .userInitiated).async { [daemonClient] in
+            let result = daemonClient.act(request)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.changingWake = false
+                switch result {
+                case .success(.done):
+                    self.wakeError = nil
+                case .success(.refused(_, let say)):
+                    self.wakeError = say
+                default:
+                    self.wakeError = "Check the switches and try again."
+                }
+            }
+        }
     }
 
     @objc private func selectNarrowPreset() {
