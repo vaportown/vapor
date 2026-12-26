@@ -581,7 +581,7 @@ fn the_first_screen_says_its_name_and_what_enter_does() {
         let mut screen = opened(sample::first_run(), false, cols, rows);
         let shown = text(&mut screen);
         let top: Vec<_> = shown.lines().take(3).collect();
-        assert!(top.concat().contains("≋"), "{cols}x{rows}\n{shown}");
+        assert!(top.concat().contains("♨︎"), "{cols}x{rows}\n{shown}");
         assert!(top.concat().contains("VAPOR"), "{cols}x{rows}\n{shown}");
         assert!(shown.ends_with("↵ add\n"), "{cols}x{rows}\n{shown}");
         press(&mut screen, Code::Up, 1_000);

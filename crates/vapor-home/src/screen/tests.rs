@@ -511,19 +511,19 @@ fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
         .right(vec![words("8 archived", "")]);
     stage.parts[MISSIONS].0.borrow_mut().head = Some(head);
     stage.screen.resize(60, 24);
-    let row = stage.row("── △ MISSIONS · 1 active ──") as usize;
+    let row = stage.row("── ❖ MISSIONS · 1 active ──") as usize;
     assert!(stage.text()[row].ends_with("── 8 archived ──"));
     assert_eq!(stage.text()[row + 1].trim(), "missions");
 
     // Without a row it can still have the highlight, and Enter still reaches the part.
     stage.parts[MISSIONS].show(&[]);
     stage.screen.resize(30, 24);
-    let row = stage.row("△ MISSIONS") as usize;
-    assert_eq!(stage.text()[row], format!("{:─<30}", "─ △ MISSIONS · 1 "));
+    let row = stage.row("❖ MISSIONS") as usize;
+    assert_eq!(stage.text()[row], format!("{:─<30}", "─ ❖ MISSIONS · 1 "));
     stage.press(Code::Down, 2_000);
     stage.press(Code::Down, 2_000);
     assert_eq!(stage.screen.focus, Which::Missions);
-    assert_eq!(stage.text()[row], format!("{:━<30}", "━ △ MISSIONS · 1 "));
+    assert_eq!(stage.text()[row], format!("{:━<30}", "━ ❖ MISSIONS · 1 "));
     stage.press(Code::Enter, 4_000);
     assert_eq!(stage.parts[MISSIONS].heard(), ["enter Above", "Enter"]);
 }

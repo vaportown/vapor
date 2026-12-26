@@ -1979,7 +1979,7 @@ mod tests {
         fn head(&self) -> String {
             let head = self.prompt.head(&self.home, &self.cx).unwrap();
             let words = head.rows(self.cx.width, false, true).remove(0).text();
-            words.trim_start_matches("≋ ").to_owned()
+            words.trim_start_matches("♨︎ ").to_owned()
         }
 
         /// The news of the prompt, or else its heading.
@@ -2036,28 +2036,33 @@ mod tests {
             let frame = stack.place(cols, 60, &mut Scroll::default());
             let mut out = String::new();
             for row in frame.rows.iter().skip_while(|row| row.spots.is_empty()) {
-                let mut cells = vec![' '; usize::from(cols)];
+                let mut cells = vec![" "; usize::from(cols)];
                 for spot in &row.spots {
                     if spot.what == What::Mark(Mark::Vapor) {
-                        cells[usize::from(spot.x)] = '≋';
+                        cells[usize::from(spot.x)] = Mark::SIGN;
                     }
                     let What::Words(text, tone) = &spot.what else {
                         continue;
                     };
                     let (first, last) = (spot.x, spot.x + spot.width - 1);
-                    for (x, letter) in (first..).zip(text.as_str().chars()) {
-                        cells[usize::from(x)] = letter;
+                    let mut x = usize::from(first);
+                    for (letter, width) in crate::view::letters(text.as_str()) {
+                        cells[x] = letter;
+                        if width > 1 {
+                            cells[x + 1..x + width].fill("");
+                        }
+                        x += width;
                     }
                     if *tone == Tone::On {
-                        cells[usize::from(first)] = '[';
-                        cells[usize::from(last)] = ']';
+                        cells[usize::from(first)] = "[";
+                        cells[usize::from(last)] = "]";
                     }
                 }
                 let edge = usize::from(margins.left) - 1;
                 if row.key.starts_with("name ") && row.marked {
-                    cells[edge] = '▸';
+                    cells[edge] = "▸";
                 }
-                let row: String = cells.iter().skip(usize::from(margins.left) - 1).collect();
+                let row = cells[edge..].concat();
                 out.push_str(row.trim_end());
                 out.push('\n');
             }
@@ -2096,7 +2101,7 @@ mod tests {
     // [prompt.models]
     #[test]
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
-        let want = " ≋ Codex · Astra 6.3 · max                                     coa 18% ~25h
+        let want = " ♨︎ Codex · Astra 6.3 · max                                     coa 18% ~25h
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
  Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
@@ -2115,7 +2120,7 @@ mod tests {
 
     #[test]
     fn the_models_look_like_the_drawing_on_a_split_pane() {
-        let want = " ≋ Codex · Astra 6.3 · max           coa 18% ~25h
+        let want = " ♨︎ Codex · Astra 6.3 · max           coa 18% ~25h
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
  Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
@@ -2135,7 +2140,7 @@ mod tests {
 
     #[test]
     fn the_models_leave_room_for_a_thumb_on_a_phone() {
-        let want = " ≋ Astra · max       coa 18% ~25h
+        let want = " ♨︎ Astra · max       coa 18% ~25h
  Fix the flaky upload test
  Models      ↵ start · ⌃S default
  Claude  Opus    Sonnet   Fable
@@ -2307,7 +2312,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
+        let want = " ♨︎ Codex · Sol · max                                           coa 18% ~25h
  Fix the flaky upload test @s
  @ Pick                                 arrows · Tab/Space apply · Esc text
 ▸@sol     Codex · Sol                                           coa 18% ~25h
@@ -2321,7 +2326,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn the_commands_look_like_the_names() {
         let mut t = Try::empty();
         t.press("/");
-        let want = " ≋ Claude · Opus 5.6 · max                                    cla 62% lasts
+        let want = " ♨︎ Claude · Opus 5.6 · max                                    cla 62% lasts
  /
  / Commands                                   arrows · Enter run · Esc text
 ▸/model    choose a model                                                 Tab
@@ -4031,7 +4036,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                         cx.now -= READ;
                         let started = ends::head(&Pick::of(&choice), &t.home, &cx);
                         let started = started.rows(t.cx.width, false, true).remove(0).text();
-                        prop_assert_eq!(started.trim_start_matches("≋ "), &line);
+                        prop_assert_eq!(started.trim_start_matches("♨︎ "), &line);
                         let away = matches!(
                             choice.target,
                             Target::Model(f) if away && f.client() == Client::Antigravity

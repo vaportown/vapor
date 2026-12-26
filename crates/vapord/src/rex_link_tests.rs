@@ -430,7 +430,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     assert_eq!(asked[0]["name"], "Sessions");
     assert_eq!(asked[0]["label"], "◎ Sessions");
     assert_eq!(asked[3]["name"], "Missions");
-    assert_eq!(asked[3]["label"], "△ Missions");
+    assert_eq!(asked[3]["label"], "❖ Missions");
     assert_eq!(asked[1]["key"], "one");
     assert_eq!(asked[1]["title"], "Fix the build");
 

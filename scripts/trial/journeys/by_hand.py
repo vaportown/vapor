@@ -233,7 +233,7 @@ def another_terminal(home):
     types(home, elsewhere)
     wrong.tries("Rex shows the screen", home.front, "Describe the work", vapor=True)
     names = [name for _, name, _ in app.tree()]
-    home.check(names[:2] == ["≋ Vapor", "◎ Sessions"], f"Rex lists the groups as {names}")
+    home.check(names[:2] == ["♨︎ Vapor", "◎ Sessions"], f"Rex lists the groups as {names}")
     app.show(*place)
     wrong.tries("its shell is back again", ready, app)
 

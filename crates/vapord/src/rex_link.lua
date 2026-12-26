@@ -74,15 +74,15 @@ local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
 -- group with the same name, or give one of ours a name of their own.
 local managed = rex.args.groups
 local function default_label(group, session)
-  if group.legacy then
-    if session.label == group.name then
+  if group.previous ~= group.label then
+    if session.label == group.previous then
       if not rex.call("session.set_label", { session_id = group.id, label = group.label }) then
         return false
       end
       session.label = group.label
     end
     -- Removing the icon counts as a rename too.
-    group.legacy = false
+    group.previous = group.label
     say({ labeled = group.id })
   end
   return session.label == group.label
@@ -328,7 +328,7 @@ function run.group(ask)
   local made, why = rex.call("session.create", { label = ask.label, idempotency_key = ask.key })
   if made then
     group.id = made.session_id
-    group.legacy = ask.label == group.name
+    group.previous = ask.label
   end
   return made and { group = made.session_id }, why
 end
