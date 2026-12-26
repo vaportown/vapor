@@ -164,14 +164,17 @@ reconnect.stop()
 -- [screen.restart] An earlier build forgot the pane. Reuse only a foreground
 -- screen connected to this daemon, even if a different tab has its name.
 local previous = start({ renamed = installed, Vapor = shell("$ ") })
-local function reopen(screens)
-  return previous.ask({ run = "open", group = "g", kind = "Vapor", screens = screens })
+local function reopen(screens, recheck)
+  return previous.ask({ run = "open", group = "g", kind = "Vapor", screens = screens, recheck = recheck })
 end
-local found = reopen({ 3, 5 })
+-- The request can arrive before the old screen reconnects to the daemon.
+assert(reopen({}).done.waiting[1] == 5 and not previous.did("session.new_window"))
+assert(reopen({ 3 }).done.waiting[1] == 5 and not previous.did("session.new_window"))
+local found = reopen({ 3, 5 }, true)
 assert(found.done.group == "g" and found.done.block == "renamed", "it opened a second screen")
 assert(not previous.did("session.new_window") and not previous.did("session.disown_block"))
 assert(not previous.did("block.close"))
-assert(reopen({ 9 }).done.block == "new tab", "another Vapor command took the screen")
+assert(reopen({ 9 }, true).done.block == "new tab", "another Vapor command took the screen")
 previous.panes.renamed = { child = installed.child, foreground = { pid = 6 } }
 assert(reopen({ 5 }).done.block == "new tab", "it took a pane with another program in front")
 previous.panes.renamed = installed

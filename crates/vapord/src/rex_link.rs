@@ -318,6 +318,7 @@ pub(crate) async fn open_if(
     let title = instead.and_then(|old| old.named.clone());
     let title = title.unwrap_or(pane.title);
     let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
+    let mut waiting: Option<Vec<u32>> = None;
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
@@ -327,7 +328,9 @@ pub(crate) async fn open_if(
             "command": pane.command, "closes": pane.closes,
         });
         if pane.group == OurGroup::Screen {
-            ask["screens"] = json!(crate::home::screen_pids(state));
+            let candidates = waiting.as_deref().unwrap_or_default();
+            ask["screens"] = json!(crate::home::screen_pids(state, candidates, SOON).await);
+            ask["recheck"] = waiting.is_some().into();
         }
         if let Some(old) = &instead {
             ask["instead"] = old.clone();
@@ -342,6 +345,15 @@ pub(crate) async fn open_if(
         };
         match done {
             Ok(done) => {
+                // A screen that survived an upgrade may be reconnecting.
+                // Check the pane again with fresh feeds and the same opening key.
+                if pane.group == OurGroup::Screen
+                    && waiting.is_none()
+                    && let Some(pids) = done.get("waiting")
+                {
+                    waiting = Some(serde_json::from_value(pids.clone()).map_err(|_| silent())?);
+                    continue;
+                }
                 let text = |key: &str| done[key].as_str().map(str::to_owned);
                 let opened = text("group").zip(text("block"));
                 return Ok(

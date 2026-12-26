@@ -369,10 +369,10 @@ function run.open(ask)
   end
   -- An older daemon could forget a running screen. Check Vapor's group again
   -- before creating a tab. A title alone could belong to somebody's shell.
-  if ask.screens and #ask.screens > 0 then
+  if ask.screens then
     local tabs, why = read_tabs(ask.group)
     if not tabs then return nil, why end
-    local connected, timeout = {}, nil
+    local connected, candidates, timeout = {}, {}, nil
     for _, pid in ipairs(ask.screens) do connected[pid] = true end
     for _, tab in ipairs(tabs) do
       for _, pane in ipairs(tab.panes or {}) do
@@ -380,9 +380,11 @@ function run.open(ask)
         if err and err:find("code=timeout", 1, true) then timeout = err end
         local pid = foreground_vapor(info)
         if connected[pid] then return { group = ask.group, block = pane.block } end
+        if pid then candidates[#candidates + 1] = pid end
       end
     end
     if timeout then return nil, timeout end
+    if #candidates > 0 and not ask.recheck then return { waiting = candidates } end
   end
   -- What the person typed gets its title later, from Vapor. Until then Rex names the tab.
   local title = ask.title ~= "" and ask.title or nil
