@@ -37,7 +37,7 @@ impl Sessions {
             Item::Count => last.filter(|key| *key == NONE).map(Into::into),
             Item::Head(head) if head == GONE => Some(RECENT.into()),
             Item::Head(head) => Some(format!("{HEAD}{head}")),
-            Item::Session(id) | Item::Chapter(id, _) => Some(id.clone()),
+            Item::Session(id) | Item::View(id) | Item::Chapter(id, _) => Some(id.clone()),
         };
         let last = last.map(|key| Group {
             items: vec![key.into()],
@@ -181,6 +181,7 @@ impl Sessions {
             Code::Tab if key == sorts => self.reorder(home, cx),
             Code::Enter if plain => match self.at.clone() {
                 Item::Session(id) | Item::Chapter(id, _) => return open(home, &id),
+                Item::View(id) => return super::open_view(id),
                 Item::Head(head) => self.press_head(&head, home, cx),
                 Item::Count => self.filter(Show::All, home, cx),
             },

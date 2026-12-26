@@ -153,7 +153,11 @@ impl Sessions {
             let recent = tiles::past(session, home.recent(id));
             // Leave the title and overflow marker. With chapters, keep the
             // first chapter reachable even between two overflow markers.
-            let reserve = if chapters.get(id).is_empty() { 2 } else { 4 };
+            let reserve = if chapters.get(id).is_empty() && super::attachment(home, id).is_none() {
+                2
+            } else {
+                4
+            };
             let lines =
                 tiles::activity::inline(session, recent, width, room.saturating_sub(reserve));
             inline.insert(id.as_str(), lines);
@@ -472,6 +476,7 @@ impl Sessions {
             return 0;
         }
         draw.chapters.get(&session.id).len()
+            + usize::from(super::attachment(draw.home, &session.id).is_some())
             + draw.inline.get(session.id.as_str()).map_or(0, Vec::len)
     }
 
@@ -503,6 +508,25 @@ impl Sessions {
                     };
                     rows.push((None, line));
                 }
+            }
+            if let Some(card) = super::attachment(draw.home, id) {
+                let action = if card.offer {
+                    "Review view"
+                } else {
+                    "Open view"
+                };
+                let line = Line {
+                    indent: 2,
+                    tap: Some(Tap(format!("view {id}"))),
+                    ..Line::new(
+                        format!("{id}/view"),
+                        vec![
+                            Piece::new(Tone::Changed, action),
+                            Piece::new(Tone::Dim, format!("  {}", card.title)),
+                        ],
+                    )
+                };
+                rows.push((Some(Item::View(id.into())), line));
             }
             self.chapter_rows(draw, session, rows);
         } else if second && draw.layout != Layout::Stops {
@@ -757,7 +781,7 @@ pub(super) fn window(mut rows: Vec<Row>, room: usize, top: usize) -> Vec<Row> {
     let View { from, to } = View::new(&rows, room, top);
     let more = |sign: &str, beyond: &[Row]| {
         let items = beyond.iter().filter_map(|(item, _)| item.as_ref());
-        let sessions = items.filter(|item| !matches!(item, Item::Chapter(..)));
+        let sessions = items.filter(|item| !matches!(item, Item::Chapter(..) | Item::View(_)));
         let words = format!("{sign} {} more", sessions.count());
         let line = Line::new(format!("more {sign}"), vec![Piece::new(Tone::Dim, words)]);
         let tap = Some(Tap("list".into()));

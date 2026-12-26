@@ -30,6 +30,7 @@ mod detail;
 mod help;
 mod idle;
 mod letters;
+mod panels;
 mod preview;
 mod tabs;
 
@@ -288,6 +289,7 @@ pub struct Screen {
     stale: bool,
     help: Option<help::Help>,
     layout: preview::Layout,
+    panel: Option<panels::Panel>,
     by_daemon: bool,
     /// A new second has begun since the last frame, and that alone can move rows.
     ticked: bool,
@@ -381,6 +383,7 @@ impl Screen {
             stale: true,
             help: None,
             layout: preview::Layout::default(),
+            panel: None,
             by_daemon: false,
             ticked: false,
             look: Look::default(),
@@ -531,6 +534,9 @@ impl Screen {
             if session.state == SessionState::NeedsYou {
                 session.summary.clear();
             }
+        }
+        if let Some(h) = &mut home {
+            h.views.clear();
         }
         Saved::new(home, parts, look)
     }
@@ -737,6 +743,10 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        if self.panel.is_some() {
+            self.shown_at.get_or_insert(ms);
+            return;
+        }
         self.replies.shown(ms);
         if self.reviewing() {
             self.preview_shown(ms);
@@ -793,11 +803,18 @@ impl Screen {
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
         }
-        if self.replies.open() {
+        if self.replies.open() && self.panel.is_none() {
             self.draw_detail();
             return &self.frame;
         }
         self.measure();
+        if self.panel.is_some() {
+            self.watch(InView::default());
+            let frame = self.panel_frame();
+            let last = std::mem::replace(&mut self.frame, frame);
+            self.replaced(last);
+            return &self.frame;
+        }
         if let Some(last) = self.prepare_help() {
             self.foot();
             self.replaced(last);
@@ -846,6 +863,7 @@ impl Screen {
         self.foot();
         self.draw_tabs();
         self.beside();
+        self.add_views();
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
         self.render_layout(&last);
@@ -1104,6 +1122,7 @@ impl Screen {
                 right = about.right;
             }
         }
+        left.extend(self.view_hint());
         // These fill the preview by themselves. A pointer can bring something else there, and it
         // moves nothing.
         let preview = !(self.home.needs.is_empty() && self.home.sessions.is_empty());
@@ -1642,7 +1661,7 @@ impl Screen {
             self.last_key = arrived;
         }
         self.idle.input(&input);
-        if !self.reviewing() && !self.replies.open() {
+        if self.panel.is_none() && !self.reviewing() && !self.replies.open() {
             self.tell_in_view(arrived);
         } else if self.words_due.is_some()
             && matches!(
@@ -1664,6 +1683,9 @@ impl Screen {
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
+        }
+        if self.panel_input(&input, arrived) {
+            return;
         }
         self.after_letters(&input, arrived);
         // The issue draft keeps its keys until it closes. The shortcut list
@@ -2116,6 +2138,9 @@ impl Screen {
         let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };
+        if settled && !again && self.view_tap(&tap.0) {
+            return;
+        }
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
@@ -2353,18 +2378,26 @@ impl Screen {
         }
         self.go_on(was_starting);
         self.welcome();
+        self.refresh_view();
     }
 
     pub(crate) fn ephemeral(&self, number: u64) -> bool {
-        self.asked
-            .get(&number)
-            .is_some_and(|a| matches!(a.request, HomeRequest::Input { .. }))
+        self.asked.get(&number).is_some_and(|a| {
+            matches!(
+                a.request,
+                HomeRequest::Input { .. } | HomeRequest::View { .. }
+            )
+        })
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if let HomeRequest::View { edit, .. } = &request {
+            self.view_reply(number, reply, edit.is_some());
+            return;
+        }
         if let HomeRequest::Input { action } = request {
             (self.by_daemon, self.stale) = (true, true);
             self.replies.receive(number, action, reply, self.ms);
@@ -2426,6 +2459,8 @@ impl Screen {
                 }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Views => self.open_views(None),
+                Then::View(subject) => self.open_views(Some(subject)),
                 Then::Keys => self.help = Some(help::Help::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
             }
@@ -2616,6 +2651,7 @@ fn only_words(from: &FromDaemon) -> bool {
         settings: None,
         needs: None,
         missions: None,
+        views: None,
         usage: None,
         models: None,
         choices: None,
