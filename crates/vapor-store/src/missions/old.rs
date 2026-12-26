@@ -901,6 +901,7 @@ fn ask_again(
             .take(vapor_notify::record::MAX_BODY)
             .collect(),
         choices: Vec::new(),
+        expires: None,
     };
     let mut content = new.content("");
     content.refs.mission = mission;
@@ -1054,6 +1055,7 @@ mod tests {
             key: key.into(),
             question: "Which day?".into(),
             choices: vec![],
+            expires: None,
         };
         db.write_missions(|conn| ask(conn, HOST, "news", &day, NOW))
             .unwrap();
@@ -1355,6 +1357,7 @@ mod tests {
                 key: id.into(),
                 question: "Which day?".into(),
                 choices: vec![],
+                expires: None,
             }
             .content("news");
             content.refs.session = Some("worker".into());

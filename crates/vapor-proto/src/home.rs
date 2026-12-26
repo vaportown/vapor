@@ -794,6 +794,12 @@ pub struct Mission {
     /// It starts a worker this often, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<Secs>,
+    /// Shuts the mission off once the brief is met, with optional check and time bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<crate::missions::StopPolicy>,
+    /// The mission ended as failed after reaching an auto-stop bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// What a mission used: its chat, its manager, and all its workers, on every login. One fuel

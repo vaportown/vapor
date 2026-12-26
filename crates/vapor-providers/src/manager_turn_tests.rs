@@ -67,6 +67,7 @@ impl Bench {
             max_workers: 4,
             models: Vec::new(),
             limit: None,
+            auto_stop: None,
             read_to: 2,
             last_line: 3,
             revision: 9,
@@ -178,6 +179,7 @@ impl Bench {
             key: "release".into(),
             question: "Release before the holiday?".into(),
             choices: vec!["Yes".into(), "No".into()],
+            expires: None,
         }];
         let other = |id: &str, state| Mission {
             id: id.into(),
@@ -197,6 +199,8 @@ impl Bench {
             limit: None,
             models: Vec::new(),
             every: None,
+            auto_stop: None,
+            failed: false,
         };
         let missions = [
             other("m-1", MissionState::Working),
@@ -1124,4 +1128,24 @@ fn a_conversation_is_found_by_its_id() {
     let path = make(format!("own/projects/x/{id}.jsonl"));
     let login = login(ProviderKind::Claude, Some(&home.join("own")));
     assert_eq!(transcript(&login, &home, "/work", id), Some(path));
+}
+
+#[test]
+fn auto_stop_facts_explain_completion_check_budget_and_deadline() {
+    let mut bench = Bench::new();
+    bench.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        max_checks: Some(4),
+        until: Some(NOW + 3_600),
+    });
+    bench.manager.stop.checks = 1;
+    let dir = test_dir();
+    let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+    assert!(prompt.contains("stops automatically"), "{prompt}");
+    assert!(
+        prompt.contains("1 of 4 checks without finishing"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Its deadline is "), "{prompt}");
+    assert!(prompt.contains("end the mission as failed"), "{prompt}");
+    assert!(!prompt.contains("1, 2, 4, and 7 days"), "{prompt}");
 }

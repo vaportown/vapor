@@ -315,6 +315,7 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
                 brief: "Refresh benchmarks.".into(),
                 folder: mission_folder.clone(),
                 by: Author::Person,
+                auto_stop: None,
             },
             1,
         )

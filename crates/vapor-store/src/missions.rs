@@ -18,7 +18,8 @@ use vapor_notify::{
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
 use vapor_proto::missions::{
-    ANSWER, Author, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER, Schedule, Status,
+    ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER,
+    Schedule, Status, StopPolicy,
 };
 
 /// The chat can improve the brief before the manager looks at it for the first time.
@@ -58,7 +59,8 @@ const COLUMNS: &str = concat!(
      max_workers,models,read_to,revision,brief_revision,created,updated,
      (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),
      CAST(manager AS BLOB),
-     (SELECT fuel FROM mission_limits WHERE mission_id=missions.id)"
+     (SELECT fuel FROM mission_limits WHERE mission_id=missions.id),
+     (SELECT json_object('max_checks',max_checks,'until',until_secs) FROM mission_auto_stop WHERE mission_id=missions.id)"
 );
 
 // Read bytes so that even invalid UTF-8 only stops its own mission. An empty
@@ -80,6 +82,7 @@ pub struct NewMission {
     /// An absolute path.
     pub folder: String,
     pub by: Author,
+    pub auto_stop: Option<StopPolicy>,
 }
 
 /// An entry to add to a log.
@@ -101,6 +104,18 @@ pub struct NewQuestion {
     pub key: String,
     pub question: String,
     /// None, or two to eight.
+    pub choices: Vec<String>,
+    /// When the question expires and its default takes effect.
+    pub expires: Option<Secs>,
+}
+
+/// A mission lifecycle notice in Needs You (finished work or failed stop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewNotice {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub failed: bool,
     pub choices: Vec<String>,
 }
 
@@ -162,8 +177,14 @@ pub struct MissionStep {
     pub asks: Vec<NewQuestion>,
     /// The keys of open questions to take back.
     pub withdraw: Vec<String>,
+    /// Lifecycle notices to open in Needs You.
+    pub notices: Vec<NewNotice>,
+    /// Lifecycle notices to clear.
+    pub clear_notices: Vec<String>,
     /// The person chose another limit.
     pub limit: Option<Limit>,
+    /// Auto-stop update applied by a bound extension.
+    pub auto_stop: Option<AutoStop>,
 }
 
 fn word<T: serde::Serialize>(value: &T) -> Result<String, String> {
@@ -221,6 +242,9 @@ fn record(row: &SqlRow, status: Status) -> MissionRecord {
             .filter_map(|m| serde_json::from_value(m).ok())
             .collect(),
         limit: number(row, 20).map(|fuel| u32::try_from(fuel).unwrap_or(u32::MAX)),
+        auto_stop: row
+            .get_opt_string(21)
+            .and_then(|json| serde_json::from_str(&json).ok()),
         read_to: row.get_u64(13),
         revision: row.get_u64(14),
         brief_revision: row.get_u64(15),
@@ -359,21 +383,35 @@ fn unread(conn: &SqliteConn, mission: &MissionRecord, through: u64) -> Result<Ve
     // come third, so nothing takes them for one.
     let rows = conn.query_cached(
         "SELECT seq,at,author,kind,text,session_id,
-           CASE WHEN kind='answer' THEN (
-             SELECT CASE json_extract(n.resolution,'$.action')
-               WHEN 'choose' THEN json_array(substr(n.key,length(?5)+1),
-                 json_extract(n.resolution,'$.value'))
-               WHEN 'reply' THEN json_array(substr(n.key,length(?5)+1),NULL,
-                 json_extract(n.resolution,'$.text')) END
-             FROM notifications n
-             WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
-               AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
-               AND n.state='resolved' AND CASE WHEN json_valid(n.resolution) THEN
-                 json_extract(n.resolution,'$.reason')='answered' END
-           ) ELSE request_id END
+           CASE
+             WHEN kind='answer' THEN (
+               SELECT CASE json_extract(n.resolution,'$.action')
+                 WHEN 'choose' THEN json_array(substr(n.key,length(?5)+1),
+                   json_extract(n.resolution,'$.value'))
+                 WHEN 'reply' THEN json_array(substr(n.key,length(?5)+1),NULL,
+                   json_extract(n.resolution,'$.text'))
+                 WHEN 'dismiss' THEN json_object('dismissed',substr(n.key,length(?5)+1))
+               END
+               FROM notifications n
+               WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
+                 AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
+                 AND n.state='resolved' AND CASE WHEN json_valid(n.resolution) THEN
+                   json_extract(n.resolution,'$.reason')='answered' END
+             )
+             WHEN kind='problem' THEN coalesce((
+               SELECT json_object('expired',substr(n.key,length(?5)+1))
+               FROM notifications n
+               WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
+                 AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
+                 AND n.state='resolved' AND CASE WHEN json_valid(n.resolution) THEN
+                   json_extract(n.resolution,'$.reason')='expired' END
+             ), request_id)
+             ELSE request_id
+           END
          FROM mission_log l
          WHERE mission_id=?1 AND seq>?2 AND seq<=?3
            AND (seq<=?2+?4 OR author IN ('person','chat') OR kind='answer'
+             OR (author='vapor' AND kind='problem' AND request_id IS NOT NULL)
              OR seq IN (
                SELECT max(seq) FROM mission_log
                WHERE mission_id=?1 AND seq>?2+?4 AND seq<=?3
@@ -518,6 +556,20 @@ fn question_key(mission: &str, key: &str) -> String {
     format!("mission/{mission}/ask/{key}")
 }
 
+fn notice_key(mission: &str, key: &str) -> String {
+    format!("mission/{mission}/notice/{key}")
+}
+
+fn check_stop_policy(policy: StopPolicy, now: Secs) -> Result<(), String> {
+    if policy.max_checks == Some(0) {
+        return Err("An auto-stop check limit must be at least 1.".into());
+    }
+    if policy.until.is_some_and(|at| at <= now) {
+        return Err("An auto-stop deadline must be in the future.".into());
+    }
+    Ok(())
+}
+
 fn by_vapor(host: &str, now: Secs) -> Write<'_> {
     Write {
         host,
@@ -603,13 +655,20 @@ impl NewQuestion {
         } else {
             line
         };
-        // The person may always answer in their own words.
-        let mut actions = vec![("reply", "Reply"), ("dismiss", "Dismiss")];
-        let kind = if self.choices.is_empty() {
-            AnswerKind::Text
+        // The person may answer open questions in their own words. Fixed-choice bound prompts
+        // (`auto-stop-limit`) only offer explicit choices so free text cannot wedge the mission.
+        let fixed_choice = self.key == "auto-stop-limit" && !self.choices.is_empty();
+        let (kind, actions) = if fixed_choice {
+            (AnswerKind::Choice, vec![("choose", "Choose")])
         } else {
-            actions.insert(0, ("choose", "Choose"));
-            AnswerKind::Choice
+            let mut actions = vec![("reply", "Reply"), ("dismiss", "Dismiss")];
+            let kind = if self.choices.is_empty() {
+                AnswerKind::Text
+            } else {
+                actions.insert(0, ("choose", "Choose"));
+                AnswerKind::Choice
+            };
+            (kind, actions)
         };
         Content {
             need: Need::Question,
@@ -635,7 +694,9 @@ impl NewQuestion {
                     })
                     .collect(),
                 answer_path: AnswerPath::Mailbox,
-                expires: None,
+                expires: self
+                    .expires
+                    .map(|at| Timestamp::from_millis(at.saturating_mul(1000))),
             }),
             group: None,
             refs: Refs {
@@ -660,10 +721,117 @@ fn ask(
     notifications::open_in(conn, &by_vapor(host, now), &id, &key, content).map(drop)
 }
 
+impl NewNotice {
+    fn content(&self, mission: &str) -> Content {
+        const TITLE: usize = vapor_notify::record::MAX_TITLE;
+        let line = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = if line.chars().count() > TITLE {
+            line.chars().take(TITLE - 1).chain(['…']).collect()
+        } else {
+            line
+        };
+        let (answer, actions) = if self.choices.len() >= vapor_notify::record::MIN_OPTIONS {
+            (
+                Some(Answer {
+                    kind: AnswerKind::Choice,
+                    options: self.choices.clone(),
+                }),
+                vec![RequestAction {
+                    id: "choose".into(),
+                    label: "Choose".into(),
+                    surfaces: Vec::new(),
+                }],
+            )
+        } else {
+            (
+                None,
+                vec![RequestAction {
+                    id: "dismiss".into(),
+                    label: "Dismiss".into(),
+                    surfaces: Vec::new(),
+                }],
+            )
+        };
+        Content {
+            need: if self.failed {
+                Need::Error
+            } else {
+                Need::Review
+            },
+            origin: Origin {
+                how: How::Declared,
+                signal: "manager".into(),
+            },
+            urgency: Urgency::Active,
+            title,
+            body: (!self.body.trim().is_empty()).then(|| self.body.clone()),
+            detail: None,
+            request: Some(Request {
+                answer,
+                actions,
+                answer_path: AnswerPath::Mailbox,
+                expires: None,
+            }),
+            group: None,
+            refs: Refs {
+                mission: Some(mission.into()),
+                ..Refs::default()
+            },
+        }
+    }
+}
+
+fn open_notice(
+    conn: &SqliteConn,
+    host: &str,
+    mission: &str,
+    new: &NewNotice,
+    now: Secs,
+) -> Result<(), String> {
+    let key = notice_key(mission, &new.key);
+    vapor_notify::record::check_key(&key)?;
+    let content = new.content(mission);
+    content.check()?;
+    let id = notifications::fresh_id()?;
+    notifications::open_in(conn, &by_vapor(host, now), &id, &key, content).map(drop)
+}
+
+fn clear_notices(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result<(), String> {
+    let prefix = notice_key(id, "");
+    for row in conn.query_cached(
+        "SELECT key FROM notifications
+         WHERE mission=?1 AND state<>'resolved' AND substr(key,1,length(?2))=?2",
+        &[id.into(), prefix.as_str().into()],
+    )? {
+        notifications::clear_in(conn, &by_vapor(host, now), row.text(0))?;
+    }
+    Ok(())
+}
+
+fn set_auto_stop(conn: &SqliteConn, id: &str, policy: Option<StopPolicy>) -> Result<(), String> {
+    match policy {
+        Some(policy) => conn.execute_cached(
+            "INSERT OR REPLACE INTO mission_auto_stop(mission_id,max_checks,until_secs)
+             VALUES(?1,?2,?3)",
+            &[
+                id.into(),
+                or_null(policy.max_checks.map(u64::from)),
+                or_null(policy.until),
+            ],
+        ),
+        None => conn.execute_cached(
+            "DELETE FROM mission_auto_stop WHERE mission_id=?1",
+            &[id.into()],
+        ),
+    }
+    .map(drop)
+}
+
 /// Writes how a mission's question ended into the mission's log. The caller's transaction
 /// also closes the question, so an answer can't be lost between the two.
 pub(crate) fn settled(
     conn: &SqliteConn,
+    host: &str,
     question: &NotificationRow,
     now: Timestamp,
 ) -> Result<(), String> {
@@ -671,7 +839,24 @@ pub(crate) fn settled(
     let (Some(id), Some(end)) = (&content.refs.mission, &question.life.resolution) else {
         return Ok(());
     };
-    if content.need != Need::Question || stored_status(conn, id)?.is_none() {
+    let Some(status) = stored_status(conn, id)? else {
+        return Ok(());
+    };
+    let now_secs = now.millis() / 1000;
+    let notice_prefix = notice_key(id, "");
+    if question.key.starts_with(&notice_prefix) {
+        if end.reason == Reason::Answered && words(end) == "Archive" && status != "archived" {
+            withdraw_all(conn, host, id, now_secs)?;
+            conn.execute_cached(
+                "UPDATE missions SET status='archived',check_at=NULL,busy=1,updated=?2
+                 WHERE id=?1",
+                &[id.as_str().into(), now_secs.into()],
+            )?;
+            note(conn, id, "Archived.", now_secs)?;
+        }
+        return Ok(());
+    }
+    if content.need != Need::Question {
         return Ok(());
     }
     let Some((author, kind, answer)) = ending(end) else {
@@ -685,7 +870,7 @@ pub(crate) fn settled(
         session: content.refs.session.clone(),
         key: Some(question.id.clone()),
     };
-    append(conn, id, &new, now.millis() / 1000).map(drop)
+    append(conn, id, &new, now_secs).map(drop)
 }
 
 /// Who ended a question, and how the log says it. Absent when somebody took it back, because
@@ -778,11 +963,19 @@ impl VaporStore {
         check_title(&new.title)?;
         check_brief(&new.brief)?;
         check_folder(&new.folder)?;
+        if let Some(policy) = new.auto_stop {
+            check_stop_policy(policy, now)?;
+        }
         let key = start_key(&new.key);
         self.write_missions(|conn| {
             if let Some(mission) = started_by(conn, &key)? {
                 return Ok((mission, false));
             }
+            let first_check = now.saturating_add(FIRST_CHECK_SECS);
+            let first_check = new
+                .auto_stop
+                .and_then(|p| p.until)
+                .map_or(first_check, |until| first_check.min(until));
             let id = conn
                 .query_cached(
                     "INSERT INTO missions(id,title,brief,folder,status,check_at,max_workers,created,updated)
@@ -791,7 +984,7 @@ impl VaporStore {
                         new.title.trim().into(),
                         new.brief.as_str().into(),
                         new.folder.as_str().into(),
-                        now.saturating_add(FIRST_CHECK_SECS).into(),
+                        first_check.into(),
                         u64::from(MAX_WORKERS).into(),
                         now.into(),
                     ],
@@ -799,6 +992,9 @@ impl VaporStore {
                 .first()
                 .ok_or("The mission wasn't stored.")?
                 .get_string(0);
+            if new.auto_stop.is_some() {
+                set_auto_stop(conn, &id, new.auto_stop)?;
+            }
             append(
                 conn,
                 &id,
@@ -965,6 +1161,14 @@ impl VaporStore {
                 "A schedule repeats every minute to every year, from a time to come.".into(),
             );
         }
+        if let Some(AutoStop::WhenDone { max_checks, until }) = edit.auto_stop {
+            if max_checks == Some(Bound::Set(0)) {
+                return Err("An auto-stop check limit must be at least 1.".into());
+            }
+            if matches!(until, Some(Bound::Set(at)) if at <= now) {
+                return Err("An auto-stop deadline must be in the future.".into());
+            }
+        }
         self.write_missions(|conn| {
             let old = get(conn, id)?;
             let title = edit.title.as_deref().unwrap_or(&old.title).trim();
@@ -972,8 +1176,15 @@ impl VaporStore {
             let max_workers = edit.max_workers.unwrap_or(old.max_workers);
             let models = edit.models.as_ref().unwrap_or(&old.models);
             let limit = edit.limit.map_or(old.limit, Limit::fuel);
+            let auto_stop = edit
+                .auto_stop
+                .map_or(old.auto_stop, |change| change.apply(old.auto_stop));
             if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
                 return Err("Only the person can raise a mission's limit or take it away.".into());
+            }
+            if by != Author::Person && edit.auto_stop.is_some_and(|new| new.loosens(old.auto_stop))
+            {
+                return Err("Only the person can turn auto-stop off or relax its bounds.".into());
             }
             let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
             let (every, run_at) = match edit.schedule {
@@ -1006,6 +1217,12 @@ impl VaporStore {
                 changes.push(&words);
                 set_limit(conn, id, limit)?;
             }
+            let stop_words;
+            if auto_stop != old.auto_stop {
+                stop_words = AutoStop::logged_policy(auto_stop);
+                changes.push(&stop_words);
+                set_auto_stop(conn, id, auto_stop)?;
+            }
             if changes.is_empty() && brief.is_none() {
                 return Ok(old);
             }
@@ -1031,7 +1248,10 @@ impl VaporStore {
             }
             let check_at = old.check_at.map(|at| {
                 let at = if brief.is_some() { now } else { at };
-                run_at.map_or(at, |run| at.min(run))
+                let at = run_at.map_or(at, |run| at.min(run));
+                auto_stop
+                    .and_then(|p| p.until)
+                    .map_or(at, |until| at.min(until))
             });
             conn.execute_cached(
                 "UPDATE missions SET title=?2,brief=?3,folder=?4,every_secs=?5,run_at=?6,
@@ -1104,6 +1324,9 @@ impl VaporStore {
             };
             if status == Status::Archived {
                 withdraw_all(conn, host, id, now)?;
+                clear_notices(conn, host, id, now)?;
+            } else if status == Status::Active {
+                clear_notices(conn, host, id, now)?;
             }
             // Even two changes between looks need a fresh decision about the panes.
             conn.execute_cached(
@@ -1296,7 +1519,7 @@ impl VaporStore {
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
                     manager: manager_text(row, 19).to_owned(),
-                    busy: row.get_u64(21) != 0,
+                    busy: row.get_u64(22) != 0,
                     mission,
                     unread,
                 });
@@ -1311,7 +1534,8 @@ impl VaporStore {
         let prefix = question_key(id, "");
         self.read_missions(|conn| {
             conn.query_cached(
-                "SELECT key,coalesce(body,title),json_extract(request,'$.answer.options')
+                "SELECT key,coalesce(body,title),json_extract(request,'$.answer.options'),
+                        json_extract(request,'$.expires')
                  FROM notifications
                  WHERE mission=?1 AND state<>'resolved' AND substr(key,1,length(?2))=?2
                  ORDER BY opened,id",
@@ -1328,6 +1552,10 @@ impl VaporStore {
                         }
                         None => Vec::new(),
                     },
+                    expires: row
+                        .get_opt_string(3)
+                        .and_then(|s| Timestamp::parse(&s).ok())
+                        .map(|ts| ts.millis() / 1000),
                 })
             })
             .collect()
@@ -1350,6 +1578,7 @@ impl VaporStore {
             }
             if step.status == Status::Archived && old.status != Status::Archived {
                 withdraw_all(conn, host, &step.id, now)?;
+                clear_notices(conn, host, &step.id, now)?;
             }
             let run_at = old.every_secs.and(step.run_at.or(old.run_at));
             let check_at = step.check_at.map(|at| run_at.map_or(at, |run| at.min(run)));
@@ -1381,11 +1610,21 @@ impl VaporStore {
             for question in &step.asks {
                 ask(conn, host, &step.id, question, now)?;
             }
+            for key in &step.clear_notices {
+                let key = notice_key(&step.id, key);
+                notifications::clear_in(conn, &by_vapor(host, now), &key)?;
+            }
+            for notice in &step.notices {
+                open_notice(conn, host, &step.id, notice, now)?;
+            }
             for (to, text) in &step.messages {
                 send(conn, &step.id, to, text, now)?;
             }
             if let Some(limit) = step.limit {
                 set_limit(conn, &step.id, limit.fuel())?;
+            }
+            if let Some(auto_stop) = step.auto_stop {
+                set_auto_stop(conn, &step.id, auto_stop.apply(old.auto_stop))?;
             }
             Ok(true)
         })

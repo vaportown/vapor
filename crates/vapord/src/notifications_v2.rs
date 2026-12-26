@@ -1671,6 +1671,7 @@ mod tests {
                 brief: "Write the news.".into(),
                 folder: "/work".into(),
                 by: Author::Person,
+                auto_stop: None,
             };
             let (mission, _) = db.create_mission(&new, 0).unwrap();
             let mut worker = state.get_task(&record).unwrap();

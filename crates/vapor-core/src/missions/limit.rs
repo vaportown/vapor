@@ -207,6 +207,9 @@ pub fn unclear(question: &str, answer: &str) -> Option<&'static str> {
     if question.rsplit('/').next() == Some(COUNT) {
         return Some("Choose one of the three answers.");
     }
+    if question.rsplit('/').next() == Some(super::stop::STOP_LIMIT) {
+        return Some("Choose one of the two answers.");
+    }
     let typed = amount(answer);
     let is_number = typed.contains(|c: char| c.is_ascii_digit())
         && !typed.contains(|c: char| c.is_alphabetic());
@@ -279,6 +282,7 @@ impl View<'_> {
                 grouped(old)
             ),
             choices: vec![raise(limit), keep(old)],
+            expires: None,
         });
         let text = format!("Asked the person {wish}.");
         work.line(Author::Chat, EntryKind::Question, text, None);
@@ -362,6 +366,7 @@ impl Work<'_> {
                                again. Go on without the count, wait, or pause?"
                         .into(),
                     choices: vec![GO_ON.into(), WAIT.into(), PAUSE.into()],
+                    expires: None,
                 });
             }
         }
@@ -410,6 +415,7 @@ impl Work<'_> {
                 "{text} Raise the limit, wait, or pause? You can also answer with another number."
             ),
             choices: vec![raise(Limit::Fuel(more)), WAIT.into(), PAUSE.into()],
+            expires: None,
         });
     }
 

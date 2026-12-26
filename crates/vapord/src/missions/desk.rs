@@ -18,8 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use vapor_core::missions::{
-    Do, Doing, Folder, How, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage,
-    Step, Turn, View, Worker, available_worker, group, weaker_notice, worker_start,
+    Do, Doing, Folder, How, Line, Manager, Notice, Outcome, Pane, Question, Room, Seen,
+    SeenSession, Stage, Step, Turn, View, Worker, available_worker, group, weaker_notice,
+    worker_start,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_core::ranking::per_token;
@@ -32,7 +33,7 @@ use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
 use vapor_store::VaporStore;
 use vapor_store::locks::{Mutex, MutexGuard};
-use vapor_store::missions::{Managed, MissionStep, NewEntry, NewQuestion};
+use vapor_store::missions::{Managed, MissionStep, NewEntry, NewNotice, NewQuestion};
 
 /// How many entries of the log a turn reads at least.
 const LOG: usize = 40;
@@ -921,6 +922,7 @@ impl Desk {
                 key: question.key,
                 question: question.question,
                 choices: question.choices,
+                expires: question.expires,
             })
             .collect();
         let facts = Facts {
@@ -1156,7 +1158,7 @@ fn turn_of(turns: &[Running], mission: &str) -> Option<u64> {
 }
 
 /// A step as the store takes it.
-pub(super) fn stored(mission: &MissionRecord, step: Step) -> MissionStep {
+pub(crate) fn stored(mission: &MissionRecord, step: Step) -> MissionStep {
     let line = |line: Line| NewEntry {
         author: line.author,
         kind: line.kind,
@@ -1179,7 +1181,10 @@ pub(super) fn stored(mission: &MissionRecord, step: Step) -> MissionStep {
         messages: step.messages,
         asks: step.asks.into_iter().map(new_question).collect(),
         withdraw: step.withdraw,
+        notices: step.notices.into_iter().map(new_notice).collect(),
+        clear_notices: step.clear_notices,
         limit: step.limit,
+        auto_stop: step.auto_stop,
     }
 }
 
@@ -1188,6 +1193,17 @@ fn new_question(question: Question) -> NewQuestion {
         key: question.key,
         question: question.question,
         choices: question.choices,
+        expires: question.expires,
+    }
+}
+
+fn new_notice(notice: Notice) -> NewNotice {
+    NewNotice {
+        key: notice.key,
+        title: notice.title,
+        body: notice.body,
+        failed: notice.failed,
+        choices: notice.choices,
     }
 }
 

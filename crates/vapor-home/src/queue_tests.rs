@@ -3653,3 +3653,69 @@ fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
     let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
     assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
 }
+
+#[test]
+fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
+    let reply = || Reply::One {
+        answers: answers(&[("0", "Archive"), ("1", "Keep paused")]),
+    };
+    let finished = Need {
+        kind: NeedKind::Review,
+        client: None,
+        session: None,
+        mission: Some("m-done".into()),
+        failed: false,
+        ..need(
+            "n-done",
+            "Verify DNS",
+            "Mission finished\nDNS propagation verified.",
+            reply(),
+        )
+    };
+    let failed = Need {
+        kind: NeedKind::Review,
+        client: None,
+        session: None,
+        mission: Some("m-fail".into()),
+        failed: true,
+        ..need(
+            "n-fail",
+            "Check release",
+            "Mission failed\nEnded as failed after no answer before the deadline.",
+            reply(),
+        )
+    };
+    let home = home([finished, failed]);
+    for width in [PHONE, WIDE] {
+        let mut queue = Queue::default();
+        let view = Cx {
+            room: (width == WIDE).then_some(24),
+            ..cx(width)
+        };
+        queue.enter(From::Above, &home, &view);
+        let rendered = drawn(queue.lines(&home, &view));
+        assert!(rendered.contains("✓ Verify DNS"), "{width}: {rendered}");
+        assert!(rendered.contains("Mission finished"), "{width}: {rendered}");
+        assert!(rendered.contains("[Archive]"), "{width}: {rendered}");
+        assert!(rendered.contains("Keep paused"), "{width}: {rendered}");
+        assert!(rendered.contains("Open"), "{width}: {rendered}");
+        // Focus the failed notice next (in wide view it also peeks below the first item).
+        if width == WIDE {
+            assert!(rendered.contains("✗ Check release"), "{width}: {rendered}");
+        }
+        press_in(&mut queue, &home, &[Code::Down], &view);
+        let second = drawn(queue.lines(&home, &view));
+        assert!(second.contains("✗ Check release"), "{width}: {second}");
+        assert!(second.contains("Mission failed"), "{width}: {second}");
+    }
+    let mut queue = entered(&home);
+    let sent = press_in(&mut queue, &home, &[Code::Enter], &cx(WIDE));
+    assert_eq!(
+        sent,
+        Did::And(Then::Ask(HomeRequest::Answer {
+            need: "n-done".into(),
+            seen: "1".into(),
+            given: Given::One("0".into()),
+        }))
+    );
+}

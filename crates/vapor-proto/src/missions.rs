@@ -58,6 +58,10 @@ pub struct MissionRecord {
     /// The most fuel that it may use in seven days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// When set, Vapor shuts the mission off once the brief is met, and asks before going past
+    /// any check or time bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<StopPolicy>,
     /// The newest log entry that the manager has read.
     #[serde(default)]
     pub read_to: u64,
@@ -341,6 +345,125 @@ impl Limit {
     const TOOK_AWAY: &str = "Took the limit away.";
 }
 
+/// Bounds for a mission that shuts itself off once its brief is met.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StopPolicy {
+    /// Pause and ask the person after this many manager checks without finishing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_checks: Option<u32>,
+    /// Pause and ask the person once this Unix time passes without finishing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<Secs>,
+}
+
+/// A change to an optional auto-stop bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bound<T> {
+    Set(T),
+    Off,
+}
+
+/// Whether a mission stops automatically when its brief is met, or a partial update to its bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoStop {
+    Off,
+    WhenDone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_checks: Option<Bound<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Bound<Secs>>,
+    },
+}
+
+impl AutoStop {
+    /// Builds a full replacement for `policy`, clearing any bound left `None`.
+    pub const fn when_done(policy: StopPolicy) -> Self {
+        Self::WhenDone {
+            max_checks: Some(match policy.max_checks {
+                Some(n) => Bound::Set(n),
+                None => Bound::Off,
+            }),
+            until: Some(match policy.until {
+                Some(at) => Bound::Set(at),
+                None => Bound::Off,
+            }),
+        }
+    }
+
+    /// Applies this update to `current`, preserving bounds that were left unspecified.
+    pub fn apply(self, current: Option<StopPolicy>) -> Option<StopPolicy> {
+        match self {
+            Self::Off => None,
+            Self::WhenDone { max_checks, until } => {
+                let mut next = current.unwrap_or_default();
+                if let Some(bound) = max_checks {
+                    next.max_checks = match bound {
+                        Bound::Set(n) => Some(n),
+                        Bound::Off => None,
+                    };
+                }
+                if let Some(bound) = until {
+                    next.until = match bound {
+                        Bound::Set(at) => Some(at),
+                        Bound::Off => None,
+                    };
+                }
+                Some(next)
+            }
+        }
+    }
+
+    /// Whether applying `self` to `old` turns auto-stop off or relaxes an active bound.
+    pub fn loosens(self, old: Option<StopPolicy>) -> bool {
+        let Some(old) = old else {
+            return false;
+        };
+        let Some(new) = self.apply(Some(old)) else {
+            return true;
+        };
+        let more_checks = old
+            .max_checks
+            .is_some_and(|old| new.max_checks.is_none_or(|new| new > old));
+        let later_deadline = old
+            .until
+            .is_some_and(|old| new.until.is_none_or(|new| new > old));
+        more_checks || later_deadline
+    }
+
+    /// What a mission's log says when somebody changes auto-stop to `policy`.
+    pub fn logged_policy(policy: Option<StopPolicy>) -> String {
+        match policy {
+            None => Self::TOOK_AWAY.into(),
+            Some(policy) => {
+                let mut parts = Vec::new();
+                if let Some(max) = policy.max_checks {
+                    let word = if max == 1 { "check" } else { "checks" };
+                    parts.push(format!("at most {max} {word}"));
+                }
+                if let Some(until) = policy.until {
+                    parts.push(format!("until {until}"));
+                }
+                if parts.is_empty() {
+                    format!("{}.", Self::SET)
+                } else {
+                    format!("{} ({}).", Self::SET, parts.join(", "))
+                }
+            }
+        }
+    }
+
+    /// Whether an entry of the log says so, maybe among other changes.
+    pub fn is_logged(text: &str) -> bool {
+        text.contains(Self::SET) || text.contains(Self::TOOK_AWAY)
+    }
+
+    const SET: &str = "Set auto-stop when done";
+    const TOOK_AWAY: &str = "Turned auto-stop off.";
+}
+
 /// What to change about a mission. Absent means unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -359,6 +482,8 @@ pub struct Edit {
     pub models: Option<Vec<Family>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<Limit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<AutoStop>,
 }
 
 // ---- The commands ----
@@ -389,6 +514,8 @@ pub enum Request {
         folder: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_stop: Option<StopPolicy>,
     },
     List {
         /// Archived missions too.

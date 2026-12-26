@@ -22,6 +22,8 @@ mod git;
 mod hands;
 mod keep;
 mod seen;
+#[cfg(test)]
+pub(crate) use desk::stored;
 pub(crate) use git::repository;
 pub(crate) use keep::{Memory, act, any_active, hold, turns, wish};
 

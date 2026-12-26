@@ -115,6 +115,7 @@ impl Bed {
             brief: "Check the examples.".into(),
             folder: "/work/app".into(),
             by: Author::Person,
+            auto_stop: None,
         };
         let (mission, _) = db.create_mission(&new, NOON).unwrap();
         Self {

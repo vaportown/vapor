@@ -620,7 +620,7 @@ fn step_in(
         }
         // A dismissal tells the manager to proceed without an answer, even
         // after the worker exits. It never starts a turn in the worker.
-        crate::missions::settled(conn, &row, w.now)?;
+        crate::missions::settled(conn, w.host, &row, w.now)?;
         let action = row
             .life
             .resolution

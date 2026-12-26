@@ -307,6 +307,7 @@ async fn only_confirmed_permission_choices_reach_the_mission_log() {
         brief: "Check both builds.".into(),
         folder: "/w".into(),
         by: Author::Person,
+        auto_stop: None,
     };
     let (mission, _) = db.create_mission(&new, 1).unwrap();
     let id = session(&state, "s1").await;
@@ -412,6 +413,7 @@ async fn an_item_goes_with_a_session_that_was_killed() {
         brief: "Ship the new version.".into(),
         folder: "/w".into(),
         by: Author::Person,
+        auto_stop: None,
     };
     let (mission, _) = db.create_mission(&mission, 1).unwrap();
     let mut killed = std::process::Command::new("true").spawn().unwrap();

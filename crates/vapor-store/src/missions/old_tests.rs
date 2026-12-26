@@ -462,6 +462,7 @@ fn a_question_waits_for_its_mission_to_move() {
         key: "a".into(),
         question: "Which one?".into(),
         choices: Vec::new(),
+        expires: None,
     };
     let mut content = new.content("db");
     content.refs.session = Some(asker.clone());
@@ -541,6 +542,7 @@ fn second_look_an_answer_that_a_pass_used_weeks_ago_is_no_news() {
         key: "a".into(),
         question: "Deploy version 3 to production?".into(),
         choices: Vec::new(),
+        expires: None,
     };
     let mut content = question.content("site");
     content.refs.session = Some(asker.clone());
@@ -593,6 +595,7 @@ fn a_mission_that_waits_for_an_item_goes_on_with_it() {
             key: "a".into(),
             question: "Which one?".into(),
             choices: Vec::new(),
+            expires: None,
         };
         let key = format!("session/s{n}/ask/a");
         db.open_notification(by_vapor(HOST, NOW), id, &key, new.content(&name))

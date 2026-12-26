@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
 use vapor_core::missions::grouped;
-use vapor_core::usage_outlook::when;
+use vapor_core::usage_outlook::{clock, when};
 use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown, check_start_key,
+    AutoStop, Bound, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown,
+    check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
@@ -26,7 +27,8 @@ Keep a piece of work going until it is done.
 A mission has a brief, a log, a chat, and workers. Vapor starts the workers and checks on the
 mission until its brief is met.
 
-  vapor mission create \"BRIEF\" [--folder PATH] [--key KEY] [--json]
+  vapor mission create \"BRIEF\" [--folder PATH] [--key KEY]
+                       [--until-done] [--max-checks N] [--until 6h] [--json]
   vapor mission list [--all] [--json]          --all adds archived missions
   vapor mission show [MISSION] [--log N] [--json]
 
@@ -37,6 +39,7 @@ mission until its brief is met.
 
   vapor mission edit [MISSION] [--title TEXT] [--brief-stdin] [--folder PATH]
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
+                     [--until-done [--max-checks N|off] [--until 6h|off] | --keep-going]
                      [--workers N] [--models opus,sol | --models all]
                      [--limit 500 | --limit off]
   vapor mission pause|resume|archive|reopen [MISSION]
@@ -46,6 +49,10 @@ workers cannot start another one. Work can continue after the session ends.
 The mission starts in the current folder unless you set --folder. Repeating the same brief
 and folder in the same session returns the same mission. Change --key to start another one.
 Use 1 to 128 ASCII letters, digits, dots, hyphens, or underscores for the key.
+
+Add --until-done to stop a mission automatically once its brief is met, with optional
+--max-checks N and --until 6h (or an RFC3339 timestamp). At a bound, Vapor pauses and asks
+whether to extend or end the mission as failed, defaulting to ending as failed if unanswered.
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
@@ -135,7 +142,11 @@ fn parse(
     let mut json = false;
     let request = match verb {
         "create" => {
-            let args = Args::read(rest, &["--json"], &["--folder", "--key"])?;
+            let args = Args::read(
+                rest,
+                &["--json", "--until-done"],
+                &["--folder", "--key", "--max-checks", "--until"],
+            )?;
             // Reject the former two-argument form so the ID cannot become part of the brief.
             if args.words.len() != 1 {
                 return Err(
@@ -151,6 +162,7 @@ fn parse(
                 check_start_key(key)?;
             }
             let folder = start_folder(args.get("--folder"))?;
+            let auto_stop = stop_policy(&args, now, false)?.and_then(|a| a.apply(None));
             let brief = text(&args.words, "the mission brief")?;
             check_brief(&brief)?;
             json = args.has("--json");
@@ -158,6 +170,7 @@ fn parse(
                 brief,
                 folder,
                 key: key.map(Into::into),
+                auto_stop,
             }
         }
         "list" => {
@@ -195,7 +208,7 @@ fn parse(
         "edit" => {
             let args = Args::read(
                 rest,
-                &["--brief-stdin"],
+                &["--brief-stdin", "--until-done", "--keep-going"],
                 &[
                     "--title",
                     "--folder",
@@ -204,6 +217,8 @@ fn parse(
                     "--workers",
                     "--models",
                     "--limit",
+                    "--max-checks",
+                    "--until",
                 ],
             )?;
             let brief = args.has("--brief-stdin").then(&read).transpose()?;
@@ -328,7 +343,66 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
         max_workers: number(args.get("--workers"), "--workers")?,
         models: models.transpose()?,
         limit: limit.transpose()?,
+        auto_stop: stop_policy(args, now, true)?,
     })
+}
+
+fn stop_policy(args: &Args<'_>, now: Secs, allow_edit: bool) -> Result<Option<AutoStop>, String> {
+    let keep_going = allow_edit && args.has("--keep-going");
+    let until_done = args.has("--until-done");
+    let max_checks = args.get("--max-checks");
+    let until = args.get("--until");
+    if keep_going {
+        if until_done || max_checks.is_some() || until.is_some() {
+            return Err(
+                "Use --keep-going alone, not with --until-done, --max-checks, or --until.".into(),
+            );
+        }
+        return Ok(Some(AutoStop::Off));
+    }
+    if !until_done && max_checks.is_none() && until.is_none() {
+        return Ok(None);
+    }
+    let max_checks = match max_checks {
+        None => None,
+        Some("off") if allow_edit => Some(Bound::Off),
+        Some(text) => {
+            let n = number(Some(text), "--max-checks")?.unwrap_or(0);
+            if n == 0 {
+                return Err("Write a whole number of at least 1 after --max-checks.".into());
+            }
+            Some(Bound::Set(n))
+        }
+    };
+    let until = match until {
+        None => None,
+        Some("off") if allow_edit => Some(Bound::Off),
+        Some(text) if text.trim().is_empty() || text.starts_with("--") => {
+            return Err("Write a value after --until.".into());
+        }
+        Some(text) => {
+            if let Some(secs) = interval(text) {
+                if secs == 0 {
+                    return Err(
+                        "Write a positive span after --until, such as 30m, 6h, or 2d.".into(),
+                    );
+                }
+                Some(Bound::Set(now.saturating_add(secs)))
+            } else if let Some(at) = parse_rfc3339_to_unix_secs(text) {
+                if at <= now {
+                    return Err("Write a future time after --until.".into());
+                }
+                Some(Bound::Set(at))
+            } else {
+                return Err(
+                    "Write --until as a span such as 30m, 6h, or 2d, or a timestamp such as \
+                     2026-12-24T09:00:00-04:00."
+                        .into(),
+                );
+            }
+        }
+    };
+    Ok(Some(AutoStop::WhenDone { max_checks, until }))
 }
 
 fn number(text: Option<&str>, option: &str) -> Result<Option<u32>, String> {
@@ -512,6 +586,17 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             "A worker starts every {}, next {next}",
             span(every)
         ));
+    }
+    if let Some(policy) = mission.auto_stop {
+        let mut parts = vec!["Stops automatically when done".to_owned()];
+        if let Some(max) = policy.max_checks {
+            let word = if max == 1 { "check" } else { "checks" };
+            parts.push(format!("at most {max} {word}"));
+        }
+        if let Some(until) = policy.until {
+            parts.push(format!("deadline {}", clock(until, now, offset)));
+        }
+        lines.push(parts.join(", "));
     }
     lines.extend(used(mission.limit, shown.fuel));
     if !mission.status_line.is_empty() {

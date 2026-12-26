@@ -104,14 +104,23 @@ impl Action {
         }
     }
 
-    const fn of(state: MissionState) -> &'static [Self] {
-        match state {
+    const fn of(mission: &Mission) -> &'static [Self] {
+        match mission.state {
             MissionState::Archived => &[Self::Open, Self::Set(MissionAct::Reopen)],
             MissionState::Paused => &[
                 Self::Open,
                 Self::Set(MissionAct::Resume),
                 Self::Set(MissionAct::Archive),
             ],
+            MissionState::Done | MissionState::NeedsYou
+                if mission.auto_stop.is_some() && mission.next_check.is_none() =>
+            {
+                &[
+                    Self::Open,
+                    Self::Set(MissionAct::Resume),
+                    Self::Set(MissionAct::Archive),
+                ]
+            }
             _ => &[
                 Self::Open,
                 Self::Set(MissionAct::Pause),
@@ -123,13 +132,13 @@ impl Action {
 
     /// Where the highlight is once the mission has this state. Pausing and resuming are one
     /// switch. It never moves from one action to another one that stands in the same place.
-    fn after(self, state: MissionState) -> Self {
+    fn after(self, mission: &Mission) -> Self {
         let turned = match self {
             Self::Set(MissionAct::Pause) => Self::Set(MissionAct::Resume),
             Self::Set(MissionAct::Resume) => Self::Set(MissionAct::Pause),
             other => other,
         };
-        let there = |action: &Self| Self::of(state).contains(action);
+        let there = |action: &Self| Self::of(mission).contains(action);
         [self, turned].into_iter().find(there).unwrap_or_default()
     }
 }
@@ -157,6 +166,9 @@ fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
 
 const fn active(mission: &Mission) -> bool {
     !matches!(mission.state, MissionState::Paused | MissionState::Archived)
+        && !(matches!(mission.state, MissionState::Done | MissionState::NeedsYou)
+            && mission.auto_stop.is_some()
+            && mission.next_check.is_none())
 }
 
 /// For a week after the last archive, the heading stays, so that the mission is within reach.
@@ -177,6 +189,7 @@ fn sign(mission: &Mission, home: &Home) -> Piece {
         MissionState::Working => (Tone::Working, "●"),
         MissionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
         MissionState::Done => (Tone::Done, "○"),
+        MissionState::Paused if mission.failed => (Tone::NeedsYou, "✗"),
         MissionState::Resting | MissionState::Paused | MissionState::Archived => (Tone::Dim, "○"),
     };
     Piece::new(tone, sign)
@@ -310,6 +323,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
             words.or(5, format!("until {at}")).or(8, at)
         }
         (MissionState::WaitingForUsage { .. }, _) => dim("waits for usage".into()).or(5, "waits"),
+        (MissionState::Paused, _) if mission.failed => Token::new(Tone::NeedsYou, "failed"),
         (MissionState::Paused, _) => dim("paused".into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
@@ -444,11 +458,28 @@ fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx) -> Line {
     }
 }
 
+/// Auto-stop policy in words, such as `stops when done, max 5 checks`.
+fn auto_stop(mission: &Mission, cx: &Cx) -> Option<String> {
+    let policy = mission.auto_stop?;
+    let mut parts = vec!["stops when done".to_owned()];
+    if let Some(max) = policy.max_checks {
+        let word = if max == 1 { "check" } else { "checks" };
+        parts.push(format!("max {max} {word}"));
+    }
+    if let Some(at) = policy.until {
+        parts.push(format!("until {}", clock(at, cx.now, cx.utc_offset)));
+    }
+    Some(parts.join(", "))
+}
+
 /// Where it works, how often, and on which models. Then what it used, and what fuel is.
 fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
     let folder = tiles::folder(&mission.folder);
     let often = often(mission, cx).into_iter().flatten();
-    let facts = [folder].into_iter().chain(often);
+    let facts = [folder]
+        .into_iter()
+        .chain(often)
+        .chain(auto_stop(mission, cx));
     let mut lines = tiles::in_rows(facts.chain([models(mission)]), width);
     let Some((week, all)) = used(mission) else {
         return lines;
@@ -783,7 +814,7 @@ impl Missions {
         let id = mission.id.as_str();
         let marked = cx.focused && self.at == Row::Mission(id.into());
         let mut rows: Vec<Vec<Piece>> = Vec::new();
-        for (nth, action) in Action::of(mission.state).iter().enumerate() {
+        for (nth, action) in Action::of(mission).iter().enumerate() {
             let on = marked && *action == self.action;
             let tone = if on { Tone::On } else { Tone::Text };
             let pill = Piece::tap(tone, action.word(), format!("action {nth} {id}"));
@@ -800,7 +831,7 @@ impl Missions {
 
     /// The action this many places to the right of the highlighted one.
     fn beside(&self, id: &str, places: isize, home: &Home) -> Action {
-        let actions = by_id(home, id).map_or(&[][..], |m| Action::of(m.state));
+        let actions = by_id(home, id).map_or(&[][..], Action::of);
         let at = actions.iter().position(|action| *action == self.action);
         let to = at.unwrap_or(0).saturating_add_signed(places);
         actions.get(to).copied().unwrap_or(self.action)
@@ -999,7 +1030,7 @@ impl Part for Missions {
             ("open", id) => return open_session(id),
             ("action", of) => {
                 let (nth, id) = of.split_once(' ').unwrap_or_default();
-                let actions = by_id(home, id).map_or(&[][..], |m| Action::of(m.state));
+                let actions = by_id(home, id).map_or(&[][..], Action::of);
                 let action = nth.parse().ok().and_then(|nth: usize| actions.get(nth));
                 return action.map_or(Did::Done, |action| carry_out(id, *action));
             }
@@ -1104,7 +1135,7 @@ impl Part for Missions {
         }
         // A mission that was paused elsewhere has other actions now.
         if let Some(mission) = self.chosen().and_then(|id| by_id(home, id)) {
-            self.action = self.action.after(mission.state);
+            self.action = self.action.after(mission);
         }
         self.find(home, cx);
     }

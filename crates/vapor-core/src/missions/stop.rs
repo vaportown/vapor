@@ -1,0 +1,458 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Auto-stopping missions: shut a mission off once its brief is met, pause and ask the person
+//! when a check or time bound is reached (defaulting to ending as failed if unanswered), and
+//! open a lifecycle notice in Needs You when a mission finishes or ends as failed.
+
+use super::*;
+use vapor_proto::missions::{AutoStop, StopPolicy};
+
+/// The key of the timed question Vapor asks when an auto-stopping mission reaches a bound.
+pub(super) const STOP_LIMIT: &str = "auto-stop-limit";
+/// The key of the lifecycle notice (`Need::Review` or `Need::Error`) opened when a mission stops.
+pub const LIFECYCLE: &str = "lifecycle";
+/// Choice on a lifecycle notice that archives the mission immediately.
+pub const ARCHIVE: &str = "Archive";
+/// Choice on a lifecycle notice that dismisses the notice and leaves the mission paused.
+pub const KEEP_PAUSED: &str = "Keep paused";
+/// Choice on a bound question that ends the mission as failed.
+pub const END_FAILED: &str = "End as failed";
+/// How long Vapor waits for an answer to a bound question before ending the mission as failed.
+pub const ASK_EXPIRY: Secs = 24 * HOUR;
+
+const PAUSED_CHECKS: &str = "Paused at check limit; waiting for your answer.";
+const PAUSED_DEADLINE: &str = "Paused at deadline; waiting for your answer.";
+const FAILED_EXPIRED: &str = "Ended as failed after no answer before the deadline.";
+const FAILED_LIMIT: &str = "Ended as failed after reaching the auto-stop limit.";
+
+fn is_stop_status(line: &str) -> bool {
+    matches!(
+        line,
+        PAUSED_CHECKS | PAUSED_DEADLINE | FAILED_EXPIRED | FAILED_LIMIT
+    )
+}
+
+/// How an auto-stopping mission ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    Finished,
+    Failed,
+}
+
+/// Which bound paused the mission and what extending it adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum LimitHit {
+    Checks { limit: u32, add: u32 },
+    Deadline { until: Secs, add_secs: u64 },
+}
+
+impl LimitHit {
+    pub fn extend_label(self) -> String {
+        match self {
+            Self::Checks { add, .. } => {
+                let word = if add == 1 { "check" } else { "checks" };
+                format!("Allow {add} more {word}")
+            }
+            Self::Deadline { add_secs, .. } => format!("Extend {}", span(add_secs)),
+        }
+    }
+
+    fn extend(self, policy: StopPolicy, now: Secs, checks: u32) -> StopPolicy {
+        let mut next = policy;
+        match self {
+            Self::Checks { limit, add } => {
+                next.max_checks = Some(limit.max(checks).saturating_add(add.max(1)));
+                if let Some(until) = next.until
+                    && until <= now
+                {
+                    next.until = Some(now.saturating_add(HOUR));
+                }
+            }
+            Self::Deadline { until, add_secs } => {
+                next.until = Some(now.max(until).saturating_add(add_secs.max(HOUR)));
+                if let Some(max) = next.max_checks
+                    && checks >= max
+                {
+                    next.max_checks = Some(checks.saturating_add(max.max(1)));
+                }
+            }
+        }
+        next
+    }
+}
+
+/// What the rules remember about an auto-stopping mission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Held {
+    /// Manager turns completed without `done: true` since creation, brief change, or edit.
+    pub checks: u32,
+    /// Open bound-reached question waiting on the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<LimitHit>,
+    /// Final outcome recorded when Vapor stopped this mission automatically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<StopOutcome>,
+    /// Newest log entry acted on by auto-stop rules.
+    pub heard: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundReply {
+    Extend,
+    EndFailed,
+    Expired,
+}
+
+fn reply(entry: &Entry, hit: LimitHit) -> Option<BoundReply> {
+    let key = entry.key.as_deref()?;
+    if entry.kind == EntryKind::Problem {
+        let obj: serde_json::Value = serde_json::from_str(key).ok()?;
+        return (obj.get("expired").and_then(|v| v.as_str()) == Some(STOP_LIMIT))
+            .then_some(BoundReply::Expired);
+    }
+    if entry.author != Author::Person || entry.kind != EntryKind::Answer {
+        return None;
+    }
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(key)
+        && obj.get("dismissed").and_then(|v| v.as_str()) == Some(STOP_LIMIT)
+    {
+        return Some(BoundReply::EndFailed);
+    }
+    let said: Vec<Option<String>> = serde_json::from_str(key).ok()?;
+    let extend = hit.extend_label();
+    match &said[..] {
+        [Some(k), Some(choice)] if k == STOP_LIMIT => match choice.as_str() {
+            c if c == extend => Some(BoundReply::Extend),
+            END_FAILED => Some(BoundReply::EndFailed),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Only the person's own brief rewrite or auto-stop edit may reset check counts and withdraw an
+/// open bound question. The mission chat cannot bypass bounds by editing the brief or tightening.
+fn resets_bounds(entry: &Entry) -> bool {
+    entry.author == Author::Person
+        && (entry.kind == EntryKind::Brief
+            || (entry.kind == EntryKind::Decision && AutoStop::is_logged(&entry.text)))
+}
+
+fn span(secs: u64) -> String {
+    if secs >= DAY && secs.is_multiple_of(DAY) {
+        let n = secs / DAY;
+        format!("{n} {}", if n == 1 { "day" } else { "days" })
+    } else if secs >= HOUR {
+        let n = secs.div_ceil(HOUR);
+        format!("{n} {}", if n == 1 { "hour" } else { "hours" })
+    } else {
+        let n = secs.div_ceil(MINUTE).max(1);
+        format!("{n} {}", if n == 1 { "minute" } else { "minutes" })
+    }
+}
+
+fn deadline_add(mission: &MissionRecord, until: Secs) -> u64 {
+    let span = until.saturating_sub(mission.created);
+    if span == 0 {
+        6 * HOUR
+    } else {
+        span.clamp(HOUR, 7 * DAY)
+    }
+}
+
+fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
+    match worker.stage {
+        Stage::Queued | Stage::Opening { .. } => true,
+        Stage::Open => {
+            worker.owes
+                || worker.tell.is_some()
+                || seen.is_some_and(|s| {
+                    matches!(
+                        s.doing,
+                        Doing::Opening | Doing::Working | Doing::Asking | Doing::WaitingForUsage
+                    )
+                })
+        }
+        Stage::Ended {
+            why: Why::Again, ..
+        } => true,
+        Stage::Ended { .. } => false,
+    }
+}
+
+impl Work<'_> {
+    fn clear_stop_status(&mut self) {
+        if is_stop_status(&self.step.status_line) {
+            self.step.status_line.clear();
+        }
+    }
+
+    /// Applies auto-stop rules: settles bound answers and expirations, stops automatically when
+    /// done, and pauses to ask the person when a check or time bound is reached.
+    pub(super) fn stop(&mut self) {
+        if self.step.status == Status::Archived {
+            if self.step.manager.stop.asked.take().is_some() {
+                self.step.withdraw.push(STOP_LIMIT.into());
+            }
+            if self.step.manager.stop.outcome.take().is_some() {
+                self.step.clear_notices.push(LIFECYCLE.into());
+            }
+            return;
+        }
+
+        let Some(policy) = self.view.mission.auto_stop else {
+            let held = &mut self.step.manager.stop;
+            let had_ask = held.asked.take().is_some();
+            let had_outcome = held.outcome.take().is_some();
+            if had_ask {
+                self.step.withdraw.push(STOP_LIMIT.into());
+            }
+            if had_outcome {
+                self.step.clear_notices.push(LIFECYCLE.into());
+            }
+            if had_ask || had_outcome {
+                self.clear_stop_status();
+            }
+            return;
+        };
+
+        // Brief edits or explicit auto-stop edits by the person reset check counters and clear
+        // prior bound prompts and stop outcomes.
+        let reset_seq = self
+            .view
+            .unread
+            .iter()
+            .filter(|e| e.seq > self.step.manager.stop.heard && resets_bounds(e))
+            .map(|e| e.seq)
+            .max();
+        if let Some(seq) = reset_seq {
+            let held = &mut self.step.manager.stop;
+            held.heard = seq;
+            held.checks = 0;
+            let had_ask = held.asked.take().is_some();
+            let had_outcome = held.outcome.take().is_some();
+            if had_ask {
+                self.step.withdraw.push(STOP_LIMIT.into());
+            }
+            if had_outcome {
+                self.step.clear_notices.push(LIFECYCLE.into());
+            }
+            if had_ask || had_outcome {
+                self.clear_stop_status();
+            }
+        }
+
+        // Handle an answer or expiry on an open bound question.
+        let mut policy = policy;
+        if let Some(hit) = self.step.manager.stop.asked {
+            let mut resolved = None;
+            for entry in self.view.unread {
+                if entry.seq <= self.step.manager.stop.heard {
+                    continue;
+                }
+                if let Some(ans) = reply(entry, hit) {
+                    resolved = Some((entry.seq, ans));
+                }
+            }
+            if let Some((seq, ans)) = resolved {
+                self.step.manager.stop.heard = seq;
+                self.step.manager.stop.asked = None;
+                match ans {
+                    BoundReply::Extend => {
+                        let extended =
+                            hit.extend(policy, self.view.now, self.step.manager.stop.checks);
+                        policy = extended;
+                        self.step.auto_stop = Some(AutoStop::when_done(extended));
+                        if self.step.manager.stop.outcome.take().is_some() {
+                            self.step.clear_notices.push(LIFECYCLE.into());
+                        }
+                        self.clear_stop_status();
+                        if self.step.status == Status::Paused {
+                            self.step.status = Status::Active;
+                            self.step.manager.look_at = Some(self.view.now);
+                        }
+                        self.line(
+                            Author::Person,
+                            EntryKind::Decision,
+                            "Extended the auto-stop bound and resumed.".into(),
+                            None,
+                        );
+                    }
+                    BoundReply::EndFailed | BoundReply::Expired => {
+                        let why = if ans == BoundReply::Expired {
+                            FAILED_EXPIRED
+                        } else {
+                            FAILED_LIMIT
+                        };
+                        self.step.status = Status::Paused;
+                        self.step.done = false;
+                        self.step.manager.stop.outcome = Some(StopOutcome::Failed);
+                        self.step.status_line = why.into();
+                        self.line(Author::Vapor, EntryKind::Problem, why.into(), None);
+                        self.step.notices.push(Notice {
+                            key: LIFECYCLE.into(),
+                            title: "Mission failed".into(),
+                            body: why.into(),
+                            failed: true,
+                            choices: vec![ARCHIVE.into(), KEEP_PAUSED.into()],
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        // If the person manually resumed a paused mission that had stopped or asked at a bound,
+        // clear the previous outcome and relax any reached bound so work can proceed.
+        if self.step.status == Status::Active {
+            if let Some(outcome) = self.step.manager.stop.outcome.take() {
+                self.step.clear_notices.push(LIFECYCLE.into());
+                self.clear_stop_status();
+                if outcome == StopOutcome::Finished && self.step.done {
+                    self.step.done = false;
+                }
+                if policy
+                    .max_checks
+                    .is_some_and(|limit| self.step.manager.stop.checks >= limit)
+                {
+                    self.step.manager.stop.checks = 0;
+                }
+                if let Some(until) = policy.until
+                    && until <= self.view.now
+                {
+                    let add_secs = deadline_add(self.view.mission, until);
+                    let mut extended = policy;
+                    extended.until = Some(self.view.now.saturating_add(add_secs));
+                    policy = extended;
+                    self.step.auto_stop = Some(AutoStop::when_done(extended));
+                }
+            }
+            if let Some(hit) = self.step.manager.stop.asked.take() {
+                self.step.withdraw.push(STOP_LIMIT.into());
+                self.clear_stop_status();
+                let extended = hit.extend(policy, self.view.now, self.step.manager.stop.checks);
+                policy = extended;
+                self.step.auto_stop = Some(AutoStop::when_done(extended));
+            }
+        }
+
+        if self.step.status != Status::Active || self.step.manager.turn.is_some() {
+            return;
+        }
+
+        // Auto-stop on completion: once the manager marks `done: true`, no workers are running or
+        // queued, and no unread worker result or problem awaits manager review, stop checking and
+        // notify the person with the final status line.
+        let workers_busy = self.step.manager.workers.iter().any(|w| {
+            let seen = w
+                .session
+                .as_deref()
+                .and_then(|id| self.view.seen.sessions.get(id));
+            worker_busy(w, seen)
+        });
+        let pending_news = self.step.lines.iter().any(|line| {
+            line.author != Author::Manager
+                && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
+        }) || self.view.unread.iter().any(|entry| {
+            entry.seq > self.step.read_to
+                && !self.step.manager.read_ahead.contains(&entry.seq)
+                && self.wakes(entry)
+        });
+        if self.step.done && !workers_busy && !pending_news {
+            self.step.status = Status::Paused;
+            self.step.manager.stop.outcome = Some(StopOutcome::Finished);
+            if self.step.manager.stop.asked.take().is_some() {
+                self.step.withdraw.push(STOP_LIMIT.into());
+            }
+            let summary = if self.step.status_line.trim().is_empty() {
+                "The brief is met. Mission stopped automatically.".to_owned()
+            } else {
+                self.step.status_line.clone()
+            };
+            self.line(
+                Author::Vapor,
+                EntryKind::Decision,
+                "Stopped automatically because the brief is met.".into(),
+                None,
+            );
+            self.step.notices.push(Notice {
+                key: LIFECYCLE.into(),
+                title: "Mission finished".into(),
+                body: summary,
+                failed: false,
+                choices: vec![ARCHIVE.into(), KEEP_PAUSED.into()],
+            });
+            return;
+        }
+
+        // Check hard bounds before any further check starts.
+        if !self.step.done && self.step.manager.stop.asked.is_none() {
+            let hit = if let Some(limit) = policy.max_checks
+                && self.step.manager.stop.checks >= limit
+            {
+                Some((
+                    LimitHit::Checks { limit, add: limit },
+                    format!(
+                        "Reached {limit} {} without finishing. Extend or end as failed? \
+                         Defaults to ending as failed if unanswered.",
+                        if limit == 1 { "check" } else { "checks" }
+                    ),
+                    PAUSED_CHECKS,
+                ))
+            } else if let Some(until) = policy.until
+                && self.view.now >= until
+            {
+                let add_secs = deadline_add(self.view.mission, until);
+                Some((
+                    LimitHit::Deadline { until, add_secs },
+                    "Reached the deadline without finishing. Extend or end as failed? \
+                     Defaults to ending as failed if unanswered."
+                        .into(),
+                    PAUSED_DEADLINE,
+                ))
+            } else {
+                None
+            };
+            if let Some((hit, question, status_line)) = hit {
+                self.step.status = Status::Paused;
+                self.step.status_line = status_line.into();
+                self.step.manager.stop.asked = Some(hit);
+                let choices = vec![hit.extend_label(), END_FAILED.into()];
+                self.line(
+                    Author::Vapor,
+                    EntryKind::Question,
+                    format!(
+                        "Asked the person ({STOP_LIMIT}): {question} [{}]",
+                        choices.join(" / ")
+                    ),
+                    None,
+                );
+                self.step.asks.push(Question {
+                    key: STOP_LIMIT.into(),
+                    question,
+                    choices,
+                    expires: Some(self.view.now.saturating_add(ASK_EXPIRY)),
+                });
+            }
+        }
+    }
+
+    /// Clamps the next wake to an active auto-stop deadline so Vapor pauses promptly on time.
+    pub(super) fn stop_deadline(&self) -> Option<Secs> {
+        let policy = self
+            .step
+            .auto_stop
+            .map_or(self.view.mission.auto_stop, |a| {
+                a.apply(self.view.mission.auto_stop)
+            });
+        policy.and_then(|p| p.until)
+    }
+}
+
+#[cfg(test)]
+#[path = "stop_tests.rs"]
+mod tests;

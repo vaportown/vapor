@@ -187,14 +187,51 @@ impl Facts<'_> {
             String::new()
         };
         let schedule = match (mission.every_secs, mission.run_at) {
-            (Some(every), Some(run_at)) => format!(
-                "- This mission runs on a schedule. Vapor starts a worker with the brief every \
-                 {}, next at {}, and logs its result. You look after what the schedule can't: \
-                 failures, answers, and messages. Leave `done` false.\n",
-                span(every),
-                at(run_at)
-            ),
+            (Some(every), Some(run_at)) => {
+                let leave = if mission.auto_stop.is_some() {
+                    ""
+                } else {
+                    " Leave `done` false."
+                };
+                format!(
+                    "- This mission runs on a schedule. Vapor starts a worker with the brief every \
+                     {}, next at {}, and logs its result. You look after what the schedule can't: \
+                     failures, answers, and messages.{leave}\n",
+                    span(every),
+                    at(run_at)
+                )
+            }
             _ => String::new(),
+        };
+        let auto_stop = match mission.auto_stop {
+            Some(policy) => {
+                let mut parts = vec![
+                    "This mission stops automatically once you mark `done` true. Set `done` \
+                     true only after you verify that the brief is met and no worker still needs \
+                     to run. Vapor then stops checking and notifies the person with your `status` \
+                     line."
+                        .to_owned(),
+                ];
+                if let Some(max) = policy.max_checks {
+                    let word = if max == 1 { "check" } else { "checks" };
+                    parts.push(format!(
+                        "It has used {} of {max} {word} without finishing.",
+                        self.manager.stop.checks
+                    ));
+                }
+                if let Some(until) = policy.until {
+                    parts.push(format!("Its deadline is {}.", at(until)));
+                }
+                if policy.max_checks.is_some() || policy.until.is_some() {
+                    parts.push(
+                        "At a bound, Vapor pauses and asks the person whether to extend or end \
+                         the mission as failed."
+                            .into(),
+                    );
+                }
+                format!("- {}\n", parts.join(" "))
+            }
+            None => String::new(),
         };
         let limit = match (self.manager.limit.full, mission.limit.zip(self.seen.week)) {
             (Some(full), _) => format!(
@@ -249,6 +286,11 @@ impl Facts<'_> {
         } else {
             ("1 day", at(now + 4 * 3600))
         };
+        let done_line = if mission.auto_stop.is_some() {
+            "Vapor then stops the mission automatically and sends your `status` line to the person."
+        } else {
+            "Vapor then looks again after 1, 2, 4, and 7 days."
+        };
         format!(
             r#"You manage a Vapor mission. It goes on until its brief is met, and you decide what happens next. Workers do the work: each one is a coding agent in a session of its own.
 
@@ -272,14 +314,14 @@ How to decide:
 - When the person closed a worker, ask before its work starts again.
 - Ask the person only what is theirs to decide: money, publishing, deleting, accounts, or a choice that the brief leaves open and that is hard to undo. Decide the rest yourself. Work that doesn't depend on the answer goes on.
 - Write to another mission only when it has to know or do something. That wakes its manager.
-{limit}{schedule}
+{limit}{schedule}{auto_stop}
 Your answer is one JSON object and nothing else:
 
 {{"status": "The parser is merged. One worker fixes two screen tests.", "next_check": "{example}", "done": false, "actions": []}}
 
 - `status` is one line for the person: what is done, and what happens now.
 - `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You are woken anyway when a worker finishes, fails, or is silent for 20 minutes, when a check or merge fails, and when the person or another mission writes. So choose a late time while workers work.
-- `done` is true when the brief is met and you checked it. Vapor then looks again after 1, 2, 4, and 7 days.
+- `done` is true when the brief is met and you checked it. {done_line}
 - `actions` happen in this order. Leave the list empty when nothing has to change.
 
 {{"do": "start", "client": "{client}", "model": "{model}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null.
@@ -306,6 +348,7 @@ Your answer is one JSON object and nothing else:
                 key,
                 question,
                 choices,
+                expires: _,
             } = question;
             let _ = write!(
                 text,

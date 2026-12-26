@@ -22,6 +22,7 @@ fn start(db: &VaporStore, key: &str) -> MissionRecord {
         brief: "Ship the new version.".into(),
         folder: "/src/vapor".into(),
         by: Author::Person,
+        auto_stop: None,
     };
     db.create_mission(&new, NOW).unwrap().0
 }
@@ -52,7 +53,10 @@ fn step(of: &MissionRecord) -> MissionStep {
         messages: Vec::new(),
         asks: Vec::new(),
         withdraw: Vec::new(),
+        notices: Vec::new(),
+        clear_notices: Vec::new(),
         limit: None,
+        auto_stop: None,
     }
 }
 
@@ -61,6 +65,7 @@ fn question(key: &str) -> NewQuestion {
         key: key.into(),
         question: "Which database?".into(),
         choices: vec!["Postgres".into(), "SQLite".into()],
+        expires: None,
     }
 }
 
@@ -1256,4 +1261,220 @@ fn a_question_outlives_the_session_that_asked_it() {
     assert_eq!(open[0].content.refs.mission, Some(id.clone()));
     db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
     assert!(open_questions(&db).is_empty());
+}
+
+#[test]
+fn auto_stop_policy_persists_validates_and_enforces_author_rules() {
+    let db = store();
+    // Invalid policies are rejected at creation.
+    let bad_checks = NewMission {
+        key: "bad-checks".into(),
+        title: "Bad".into(),
+        brief: "Check once.".into(),
+        folder: "/src/vapor".into(),
+        by: Author::Person,
+        auto_stop: Some(StopPolicy {
+            max_checks: Some(0),
+            until: None,
+        }),
+    };
+    assert!(db.create_mission(&bad_checks, NOW).is_err());
+
+    let bad_until = NewMission {
+        key: "bad-until".into(),
+        auto_stop: Some(StopPolicy {
+            max_checks: None,
+            until: Some(NOW),
+        }),
+        ..bad_checks.clone()
+    };
+    assert!(db.create_mission(&bad_until, NOW).is_err());
+
+    // Valid auto-stop mission clamps its first check to the deadline if sooner.
+    let new = NewMission {
+        key: "ok".into(),
+        auto_stop: Some(StopPolicy {
+            max_checks: Some(3),
+            until: Some(NOW + 60),
+        }),
+        ..bad_checks
+    };
+    let (mission, created) = db.create_mission(&new, NOW).unwrap();
+    assert!(created);
+    assert_eq!(mission.auto_stop, new.auto_stop);
+    assert_eq!(mission.check_at, Some(NOW + 60));
+
+    // Chat cannot turn auto-stop off or loosen its bounds, but can tighten one bound
+    // while preserving untouched bounds.
+    let loosen = Edit {
+        auto_stop: Some(AutoStop::Off),
+        ..Edit::default()
+    };
+    assert!(
+        db.edit_mission(&mission.id, &loosen, Author::Chat, Some("c1"), NOW + 1)
+            .is_err()
+    );
+    let tighten_checks_only = Edit {
+        auto_stop: Some(AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(2)),
+            until: None,
+        }),
+        ..Edit::default()
+    };
+    let updated = db
+        .edit_mission(
+            &mission.id,
+            &tighten_checks_only,
+            Author::Chat,
+            Some("c1"),
+            NOW + 1,
+        )
+        .unwrap();
+    assert_eq!(
+        updated.auto_stop,
+        Some(StopPolicy {
+            max_checks: Some(2),
+            until: Some(NOW + 60),
+        })
+    );
+    assert_eq!(updated.check_at, Some(NOW + 60));
+
+    // Chat cannot remove an active bound (`Bound::Off`), but the person can.
+    let drop_until = Edit {
+        auto_stop: Some(AutoStop::WhenDone {
+            max_checks: None,
+            until: Some(Bound::Off),
+        }),
+        ..Edit::default()
+    };
+    assert!(
+        db.edit_mission(&mission.id, &drop_until, Author::Chat, Some("c1"), NOW + 2)
+            .is_err()
+    );
+    let kept_checks = db
+        .edit_mission(&mission.id, &drop_until, Author::Person, None, NOW + 2)
+        .unwrap();
+    assert_eq!(
+        kept_checks.auto_stop,
+        Some(StopPolicy {
+            max_checks: Some(2),
+            until: None,
+        })
+    );
+
+    // The person can turn auto-stop off.
+    let cleared = db
+        .edit_mission(&mission.id, &loosen, Author::Person, None, NOW + 3)
+        .unwrap();
+    assert_eq!(cleared.auto_stop, None);
+}
+
+#[test]
+fn timed_auto_stop_question_expiry_and_dismiss_reach_unread_with_structured_keys() {
+    let db = store();
+    let mission = start(&db, "timed");
+    let mut s = step(&mission);
+    s.asks.push(NewQuestion {
+        key: "auto-stop-limit".into(),
+        question: "Reached 2 checks. Extend or end as failed?".into(),
+        choices: vec!["Allow 2 more checks".into(), "End as failed".into()],
+        expires: Some(NOW + 600),
+    });
+    assert!(db.step_mission(HOST, &s, NOW).unwrap());
+
+    let questions = db.mission_questions(&mission.id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].expires, Some(NOW + 600));
+
+    // Free-text reply and dismiss are refused on fixed-choice auto-stop-limit prompts.
+    let row = open_questions(&db).pop().unwrap();
+    assert!(row.has_question_deadline());
+    let bad_reply = Step::Answer {
+        given: Given {
+            action: "reply".into(),
+            value: None,
+            text: Some("maybe later".into()),
+        },
+        seen: None,
+    };
+    assert!(
+        db.notification_step(by_vapor(HOST, NOW + 10), &row.id, &bad_reply)
+            .unwrap()
+            .is_err()
+    );
+
+    // Expire the question via Step::Due.
+    db.notification_step(by_vapor(HOST, NOW + 600), &row.id, &Step::Due)
+        .unwrap()
+        .unwrap();
+    let seen = db.managed_mission(&mission.id).unwrap().unwrap();
+    let expired = seen.unread.last().unwrap();
+    assert_eq!(expired.kind, EntryKind::Problem);
+    assert_eq!(
+        expired.key.as_deref(),
+        Some(r#"{"expired":"auto-stop-limit"}"#)
+    );
+
+    // Dismissing an open manager question surfaces a structured key in unread.
+    let mut s2 = step(&seen.mission);
+    s2.asks.push(NewQuestion {
+        key: "custom-check".into(),
+        question: "Continue checking?".into(),
+        choices: vec!["Yes".into(), "No".into()],
+        expires: Some(NOW + 1200),
+    });
+    assert!(db.step_mission(HOST, &s2, NOW + 601).unwrap());
+    let row2 = open_questions(&db).pop().unwrap();
+    answer(&db, &row2, "dismiss", None);
+    let seen2 = db.managed_mission(&mission.id).unwrap().unwrap();
+    let dismissed = seen2.unread.last().unwrap();
+    assert_eq!(dismissed.kind, EntryKind::Answer);
+    assert_eq!(
+        dismissed.key.as_deref(),
+        Some(r#"{"dismissed":"custom-check"}"#)
+    );
+}
+
+#[test]
+fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_paused() {
+    let db = store();
+    let m1 = start(&db, "finish-archive");
+    let mut s1 = step(&m1);
+    s1.status = Status::Paused;
+    s1.done = true;
+    s1.check_at = None;
+    s1.notices.push(NewNotice {
+        key: "lifecycle".into(),
+        title: "Mission finished".into(),
+        body: "All checks green.".into(),
+        failed: false,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    });
+    assert!(db.step_mission(HOST, &s1, NOW).unwrap());
+    let notice = open_questions(&db).pop().unwrap();
+    assert_eq!(notice.content.need, Need::Review);
+    answer(&db, &notice, "choose", Some("Archive"));
+    let after = db.mission_record(&m1.id).unwrap().unwrap();
+    assert_eq!(after.status, Status::Archived);
+    assert_eq!(after.check_at, None);
+
+    // Choosing Keep paused resolves the notice without archiving.
+    let m2 = start(&db, "finish-keep");
+    let mut s2 = step(&m2);
+    s2.status = Status::Paused;
+    s2.check_at = None;
+    s2.notices.push(NewNotice {
+        key: "lifecycle".into(),
+        title: "Mission failed".into(),
+        body: "Ended as failed after reaching the auto-stop limit.".into(),
+        failed: true,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    });
+    assert!(db.step_mission(HOST, &s2, NOW).unwrap());
+    let notice2 = open_questions(&db).pop().unwrap();
+    assert_eq!(notice2.content.need, Need::Error);
+    answer(&db, &notice2, "choose", Some("Keep paused"));
+    assert!(open_questions(&db).is_empty());
+    let after2 = db.mission_record(&m2.id).unwrap().unwrap();
+    assert_eq!(after2.status, Status::Paused);
 }

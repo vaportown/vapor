@@ -845,6 +845,8 @@ fn missions() -> Vec<Mission> {
                 limit: None,
                 models: Vec::new(),
                 every: None,
+                auto_stop: None,
+                failed: false,
             }
         })
         .collect();
