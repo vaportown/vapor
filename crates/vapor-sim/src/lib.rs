@@ -12,9 +12,14 @@ pub mod faults;
 pub mod landing;
 #[cfg(test)]
 mod missions;
+pub mod recovery;
 pub mod world;
 
 pub use clock::SimClock;
 pub use faults::{FaultConfig, FaultInjector};
 pub use landing::{LandingFaults, LandingReport, run_landing_seed};
+pub use recovery::{
+    InvariantKind, InvariantViolation, RecoveryBug, RecoveryFaults, RecoveryReport,
+    run_recovery_seed, try_run_recovery_seed,
+};
 pub use world::{SimReport, SimWorld, run_seed, write_trace_jsonl};

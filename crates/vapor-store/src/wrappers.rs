@@ -6,6 +6,12 @@
 
 use crate::VaporStore;
 
+/// One stored wrapper record: `(session, pid, birth)`.
+pub type StoredWrapper = (String, u32, String);
+
+/// Result of pruning `_vapor_wrappers`: `(running, ended_session_pids)`.
+pub type PrunedWrappers = (Vec<StoredWrapper>, Vec<(String, u32)>);
+
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS _vapor_wrappers(
     session TEXT PRIMARY KEY, pid INTEGER NOT NULL, birth TEXT NOT NULL) WITHOUT ROWID";
 
@@ -22,21 +28,41 @@ impl VaporStore {
         })
     }
 
-    /// The wrappers for which `runs` holds, each as its session, process, and beginning. The
-    /// others are forgotten.
-    pub fn running_wrappers(
+    /// Reads the stored wrapper records without pruning dead entries.
+    pub fn stored_wrappers(&self) -> Result<Vec<StoredWrapper>, String> {
+        let inner = self.inner.lock().map_err(|_| "wrappers unavailable")?;
+        inner.conn.with_tx(|db| {
+            db.exec_batch(TABLE)?;
+            let mut stored = Vec::new();
+            for row in db.query_cached("SELECT session,pid,birth FROM _vapor_wrappers", &[])? {
+                if let Ok(pid) = u32::try_from(row.get_i64(1)) {
+                    stored.push((row.get_string(0), pid, row.get_string(2)));
+                }
+            }
+            Ok(stored)
+        })
+    }
+
+    /// The wrappers for which `runs` holds, together with the `(session, pid)`
+    /// pairs that were stored and pruned because their recorded process ended or
+    /// its PID was recycled.
+    pub fn prune_wrappers(
         &self,
         runs: impl Fn(u32, &str) -> bool,
-    ) -> Result<Vec<(String, u32, String)>, String> {
+    ) -> Result<PrunedWrappers, String> {
         let inner = self.inner.lock().map_err(|_| "wrappers unavailable")?;
         inner.conn.with_tx(|db| {
             db.exec_batch(TABLE)?;
             let mut running = Vec::new();
+            let mut ended = Vec::new();
             for row in db.query_cached("SELECT session,pid,birth FROM _vapor_wrappers", &[])? {
                 let (session, birth) = (row.get_string(0), row.get_string(2));
                 match u32::try_from(row.get_i64(1)) {
                     Ok(pid) if runs(pid, &birth) => running.push((session, pid, birth)),
-                    _ => {
+                    raw => {
+                        if let Ok(pid) = raw {
+                            ended.push((session.clone(), pid));
+                        }
                         db.execute_cached(
                             "DELETE FROM _vapor_wrappers WHERE session=?1",
                             &[session.into()],
@@ -44,8 +70,17 @@ impl VaporStore {
                     }
                 }
             }
-            Ok(running)
+            Ok((running, ended))
         })
+    }
+
+    /// The wrappers for which `runs` holds, each as its session, process, and beginning. The
+    /// others are forgotten.
+    pub fn running_wrappers(
+        &self,
+        runs: impl Fn(u32, &str) -> bool,
+    ) -> Result<Vec<StoredWrapper>, String> {
+        self.prune_wrappers(runs).map(|(running, _)| running)
     }
 }
 
@@ -66,8 +101,11 @@ mod tests {
         }
         let a = ("a".to_owned(), 9, "3".to_owned());
         let b = ("b".to_owned(), 8, "2".to_owned());
+        assert_eq!(db.stored_wrappers().unwrap(), [a.clone(), b.clone()]);
         assert_eq!(running("1"), [a.clone(), b]);
-        assert_eq!(running("2"), std::slice::from_ref(&a));
+        let (kept, pruned) = db.prune_wrappers(|_, birth| birth != "2").unwrap();
+        assert_eq!(kept, std::slice::from_ref(&a));
+        assert_eq!(pruned, [("b".to_owned(), 8)]);
         assert_eq!(running(""), [a]);
     }
 }

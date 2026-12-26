@@ -98,13 +98,25 @@ impl DaemonState {
     /// Reads back which wrappers still run, once when the daemon starts. A database from
     /// before 0.8 has only the sessions' records to tell.
     pub fn recall_wrappers(&self) -> io::Result<()> {
-        let kept = self.vapor_store()?.running_wrappers(runs);
-        let kept = kept.map_err(io::Error::other)?.into_iter();
-        self.wrappers()
-            .running()
-            .extend(kept.map(|(session, pid, birth)| (session, (pid, birth))));
+        let (kept, ended) = self
+            .vapor_store()?
+            .prune_wrappers(runs)
+            .map_err(io::Error::other)?;
+        let ended: std::collections::HashSet<(String, u32)> = ended.into_iter().collect();
+        self.wrappers().running().extend(
+            kept.into_iter()
+                .map(|(session, pid, birth)| (session, (pid, birth))),
+        );
         for task in self.watched_tasks()? {
             if let Some(session) = &task.session_id {
+                // Skip sessions whose stored wrapper was already proved dead or
+                // PID-recycled; the watched-task fallback is only for pre-0.8 stores.
+                if task
+                    .pid
+                    .is_some_and(|pid| ended.contains(&(session.0.clone(), pid)))
+                {
+                    continue;
+                }
                 // Refused when the session is known already.
                 let _ = self.note_wrapper(session, task.pid);
             }

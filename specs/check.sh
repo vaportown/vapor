@@ -53,6 +53,7 @@ passes UpdateLifecycle UpdateLifecycle
 passes InboxDelivery InboxDelivery
 passes HomeFeedSync HomeFeedSync
 passes HomeFeedSync HomeFeedSyncMultiRow
+passes SessionRecovery SessionRecovery
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -103,3 +104,13 @@ fails HomeFeedSync HomeFeedSyncMutantSilentMismatch FormatMismatchSafe \
   '<ToggleFormat.*<OpenFeed'
 fails HomeFeedSync HomeFeedSyncMutantLostCoalesce WakeAccountedFor \
   '<DaemonEmitAll.*<DaemonMutate'
+fails SessionRecovery SessionRecoveryMutantDuplicate SingleLiveOwner \
+  '<WrapperClaimAndStart\(.*<WrapperClaimAndStart\('
+fails SessionRecovery SessionRecoveryMutantResurrectClosed NoResurrectClosedOrRefused \
+  '<(ManualClose|RexRefuseOpen|SettleTimeout).*<ClaimRexRestore\('
+fails SessionRecovery SessionRecoveryMutantUnboundedRetry BoundedRecoveries \
+  '<(RecoverLostSession|ClaimRexRestore).*<(RecoverLostSession|ClaimRexRestore).*<(RecoverLostSession|ClaimRexRestore)'
+fails SessionRecovery SessionRecoveryMutantPidHijack WrapperOwnershipSound \
+  '<(WrapperCrash|RexCrash).*<OsRecyclePid\(.*<DaemonStart'
+fails SessionRecovery SessionRecoveryMutantStuckStart EventualConvergence \
+  '<DaemonCrash.*<DaemonStart|<SettleTimeout.*<WrapperCrash\('

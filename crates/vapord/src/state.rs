@@ -4594,10 +4594,28 @@ impl DaemonState {
     /// sessions still running. Run once when the daemon starts, before it serves.
     pub async fn reap_reused_pids(&self) -> io::Result<usize> {
         let now = Self::now_secs();
+        let recorded: std::collections::HashMap<String, (u32, String)> = self
+            .vapor_store()
+            .and_then(|db| db.stored_wrappers().map_err(io::Error::other))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(session, pid, birth)| (session, (pid, birth)))
+            .collect();
         // After a restart Rex may not have the panes back yet: never call them closed.
         self.settle_tasks_where(false, |task, pid| {
-            vapor_os::process::age_secs(pid)
-                .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
+            let birth_reused = task
+                .session_id
+                .as_ref()
+                .and_then(|session| recorded.get(&session.0))
+                .is_some_and(|(recorded_pid, birth)| {
+                    *recorded_pid == pid
+                        && !birth.is_empty()
+                        && vapor_os::peer::process_birth(pid)
+                            .is_some_and(|current| current != *birth)
+                });
+            birth_reused
+                || vapor_os::process::age_secs(pid)
+                    .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
         })
         .await
     }

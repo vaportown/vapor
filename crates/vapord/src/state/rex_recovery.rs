@@ -121,6 +121,13 @@ impl DaemonState {
             }
             let now = Self::now_secs();
             if let Some(task) = &mut prior {
+                if matches!(
+                    actions::ended(task),
+                    Some(Ended::Closed | Ended::GroupClosed)
+                ) && files.signal_that_ended(&item).is_none()
+                {
+                    return Err(conflict());
+                }
                 if exhausted(task) || !record_recovery(task, now) {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, STOPPED));
                 }
@@ -251,7 +258,7 @@ impl DaemonState {
     /// Record the attempt in the same write as the opening key. A person can always
     /// reopen from Closed or from an item after automatic recovery has stopped.
     pub(crate) fn count_recovery(task: &mut TaskRecord, key: &str) -> Result<(), crate::home::No> {
-        if automatic(task, key) && !record_recovery(task, Self::now_secs()) {
+        if automatic(task, key) && (exhausted(task) || !record_recovery(task, Self::now_secs())) {
             return Err(crate::home::No::new(
                 vapor_proto::home::Refusal::Failed,
                 STOPPED,
@@ -308,6 +315,7 @@ fn reopen(
     task.attention = None;
     task.state = TaskState::Launching;
     task.headline = crate::tasks::REOPENING.into();
+    task.facets.remove(actions::ENDED);
     // Manual resume looks for an owner under this same lock. A fast claim
     // may precede the first native ID report or the sweep that records it.
     crate::tasks::note_conversation(task, task.provider, account, Some(conversation));
@@ -1376,5 +1384,63 @@ mod tests {
         assert!(opens(&rex.lock().unwrap()).is_empty());
         let task = state.get_task("original").unwrap();
         assert_eq!(state.saved_run(&task).await, Some(run));
+    }
+
+    // [sessions.reopen] A pane the person closed is not restored by a racing Rex restart,
+    // while a signal-killed session clears any stale ended facet when it reopens.
+    #[tokio::test]
+    async fn claim_rex_restore_refuses_manual_close_and_clears_ended_after_signal() {
+        let pid = std::process::id();
+        for closed in [Ended::Closed, Ended::GroupClosed] {
+            let fake = FakeRex::new();
+            let mut pane = seen(&server("local", "second"), Some(false));
+            pane["pane"]["foreground"] = pid.into();
+            let state = fake.daemon().with_rex_client(Arc::new(Says(pane)));
+            let run = lose(&state);
+            let mut task = state.get_task("original").unwrap();
+            task.facets.insert(ENDED.into(), json!(closed));
+            state.hold_tasks().upsert(task);
+            let claim = Claim {
+                reference: reference(&run.session),
+                session: SessionId("after-close".into()),
+                block: run.block.clone(),
+                pid,
+                digest: run.digest(),
+            };
+            assert!(
+                state.claim_rex_restore(claim).await.is_err(),
+                "manual {closed:?} must not resurrect via claim_rex_restore"
+            );
+        }
+
+        // With a signal mark beside the checkpoint, the person did not close it;
+        // reopening must clear the stale ended facet so the restored task is live.
+        let fake = FakeRex::new();
+        let mut pane = seen(&server("local", "second"), Some(false));
+        pane["pane"]["foreground"] = pid.into();
+        let state = fake.daemon().with_rex_client(Arc::new(Says(pane)));
+        let run = lose(&state);
+        let files = Recovery::new(&state.effective_home_dir());
+        files
+            .ended_by_signal(&run.session, run.wrapper, 15)
+            .unwrap();
+        let mut task = state.get_task("original").unwrap();
+        task.facets.insert(ENDED.into(), json!(Ended::Closed));
+        state.hold_tasks().upsert(task);
+        let claim = Claim {
+            reference: reference(&run.session),
+            session: SessionId("after-signal".into()),
+            block: run.block.clone(),
+            pid,
+            digest: run.digest(),
+        };
+        assert!(state.claim_rex_restore(claim).await.is_ok());
+        let restored = state.get_task("original").unwrap();
+        assert_eq!(restored.state, TaskState::Launching);
+        assert_eq!(ended(&restored), None);
+        assert_eq!(
+            crate::home::sessions::state_of(&restored),
+            vapor_proto::home::SessionState::Working
+        );
     }
 }

@@ -53,6 +53,12 @@ Six faulty configurations verify that TLC catches each regression: ignoring runn
 
 No message is typed or submitted while a dialog, approval prompt, or user draft is active. Any queued message superseded by a newer message is settled untyped at claim time, and an unsettled claim survives a wrapper crash in the store until claim expiry returns it to the queue. Once an idle wrapper without rotation, dialogs, approval prompts, or user drafts stays up and fair actions run, every queued message settles. The faulty configurations bypass active UI guards before typing, skip claim-time supersession, drop claimed messages on crash, or disable claim expiry recovery.
 
+## Recovering panes and starting sessions once
+
+[SessionRecovery](SessionRecovery.tla) models three asynchronous actors (the daemon, the Rex server, and wrapper processes) through idempotent `NewSession.key` starts, `STARTING` and `CLOSING` timers, wrapper PID and birth ownership, `LOST_FACET` and legacy `retained_terminal` checkpoints, manual pane closure, automatic recovery retry limits, and daemon restarts.
+
+The model checks that at most one live wrapper owns a session key and conversation (`SingleLiveOwner`), that PID recycling never binds an unrelated process as a wrapper (`WrapperOwnershipSound`), that manually closed or refused sessions never automatically resurrect (`NoResurrectClosedOrRefused`), and that automatic recoveries stay within `RecoveryLimit` (`BoundedRecoveries`). Once both the daemon and Rex stay up, enabled recovery and settlement steps must converge every session (`EventualConvergence`). The five faulty configurations skip receipt fencing, resurrect a closed or refused session, remove the recovery cap, re-adopt a recycled PID across daemon restart, or drop start settlement so a launching session hangs.
+
 The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.
 
 ## Keeping feed clients in sync
