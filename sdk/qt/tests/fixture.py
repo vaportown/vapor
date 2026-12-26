@@ -27,6 +27,9 @@ def send(value):
 args = sys.argv[1:]
 if args == ["agent", "setup"]:
     event("setup")
+    if mode == "delayed":
+        sys.stdin.buffer.read()
+        event("finished")
     sys.exit(0)
 
 assert len(args) == 3 and args[0] == "agent" and args[2] == "--stdio"

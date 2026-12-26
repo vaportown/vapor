@@ -10,6 +10,7 @@ use crate::client::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::{
     Arc,
@@ -17,7 +18,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::time::timeout;
-use vapor_core::ranking::is_account_eligible;
+use vapor_core::ranking::{for_new_work, is_account_eligible, only_by_name};
 use vapor_proto::{
     AccountRecord, AcquireLeaseRequest, HostId, ModelTier, PoolSnapshot, ProviderKind, SessionId,
 };
@@ -131,14 +132,29 @@ impl Host {
             &hostname,
         )
         .map(|row| &row.id);
+        // A request names a client, never a login. Decide where new work can
+        // go before excluding full and held logins. Otherwise those exclusions
+        // can look like an explicit choice of a separate or metered login.
+        let local: Vec<_> = pool
+            .accounts
+            .iter()
+            .filter(|a| a.provider == self.provider)
+            .filter(|a| {
+                if a.provider == ProviderKind::Antigravity {
+                    Some(&a.id) == owner
+                } else {
+                    local_enrollment(a, installation, &hostname)
+                }
+            })
+            .cloned()
+            .collect();
+        let allowed: HashSet<_> = for_new_work(&local)
+            .into_iter()
+            .filter(|a| !only_by_name(a, &local))
+            .map(|a| a.id.clone())
+            .collect();
         move |account| {
-            let local = if account.provider == ProviderKind::Antigravity {
-                Some(&account.id) == owner
-            } else {
-                local_enrollment(account, installation, &hostname)
-            };
-            account.provider == self.provider
-                && local
+            allowed.contains(&account.id)
                 && is_account_eligible(
                     account,
                     account.pinned_host.as_ref().unwrap_or(&self.installation),
@@ -365,6 +381,69 @@ mod tests {
         assert!(!request.allow_cross_provider && !request.allow_model_fallback);
         assert_eq!(request.exclude_accounts, vec![account.id]);
         assert_eq!(request.host_id, host.installation);
+    }
+
+    // [limit.switch] [usage.order]
+    #[test]
+    fn app_availability_never_turns_a_limit_or_hold_into_a_login_choice() {
+        use vapor_proto::{BasisPoints, QuotaWindow, Sharing, UsageSnapshot};
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(temp.path().join("pool.json")).unwrap();
+        let mut host = Host {
+            snapshot: store.snapshot().unwrap(),
+            client: VaporClient::standalone(store),
+            installation: HostId("test".into()),
+            provider: ProviderKind::Codex,
+        };
+        let mut shared = account(host.provider, "codex:included");
+        shared.usage = Some(UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(500),
+                resets_at_secs: Some(host.snapshot.generated_at_secs + 600),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        let mut separate = shared.clone();
+        separate.id = AccountId("codex:separate".into());
+        separate.set_sharing(Sharing::Separate);
+        let mut paid = account(host.provider, "codex:paid");
+        paid.usage = Some(UsageSnapshot::default());
+        for other in [separate, paid] {
+            host.snapshot.accounts = vec![shared.clone(), other.clone()];
+            assert_eq!(
+                host.lease_request().unwrap().exclude_accounts.as_slice(),
+                std::slice::from_ref(&other.id)
+            );
+            // A full or held subscription is still part of the local pool.
+            for state in [
+                AccountReadiness::Held {
+                    reason: "pause".into(),
+                },
+                AccountReadiness::Limited {
+                    reason: "limit".into(),
+                    resets_at_secs: None,
+                },
+            ] {
+                host.snapshot.accounts[0].readiness = state;
+                assert!(
+                    !host
+                        .snapshot
+                        .accounts
+                        .iter()
+                        .any(host.eligible(&host.snapshot))
+                );
+                assert!(matches!(host.lease_request(), Err(NO_PROVIDER)));
+            }
+            // A remote login does not count. Recheck after the lease if the
+            // pool gained a local subscription since the greeting.
+            host.snapshot.accounts[0].host_id = Some(HostId("elsewhere".into()));
+            assert!(host.eligible(&host.snapshot)(&other));
+            let mut current = host.snapshot.clone();
+            current.accounts[0] = shared.clone();
+            assert!(!host.eligible(&current)(&other));
+            assert!(host.eligible(&current)(&shared));
+        }
     }
 
     // [usage.order]

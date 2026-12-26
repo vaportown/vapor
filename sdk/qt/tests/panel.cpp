@@ -128,6 +128,24 @@ private slots:
         QCOMPARE(events(), QByteArray("check codex\nsetup\ncheck codex\n"));
         QCOMPARE(editor->toPlainText(), QString("What should I cut to?"));
     }
+    void stopWaitingForSetup() {
+        mode("offline");
+        open(288);
+        QTRY_VERIFY(button("Set up in Rex"));
+        mode("delayed");
+        click("Set up in Rex");
+        QTRY_VERIFY(events().endsWith("setup\n"));
+        QVERIFY(!button("Cancel"));
+        click("Stop waiting");
+        QTRY_VERIFY(events().endsWith("finished\n"));
+        QCOMPARE(events(), QByteArray("check codex\nsetup\nfinished\n"));
+        QVERIFY(!button("Set up in Rex"));
+        QVERIFY(!button("Review")->isEnabled());
+        mode("ready");
+        click("Check");
+        click("Review");
+        QVERIFY(preview->toPlainText().contains("What should I cut to?"));
+    }
     void reject() {
         open();
         for (auto bad : {"wrong", "oversize"}) {

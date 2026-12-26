@@ -178,8 +178,15 @@ void Bridge::cancel()
         child->deleteLater();
     } else {
         connect(child, &QProcess::finished, child, &QObject::deleteLater);
+        connect(child, &QProcess::errorOccurred, child, [process = child](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+                process->deleteLater();
+        });
         child->closeWriteChannel();
-        QTimer::singleShot(8000, child, &QProcess::kill);
+        // Setup installs a service and opens Rex. Stopping the wait in the
+        // app must leave that work alone, even if it takes several seconds.
+        if (action != Setup)
+            QTimer::singleShot(8000, child, &QProcess::kill);
     }
     child = nullptr;
 }

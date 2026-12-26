@@ -77,7 +77,7 @@ struct AgentPanel::State {
         connect(provider, &QComboBox::currentIndexChanged, panel, [this] { probe(); });
         connect(check, &QPushButton::clicked, panel, [this] { probe(); });
         connect(setup, &QPushButton::clicked, panel, [this] {
-            show(SettingUp, tr("Opening Vapor in Rex…"));
+            show(SettingUp, tr("Setting up Vapor. Rex will open even if you stop waiting."));
             bridge.start(Bridge::Setup, {});
         });
         connect(back, &QPushButton::clicked, panel, [this] { edit(); });
@@ -137,7 +137,8 @@ struct AgentPanel::State {
         }
         editor->setVisible(!reading);
         back->setVisible(reading || phase == SettingUp);
-        back->setText(busy ? tr("Cancel") : phase == Answer ? tr("Edit question") : tr("Back"));
+        back->setText(phase == SettingUp ? tr("Stop waiting") : phase == Sending ? tr("Cancel")
+                         : phase == Answer ? tr("Edit question") : tr("Back"));
         review->setVisible(!busy && !reading);
         review->setEnabled(phase == Draft);
         primary->setVisible(phase == Review || phase == Answer);
@@ -157,8 +158,11 @@ struct AgentPanel::State {
     void edit(bool focus = true)
     {
         bridge.cancel();
-        if (phase == SettingUp)
-            return probe();
+        if (phase == SettingUp) {
+            show(Unavailable, tr("Setup can continue in Rex. Choose Check when you’ve signed in."));
+            setup->hide();
+            return;
+        }
         draft();
         if (focus)
             editor->setFocus();
@@ -169,7 +173,7 @@ struct AgentPanel::State {
         if (phase == Draft) {
             question = editor->toPlainText();
             preview->setPlainText(context.isEmpty() ? question : context + "\n\n" + question);
-            show(Review, tr("Send this text to %1 using your subscription?").arg(provider->currentText()));
+            show(Review, tr("Send this text to %1? Your login’s usage limits and charges apply.").arg(provider->currentText()));
             preview->setFocus();
         } else if (phase == Review) {
             show(Sending, tr("Waiting for %1…").arg(provider->currentText()));
