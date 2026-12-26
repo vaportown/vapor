@@ -23,6 +23,7 @@ pub(crate) mod usage;
 pub(crate) mod used;
 
 pub(crate) use live::sight;
+pub(crate) use recent::screen_pids;
 
 use crate::events_v2::Guard;
 use crate::state::DaemonState;

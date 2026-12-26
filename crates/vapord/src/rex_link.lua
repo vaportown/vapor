@@ -47,8 +47,9 @@ local owner_of = {}
 
 -- Nothing when Rex doesn't answer.
 local function read_tabs(group)
-  local view, tabs = rex.call("session.view", { session_id = group }), {}
-  if not view then return end
+  local view, why = rex.call("session.view", { session_id = group })
+  if not view then return nil, why end
+  local tabs = {}
   for _, window in ipairs(view.windows or {}) do
     local panes = {}
     for depth, layer in ipairs(window.layers or {}) do
@@ -240,6 +241,19 @@ local function process(group, block)
   return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
 end
 
+-- [screen.restart] The release installs vapor and vapord as hard links. On macOS
+-- Rex can report either name. The shared executable chooses its role from argv0.
+local function is_vapor(child)
+  if child.name ~= "vapor" and child.name ~= "vapord" then return false end
+  local invoked = child.argv0 or child.invoked_path or child.name
+  return type(invoked) == "string" and invoked:match("[^/]+$") == "vapor"
+end
+
+local function foreground_vapor(pane)
+  if pane and pane.child and pane.foreground and is_vapor(pane.child) and
+     pane.child.pid == pane.foreground.pid then return pane.child.pid end
+end
+
 function run.review(ask)
   -- Rex's clock counts elapsed seconds including time spent waiting for a call.
   -- An optional jump has a short lifetime, including time queued in the pipe.
@@ -251,9 +265,7 @@ function run.review(ask)
      client.principal.transport ~= "unix" or client.principal.pid ~= ask.pid then return {} end
   -- The screen that made the request must itself be in front in its pane.
   local pane = process(ask.screen, ask.block)
-  if not pane or not pane.child or not pane.foreground or not ask.screen_pid or
-     pane.child.name ~= "vapor" or pane.child.pid ~= ask.screen_pid or
-     pane.foreground.pid ~= ask.screen_pid then return {} end
+  if not ask.screen_pid or foreground_vapor(pane) ~= ask.screen_pid then return {} end
   local tab, owner = active(ask.screen, ask.block)
   local source, here = active(ask.group, ask.from)
   local elapsed = os.clock() - ask.at
@@ -287,7 +299,7 @@ function run.look(ask)
   local was, why = process(ask.group, ask.block)
   if not was then return nil, why end
   local child, front = was.child or {}, was.foreground or {}
-  if child.name == "vapor" then return { vapor = true } end
+  if is_vapor(child) then return { vapor = true } end
   if was.last_exit and not was.child then return { ended = true } end
   -- A Mac runs the shell of a new pane under `login`, and its name begins with a dash.
   if front.pid ~= child.pid and (front.argv0 or ""):sub(1, 1) ~= "-" then
@@ -355,6 +367,23 @@ function run.open(ask)
     group.id = ask.group
     changed(nil, { session_id = ask.group })
   end
+  -- An older daemon could forget a running screen. Check Vapor's group again
+  -- before creating a tab. A title alone could belong to somebody's shell.
+  if ask.screens and #ask.screens > 0 then
+    local tabs, why = read_tabs(ask.group)
+    if not tabs then return nil, why end
+    local connected, timeout = {}, nil
+    for _, pid in ipairs(ask.screens) do connected[pid] = true end
+    for _, tab in ipairs(tabs) do
+      for _, pane in ipairs(tab.panes or {}) do
+        local info, err = process(ask.group, pane.block)
+        if err and err:find("code=timeout", 1, true) then timeout = err end
+        local pid = foreground_vapor(info)
+        if connected[pid] then return { group = ask.group, block = pane.block } end
+      end
+    end
+    if timeout then return nil, timeout end
+  end
   -- What the person typed gets its title later, from Vapor. Until then Rex names the tab.
   local title = ask.title ~= "" and ask.title or nil
   local layout = { block = {
@@ -383,14 +412,11 @@ function run.open(ask)
   return opened(ask.group, made)
 end
 
--- Vapor's programs start through `env`.
-local ours = { vapor = true, env = true }
-
 function run.close(ask)
   local was, unknown = process(ask.group, ask.block)
   if not was then return nil, unknown end
   -- After a restart, Rex has a shell in the pane, and the person may use it.
-  if was.child and not ours[was.child.name] then return { stays = true } end
+  if was.child and was.child.name ~= "env" and not is_vapor(was.child) then return { stays = true } end
   local closed, why = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
   if closed and ask.tidy then
     local view = rex.call("session.view", { session_id = ask.group })

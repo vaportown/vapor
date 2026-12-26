@@ -82,6 +82,7 @@ local function start(panes, groups, sessions)
   answer["block.method"] = function(p)
     local pane = server.panes[p.block_id]
     if not pane then return nil, "code=not_found" end
+    if server.timeout == p.block_id then return nil, "code=timeout" end
     if p.method == "process" then return pane end
     return p.method == "format" and { content = pane.text } or {}
   end
@@ -134,8 +135,52 @@ local function panes(said)
   return count
 end
 local vapor = { child = { name = "vapor", pid = 5 }, foreground = { pid = 5 } }
+local installed = {
+  child = { name = "vapord", path = "/bin/vapord", argv0 = "/bin/vapor", invoked_path = "/bin/vapor", pid = 5 },
+  foreground = { name = "vapord", pid = 5 },
+}
 local ended = { last_exit = { exit_code = 0 } }
 local function shell(text) return { child = { name = "login", pid = 6 }, foreground = { pid = 7, argv0 = "-zsh" }, text = text } end
+
+-- [screen.restart] Rex can report either hard link after a daemon restart.
+-- Losing the screen here makes the next open create a second tab.
+local reconnect = start({ screen = installed })
+local function recognizes(pane)
+  reconnect.panes.screen = pane
+  return reconnect.ask({ run = "look", group = "g", block = "screen" }).done.vapor
+end
+assert(recognizes(installed), "the installed screen was mistaken for a shell")
+assert(#reconnect.calls == 1, "it read the screen as a shell prompt")
+assert(recognizes(vapor))
+assert(recognizes({ child = { name = "vapord", argv0 = "vapor" } }))
+assert(recognizes({ child = { name = "vapord", invoked_path = "/bin/vapor" } }))
+assert(not recognizes({ child = { name = "vapord" } }))
+assert(not recognizes({ child = { name = "vapord", argv0 = 5 } }))
+assert(not recognizes({ child = { name = "vapord", argv0 = "/bin/other-vapor" } }))
+assert(not recognizes({ child = { name = "vapor", argv0 = "/bin/vapord" } }))
+assert(not recognizes({ child = { name = "sh", argv0 = "vapor" }, foreground = installed.child }))
+reconnect.stop()
+
+-- [screen.restart] An earlier build forgot the pane. Reuse only a foreground
+-- screen connected to this daemon, even if a different tab has its name.
+local previous = start({ renamed = installed, Vapor = shell("$ ") })
+local function reopen(screens)
+  return previous.ask({ run = "open", group = "g", kind = "Vapor", screens = screens })
+end
+local found = reopen({ 3, 5 })
+assert(found.done.group == "g" and found.done.block == "renamed", "it opened a second screen")
+assert(not previous.did("session.new_window") and not previous.did("session.disown_block"))
+assert(not previous.did("block.close"))
+assert(reopen({ 9 }).done.block == "new tab", "another Vapor command took the screen")
+previous.panes.renamed = { child = installed.child, foreground = { pid = 6 } }
+assert(reopen({ 5 }).done.block == "new tab", "it took a pane with another program in front")
+previous.panes.renamed = installed
+previous.timeout = "renamed"
+assert(reopen({ 5 }).no and not previous.did("session.new_window"), "it guessed the screen had closed")
+previous.timeout = nil
+previous.silent = true
+assert(reopen({ 5 }).no and not previous.did("session.new_window"), "it guessed the group was empty")
+previous.stop()
 
 -- A group that Rex can't tell about isn't empty.
 local rex_1 = start({ one = vapor, two = vapor })
@@ -194,7 +239,8 @@ assert(not goes(), "a click moves an app that opens later")
 rex_1.stop()
 
 -- Vapor presses Control+D in a shell that shows the same, and closes no shell itself.
-local rex_2 = start({ used = shell("$ git commit "), over = ended, runs = vapor })
+local rex_2 = start({ used = shell("$ git commit "), over = ended, runs = vapor, packaged = installed,
+                      daemon = { child = { name = "vapor", argv0 = "/bin/vapord" } } })
 local function typed(pid, text)
   rex_2.ask({ run = "leave", group = "g", block = "used", shell = pid, text = text })
   local last = rex_2.calls[#rex_2.calls].p
@@ -212,6 +258,8 @@ local function close(block) return rex_2.ask({ run = "close", group = "g", block
 assert(close("used").done.stays and not rex_2.did("block.close"), "it closed a shell")
 assert(close("gone").no and not rex_2.did("block.close"), "it closed a pane that it can't see into")
 assert(not close("runs").done.stays and rex_2.did("block.close").block_id == "runs")
+assert(not close("packaged").done.stays and rex_2.did("block.close").block_id == "packaged")
+assert(close("daemon").done.stays and not rex_2.did("block.close"))
 assert(not close("over").done.stays and rex_2.did("block.close").block_id == "over")
 rex_2.stop()
 
@@ -344,6 +392,8 @@ local function check(expected)
   assert((jump ~= nil) == expected)
   if jump then assert(jump.client_id == "local" and jump.args.session_id == "home") end
 end
+check(true)
+idle.panes.screen = installed
 check(true)
 review.screen_pid = 9
 check(false)

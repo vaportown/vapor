@@ -326,6 +326,9 @@ pub(crate) async fn open_if(
             "title": label(&title), "folder": pane.folder,
             "command": pane.command, "closes": pane.closes,
         });
+        if pane.group == OurGroup::Screen {
+            ask["screens"] = json!(crate::home::screen_pids(state));
+        }
         if let Some(old) = &instead {
             ask["instead"] = old.clone();
         }

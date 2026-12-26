@@ -63,6 +63,19 @@ struct Look {
 #[derive(Debug, Default)]
 pub(super) struct Looks(Mutex<Vec<Look>>);
 
+/// Only processes with an open screen feed can identify a lost Rex screen.
+pub(crate) fn screen_pids(state: &DaemonState) -> Vec<u32> {
+    let looks = &state.home_signal().looks;
+    let looks = looks.0.lock().unwrap_or_else(|e| e.into_inner());
+    looks
+        .iter()
+        .filter_map(|look| match look.screen {
+            Some(Peer::Process(pid)) => Some(pid),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Looks {
     fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<View> {
         let (view, eyes) = watch::channel(View::default());

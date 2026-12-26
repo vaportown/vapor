@@ -670,6 +670,41 @@ async fn each_screen_gets_what_it_looks_at() {
     assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 1);
 }
 
+// [screen.restart] Rex needs the processes with a live feed to recognize a
+// screen whose pane ID was lost. A second open uses the recovered ID.
+#[tokio::test]
+async fn rex_can_recover_only_a_connected_screen() {
+    use crate::rex_link::{
+        show,
+        tests::{FakeRex, groups, list, runs, tab, until, willing},
+    };
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let _unknown = Eyes::new(&state, Some(Peer::Unknown));
+    let _open = Eyes::new(&state, Some(Peer::Process(5)));
+    drop(Eyes::new(&state, Some(Peer::Process(6))));
+    let rex = fake.serve(groups(), |ask| {
+        let mut reply = willing(ask)?;
+        if ask["run"] == "open" {
+            reply["done"]["block"] = "old".into();
+            reply["layout"] = json!({"groups": [
+                {"id": "made-Vapor", "name": "Vapor", "tabs": [tab("tab", "old")]}
+            ]});
+        }
+        Some(reply)
+    });
+    until(&state, Rex::Connected).await;
+    for _ in 0..2 {
+        show(&state, None, false).await.unwrap();
+    }
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["group", "open", "focus", "focus"]);
+    assert_eq!(asked[1]["screens"], json!([5]));
+    assert_eq!(asked[3]["block"], "old");
+}
+
 // ---- Live lines ----
 
 #[tokio::test(start_paused = true)]
