@@ -834,10 +834,10 @@ mod tests {
         let call = |op: &str, actor: &str, data: &Value| {
             let app = router.clone();
             let pointer = if actor == person { 1 } else { pid };
-            let path = if op == "home" {
-                vapor_proto::home::ACT.to_owned()
-            } else {
-                format!("/v2/session-input/{op}")
+            let path = match op {
+                "home" => vapor_proto::home::ACT.to_owned(),
+                "snapshot" => "/v1/home/sessions".to_owned(),
+                _ => format!("/v2/session-input/{op}"),
             };
             let request = Request::post(path)
                 .extension(ConnectInfo(Peer::Process(pointer)))
@@ -882,6 +882,12 @@ mod tests {
         let (code, result) = call("home", person, &read).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(result["offer"], offered);
+        let query = json!({"session": task_b.id});
+        assert_ne!(call("snapshot", &second, &query).await.0, StatusCode::OK);
+        let (code, board) = call("snapshot", person, &query).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(board["sessions"][0]["id"], task_b.id);
+        assert_eq!(board["offer"], offered);
         let key = json!({"subject":subject,"request_id":"ba".repeat(16)});
         let input = json!({"request_id":key["request_id"], "target":offered["target"],
             "text":"Read the second example","prompt_revision":1,"timing":"queue"});

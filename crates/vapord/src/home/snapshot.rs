@@ -71,19 +71,34 @@ pub(super) async fn read(
     ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response()
 }
 
-type Identity = (
-    u64,
-    Option<vapor_proto::SessionId>,
-    vapor_proto::ProviderKind,
-);
+/// This stays on the host. The same wrapper can change login or conversation
+/// between reading the record and asking the input service for an offer.
+#[derive(PartialEq)]
+struct Identity {
+    created: u64,
+    wrapper: Option<vapor_proto::SessionId>,
+    provider: vapor_proto::ProviderKind,
+    login: Option<vapor_proto::AccountId>,
+    native: Option<Value>,
+    folder: String,
+}
 
 fn identity(state: &DaemonState, id: &str) -> Option<Identity> {
-    let task = state.get_task(id)?;
-    (sessions::state_of(&task) != SessionState::Closed).then_some((
-        task.created_at_secs,
-        task.session_id,
-        task.provider,
-    ))
+    let mut task = state.get_task(id)?;
+    if !sessions::is_here(state, &task)
+        || sessions::state_of(&task) == SessionState::Closed
+        || crate::tasks::cut_off(&task)
+    {
+        return None;
+    }
+    Some(Identity {
+        created: task.created_at_secs,
+        wrapper: task.session_id,
+        provider: task.provider,
+        login: task.account_id,
+        native: task.facets.remove(vapor_proto::NATIVE_SESSION_FACET),
+        folder: task.cwd,
+    })
 }
 
 fn project(state: &DaemonState, id: Option<&str>) -> Option<(Value, Option<Identity>)> {
@@ -128,4 +143,34 @@ fn project(state: &DaemonState, id: Option<&str>) -> Option<(Value, Option<Ident
         }),
         original,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::{AccountId, HostId, NATIVE_SESSION_FACET, TaskState};
+
+    // [sessions.open] An in-place handoff can change the native conversation
+    // before the next offer comes back without replacing the wrapper.
+    #[tokio::test]
+    async fn changing_the_login_or_record_invalidates_an_open_read() {
+        let bed = recent::tests::Bed::new().await;
+        let state = &bed.state;
+        let first = identity(state, "a").unwrap();
+        let task = state.get_task("a").unwrap();
+        for change in 0..4 {
+            let mut other = task.clone();
+            match change {
+                0 => other.account_id = Some(AccountId("different".into())),
+                1 => other.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["id"] = json!("different"),
+                2 => other.state = TaskState::Exited,
+                _ => other.host_id = Some(HostId("remote".into())),
+            }
+            state.hold_tasks().upsert(other);
+            assert!(identity(state, "a").as_ref() != Some(&first));
+            if change >= 2 {
+                assert!(identity(state, "a").is_none());
+            }
+        }
+    }
 }

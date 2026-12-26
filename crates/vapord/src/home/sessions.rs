@@ -932,7 +932,7 @@ pub(crate) fn any_waits(state: &DaemonState) -> bool {
 }
 
 /// The table may hold records of another machine.
-fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
+pub(super) fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
     task.host_id
         .as_ref()
         .is_none_or(|host| host == state.host_id())
