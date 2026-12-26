@@ -15,8 +15,7 @@ use vapor_providers::opencode::{
     usage::LOCAL,
 };
 
-const MISSING: &str =
-    "No local Ollama model found. Start Ollama and install a model with tool support.";
+const MISSING: &str = "No local Ollama model found. Install one with tool support. On a 32 GB Mac, try ollama pull muse-glimmer-1.5:30b (19 GB).";
 const CHANGED: &str =
     "The selected Ollama model changed. Run vapor opencode --local to select it again.";
 const WITHDRAWN: &str = "This model is no longer available.";
@@ -125,6 +124,10 @@ async fn list() -> Result<Vec<Installed>, &'static str> {
         .await
         .map_err(|_| UNREADABLE)?;
     let value: Value = serde_json::from_slice(&data).map_err(|_| UNREADABLE)?;
+    installed(&value)
+}
+
+fn installed(value: &Value) -> Result<Vec<Installed>, &'static str> {
     let mut models: Vec<_> = value["models"]
         .as_array()
         .ok_or(MISSING)?
@@ -135,12 +138,56 @@ async fn list() -> Result<Vec<Installed>, &'static str> {
     if models.is_empty() || models.windows(2).any(|w| w[0].id == w[1].id) {
         return Err(MISSING);
     }
+    // Present the pinned builds first without changing an explicit choice
+    // or starting a session when the person cancels.
+    models.sort_by_key(|item| !item.is_glimmer_1_5());
     Ok(models)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glimmer_is_suggested_without_automatic_edits_or_ambiguous_tags() {
+        let name = "muse-glimmer-1.5:30b";
+        let release = json!({"name":name,"size":19300097401_u64,
+            "digest":"48d59e0e5f2db7772de3d77408f35ee67da3ee92d29a181ff4fed31e64c1e156"});
+        let other = json!({"name":"abc","size":5,"digest":"c".repeat(64)});
+        let mut replacement = release.clone();
+        replacement["digest"] = json!("c".repeat(64));
+        let list = installed(&json!({"models":[other,release]})).unwrap();
+        assert_eq!(list[0].id, name);
+        let mut latest = release.clone();
+        latest["name"] = json!("muse-glimmer-1.5:latest");
+        let mut last = other.clone();
+        last["name"] = json!("xyz");
+        let both = installed(&json!({"models":[last,latest,other,release]})).unwrap();
+        assert_eq!(
+            both.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            [name, "muse-glimmer-1.5:latest", "abc", "xyz"]
+        );
+        assert_eq!(
+            installed(&json!({"models":[other,release,replacement]})),
+            Err(MISSING)
+        );
+        let default = super::super::SessionPolicy::default();
+        for model in list {
+            let device = model.checked(&json!({"capabilities":["completion","tools"],
+                "model_info":{"model.context_length":32768,"general.parameter_count":32547797760_u64}})).unwrap();
+            let policy = super::super::effective_local_policy(default, &device, false);
+            assert_eq!(policy.automation.auto_approve, model.id != name);
+            assert_eq!(
+                policy.automation.continue_turns,
+                default.automation.continue_turns
+            );
+            assert!(
+                super::super::effective_local_policy(default, &device, true)
+                    .automation
+                    .auto_approve
+            );
+        }
+    }
+
     #[test]
     fn only_a_local_input_limit_explains_the_loaded_context() {
         let reason =
