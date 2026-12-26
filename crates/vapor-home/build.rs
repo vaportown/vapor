@@ -45,7 +45,8 @@ fn marks() {
         assert_eq!(info.width, info.height, "{name} must be square");
         assert_eq!(info.color_type, png::ColorType::Rgba);
         assert_eq!(info.bit_depth, png::BitDepth::Eight);
-        let alpha: Vec<_> = pixels.chunks_exact(4).map(|pixel| pixel[3]).collect();
+        let (rgba, _) = pixels.as_chunks::<4>();
+        let alpha: Vec<_> = rgba.iter().map(|pixel| pixel[3]).collect();
         std::fs::write(out.join(format!("{name}.alpha")), alpha).unwrap();
     }
 }
