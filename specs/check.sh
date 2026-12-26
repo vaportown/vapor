@@ -49,6 +49,7 @@ passes PoolLease PoolLeaseHandoff
 passes NotificationRecord NotificationRecord
 passes QuestionRecovery QuestionRecovery
 passes ExclusiveSlot ExclusiveSlot
+passes UpdateLifecycle UpdateLifecycle
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -69,3 +70,15 @@ fails ExclusiveSlot ExclusiveSlotMutantDrainStarve DrainAndSwitchLiveness \
   '<MarkExhausted.*<AcquireLease.*Back to state'
 fails ExclusiveSlot ExclusiveSlotMutantRestartStuck DrainAndSwitchLiveness \
   '<MarkExhausted.*<BeginSwitch.*<DaemonRestart'
+fails UpdateLifecycle UpdateLifecycleMutantInterruptJob NoRestartInterruptsJob \
+  '<(LandingStart|MissionPublishTurn).*<DaemonTick'
+fails UpdateLifecycle UpdateLifecycleMutantSingleTick NoRestartInterruptsJob \
+  '<MissionCheckHold.*<DaemonTick'
+fails UpdateLifecycle UpdateLifecycleMutantDowngrade NoUnexpectedDowngrade \
+  '<(ManualInstallStart|BgStartAuto)\(.*<(ManualInstallActivate|BgActivate)'
+fails UpdateLifecycle UpdateLifecycleMutantReinstallPaused AutoRespectsPauseAndBlocked \
+  '<ManualRollbackWriteConfig.*<BgActivate'
+fails UpdateLifecycle UpdateLifecycleMutantInstallBlocked AutoRespectsPauseAndBlocked \
+  '<WithdrawRelease\(.*<BgActivate'
+fails UpdateLifecycle UpdateLifecycleMutantLostPauseCrash PausePreservedOnCrash \
+  '<ManualRollbackStart.*<CliCrash.*<DaemonResume'

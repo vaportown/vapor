@@ -31,6 +31,12 @@ pub(super) struct Pause {
     added_table: bool,
 }
 
+pub(super) enum Undo {
+    Nothing,
+    KeepEarlier(Pause),
+    RestoreConfig,
+}
+
 fn note(state: &Path) -> PathBuf {
     state.join("rollback.json")
 }
@@ -61,6 +67,23 @@ fn mode_span(doc: &Document<&str>) -> Option<Range<usize>> {
         .get("mode")?
         .as_value()?
         .span()
+}
+
+fn toml_mode(doc: &Document<&str>) -> Option<Mode> {
+    let Some(item) = doc.get("update") else {
+        return Some(Mode::Auto);
+    };
+    let table = item.as_table_like()?;
+    let Some(value) = table.get("mode") else {
+        return Some(Mode::Auto);
+    };
+    let raw = value.as_str()?;
+    Some(match raw {
+        "notify" => Mode::Notify,
+        "off" => Mode::Off,
+        // Keep unknown future mode literals editable and restorable, matching 0.7.85.
+        _ => Mode::Auto,
+    })
 }
 
 // Check the result with the same line reader as 0.7.85. It doesn't
@@ -107,6 +130,7 @@ impl Pause {
         let mut text = original.clone();
         if let Some(span) = mode_span(&doc)
             && &text[span.clone()] == NOTIFY
+            && toml_mode(&doc) == Some(Mode::Notify)
             && mode(&text) == Mode::Notify
         {
             if let Some(old) = &self.previous {
@@ -131,7 +155,7 @@ impl Pause {
 
 impl Context {
     /// Called under the install lock. A second rollback keeps the original mode.
-    pub(super) fn pause_updates(&self, from: &Version, to: &Version) -> io::Result<Option<Pause>> {
+    pub(super) fn pause_updates(&self, from: &Version, to: &Version) -> io::Result<Undo> {
         let path = self.config_dir.join("config.toml");
         let original = read(&path)?;
         let doc = parse(&original)?;
@@ -144,18 +168,24 @@ impl Context {
             previous: None,
             added_table: false,
         };
-        match mode(&text) {
-            Mode::Off => return Ok(None),
-            Mode::Notify => {
-                if let Some(old) = &earlier {
+        let parsed_mode = toml_mode(&doc).ok_or(io::ErrorKind::InvalidData)?;
+        let legacy_mode = mode(&text);
+        match (parsed_mode, legacy_mode) {
+            (Mode::Off, Mode::Off) => return Ok(Undo::Nothing),
+            (Mode::Off, _) => return Err(io::ErrorKind::InvalidData.into()),
+            (Mode::Notify, Mode::Notify) => {
+                return if let Some(old) = earlier {
                     pause.paused_folder = self.layout.current().map(|release| release.name);
                     pause.previous.clone_from(&old.previous);
                     pause.added_table = old.added_table;
                     pause.save(&self.state_dir)?;
-                }
-                return Ok(earlier);
+                    Ok(Undo::KeepEarlier(old))
+                } else {
+                    Ok(Undo::Nothing)
+                };
             }
-            Mode::Auto => {}
+            (Mode::Notify, _) => return Err(io::ErrorKind::InvalidData.into()),
+            (Mode::Auto, _) => {}
         }
 
         if let Some(span) = mode_span(&doc) {
@@ -164,6 +194,7 @@ impl Context {
         } else if let Some(header) = doc
             .get("update")
             .and_then(|item| item.as_table())
+            .filter(|table| !table.is_implicit() && !table.is_dotted())
             .and_then(|table| table.span())
         {
             // Insert after the header and its comment, before any other table.
@@ -181,7 +212,8 @@ impl Context {
             text.push_str(LINE);
             pause.added_table = true;
         }
-        if mode(&text) != Mode::Notify {
+        let edited = parse(&text)?;
+        if toml_mode(&edited) != Some(Mode::Notify) || mode(&text) != Mode::Notify {
             return Err(io::ErrorKind::InvalidData.into());
         }
         // A crash before switching leaves the newer daemon able to undo the edit.
@@ -190,16 +222,20 @@ impl Context {
             let _ = fs::remove_file(note(&self.state_dir));
             return Err(error);
         }
-        Ok(earlier)
+        Ok(Undo::RestoreConfig)
     }
 
-    pub(super) fn cancel_pause(&self, earlier: Option<Pause>) -> io::Result<()> {
-        if let Some(pause) = earlier {
-            pause.save(&self.state_dir)
-        } else if let Some(pause) = Pause::load(&self.state_dir)? {
-            pause.restore(&self.config_dir, &self.state_dir)
-        } else {
-            Ok(())
+    pub(super) fn cancel_pause(&self, undo: Undo) -> io::Result<()> {
+        match undo {
+            Undo::Nothing => Ok(()),
+            Undo::KeepEarlier(pause) => pause.save(&self.state_dir),
+            Undo::RestoreConfig => {
+                if let Some(pause) = Pause::load(&self.state_dir)? {
+                    pause.restore(&self.config_dir, &self.state_dir)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }

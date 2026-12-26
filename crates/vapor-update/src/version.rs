@@ -46,7 +46,11 @@ impl Version {
             Some(pre) => {
                 let ids: Vec<String> = pre.split('.').map(str::to_string).collect();
                 if ids.iter().any(|id| {
-                    id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    id.is_empty()
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        || (id.len() > 1
+                            && id.starts_with('0')
+                            && id.bytes().all(|b| b.is_ascii_digit()))
                 }) {
                     return None;
                 }
@@ -85,14 +89,18 @@ impl PartialOrd for Version {
     }
 }
 
+fn pre_key(id: &str) -> (u8, usize, &str, &str) {
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = id.trim_start_matches('0');
+        (0, trimmed.len(), trimmed, id)
+    } else {
+        (1, 0, "", id)
+    }
+}
+
 fn compare_pre(a: &[String], b: &[String]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
-        let order = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => x.cmp(y),
-        };
+        let order = pre_key(x).cmp(&pre_key(y));
         if order != Ordering::Equal {
             return order;
         }
@@ -141,6 +149,7 @@ mod tests {
             "01.2.3",
             "1.2.x",
             "1.2.3-",
+            "1.2.3-01",
             "1.2.3-a..b",
             "../1.2.3",
         ] {

@@ -1697,6 +1697,7 @@ version = "0.8.13"
 dependencies = [
  "base64",
  "fips204",
+ "proptest",
  "ring",
  "serde",
  "serde_json",

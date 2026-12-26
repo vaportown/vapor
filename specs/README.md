@@ -39,4 +39,12 @@ At most one named login can be `Active` at any time. Leases belong only to that 
 
 The screen must catch up if storage and the connection recover, stay available, and enabled work runs. No step requires a fresh report from the session. The faulty configurations drop a failed write, miss the wake after a failed read, or replay an old question. The missed wake must also produce a trace where the screen waits forever.
 
+## Updating, rolling back, and restarting the daemon
+
+[UpdateLifecycle](UpdateLifecycle.tla) interleaves background auto-updates, manual updates, manual and withdrawn-release rollbacks, crash injection between filesystem writes (`rollback.json`, `config.toml`, `current`, and `install.json`), and the daemon drain loop (`missions::hold` and two consecutive quiet ticks before `RESTART_EXIT`).
+
+The model checks that no restart interrupts an active mission manager turn or pull request landing step, no downgrade occurs outside an explicit rollback, auto-update never reinstalls a paused or withdrawn release, every crash leaves `current` valid and preserves a rollback pause across a second rollback (`paused_folder`), and an installed release eventually triggers a restart once active jobs finish under fair ticks.
+
+Six faulty configurations verify that TLC catches each regression: ignoring running jobs on restart, restarting after a single quiet tick when a manager turn starts as `pending` flips, omitting the newer-version check, skipping `confirm_auto` on a paused config, ignoring the withdrawn list, and dropping `paused_folder` before a crash on a second rollback.
+
 The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.
