@@ -30,6 +30,8 @@ pub enum Tone {
     Text,
     /// The title of a row.
     Title,
+    /// The folder name, tinted alike wherever its session appears.
+    Project(u8),
     /// The name in a heading. The painter makes its capitals.
     Name,
     /// Labels, ages, and anything that can wait.
@@ -51,6 +53,12 @@ pub enum Tone {
     Match,
     /// Something runs. Green, and a piece that is only `●` in this tone moves.
     Working,
+    /// A session at work, with its client's pattern and recent output.
+    Spin(crate::motion::Spinner),
+    /// Text about active work, lit one letter at a time.
+    Flow,
+    /// A count or sign that requires attention.
+    Pulse,
     /// The microphone is open. This `●` is orange, and it stands still, because the level of the
     /// voice moves beside it.
     Live,

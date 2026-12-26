@@ -6931,6 +6931,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let checking_limit = screen_limit.is_some()
                 && writer_recheck
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
+            tracker.turn_end(followup.turn_end(now));
             if let Some(event) = tracker.poll(
                 now,
                 now_secs(),

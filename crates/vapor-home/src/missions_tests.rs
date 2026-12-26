@@ -50,6 +50,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         login: None,
         launch: None,
         cut_off: false,
+        turn_end: None,
         uses_current_settings: false,
         ultra: false,
         branch: None,
@@ -612,7 +613,17 @@ fn a_mission_has_the_sign_of_a_session_in_the_same_state() {
         };
         home.missions[3].state = mission;
         let own = sign(&home.missions[3], &home);
-        assert_eq!(own, tiles::sign(&session, &home), "{mission:?}");
+        let mut mark = tiles::sign(&session, &home);
+        if let Piece::Text {
+            tone: tone @ Tone::Spin(_),
+            ..
+        } = &mut mark
+        {
+            // A mission spans clients, so only its sessions have a client pattern.
+            assert_eq!(mission, MissionState::Working);
+            *tone = Tone::Working;
+        }
+        assert_eq!(own, mark, "{mission:?}");
     }
 }
 

@@ -102,7 +102,7 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     assert_eq!(
         text(&rows),
         [
-            "● Fix the flaky upload test  2m",
+            "● Fix the flaky upload test  vapor  2m",
             "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
             "Found the race: the retry starts before the…",
             "",
@@ -449,8 +449,8 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
     let new = home.session("s0").unwrap();
     let rows = |height| text(&tile(new, None, &home, &cx(49, height)));
     let title = [
-        "● Find out why the nightly export of the  2m",
-        "customer list stops after the first…",
+        "● Find out why the nightly export of  vapor  2m",
+        "the customer list … covers more than one page",
         "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
     ];
     assert_eq!(rows(3), title);
@@ -461,7 +461,10 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
         ..session(SessionState::Working)
     };
     let rows = text(&tile(&short, None, &home, &cx(49, 3)));
-    assert_eq!(rows, ["● Fix the flaky upload test  2m", title[2], ""]);
+    assert_eq!(
+        rows,
+        ["● Fix the flaky upload test  vapor  2m", title[2], ""]
+    );
 }
 
 #[test]
@@ -487,8 +490,8 @@ fn a_closed_session_says_when_it_ended() {
         };
         text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
     };
-    assert_eq!(ended(11 * 60), "↺ Fix the flaky upload test  3:09pm");
-    assert_eq!(ended(2 * 86_400), "↺ Fix the flaky upload test  Tue");
+    assert_eq!(ended(11 * 60), "↺ Fix the flaky upload test  vapor  3:09pm");
+    assert_eq!(ended(2 * 86_400), "↺ Fix the flaky upload test  vapor  Tue");
 }
 
 #[test]
@@ -1201,8 +1204,10 @@ fn wide_letters_stay_inside() {
         wide.max().unwrap()
     };
     let tile = tile(&session, Some(&recent), &home, &cx(49, 15));
-    assert!(text(&tile)[1].starts_with("アップロード"));
-    assert_eq!(widest(tile), 48);
+    assert!(text(&tile)[0].starts_with("! アップロード"));
+    assert!(text(&tile)[1].ends_with("🚀"));
+    assert!(text(&tile)[2].starts_with("アップロード"));
+    assert_eq!(widest(tile), 49);
     let preview = preview(&session, Some(&recent), &[], &home, &cx(60, 40));
     let grounded = preview.iter().filter(|row| row.ground == Ground::Soft);
     assert_eq!(widest(grounded.cloned().collect()), 58);

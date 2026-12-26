@@ -83,16 +83,16 @@ fn a_narrow_row_keeps_the_title_and_the_age() {
         list,
         ">● Fix the flaky upload test    2m
  ! Rotate the signing keys    4m
- ? Add rate limits to the p…    3m
- ? Name the new settings pa…    2m
- ◇ Compare the two map libr…    1m
- ○ Draft the 2.4 release no…   14m
+ ? Add rate … the public API    3m
+ ? Name the … settings page    2m
+ ◇ Compare … map libraries    1m
+ ○ Draft the … release notes   14m
  ○ Trim the install script    1h
- ● Split billing into its o…    1m
- ● Write the billing migrat…    3m
+ ● Split billin… own service    1m
+ ● Write the … migration    3m
  ● Port the search filters    5m
  ● Cut the cold start time    6m
- ○ Fix the pricing table on…    2h"
+ ○ Fix the … table on phones    2h"
     );
 }
 

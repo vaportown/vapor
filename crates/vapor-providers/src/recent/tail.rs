@@ -89,6 +89,7 @@ impl Tail {
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
             shelf.calls = Calls::default();
+            shelf.output.clear();
             (shelf.list, shelf.tasks) = Default::default();
             // One byte more shows whether a line begins there.
             self.at = len.saturating_sub(back + 1);
@@ -188,5 +189,6 @@ fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
     if let Some(time) = time.and_then(parse_rfc3339_to_unix_secs) {
         shelf.now = time;
     }
+    shelf.measure(line, &row);
     take(shelf, &row);
 }

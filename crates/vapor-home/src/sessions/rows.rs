@@ -7,17 +7,17 @@
 //! The list has the rows that the other parts leave free, and the whole pane while its search is
 //! open. The titles come first. With more room there are the names of the groups, and then what
 //! goes on in each session, from the first one down. With less room some titles are out of view
-//! until the highlight comes to them. Only a session that starts or ends changes any of this.
+//! until the highlight comes to them. Live updates leave these rows in place.
 
 use super::{GONE, Item, NONE, OUTSIDE, Row, Section, Sessions, Show, group_name};
 use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
-use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, age, cut, wrap};
+use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, cut, wrap};
 use crate::{doing, tiles};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
-use vapor_proto::home::{Chapter, Home, Live, Place, Session, SessionState};
+use vapor_proto::home::{Chapter, Home, Live, Place, Session, SessionState, TurnEnd};
 
 /// With less room than this, the summary of a chapter stands under its title.
 const WIDE: u16 = 64;
@@ -63,6 +63,8 @@ struct Draw<'a> {
     live: HashMap<&'a str, &'a [Live]>,
     /// Somebody reads the rows. Without this, only their number and their places count.
     words: bool,
+    /// Groups already labeled with their project's badge.
+    projects: HashSet<&'a str>,
 }
 
 impl Sessions {
@@ -137,7 +139,8 @@ impl Sessions {
             inline.insert(id.as_str(), lines);
         }
         let live = home.live.iter().filter(|_| words);
-        let draw = Draw {
+        let mut draw = Draw {
+            projects: HashSet::new(),
             home,
             cx,
             chapters,
@@ -177,8 +180,29 @@ impl Sessions {
             Vec::new()
         };
         rows.reserve(2 * shown.len());
-        let mut titles = self.titles(&draw, &shown).into_iter();
-        let mut second = 0..extras.second;
+        if extras.names {
+            draw.projects = groups
+                .iter()
+                .filter(|g| project_tone(g).is_some())
+                .map(|g| super::group(g.sessions[0]))
+                .collect();
+        }
+        // A verified handoff has no question card in the queue. Give it
+        // the first free detail row before wrapping or showing summaries.
+        let waiting = |s: &Session| {
+            s.state == SessionState::Done
+                && s.turn_end == Some(TurnEnd::Input)
+                && self.told_rows(&draw, s) == 0
+        };
+        let count = shown
+            .iter()
+            .filter(|s| waiting(s))
+            .count()
+            .min(extras.second);
+        let mut handoffs = 0..count;
+        let mut spare = extras.second - count;
+        let mut titles = self.titles(&draw, &shown, &mut spare).into_iter();
+        let mut second = 0..spare;
         for group in &groups {
             let folded = folded(group);
             if named && (extras.names || folded) {
@@ -186,7 +210,9 @@ impl Sessions {
             }
             for session in group.sessions.iter().filter(|_| !folded) {
                 let line = titles.next().unwrap_or_default();
-                let second = self.told_rows(&draw, session) > 0 || second.next().is_some();
+                let second = self.told_rows(&draw, session) > 0
+                    || (waiting(session) && handoffs.next().is_some())
+                    || second.next().is_some();
                 self.session(&draw, session, line, second, &mut rows);
             }
         }
@@ -196,7 +222,10 @@ impl Sessions {
                 rows.push(self.name(section, true, cx));
             }
             if !folded {
-                let mut titles = self.titles(&draw, &section.sessions).into_iter();
+                let mut spare = if self.open { usize::MAX } else { 0 };
+                let mut titles = self
+                    .titles(&draw, &section.sessions, &mut spare)
+                    .into_iter();
                 for session in &section.sessions {
                     let line = titles.next().unwrap_or_default();
                     self.session(&draw, session, line, self.open, &mut rows);
@@ -252,7 +281,7 @@ impl Sessions {
         } else {
             format!("{count} {word}")
         };
-        let name = Token::title(Tone::Dim, section.name, 8);
+        let name = Token::title(project_tone(section).unwrap_or(Tone::Dim), section.name, 8);
         let right = Token::new(Tone::Dim, right).or(1, count.to_string());
         let key = format!("head {}", section.head);
         let line = Line {
@@ -281,21 +310,55 @@ impl Sessions {
     }
 
     /// The rows with the titles. The same word of every row has the same place.
-    fn titles(&self, draw: &Draw, sessions: &[&Session]) -> Vec<Line> {
-        if !draw.words {
+    fn titles(
+        &self,
+        draw: &Draw,
+        sessions: &[&Session],
+        spare: &mut usize,
+    ) -> Vec<(Line, Option<Line>)> {
+        let cx = draw.cx;
+        // Moving through a full list needs no text. With space to wrap,
+        // navigation and painting must agree on which titles overflow.
+        if !draw.words
+            && (*spare == 0
+                || cx.width >= 30 && sessions.iter().all(|s| s.title.width() <= 18 && !s.ultra))
+        {
             return Vec::new();
         }
-        let words = |session: &&Session| self.title(draw.home, draw.cx, session);
-        let words = sessions.iter().map(words).collect();
-        let mut rows = fit::table(words, draw.cx.width);
-        if !self.has_models(draw.cx) {
-            for (session, row) in sessions.iter().zip(&mut rows) {
-                if let Some(ultra) = tiles::ultra(session) {
-                    end_title(row, &ultra, draw.cx.width);
-                }
+        let words = sessions
+            .iter()
+            .map(|s| self.title(draw, s, *spare > 0))
+            .collect();
+        let rows = fit::table(words, cx.width);
+        let fit = |(session, mut row): (&&Session, Line)| {
+            if !self.has_models(cx)
+                && let Some(ultra) = tiles::ultra(session)
+            {
+                end_title(&mut row, &ultra, cx.width);
             }
-        }
-        rows
+            let Some(at) = row.left.iter().position(is_title) else {
+                return (row, None);
+            };
+            let width = row.left[at].width();
+            if !self.searches() && session.title.width() <= width {
+                return (row, None);
+            }
+            let title = if self.searches() {
+                self.searched(Marked::default(), session, &session.title, Text::Title)
+            } else {
+                Marked::default().plain(&session.title)
+            };
+            let next = if *spare > 0 && self.told_rows(draw, session) == 0 {
+                usize::from(cx.width.saturating_sub(2))
+            } else {
+                0
+            };
+            let (first, continuation) = title.title(Tone::Title, width, next);
+            row.left.splice(at..=at, first);
+            *spare -= usize::from(continuation.is_some());
+            (row, continuation.map(tiles::row))
+        };
+        sessions.iter().zip(rows).map(fit).collect()
     }
 
     /// The preview beside the list has the model in full, so a tight row leaves it out and has
@@ -304,31 +367,54 @@ impl Sessions {
         cx.beside.is_none() || self.is_roomy(cx)
     }
 
-    fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
+    fn title(&self, draw: &Draw, session: &Session, can_wrap: bool) -> (Vec<Token>, Vec<Token>) {
+        let (home, cx) = (draw.home, draw.cx);
+        let live = draw
+            .live
+            .get(session.id.as_str())
+            .copied()
+            .unwrap_or_default();
         // The sign opens the chapters, as the right arrow does. The rest of the row opens the
         // session.
-        let sign = Token::of(tiles::sign(session, home)).cells(1);
+        let sign = Token::of(tiles::sign_with(session, home, live)).cells(1);
         let sign = sign.tap(format!("chapters {}", session.id));
         // A short title leaves the cells that it doesn't need to the other words.
-        let least = session.title.width().min(self.keeps(cx));
-        let left = vec![sign, Token::title(Tone::Title, &*session.title, least)];
         let group = self.whereabouts(home, session).unwrap_or_default();
-        let group = Token::new(Tone::Dim, group).or(1, "");
-        let when = match session.state {
-            SessionState::Closed => tiles::time(session.updated, cx.now, cx.utc_offset),
-            SessionState::WaitingForUsage { until: Some(at) } if at > cx.now => {
-                short(at, cx.now, cx.utc_offset)
-            }
-            _ => age(cx.now, session.updated),
+        let mut badge = if draw.projects.contains(super::group(session)) {
+            None
+        } else {
+            tiles::project(session)
         };
-        let when = Token::new(Tone::Dim, when).cells(4).ends();
+        let keep = if badge.is_some() && can_wrap && cx.width < 40 {
+            18
+        } else {
+            self.keeps(cx)
+        };
+        // Use one column when the project is also the name of the group,
+        // or when a closed session has only its project.
+        let mut place = Token::new(Tone::Dim, group.as_str()).or(1, "");
+        if let Some((tone, name)) =
+            badge.take_if(|(_, name)| group.is_empty() || name.eq_ignore_ascii_case(&group))
+        {
+            place = Token::new(tone, if group.is_empty() { name } else { group }).or(7, "");
+        }
+        let badge = badge.map_or_else(Token::none, |(tone, name)| Token::new(tone, name).or(7, ""));
+        let least = session.title.width().min(keep);
+        let left = vec![sign, Token::title(Tone::Title, &*session.title, least)];
+        let (tone, when) = match session.state {
+            SessionState::WaitingForUsage { until: Some(at) } if at > cx.now => {
+                (Tone::Dim, short(at, cx.now, cx.utc_offset))
+            }
+            _ => tiles::updated(session, live, cx),
+        };
+        let when = Token::new(tone, when).cells(4).ends();
         let model = if self.has_models(cx) {
             tiles::model_word(session)
         } else {
             Token::none()
         };
         let [client, login] = tiles::login(session, home, cx);
-        let right = vec![group, client, login, model, when];
+        let right = vec![place, badge, client, login, model, when];
         (left, right)
     }
 
@@ -351,27 +437,23 @@ impl Sessions {
             + draw.inline.get(session.id.as_str()).map_or(0, Vec::len)
     }
 
-    /// A session takes one row or two. With its chapters open, they take the second one's place.
+    /// Each session is one stop, including any continuation of the title.
     fn session(
         &self,
         draw: &Draw,
         session: &Session,
-        mut line: Line,
+        (mut line, continuation): (Line, Option<Line>),
         second: bool,
         rows: &mut Vec<Row>,
     ) {
         let id = &*session.id;
         let tap = draw.words.then(|| Tap(["open ", id].concat()));
-        if self.searches()
-            && let Some(at) = line.left.iter().position(is_title)
-            && let Piece::Text { text, .. } = line.left.remove(at)
-        {
-            let title = self.searched(Marked::default(), session, &text, Text::Title);
-            let title = title.pieces(Tone::Title, usize::MAX);
-            line.left.splice(at..at, title);
-        }
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));
+        if let Some(mut more) = continuation {
+            (more.key, more.tap) = (id.into(), tap.clone());
+            rows.push((None, more));
+        }
         if self.told_rows(draw, session) > 0 {
             if let Some(lines) = draw.inline.get(id) {
                 for line in lines {
@@ -500,6 +582,20 @@ impl Sessions {
             }));
         }
     }
+}
+
+/// A matching group heading can carry a single badge for all its rows.
+fn project_tone(section: &Section) -> Option<Tone> {
+    let name = tiles::project_name(section.sessions.first()?)?;
+    if !name.eq_ignore_ascii_case(section.name) {
+        return None;
+    }
+    section
+        .sessions
+        .iter()
+        .skip(1)
+        .all(|s| tiles::project_name(s).is_some_and(|n| name.eq_ignore_ascii_case(n)))
+        .then(|| tiles::project_color(name))
 }
 
 fn is_title(piece: &Piece) -> bool {

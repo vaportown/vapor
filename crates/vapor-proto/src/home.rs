@@ -450,6 +450,24 @@ pub enum Role {
     Worker,
 }
 
+/// How the review of a completed turn left its idle prompt. Older clients
+/// omit it. Neither case is a permission or a reply to a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEnd {
+    Checking,
+    Input,
+}
+
+impl TurnEnd {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking whether to continue",
+            Self::Input => "Waiting for your input",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -466,6 +484,8 @@ pub struct Session {
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
     pub state: SessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end: Option<TurnEnd>,
     /// Rex ended during work or a request, and nobody has visited or resumed work since.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cut_off: bool,
@@ -541,6 +561,9 @@ fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Live>, D::Error> 
     Ok(all.into_iter().filter_map(known).collect())
 }
 
+/// Window for reported output in the live session list, in seconds.
+pub const OUTPUT_WINDOW: Secs = 10;
+
 /// One thing that goes on. Its words come from a client's own record or screen, so they go to a
 /// screen that shows its row and nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +584,9 @@ pub enum Live {
     Doing(String),
     /// Agents, commands, and tasks that run beside the turn.
     Beside(u32),
+    /// When the last measured answer arrived, and how many output tokens
+    /// the client reported over the last `OUTPUT_WINDOW` seconds.
+    Output { at: Secs, count: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1664,6 +1690,7 @@ mod tests {
             login: None,
             launch: None,
             cut_off: false,
+            turn_end: None,
             uses_current_settings: false,
             ultra: false,
             branch: None,

@@ -1389,6 +1389,18 @@ impl StatusTracker {
         self.base = Some(status);
     }
 
+    /// Add context to an idle prompt without changing input eligibility,
+    /// opening a permission request, or overriding a client or wrapper notice.
+    pub(crate) fn turn_end(&mut self, end: Option<vapor_proto::home::TurnEnd>) {
+        if let Some(base) = self
+            .base
+            .as_mut()
+            .filter(|s| s.activity == SessionActivity::Idle)
+        {
+            base.detail = end.map(LiveActivity::TurnEnd);
+        }
+    }
+
     pub(crate) fn notice(&mut self) -> &mut Option<Status> {
         &mut self.notice
     }

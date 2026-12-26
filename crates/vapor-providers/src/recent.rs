@@ -16,6 +16,7 @@ mod workflows;
 
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
+use crate::used::{Memory, Writer};
 use doing::Calls;
 pub use doing::{Doing, command};
 use serde_json::Value;
@@ -63,16 +64,17 @@ impl Record {
     /// Finds the conversation `id` that a login's client had in `cwd`.
     pub fn find(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Option<Self> {
         let mut path = transcript(login, home, cwd, id)?;
-        let take: Take = match login.provider {
-            ProviderKind::Claude => claude::take,
-            ProviderKind::Codex => codex::take,
+        let (take, writer): (Take, Writer) = match login.provider {
+            ProviderKind::Claude => (claude::take, Writer::Claude),
+            ProviderKind::Codex => (codex::take, Writer::Codex),
             ProviderKind::Antigravity => {
                 // This one shortens long texts. The one beside it doesn't.
                 path.set_file_name("transcript_full.jsonl");
-                antigravity::take
+                (antigravity::take, Writer::Antigravity)
             }
         };
         let shelf = Shelf {
+            source: Some((writer, id.to_owned())),
             cwd: cwd.into(),
             home: home.into(),
             ..Shelf::default()
@@ -166,6 +168,33 @@ impl Record {
         self.shelf.calls.doing()
     }
 
+    /// Only reported output, never the size of a command, its input, or its
+    /// result. An unchanged file also ages out of the window.
+    pub fn last_output(&self, now: Secs) -> Option<Live> {
+        let at = self
+            .shelf
+            .output
+            .iter()
+            .map(|(_, at, _)| *at)
+            .filter(|at| *at <= now)
+            .max()?;
+        Some(Live::Output {
+            at,
+            count: self.output(now),
+        })
+    }
+
+    fn output(&self, now: Secs) -> u64 {
+        self.shelf
+            .output
+            .iter()
+            .filter(|(_, at, _)| {
+                now.checked_sub(*at)
+                    .is_some_and(|age| age < vapor_proto::home::OUTPUT_WINDOW)
+            })
+            .fold(0u64, |total, (_, _, count)| total.saturating_add(*count))
+    }
+
     /// How far the client's workflows are, the oldest first, or the agent in a list of its own.
     pub fn steps(&mut self, now: SystemTime) -> Vec<Live> {
         let told = &mut self.shelf.told;
@@ -216,6 +245,9 @@ impl Record {
 /// The moments of a conversation while its record is read.
 #[derive(Default)]
 struct Shelf {
+    source: Option<(Writer, String)>,
+    /// The last answers by ID, time, and output. Keep no words for metering.
+    output: VecDeque<(u64, Secs, u64)>,
     entries: VecDeque<Entry>,
     calls: Calls,
     told: Told,
@@ -295,9 +327,44 @@ impl Shelf {
         Some(&mut entry.moment)
     }
 
+    /// Use the same answer identities and counts as usage accounting. A
+    /// conversation can repeat a response across several content blocks.
+    fn measure(&mut self, line: &[u8], row: &Value) {
+        let Some((writer, id)) = &self.source else {
+            return;
+        };
+        let reports = match writer {
+            Writer::Claude => {
+                row["message"]["usage"].is_object() && crate::claude::main_record(row)
+            }
+            Writer::Codex => row["type"] == "token_usage_record",
+            Writer::Antigravity => row["output_tokens"].is_number(),
+            Writer::ClaudeCalls => false,
+        };
+        if !reports {
+            return;
+        }
+        for answer in writer.read(line, id, &mut Memory::default()) {
+            let Some(tokens) = answer.tokens.filter(|t| t.output > 0) else {
+                continue;
+            };
+            if let Some((_, _, count)) =
+                self.output.iter_mut().find(|(key, _, _)| *key == answer.id)
+            {
+                *count = (*count).max(tokens.output);
+                continue;
+            }
+            if self.output.len() == 64 {
+                self.output.pop_front();
+            }
+            self.output.push_back((answer.id, answer.at, tokens.output));
+        }
+    }
+
     /// What the person or the agent wrote. Vapor types into sessions, too, and that is neither.
     fn words(&mut self, kind: MomentKind, text: &str) {
         let text = if kind == MomentKind::Asked {
+            self.output.clear();
             if is_vapor_automated_prompt(text) || is_question_reply(text) {
                 return;
             }

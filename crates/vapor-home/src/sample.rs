@@ -560,6 +560,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     login: Some(login(family.client()).into()),
                     launch: None,
                     cut_off: false,
+                    turn_end: None,
                     uses_current_settings: false,
                     // The one that has most to do.
                     ultra: effort == Effort::Max,
@@ -615,6 +616,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 login: Some(login(Client::Claude).into()),
                 launch: None,
                 cut_off: false,
+                turn_end: None,
                 uses_current_settings: false,
                 ultra: false,
                 branch: Some("main".into()),

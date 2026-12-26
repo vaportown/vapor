@@ -567,7 +567,7 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
     ends(
         "s7",
         50,
-        "● Split billing into its own…  max·u  Cld·clb   1m",
+        "● Split billing into its own  max·u  Cld·clb   1m",
     );
     ends(
         "s2",
@@ -779,7 +779,7 @@ fn a_search_reads_titles_and_every_chapter() {
    Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
  ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high   14m
    Chapter 2 of 2, Collect the fixes. Notes the new upload lock.
- ↺ Make uploads resumable        Cld·clb Opus high   3 Dec
+ ↺ Make uploads resumable  ops   Cld·clb Opus high   3 Dec
    Chapter 5 of 5, Locking. One writer for each file."
     );
     // Esc empties the search, keeps the highlight, and then closes the list.
